@@ -1069,8 +1069,21 @@ pub const FT_STOP_ITER: u32 = 109;
 pub const FT_S_REPEAT: u32 = 110;
 /// 111 (leaf wasm-w2w3): attr_get chain + AttributeError raise on miss.
 pub const FT_ATTR_GET_EXC: u32 = 111;
+/// leaf wasm-bigint (#31): ($bigint, i64) -> $bigint — magnitude-only pow
+/// (square-and-multiply over limb arrays; exp >= 0).
+pub const FT_BIB_B: u32 = 112;
+/// leaf wasm-bigint (#31): (ptr i32, len i32) -> $bigint — digit string in
+/// linear memory -> $bigint (rt_init literal materialization).
+pub const FT_U_B: u32 = 113;
+/// leaf wasm-bigint (#31): (op i32, a i64, b i64) -> $pyobj — binop
+/// overflow continuation (ADD/SUB/MUL/POW promote-to-bigint driver).
+pub const FT_LL_O: u32 = 114;
+/// (big, big) -> big — bigint limb arithmetic. APPENDED at the true tail
+/// (after FT_LL_O=114).
+pub const FT_BB_B: u32 = 115;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
+    let big = || nullable_concrete(T_BIGINT);
     let o = || pyobj_ref();
     let sg = || nullable_concrete(T_STR);
     let ty = || nullable_concrete(T_TYPE);
@@ -1188,6 +1201,14 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     // 111 FT_ATTR_GET_EXC (leaf wasm-w2w3): (o obj, str name) -> o — the
     //     attr_get chain + CPython AttributeError raise on miss
     types.ty().function([o(), sg()], [o()]);
+    // 112 FT_BIB_B (leaf wasm-bigint): ($bigint, i64) -> $bigint
+    types.ty().function([big(), i64v()], [big()]);
+    // 113 FT_U_B (leaf wasm-bigint): (ptr, len) -> $bigint
+    types.ty().function([i32v(), i32v()], [big()]);
+    // 114 FT_LL_O (leaf wasm-bigint): (op i32, a i64, b i64) -> $pyobj
+    types.ty().function([i32v(), i64v(), i64v()], [o()]);
+    // 115 FT_BB_B (leaf wasm-bigint): ($bigint, $bigint) -> $bigint
+    types.ty().function([big(), big()], [big()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).

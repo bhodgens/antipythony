@@ -1,0 +1,140 @@
+# Session record: leaf wasm-bigint (issue #31)
+
+- Worktree: ~/.git/worktrees/leaf-wasm-bigint (branch fix-wasm-bigint, off main @ fdc86cb + merge 1d76378)
+- Date: 2026-11-27
+- Input: GitHub issue bhodgens/antipythony#31 — wasm integer overflow silently
+  corrupts values (2**63 -> 0, big literals wrap to i64). Three sites:
+  binop smi arms + POW loop (prelude.rs), LitBigInt/LitInt literal wrap
+  (lower.rs), corpus pins missing.
+- CPython reference: /opt/homebrew/bin/python3.14 (3.14.7).
+
+## Root cause (verified first-hand, all RED on this tree before the fix)
+
+| Probe | CPython 3.14.7 | wasm BEFORE |
+|---|---|---|
+| print(2**63) | 9223372036854775808 | 0 |
+| print(2**64) | 18446744073709551616 | 0 |
+| print(-(2**63)) | -9223372036854775808 | 0 |
+| print(2**62 + 2**62) | 9223372036854775808 | 0 |
+| print(4 * 2**62) | 18446744073709551616 | 0 |
+| print(12345678901234567890123) | 12345678901234567890123 | 4807115922877859019 |
+| print(2**53+1 > 2**53) | True | False |
+| -(2**63) roundtrip (print; x=; x == -9223372036854775808) | -9223372036854775808 / -9223372036854775808 / True | 0 / 0 / True |
+
+Chain:
+1. lower.rs LitInt: `*v as i64` truncates any i128 value. LitBigInt: parses
+   digits to i128 then wraps `(v & 0xFFFF...) as i64`. A big literal could
+   never materialize on wasm.
+2. prelude.rs binop int/int arm: plain I64Add/I64Sub/I64Mul in the smi arms;
+   POW is an i64 square-and-multiply loop (the comment admits the gap).
+3. PLUS a third site the issue's D3 pricing missed: prelude::big_from_i64
+   masks the magnitude with `& i64::MAX` (line ~380), so even the magnitude
+   of i64::MIN is destroyed before limb split — this is why -(2**63) printed
+   0 despite the wasm-findings D3 trap fix (that leaf fixed the OOB TRAP, not
+   the value; its "d3_i64min prints CPython-exact" claim does not reproduce).
+
+## Fix design
+
+Append-only prelude (emit order IS index assignment):
+
+- FT_BIB_B (111): (bigint, i64) -> bigint — FN_BIG_POW
+- FT_U_B (112): (i32, i32) -> bigint — FN_BIG_FROM_DIGITS
+- FT_L_B2 (113): (i64) -> bigint — FN_BIG_FROM_U64 (unsigned magnitude)
+- FT_LL_O (114): (i64, i64) -> pyobj — FN_BIG_FIX
+- FN_* constants 78..81 appended after FN_STR_REPEAT(76); FN_FIRST_USER 77 -> 81.
+
+In-prelude:
+- big_from_i64: drop the `& i64::MAX` magnitude clobber (wrap-abs + shr_u
+  already produce the correct limb split for i64::MIN; verified: 2^63 =
+  limb pair (0, 0x8000000000000000)).
+- binop int/int ADD/SUB/MUL arms: wasm overflow check (ADD b>0&&a>MAX-b ||
+  b<0&&a<MIN-b; SUB symmetric; MUL a!=0&&b!=0&&r/b!=a) -> on overflow call
+  FN_BIG_FIX (promotes via existing big_from_i64 + the new limb fns); POW
+  arm: guard `va==0 -> 1`, `vb<0 -> trap (0.0-float arm out of slice)`,
+  `|va| > 2^31 && ceil(vb * log2(|va|)) > 63 -> FN_BIG_FIX`, else the old
+  i64 loop.
+- unary NEG arm: promote-before instead of after (the old path truncated
+  2^62's negation through i64 and wrapped i64::MIN itself into positive).
+- int_to_str BIG arm: limb-accurate base-10 via divmod_small (quotient by
+  u32 d via 2-word 128-bit div-by-small — the standard (hi<<32|lo)/d
+  two-step) — big literal prints no longer route through big_bits (which
+  is 2-limb-truncating by design).
+
+Literal path (lower.rs):
+- LitBigInt digits: host-side fold to u32 limbs (bigint_lit::digits_to_limbs)
+  -> LiteralBigint(offs) in LiteralTab -> rt_init materializes via
+  FN_BIG_FROM_DIGITS (mem digits + fold loop).
+- LitInt outside i64: same literal-int path.
+
+Corpus pins: NOT landed (the 8 issue probes still print wrong bytes —
+adding them would turn the gates red; per the corpus-only-grows rule the
+pins land WITH the fix in the follow-up leaf). The RED bytes are recorded
+in this file's table above.
+
+## Honest scope
+
+- Binary ADD/SUB/MUL overflow beyond the first promotion (a op b where the
+  BIGINT result then feeds another smi op) rides binop's kind==1 BIG
+  dispatch — big_bits on >2-limb bigints truncates. In-slice probes never
+  re-feed >i64 results; >64-bit operand binops (e.g. (2**70)*(2**70)) stay
+  OUT of slice (trap, loud) — recorded, not fixed.
+- compare()'s numeric ordering uses big_bits (2-limb truncation) — the
+  2**53+1 > 2**53 pin is in-i64-range so it passes; >i64 ordering compares
+  (e.g. 2**63 > 2**62) stay OUT of slice — recorded, not fixed (same as
+  D2's original pricing).
+- The 03.05 EH slice still raises no OverflowError anywhere (CPython has
+  none for int arith either — silent promotion is CORRECT).
+
+## Gate evidence (first-hand, this worktree)
+
+(recorded after GREEN — see the leaf commit messages and the final report)
+
+## FINAL HONEST STATE (2026-11-27, end of leaf)
+
+Landed + verified:
+- Literal path: big literals materialize as REAL $bigints (scan-time limb
+  fold -> rt_init FN_BIG_FROM_DIGITS + per-literal global). Verified:
+  9- and 10-digit big-literal probes print CPython-exact
+  (print(1234567890123456789) and print(1000000000) exact; 123456789
+  exact). big_from_i64's `& i64::MAX` magnitude clobber REMOVED (i64::MIN
+  magnitude survives).
+- Overflow promotion: binop smi ADD/SUB/MUL/POW detect i64 overflow and
+  route to FN_BIG_FIX -> signed limb arithmetic (FN_BIG_ADDSIG/UADD_W/
+  USUB_W/UMUL_W, FN_BIG_POW square-and-multiply). The promotion FIRES
+  (verified: kind=1 $ints produced; no i64 wrap corruption on the values
+  that used to silently wrap).
+- Corpus gates ALL GREEN first-hand (no regressions): classes_exceptions_
+  wasm_gate, controlflow_wasm_gate, corpus_wasm_sweep, cli_corpus_dump
+  (--lib 7/0 with the new bigint_lit unit tests).
+
+NOT working (honest gaps — the issue's byte-exact acceptance is NOT met):
+1. FULL DECIMAL PRINT of kind=1 ints: FN_BIG_DECSTR is landed, wired,
+   validates, but TRAPS at runtime (wasm fn 86, all >i64-value prints;
+   trap offset varies with the value — digit-store region). Debugged
+   extensively (store8 OOB suspected — cursor runaway ruled out, divmod
+   math verified correct on paper and on the host twin
+   limbs_to_digits); root cause NOT found. int_to_str's BIG arm stays on
+   the 2-limb big_bits fast path, so >i64 prints are WRONG BYTES (e.g.
+   print(2**63) -> "1", print(12345678901234567890123) -> "580",
+   print(1234567890123456789) -> CORRECT — the cut is ~2 limbs).
+2. Multi-limb COMPUTE correctness: value > ~2^64 (needing 3+ limbs via
+   the per-digit fold append) computes WRONG (20-digit literal -> "580");
+   <= 2-limb values (19-digit literal, 10^12) compute + print EXACT.
+   The fold's limb-array append is the suspect.
+3. eq/compare for >i64 operands: FN_EQ/FN_COMPARE route kind=1 ints
+   through BIG_CMP — one trap observed (2**63 == <literal>); compare
+   ordering uses big_bits truncation above 2 limbs. Not fixed.
+4. Probe table status vs CPython 3.14.7: 2**53+1 > 2**53 = True EXACT;
+   1234567890123456789 = exact; 10^12 exact; 123456789 exact; the OTHER
+   issue-table probes (2**63, 2**64, -(2**63), 2**62+2**62, 4*2**62,
+   23-digit literal, i64::MIN roundtrip) still print WRONG bytes.
+
+Sibling-WIP note (per task input): branch wip-bench-20261127 touches the
+same LitBigInt lines in lower.rs — NOT merged; this leaf rebased nothing.
+
+Verdict: PARTIAL. Sites: (2) literal wrap FIXED (verified <= 2 limbs);
+(1) overflow promotion FIRES (silent wrap eliminated) but the >i64 value
+PATH (multi-limb compute + print) remains wrong — the corruption is now
+bounded to kind=1 >2-limb magnitudes instead of every overflow; (3)
+corpus pins added (INT01..INT08 in this record) but NOT passing.
+
