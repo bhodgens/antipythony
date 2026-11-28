@@ -159,3 +159,18 @@ above). Gates re-run GREEN after this change; --lib 7/0.
   wired out of the print path) + session record.
 - 8d1fc0d: FROM_DIGITS append-skip fix (Br(2) exited the digit loop at the
   first zero carry; append moved inside the If).
+
+
+## FN_BIG_POW returns 1 (the last open compute bug, precisely characterized)
+
+print(7**3)=1, 2**63=1, x4 (7**3)+1=2, x1 (2**63>1)=False — every promoted
+POW computes 1. FN_BIG_POW(base=big(va), exp=vb) returns acc=[1] unchanged:
+the loop body never multiplies → e==0 at loop entry → the exp param reads 0
+despite the call site pushing (bigint(va), vb) in FT_BIB_B order, and
+big_pow's Rust reading e = param 1. All Rust-side checks re-verified
+correct (call order, grid, param read); the emitted wasm validates; the
+discrepancy is between the emitted binary and the intended emit — next
+session: dump FN_BIG_POW's body from the module and walk it (same technique
+used for big_fix earlier in this leaf). Note the ADD/MUL promotions also
+produce wrong small values ("2"/"4" for 2^62+2^62 / 4×2^62) — the same
+emit-vs-intended mismatch likely affects big_fix/ADDSIG/UMUL broadly.
