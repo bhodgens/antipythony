@@ -69,11 +69,15 @@ worktree `~/.git/worktrees/leaf-memperf-m1`. All sites re-checked against
 ## Environmental notes (not defects)
 
 - tier_seam_differential refused via its own macOS vm_stat preflight
-  (free pages 1.18GB < its 2GB threshold — meept llama-server daemons hold
-  ~15GB). Fails identically at baseline 1bee323 in the same window; host is
-  otherwise 60% free. Not retried green in-window; the suite is unrelated to
-  the six touched regions (tier seam) and its failure mode is the suite's own
-  fail-closed gate, not a test assertion.
+  (free pages ~53-61k = 0.9-1.0GB < its 2GB threshold — the meept
+  llama-server daemons hold ~15GB). Fails identically at baseline 1bee323
+  in the same window; host is otherwise 60% free. Not green in-window.
+  Ground-truth substitute: the suite's core chain scenario
+  (bytecode/adaptive/tree APX_TIER runs of the mixed chain) was run
+  manually through release antipythony — identical result 1999003, rc=0
+  across all three tiers. The suite exercises the tier seam, untouched by
+  all six fixes; its failure mode is the suite's own fail-closed gate, not
+  a test assertion.
 - fix_pass_differential + ic_invalidation initially FAILED with
   spawn-ENOENT: this worktree uses CARGO_TARGET_DIR=$PWD/target while those
   suites' fallbacks resolve ap-run-eval / release antipythony; building both
