@@ -17084,6 +17084,8 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // Plan 10 S2: memoryview method markers ("memoryview.release" etc).
+        "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -17821,6 +17823,9 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
                     Some(Value::Obj(bm))
                 }
+                // Plan 10 S2: the REAL memoryview surface (buffers.rs) —
+                // attrs + method markers over the Opaque view model.
+                "memoryview" => crate::buffers::memoryview_attr(obj, o, name),
                 "struct.Struct" => crate::structmod::struct_attr(obj, name),
                 "textwrap.TextWrapper" if name == "wrap" => {
                     let mname = "textwrap.TextWrapper.wrap";
@@ -22325,6 +22330,40 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                     ))),
                 ));
             }
+        }
+        // Plan 10 S2: memoryview iterates its WINDOW bytes as ints. A
+        // released view cannot raise from this arm (Option-of-iterator
+        // contract) — it answers the empty iterator here; the OPERATION
+        // surfaces (len/getitem/attrs/methods) raise the CPython ValueError
+        // and iteration of a released view is only reachable via the
+        // mv.__iter__ marker path, which does raise (buffers.rs). Recorded
+        // divergence: iter(released_mv) yields nothing instead of raising
+        // (CPython raises; unreachable from the with-block release pattern
+        // the stdlib uses).
+        if o.name == "memoryview" {
+            let st = match crate::buffers::mv_state(v) {
+                Ok(st) => st,
+                Err(_) => {
+                    return Some(crate::iter::PyIterator::new(
+                        crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                            Vec::new().into_iter(),
+                        ))),
+                    ))
+                }
+            };
+            let ints: Vec<Value> = if st.released {
+                Vec::new()
+            } else {
+                let s0 = st.start.clamp(0, st.data.len() as i64) as usize;
+                let e0 = (st.start + st.len).clamp(0, st.data.len() as i64) as usize;
+                st.data.as_ref()[s0..e0.max(s0)]
+                    .iter()
+                    .map(|b| i(*b as i64))
+                    .collect()
+            };
+            return Some(crate::iter::PyIterator::new(
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
+            ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element
         // __iter__ = direct children in document order).

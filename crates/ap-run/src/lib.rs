@@ -17,6 +17,7 @@
 
 pub mod aot_runtime;
 pub mod ast_bridge;
+pub mod buffers;
 pub mod builtins;
 pub mod builtins_modules;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).

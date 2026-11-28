@@ -90,6 +90,9 @@ fn ensure_pycall_installed() {
         let _ = ap_ce::exports_errtb::install_matches(runtime_exc_matches);
         let _ = ap_ce::exports_errtb::install_newexc(runtime_new_exception);
         let _ = ap_ce::runtime_ctx::install_errtb(runtime_errtb_dispatch);
+        // Plan 10 S2: the buffer-protocol seam (PyObject_GetBuffer /
+        // PyMemoryView_* / PyStructSequence_* route through it).
+        let _ = ap_ce::runtime_ctx::install_buffer(crate::buffers::runtime_buffer_dispatch);
     });
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).

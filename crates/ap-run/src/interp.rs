@@ -6381,6 +6381,9 @@ fn call_value_inner_impl(
                                         | "statvfs_result"
                                         | "struct_time"
                                         | "bytearray"
+                                        // Plan 10 S2: memoryview reports the
+                                        // builtin type name.
+                                        | "memoryview"
                                         // ppfix-random: Random instances
                                         // report "Random" (the class value
                                         // is the dotted marker).
@@ -9076,6 +9079,10 @@ fn call_value_inner_impl(
                                                                 | "statvfs_result"
                                                                 | "struct_time"
                                                                 | "bytearray"
+                                                                // Plan 10 S2: memoryview
+                                                                // reports the builtin
+                                                                // type name.
+                                                                | "memoryview"
                                                                 // ppfix-random: Random
                                                                 // instances report
                                                                 // "Random" (the class
@@ -12986,6 +12993,19 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
     // backing list — `while self._exit_callbacks:` (contextlib) mutates the
     // deque in the loop condition. Value::is_truthy has no per-object state.
     if let Value::Obj(o) = v {
+        // Plan 10 S2: memoryview truthiness = window length != 0
+        // (CPython sized-container semantics).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            let n = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<len>")))
+                .and_then(|x| x.as_int())
+                .and_then(|x| x.to_i64())
+                .unwrap_or(0);
+            return Ok(Some(n != 0));
+        }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "deque" {
             let n = o
                 .attrs
@@ -13487,6 +13507,23 @@ fn class_protocol_builtin(
         {
             let (re, im) = complex_parts(subject.unwrap()).unwrap_or((0.0, 0.0));
             Some(Ok(Value::Bool(re != 0.0 || im != 0.0)))
+        }
+        // Plan 10 S2: memoryview truthiness = window length != 0 (the
+        // builtin bool() route; user_truthiness only serves instances).
+        "bool" if matches!(subject, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview") =>
+        {
+            let n = match subject {
+                Some(Value::Obj(o)) => o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<len>")))
+                    .and_then(|x| x.as_int())
+                    .and_then(|x| x.to_i64())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            Some(Ok(Value::Bool(n != 0)))
         }
         "bool" if is_user_instance => Some(match user_truthiness(interp, subject.unwrap()) {
             Ok(Some(b)) => Ok(Value::Bool(b)),
@@ -15260,6 +15297,32 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
 }
 
 fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option<Value>, Flow> {
+    // Plan 10 S2: a RELEASED memoryview raises the CPython ValueError on
+    // EVERY attribute read (format/nbytes/readonly included) — gate ahead
+    // of the whole walk (the arm cannot express this from native_attr,
+    // which is Option-valued).
+    if let Value::Obj(o) = obj {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            let released = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<released>")))
+                .map(|v| matches!(v, Value::Bool(true)))
+                .unwrap_or(false);
+            if released
+                && !matches!(
+                    name,
+                    "release" | "__exit__" | "__release_buffer__" | "__enter__"
+                )
+            {
+                return Err(raise(
+                    "ValueError",
+                    "operation forbidden on released memoryview object",
+                ));
+            }
+        }
+    }
     // hp-lazydunders: bound-method mint fast path for PRIMITIVE receivers
     // (dict/list/set/frozenset/str). The full walk below is ~1200 lines of
     // sequential kind/name checks; a Dict receiver asking for "get" (the
@@ -15572,6 +15635,9 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // s015: native deque instances are Opaque("deque")
                             // — CPython reports collections.deque.__name__.
                             | "deque"
+                            // Plan 10 S2: memoryview instances report
+                            // memoryview (the interned builtin type name).
+                            | "memoryview"
                             // ppfix-random: Random instances report "Random".
                             | "random.Random"
                             // s016: dict views report dict_keys/values/items —
