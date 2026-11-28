@@ -8351,6 +8351,10 @@ fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let sort_keys = kw(kwargs, "sort_keys").map(truthy).unwrap_or(false);
     let indent = match kw(kwargs, "indent") {
         None | Some(Value::None) => None,
+        // B12 (bughunt 2026-11-27): CPython accepts indent as int OR str
+        // (the str is used verbatim); the old as_int_i64 raised TypeError
+        // on the str form.
+        Some(Value::Str(s)) => Some(s.as_str().to_string()),
         Some(iv) => {
             let n = as_int_i64(iv)?;
             Some(" ".repeat(n.max(0) as usize))
@@ -12419,7 +12423,19 @@ thread_local! {
 /// init_by_array (i64 fast path or bigint key path — CPython random_seed).
 fn random_ctor(args: &[Value]) -> BResult {
     let mt = match args.first() {
-        None => Mt::new_seeded_int(0),
+        // B5 CORRECTION: random.Random() with NO args is Random(None) in
+        // CPython — entropy-seeded. The old arm used constant seed 0, so
+        // r2.random() == r3.random() for two bare Random() instances.
+        None => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEED_STATE_NOARG: AtomicU64 = AtomicU64::new(0xBB67AE8584CAA73B);
+            let mut st = SEED_STATE_NOARG.load(Ordering::Relaxed);
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            SEED_STATE_NOARG.store(st, Ordering::Relaxed);
+            Mt::new_seeded_int(st as i64)
+        }
         Some(Value::None) => {
             // B5: Random(None) seeds from OS entropy (nondeterministic);
             // the old constant seed 0 made every Random() identical.
@@ -12450,8 +12466,13 @@ fn random_ctor(args: &[Value]) -> BResult {
                 _ => unreachable!(),
             };
             use sha2::Digest;
+            // B5 EXACT (bughunt 2026-11-27): CPython Random.seed version=2:
+            // a = int.from_bytes(data + sha512(data).digest()) — CONCAT of
+            // data and digest, BIG-endian (int.from_bytes default).
             let digest = sha2::Sha512::digest(&data);
-            let mag = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &digest);
+            let mut concat = data.clone();
+            concat.extend_from_slice(&digest);
+            let mag = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &concat);
             Mt::new_seeded_big(&mag)
         }
         Some(other) => {
@@ -12600,8 +12621,15 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                                 _ => unreachable!(),
                             };
                             use sha2::Digest;
+                            // B5 EXACT: data||sha512(data), big-endian
+                            // (CPython Random.seed version=2).
                             let digest = sha2::Sha512::digest(&data);
-                            let mag = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &digest);
+                            let mut concat = data.clone();
+                            concat.extend_from_slice(&digest);
+                            let mag = num_bigint::BigInt::from_bytes_be(
+                                num_bigint::Sign::Plus,
+                                &concat,
+                            );
                             Mt::new_seeded_big(&mag)
                         }
                         Some(_) => {
@@ -12621,13 +12649,10 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     if k < 0 {
                         return Err(raise("ValueError", "Cannot convert negative int"));
                     }
-                    // CPython random_getrandbits: k > 64 is legal only if
-                    // 8 | k; otherwise OverflowError (word-alignment).
-                    if k > 64 && k % 8 != 0 {
-                        return Err(raise(
-                            "OverflowError",
-                            "getrandbits() limited to integer multiple of 8 bytes",
-                        ));
+                    // B5 CORRECTION (bughunt 2026-11-27): CPython accepts
+                    // any k >= 0 — no 8-byte alignment limit exists.
+                    if k == 0 {
+                        return Ok(Value::Int(ap_obj::Int::Smi(0)));
                     }
                     let kk = k as u32;
                     with_instance_mt(&o, |mt| {
@@ -12866,13 +12891,10 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 if k < 0 {
                     return Err(raise("ValueError", "Cannot convert negative int"));
                 }
-                // B5: mirror the instance arm — k > 64 requires 8 | k and
-                // returns the full arbitrary-precision int.
-                if k > 64 && k % 8 != 0 {
-                    return Err(raise(
-                        "OverflowError",
-                        "getrandbits() limited to integer multiple of 8 bytes",
-                    ));
+                // B5 CORRECTION: CPython accepts any k >= 0 (no 8-byte
+                // alignment limit exists in CPython 3.14).
+                if k == 0 {
+                    return Ok(Value::Int(ap_obj::Int::Smi(0)));
                 }
                 let kk = k as u32;
                 if kk > 64 {
@@ -14862,6 +14884,19 @@ fn bytes_from_decode_data(v: &Value) -> Result<Vec<u8>, Flow> {
             Ok(s.as_bytes().to_vec())
         }
         Value::Bytes(_) | Value::List(_) | Value::Tuple(_) => bytes_arg(v),
+        // B9 (bughunt 2026-11-27): CPython's _bytes_from_decode_data accepts
+        // bytearray (bytes-like); the old fall-through raised TypeError.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+            match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(ap_obj::PyString::new("<data>")))
+            {
+                Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
+                _ => Err(raise("SystemError", "bytearray without buffer")),
+            }
+        }
         // B9: CPython's _bytes_from_decode_data rejects non-bytes-like with
         // the exact text "argument should be a bytes-like object or ASCII
         // string, not 'int'" (the old code fell through to bytes_arg's
@@ -20165,8 +20200,16 @@ pub fn call_builtin_values(
                 if let Value::List(l) = &recv {
                     // D2 (memperf audit 2026-11-06): in-place insert — the
                     // old path cloned the whole list, cleared, re-appended.
-                    let idx = (idx.max(0) as usize).min(l.len());
-                    l.insert_at(idx, v);
+                    // A10 (bughunt 2026-11-27): negative idx counts from the
+                    // end (CPython): pos = max(idx + len, 0), capped at len.
+                    // The old idx.max(0) turned insert(-1, x) into insert(0, x).
+                    let len = l.len() as i64;
+                    let pos = if idx < 0 {
+                        (idx + len).max(0)
+                    } else {
+                        idx.min(len)
+                    };
+                    l.insert_at(pos as usize, v);
                     return Ok(Value::None);
                 }
                 Err(raise(
