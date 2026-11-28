@@ -25,6 +25,7 @@ use crate::exc_hier::{is_subclass, ExceptionValue};
 // threads/runs — the exact aliasing class documented at the old
 // FnRegistry scope_cache comment. Accessors below route through
 // with_active/with_active_mut on the ACTIVE interp key.
+use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
 use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
@@ -10627,6 +10628,26 @@ fn bind_params(
                     wired = true;
                 } else if let Some(cell) = defining.free_cells.get(name) {
                     free_cells.insert(name.clone(), cell.clone());
+                    wired = true;
+                }
+                if !wired && defining.is_comp {
+                    // A9 (bughunt 2026-11-27): a comprehension's loop var is
+                    // stored as a plain local slot (store_local), but a
+                    // lambda/def nested in the comprehension classifies it
+                    // as a FREE variable. CPython makes the comp's loop var
+                    // a cell in that case. Wrap the comp frame's current
+                    // slot value into a fresh cell so the closure reads the
+                    // live binding instead of raising NameError.
+                    let slot_val = defining
+                        .locals
+                        .borrow()
+                        .get(name)
+                        .and_then(|loc| match loc {
+                            Loc::Slot(s) => s.borrow().clone(),
+                            Loc::CellSlot(c) => c.borrow().clone(),
+                        });
+                    let cell: CellSlot = CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
+                    free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
                 if !wired && defining.is_module {
