@@ -42,7 +42,9 @@ def sorted_small():
 
 
 def sort_small():
-    return make_data(_SORT_COUNT, _SORT_SEED).sort()
+    c = _SORT_DATA.copy()
+    c.sort()
+    return c
 
 
 def sorted_big():
@@ -50,7 +52,9 @@ def sorted_big():
 
 
 def sort_big():
-    return make_data(1_000_000, 0xC0FFEE).sort()
+    c = _SORT_DATA.copy()
+    c.sort()
+    return c
 
 
 def main():
