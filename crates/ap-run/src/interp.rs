@@ -10890,6 +10890,8 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         let reg2 = reg.clone();
         let eager2 = eager_iter;
         let interp2 = interp.clone();
+        // RESID-fiber: the genexp fiber's stack mmap can fail under memory
+        // exhaustion — surface the mapped MemoryError instead of panicking.
         let fiber = crate::generators::make_fiber_raw(id, move |_fiber_id| {
             // The genexp body runs against the DEFINING frame itself — the
             // v0 semantics (run_gen_body passed the defining frame) that the
@@ -10910,7 +10912,10 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
                 eager2,
                 true,
             )
-        });
+        })?;
+        // The GenExpr was removed from the table to build the fiber; on the
+        // alloc-error path above it is already gone (nothing re-inserts) —
+        // the error propagates as a fresh MemoryError at the resume site.
         interp
             .generators
             .lock()
@@ -10941,6 +10946,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
     else {
         return Ok(());
     };
+    // RESID-fiber: same exhaustion mapping for def-generator fibers.
     let fiber = crate::generators::make_fiber(
         interp.clone(),
         entry.clone(),
@@ -10948,7 +10954,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         args.clone(),
         kwargs.clone(),
         id,
-    );
+    )?;
     interp
         .generators
         .lock()
