@@ -120,10 +120,10 @@ pub const FN_STR_REPEAT: u32 = 76; // (i64 count, str) -> str  's' * n
                                    // miss, appended after FN_STR_REPEAT — dense, never renumbered. FN_FIRST_USER
                                    // moves 77 -> 78 for it.
 pub const FN_ATTR_GET_EXC: u32 = 77; // (o obj, str name) -> o  attr_get + raise
-                                   // ---------------------------------------------------------------------------
-                                   // leaf wasm-bigint (issue #31): bigint promotion drivers, appended after
-                                   // FN_ATTR_GET_EXC — dense, never renumbered. FN_FIRST_USER moves 78 -> 87.
-                                   // ---------------------------------------------------------------------------
+                                     // ---------------------------------------------------------------------------
+                                     // leaf wasm-bigint (issue #31): bigint promotion drivers, appended after
+                                     // FN_ATTR_GET_EXC — dense, never renumbered. FN_FIRST_USER moves 78 -> 87.
+                                     // ---------------------------------------------------------------------------
 pub const FN_BIG_POW: u32 = 78; // ($bigint base, i64 exp) -> $bigint  magnitude-only pow
 pub const FN_BIG_FROM_DIGITS: u32 = 79; // (ptr, len) -> $bigint  literal materialization
 pub const FN_BIG_FIX: u32 = 80; // (op i32, a i64, b i64) -> o  binop overflow continuation
@@ -162,6 +162,10 @@ pub const FN_RT_INIT: u32 = 3;
 /// digit-assembly scratch.
 pub const PRINT_BUF: i32 = 16384;
 pub const DIGIT_SCRATCH: i32 = 32768;
+/// leaf wasm-bigint continuation: the DECSTR limb-copy cells (i32 LE) sit
+/// ABOVE the digit scratch — digits grow DOWNWARD from DIGIT_SCRATCH, so
+/// the region [DIGIT_SCRATCH, LIMB_SCRATCH) stays free (4 KB = 1024 limbs).
+pub const LIMB_SCRATCH: i32 = 36864;
 /// leaf wasm-strplus: print-start SAVE STACK (16 i32 slots — one per nesting
 /// level; a slot is only occupied while its print statement is between the
 /// save and the restore emissions, and nested prints occupy HIGHER slots).

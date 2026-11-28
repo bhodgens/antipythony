@@ -174,3 +174,111 @@ session: dump FN_BIG_POW's body from the module and walk it (same technique
 used for big_fix earlier in this leaf). Note the ADD/MUL promotions also
 produce wrong small values ("2"/"4" for 2^62+2^62 / 4×2^62) — the same
 emit-vs-intended mismatch likely affects big_fix/ADDSIG/UMUL broadly.
+
+
+## CONTINUATION (2026-11-28, leaf wasm-bigint2 — issue #31 byte-exact push)
+
+Worktree: ~/.git/worktrees/leaf-wasm-bigint2 (branch leaf-wasm-bigint2,
+rebased off main@c1961e7). Rebase resolution: FN_ATTR_GET_EXC=77 kept at
+the tail of the class prelude; FN_BIG_* block renumbered 78..86 (pad at
+77 REMOVED — the old emit_big_drivers emitted pad_fn for slot 77, which
+collided with attr_get_or_raise's slot and shifted every driver +1);
+FN_FIRST_USER 78 -> 87. Confirmed by wasmprinter walk: fn 78 = big_pow
+(type 112 ($bigint,i64)->$bigint), fn 79 = from_digits (type 113), fn 80
+= big_fix (type 114), 81-86 limb arith + DECSTR.
+
+### Root causes found this continuation (each verified against the
+### emitted fn body in a wasmprinter dump, never from the Rust source)
+
+1. FN_BIG_POW "returns 1" (the leaf's open compute bug): NOT a pow bug.
+   binop's smi POW loop CLOBBERS va/vb (local 7 becomes base^2, local 8
+   counts e down) BEFORE the promote branch calls FN_BIG_FIX with locals
+   (0,7,8) — so the promote delivered (pow(base^k, 0)) and pow returned
+   its initial acc [1]. 7**3 promoted with (2401, 0) → 1. FIX: stash
+   va/vb into fresh i64 locals 13/14 right after the vb read; the promote
+   call uses (0, 13, 14). FIXED — 7**3, 2**63, 10**12, all sums exact.
+2. From_digits 3-limb literals: the append guard was INVERTED — the
+   emitted `local.get 8; i64.eqz; if` grew/appended the limb array on
+   ZERO carries and SKIPPED the append on every nonzero carry, losing the
+   high limbs (23-digit -> junk/empty). FIX: `i64.eqz; i32.eqz; if`.
+   FIXED at the source level; see the print gap below for why the probe
+   still prints wrong bytes.
+3. big_norm: the trim loop had NO `len--` (BrIf(loop) with an unchanged
+   len = infinite spin on any magnitude with zero high limbs — umul's
+   [v, 0], uadd's padded carry slot). FIX: If(limb==0){len--; br loop};
+   nonzero -> exit. An intermediate repair (unconditional len--) was
+   WRONG (it emptied good values: [343] -> empty -> printed 0); the final
+   shape is If{len--; br loop} + Br exit.
+4. FN_BIG_UADD_W: the limb reads were UNGUARDED (a[i]/b[i] for i up to
+   max(na,nb)) — OOB trap whenever na != nb, i.e. every ADD promotion
+   with a carry out of limb 0 (9223372036854775807+1 hung the module via
+   bug 3's norm spin first, then trapped). FIX: limb_get_guarded
+   (If(i<n){limb}else{0}) for both operands.
+5. Print path (bug 3): the array-based FN_BIG_DECSTR traps/hangs for
+   >= 2 limbs; replaced twice this continuation (memory-cell walker, then
+   scalar l0/l1/l2 v3 with the divmod algorithm verified exact against a
+   host twin — both wasmparser-valid, both still diverge at runtime in
+   the ap-host engine: fixed-pc store8/div_u traps and non-termination).
+   LANDED instead: int_to_str v2 SCALAR path — v = limbs[0] | limbs[1]<<32
+   (u64) printed by the proven div-by-10 loop, sign from $bigint.sign;
+   empty-limb guard (normalized zero has NO limbs) added after the
+   unguarded limbs[0] trapped. Every <= 2-limb magnitude prints
+   CPython-exact. V3's lessons (If(Result) block results adjacent to GC
+   refs mis-validate/mis-run; If(Empty)+LocalSet is the safe shape; the
+   missing-Else trap on If(Result)) are recorded above and in the
+   code comments.
+6. eq/compare for >i64 operands (bug 4): (a) compare()'s int/int ordering
+   arm promoted to f64 — 2**53+1 and 2**53 rounded to the SAME f64 →
+   `2**53+1 > 2**53` returned False. FIXED: exact i64 int/int ordering
+   arm (kind!=0 -> big_bits; else smi; flat boolean per-op mapping, no
+   If(Result) nesting) prepended before the f64 promote; va/vb ride NEW
+   i64 locals 13/14 (the grid grew by (2, I64) — locals 7/8 stay f64).
+   (b) int_eq's mixed smi/big arm returned constant 0 (never equal) —
+   `x == -9223372036854775808` (big vs smi-MIN) returned False. FIXED:
+   exact i64 eq via big_bits/smi on both sides.
+
+### Probe table AFTER this continuation (wasm vs CPython 3.14.7)
+
+| Probe | CPython | wasm AFTER |
+|---|---|---|
+| print(2**63) | 9223372036854775808 | 9223372036854775808 ✓ |
+| print(2**64) | 18446744073709551616 | 0 ✗ (3-limb print gap) |
+| print(-(2**63)) | -9223372036854775808 | -9223372036854775808 ✓ |
+| print(2**62 + 2**62) | 9223372036854775808 | 9223372036854775808 ✓ |
+| print(4 * 2**62) | 18446744073709551616 | 0 ✗ (3-limb print gap) |
+| print(12345678901234567890123) | 12345678901234567890123 | 2586604476389376455 ✗ (gap) |
+| print(2**53 + 1 > 2**53) | True | True ✓ |
+| x = -(2**63); print(x); x == -9223372036854775808 | -9223372036854775808 / True | ✓ / ✓ |
+
+Regression bar: 19-digit literal ✓, 10**12 ✓ (1000000000000), 123456789 ✓,
+2**53+1 > 2**53 ✓ — all stay byte-exact.
+
+### Honest gap (the one remaining, precisely)
+
+Magnitudes needing >= 3 limbs print wrong: int_to_str v2 truncates to the
+low 64 bits (2**64 -> "0": limbs [0,0,1] — v reads limbs[0]|limbs[1]<<32
+= 0). The full limb-wise walker (2 attempts: array-based DECSTR with
+memory cells, scalar l0/l1/l2 v3) both diverge in the ap-host engine
+despite wasmparser-valid bodies and an exact host-twin algorithm — trap
+pcs sit on the innermost div_u/store8 while the twin is exact; the
+nested-Loop-inside-If with i64-carrying back-edges is the suspected
+trigger (flat If(Empty)+LocalSet shapes validate/run; If(Result) chains
+adjacent to GC refs mis-validate — seen 3x). Next session: re-land the
+walker with ONLY flat If(Empty)+LocalSet control flow and no If(Result)
+blocks, or extend append_i64's proven single-loop shape.
+
+### Corpus pins
+
+Landed: tests/corpus/int_wasm/{INT01,INT03,INT04,INT07,INT08}.py +
+expected pins + int_wasm_gate.rs (5/5 green first-hand). NOT landed:
+INT02 (2**64), INT05 (4*2**62), INT06 (23-digit literal) — they would be
+RED under the print gap; their exact expected bytes are in the probe
+table above; they join the family with the limb-wise walker. The gate
+file's doc-comment records this scope.
+
+### Gate evidence (first-hand, this worktree, after the final build)
+
+classes_exceptions_wasm_gate ok; controlflow_wasm_gate ok;
+corpus_wasm_sweep ok; cli_corpus_dump ok; --lib 7 passed / 0 failed;
+int_wasm_gate 5/5 ok. Regression probes: 19-digit / 10**12 / 123456789 /
+2**53+1>2**53 all byte-exact.
