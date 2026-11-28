@@ -74,3 +74,24 @@ gone (concern migrates to scheduler.rs), M03/M12 fixed by no-GIL work,
 M05 NOT covered by the 'iter-pull O(n^2) killed' claim (different defect),
 L09 worse than documented (unbounded retry), L08 has fold caps the doc
 lacked, L05 gains an eager-repr aggravation.
+
+
+## FINAL WAVE STATUS (2026-11-28 04:30)
+
+All three waves landed on main (f886fdb):
+- M1 merged (752a77e): L02, M16, RESID-fiber, M13, M40-migrated, M07.
+- M2 merged (8b853a2): M05 (46x iter RSS), L09 (retry cap + __anext__ hoist),
+  M14, L05 (+ interp::contains self-deadlock found by probes, fixed).
+- M3 merged via cherry-pick (f2dd754..f886fdb): L12 (interned keys, -11%
+  globals loop), L08 (IntVal i128 fast path), L11 design doc,
+  L10 remove-on-retire (+ gate-found sweep-order bug fixed), L03 dead
+  code deleted. Merged WITHOUT the leaf's fixwave cherry-pick pair
+  (c2724b4/8b2892f): those carry the sibling fixwave's A9 wiring + pin
+  suites that cannot pass on main until the sibling branch merges;
+  the inert A9 arm was dropped at cherry-pick conflict resolution.
+
+Remaining OPEN (deliberate, documented):
+- L01 by_path compaction (repriced up; quiescent-sweep design needed).
+- L11 IMPLEMENTATION (design doc is the deliverable done this wave).
+- M29 string-key encoding residual (minor).
+- M05 note: iter-pull O(n^2) fix (436a964) and M05 are distinct; both now done.
