@@ -180,18 +180,29 @@ pub fn site_packages_for_script(script_dir: &str) -> Option<String> {
 
 /// The vendored_stdlib/ dir at the repo root (resolved relative to this
 /// crate's manifest; also overridable via ANTIPTYHONY_STDLIB for installs).
+///
+/// M13 (memperf M1): this used to canonicalize on EVERY call — and it is
+/// called on every finder miss (embedded_store_active) plus each bootstrap.
+/// The inputs are process-stable (the env override and the build-time path
+/// never change mid-run), so the resolution is memoized in a OnceLock.
 pub fn vendored_stdlib_dir() -> Option<String> {
-    if let Ok(v) = std::env::var("ANTIPTYHONY_STDLIB") {
-        if std::path::Path::new(&v).is_dir() {
-            return Some(v);
-        }
-    }
-    // CARGO_MANIFEST_DIR points at crates/ap-run; the vendored tree sits at
-    // the workspace root. Static binaries keep the build-machine path — v0
-    // accepts this (Plan 04 wheel/packaging replaces the discovery).
-    let cand = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib");
-    let p = std::path::Path::new(cand).canonicalize().ok()?;
-    p.to_str().map(|s| s.to_string())
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Ok(v) = std::env::var("ANTIPTYHONY_STDLIB") {
+                if std::path::Path::new(&v).is_dir() {
+                    return Some(v);
+                }
+            }
+            // CARGO_MANIFEST_DIR points at crates/ap-run; the vendored tree
+            // sits at the workspace root. Static binaries keep the
+            // build-machine path — v0 accepts this (Plan 04 wheel/packaging
+            // replaces the discovery).
+            let cand = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib");
+            let p = std::path::Path::new(cand).canonicalize().ok()?;
+            p.to_str().map(|s| s.to_string())
+        })
+        .clone()
 }
 
 /// Read access for the sys module surface (`sys.path` list value). The FIRST
@@ -396,7 +407,14 @@ fn py_name_repr(s: &str) -> String {
 /// present (repo runs) this is FALSE and every lookup is byte-for-byte the
 /// pre-leaf disk path.
 fn embedded_store_active() -> bool {
-    match vendored_stdlib_dir() {
+    // M13 (memperf M1): this runs on every finder miss. Its only inputs are
+    // the (now OnceLock-cached) vendored dir resolution and one is_file stat
+    // — all process-stable — so the verdict is memoized after the first
+    // probe. ANTIPTYHONY_STDLIB is read only at that first probe (same
+    // startup-snapshot contract as the debug flags; nothing in a run
+    // rewrites it through os.putenv mid-import).
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| match vendored_stdlib_dir() {
         // The discovered dir must be the build-time tree AND actually hold
         // a known face (a stale checkout missing the file would silently
         // shadow the store — the store is the more complete source).
@@ -409,7 +427,7 @@ fn embedded_store_active() -> bool {
             true
         }
         None => true,
-    }
+    })
 }
 
 /// The embedded arm of find_on_path: resolve `name` through the generated
