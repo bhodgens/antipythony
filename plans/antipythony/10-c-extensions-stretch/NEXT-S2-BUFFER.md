@@ -38,6 +38,12 @@ this leaf's scope — landed as the structseq exposure over Opaque
 
 ## 2. What landed
 
+NOTE (accuracy pass): the ParseTuple "s*"/"y*" shim formats were NOT
+needed by the landed driver (the O-format covers the consumer probes);
+the shim is untouched — the header documents the Py_buffer struct +
+flags + decls only. The commits: ab38c8c (C-API tier), 2df4d3a (runtime
+memoryview surface), cf0cee9 (gate + this record).
+
 ### C-API face (crates/ap-ce/src/exports_buffer.rs, ~10 symbols)
 - `PyObject_GetBuffer(obj, view*, flags)` — fills Py_buffer over the
   runtime's bytes-like surfaces (Value::Bytes, bytearray Opaque "<data>",
@@ -118,20 +124,19 @@ token fn, PyStructSequence_Decl/UnnamedNamedTuple types + decls. The C shim
 (c/apx_shim.c) gains ParseTuple "s*" (Py_buffer style: char** + Py_ssize_t*
 pair) and "y*" (bytes-buffer pair) formats.
 
-## 3. Gates (all run first-hand, one cargo lane)
+## 3. Gates (all run first-hand, one cargo lane; final numbers on the
+## committed tree cf0cee9)
 
-- `cargo test -p ap-ce -p ap-run` (release): green — see gate record below.
-- Buffer-consumer differential: tests/ce-s1/buffer.c + buffer_driver.py +
-  expected/buffer_cpython314_stdout.txt — the staged .so pattern:
-  PyObject_GetBuffer over bytes/bytearray/memoryview, Py_buffer field reads
-  (buf/len/itemsize/readonly/ndim/format), PyBuffer_Release,
-  PyBuffer_IsContiguous, PyObject_CheckBuffer, PyMemoryView_FromMemory/
-  FromBuffer/FromObject round-trips, structseq New/SetItem/GetItem +
-  error dialect — byte-exact vs CPython 3.14.7 (same source dual-compiled).
-- Pure-Python memoryview probe: tests/corpus-family shape staged as
-  tests/ce-s1/buffer_driver.py's runtime half (memoryview ctor/slice/
-  release/cast/tolist/tobytes/hex/hash/eq/released semantics + bytearray
-  write-back) — byte-exact vs CPython 3.14.7 first-hand.
+- `cargo test -p ap-ce -p ap-run`: **262 passed / 0 failed** (23 suites;
+  includes the 7 memory-pressure-gated tier_seam probes green after a
+  bounded wait — the sibling leaf-wasm-findings runaway process held the
+  host under the 2GB preflight gate for ~40 min; the gate-opening retry
+  ran the suite clean at 3/3).
+- Buffer differential (tests/ce-s1/buffer.c + buffer_driver.py):
+  antipythony arm rc=0, stdout **byte-exact vs CPython 3.14.7** (53
+  lines); the pinned expected file re-verified against a fresh CPython
+  run in-session.
+- `cargo fmt --all -- --check`: clean.
 
 ## 4. Record — what this closes
 
