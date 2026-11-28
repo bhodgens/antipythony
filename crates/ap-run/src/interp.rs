@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{PyList, PyString, Tuple, Value};
+use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
 
 use crate::exc_hier::{is_subclass, ExceptionValue};
 
@@ -3551,7 +3551,10 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
             ),
         )),
         crate::frame::Lookup::Miss => {
-            if let Some(v) = interp.builtins.get(&Value::Str(PyString::new(name))) {
+            // L12 (memperf M3): the builtins probe uses the INTERNED handle
+            // (cached hash, one Arc bump) — the old shape minted a fresh
+            // Gc<PyString> + full siphash on EVERY global/builtin miss walk.
+            if let Some(v) = interp.builtins.get(&Value::Str(interned_str_ref(name))) {
                 return Ok(v);
             }
             // T1-d fallback: fn frames whose entry.globals was captured as
@@ -3563,7 +3566,7 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
                     crate::builtins_modules::CURRENT_MODULE_GLOBALS.with(|c| c.borrow().clone())
                 {
                     if !Arc::ptr_eq(&mg, &frame.globals) {
-                        if let Some(v) = mg.get(&Value::Str(PyString::new(name))) {
+                        if let Some(v) = mg.get(&Value::Str(interned_str_ref(name))) {
                             return Ok(v);
                         }
                     }
@@ -10569,6 +10572,7 @@ fn bind_params(
                     free_cells.insert(name.clone(), cell.clone());
                     wired = true;
                 }
+
                 if !wired && defining.is_module {
                     // T1-d: module frames pre-create cells in
                     // MODULE_FRAME_CELLS (keyed by monotone frame id).
@@ -15023,7 +15027,7 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
             .attrs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new(name)))
+            .get(&Value::Str(interned_str_ref(name)))
         {
             return Some(v.clone());
         }
@@ -15033,7 +15037,7 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
             .unwrap_or_else(|p| p.into_inner())
             .get(&Value::Str(PyString::new("__ap_dict__")))
         {
-            return d.get(&Value::Str(PyString::new(name)));
+            return d.get(&Value::Str(interned_str_ref(name)));
         }
     }
     None
@@ -15146,7 +15150,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         // dict item arm — enum.py's EnumDict reads its own ns keys).
         if let Value::Dict(d) = obj {
             if name.starts_with('_') && name != "__doc__" {
-                if let Some(v) = d.get(&Value::Str(PyString::new(name))) {
+                if let Some(v) = d.get(&Value::Str(interned_str_ref(name))) {
                     return Ok(Some(v));
                 }
             }
@@ -15231,7 +15235,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)));
+                .get(&Value::Str(interned_str_ref(name)));
             if let Some(v) = hit {
                 return Ok(Some(v));
             }
@@ -15489,7 +15493,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // the read to resolve.
     if let Value::Dict(d) = obj {
         if name.starts_with('_') {
-            if let Some(v) = d.get(&Value::Str(PyString::new(name))) {
+            if let Some(v) = d.get(&Value::Str(interned_str_ref(name))) {
                 return Ok(Some(v));
             }
         }
@@ -15544,7 +15548,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -15918,7 +15922,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -16087,7 +16091,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -16214,7 +16218,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -16637,7 +16641,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 continue;
                             }
-                            if let Some(entry) = cls.dict.get(&Value::Str(PyString::new(name))) {
+                            if let Some(entry) = cls.dict.get(&Value::Str(interned_str_ref(name))) {
                                 if matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::Function)
                                 {
                                     // __new__ UNBOUND-marker arm: when the
@@ -16724,7 +16728,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         }
                         continue;
                     }
-                    if let Some(entry) = cls.dict.get(&Value::Str(PyString::new(name))) {
+                    if let Some(entry) = cls.dict.get(&Value::Str(interned_str_ref(name))) {
                         // Bind plain functions to the subject (owner = cls);
                         // classmethods bind cls (c023); staticmethods unwrap.
                         // __new__ UNBOUND-marker arm (implicit-staticmethod
@@ -16927,7 +16931,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v.clone()));
                 }
@@ -16972,7 +16976,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             return Ok(Some(Value::Dict(ns.clone())));
                         }
                         (
-                            ns.get(&Value::Str(PyString::new(name))),
+                            ns.get(&Value::Str(interned_str_ref(name))),
                             ns.get(&Value::Str(PyString::new("__getattr__"))),
                             ns.get(&Value::Str(PyString::new("__name__"))),
                         )
@@ -17043,7 +17047,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     (
                         at.get(&Value::Str(PyString::new("__origin__")))
                             .map(|v| v.clone()),
-                        at.get(&Value::Str(PyString::new(name))).map(|v| v.clone()),
+                        at.get(&Value::Str(interned_str_ref(name)))
+                            .map(|v| v.clone()),
                     )
                 };
                 if let Some(v) = attrs_hit {
@@ -17270,7 +17275,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v.clone()));
                     }
@@ -17280,7 +17285,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -17344,7 +17349,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v.clone()));
                     }
@@ -17424,7 +17429,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -17914,7 +17919,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v));
                     }
@@ -18185,7 +18190,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // 02.03b-fix: dynamic attr writes on interned types
                         // (ast.py: Tuple.dims = property(...)) store on the
                         // PyObject; reads must see them.
-                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(PyString::new(name))) {
+                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(interned_str_ref(name))) {
                             return Ok(Some(v));
                         }
                         if builtin_method_exists(name) {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::exc_hier::ExceptionValue;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
-use ap_obj::value::Value;
+use ap_obj::value::{interned_str_ref, Value};
 
 /// One shared cell: closure variable storage (S-02-12/13).
 /// A cell handle: Arc<RefCell<Option<Value>>> with a staged Send+Sync
@@ -380,7 +380,10 @@ impl Frame {
         // CPython: class-body name resolution sees the class namespace
         // before module globals (the body executes with the ns as locals).
         if let Some(ns) = &self.class_ns {
-            if let Some(v) = ns.get(&Value::Str(ap_obj::PyString::new(name))) {
+            // L12 (memperf M3): interned key — one Arc bump + the handle's
+            // CACHED hash instead of a fresh Gc<PyString> + full siphash
+            // per class-ns probe.
+            if let Some(v) = ns.get(&Value::Str(interned_str_ref(name))) {
                 return Lookup::Found(v);
             }
         }
@@ -393,12 +396,13 @@ impl Frame {
         // the genuine in-flight-store race, with brief backoff, then MISS.
         // A contended store completes in microseconds; 1000 x ~200us of
         // total backoff (~0.2s) is orders of magnitude past any real store.
+        // L12 (memperf M3): the retry-loop key is interned ONCE outside the
+        // loop (the old shape re-minted a fresh Gc<PyString> per retry —
+        // up to 1000 allocs + siphashes for a genuinely absent name).
+        let gkey = Value::Str(interned_str_ref(name));
         let mut retries = 0usize;
         let v = loop {
-            match self
-                .globals
-                .try_get(&Value::Str(ap_obj::PyString::new(name)))
-            {
+            match self.globals.try_get(&gkey) {
                 Some(v) => break v,
                 None => {
                     retries += 1;
