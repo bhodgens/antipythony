@@ -276,10 +276,44 @@ pub fn run_module(
 /// Source echo for a traceback frame: the frame's OWN file when it differs
 /// from the driver script (library frames), else the in-memory source.
 /// Cached per (file) via a thread-local to avoid re-reading big stdlib files.
+///
+/// M07 (memperf M1): the cache used to be an uncapped HashMap<String,
+/// Option<String>> holding one full String per touched file forever, and it
+/// CLONED the whole cached String on every hit (per traceback frame). Now:
+/// values are `Rc<str>` (cheap refcount clone, no per-frame allocation) and
+/// the map is FIFO-capped at FILE_SRC_CAP files (a traceback echo only ever
+/// needs recently-touched files; eviction drops the OLDEST insertion —
+/// plain HashMap iteration order is unspecified, so a VecDeque ring tracks
+/// insertion order for the cap).
 fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option<String> {
+    const FILE_SRC_CAP: usize = 64;
     thread_local! {
-        static FILE_SRC: std::cell::RefCell<HashMap<String, Option<String>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static FILE_SRC: std::cell::RefCell<SourceCache> =
+            std::cell::RefCell::new(SourceCache::default());
+    }
+    struct SourceCache {
+        map: HashMap<std::rc::Rc<str>, Option<std::rc::Rc<str>>>,
+        order: std::collections::VecDeque<std::rc::Rc<str>>,
+    }
+    impl Default for SourceCache {
+        fn default() -> Self {
+            SourceCache {
+                map: HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            }
+        }
+    }
+    impl SourceCache {
+        fn insert(&mut self, file: std::rc::Rc<str>, content: Option<std::rc::Rc<str>>) {
+            if self.map.insert(file.clone(), content).is_none() {
+                self.order.push_back(file);
+                while self.order.len() > FILE_SRC_CAP {
+                    if let Some(evict) = self.order.pop_front() {
+                        self.map.remove(&evict);
+                    }
+                }
+            }
+        }
     }
     if file == interp.script_path {
         return interp
@@ -288,12 +322,15 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
             .nth(line.saturating_sub(1))
             .map(|s| s.to_string());
     }
-    let content = FILE_SRC.with(|c| {
-        if let Some(hit) = c.borrow().get(file) {
+    let content: Option<std::rc::Rc<str>> = FILE_SRC.with(|c| {
+        if let Some(hit) = c.borrow().map.get(file) {
             return hit.clone();
         }
-        let loaded = std::fs::read_to_string(file).ok();
-        c.borrow_mut().insert(file.to_string(), loaded.clone());
+        let loaded = std::fs::read_to_string(file)
+            .ok()
+            .map(|s| -> std::rc::Rc<str> { std::rc::Rc::from(s.as_str()) });
+        c.borrow_mut()
+            .insert(std::rc::Rc::from(file), loaded.clone());
         loaded
     });
     content
