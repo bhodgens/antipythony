@@ -4395,24 +4395,20 @@ fn big_from_digits(
             f.instruction(&Instruction::Br(0));
             f.instruction(&Instruction::End);
             f.instruction(&Instruction::End);
-            // ---- append acc when nonzero ----
+            // ---- append acc when nonzero (inside the If; fall-through skips) ----
+            // if acc != 0: n = len(limbs); grown = new(n+1); copy;
+            // grown[n] = acc; limbs = grown
             f.instruction(&Instruction::LocalGet(8));
             f.instruction(&Instruction::I64Eqz);
             f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::Br(2)); // skip append -> di++ (0=this
-                                                // If, 1=inner fold Block, 2=per-digit Loop)
-            f.instruction(&Instruction::End);
-            // n = len(old)
-            lget_cast(f, 11, T_LIMB_ARRAY);
+            f.instruction(&Instruction::LocalGet(11));
             f.instruction(&Instruction::ArrayLen);
             f.instruction(&Instruction::LocalSet(3));
-            // grown = array.new_default(n + 1)
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Add);
             f.instruction(&Instruction::ArrayNewDefault(T_LIMB_ARRAY));
             f.instruction(&Instruction::LocalSet(12));
-            // copy old[0..n) -> grown[0..n)
             f.instruction(&Instruction::LocalGet(12));
             f.instruction(&Instruction::I32Const(0));
             lget_cast(f, 11, T_LIMB_ARRAY);
@@ -4422,15 +4418,15 @@ fn big_from_digits(
                 array_type_index_dst: T_LIMB_ARRAY,
                 array_type_index_src: T_LIMB_ARRAY,
             });
-            // grown[n] = acc
             f.instruction(&Instruction::LocalGet(12));
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::LocalGet(8));
             f.instruction(&Instruction::I32WrapI64);
             f.instruction(&Instruction::ArraySet(T_LIMB_ARRAY));
-            // limbs = grown
             f.instruction(&Instruction::LocalGet(12));
             f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::End);
+
             // di++
             f.instruction(&Instruction::LocalGet(2));
             f.instruction(&Instruction::I32Const(1));

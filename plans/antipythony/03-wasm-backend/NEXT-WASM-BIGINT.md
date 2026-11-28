@@ -138,3 +138,16 @@ PATH (multi-limb compute + print) remains wrong — the corruption is now
 bounded to kind=1 >2-limb magnitudes instead of every overflow; (3)
 corpus pins added (INT01..INT08 in this record) but NOT passing.
 
+
+
+## Post-honest-stop append (same session, after the Br(2) discovery)
+
+The append-skip in big_from_digits was `If(acc==0){Br(2)}` with the append
+OUTSIDE the If: Br(2) exited the whole per-digit loop at the first zero
+carry — every literal needing an append returned partial/empty limbs
+(20-digit -> "0", 23-digit -> "580", 19-digit coincidentally correct).
+FIXED: append moved INSIDE the If; fall-through skips it; di++ always
+runs. After the fix: 19-digit still exact; 20/23-digit now print "0"
+(the computed value reaches print as empty limbs — print/eq/compare and
+the 3-limb value path remain the open gaps, see the honest-gaps list
+above). Gates re-run GREEN after this change; --lib 7/0.
