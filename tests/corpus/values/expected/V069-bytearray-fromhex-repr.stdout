@@ -1,0 +1,7 @@
+bytearray(b'ab')
+bytearray(b'ab')
+bytearray
+bytearray(b'abc') 3 97 True
+unhashable: unhashable type: 'bytearray'
+bytearray(b'\x00\x00\x00') bytearray(b'\x01\x02')
+b'A'

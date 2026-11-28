@@ -631,6 +631,10 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             match (str_payload(a), str_payload(b), a, b) {
                 (Some(p), _, Value::Str(i), _) => p == i.as_str(),
                 (_, Some(p), Value::Str(i), _) => p == i.as_str(),
+                // Issue #9: Obj-first order (dict stored a str-subclass key,
+                // query is the plain str) — compare the payload either way.
+                (Some(p), _, _, Value::Str(i)) => p == i.as_str(),
+                (_, Some(p), _, Value::Str(i)) => p == i.as_str(),
                 _ => false,
             }
         }
@@ -648,6 +652,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // Issue #9: str-SUBCLASS instances are str values — payload-payload
+            // eq (dict lookups by str-subclass keys, S('k') == S('k')).
+            {
+                let xs = str_payload_of_obj(x);
+                let ys = str_payload_of_obj(y);
+                if let (Some(a), Some(b)) = (xs, ys) {
+                    return a == b;
+                }
+            }
             // 02.08f (s026): union markers compare structurally by ARMS —
             // CPython: Union[int, str] == Union[int, str] is True (same
             // arms, order-sensitive), regardless of marker identity.
@@ -731,19 +744,38 @@ pub(crate) fn int_payload(v: &Value) -> Option<Int> {
 /// 02.08 (s024 StrEnum): the string payload of a str-derived member
 /// (parked under _value_; CPython: the member IS the string). None for
 /// plain objects.
+/// Issue #9: str-SUBCLASS instances (pygments `class include(str)`) park
+/// their string under __ap_str__ (the builtin-base ctor path) — the same
+/// payload rules apply: eq/hash/join key by the string.
 pub(crate) fn str_payload(v: &Value) -> Option<String> {
     match v {
         Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
-            match o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            match attrs
                 .get_str("_value_")
+                .or_else(|| attrs.get_str("__ap_str__"))
             {
                 Some(Value::Str(s)) => Some(s.as_str().to_string()),
                 _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+/// Issue #9: __ap_str__ payload of a UserInstance (str-subclass instances).
+/// Presence-gated: only the builtin-base str ctor parks this key.
+pub(crate) fn str_payload_of_obj(o: &crate::object::PyObject) -> Option<String> {
+    if o.kind != crate::object::ObjKind::UserInstance {
+        return None;
+    }
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_str__")
+    {
+        Some(Value::Str(s)) => Some(s.as_str().to_string()),
         _ => None,
     }
 }

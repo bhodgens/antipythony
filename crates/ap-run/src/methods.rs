@@ -1736,6 +1736,18 @@ pub fn call_method(
     name: &str,
     args: &[Value],
 ) -> Option<MResult> {
+    // Issue #9: str-SUBCLASS instances (pygments `class include(str)`) are
+    // str values — the str method surface routes through the PAYLOAD.
+    {
+        let payload = crate::classes::str_derived_payload(obj);
+        if let Some(s) = payload {
+            let sval = Value::Str(ap_obj::PyString::new(s));
+            if let Some(r) = call_method(interp, &sval, name, args) {
+                return Some(r);
+            }
+            return None;
+        }
+    }
     let r: Option<MResult> = match (obj, name) {
         // fix_bytes: bytes method surface routes through
         // call_builtin_values' pybytes arms (find/count/replace/split/...).

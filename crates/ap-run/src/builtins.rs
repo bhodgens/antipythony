@@ -87,6 +87,13 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             v,
             Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
         ) {
+            // Issue #9: str-SUBCLASS instances (pygments `class include(str)`)
+            // are str values in CPython — str(s) is the PAYLOAD, repr(s) is
+            // str.__repr__ of the payload (quoted), regardless of the class
+            // dict (no user __str__/__repr__ overrides here).
+            if let Some(s) = crate::classes::str_derived_payload(v) {
+                return Ok(s);
+            }
             if let Some((f, owner)) = crate::classes::special_lookup(&interp, v, "__str__") {
                 // The object-root default renders the default repr — skip it
                 // so Exception instances keep their args-text str().
@@ -414,6 +421,26 @@ pub fn builtin_len(args: &[Value]) -> BResult {
         // T2: user instances of builtin-derived classes (class T(list))
         // - len reads the backing slice_parts filled via
         // __ap_base_<base>__init__.
+        // Issue #9: str-SUBCLASS instances park their string under
+        // __ap_str__ — len(s) is the payload length (CPython: s IS a str).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            if let Some(Value::Str(sv)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_str__")))
+            {
+                return Ok(Value::Int(
+                    Int::from_i64(sv.as_str().chars().count() as i64),
+                ));
+            }
+            0usize.max(
+                o.slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len(),
+            )
+        }
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::UserInstance
                 && !o
@@ -642,6 +669,12 @@ pub fn builtin_len(args: &[Value]) -> BResult {
 /// repr(v) with the C-14 int-limit sweep (ops::repr handles it).
 pub fn builtin_repr(args: &[Value]) -> BResult {
     let v = one(args, "repr")?;
+    // Issue #9: str-SUBCLASS instances (pygments `class include(str)`) are
+    // str values in CPython — repr(s) is str.__repr__ of the PAYLOAD
+    // (quoted), not the default object form.
+    if let Some(s) = crate::classes::str_derived_payload(v) {
+        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(&s))));
+    }
     // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
     // (typing._GenericAlias interned Type) renders it — CPython reprs
     // `<class 'typing._GenericAlias'>`; the bare-name Type default would
@@ -2065,6 +2098,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // Issue #5: hash objects are _hashlib.HASH instances —
+                    // __name__ is the bare "HASH" (the qualified form is only
+                    // the repr: <class '_hashlib.HASH'>).
+                    n if n.ends_with("_HASH") => {
+                        let t = interned_type(interp, "_hashlib.HASH");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_hashlib.HASH'>".to_string());
+                            }
+                        }
+                        return Ok(t);
+                    }
                     "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
                     | "bytearray"
                     // ppfix-random: Random instances report "Random".
@@ -2103,6 +2149,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<itemgetter:") =>
                 {
                     "itemgetter".to_string()
+                }
+                // Issue #5: hashlib hasher bound markers report CPython's
+                // builtin_function_or_method (bound C method), not "method".
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BoundMethod
+                        && o.name.starts_with("<hashlib.") =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
