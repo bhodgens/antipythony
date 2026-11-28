@@ -250,6 +250,65 @@ impl PyObject {
             out.push(')');
             return out;
         }
+        // L05 (memperf wave M2): dict views (dict_keys/dict_values/
+        // dict_items) render LAZILY at repr time from their live state —
+        // the factory no longer eagerly reprs every element at construction.
+        // Output matches the old eager form exactly: kind([e1, e2, ...]).
+        if self.kind == ObjKind::Opaque
+            && matches!(
+                self.name.as_str(),
+                "dict_keys" | "dict_values" | "dict_items"
+            )
+        {
+            let mut out = String::from(self.name.as_str());
+            out.push_str("([");
+            let mut active = std::collections::HashSet::new();
+            let mut first = true;
+            // Live <dict> back-pointer wins over a creation <payload>.
+            let items = self
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&crate::value::Value::Str(crate::PyString::new("<dict>")))
+                .and_then(|v| match v {
+                    crate::value::Value::Dict(d) => Some(d.items()),
+                    _ => None,
+                })
+                .map(|pairs| -> Vec<crate::value::Value> {
+                    match self.name.as_str() {
+                        "dict_keys" => pairs.into_iter().map(|(k, _)| k).collect(),
+                        "dict_values" => pairs.into_iter().map(|(_, v)| v).collect(),
+                        _ => pairs
+                            .into_iter()
+                            .map(|(k, v)| {
+                                crate::value::Value::Tuple(std::sync::Arc::new(
+                                    crate::value::Tuple(vec![k, v]),
+                                ))
+                            })
+                            .collect(),
+                    }
+                })
+                .unwrap_or_else(|| {
+                    self.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&crate::value::Value::Str(crate::PyString::new("<payload>")))
+                        .and_then(|v| match v {
+                            crate::value::Value::List(l) => Some(l.items().to_vec()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                });
+            for item in &items {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                item.fmt_repr(&mut out, &mut active);
+            }
+            out.push_str("])");
+            return out;
+        }
         match self.kind {
             ObjKind::UserInstance => {
                 format!(
