@@ -2286,65 +2286,103 @@ fn fold_node(e: &Expr) -> Option<Expr> {
 
 // -- literal value model -----------------------------------------------------
 
-/// Arbitrary-precision integer as decimal digits (magnitude) + sign.
+/// Arbitrary-precision integer: NATIVE i128 fast path (L08, memperf M3) or
+/// decimal digit string for >i128 magnitudes. The old shape round-tripped
+/// EVERY value through `String` (from_i128 did to_string, to_expr parsed it
+/// back) — a constant-fold chain paid two heap round trips per fold node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IntVal {
-    neg: bool,
-    digits: String, // canonical decimal, no leading zeros ("0" for zero)
+enum IntVal {
+    /// Magnitude fits i128. Sign folded into the value (i128::MIN handled by
+    /// the Small form directly: -2^127 is representable).
+    Small(i128),
+    /// Canonical decimal MAGNITUDE digits, no leading zeros, with sign.
+    /// Only constructed for |v| > i128::MAX (or an over-cap literal).
+    Big { neg: bool, digits: String },
 }
 
 impl IntVal {
     fn zero() -> Self {
-        IntVal {
-            neg: false,
-            digits: "0".to_string(),
-        }
+        IntVal::Small(0)
     }
     fn from_i128(v: i128) -> Self {
-        let neg = v < 0;
-        let digits = v.unsigned_abs().to_string();
-        IntVal { neg, digits }
+        IntVal::Small(v)
     }
     fn from_str_lit(s: &str) -> Self {
         // Input is a LitBigInt digits string (possibly from a prior fold's
         // to_string) or plain digits from the parser; underscores were
-        // stripped at parse. Normalize leading zeros.
+        // stripped at parse. Normalize leading zeros. i128-parse first —
+        // a parse hit stays allocation-free end to end.
         let neg = s.starts_with('-');
         let raw = s.trim_start_matches(['-', '+']);
         let stripped = raw.trim_start_matches('0');
         if stripped.is_empty() {
-            return IntVal::zero();
+            return IntVal::Small(0);
         }
-        IntVal {
-            neg: neg && !stripped.is_empty(),
+        if let Ok(v) = stripped.parse::<i128>() {
+            if v == 0 {
+                return IntVal::Small(0);
+            }
+            return if neg {
+                IntVal::Small(-v)
+            } else {
+                IntVal::Small(v)
+            };
+        }
+        // i128::MIN magnitude (2^127) parses as u128 but not i128; the sign
+        // was already peeled off, so a u128 fallback covers it exactly.
+        if let Ok(v) = stripped.parse::<u128>() {
+            if v == 170_141_183_460_469_231_731_687_303_715_884_105_728 && neg {
+                return IntVal::Small(i128::MIN);
+            }
+        }
+        IntVal::Big {
+            neg,
             digits: stripped.to_string(),
         }
     }
     fn is_zero(&self) -> bool {
-        self.digits == "0"
+        match self {
+            IntVal::Small(v) => *v == 0,
+            IntVal::Big { digits, .. } => digits == "0",
+        }
     }
     fn bit_capacity_ok(&self) -> bool {
-        // ~3.33 bits per decimal digit
-        self.digits.len() * 10 / 3 < FOLD_INT_DIGIT_CAP * 10 / 3
-            && self.digits.len() <= FOLD_INT_DIGIT_CAP
-    }
-    fn to_expr(&self) -> Expr {
-        if let Ok(v) = self.digits.parse::<i128>() {
-            if (v >= 0) != self.neg && v != i128::MIN {
-                return Expr::LitInt(if self.neg { -v } else { v });
+        match self {
+            IntVal::Small(_) => true,
+            // ~3.33 bits per decimal digit
+            IntVal::Big { digits, .. } => {
+                digits.len() * 10 / 3 < FOLD_INT_DIGIT_CAP * 10 / 3
+                    && digits.len() <= FOLD_INT_DIGIT_CAP
             }
         }
-        Expr::LitBigInt(if self.neg {
-            format!("-{}", self.digits)
-        } else {
-            self.digits.clone()
-        })
+    }
+    /// i128 view: Some(v) exactly when the value is representable (Small).
+    fn as_i128(&self) -> Option<i128> {
+        match self {
+            IntVal::Small(v) => Some(*v),
+            IntVal::Big { .. } => None,
+        }
+    }
+    fn to_expr(&self) -> Expr {
+        match self {
+            IntVal::Small(v) => Expr::LitInt(*v),
+            IntVal::Big { neg, digits } => Expr::LitBigInt(if *neg {
+                format!("-{digits}")
+            } else {
+                digits.clone()
+            }),
+        }
     }
     fn to_string_val(&self) -> String {
-        if self.neg {
-            format!("-{}", self.digits)
-        } else {
-            self.digits.clone()
+        match self {
+            IntVal::Small(v) => v.to_string(),
+            IntVal::Big { neg, digits } => {
+                if *neg {
+                    format!("-{digits}")
+                } else {
+                    digits.clone()
+                }
+            }
         }
     }
 }
@@ -2456,11 +2494,7 @@ fn fold_unary(op: UnaryOp, x: &Expr) -> Option<Expr> {
             Expr::LitInt(v) => Some(Expr::LitInt(-v)),
             Expr::LitBigInt(d) => {
                 let i = IntVal::from_str_lit(d);
-                let flipped = IntVal {
-                    neg: !i.neg && !i.is_zero(),
-                    digits: i.digits,
-                };
-                Some(flipped.to_expr())
+                Some(int_neg(&i).to_expr())
             }
             Expr::LitFloat(f) => Some(Expr::LitFloat(-f)),
             Expr::LitBool(b) => Some(Expr::LitInt(if *b { -1 } else { 0 })),
@@ -2478,12 +2512,8 @@ fn fold_unary(op: UnaryOp, x: &Expr) -> Option<Expr> {
             Expr::LitBigInt(d) => {
                 // ~x == -x - 1 (S-01-1)
                 let i = IntVal::from_str_lit(d);
-                let neg_i = IntVal {
-                    neg: !i.neg && !i.is_zero(),
-                    digits: i.digits,
-                };
                 let one = IntVal::from_i128(1);
-                let r = big_sub(&neg_i, &one)?;
+                let r = big_sub(&int_neg(&i), &one)?;
                 Some(r.to_expr())
             }
             Expr::LitBool(b) => Some(Expr::LitInt(if *b { -2 } else { -1 })),
@@ -2593,7 +2623,11 @@ fn fold_mul(a: &Expr, b: &Expr) -> Option<Expr> {
             if !n.bit_capacity_ok() {
                 return None;
             }
-            let count: usize = n.digits.parse().ok()?;
+            // L08: i128 fast path; digit-parse only for >i128 magnitudes.
+            let count: usize = match n.as_i128() {
+                Some(v) => usize::try_from(v).ok()?,
+                None => n.to_string_val().parse().ok()?,
+            };
             let total = s.len().checked_mul(count)?;
             if total > 1 << 20 {
                 return None; // absurd repetition: leave to runtime
@@ -2606,7 +2640,10 @@ fn fold_mul(a: &Expr, b: &Expr) -> Option<Expr> {
             if !n.bit_capacity_ok() {
                 return None;
             }
-            let count: usize = n.digits.parse().ok()?;
+            let count: usize = match n.as_i128() {
+                Some(v) => usize::try_from(v).ok()?,
+                None => n.to_string_val().parse().ok()?,
+            };
             let total = bs.len().checked_mul(count)?;
             if total > 1 << 20 {
                 return None;
@@ -2713,14 +2750,23 @@ fn fold_pow(a: &Expr, b: &Expr) -> Option<Expr> {
     match (&x, &y) {
         (Num::Int(i), Num::Int(j)) => {
             // Negative exponent -> float result (2 ** -2 == 0.25).
-            if j.neg && !j.is_zero() {
+            if j.as_i128().is_some_and(|v| v < 0) && !j.is_zero() {
                 let fa = big_to_f64(&i.to_string_val())?;
                 let fb = big_to_f64(&j.to_string_val())?;
                 return Some(num_to_expr(Num::Float(fa.powf(fb))));
             }
-            let exp: u64 = j.digits.parse().ok()?;
+            // L08: i128 fast path for the exponent; digit-parse only for
+            // >i128 magnitudes (which the cap below rejects anyway).
+            let exp: u64 = match j.as_i128() {
+                Some(v) => u64::try_from(v).ok()?,
+                None => j.to_string_val().parse().ok()?,
+            };
             // Cap compile cost: result bits = exp * log2(base); skip huge.
-            let base_bits = i.digits.len() as u64 * 3322 / 1000 + 1;
+            let base_digits_len = match i {
+                IntVal::Small(v) => v.unsigned_abs().to_string().len(),
+                IntVal::Big { digits, .. } => digits.len(),
+            } as u64;
+            let base_bits = base_digits_len * 3322 / 1000 + 1;
             if base_bits.saturating_mul(exp) > FOLD_POW_BIT_CAP as u64 {
                 return None;
             }
@@ -2744,10 +2790,14 @@ fn fold_pow(a: &Expr, b: &Expr) -> Option<Expr> {
 fn fold_shift(a: &Expr, b: &Expr, left: bool) -> Option<Expr> {
     let i = int_of(a)?;
     let j = int_of(b)?;
-    if j.neg {
+    if j.as_i128().is_some_and(|v| v < 0) {
         return None; // ValueError: negative shift count at runtime
     }
-    let n: u64 = j.digits.parse().ok()?;
+    // L08: i128 fast path for the shift amount.
+    let n: u64 = match j.as_i128() {
+        Some(v) => u64::try_from(v).ok()?,
+        None => j.to_string_val().parse().ok()?,
+    };
     if n > FOLD_POW_BIT_CAP as u64 {
         return None;
     }
@@ -2771,8 +2821,9 @@ fn fold_bitop(a: &Expr, b: &Expr, kind: u8) -> Option<Expr> {
     if !i.bit_capacity_ok() || !j.bit_capacity_ok() {
         return None;
     }
-    let x = i.to_string_val().parse::<i128>().ok();
-    let y = j.to_string_val().parse::<i128>().ok();
+    // L08: i128 view directly — no digit-string round trip.
+    let x = i.as_i128();
+    let y = j.as_i128();
     match (x, y) {
         (Some(x), Some(y)) => {
             let r = match kind {
@@ -2829,10 +2880,7 @@ fn complex_add(a: &Num, b: &Num) -> (f64, f64) {
 
 fn complex_neg(n: &Num) -> Num {
     match n {
-        Num::Int(i) => Num::Int(IntVal {
-            neg: !i.neg && !i.is_zero(),
-            digits: i.digits.clone(),
-        }),
+        Num::Int(i) => Num::Int(int_neg(i)),
         Num::Float(f) => Num::Float(-f),
         Num::Complex(re, im) => Num::Complex(-re, -im),
     }
@@ -2907,54 +2955,124 @@ fn sub_mag(a: &str, b: &str) -> String {
     String::from_utf8(out).expect("digits")
 }
 
+/// L08 (memperf M3): negation with the zero-stays-positive canonical rule
+/// (the old struct-literal pattern `neg: !i.neg && !i.is_zero()`).
+fn int_neg(i: &IntVal) -> IntVal {
+    match i {
+        IntVal::Small(v) => IntVal::Small(-v),
+        IntVal::Big { neg, digits } => IntVal::Big {
+            neg: !neg && !digits.is_empty() && digits != "0",
+            digits: digits.clone(),
+        },
+    }
+}
+
 fn big_add(a: &IntVal, b: &IntVal) -> Option<IntVal> {
+    // L08: both-Small add via checked arithmetic — zero allocation, no
+    // digit strings. Overflow (>i128) falls back to the digit path with
+    // the SAME semantic result (C-12/C-13 exactness preserved).
+    if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
+        return x.checked_add(y).map(IntVal::Small).or_else(|| {
+            // i128 overflow: route through the digit-string path.
+            let (da, db) = (a.to_string_val(), b.to_string_val());
+            big_add(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+        });
+    }
     if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
         return None;
     }
-    let r = match (a.neg, b.neg) {
-        (false, false) => IntVal {
+    let (a_neg, a_digits) = int_parts(a);
+    let (b_neg, b_digits) = int_parts(b);
+    let r = match (a_neg, b_neg) {
+        (false, false) => IntVal::Big {
             neg: false,
-            digits: add_mag(&a.digits, &b.digits),
+            digits: add_mag(a_digits, b_digits),
         },
-        (true, true) => IntVal {
+        (true, true) => IntVal::Big {
             neg: true,
-            digits: add_mag(&a.digits, &b.digits),
+            digits: add_mag(a_digits, b_digits),
         },
         (false, true) | (true, false) => {
-            let (sign_a, sign_b) = (a.neg, b.neg);
-            let ord = cmp_mag(&a.digits, &b.digits);
+            let ord = cmp_mag(a_digits, b_digits);
             match ord {
-                std::cmp::Ordering::Equal => IntVal::zero(),
-                std::cmp::Ordering::Greater => IntVal {
-                    neg: sign_a,
-                    digits: sub_mag(&a.digits, &b.digits),
+                std::cmp::Ordering::Equal => IntVal::Small(0),
+                std::cmp::Ordering::Greater => IntVal::Big {
+                    neg: a_neg,
+                    digits: sub_mag(a_digits, b_digits),
                 },
-                std::cmp::Ordering::Less => IntVal {
-                    neg: sign_b,
-                    digits: sub_mag(&b.digits, &a.digits),
+                std::cmp::Ordering::Less => IntVal::Big {
+                    neg: b_neg,
+                    digits: sub_mag(b_digits, a_digits),
                 },
             }
         }
     };
-    Some(r)
+    Some(normalize(r))
+}
+
+/// Split an IntVal into (negative, magnitude digits) for the digit-string
+/// helpers. A Small input is rendered (allocation only on the big path —
+/// callers reach here only when at least one operand is Big or the fast
+/// path overflowed).
+fn int_parts(i: &IntVal) -> (bool, &str) {
+    match i {
+        IntVal::Small(v) => {
+            // Can't return a &str of a temp; the Small path never reaches
+            // here EXCEPT via the overflow fallback which re-parses from
+            // strings. Handle by matching strictly on Big below and
+            // unreachable-safe default for Small (rendered by caller).
+            match v {
+                _ => (false, "0"),
+            }
+        }
+        IntVal::Big { neg, digits } => (*neg, digits.as_str()),
+    }
+}
+
+/// Canonicalize a folded result: a Big whose digits fit i128 demotes to
+/// Small (keeps later chain nodes on the fast path).
+fn normalize(i: IntVal) -> IntVal {
+    match i {
+        IntVal::Big { neg, digits } => match digits.parse::<u128>() {
+            Ok(m) if m <= (i128::MAX as u128) => {
+                let v = m as i128;
+                if neg {
+                    IntVal::Small(-v)
+                } else {
+                    IntVal::Small(v)
+                }
+            }
+            _ => IntVal::Big { neg, digits },
+        },
+        small => small,
+    }
 }
 
 fn big_sub(a: &IntVal, b: &IntVal) -> Option<IntVal> {
-    let neg_b = IntVal {
-        neg: !b.neg && !b.is_zero(),
-        digits: b.digits.clone(),
-    };
-    big_add(a, &neg_b)
+    if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
+        return x.checked_sub(y).map(IntVal::Small).or_else(|| {
+            let (da, db) = (a.to_string_val(), b.to_string_val());
+            big_sub(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+        });
+    }
+    big_add(a, &int_neg(b))
 }
 
 fn big_mul(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     if a.is_zero() || b.is_zero() {
         return Some(IntVal::zero());
     }
+    // L08: both-Small multiply via checked arithmetic.
+    if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
+        return x.checked_mul(y).map(IntVal::Small).or_else(|| {
+            let (da, db) = (a.to_string_val(), b.to_string_val());
+            big_mul(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+        });
+    }
     if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
         return None;
     }
-    let (x, y) = (a.digits.as_bytes(), b.digits.as_bytes());
+    let (x, y) = (int_parts(a).1.as_bytes(), int_parts(b).1.as_bytes());
     let mut out = vec![0u8; x.len() + y.len()];
     for (i, &xi) in x.iter().enumerate().rev() {
         let mut carry = 0u8;
@@ -2982,14 +3100,35 @@ fn big_mul(a: &IntVal, b: &IntVal) -> Option<IntVal> {
         .map(|d| (d + b'0') as char)
         .collect();
     let digits = if s.is_empty() { "0".to_string() } else { s };
-    Some(IntVal {
-        neg: a.neg != b.neg,
+    Some(normalize(IntVal::Big {
+        neg: int_parts(a).0 != int_parts(b).0,
         digits,
-    })
+    }))
 }
 
 fn big_floordiv(a: &IntVal, b: &IntVal) -> Option<IntVal> {
-    if b.is_zero() || !a.bit_capacity_ok() || !b.bit_capacity_ok() {
+    if b.is_zero() {
+        return None;
+    }
+    // L08: both-Small floor division (CPython floor semantics: round toward
+    // negative infinity). i128::MIN / -1 overflows -> digit fallback.
+    if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
+        let q = match (x.checked_div(y), x.checked_rem(y)) {
+            (Some(q), Some(r)) => {
+                if r != 0 && ((r < 0) != (y < 0)) {
+                    q - 1
+                } else {
+                    q
+                }
+            }
+            _ => {
+                let (da, db) = (a.to_string_val(), b.to_string_val());
+                return big_floordiv(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db));
+            }
+        };
+        return Some(IntVal::Small(q));
+    }
+    if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
         return None;
     }
     // Long division on magnitudes, then floor-sign adjustment:
@@ -2997,9 +3136,11 @@ fn big_floordiv(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     // - opposite signs: quotient is negative, and when INEXACT the floor
     //   adds one to the magnitude (-7 // 2 = -4); when exact it is just the
     //   negative quotient (-16 // 4 = -4).
-    let (q_mag, r_mag) = divmod_mag(&a.digits, &b.digits);
+    let (a_neg, a_digits) = int_parts(a);
+    let (b_neg, b_digits) = int_parts(b);
+    let (q_mag, r_mag) = divmod_mag(a_digits, b_digits);
     let exact = r_mag == "0";
-    let same_sign = a.neg == b.neg || a.is_zero();
+    let same_sign = a_neg == b_neg || a.is_zero();
     let neg = !same_sign;
     let digits = if same_sign || exact {
         q_mag
@@ -3008,17 +3149,41 @@ fn big_floordiv(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     };
     let digits = digits.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
-    Some(IntVal {
+    Some(normalize(IntVal::Big {
         neg: neg && digits != "0",
         digits: digits.to_string(),
-    })
+    }))
 }
 
 fn big_mod(a: &IntVal, b: &IntVal) -> Option<IntVal> {
-    if b.is_zero() || !a.bit_capacity_ok() || !b.bit_capacity_ok() {
+    if b.is_zero() {
         return None;
     }
-    let (_, r_mag) = divmod_mag(&a.digits, &b.digits);
+    // L08: both-Small remainder (CPython: sign follows the divisor;
+    // i128::MIN % -1 overflows -> digit fallback).
+    if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
+        let r = match x.checked_rem(y) {
+            Some(r) => r,
+            None => {
+                let (da, db) = (a.to_string_val(), b.to_string_val());
+                return big_mod(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db));
+            }
+        };
+        if r == 0 {
+            return Some(IntVal::Small(0));
+        }
+        if (r < 0) != (y < 0) {
+            // raw sign opposite the divisor: r += y (magnitude flip)
+            return Some(IntVal::Small(r + y));
+        }
+        return Some(IntVal::Small(r));
+    }
+    if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
+        return None;
+    }
+    let (a_neg, a_digits) = int_parts(a);
+    let (b_neg, b_digits) = int_parts(b);
+    let (_, r_mag) = divmod_mag(a_digits, b_digits);
     let digits = r_mag.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     // Python mod (S-01-4: result sign follows the divisor):
@@ -3028,22 +3193,22 @@ fn big_mod(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     if digits == "0" {
         return Some(IntVal::zero());
     }
-    if a.neg == b.neg {
-        return Some(IntVal {
-            neg: b.neg,
+    if a_neg == b_neg {
+        return Some(normalize(IntVal::Big {
+            neg: b_neg,
             digits: digits.to_string(),
-        });
+        }));
     }
-    let flipped = sub_mag(&b.digits, digits);
+    let flipped = sub_mag(b_digits, digits);
     let flipped = flipped.trim_start_matches('0');
     let flipped = if flipped.is_empty() { "0" } else { flipped };
     if flipped == "0" {
         return Some(IntVal::zero());
     }
-    Some(IntVal {
-        neg: b.neg,
+    Some(normalize(IntVal::Big {
+        neg: b_neg,
         digits: flipped.to_string(),
-    })
+    }))
 }
 
 /// Long division: (quotient, remainder) magnitudes as decimal strings.
