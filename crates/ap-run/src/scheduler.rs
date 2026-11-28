@@ -442,6 +442,20 @@ fn temp_cap_default(p: usize) -> usize {
         .unwrap_or_else(|| p.saturating_mul(4).max(32))
 }
 
+/// M40-migrated (memperf M1): scheduler worker threads used to reserve an
+/// UNCAPPED 64MiB each (pool workers + compensation temps, count scales with
+/// available_parallelism) — that is the old per-Python-thread F1 leak class
+/// moved onto the pool. 8MiB matches the generator fiber default
+/// (gen_stack_size; debug-build pluggy chains SIGBUS below 4MiB, so 8 is the
+/// floor of record). APX_WORKER_STACK_MB overrides (integer MB, floor 4).
+fn worker_stack_bytes() -> usize {
+    let mb = std::env::var("APX_WORKER_STACK_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
+    mb.max(4) << 20
+}
+
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let p = std::env::var("APX_GOMAXPROCS")
@@ -462,10 +476,11 @@ fn pool() -> &'static Pool {
             }
         }
         let queues: Vec<RunQueue> = (0..workers).map(|_| RunQueue::new()).collect();
+        let stack = worker_stack_bytes();
         for idx in 0..workers {
             std::thread::Builder::new()
                 .name(format!("ap-worker-{idx}"))
-                .stack_size(64 << 20)
+                .stack_size(stack)
                 .spawn(move || worker_main(idx, false))
                 .expect("scheduler worker spawn");
         }
@@ -766,7 +781,7 @@ impl ParkGuard {
                     let q = i % p;
                     let spawned = std::thread::Builder::new()
                         .name(format!("ap-temp-{i}"))
-                        .stack_size(64 << 20)
+                        .stack_size(worker_stack_bytes())
                         .spawn(move || worker_main(q, true));
                     if spawned.is_err() {
                         break;

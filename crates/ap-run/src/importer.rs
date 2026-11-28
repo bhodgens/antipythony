@@ -36,9 +36,15 @@ use crate::{builtins, builtins_modules, Flow};
 type EResult = Result<Value, Flow>;
 
 // T1 probe: temporary import-path tracing (set AP_IMPORT_TRACE=1).
-pub(crate) fn ap_trace(msg: impl std::fmt::Display) {
-    if std::env::var_os("AP_IMPORT_TRACE").is_some() {
-        eprintln!("[ap-import] {msg}");
+// L02 (memperf M1): the call sites used to eagerly `format!()` a fresh
+// String on every import-path probe BEFORE the env gate. The message is now
+// a lazy closure, and the gate is the debug_flags AtomicU64 bitset (M20
+// fix 2b8f41c — one Relaxed atomic load, the env was already snapshotted at
+// startup by rss_guard::start / run_module), so a disabled trace costs no
+// allocation at all.
+pub(crate) fn ap_trace(msg: impl FnOnce() -> String) {
+    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ImportTrace) {
+        eprintln!("[ap-import] {}", msg());
     }
 }
 
@@ -174,18 +180,29 @@ pub fn site_packages_for_script(script_dir: &str) -> Option<String> {
 
 /// The vendored_stdlib/ dir at the repo root (resolved relative to this
 /// crate's manifest; also overridable via ANTIPTYHONY_STDLIB for installs).
+///
+/// M13 (memperf M1): this used to canonicalize on EVERY call — and it is
+/// called on every finder miss (embedded_store_active) plus each bootstrap.
+/// The inputs are process-stable (the env override and the build-time path
+/// never change mid-run), so the resolution is memoized in a OnceLock.
 pub fn vendored_stdlib_dir() -> Option<String> {
-    if let Ok(v) = std::env::var("ANTIPTYHONY_STDLIB") {
-        if std::path::Path::new(&v).is_dir() {
-            return Some(v);
-        }
-    }
-    // CARGO_MANIFEST_DIR points at crates/ap-run; the vendored tree sits at
-    // the workspace root. Static binaries keep the build-machine path — v0
-    // accepts this (Plan 04 wheel/packaging replaces the discovery).
-    let cand = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib");
-    let p = std::path::Path::new(cand).canonicalize().ok()?;
-    p.to_str().map(|s| s.to_string())
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Ok(v) = std::env::var("ANTIPTYHONY_STDLIB") {
+                if std::path::Path::new(&v).is_dir() {
+                    return Some(v);
+                }
+            }
+            // CARGO_MANIFEST_DIR points at crates/ap-run; the vendored tree
+            // sits at the workspace root. Static binaries keep the
+            // build-machine path — v0 accepts this (Plan 04 wheel/packaging
+            // replaces the discovery).
+            let cand = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib");
+            let p = std::path::Path::new(cand).canonicalize().ok()?;
+            p.to_str().map(|s| s.to_string())
+        })
+        .clone()
 }
 
 /// Read access for the sys module surface (`sys.path` list value). The FIRST
@@ -390,7 +407,14 @@ fn py_name_repr(s: &str) -> String {
 /// present (repo runs) this is FALSE and every lookup is byte-for-byte the
 /// pre-leaf disk path.
 fn embedded_store_active() -> bool {
-    match vendored_stdlib_dir() {
+    // M13 (memperf M1): this runs on every finder miss. Its only inputs are
+    // the (now OnceLock-cached) vendored dir resolution and one is_file stat
+    // — all process-stable — so the verdict is memoized after the first
+    // probe. ANTIPTYHONY_STDLIB is read only at that first probe (same
+    // startup-snapshot contract as the debug flags; nothing in a run
+    // rewrites it through os.putenv mid-import).
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| match vendored_stdlib_dir() {
         // The discovered dir must be the build-time tree AND actually hold
         // a known face (a stale checkout missing the file would silently
         // shadow the store — the store is the more complete source).
@@ -403,7 +427,7 @@ fn embedded_store_active() -> bool {
             true
         }
         None => true,
-    }
+    })
 }
 
 /// The embedded arm of find_on_path: resolve `name` through the generated
@@ -823,7 +847,7 @@ fn run_loaded(
 /// TOP package for dotted names — the caller binds per CPython rules).
 /// `interp` is needed for registry extension + builtins dispatch.
 pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_module({name})"));
+    ap_trace(|| format!("import_module({name})"));
     builtins_modules::set_current_interp(interp);
     // T2 (pytest PytestPluginManager.__init__: nested `from _pytest.assertion
     // import ...` between the class entry and its zero-arg super()): a module
@@ -832,16 +856,22 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
     // emptied the CALLER's staged __init__ context. Snapshot and restore the
     // stack around the whole import so the enclosing method's context survives
     // anything the imported module does.
-    let saved_super: Vec<(std::sync::Arc<ap_obj::classes::TypeRef>, Value, bool)> = interp
+    //
+    // M16 (memperf M1): the guard used to DEEP-CLONE every stack entry (an
+    // Arc<TypeObject> + Value clone per open frame) BEFORE the sys.modules
+    // fast path — the hottest import route. Drop only needs the LENGTH: the
+    // stack is append/pop-only (push in call_function, pop on return), so an
+    // imbalance is detectable by count alone, and the restore is a truncate
+    // back to the recorded depth (the entries below it are the caller's own,
+    // still live and unmutated — nothing writes through the stack).
+    let saved_super_len = interp
         .super_stack
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .cloned()
-        .collect();
+        .len();
     let _super_guard = SuperStackGuard {
         interp: std::sync::Arc::downgrade(interp),
-        saved: saved_super,
+        saved: saved_super_len,
     };
     // 02.03b-fix: seed the bootstrap builtins ONCE — importlib/_bootstrap's
     // _setup skips _builtin_from_name for names already in sys.modules
@@ -886,26 +916,25 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
 
 /// T2: RAII restore of the zero-arg-super stack across a module import (the
 /// imported body may imbalanced-pop the caller's staged method context).
+/// M16: length-only snapshot + truncate-restore (see the snapshot site for
+/// the append/pop-only invariant this relies on).
 struct SuperStackGuard {
     interp: std::sync::Weak<Interpreter>,
-    saved: Vec<(std::sync::Arc<ap_obj::classes::TypeRef>, Value, bool)>,
+    saved: usize,
 }
 impl Drop for SuperStackGuard {
     fn drop(&mut self) {
         if let Some(rc) = self.interp.upgrade() {
             let mut st = rc.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-            if st.len() != self.saved.len() {
-                st.clear();
-                for entry in self.saved.drain(..) {
-                    st.push(entry);
-                }
+            if st.len() != self.saved {
+                st.truncate(self.saved);
             }
         }
     }
 }
 
 pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_module_inner({name})"));
+    ap_trace(|| format!("import_module_inner({name})"));
     // 1. sys.modules cache.
     if let Some(m) = sys_modules_get(name) {
         link_parent_attr(name, &m);
@@ -1057,12 +1086,12 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
     if name.contains('.') && !builtins_modules::is_native_module(name) {
         match import_file_module(interp, name) {
             Ok(m) => {
-                ap_trace(format!("dotted {name}: file finder OK"));
+                ap_trace(|| format!("dotted {name}: file finder OK"));
                 sys_modules_insert(name, &m);
                 return Ok(m);
             }
             Err(f) => {
-                ap_trace(format!("dotted {name}: file finder FAILED (flow raised)"));
+                ap_trace(|| format!("dotted {name}: file finder FAILED (flow raised)"));
                 return Err(f);
             }
         }
@@ -1174,7 +1203,7 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
 }
 
 pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_file_module({name})"));
+    ap_trace(|| format!("import_file_module({name})"));
     // --- robustness-ci leaf 02.02: module-name path-segment guard ----------
     // (review finding #16). No unsafe segment ('', '.', '..', or one
     // containing '/' or '\') may reach a sys.path join in find_on_path /
@@ -1378,7 +1407,7 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
         };
         exec_found(interp, &full, &found)?;
         let m = sys_modules_get(&full).expect("exec_found inserted");
-        ap_trace(format!("walk: exec {full} OK"));
+        ap_trace(|| format!("walk: exec {full} OK"));
         // CPython: the submodule becomes an attribute of the parent package
         // (import a.b makes a.b reachable as a.b after `import a.b`).
         if let (Some((parent_name, child_name)), Value::Obj(_po)) = (full.rsplit_once('.'), &m) {
@@ -1832,9 +1861,7 @@ pub fn resolve_relative_base(
     level: usize,
     module: &str,
 ) -> Result<String, Flow> {
-    ap_trace(format!(
-        "resolve_relative_base(level={level}, module={module})"
-    ));
+    ap_trace(|| format!("resolve_relative_base(level={level}, module={module})"));
     builtins_modules::set_current_interp(interp);
     // The __package__ of the frame's module: read the module global the
     // frame chain lives in (module frames keep globals = module ns).
