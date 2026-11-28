@@ -642,6 +642,14 @@ pub fn resume_live(
                 if let Some(f) = crate::interp::take_pending_generator_error() {
                     return Err(f);
                 }
+                // L10 (memperf M3): the take drained the DEFAULT slot or ANY
+                // map entry. When it found nothing, any entry still keyed to
+                // THIS fiber (staged earlier, e.g. an unraisable-hook error
+                // mid-body that no resumer ever picked up) would survive
+                // retirement forever — the Flow payload + map slot leak per
+                // fiber. Sweep this fiber's slot on retire: the fiber is
+                // retired; nothing reads its slot afterwards.
+                crate::interp::remove_pending_generator_error_for(id);
                 Ok(None)
             }
         };

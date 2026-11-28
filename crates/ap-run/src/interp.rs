@@ -10705,6 +10705,23 @@ fn current_fiber_id_for_pending() -> u64 {
     crate::generators::current_running_fiber_id()
 }
 
+/// L10 (memperf M3): remove-on-retire — drop the fiber's staged pending
+/// error when its fiber retires WITHOUT the resumer taking it (abandoned
+/// generator dropped mid-body with an un-raised staged error; gen_close /
+/// exhaustion-retire paths that never call take_pending_generator_error).
+/// The old shape left the entry in the thread-local map forever: the Flow
+/// (exception payload, args Vec, tb chain) plus the map slot leak per
+/// fiber. Called from the G8 exhaustion-retire arm and the close/retire
+/// paths in generators.rs. Absent-key remove = no-op (map stays flat).
+pub(crate) fn remove_pending_generator_error_for(fiber_id: u64) {
+    if fiber_id == 0 {
+        return;
+    }
+    PENDING_GEN_ERROR.with(|p| {
+        p.borrow_mut().remove(&fiber_id);
+    });
+}
+
 pub(crate) fn take_pending_generator_error() -> Option<Flow> {
     // Legacy entry point: take the DEFAULT slot (pre-start staging from
     // resume_live, whose target fiber is not on the CURRENT stack).
@@ -11114,10 +11131,21 @@ pub(crate) fn gen_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> 
         .take();
     let r = crate::generators::resume_live(interp, id, crate::generators::GenInput::Close);
     match r {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // L10 (memperf M3): a close-driven unwind may stage the body's
+            // exit as a pending error that close() consumes as "done". A
+            // staged entry keyed to THIS fiber that the take-arm above never
+            // drained would otherwise survive retirement forever (the Flow
+            // payload + map slot leak per fiber). Sweep this fiber's slot:
+            // the fiber is retired; nothing reads its slot afterwards.
+            crate::interp::remove_pending_generator_error_for(id);
+            Ok(())
+        }
         Err(Flow::Raise(e)) => {
             // GeneratorExit (clean unwinding: close() returns None) and
-            // StopIteration (exhausted body) both complete the close.
+            // StopIteration (exhausted body) both complete the close. These
+            // paths CONSUMED the staged error (it IS the surfaced Flow), so
+            // the fiber's slot is already drained by the resumer's take.
             if e.class == "GeneratorExit" || e.class == "StopIteration" {
                 Ok(())
             } else {

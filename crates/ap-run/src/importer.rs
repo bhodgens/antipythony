@@ -257,20 +257,6 @@ pub(crate) fn sys_path_entries() -> Vec<String> {
     rs::with_active(rs::SYS_PATH_T_acc(), |p| p.clone())
 }
 
-/// `sys.modules` dict snapshot (fresh dict each read — v0).
-pub fn sys_modules_value() -> Value {
-    let d = PyDict::new();
-    {
-        use crate::runtime_state as rs;
-        rs::with_active(rs::SYS_MODULES_T_acc(), |m| {
-            for (k, v) in m.iter() {
-                let _ = d.set(s(k.clone()), v.clone());
-            }
-        });
-    }
-    Value::Dict(d)
-}
-
 /// Test seam: clear the cache (one Interpreter per process normally).
 /// The live sys.path view is dropped too: the next sys_path_value() rebuilds
 /// it from SYS_PATH (bootstrap_sys_path), mirroring the fresh-process runs
