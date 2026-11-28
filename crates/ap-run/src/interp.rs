@@ -276,10 +276,44 @@ pub fn run_module(
 /// Source echo for a traceback frame: the frame's OWN file when it differs
 /// from the driver script (library frames), else the in-memory source.
 /// Cached per (file) via a thread-local to avoid re-reading big stdlib files.
+///
+/// M07 (memperf M1): the cache used to be an uncapped HashMap<String,
+/// Option<String>> holding one full String per touched file forever, and it
+/// CLONED the whole cached String on every hit (per traceback frame). Now:
+/// values are `Rc<str>` (cheap refcount clone, no per-frame allocation) and
+/// the map is FIFO-capped at FILE_SRC_CAP files (a traceback echo only ever
+/// needs recently-touched files; eviction drops the OLDEST insertion —
+/// plain HashMap iteration order is unspecified, so a VecDeque ring tracks
+/// insertion order for the cap).
 fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option<String> {
+    const FILE_SRC_CAP: usize = 64;
     thread_local! {
-        static FILE_SRC: std::cell::RefCell<HashMap<String, Option<String>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static FILE_SRC: std::cell::RefCell<SourceCache> =
+            std::cell::RefCell::new(SourceCache::default());
+    }
+    struct SourceCache {
+        map: HashMap<std::rc::Rc<str>, Option<std::rc::Rc<str>>>,
+        order: std::collections::VecDeque<std::rc::Rc<str>>,
+    }
+    impl Default for SourceCache {
+        fn default() -> Self {
+            SourceCache {
+                map: HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            }
+        }
+    }
+    impl SourceCache {
+        fn insert(&mut self, file: std::rc::Rc<str>, content: Option<std::rc::Rc<str>>) {
+            if self.map.insert(file.clone(), content).is_none() {
+                self.order.push_back(file);
+                while self.order.len() > FILE_SRC_CAP {
+                    if let Some(evict) = self.order.pop_front() {
+                        self.map.remove(&evict);
+                    }
+                }
+            }
+        }
     }
     if file == interp.script_path {
         return interp
@@ -288,12 +322,15 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
             .nth(line.saturating_sub(1))
             .map(|s| s.to_string());
     }
-    let content = FILE_SRC.with(|c| {
-        if let Some(hit) = c.borrow().get(file) {
+    let content: Option<std::rc::Rc<str>> = FILE_SRC.with(|c| {
+        if let Some(hit) = c.borrow().map.get(file) {
             return hit.clone();
         }
-        let loaded = std::fs::read_to_string(file).ok();
-        c.borrow_mut().insert(file.to_string(), loaded.clone());
+        let loaded = std::fs::read_to_string(file)
+            .ok()
+            .map(|s| -> std::rc::Rc<str> { std::rc::Rc::from(s.as_str()) });
+        c.borrow_mut()
+            .insert(std::rc::Rc::from(file), loaded.clone());
         loaded
     });
     content
@@ -1374,19 +1411,26 @@ fn exec_stmt(
                 let (af, _owner) = crate::classes::special_lookup(interp, &iterable, "__aiter__")
                     .expect("guarded above");
                 let it = call_value(interp, frame, &af, std::slice::from_ref(&iterable), &[])?;
+                // L09 (memperf wave M2): hoist the __anext__ binding out of
+                // the per-step loop — special_lookup walked the MRO on EVERY
+                // step; the iterator's __anext__ is fixed once at iteration
+                // start (CPython binds it via the type slot once too). The
+                // miss case (no __anext__) still raises the exact old
+                // TypeError text, once, at the same point (loop start).
+                let (anext, _anext_owner) =
+                    crate::classes::special_lookup(interp, &it, "__anext__").ok_or_else(|| {
+                        raise(
+                            "TypeError",
+                            format!(
+                                "'{}' object is not an async iterator",
+                                crate::classes::display_type_name(&it)
+                            ),
+                        )
+                    })?;
                 let mut broke = false;
                 loop {
-                    let (nf, _no) = crate::classes::special_lookup(interp, &it, "__anext__")
-                        .ok_or_else(|| {
-                            raise(
-                                "TypeError",
-                                format!(
-                                    "'{}' object is not an async iterator",
-                                    crate::classes::display_type_name(&it)
-                                ),
-                            )
-                        })?;
-                    let awaitable = call_value(interp, frame, &nf, std::slice::from_ref(&it), &[])?;
+                    let awaitable =
+                        call_value(interp, frame, &anext, std::slice::from_ref(&it), &[])?;
                     let next = match eval_await(interp, awaitable) {
                         Ok(v) => v,
                         Err(Flow::Raise(e)) if e.class == "StopAsyncIteration" => break,
@@ -5053,24 +5097,41 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
         }
         // T1-d: dict view objects (dict_keys/values/items) answer `in`
         // against their payload (sysconfig._extend_dict: key in keys()).
+        // L05 (memperf wave M2): the live <dict> back-pointer is the state —
+        // read it SEQUENTIALLY (the old chained or_else re-locked view.attrs
+        // inside the same statement while the first MutexGuard temporary was
+        // still alive — a guaranteed self-deadlock once views stopped
+        // carrying <payload>; membership now matches CPython's dynamic view).
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
                 && matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items") =>
         {
-            let items: Vec<Value> = o
+            let live = o
                 .attrs
-                .lock().unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<items>")))
-                .or_else(|| {
-                    o.attrs
-                        .lock().unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("<payload>")))
-                })
-                .map(|pv| match pv {
-                    Value::List(l) => l.items().to_vec(),
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<dict>")));
+            let items: Vec<Value> = if let Some(Value::Dict(d)) = live {
+                match o.name.as_str() {
+                    "dict_keys" => d.keys(),
+                    "dict_values" => d.items().into_iter().map(|(_, v)| v).collect(),
+                    _ => d
+                        .items()
+                        .into_iter()
+                        .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
+                        .collect(),
+                }
+            } else {
+                let payload = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<payload>")));
+                match payload {
+                    Some(Value::List(l)) => l.items().to_vec(),
                     _ => Vec::new(),
-                })
-                .unwrap_or_default();
+                }
+            };
             for item in &items {
                 if eval_compare(a, CmpOp::Eq, item)? {
                     return Ok(true);
@@ -10890,6 +10951,8 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         let reg2 = reg.clone();
         let eager2 = eager_iter;
         let interp2 = interp.clone();
+        // RESID-fiber: the genexp fiber's stack mmap can fail under memory
+        // exhaustion — surface the mapped MemoryError instead of panicking.
         let fiber = crate::generators::make_fiber_raw(id, move |_fiber_id| {
             // The genexp body runs against the DEFINING frame itself — the
             // v0 semantics (run_gen_body passed the defining frame) that the
@@ -10910,7 +10973,10 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
                 eager2,
                 true,
             )
-        });
+        })?;
+        // The GenExpr was removed from the table to build the fiber; on the
+        // alloc-error path above it is already gone (nothing re-inserts) —
+        // the error propagates as a fresh MemoryError at the resume site.
         interp
             .generators
             .lock()
@@ -10941,6 +11007,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
     else {
         return Ok(());
     };
+    // RESID-fiber: same exhaustion mapping for def-generator fibers.
     let fiber = crate::generators::make_fiber(
         interp.clone(),
         entry.clone(),
@@ -10948,7 +11015,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         args.clone(),
         kwargs.clone(),
         id,
-    );
+    )?;
     interp
         .generators
         .lock()
