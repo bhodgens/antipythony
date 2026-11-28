@@ -838,16 +838,22 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
     // emptied the CALLER's staged __init__ context. Snapshot and restore the
     // stack around the whole import so the enclosing method's context survives
     // anything the imported module does.
-    let saved_super: Vec<(std::sync::Arc<ap_obj::classes::TypeRef>, Value, bool)> = interp
+    //
+    // M16 (memperf M1): the guard used to DEEP-CLONE every stack entry (an
+    // Arc<TypeObject> + Value clone per open frame) BEFORE the sys.modules
+    // fast path — the hottest import route. Drop only needs the LENGTH: the
+    // stack is append/pop-only (push in call_function, pop on return), so an
+    // imbalance is detectable by count alone, and the restore is a truncate
+    // back to the recorded depth (the entries below it are the caller's own,
+    // still live and unmutated — nothing writes through the stack).
+    let saved_super_len = interp
         .super_stack
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .cloned()
-        .collect();
+        .len();
     let _super_guard = SuperStackGuard {
         interp: std::sync::Arc::downgrade(interp),
-        saved: saved_super,
+        saved: saved_super_len,
     };
     // 02.03b-fix: seed the bootstrap builtins ONCE — importlib/_bootstrap's
     // _setup skips _builtin_from_name for names already in sys.modules
@@ -892,26 +898,25 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
 
 /// T2: RAII restore of the zero-arg-super stack across a module import (the
 /// imported body may imbalanced-pop the caller's staged method context).
+/// M16: length-only snapshot + truncate-restore (see the snapshot site for
+/// the append/pop-only invariant this relies on).
 struct SuperStackGuard {
     interp: std::sync::Weak<Interpreter>,
-    saved: Vec<(std::sync::Arc<ap_obj::classes::TypeRef>, Value, bool)>,
+    saved: usize,
 }
 impl Drop for SuperStackGuard {
     fn drop(&mut self) {
         if let Some(rc) = self.interp.upgrade() {
             let mut st = rc.super_stack.lock().unwrap_or_else(|p| p.into_inner());
-            if st.len() != self.saved.len() {
-                st.clear();
-                for entry in self.saved.drain(..) {
-                    st.push(entry);
-                }
+            if st.len() != self.saved {
+                st.truncate(self.saved);
             }
         }
     }
 }
 
 pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_module_inner({name})"));
+    ap_trace(|| format!("import_module_inner({name})"));
     // 1. sys.modules cache.
     if let Some(m) = sys_modules_get(name) {
         link_parent_attr(name, &m);
