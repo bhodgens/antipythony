@@ -383,14 +383,42 @@ pub fn to_list(it: &Gc<PyIterator>) -> Result<Gc<PyList>, Flow> {
 }
 
 /// Length of a sized iterable for len(range(n)) etc.
-pub fn range_len(start: i64, stop: i64, step: i64) -> i64 {
+///
+/// CPython semantics (Objects/rangeobject.c `range_length`): when the
+/// (stop - start) span does not fit in a C ssize_t the length saturates —
+/// `len(range(...))` raises `OverflowError: Python int too large to convert
+/// to C ssize_t` rather than wrapping. The caller (builtins len) turns the
+/// `None` into that OverflowError.
+///
+/// Returns `None` for the two CPython overflow shapes:
+///   * the span `|stop - start|` exceeds `i64` (e.g. `range(0, 2**63, 2**62)`
+///     — the naive `(stop - start)` add overflows in release / panics in
+///     debug, which was defect A1), and
+///   * the computed length itself exceeds `i64` (e.g.
+///     `range(2**63, 0, -1)`).
+pub fn range_len(start: i64, stop: i64, step: i64) -> Option<i64> {
     if step == 0 {
-        return 0;
+        return Some(0);
     }
-    if step > 0 {
-        ((stop - start).max(0) + step - 1) / step
+    let step_abs = match step.checked_abs() {
+        Some(v) => v,
+        // step == i64::MIN: |step| does not fit; the count is astronomically
+        // large (or zero) either way -> CPython reports OverflowError.
+        None => return None,
+    };
+    let span = if step > 0 {
+        (stop as i128) - (start as i128)
     } else {
-        ((start - stop).max(0) + (-step) - 1) / (-step)
+        (start as i128) - (stop as i128)
+    };
+    let span = span.max(0);
+    // ceil(span / |step|) computed in i128 so the intermediate +|step|-1 and
+    // the division cannot overflow.
+    let len = (span + step_abs as i128 - 1) / step_abs as i128;
+    if len > i64::MAX as i128 {
+        None
+    } else {
+        Some(len as i64)
     }
 }
 

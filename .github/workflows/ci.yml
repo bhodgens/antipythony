@@ -143,6 +143,13 @@ jobs:
       - name: install uv (packaging_differential native-wheel gate shells out to uv; its absence fails the C-10 diagnostic test)
         uses: astral-sh/setup-uv@v5
       - name: cargo test
+        # H2 (gate/test-integrity): the re_fuzz PR lane mapped EVERY divergence
+        # to Ok because AP_FUZZ_STRICT was never set here, so the workspace
+        # fuzz step could never go red on a real engine divergence. The strict
+        # lane is now the default for the PR run (nightly-fuzz.yml still runs
+        # an explicit informational pass alongside it).
+        env:
+          AP_FUZZ_STRICT: "1"
         run: cargo test --workspace
       - name: cargo doc -D warnings (robustness-ci 05.03)
         # Broken intra-doc links + missing_docs where opted in

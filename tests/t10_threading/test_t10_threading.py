@@ -104,7 +104,12 @@ AP_CONFORM = os.environ.get(
 )
 APX_IMPL = os.environ.get("APX_IMPL", "")  # e.g. "target/debug/antipythony run"
 
-XFAIL_REASON = "awaits 02.07 native threading (antipythony impl side)"
+# J7 (test-integrity): 02.07 native threading has LANDED (AGENTS.md 02.07
+# block; 7/8 spot params already flipped green). The old "awaits 02.07"
+# reason was stale. The marker stays only on the genuinely-failing spots
+# (STILL_XFAIL_T10_SPOTS / T109 G-1 gap) but the reason names the real
+# remaining blocker instead of a shipped phase.
+XFAIL_REASON = "02.07 landed; remaining: T109 G-1 reference-install path gap (see T-10 doc)"
 
 CORES = os.cpu_count() or 1
 

@@ -409,10 +409,13 @@ path, 1 MiB 2.63 s → ~1 ms). Perf numbers never traded semantics:
 every optimized surface is gated byte-exact vs CPython 3.14 (diff_b64
 2132/0, diff_hex 1976/0, ap-conform values 50/50 + stdlib 48/48).
 
-**Still open** (FILED, verified reproducing, top of the fix-leaf
-queue): the loop default-argument capture miscompile, the binascii
-exception-path reference leak, `int.from_bytes(list)` >255-element
-masking, and format-spec zero-fill beyond u128.
+**Re-verified 2026-11-28** (probe on release binary @1bee323):
+`int.from_bytes(list)` masking FIXED (004bf0d), format-spec zero-fill
+FIXED (e4f5577), binascii exception-path leak FIXED (peak RSS plateaus
+8.24MB from 200k to 1M raises). The default-argument capture bug split
+into two LIVE defects, filed as issue #35 (non-literal defaults bind
+late; mutable defaults re-minted per call); lambda-in-comprehension
+closure = issue #34 (bughunt A9).
 
 Per-leaf detail: `plans/primitive-perf/00-harness/baseline-notes.md`,
 `plans/primitive-perf/01-encode-simd/01-base64-report.md`,

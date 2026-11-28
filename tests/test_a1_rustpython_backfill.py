@@ -78,10 +78,14 @@ def _find_bin(name):
     which = shutil.which(name)
     if which:
         return which, [which]
-    for cfg in ("debug", "release"):
-        p = REPO_ROOT / "target" / cfg / name
-        if p.is_file():
-            return str(p), [str(p)]
+    # J2: .cargo/config.toml redirects builds to target-0304c, so the plain
+    # target/{debug,release} lookup missed the real binary on this host. Try
+    # the redirect dir first, then the standard layout.
+    for base in (REPO_ROOT / "target-0304c", REPO_ROOT / "target"):
+        for cfg in ("debug", "release"):
+            p = base / cfg / name
+            if p.is_file():
+                return str(p), [str(p)]
     return None, None
 
 
@@ -671,9 +675,15 @@ def test_impl_matches_reference_bytes(tmp_path, name):
     if AP_RUN_EVAL is None:
         pytest.skip("ap-run-eval bin missing (set AP_RUN_EVAL to override)")
     script = _write_probe(tmp_path, name)
-    proc = subprocess.run([*AP_RUN_EVAL_CMD, str(script)],
-                          capture_output=True, env=_scrubbed_env(),
-                          timeout=120)
+    try:
+        proc = subprocess.run([*AP_RUN_EVAL_CMD, str(script)],
+                              capture_output=True, env=_scrubbed_env(),
+                              timeout=120)
+    except subprocess.TimeoutExpired:
+        # J3: a timeout used to be swallowed by the non-strict xfail wrapper
+        # (any exception -> xfail), hiding a hang as "expected failure". A
+        # hang is a real failure, not an expected one — fail the test.
+        pytest.fail(f"{name}: ap-run-eval timed out after 120s (hang, not an xfail)")
     assert proc.stdout == EXPECTED[name].encode(), (
         f"{name}: impl stdout != pin\n got: {proc.stdout!r}\n pin: {EXPECTED[name].encode()!r}\n"
         f"stderr: {proc.stderr.decode(errors='replace')[-500:]}"

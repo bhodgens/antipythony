@@ -2881,6 +2881,60 @@ fn parse_unicode_err_positions(msg: &str) -> (i64, i64) {
     (0, 1)
 }
 
+/// B7: materialize a UnicodeDecodeError/UnicodeEncodeError instance with
+/// CPython's .encoding/.object/.reason/.start/.end attributes. The message
+/// shape is "'{codec}' codec can't {encode|decode} ... in position N[:M]: {reason}".
+pub(crate) fn unicode_error_instance(class: &str, msg: &str) -> Option<Value> {
+    if class != "UnicodeDecodeError" && class != "UnicodeEncodeError" {
+        return None;
+    }
+    // Parse "'<codec>' codec can't <verb> ... in position <spec>: <reason>"
+    let first = msg.find('\'')?;
+    let second = msg[first + 1..].find('\'').map(|i| first + 1 + i)?;
+    let encoding = &msg[first + 1..second];
+    let rest = &msg[second + 1..];
+    let pos_kw = rest.find(" in position ")?;
+    let after = &rest[pos_kw + " in position ".len()..];
+    let colon = after.find(':')?;
+    let spec = &after[..colon];
+    let reason = after[colon + 1..].trim().to_string();
+    let (start, end) = if let Some(dash) = spec.find('-') {
+        let a: i64 = spec[..dash].trim().parse().ok()?;
+        let b: i64 = spec[dash + 1..].trim().parse().ok()?;
+        (a, b + 1)
+    } else {
+        let a: i64 = spec.trim().parse().ok()?;
+        (a, a + 1)
+    };
+    // The object bytes are not recoverable from the message; CPython always
+    // has them, but b"" is the best available approximation here.
+    let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, class);
+    {
+        let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = a.set(
+            Value::Str(PyString::new("encoding")),
+            Value::Str(PyString::new(encoding)),
+        );
+        let _ = a.set(
+            Value::Str(PyString::new("object")),
+            Value::Bytes(Gc::new(Vec::new())),
+        );
+        let _ = a.set(
+            Value::Str(PyString::new("reason")),
+            Value::Str(PyString::new(reason)),
+        );
+        let _ = a.set(
+            Value::Str(PyString::new("start")),
+            Value::Int(ap_obj::Int::from_i64(start)),
+        );
+        let _ = a.set(
+            Value::Str(PyString::new("end")),
+            Value::Int(ap_obj::Int::from_i64(end)),
+        );
+    }
+    Some(Value::Obj(o))
+}
+
 fn exception_instance(exc: &ExceptionValue) -> Value {
     // Real instance raised as-is: identity preserved at the handler (e007).
     if let Some(v) = &exc.instance {
@@ -2961,7 +3015,25 @@ fn exception_instance(exc: &ExceptionValue) -> Value {
             _ => String::new(),
         };
         let (s, e) = parse_unicode_err_positions(&text);
+        // B7: .encoding/.reason/.object attrs in addition to start/end.
+        // Collect first, then write once (no nested attrs lock).
+        let extra: Vec<(String, Value)> = match unicode_error_instance(&exc.class, &text) {
+            Some(Value::Obj(io)) => {
+                let ia = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                ["encoding", "object", "reason"]
+                    .iter()
+                    .filter_map(|k| {
+                        ia.get(&Value::Str(PyString::new(*k)))
+                            .map(|v| (k.to_string(), v))
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in extra {
+            let _ = a.set(Value::Str(PyString::new(k)), v);
+        }
         let _ = a.set(
             Value::Str(PyString::new("start")),
             Value::Int(ap_obj::Int::from_i64(s)),
@@ -3428,9 +3500,20 @@ fn unpack_into(
             let mid: Vec<Value> = items[before..items.len() - after].to_vec();
             if let Target::Starred(inner) = &parts[sp] {
                 // Starred stores the inner EXPR (lowering wraps it); turn it
-                // back into a Name target for the store.
+                // back into a Name target for the store. Route through
+                // store_name (not frame.store_local): a MODULE-scope starred
+                // target must write the module global, exactly like a plain
+                // `a = ...` (A8: `*a, b = [1,2,3]` then `a = 'new'` must
+                // print `new`, not the stale local). store_local fabricated a
+                // module-frame local that later global lookups never read.
                 if let Expr::Name(n) = &**inner {
-                    frame.store_local(n, Value::List(PyList::from_vec(mid)));
+                    store_name(
+                        interp,
+                        frame,
+                        n,
+                        Value::List(PyList::from_vec(mid)),
+                        reg,
+                    )?;
                 }
             }
             for (i, t) in parts[sp + 1..].iter().enumerate() {
@@ -4314,6 +4397,21 @@ pub(crate) fn eval_expr(
             // Fiber path: register the sub (generators keep their gen id;
             // plain iterables get an iterator-table id).
             let sub_id = register_iter(interp, &iterable)?;
+            // A5b/N1: a throw()/close() into the OUTER generator arrives here
+            // as Err(Flow::Raise) from the suspended `gen_yield` below. A
+            // GENERATOR sub-iterator must observe it at ITS suspension point
+            // (PEP-380: `yield from` delegates throw/close to the sub), so the
+            // sub's `except` runs. Forward the exception into the sub and let
+            // its outcome (a value -> relay, exhaustion -> StopIteration,
+            // another exception -> propagate) stand. Non-generator subs keep
+            // the legacy behavior (the exception propagates to the caller).
+            let sub_throw = |interp: &Arc<Interpreter>, ev: ExceptionValue| -> Result<Option<Value>, Flow> {
+                if sub_is_gen {
+                    gen_throw(interp, sub_id, ev)
+                } else {
+                    Err(Flow::Raise(ev))
+                }
+            };
             let result = loop {
                 let pulled = if sub_is_gen {
                     gen_pull(interp, sub_id)
@@ -4334,7 +4432,30 @@ pub(crate) fn eval_expr(
                         if let Some(cell) = line_cell {
                             frame_stack_push_pub(interp, cell);
                         }
-                        let sent = sent?;
+                        let sent = match sent {
+                            Ok(v) => v,
+                            Err(Flow::Raise(ev)) => {
+                                // throw()/close() into the outer while the sub
+                                // is suspended: delegate into the sub.
+                                match sub_throw(interp, ev)? {
+                                    Some(next_v) => {
+                                        let line_cell = frame_stack_pop_pub(interp);
+                                        let s2 = crate::generators::gen_yield(next_v);
+                                        if let Some(cell) = line_cell {
+                                            frame_stack_push_pub(interp, cell);
+                                        }
+                                        s2?
+                                    }
+                                    None => break interp
+                                        .si_value
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .take()
+                                        .unwrap_or(Value::None),
+                                }
+                            }
+                            Err(other) => return Err(other),
+                        };
                         if sub_is_gen && !matches!(sent, Value::None) {
                             // send(v) with v != None must reach the sub at
                             // its suspension point. The send ALSO advances
@@ -10769,7 +10890,7 @@ fn start_generator(
 /// becomes RuntimeError per PEP-479; a real thrown exception that fell out
 /// unhandled propagates to the caller).
 fn pump_outcome(
-    _interp: &Arc<Interpreter>,
+    interp: &Arc<Interpreter>,
     r: Result<Option<Value>, Flow>,
     throwing: Option<ExceptionValue>,
 ) -> Result<Option<Value>, Flow> {
@@ -10791,10 +10912,21 @@ fn pump_outcome(
                     true
                 };
                 if started {
-                    return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
-                        "StopIteration",
-                        "",
-                    )));
+                    // A7: `return 42` inside the except that absorbed the
+                    // throw parks 42 on interp.si_value (gen_fiber_body); the
+                    // throw() call must surface StopIteration(42), not an
+                    // empty StopIteration. Carry the parked value through.
+                    let value = interp
+                        .si_value
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                        .unwrap_or(Value::None);
+                    let mut se = crate::exc_hier::ExceptionValue::msg("StopIteration", "");
+                    if !matches!(value, Value::None) {
+                        se.args = vec![value];
+                    }
+                    return Err(Flow::Raise(se));
                 }
                 return Err(Flow::Raise(te));
             }
@@ -11043,7 +11175,13 @@ pub(crate) fn gen_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> 
         .take();
     let r = crate::generators::resume_live(interp, id, crate::generators::GenInput::Close);
     match r {
-        Ok(_) => Ok(()),
+        Ok(Some(_)) => {
+            // A7: the body caught GeneratorExit and YIELDED again — CPython
+            // raises RuntimeError('generator ignored GeneratorExit'); close()
+            // returning Ok silently was the divergence.
+            Err(raise("RuntimeError", "generator ignored GeneratorExit"))
+        }
+        Ok(None) => Ok(()),
         Err(Flow::Raise(e)) => {
             // GeneratorExit (clean unwinding: close() returns None) and
             // StopIteration (exhausted body) both complete the close.
@@ -11407,6 +11545,20 @@ enum CompKind {
     Dict,
 }
 
+impl CompKind {
+    /// The lowering's scope name for this comprehension kind (lowering.rs
+    /// open_scope: `<listcomp>` / `<setcomp>` / `<dictcomp>`). The runtime
+    /// comp frame's scope_path must match so nested lambdas/defs resolve
+    /// their free variables against the registry (A9).
+    fn scope_name(&self) -> &'static str {
+        match self {
+            CompKind::List => "<listcomp>",
+            CompKind::Set => "<setcomp>",
+            CompKind::Dict => "<dictcomp>",
+        }
+    }
+}
+
 fn run_comp(
     interp: &Arc<Interpreter>,
     frame: &Arc<Frame>,
@@ -11424,10 +11576,23 @@ fn run_comp(
     // (Arc bumps only, zero allocations per run, and reads see current
     // values — CPython comp scopes read enclosing locals live). Writes
     // still stay in the comp frame (comps don't leak bindings).
-    let comp_frame = Arc::new(Frame::new_child(frame));
+    let mut comp_frame = Frame::new_child(frame);
+    // A9: the lowering keys a comprehension scope as `<enclosing>.<locals>.
+    // <listcomp>` (lowering.rs open_scope), but Frame::new_child inherits the
+    // ENCLOSING scope_path verbatim — so a lambda created inside the comp
+    // looked up `f.<locals>.<listcomp>.<lambda>` against the registry and
+    // missed, dropping its free-variable wiring (`[(lambda: x)() for x in
+    // range(3)]` -> NameError on `x`). Re-key the comp frame's scope_path to
+    // the lowering's convention so nested lambdas/defs resolve their frees.
+    if frame.is_module || frame.scope_path.is_empty() {
+        comp_frame.scope_path = kind.scope_name().to_string();
+    } else {
+        comp_frame.scope_path = format!("{}.<locals>.{}", frame.scope_path, kind.scope_name());
+    }
     let mut list_out = Vec::new();
     let set_out = ap_obj::PySet::new();
     let dict_out = PyDict::new();
+    let comp_frame = Arc::new(comp_frame);
     run_comp_clauses(
         interp,
         &comp_frame,

@@ -419,6 +419,15 @@ impl Frame {
                 }
             }
         }
+        // F9: a `del x` in a FUNCTION scope where `x` is a static local must
+        // NOT fall through to the module global — CPython raises NameError
+        // (the local is unbound). Only module/class scopes fall through to
+        // globals; a function scope that misses its locals has no global
+        // fallback for del (`x=1; def f(): x=2; del x; print(x)` must be
+        // UnboundLocalError, not a silent global delete).
+        if !self.is_module && self.class_ns.is_none() {
+            return false;
+        }
         if let Some(cns) = &self.class_ns {
             if cns.pop(&Value::Str(ap_obj::PyString::new(name))).is_some() {
                 return true;

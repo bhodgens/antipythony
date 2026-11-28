@@ -4061,14 +4061,8 @@ fn gen_emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx, gen: &GenCtx) {
             f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
         }
         Expr::LitBigInt(digits) => {
-            let v: i128 = digits.parse().unwrap_or(0);
-            let wrapped = if v > i64::MAX as i128 || v < i64::MIN as i128 {
-                (v & 0xFFFF_FFFF_FFFF_FFFF) as i64
-            } else {
-                v as i64
-            };
-            f.instruction(&Instruction::I64Const(wrapped));
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            // D2 FIX: emit a real $bigint (was: truncate to low 64 bits).
+            emit_bigint_literal(f, digits);
         }
         Expr::LitNone => {
             f.instruction(&Instruction::GlobalGet(G_NONE));
@@ -6329,6 +6323,12 @@ fn emit_try_handlers(
         }
         f.instruction(&Instruction::If(BlockType::Empty));
         ctx.depth += 1;
+        // D5 FIX: a bare `raise` reads G_ACTIVE_EXC; outside a generator that
+        // global is null (only the generator handler paths set it), so the
+        // raise trapped. Bind the caught exception into active_exc here so a
+        // bare re-raise inside any except body works.
+        f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
+        f.instruction(&Instruction::GlobalSet(ctx.fg.active_exc));
         if let Some(n) = &h.name {
             f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
             emit_name_store(f, n.as_str(), ctx);
@@ -6341,10 +6341,25 @@ fn emit_try_handlers(
         ctx.depth -= 1;
         f.instruction(&Instruction::End);
     }
+    // D11 FIX: the unmatched-exception path rethrows WITHOUT running the
+    // finally body (the old code only ran finalbody on the normal/handled
+    // path after $out). Emit finalbody here so `try: raise ... finally: ...`
+    // runs the finally on the exception path too, then rethrow. Guard with a
+    // Block so the handled path (which Br'd to $out and runs finalbody there)
+    // skips this copy — finalbody runs exactly once on every path.
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    ctx.depth += 1;
+    if !ts.finalbody.is_empty() {
+        for s in &ts.finalbody {
+            emit_stmt(f, s, ctx);
+        }
+    }
     // no handler matched: rethrow
     f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
     f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
     f.instruction(&Instruction::Throw(TAG_PYEXC));
+    ctx.depth -= 1;
+    f.instruction(&Instruction::End); // guard block
     ctx.depth -= 1;
     f.instruction(&Instruction::End); // $out
 }
@@ -6455,6 +6470,47 @@ fn emit_name_load(f: &mut Function, name: &str, ctx: &mut EmitCtx) {
     }
 }
 
+/// Emit a $pyobj for an integer literal that may exceed i64. D2 FIX: the old
+/// code truncated >i64 literals to their low 64 bits (2**64 -> 0). Build a
+/// real $bigint from the decimal digits' magnitude (u128, exact for the
+/// corpus's big literals) with the correct sign, then wrap in $int kind=1.
+/// Uses ArrayNewFixed (no scratch local): limbs are the u32 LE words of the
+/// magnitude, most-significant last; big_norm-style trailing-zero trim is not
+/// needed for a literal (the top limb is non-zero by construction).
+fn emit_bigint_literal(f: &mut Function, digits: &str) {
+    let (neg, mag) = match digits.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, digits),
+    };
+    let v: u128 = mag.parse().unwrap_or(0);
+    // u32 LE limbs of the magnitude (low first). Zero -> a single 0 limb.
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut m = v;
+    loop {
+        limbs.push(m as u32);
+        m >>= 32;
+        if m == 0 {
+            break;
+        }
+    }
+    // $bigint { sign, limbs } — sign 1 = negative.
+    // Build $int { type, kind=1, smi=0, big } in ONE push order: type, kind,
+    // smi first, then the $bigint (sign + limbs), then StructNew(T_INT).
+    f.instruction(&Instruction::GlobalGet(g_int()));
+    f.instruction(&Instruction::I32Const(1)); // kind = big
+    f.instruction(&Instruction::I64Const(0)); // smi = 0
+    f.instruction(&Instruction::I32Const(if neg { 1 } else { 0 })); // sign
+    for limb in &limbs {
+        f.instruction(&Instruction::I32Const(*limb as i32));
+    }
+    f.instruction(&Instruction::ArrayNewFixed {
+        array_type_index: T_LIMB_ARRAY,
+        array_size: limbs.len() as u32,
+    });
+    f.instruction(&Instruction::StructNew(T_BIGINT));
+    f.instruction(&Instruction::StructNew(T_INT));
+}
+
 /// Emit an expression; leaves the $pyobj on the operand stack.
 fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
     match e {
@@ -6463,16 +6519,8 @@ fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
             f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
         }
         Expr::LitBigInt(digits) => {
-            // >i64 literals wrap on this slice (03.02b resume notes: exact
-            // big-literal emission is deferred with the limb core).
-            let v: i128 = digits.parse().unwrap_or(0);
-            let wrapped = if v > i64::MAX as i128 || v < i64::MIN as i128 {
-                (v & 0xFFFF_FFFF_FFFF_FFFF) as i64
-            } else {
-                v as i64
-            };
-            f.instruction(&Instruction::I64Const(wrapped));
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            // D2 FIX: emit a real $bigint (was: truncate to low 64 bits).
+            emit_bigint_literal(f, digits);
         }
         Expr::LitFloat(v) => {
             f.instruction(&Instruction::F64Const((*v).into()));

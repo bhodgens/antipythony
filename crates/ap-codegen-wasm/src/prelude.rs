@@ -377,8 +377,6 @@ fn big_from_i64(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encod
             f.instruction(&Instruction::Else);
             f.instruction(&Instruction::LocalGet(0));
             f.instruction(&Instruction::End);
-            f.instruction(&Instruction::I64Const(i64::MAX));
-            f.instruction(&Instruction::I64And);
             f.instruction(&Instruction::LocalSet(2));
             // n = u > u32::MAX ? 2 : (u == 0 ? 0 : 1)
             f.instruction(&Instruction::LocalGet(2));
@@ -485,6 +483,13 @@ fn bool_obj(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
+            // D1 FIX: bool (sel 2) rides $int payloads — a stored False must
+            // read FALSY. Fold sel 2 into the int arm (was missing: bool kept
+            // the default truthy=1, so `b = False; if b:` took the then-arm).
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
 
@@ -820,6 +825,13 @@ fn truthy(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::Co
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
+            // D1 FIX: bool (sel 2) rides $int payloads — a stored False must
+            // read FALSY. Fold sel 2 into the int arm (was missing: bool kept
+            // the default truthy=1, so `b = False; if b:` took the then-arm).
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
 
@@ -1698,6 +1710,18 @@ fn compare(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::LocalSet(3));
             f.instruction(&Instruction::LocalGet(2));
             f.instruction(&Instruction::LocalSet(4));
+            // D12a FIX: `x in seq` used to fall through every arm to the
+            // Unreachable trap. Route IN to FN_ITER_CONTAINS (list/tuple
+            // linear eq scan) before the EQ/NE/ordering dispatch.
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::IN));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(4)); // container (b)
+            f.instruction(&Instruction::LocalGet(3)); // item (a)
+            f.instruction(&Instruction::Call(fx::FN_ITER_CONTAINS));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
             // EQ/NE (incl. `is`/`is not`, which cmp_op routes here): the
             // value-equality dispatcher covers identity for the slice (the
             // ref-eq shortcut makes `a is a` / `x is None` true; per S-01-31
@@ -1900,6 +1924,59 @@ fn compare(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::I32LeU);
             f.instruction(&Instruction::I32And);
             f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            // D10 FIX: both operands are int/bool. If BOTH are big, compare
+            // exactly via big_cmp (sign+magnitude) — the old path dropped both
+            // through BIG_BITS->f64, so 9007199254740993 == ...992 compared
+            // equal after f64 rounding. big_cmp returns -1/0/1.
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            sget(f, T_INT, F_INT_KIND);
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            sget(f, T_INT, F_INT_KIND);
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            // cmp = big_cmp(a.big, b.big)
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_big(f);
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_big(f);
+            f.instruction(&Instruction::Call(fx::FN_BIG_CMP));
+            f.instruction(&Instruction::LocalSet(TEMP_LOCAL_CMP));
+            // dispatch LT/LE/GT/GE on cmp
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::LT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::LE));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LeS);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::GT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32GeS);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::Else);
             // va
             f.instruction(&Instruction::LocalGet(5));
             f.instruction(&Instruction::I32Const(1));
@@ -2073,6 +2150,27 @@ fn eq_full(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
+            // D6 FIX: route ONLY when exactly one side is a float and the
+            // other is int/bool (sel 0/2). The old guard required an int/bool
+            // operand, so float==float fell through to `false` (only ref-eq
+            // gave True). Both-float now compares the payloads directly.
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
+            sget(f, T_FLOAT, F_FLOAT_VAL);
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
+            sget(f, T_FLOAT, F_FLOAT_VAL);
+            f.instruction(&Instruction::F64Eq);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(4));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
@@ -2530,20 +2628,14 @@ fn py_str(
             f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // float (1): v1 goes through int_to_str on the truncated value —
-            // documented gap (float repr = 03.02c); the values slice prints
-            // floats only via `bool()` paths.
+            // D9 FIX: float (1) now prints its real value via float_to_str
+            // (was: truncate to i64 -> `print(1.5)` printed `1`).
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
-
-            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
-            sget(f, T_FLOAT, F_FLOAT_VAL);
-            f.instruction(&Instruction::I64TruncSatF64S);
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
-            f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
+            f.instruction(&Instruction::Call(fx::FN_FLOAT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
             // str (3): identity (cast $pyobj -> $str)
@@ -3069,11 +3161,11 @@ fn binop(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::Cod
         &[
             (2, oref()),       // 3,4
             (2, ValType::I32), // 5,6
-            (3, ValType::I64), // 7,8,9
+            (4, ValType::I64), // 7,8,9,12
             (2, ValType::F64), // 10,11
         ],
         |f| {
-            // params: 0=op, 1=a, 2=b; locals: 3=a(o),4=b(o),5=sa,6=sb,7=va,8=vb,9=r(i64),10=f64tmp
+            // params: 0=op, 1=a, 2=b; locals: 3=a(o),4=b(o),5=sa,6=sb,7=va,8=vb,9=r(i64),10=f64tmp,12=hi(i64)
             f.instruction(&Instruction::LocalGet(1));
             f.instruction(&Instruction::LocalSet(3));
             f.instruction(&Instruction::LocalGet(2));
@@ -3219,9 +3311,45 @@ fn binop(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::Cod
             f.instruction(&Instruction::I32Const(OPS::MUL));
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            // D2 FIX: i64 mul overflow must promote to bigint, not wrap.
+            // Compute the 128-bit product (lo, hi); if hi==0 the product fits
+            // i64 -> lo; else widen (hi:lo) to a $bigint via FN_WIDEN_128.
             f.instruction(&Instruction::LocalGet(7));
             f.instruction(&Instruction::LocalGet(8));
             f.instruction(&Instruction::I64Mul);
+            f.instruction(&Instruction::LocalSet(9)); // lo
+            // hi = (a_hi*b_lo + a_lo*b_hi) >> 32 (high 64 bits of product)
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I32Const(32));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I64Const(0xFFFF_FFFFu64 as i64));
+            f.instruction(&Instruction::I64And);
+            f.instruction(&Instruction::I64Mul); // a_hi * b_lo
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64Const(0xFFFF_FFFFu64 as i64));
+            f.instruction(&Instruction::I64And);
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I32Const(32));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I64Mul); // a_lo * b_hi
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::I64Const(32));
+            f.instruction(&Instruction::I64ShrU); // hi
+            f.instruction(&Instruction::LocalSet(12)); // stash hi
+            // if hi == 0: fits i64 -> lo; else: widen (lo, hi) to bigint
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::I64Eqz);
+            f.instruction(&Instruction::If(BlockType::Result(oref())));
+            f.instruction(&Instruction::LocalGet(9)); // lo
+            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(9)); // lo
+            f.instruction(&Instruction::LocalGet(12)); // hi
+            f.instruction(&Instruction::Call(fx::FN_WIDEN_128));
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::Else);
             f.instruction(&Instruction::LocalGet(0));
             f.instruction(&Instruction::I32Const(OPS::LSHIFT));

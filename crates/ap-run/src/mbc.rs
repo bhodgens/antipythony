@@ -891,14 +891,19 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
         } else {
             "illegal multibyte sequence".to_string()
         };
+        // B7: incomplete sequences report "position N" (single), not a
+        // range; the old code always rendered "N-M" with end-1, which was
+        // off by one for truncated utf-8 tails.
+        let pos_spec = if kind == "incomplete" {
+            format!("{}", start)
+        } else {
+            format!("{}-{}", start, end.saturating_sub(1))
+        };
         return Err(raise(
             "UnicodeDecodeError",
             format!(
-                "'{}' codec can't decode bytes in position {}-{}: {}",
-                t.canon,
-                start,
-                end.saturating_sub(1),
-                msg
+                "'{}' codec can't decode bytes in position {}: {}",
+                t.canon, pos_spec, msg
             ),
         ));
     }
