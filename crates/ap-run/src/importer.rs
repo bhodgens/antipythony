@@ -36,9 +36,15 @@ use crate::{builtins, builtins_modules, Flow};
 type EResult = Result<Value, Flow>;
 
 // T1 probe: temporary import-path tracing (set AP_IMPORT_TRACE=1).
-pub(crate) fn ap_trace(msg: impl std::fmt::Display) {
-    if std::env::var_os("AP_IMPORT_TRACE").is_some() {
-        eprintln!("[ap-import] {msg}");
+// L02 (memperf M1): the call sites used to eagerly `format!()` a fresh
+// String on every import-path probe BEFORE the env gate. The message is now
+// a lazy closure, and the gate is the debug_flags AtomicU64 bitset (M20
+// fix 2b8f41c — one Relaxed atomic load, the env was already snapshotted at
+// startup by rss_guard::start / run_module), so a disabled trace costs no
+// allocation at all.
+pub(crate) fn ap_trace(msg: impl FnOnce() -> String) {
+    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ImportTrace) {
+        eprintln!("[ap-import] {}", msg());
     }
 }
 
@@ -823,7 +829,7 @@ fn run_loaded(
 /// TOP package for dotted names — the caller binds per CPython rules).
 /// `interp` is needed for registry extension + builtins dispatch.
 pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_module({name})"));
+    ap_trace(|| format!("import_module({name})"));
     builtins_modules::set_current_interp(interp);
     // T2 (pytest PytestPluginManager.__init__: nested `from _pytest.assertion
     // import ...` between the class entry and its zero-arg super()): a module
@@ -1057,12 +1063,12 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
     if name.contains('.') && !builtins_modules::is_native_module(name) {
         match import_file_module(interp, name) {
             Ok(m) => {
-                ap_trace(format!("dotted {name}: file finder OK"));
+                ap_trace(|| format!("dotted {name}: file finder OK"));
                 sys_modules_insert(name, &m);
                 return Ok(m);
             }
             Err(f) => {
-                ap_trace(format!("dotted {name}: file finder FAILED (flow raised)"));
+                ap_trace(|| format!("dotted {name}: file finder FAILED (flow raised)"));
                 return Err(f);
             }
         }
@@ -1174,7 +1180,7 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
 }
 
 pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
-    ap_trace(format!("import_file_module({name})"));
+    ap_trace(|| format!("import_file_module({name})"));
     // --- robustness-ci leaf 02.02: module-name path-segment guard ----------
     // (review finding #16). No unsafe segment ('', '.', '..', or one
     // containing '/' or '\') may reach a sys.path join in find_on_path /
@@ -1378,7 +1384,7 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
         };
         exec_found(interp, &full, &found)?;
         let m = sys_modules_get(&full).expect("exec_found inserted");
-        ap_trace(format!("walk: exec {full} OK"));
+        ap_trace(|| format!("walk: exec {full} OK"));
         // CPython: the submodule becomes an attribute of the parent package
         // (import a.b makes a.b reachable as a.b after `import a.b`).
         if let (Some((parent_name, child_name)), Value::Obj(_po)) = (full.rsplit_once('.'), &m) {
@@ -1832,9 +1838,7 @@ pub fn resolve_relative_base(
     level: usize,
     module: &str,
 ) -> Result<String, Flow> {
-    ap_trace(format!(
-        "resolve_relative_base(level={level}, module={module})"
-    ));
+    ap_trace(|| format!("resolve_relative_base(level={level}, module={module})"));
     builtins_modules::set_current_interp(interp);
     // The __package__ of the frame's module: read the module global the
     // frame chain lives in (module frames keep globals = module ns).
