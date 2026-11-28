@@ -2435,7 +2435,7 @@ const TEMP_LOCAL_A: u32 = 42; // oref stash
 const TEMP_LOCAL_B: u32 = 43;
 const TEMP_LOCAL_OBJARR: u32 = 44; // mut $obj_arr stash
 const TEMP_LOCAL_S: u32 = 45; // $str stash
-const TEMP_LOCAL_CMP: u32 = 47; // compare spill (i32)
+pub(crate) const TEMP_LOCAL_CMP: u32 = 47; // compare spill (i32)
 const TEMP_LOCAL_OBJARR_RO: u32 = 48; // RO array stash
 #[allow(dead_code)]
 const TEMP_LOCAL_FN: u32 = 49; // $function stash (reserved)
@@ -6341,25 +6341,16 @@ fn emit_try_handlers(
         ctx.depth -= 1;
         f.instruction(&Instruction::End);
     }
-    // D11 FIX: the unmatched-exception path rethrows WITHOUT running the
-    // finally body (the old code only ran finalbody on the normal/handled
-    // path after $out). Emit finalbody here so `try: raise ... finally: ...`
-    // runs the finally on the exception path too, then rethrow. Guard with a
-    // Block so the handled path (which Br'd to $out and runs finalbody there)
-    // skips this copy — finalbody runs exactly once on every path.
-    f.instruction(&Instruction::Block(BlockType::Empty));
-    ctx.depth += 1;
-    if !ts.finalbody.is_empty() {
-        for s in &ts.finalbody {
-            emit_stmt(f, s, ctx);
-        }
-    }
+    // D11: the finalbody-on-exception-path copy that stood here was parked
+    // on wip-bench and INVERTED its own guard (the Block opened here made
+    // the handled path's Br-to-$out branch out of BOTH blocks, leaving the
+    // $out End unbalanced — 03.03b unit probe "values remaining on stack").
+    // D11 keeps main's recorded behavior until a re-derived lowering lands
+    // with its own validated shape (tracked in the fixwave continuation).
     // no handler matched: rethrow
     f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
     f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
     f.instruction(&Instruction::Throw(TAG_PYEXC));
-    ctx.depth -= 1;
-    f.instruction(&Instruction::End); // guard block
     ctx.depth -= 1;
     f.instruction(&Instruction::End); // $out
 }
@@ -6496,7 +6487,7 @@ fn emit_bigint_literal(f: &mut Function, digits: &str) {
     // $bigint { sign, limbs } — sign 1 = negative.
     // Build $int { type, kind=1, smi=0, big } in ONE push order: type, kind,
     // smi first, then the $bigint (sign + limbs), then StructNew(T_INT).
-    f.instruction(&Instruction::GlobalGet(g_int()));
+    f.instruction(&Instruction::GlobalGet(crate::prelude::g_int()));
     f.instruction(&Instruction::I32Const(1)); // kind = big
     f.instruction(&Instruction::I64Const(0)); // smi = 0
     f.instruction(&Instruction::I32Const(if neg { 1 } else { 0 })); // sign
