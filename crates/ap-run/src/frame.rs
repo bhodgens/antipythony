@@ -386,14 +386,33 @@ impl Frame {
         }
         // 02.07: globals may be momentarily borrowed by the sibling thread
         // (store in flight when the GIL rotated). Retry — writes are
-        // statement-atomic.
+        // statement-atomic. L09 (memperf wave M2): the old shape was an
+        // UNBOUNDED `loop { try_get; None => sleep(50us) }` — a name that is
+        // genuinely absent spins forever (~13M try_locks/sec pinning a core
+        // + the name-minted key per retry). Now: a generous retry window for
+        // the genuine in-flight-store race, with brief backoff, then MISS.
+        // A contended store completes in microseconds; 1000 x ~200us of
+        // total backoff (~0.2s) is orders of magnitude past any real store.
+        let mut retries = 0usize;
         let v = loop {
             match self
                 .globals
                 .try_get(&Value::Str(ap_obj::PyString::new(name)))
             {
                 Some(v) => break v,
-                None => std::thread::sleep(std::time::Duration::from_micros(50)),
+                None => {
+                    retries += 1;
+                    if retries >= 1000 {
+                        break None;
+                    }
+                    // 50us x8, then 200us flat — ~0.2s worst-case window.
+                    let us = if retries < 8 {
+                        50 * (1 << retries)
+                    } else {
+                        200
+                    };
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                }
             }
         };
         if let Some(v) = v {

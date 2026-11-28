@@ -1154,7 +1154,7 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
-                        .and_then(|ns| ns.get(&s("_install")));
+                        .and_then(|ns| ns.get_str("_install"));
                     if let Some(install) = install {
                         let frozen_v = Value::Obj(frozen_m);
                         let _ = crate::interp::call_value_pub3(&install, &[frozen_v]);
@@ -1353,7 +1353,7 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .as_ref()
-                            .and_then(|ns| ns.get(&s(part.to_string())));
+                            .and_then(|ns| ns.get_str(&part));
                         if let Some(Value::Obj(am)) = attr {
                             let is_module = am.kind == ap_obj::ObjKind::Module
                                 || am
@@ -1442,7 +1442,7 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
 fn attach_module_spec(name: &str) {
     if let Some(Value::Obj(m)) = sys_modules_get(name) {
         if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-            if ns.get(&s("__spec__")).is_some() {
+            if ns.get_str("__spec__").is_some() {
                 return;
             }
         }
@@ -1461,7 +1461,7 @@ fn attach_module_spec(name: &str) {
             let reader = PyObject::new(ap_obj::ObjKind::Namespace, "ResourceReader");
             if let Some(Value::List(pl)) = {
                 let b = m.module_ns.lock().unwrap_or_else(|p| p.into_inner());
-                b.as_ref().and_then(|ns| ns.get(&s("__path__")))
+                b.as_ref().and_then(|ns| ns.get_str("__path__"))
             } {
                 if let Some(Value::Str(pdir)) = pl.items().first() {
                     let files_fn =
@@ -1496,7 +1496,7 @@ fn attach_module_spec(name: &str) {
         }
         let sv = Value::Obj(spec.clone());
         if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-            if let Some(Value::List(pl)) = ns.get(&s("__path__")) {
+            if let Some(Value::List(pl)) = ns.get_str("__path__") {
                 if let Some(Value::Str(p)) = pl.items().first() {
                     let _ = spec.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                         s("submodule_search_locations"),
@@ -1528,7 +1528,7 @@ fn attach_native_vendored_path(m: &Value) {
     let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) else {
         return;
     };
-    let Some(Value::Str(name)) = ns.get(&s("__name__")) else {
+    let Some(Value::Str(name)) = ns.get_str("__name__") else {
         return;
     };
     // Only top-level native names can have a vendored dir.
@@ -1536,7 +1536,7 @@ fn attach_native_vendored_path(m: &Value) {
         Some((t, _)) => t,
         None => name.as_str(),
     };
-    if ns.get(&s("__path__")).is_some() {
+    if ns.get_str("__path__").is_some() {
         return;
     }
     for base in sys_path_entries() {
@@ -1558,7 +1558,7 @@ fn module_path_dir(m: &Value) -> Option<String> {
     if let Value::Obj(o) = m {
         let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ns) = &*ns {
-            let pv = ns.get(&s("__path__"))?;
+            let pv = ns.get_str("__path__")?;
             if let Value::List(l) = pv {
                 let items = l.items();
                 if let Some(Value::Str(sp)) = items.first() {
@@ -1820,7 +1820,7 @@ pub fn attach_sys_extras(_interp: &Arc<Interpreter>, sys_m: &Value) {
         let mut ns_ref = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ns) = &mut *ns_ref {
             let _ = ns.set(s("path"), sys_path_value());
-            let view = match ns.get(&s("modules")) {
+            let view = match ns.get_str("modules") {
                 Some(Value::Dict(d)) => d,
                 _ => {
                     let d = PyDict::new();
@@ -1867,8 +1867,8 @@ pub fn resolve_relative_base(
     // frame chain lives in (module frames keep globals = module ns).
     let pkg = frame
         .globals
-        .get(&s("__package__"))
-        .or_else(|| frame.globals.get(&s("__name__")));
+        .get_str("__package__")
+        .or_else(|| frame.globals.get_str("__name__"));
     let pkg = match pkg {
         Some(Value::Str(sp)) => sp.as_str().to_string(),
         _ => String::new(),
@@ -2014,7 +2014,7 @@ fn attr_on_module(_interp: &Arc<Interpreter>, mv: &Value, name: &str) -> Option<
     if let Value::Obj(o) = mv {
         let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ns) = &*ns {
-            return ns.get(&s(name));
+            return ns.get_str(name);
         }
     }
     None
@@ -2025,7 +2025,7 @@ fn module_file_repr(mv: &Value) -> Option<String> {
     if let Value::Obj(o) = mv {
         let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ns) = &*ns {
-            if let Some(Value::Str(f)) = ns.get(&s("__file__")) {
+            if let Some(Value::Str(f)) = ns.get_str("__file__") {
                 return Some(f.as_str().to_string());
             }
             return None;
@@ -2260,7 +2260,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
     // Already augmented?
     if let Value::Obj(o) = m {
         if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-            if ns.get(&s("_ap_vendored_augmented")).is_some() {
+            if ns.get_str("_ap_vendored_augmented").is_some() {
                 return;
             }
         }
