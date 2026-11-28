@@ -1411,19 +1411,26 @@ fn exec_stmt(
                 let (af, _owner) = crate::classes::special_lookup(interp, &iterable, "__aiter__")
                     .expect("guarded above");
                 let it = call_value(interp, frame, &af, std::slice::from_ref(&iterable), &[])?;
+                // L09 (memperf wave M2): hoist the __anext__ binding out of
+                // the per-step loop — special_lookup walked the MRO on EVERY
+                // step; the iterator's __anext__ is fixed once at iteration
+                // start (CPython binds it via the type slot once too). The
+                // miss case (no __anext__) still raises the exact old
+                // TypeError text, once, at the same point (loop start).
+                let (anext, _anext_owner) =
+                    crate::classes::special_lookup(interp, &it, "__anext__").ok_or_else(|| {
+                        raise(
+                            "TypeError",
+                            format!(
+                                "'{}' object is not an async iterator",
+                                crate::classes::display_type_name(&it)
+                            ),
+                        )
+                    })?;
                 let mut broke = false;
                 loop {
-                    let (nf, _no) = crate::classes::special_lookup(interp, &it, "__anext__")
-                        .ok_or_else(|| {
-                            raise(
-                                "TypeError",
-                                format!(
-                                    "'{}' object is not an async iterator",
-                                    crate::classes::display_type_name(&it)
-                                ),
-                            )
-                        })?;
-                    let awaitable = call_value(interp, frame, &nf, std::slice::from_ref(&it), &[])?;
+                    let awaitable =
+                        call_value(interp, frame, &anext, std::slice::from_ref(&it), &[])?;
                     let next = match eval_await(interp, awaitable) {
                         Ok(v) => v,
                         Err(Flow::Raise(e)) if e.class == "StopAsyncIteration" => break,
@@ -5090,24 +5097,41 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
         }
         // T1-d: dict view objects (dict_keys/values/items) answer `in`
         // against their payload (sysconfig._extend_dict: key in keys()).
+        // L05 (memperf wave M2): the live <dict> back-pointer is the state —
+        // read it SEQUENTIALLY (the old chained or_else re-locked view.attrs
+        // inside the same statement while the first MutexGuard temporary was
+        // still alive — a guaranteed self-deadlock once views stopped
+        // carrying <payload>; membership now matches CPython's dynamic view).
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
                 && matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items") =>
         {
-            let items: Vec<Value> = o
+            let live = o
                 .attrs
-                .lock().unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<items>")))
-                .or_else(|| {
-                    o.attrs
-                        .lock().unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("<payload>")))
-                })
-                .map(|pv| match pv {
-                    Value::List(l) => l.items().to_vec(),
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<dict>")));
+            let items: Vec<Value> = if let Some(Value::Dict(d)) = live {
+                match o.name.as_str() {
+                    "dict_keys" => d.keys(),
+                    "dict_values" => d.items().into_iter().map(|(_, v)| v).collect(),
+                    _ => d
+                        .items()
+                        .into_iter()
+                        .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
+                        .collect(),
+                }
+            } else {
+                let payload = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<payload>")));
+                match payload {
+                    Some(Value::List(l)) => l.items().to_vec(),
                     _ => Vec::new(),
-                })
-                .unwrap_or_default();
+                }
+            };
             for item in &items {
                 if eval_compare(a, CmpOp::Eq, item)? {
                     return Ok(true);
