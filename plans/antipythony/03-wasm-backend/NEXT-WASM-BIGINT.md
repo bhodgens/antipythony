@@ -151,3 +151,11 @@ runs. After the fix: 19-digit still exact; 20/23-digit now print "0"
 (the computed value reaches print as empty limbs — print/eq/compare and
 the 3-limb value path remain the open gaps, see the honest-gaps list
 above). Gates re-run GREEN after this change; --lib 7/0.
+
+
+## Commits (this leaf, branch fix-wasm-bigint)
+
+- 847aa0d: promotion core + literal path + FN_BIG_DECSTR (trapping, kept
+  wired out of the print path) + session record.
+- 8d1fc0d: FROM_DIGITS append-skip fix (Br(2) exited the digit loop at the
+  first zero carry; append moved inside the If).
