@@ -549,6 +549,13 @@ fn bool_obj(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
+            // D1 FIX: bool (sel 2) rides $int payloads — a stored False must
+            // read FALSY. Fold sel 2 into the int arm (was missing: bool kept
+            // the default truthy=1, so `b = False; if b:` took the then-arm).
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
 
@@ -884,6 +891,13 @@ fn truthy(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::Co
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
+            // D1 FIX: bool (sel 2) rides $int payloads — a stored False must
+            // read FALSY. Fold sel 2 into the int arm (was missing: bool kept
+            // the default truthy=1, so `b = False; if b:` took the then-arm).
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
 
@@ -2244,6 +2258,27 @@ fn eq_full(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::If(BlockType::Empty));
+            // D6 FIX: route ONLY when exactly one side is a float and the
+            // other is int/bool (sel 0/2). The old guard required an int/bool
+            // operand, so float==float fell through to `false` (only ref-eq
+            // gave True). Both-float now compares the payloads directly.
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
+            sget(f, T_FLOAT, F_FLOAT_VAL);
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
+            sget(f, T_FLOAT, F_FLOAT_VAL);
+            f.instruction(&Instruction::F64Eq);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(4));
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32Eq);
@@ -2809,22 +2844,6 @@ fn py_str(
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::If(BlockType::Empty));
             f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
-            f.instruction(&Instruction::Return);
-            f.instruction(&Instruction::End);
-            // float (1): v1 goes through int_to_str on the truncated value —
-            // documented gap (float repr = 03.02c); the values slice prints
-            // floats only via `bool()` paths.
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::I32Const(1));
-            f.instruction(&Instruction::I32Eq);
-            f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::LocalGet(2));
-
-            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
-            sget(f, T_FLOAT, F_FLOAT_VAL);
-            f.instruction(&Instruction::I64TruncSatF64S);
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
             f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);

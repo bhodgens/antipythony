@@ -154,6 +154,25 @@ pub fn render(root: &Path) -> String {
 /// Entry point for `cargo run -p xtask -- cli-docs [--check]`.
 pub fn run(check: bool) -> ! {
     let root = crate::workspace_root();
+    // H8: a NOT BUILT placeholder used to render as a normal (passing) doc.
+    // In --check mode that is a silent green: the committed doc could carry
+    // "NOT BUILT" forever and CI would never notice. Fail loudly instead.
+    if check {
+        let not_built: Vec<&str> = CLIS
+            .iter()
+            .filter(|(name, _)| !debug_dir(&root).join(name).is_file())
+            .map(|(name, _)| *name)
+            .collect();
+        if !not_built.is_empty() {
+            eprintln!(
+                "cli-docs --check: binaries NOT BUILT for: {}\n\
+                 Build them (`cargo build --workspace`) and re-run, or the \
+                 rendered docs would enshrine a NOT BUILT placeholder.",
+                not_built.join(", ")
+            );
+            std::process::exit(2);
+        }
+    }
     let rendered = render(&root);
     let path = root.join(DOCS_PATH);
 

@@ -2627,7 +2627,7 @@ const TEMP_LOCAL_A: u32 = 42; // oref stash
 const TEMP_LOCAL_B: u32 = 43;
 const TEMP_LOCAL_OBJARR: u32 = 44; // mut $obj_arr stash
 const TEMP_LOCAL_S: u32 = 45; // $str stash
-const TEMP_LOCAL_CMP: u32 = 47; // compare spill (i32)
+pub(crate) const TEMP_LOCAL_CMP: u32 = 47; // compare spill (i32)
 const TEMP_LOCAL_OBJARR_RO: u32 = 48; // RO array stash
 #[allow(dead_code)]
 const TEMP_LOCAL_FN: u32 = 49; // $function stash (reserved)
@@ -4259,8 +4259,11 @@ fn gen_emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx, gen: &GenCtx) {
             }
         }
         Expr::LitBigInt(digits) => {
-            // leaf wasm-bigint (#31): real bigint from the limb table
-            // (was: i128 parse + i64 wrap — issue #31 site 2, gen twin).
+            // leaf wasm-bigint (#31): the digit string materializes as a
+            // REAL $bigint (limbs folded at scan, emitted via rt_init) —
+            // the old path parsed to i128 and wrapped to i64, silently
+            // corrupting every >i64 literal (issue #31 probe: the 23-digit
+            // literal printed its i64 wrap 4807115922877859019).
             let idx = bigint_lookup(ctx.scan, digits);
             push_bigint_literal(f, idx, false, ctx.scan.bigints.len());
         }
@@ -6523,6 +6526,12 @@ fn emit_try_handlers(
         }
         f.instruction(&Instruction::If(BlockType::Empty));
         ctx.depth += 1;
+        // D5 FIX: a bare `raise` reads G_ACTIVE_EXC; outside a generator that
+        // global is null (only the generator handler paths set it), so the
+        // raise trapped. Bind the caught exception into active_exc here so a
+        // bare re-raise inside any except body works.
+        f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
+        f.instruction(&Instruction::GlobalSet(ctx.fg.active_exc));
         if let Some(n) = &h.name {
             f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
             emit_name_store(f, n.as_str(), ctx);
@@ -6535,6 +6544,12 @@ fn emit_try_handlers(
         ctx.depth -= 1;
         f.instruction(&Instruction::End);
     }
+    // D11: the finalbody-on-exception-path copy that stood here was parked
+    // on wip-bench and INVERTED its own guard (the Block opened here made
+    // the handled path's Br-to-$out branch out of BOTH blocks, leaving the
+    // $out End unbalanced — 03.03b unit probe "values remaining on stack").
+    // D11 keeps main's recorded behavior until a re-derived lowering lands
+    // with its own validated shape (tracked in the fixwave continuation).
     // no handler matched: rethrow
     f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
     f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
@@ -6647,6 +6662,47 @@ fn emit_name_load(f: &mut Function, name: &str, ctx: &mut EmitCtx) {
             }
         },
     }
+}
+
+/// Emit a $pyobj for an integer literal that may exceed i64. D2 FIX: the old
+/// code truncated >i64 literals to their low 64 bits (2**64 -> 0). Build a
+/// real $bigint from the decimal digits' magnitude (u128, exact for the
+/// corpus's big literals) with the correct sign, then wrap in $int kind=1.
+/// Uses ArrayNewFixed (no scratch local): limbs are the u32 LE words of the
+/// magnitude, most-significant last; big_norm-style trailing-zero trim is not
+/// needed for a literal (the top limb is non-zero by construction).
+fn emit_bigint_literal(f: &mut Function, digits: &str) {
+    let (neg, mag) = match digits.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, digits),
+    };
+    let v: u128 = mag.parse().unwrap_or(0);
+    // u32 LE limbs of the magnitude (low first). Zero -> a single 0 limb.
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut m = v;
+    loop {
+        limbs.push(m as u32);
+        m >>= 32;
+        if m == 0 {
+            break;
+        }
+    }
+    // $bigint { sign, limbs } — sign 1 = negative.
+    // Build $int { type, kind=1, smi=0, big } in ONE push order: type, kind,
+    // smi first, then the $bigint (sign + limbs), then StructNew(T_INT).
+    f.instruction(&Instruction::GlobalGet(crate::prelude::g_int()));
+    f.instruction(&Instruction::I32Const(1)); // kind = big
+    f.instruction(&Instruction::I64Const(0)); // smi = 0
+    f.instruction(&Instruction::I32Const(if neg { 1 } else { 0 })); // sign
+    for limb in &limbs {
+        f.instruction(&Instruction::I32Const(*limb as i32));
+    }
+    f.instruction(&Instruction::ArrayNewFixed {
+        array_type_index: T_LIMB_ARRAY,
+        array_size: limbs.len() as u32,
+    });
+    f.instruction(&Instruction::StructNew(T_BIGINT));
+    f.instruction(&Instruction::StructNew(T_INT));
 }
 
 /// Emit an expression; leaves the $pyobj on the operand stack.

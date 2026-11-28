@@ -259,8 +259,24 @@ pub fn target_value_by_addr(addr: usize) -> Option<Value> {
     ap_gc::get_object_by_addr(addr)
 }
 
+/// C5 (bughunt 2026-11-27): a weakref created on a WORKER thread targets an
+/// object that lives in that worker's forward registration channel until the
+/// next `drain_worker_registrations`. The main thread's `weakref_alive` /
+/// `get_object_by_addr` consult only the process-global registry, so a
+/// main-thread deref of a worker-created weakref read the target as DEAD
+/// (None) while the object was still alive. Every user-facing weakref deref
+/// on the main thread drains the worker channels first so the target is
+/// registry-visible. Main-thread only: a worker draining would steal its
+/// peers' registrations (see evict_stale_tables' is_main_os_thread guard).
+fn drain_worker_regs_if_main() {
+    if crate::threading::is_main_os_thread() {
+        drain_worker_registrations();
+    }
+}
+
 /// `ref()` — return the target while alive, None when dead (C-22).
 pub fn weakref_call(token: &Gc<PyObject>) -> Value {
+    drain_worker_regs_if_main();
     let addr = target_addr_of_token(token);
     let pinned = INTERNED_TYPE_PINS.with(|p| p.borrow().iter().any(|v| target_addr_of(v) == addr));
     if addr == 0 || (!ap_gc::weakref_alive(addr) && !pinned) {
@@ -1204,6 +1220,7 @@ fn token_target(token: &Value) -> Option<usize> {
 }
 
 fn token_alive(token: &Value) -> bool {
+    drain_worker_regs_if_main();
     token_target(token)
         .map(|a| {
             ap_gc::weakref_alive(a)
@@ -1736,6 +1753,7 @@ pub fn weakmethod_ctor(args: &[Value]) -> BResult {
 
 /// WeakMethod token call: rebuild the bound method (receiver alive) or None.
 pub fn weakmethod_call(token: &Gc<PyObject>) -> Value {
+    drain_worker_regs_if_main();
     let addr = token
         .attrs
         .lock()

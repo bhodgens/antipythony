@@ -680,30 +680,47 @@ pub fn check(pins: &[DiscoveredPin], m: &Manifest, host: &str) -> (Vec<Finding>,
         // Hash enforcement: entries whose host key matches the CURRENT host
         // (or host_independent cases, which carry one hash list for every
         // host under `pin_sha256`-style keys) must equal the file bytes.
+        // H10: the check used to hash the `.out` primary channel ONLY, so a
+        // drifted `.err`/`.rc` pin slipped through. Every recorded hash is
+        // now matched against EVERY discovered pin file; a hash that matches
+        // no file is itself a finding (stale pin entry).
         for (hk, sha) in &e.hosts {
             let Some(sha) = sha else { continue };
             let applies = hk == host || hk == "any" || e.host_independent;
             if !applies {
                 continue;
             }
-            // `any`/independent hashes apply to the FIRST pin file (single
-            // -file pins); corpus triples hash every file sharing the value
-            // only when a per-suffix map is used — kept modest: independent
-            // cases pin the `.out`/`.stdout`/`.txt` primary channel.
-            let primary = group.iter().find(|p| {
-                p.suffix == ".out"
-                    || p.suffix == ".stdout"
-                    || p.suffix == ".txt"
-                    || p.suffix.is_empty()
-            });
-            if let Some(p) = primary {
-                if &p.sha256 != sha {
-                    findings.push(Finding::PinDrift {
-                        rel: p.rel.clone(),
-                        want: sha.clone(),
-                        got: p.sha256.clone(),
-                    });
+            let mut matched_here = false;
+            for p in group.iter() {
+                if &p.sha256 == sha {
+                    matched_here = true;
                 }
+            }
+            if !matched_here {
+                // No pin file carries this hash: either the pin drifted or
+                // the entry is stale. Report against the primary channel for
+                // a stable message, naming all available suffixes.
+                let suffixes: Vec<&str> = group.iter().map(|p| p.suffix.as_str()).collect();
+                let primary = group.iter().find(|p| {
+                    p.suffix == ".out"
+                        || p.suffix == ".stdout"
+                        || p.suffix == ".txt"
+                        || p.suffix.is_empty()
+                });
+                findings.push(Finding::PinDrift {
+                    rel: primary
+                        .map(|p| p.rel.clone())
+                        .unwrap_or_else(|| map_key.clone()),
+                    want: sha.clone(),
+                    got: format!(
+                        "no pin file matches (suffixes present: {})",
+                        if suffixes.is_empty() {
+                            "<none>".to_string()
+                        } else {
+                            suffixes.join(",")
+                        }
+                    ),
+                });
             }
         }
         if let Some(src) = &e.source {

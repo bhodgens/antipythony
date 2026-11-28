@@ -568,7 +568,17 @@ pub fn builtin_len(args: &[Value]) -> BResult {
             }
             ap_obj::ObjKind::Range => {
                 let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
-                crate::iter::range_len(ints[0], ints[1], ints[2]) as usize
+                // A1: CPython raises OverflowError when the range length does
+                // not fit a C ssize_t (e.g. len(range(0, 2**63, 2**62))).
+                match crate::iter::range_len(ints[0], ints[1], ints[2]) {
+                    Some(l) => l as usize,
+                    None => {
+                        return Err(raise(
+                            "OverflowError",
+                            "Python int too large to convert to C ssize_t",
+                        ));
+                    }
+                }
             }
             ap_obj::ObjKind::NamedTuple => {
                 // 02.08-lite: uname_result-style named tuples are sized via
@@ -1058,7 +1068,12 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                             // Same length arithmetic as IterState::Range
                             // (crate::iter::range_len) — the fast path must
                             // agree with the generic path on every input.
-                            let len = crate::iter::range_len(start, stop, step);
+                            // A1: None = CPython OverflowError shape; skip
+                            // the fast path and let the generic path raise.
+                            let len = match crate::iter::range_len(start, stop, step) {
+                                Some(l) => l,
+                                None => 0, // out of the sane cap -> generic path
+                            };
                             // Overflow-safe cap: only take the fast path
                             // when the count is sane.
                             if (0..=(1i64 << 40)).contains(&len) {
@@ -5876,7 +5891,7 @@ pub fn call_builtin(
         "id" => builtin_id(args),
         "callable" => builtin_callable(args),
         "issubclass" => builtin_issubclass(args),
-        "open" => crate::builtins_modules::call_io("open", args, &[])
+        "open" => crate::builtins_modules::call_io("open", args, kwargs)
             .unwrap_or_else(|| Err(raise("OSError", "open failed"))),
         // 02.03b-fix: collections.Counter — dict-backed multiset (unittest
         // imports it; most_common/update via the dict surface).
@@ -6072,6 +6087,9 @@ pub fn call_builtin(
                 Some(Value::Str(x)) => x.as_str().to_string(),
                 _ => return Err(raise("TypeError", "__import__() argument must be str")),
             };
+            // I5: CPython __import__('json.decoder') returns the TOP package
+            // (json); import_module already returns the top package for
+            // dotted names, so the identity pin holds.
             let interp = crate::builtins_modules::current_interp()
                 .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
             let interp = std::sync::Arc::new(interp);

@@ -32,8 +32,39 @@ fn workspace_root() -> std::path::PathBuf {
         .expect("workspace root")
 }
 
-/// Build the CLI binaries once per test-binary process (they are what the
-/// gate is ABOUT — the verb, not the library seam).
+/// BL-2 (test-integrity): verify the resolved binary is a real Mach-O
+/// (0xfeedfacf, 64-bit LE) or ELF (0x7f 'E' 'L' 'F') executable. A stale or
+/// wrong-format artifact at the expected path used to be spawned and fail
+/// with an opaque Exec format error; panic naming the file, the actual
+/// format, and the fix instead.
+fn assert_binary_magic(path: &Path) {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("cli_bin: cannot open {}: {e}", path.display()));
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic).unwrap_or(0);
+    let head = &magic[..n];
+    let is_macho = head == [0xcf, 0xfa, 0xed, 0xfe] // 64-bit LE (aarch64/x86_64)
+        || head == [0xce, 0xfa, 0xed, 0xfe] // 32-bit LE
+        || head == [0xfe, 0xed, 0xfa, 0xcf] // 64-bit BE
+        || head == [0xca, 0xfe, 0xba, 0xbe]; // universal/fat
+    let is_elf = head == [0x7f, b'E', b'L', b'F'];
+    if !is_macho && !is_elf {
+        let got = if n == 0 {
+            "<empty file>".to_string()
+        } else {
+            format!("{head:02x?}")
+        };
+        panic!(
+            "cli_bin: {} is not a native executable (magic {got}; \
+             want Mach-O cf fa ed fe / ELF 7f 45 4c 46). \
+             Fix: rebuild with `cargo build --workspace` — the artifact is \
+             stale, truncated, or the wrong format.",
+            path.display()
+        );
+    }
+}
+
 fn cli_bin(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("test exe path");
     // <target>/<profile>/deps/<test-binary> → <target>/<profile>/<name>
@@ -48,6 +79,7 @@ fn cli_bin(name: &str) -> std::path::PathBuf {
         "built binary missing: {} — cargo build -p ap-cli -p ap-host first",
         cand.display()
     );
+    assert_binary_magic(&cand);
     cand
 }
 
@@ -148,6 +180,12 @@ fn build_wasm_verb_hello_and_classes_byte_exact_under_both_runners() {
             .expect("spawn wasmtime");
         assert_eq!(out3.stdout, b"hello, wasm\n");
         assert_eq!(out3.status.code(), Some(0));
+    } else {
+        // H7: never skip silently — a reader must know arm 3 did not run.
+        eprintln!(
+            "SKIP: wasmtime CLI not on PATH — runner-3 (system wasmtime) check skipped; \
+             runners 1-2 (ap-run + ap-host, wasmtime 47 engine) still enforced"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -193,6 +231,15 @@ fn build_wasm_verb_classes_case_matches_cpython_pins() {
     // claim mechanically while documenting the single deliberate delta
     // (the 3-byte name-length seam) between the two callers.
     let dumped = root.join("logs/wasm-corpus").join(format!("{stem}.wasm"));
+    if !dumped.exists() {
+        // H7: the dump-test byte-identity arm silently vanished when
+        // logs/wasm-corpus was absent — make the skip visible.
+        eprintln!(
+            "SKIP: {} absent — dump-test byte-identity arm skipped \
+             (run the Plan 03 wasm dump test to produce it)",
+            dumped.display()
+        );
+    }
     if dumped.exists() {
         let (module, _) = ap_parse::lower_source(&std::fs::read_to_string(&src).unwrap())
             .expect("parse corpus case");

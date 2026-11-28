@@ -66,10 +66,18 @@ GIL, uv-backed deps at build time. Byte-exact differential conformance vs CPytho
   Remaining FAIL levers (all filed): registry-insert ~985ns (batching/nursery),
   BoundMethod mint ~1.5us, tier-0 walk floor 190ns/step (tier-1 territory),
   str.join/split, sha256/md5 backend class, PR-line b64 = M5-Max hardware bar.
-  Open interpreter bugs: loop default-arg capture miscompile, binascii
-  except-leak, from_bytes(list) >255 masking, format-spec zero-fill >u128.
-  Dependency decisions still pending from user: memchr, crc32fast,
-  bzip2/lzma-rs (bz2/lzma are NotImplementedError shims).
+  Open interpreter bugs (re-verified 2026-11-28 by probe on release
+  binary @1bee323): from_bytes(list) >255 masking and format-spec
+  zero-fill >u128 are FIXED (004bf0d, e4f5577 - probes byte-match
+  CPython); binascii except-leak FIXED (RSS plateaus at 8.24MB from
+  200k to 1M exception raises). Loop default-arg defects split into
+  TWO live bugs, both filed: non-literal defaults bind late (#35,
+  `def g(k=i)` in a loop gives 2 2 2) and mutable defaults re-minted
+  per call (#35, `acc=[]` gives fresh list per call); lambda-in-
+  comprehension closure over the iteration variable = NameError (#34,
+  bughunt A9). Dependency decisions RESOLVED: memchr integration not
+  landed (fix_bytes gate salvage only), crc32fast + simd-adler32
+  MERGED (a71b6c2), real bz2 + lzma MERGED (8333828).
   GOTCHA hit twice: trunk target dirs go stale-fingerprint after merges —
   verify binary mtime, build into a FRESH CARGO_TARGET_DIR when in doubt.
 - TOP-LEVEL PLAN COMPLETE 2026-11-24 (orchestrator session, tracker

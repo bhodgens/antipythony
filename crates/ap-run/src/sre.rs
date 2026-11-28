@@ -2540,29 +2540,39 @@ pub(crate) fn parse_repl(
                     out.push(ReplPart::Group(idx));
                 }
                 '0'..='9' => {
+                    // B10: CPython parse_template reads at most TWO digits;
+                    // "\01" is an octal escape (chr(1)), not group 1. The
+                    // old code treated every two-digit sequence as a group
+                    // reference.
                     let mut digits = String::new();
                     digits.push(e);
                     while i < chars.len() && chars[i].is_ascii_digit() && digits.len() < 2 {
                         digits.push(chars[i]);
                         i += 1;
                     }
-                    let n: usize = digits.parse().unwrap();
-                    if n == 0 {
-                        lit.push('\0');
-                    } else if n > groups {
-                        // position in the REPL: the backslash of \n
-                        let pos = repl
-                            .rfind(&format!("\\{}", digits))
-                            .map(|x| x + 1)
-                            .unwrap_or(0);
-                        return Err(re_error(
-                            &format!("invalid group reference {}", n),
-                            pattern.unwrap_or(""),
-                            pos,
-                        ));
+                    if digits.len() == 2 && digits.starts_with('0') {
+                        // Octal escape: \0NN -> chr(0oNN).
+                        let oct = u32::from_str_radix(&digits, 8).unwrap_or(0);
+                        lit.push(char::from_u32(oct).unwrap_or('\0'));
                     } else {
-                        flush(&mut lit, &mut out);
-                        out.push(ReplPart::Group(n));
+                        let n: usize = digits.parse().unwrap();
+                        if n == 0 {
+                            lit.push('\0');
+                        } else if n > groups {
+                            // position in the REPL: the backslash of \n
+                            let pos = repl
+                                .rfind(&format!("\\{}", digits))
+                                .map(|x| x + 1)
+                                .unwrap_or(0);
+                            return Err(re_error(
+                                &format!("invalid group reference {}", n),
+                                pattern.unwrap_or(""),
+                                pos,
+                            ));
+                        } else {
+                            flush(&mut lit, &mut out);
+                            out.push(ReplPart::Group(n));
+                        }
                     }
                 }
                 'n' => lit.push('\n'),
@@ -2573,6 +2583,13 @@ pub(crate) fn parse_repl(
                 'f' => lit.push('\u{c}'),
                 'v' => lit.push('\u{b}'),
                 '\\' => lit.push('\\'),
+                // B10: CPython parse_template keeps a backslash followed by
+                // a non-alphanumeric char literally (e.g. '\\\n' -> backslash
+                // + newline); the old catch-all dropped the backslash.
+                other if !other.is_ascii_alphanumeric() => {
+                    lit.push('\\');
+                    lit.push(other);
+                }
                 _ if e.is_ascii_alphabetic() => {
                     let pos = i.saturating_sub(2);
                     return Err(re_error(
@@ -2608,6 +2625,26 @@ pub(crate) fn expand_repl(mb: &MatchBox, parts: &[ReplPart]) -> Result<String, c
         }
     }
     Ok(out)
+}
+
+/// B10: bytes-template variant of parse_repl. The engine matches over the
+/// latin-1 decoding of the bytes pattern/subject, so group spans map 1:1
+/// to bytes; literals are kept as bytes (latin-1 round-trip).
+pub(crate) fn parse_repl_bytes(
+    repl: &[u8],
+    groups: usize,
+    groupindex: &HashMap<String, usize>,
+    pattern: Option<&str>,
+) -> Result<Vec<ReplPart>, crate::Flow> {
+    let text: String = repl.iter().map(|&c| c as char).collect();
+    let parts = parse_repl(&text, groups, groupindex, pattern)?;
+    Ok(parts
+        .into_iter()
+        .map(|p| match p {
+            ReplPart::Lit(s) => ReplPart::Lit(s.chars().map(|c| c as u8 as char).collect()),
+            g => g,
+        })
+        .collect())
 }
 
 // ------------------------------------------------------------------ sub ---

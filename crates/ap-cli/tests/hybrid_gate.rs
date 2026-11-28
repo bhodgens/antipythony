@@ -36,6 +36,39 @@ fn workspace_root() -> std::path::PathBuf {
         .expect("workspace root")
 }
 
+/// BL-2 (test-integrity): verify the resolved binary is a real Mach-O
+/// (0xfeedfacf, 64-bit LE) or ELF (0x7f 'E' 'L' 'F') executable. A stale or
+/// wrong-format artifact at the expected path used to be spawned and fail
+/// with an opaque Exec format error; panic naming the file, the actual
+/// format, and the fix instead.
+fn assert_binary_magic(path: &Path) {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("cli_bin: cannot open {}: {e}", path.display()));
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic).unwrap_or(0);
+    let head = &magic[..n];
+    let is_macho = head == [0xcf, 0xfa, 0xed, 0xfe] // 64-bit LE (aarch64/x86_64)
+        || head == [0xce, 0xfa, 0xed, 0xfe] // 32-bit LE
+        || head == [0xfe, 0xed, 0xfa, 0xcf] // 64-bit BE
+        || head == [0xca, 0xfe, 0xba, 0xbe]; // universal/fat
+    let is_elf = head == [0x7f, b'E', b'L', b'F'];
+    if !is_macho && !is_elf {
+        let got = if n == 0 {
+            "<empty file>".to_string()
+        } else {
+            format!("{head:02x?}")
+        };
+        panic!(
+            "cli_bin: {} is not a native executable (magic {got}; \
+             want Mach-O cf fa ed fe / ELF 7f 45 4c 46). \
+             Fix: rebuild with `cargo build --workspace` — the artifact is \
+             stale, truncated, or the wrong format.",
+            path.display()
+        );
+    }
+}
+
 /// Build the CLI/host binaries once per test-binary process (they are what
 /// the gate is ABOUT).
 fn cli_bin(name: &str) -> std::path::PathBuf {
@@ -52,6 +85,7 @@ fn cli_bin(name: &str) -> std::path::PathBuf {
         "built binary missing: {} — cargo build -p ap-cli -p ap-host -p ap-aot-crt -p ap-aot-crt-hybrid first",
         cand.display()
     );
+    assert_binary_magic(&cand);
     cand
 }
 
@@ -488,6 +522,10 @@ fn corpus_pins_reproduce_under_reference_cpython() {
         assert_eq!(case.pin.2, 0, "{name}: pinned rc != 0");
         assert_eq!(case.pin.1, b"", "{name}: pinned stderr not empty");
         let Some(reference) = &reference else {
+            // H6: a missing reference used to `continue` silently, so the
+            // whole CPython re-check could report green on a box without
+            // python3.14. Honor the shared AP_REQUIRE_REFERENCE contract.
+            require_reference_or_skip(name);
             continue;
         };
         let out = Command::new(reference)
@@ -506,6 +544,22 @@ fn corpus_pins_reproduce_under_reference_cpython() {
             "{name}: reference rc drifted"
         );
     }
+}
+
+/// H6: AP_REQUIRE_REFERENCE=1 turns a missing reference python3.14 into a
+/// hard failure (matching `tests/common` / `tests/tools/_ref_python.py`).
+/// Without it we print a visible `SKIP:` line instead of skipping silently.
+fn require_reference_or_skip(case: &str) {
+    let required = std::env::var("AP_REQUIRE_REFERENCE")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    if required {
+        panic!(
+            "AP_REQUIRE_REFERENCE=1 but python3.14 not found — cannot re-check {case} \
+             against the reference (install python3.14 or unset AP_REQUIRE_REFERENCE)"
+        );
+    }
+    eprintln!("SKIP: python3.14 not found — {case} CPython re-check skipped");
 }
 
 fn which_python() -> Option<PathBuf> {

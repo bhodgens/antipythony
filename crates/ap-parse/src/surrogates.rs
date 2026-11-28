@@ -453,8 +453,10 @@ fn patch_expr(expr: &mut ast::Expr, source: &str) {
             }
         }
         TString(t) => {
+            use ast::StringFlags as _;
             for ts in t.value.iter_mut() {
-                patch_fstring_elements(&mut ts.elements, source);
+                let raw = ts.flags.as_any_string_flags().is_raw_string();
+                patch_fstring_elements(&mut ts.elements, source, raw);
             }
         }
         BoolOp(b) => {
@@ -566,6 +568,8 @@ fn patch_expr(expr: &mut ast::Expr, source: &str) {
 fn patch_string_literal(sl: &mut ast::StringLiteral, source: &str) {
     use ast::StringFlags;
     if sl.flags.as_any_string_flags().is_raw_string() {
+        // F5: a raw string literal keeps its backslashes verbatim (ruff does
+        // no escape processing for raw), so there is nothing to repair here.
         return;
     }
     let cr = sl.content_range();
@@ -582,28 +586,35 @@ fn patch_string_literal(sl: &mut ast::StringLiteral, source: &str) {
 }
 
 fn patch_fstring(fs: &mut ast::FString, source: &str) {
-    patch_fstring_elements(&mut fs.elements, source);
+    use ast::StringFlags as _;
+    let raw = fs.flags.as_any_string_flags().is_raw_string();
+    patch_fstring_elements(&mut fs.elements, source, raw);
 }
 
-fn patch_fstring_elements(elements: &mut ast::InterpolatedStringElements, source: &str) {
+fn patch_fstring_elements(elements: &mut ast::InterpolatedStringElements, source: &str, raw: bool) {
     for el in elements.iter_mut() {
         match el {
             ast::InterpolatedStringElement::Literal(lit) => {
+                // F5: an f-string middle chunk is ALWAYS escape-processed by
+                // ruff (even in a raw f-string, where `\u` is kept verbatim as
+                // backslash-u), so a `\ud800` chunk must be re-decoded with the
+                // enclosing string's raw flag: raw => keep the 6 literal chars
+                // (CPython len 6), non-raw => lone surrogate (WTF-8).
                 let start = usize::try_from(u32::from(lit.range.start())).unwrap_or(0);
                 let end = usize::try_from(u32::from(lit.range.end())).unwrap_or(0);
                 if end > source.len() || start > end {
                     continue;
                 }
                 let content = &source[start..end];
-                if !needs_redecode(content) {
+                if !raw && !needs_redecode(content) {
                     continue;
                 }
-                lit.value = decode_content(content, false, true).into_boxed_str();
+                lit.value = decode_content(content, raw, true).into_boxed_str();
             }
             ast::InterpolatedStringElement::Interpolation(interp) => {
                 patch_expr(&mut interp.expression, source);
                 if let Some(spec) = &mut interp.format_spec {
-                    patch_fstring_elements(&mut spec.elements, source);
+                    patch_fstring_elements(&mut spec.elements, source, raw);
                 }
             }
         }

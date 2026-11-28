@@ -1702,6 +1702,18 @@ fn evict_stale_tables_inner() -> usize {
 
     // ---- LOCALS: outer keys absent from the registry; inner rows whose
     // owner tid is no longer in the thread table (joined/dead thread) ----
+    //
+    // C3 (bughunt 2026-11-27): the inner-row key is `tls_key()` — a LOGICAL
+    // ident for scheduler tasks and the main thread (>= 0x1000_0000, see
+    // NEXT_IDENT), and the OS tid only for unmounted legacy workers. The
+    // old retain kept ONLY `live_tids` (OS tids from the THREADS table), so
+    // EVERY logical-ident row — the main thread's module-body locals and
+    // every live scheduler task's `threading.local` — was wiped on each
+    // major-GC drain. Logical-ident rows are owned by LIVE mutators (a task
+    // that is not mounted has no live `threading.local` namespace to keep);
+    // the outer-key liveness retain above already drops rows whose local
+    // object died. Keep every logical-ident row unconditionally and prune
+    // only OS-tid rows whose thread is gone.
     {
         let mut l = LOCALS.lock().unwrap();
         let before = l.len();
@@ -1710,7 +1722,10 @@ fn evict_stale_tables_inner() -> usize {
         let tid_set: std::collections::HashSet<i64> = live_tids.into_iter().collect();
         let before_inner: usize = l.values().map(|v| v.len()).sum();
         for rows in l.values_mut() {
-            rows.retain(|tid, _| tid_set.contains(&(*tid as i64)));
+            rows.retain(|tid, _| {
+                let k = *tid;
+                k >= 0x1000_0000 || tid_set.contains(&(k as i64))
+            });
         }
         let after_inner: usize = l.values().map(|v| v.len()).sum();
         freed += before_inner - after_inner;

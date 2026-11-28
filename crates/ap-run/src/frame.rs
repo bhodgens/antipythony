@@ -429,18 +429,34 @@ impl Frame {
     pub fn delete_name(&self, name: &str) -> bool {
         {
             let mut locals = self.locals.borrow_mut();
-            if let Some(loc) = locals.remove(name) {
+            if let Some(loc) = locals.get(name).cloned() {
                 match loc {
-                    Loc::Slot(_) => return true,
+                    // F9 (bughunt 2026-11-27): a del'd plain local must stay
+                    // in the locals map as an EMPTY slot — CPython keeps the
+                    // name classified local (co_varnames) and reads raise
+                    // UnboundLocalError. The old locals.remove(name) let the
+                    // read fall through to the module global (printed 1).
+                    Loc::Slot(slot) => {
+                        *slot.borrow_mut() = None;
+                        return true;
+                    }
                     Loc::CellSlot(cell) => {
                         *cell.borrow_mut() = None;
                         // The cell survives del (other closures may read it);
                         // rebind as cleared.
-                        locals.insert(name.to_string(), Loc::CellSlot(cell));
                         return true;
                     }
                 }
             }
+        }
+        // F9: a `del x` in a FUNCTION scope where `x` is a static local must
+        // NOT fall through to the module global — CPython raises NameError
+        // (the local is unbound). Only module/class scopes fall through to
+        // globals; a function scope that misses its locals has no global
+        // fallback for del (`x=1; def f(): x=2; del x; print(x)` must be
+        // UnboundLocalError, not a silent global delete).
+        if !self.is_module && self.class_ns.is_none() {
+            return false;
         }
         if let Some(cns) = &self.class_ns {
             if cns.pop(&Value::Str(ap_obj::PyString::new(name))).is_some() {

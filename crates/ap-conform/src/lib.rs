@@ -255,6 +255,24 @@ pub fn compare_case(
         }
     };
 
+    // J4: a signal-kill (rc None on BOTH legs) used to compare equal and
+    // report Pass — two crashed/timed-out runs looked identical. A run that
+    // did not exit with a real code is never a pass, on either leg.
+    if exp.exit_code.is_none() || act.exit_code.is_none() {
+        return CaseResult {
+            case: case.to_string(),
+            outcome: CaseOutcome::Error,
+            reference_interpreter: reference_interpreter.to_string(),
+            expected: Some(exp),
+            actual: Some(act),
+            diff_summary: Some(format!(
+                "signal-kill/timeout: expected rc={:?}, actual rc={:?} \
+                 (a run without an exit code is never a Pass)",
+                exp.exit_code, act.exit_code
+            )),
+        };
+    }
+
     if exp.stdout == act.stdout && exp.stderr == act.stderr && exp.exit_code == act.exit_code {
         return CaseResult {
             case: case.to_string(),
