@@ -4026,6 +4026,9 @@ fn class_attr_get(
                 "UserList",
                 "UserString",
                 "deque",
+                // Plan 10 S2: the memoryview interned type reports __module__
+                // == "builtins" (reprlib's _lookup gate, same row as deque).
+                "memoryview",
             ];
             if t.dict
                 .get(&Value::Str(PyString::new("__module__")))

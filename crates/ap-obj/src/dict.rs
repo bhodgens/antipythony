@@ -569,7 +569,23 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
             match bytearray_data(o) {
                 Some(d) => **x == *d,
-                None => false,
+                // Plan 10 S2: memoryview == bytes compares buffer CONTENT
+                // (CPython buffer equality; read-only views only — writable
+                // views fall to the identity default like unhashable).
+                None => memoryview_bytes(o).map(|d| **x == *d).unwrap_or(false),
+            }
+        }
+        // Plan 10 S2: memoryview == memoryview (content; released -> False
+        // is unreachable from values_eq's total contract — identity default).
+        (Value::Obj(a), Value::Obj(b))
+            if a.kind == crate::object::ObjKind::Opaque
+                && a.name == "memoryview"
+                && b.kind == crate::object::ObjKind::Opaque
+                && b.name == "memoryview" =>
+        {
+            match (memoryview_bytes(a), memoryview_bytes(b)) {
+                (Some(x), Some(y)) => *x == *y,
+                _ => false,
             }
         }
         (Value::List(x), Value::List(y)) => {
@@ -737,6 +753,44 @@ pub(crate) fn bytearray_data(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>>
         let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
         match ab.get_str("<data>") {
             Some(Value::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Plan 10 S2: the memoryview Opaque object's window bytes (None for
+/// non-views, released views, or views without a buffer).
+pub(crate) fn memoryview_bytes(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>> {
+    if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" {
+        let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(ab.get_str("<released>"), Some(Value::Bool(true))) {
+            return None;
+        }
+        let start = ab
+            .get_str("<start>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(0);
+        let len = ab
+            .get_str("<len>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(0);
+        let isz = ab
+            .get_str("<itemsize>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(1);
+        match ab.get_str("<buffer>") {
+            Some(Value::Bytes(b)) => {
+                let nbytes = (len * isz).max(0);
+                let s0 = start.clamp(0, b.len() as i64) as usize;
+                let e0 = (start + nbytes).clamp(0, b.len() as i64) as usize;
+                let win = b.as_ref()[s0..e0.max(s0)].to_vec();
+                Some(Gc::new(win))
+            }
             _ => None,
         }
     } else {

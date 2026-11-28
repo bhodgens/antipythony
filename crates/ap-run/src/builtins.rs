@@ -537,6 +537,20 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                     }
                 }
             }
+            ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
+                // Plan 10 S2: len(view) = the window length; released views
+                // raise the CPython ValueError.
+                match crate::buffers::mv_state(v) {
+                    Ok(st) if st.released => {
+                        return Err(raise(
+                            "ValueError",
+                            "operation forbidden on released memoryview object",
+                        ))
+                    }
+                    Ok(st) => st.len.max(0) as usize,
+                    Err(f) => return Err(f),
+                }
+            }
             ap_obj::ObjKind::Opaque => {
                 // 02.08-lite native types (struct_time, uname_result) expose
                 // their field tuple under the <values> key.
@@ -5728,13 +5742,11 @@ pub fn call_builtin(
                 None => Ok(bytearray_value(Vec::new())),
             }
         }
-        // 02.04a fix pass: memoryview(data) — inert bytes-backed stub; only
-        // .tobytes()-free surfaces the import gates touch.
-        "memoryview" => match args.first() {
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
-            Some(Value::Str(sv)) => Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec()))),
-            _ => Ok(Value::Bytes(Gc::new(Vec::new()))),
-        },
+        // 02.04a fix pass: memoryview — REPLACED by the Plan 10 S2 real
+        // surface (crates/ap-run/src/buffers.rs): the inert bytes-copy stub
+        // answered only .tobytes()-free import gates; the S2 band needs
+        // slice/release/cast/tolist/obj semantics byte-exact vs CPython.
+        "memoryview" => crate::buffers::memoryview_ctor(args),
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {

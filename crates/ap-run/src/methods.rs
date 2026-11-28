@@ -902,6 +902,19 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                 other => Ok(other),
             }
         }
+        // Plan 10 S2: memoryview subscripts — m[i] → element int,
+        // m[a:b] → NEW view windowing the same buffer; released views
+        // raise the CPython ValueError.
+        (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+            let st = crate::buffers::mv_state(obj)?;
+            if st.released {
+                return Err(raise(
+                    "ValueError",
+                    "operation forbidden on released memoryview object",
+                ));
+            }
+            crate::buffers::mv_subscript(&st, obj, key)
+        }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::UserInstance => {
             // T1-d (attr/_make.py): builtin-backed subclass instances carry
             // __ap_tuple_payload__ — subscript/iteration delegate to it
@@ -1141,6 +1154,25 @@ fn normalize_index(i: i64, len: i64) -> Option<i64> {
 /// obj[key] = v store.
 pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
     match obj {
+        // Plan 10 S2: memoryview item assignment — read-only views raise
+        // the CPython TypeError; writable views are v0-rejected.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
+            let st = crate::buffers::mv_state(obj)?;
+            if st.released {
+                return Err(raise(
+                    "ValueError",
+                    "operation forbidden on released memoryview object",
+                ));
+            }
+            if st.readonly {
+                return Err(raise("TypeError", "cannot modify read-only memory"));
+            }
+            let _ = (key, v);
+            Err(raise(
+                "BufferError",
+                "memoryview: invalid assignments on casted/1-d views (v0)",
+            ))
+        }
         // A-4 item 1: bytearray item assignment (ba[0] = 65) and slice
         // replacement (ba[1:2] = b"x", equal-length only at v0).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
