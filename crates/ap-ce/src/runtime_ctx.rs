@@ -104,6 +104,12 @@ pub enum ErrTbOut {
     None_,
     Idx(usize),
     NoIdx,
+    /// Buffer seam: success-no-value (structseq register / set ok).
+    Unit,
+    /// Buffer seam: the flattened bytes-like export (payload Bytes,
+    /// readonly, format-or-empty, itemsize, window_start, window_len,
+    /// released).
+    BufferExportFlat(Value, bool, String, i64, i64, i64, bool),
 }
 
 static ERRTB_FN: OnceLock<ErrTbFn> = OnceLock::new();
@@ -224,4 +230,143 @@ pub fn class_name_of(v: &Value) -> Option<String> {
 
 pub fn get_attr(v: &Value, name: &str) -> Option<Value> {
     op_value(ErrTbOp::GetAttr(v.clone(), name.to_string()))
+}
+
+// ===========================================================================
+// Plan 10 S2 first slice: the buffer-protocol runtime seam. Same
+// registered-fn-pointer discipline: ap-run's ce_bridge installs one
+// BufferFn at import; the exported PyObject_GetBuffer /
+// PyMemoryView_{FromObject,FromMemory,FromBuffer} / PyStructSequence_*
+// symbols dispatch through it. Every op is total (Option semantics).
+// ===========================================================================
+
+/// One buffer-domain op. Values cross by clone (the ErrTb model).
+#[derive(Debug, Clone)]
+pub enum BufferOp {
+    /// (value) -> Option<(buffer, readonly, format, itemsize, window,
+    /// released)>: the runtime's bytes-like export surface (bytes /
+    /// bytearray "<data>" / memoryview window), INCLUDING the released
+    /// view check (released=true → exporter refuses).
+    ///
+    /// The tuple rides flattened: (Gc-shape is not Send across the seam —
+    /// values cross as plain Value; the runtime answers with
+    /// Bytes-backed payloads and plain ints.)
+    BufferExport(Value),
+    /// (data, start, len, readonly, obj-or-None, format-or-empty,
+    /// itemsize) -> Value: mint a runtime memoryview Opaque.
+    MakeMemoryview(Value, i64, i64, bool, Option<Value>, String, i64),
+    /// (type_name, fields) -> Value: mint a structseq instance over the
+    /// Opaque "<fields>/<values>" model.
+    MakeStructseq(String, Vec<String>, Vec<Value>),
+    /// (value, index, new_value) -> Result<(), String>: structseq SetItem.
+    StructseqSetItem(Value, i64, Value),
+    /// (value, index) -> Option<Value>: structseq GetItem.
+    StructseqGetItem(Value, i64),
+    /// (type_name, fields, type_handle-as-usize) -> Result: register a
+    /// structseq TYPE (the InitType route).
+    StructseqRegister(String, Vec<String>, usize),
+}
+
+/// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+pub type BufferFn = unsafe extern "C" fn(op: *const BufferOp, out: *mut ErrTbOut) -> c_int;
+
+static BUFFER_FN: OnceLock<BufferFn> = OnceLock::new();
+
+/// Install the buffer-domain entry (idempotent, first wins).
+pub fn install_buffer(f: BufferFn) -> bool {
+    BUFFER_FN.set(f).is_ok()
+}
+
+fn buffer_fn() -> Option<BufferFn> {
+    BUFFER_FN.get().copied()
+}
+
+fn op_buf(op: BufferOp) -> Option<ErrTbOut> {
+    let f = buffer_fn()?;
+    let mut out = ErrTbOut::None_;
+    // SAFETY: f is the fn pointer ap-run installed via the install_* OnceLock
+    // seam (first-wins, never uninstalled), called with pointers of the exact
+    // ABI types, valid for the call's duration; the callee treats op as total.
+    let rc = unsafe { (f)(&op, &mut out) };
+    if rc != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The runtime bytes-like export of a Value: flattened
+/// (Bytes-payload, readonly, format-or-empty, itemsize, window_start,
+/// window_len, released). None for non-exporters.
+pub fn buffer_export_of(v: &Value) -> Option<(Value, bool, String, i64, i64, i64, bool)> {
+    match op_buf(BufferOp::BufferExport(v.clone()))? {
+        ErrTbOut::BufferExportFlat(b, ro, fmt, isz, start, len, rel) => {
+            Some((b, ro, fmt, isz, start, len, rel))
+        }
+        _ => None,
+    }
+}
+
+/// Mint a runtime memoryview Opaque Value.
+pub fn make_memoryview(
+    data: Value,
+    start: i64,
+    len: i64,
+    readonly: bool,
+    obj: Option<Value>,
+    format: String,
+    itemsize: i64,
+) -> Value {
+    match op_buf(BufferOp::MakeMemoryview(
+        data, start, len, readonly, obj, format, itemsize,
+    )) {
+        Some(ErrTbOut::Value(v)) => v,
+        _ => Value::None,
+    }
+}
+
+/// Mint a structseq instance (the Opaque "<fields>/<values>" model).
+pub fn make_structseq_value(tname: &str, fields: &[String], vals: &[Value]) -> Value {
+    match op_buf(BufferOp::MakeStructseq(
+        tname.to_string(),
+        fields.to_vec(),
+        vals.to_vec(),
+    )) {
+        Some(ErrTbOut::Value(v)) => v,
+        _ => Value::None,
+    }
+}
+
+/// structseq SetItem (Err string is the SystemError text on failure).
+pub fn structseq_set_item(v: &Value, index: i64, nv: &Value) -> Result<(), String> {
+    match op_buf(BufferOp::StructseqSetItem(v.clone(), index, nv.clone())) {
+        Some(ErrTbOut::Unit) => Ok(()),
+        Some(ErrTbOut::Value(Value::Str(s))) => Err(s.as_str().to_string()),
+        _ => Err("structseq set failed".to_string()),
+    }
+}
+
+/// structseq GetItem (None = out of range).
+pub fn structseq_get_item(v: &Value, index: i64) -> Option<Value> {
+    match op_buf(BufferOp::StructseqGetItem(v.clone(), index)) {
+        Some(ErrTbOut::Value(x)) => Some(x),
+        _ => None,
+    }
+}
+
+/// Register a structseq TYPE (the InitType route): attaches the field list
+/// to the type handle's Opaque payload. Err = SystemError text.
+pub fn register_structseq_type(
+    tname: &str,
+    fields: &[String],
+    type_handle: crate::state::CeHandle,
+) -> Result<(), String> {
+    match op_buf(BufferOp::StructseqRegister(
+        tname.to_string(),
+        fields.to_vec(),
+        type_handle as usize,
+    )) {
+        Some(ErrTbOut::Unit) => Ok(()),
+        Some(ErrTbOut::Value(Value::Str(s))) => Err(s.as_str().to_string()),
+        _ => Err("structseq register failed".to_string()),
+    }
 }

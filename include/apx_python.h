@@ -609,6 +609,7 @@ PyObject *PyComplex_FromDoubles(double real, double imag);
 double PyComplex_RealAsDouble(PyObject *);
 double PyComplex_ImagAsDouble(PyObject *);
 void PyErr_PrintEx(int exit_on_error);
+#define PyErr_Print() PyErr_PrintEx(1)
 int PyErr_WarnEx(PyObject *category, const char *message, Py_ssize_t stack_level);
 void PyErr_WriteUnraisable(PyObject *exc);
 PyObject *PyException_GetCause(PyObject *);
@@ -684,6 +685,88 @@ PyObject *PyUnicode_New(Py_ssize_t size, PyObject *maxchar);
 int Py_IsFinalizing(void);
 int Py_IsInitialized(void);
 PyObject *Py_GetConstant(unsigned int constant_id);
+
+/* --- Plan 10 S2: the buffer protocol tier ----------------------------
+   The Py_buffer struct (CPython pybuffer.h field order — stable abi3
+   shape), getbuffer/releasebuffer proc types, PyBUF flags, and the
+   PyObject_GetBuffer / PyBuffer_* / PyMemoryView_* /
+   PyStructSequence_* surface (crates/ap-ce/src/exports_buffer.rs). */
+
+typedef struct {
+    void *buf;
+    PyObject *obj;        /* owned reference */
+    Py_ssize_t len;
+    Py_ssize_t itemsize;
+    int readonly;
+    int ndim;
+    char *format;
+    Py_ssize_t *shape;
+    Py_ssize_t *strides;
+    Py_ssize_t *suboffsets;
+    void *internal;
+} apx_Py_buffer;
+#define Py_buffer apx_Py_buffer
+
+typedef int (*getbufferproc)(PyObject *, apx_Py_buffer *, int);
+typedef void (*releasebufferproc)(PyObject *, apx_Py_buffer *);
+
+#define PyBUF_MAX_NDIM 64
+#define PyBUF_SIMPLE 0
+#define PyBUF_WRITABLE 0x0001
+#define PyBUF_WRITEABLE PyBUF_WRITABLE
+#define PyBUF_FORMAT 0x0004
+#define PyBUF_ND 0x0008
+#define PyBUF_STRIDES (0x0010 | PyBUF_ND)
+#define PyBUF_C_CONTIGUOUS (0x0020 | PyBUF_STRIDES)
+#define PyBUF_F_CONTIGUOUS (0x0040 | PyBUF_STRIDES)
+#define PyBUF_ANY_CONTIGUOUS (0x0080 | PyBUF_STRIDES)
+#define PyBUF_INDIRECT (0x0100 | PyBUF_STRIDES)
+#define PyBUF_CONTIG (PyBUF_ND | PyBUF_WRITABLE)
+#define PyBUF_CONTIG_RO (PyBUF_ND)
+#define PyBUF_STRIDED (PyBUF_STRIDES | PyBUF_WRITABLE)
+#define PyBUF_STRIDED_RO (PyBUF_STRIDES)
+#define PyBUF_RECORDS (PyBUF_STRIDES | PyBUF_WRITABLE | PyBUF_FORMAT)
+#define PyBUF_RECORDS_RO (PyBUF_STRIDES | PyBUF_FORMAT)
+#define PyBUF_FULL (PyBUF_INDIRECT | PyBUF_WRITABLE | PyBUF_FORMAT)
+#define PyBUF_FULL_RO (PyBUF_INDIRECT | PyBUF_FORMAT)
+#define PyBUF_READ  0x100
+#define PyBUF_WRITE 0x200
+
+int PyObject_CheckBuffer(PyObject *obj);
+int PyObject_GetBuffer(PyObject *obj, apx_Py_buffer *view, int flags);
+void PyBuffer_Release(apx_Py_buffer *view);
+int PyBuffer_IsContiguous(const apx_Py_buffer *view, char fort);
+int PyBuffer_FillInfo(apx_Py_buffer *view, PyObject *o, void *buf,
+                      Py_ssize_t len, int readonly, int flags);
+void PyBuffer_FillContiguousStrides(int ndims, Py_ssize_t *shape,
+                                    Py_ssize_t *strides, int itemsize,
+                                    char fort);
+PyObject *PyMemoryView_FromObject(PyObject *base);
+PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags);
+PyObject *PyMemoryView_FromBuffer(const apx_Py_buffer *info);
+PyObject *PyMemoryView_GetContiguous(PyObject *base, int buffertype,
+                                     char order);
+
+/* The struct-sequence exposure (PyStructSequence_Field's name/doc pair
+   flattened: the C consumers build a NULL-terminated char* array). */
+typedef struct {
+    const char *name;
+    const char *doc;
+} apx_PyStructSequence_Field;
+#define PyStructSequence_Field apx_PyStructSequence_Field
+typedef struct {
+    const char *name;
+    int n_in_sequence;
+    apx_PyStructSequence_Field *fields;
+} apx_PyStructSequence_Desc;
+#define PyStructSequence_Desc apx_PyStructSequence_Desc
+
+void PyStructSequence_InitType(PyObject *type_, const char *name,
+                               apx_PyStructSequence_Field *fields);
+PyObject *PyStructSequence_New(PyObject *type_);
+void PyStructSequence_SetItem(PyObject *o, Py_ssize_t i, PyObject *v);
+PyObject *PyStructSequence_GetItem(PyObject *o, Py_ssize_t i);
+PyObject *PyStructSequence_NewType(apx_PyStructSequence_Desc *desc);
 
 /* --- leaf tier1-pydiff: arm-neutral aliases for the differential -----
    sources (tests/ce-s1/pydantic_diff.c). The CPython arm defines the
