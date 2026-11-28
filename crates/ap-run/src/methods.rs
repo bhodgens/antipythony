@@ -149,7 +149,17 @@ pub fn subscript_key(v: &Value) -> Result<Key, Flow> {
             })
         }
         Value::Int(_) | Value::Bool(_) => {
-            Ok(Key::Index(v.as_int().and_then(|i| i.to_i64()).unwrap_or(0)))
+            // A3: CPython raises IndexError "cannot fit 'int' into an
+            // index-sized integer" when the index does not fit a C ssize_t
+            // (PyNumber_AsSsize_t with the IndexError override). The old
+            // `.unwrap_or(0)` silently read element 0.
+            match v.as_int().and_then(|i| i.to_i64()) {
+                Some(i) => Ok(Key::Index(i)),
+                None => Err(raise(
+                    "IndexError",
+                    "cannot fit 'int' into an index-sized integer",
+                )),
+            }
         }
         Value::Float(_) => Ok(Key::Float),
         other => Ok(Key::Other(other.clone())),
@@ -1200,17 +1210,18 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                                 crate::iter::collect(&it)
                             }
                         };
-                        // span items [start, stop) removed, `items` inserted
-                        // (append-before-insertion-point via set+push shim).
+                        // span items [start, stop) removed, `items` spliced
+                        // in at `start`. A4: the old set+push shim dropped
+                        // the tail whenever the replacement was SHORTER than
+                        // the removed span (a[1:4]='xy' -> [0,'x','y'],
+                        // losing the trailing 4) — CPython splices, keeping
+                        // every element after the span.
+                        let tail: Vec<Value> = l.items().to_vec();
                         l.remove_range(start as usize, stop as usize);
-                        for (off, item) in items.iter().enumerate() {
-                            let pos = start as usize + off;
-                            if pos < l.len() {
-                                l.set_at(pos, item.clone());
-                            } else {
-                                l.append(item.clone());
-                            }
+                        for (off, item) in items.into_iter().enumerate() {
+                            l.insert_at(start as usize + off, item);
                         }
+                        let _ = tail;
                         return Ok(());
                     }
                     let start = clamp(lo.unwrap_or(0));
@@ -2254,6 +2265,12 @@ pub fn call_method(
             if args.len() >= 2 {
                 let idx_v = args[0].as_int().and_then(|i| i.to_i64()).unwrap_or(0);
                 let len = l.len() as i64;
+                // A10: CPython clamps the insert index to [-len, len] BEFORE
+                // the negative shift: insert(-1, x) on [1,2,3] puts x before
+                // the last element ([1,2,x,3]), not at the front. The old
+                // `(len + idx_v).max(0)` sent every negative index <= -len
+                // (including -1 on short lists) to 0.
+                let idx_v = idx_v.clamp(-len, len);
                 let idx = if idx_v < 0 {
                     (len + idx_v).max(0)
                 } else {
@@ -2263,6 +2280,11 @@ pub fn call_method(
                 // tail clone + remove_range + re-append).
                 l.insert_at(idx.min(l.len()), args[1].clone());
             }
+            // A10 (dotted route): `l.insert(...)` reaches call_method as the
+            // plain name "insert" (interp.rs BoundMethod arm), NOT through
+            // the ("pylist", "insert") native tag — that arm is only for
+            // `list.insert(l, ...)` unbound calls (builtins_modules.rs,
+            // non-owned). Both routes need the CPython clamp.
             Some(Ok(Value::None))
         }
         (Value::List(l), "extend") => {

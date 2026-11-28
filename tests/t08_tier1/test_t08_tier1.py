@@ -96,7 +96,12 @@ SPECS = {
 }
 CONTRACT = REPO_ROOT / "docs" / "compat-contract.md"
 
-XFAIL_REASON = "awaits 02.05 tier-1 (CLIF/IC/OSR/deopt) + antipythony run mode flags"
+# H11 (test-integrity): 02.05 tier-1 (CLIF/IC/OSR/deopt) + the run-mode flags
+# have LANDED (see AGENTS.md 02.05 split-complete block), so the old
+# "awaits 02.05" reason was stale and hid the real remaining blocker. The
+# markers stay (these cross-mode/adaptive probes are not all green yet) but
+# the reason now names the actual open work.
+XFAIL_REASON = "tier-1 landed (02.05); remaining: cross-mode/adaptive parity gaps tracked in T-08 doc"
 
 RUN_TIMEOUT = int(os.environ.get("APX_T08_TIMEOUT", "120"))
 

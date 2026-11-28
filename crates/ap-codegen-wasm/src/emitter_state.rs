@@ -113,10 +113,16 @@ pub const FN_SUPER_MRO_GET: u32 = 74; // (o super-obj, str) -> o  lookup after t
                                       // receiver, appended after 74 — dense, never renumbered.
                                       // FN_FIRST_USER moves 75 -> 76 for it.
 pub const FN_BOUND_OBJ: u32 = 75; // (o receiver) -> o  self for the call (null = use the args as-is)
+// bughunt wasmfix: float repr helpers, appended after 75 — dense, never
+// renumbered. FN_FIRST_USER moves 75 -> 77 for this block.
+pub const FN_APPEND_F64: u32 = 76; // (f64, i32 ptr) -> i32  float digits
+pub const FN_FLOAT_TO_STR: u32 = 77; // (o $float) -> $str   D9 print(1.5)
+// bughunt wasmfix: 128-bit widen (D2 mul overflow), appended after 77.
+pub const FN_WIDEN_128: u32 = 78; // (i64 lo, i64 hi) -> o  bigint promote
 /// First wasm function index of the EMITTED user functions (Item::FnDef /
 /// Stmt::LocalDef), which follow the prelude densely. `_start` is
 /// computed at emit time as FN_FIRST_USER + n_user_fns.
-pub const FN_FIRST_USER: u32 = 76;
+pub const FN_FIRST_USER: u32 = 79;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback

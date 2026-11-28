@@ -1063,6 +1063,11 @@ pub const FT_ITER_CONTAINS: u32 = 108;
 /// returns (wasm `throw` is stack-polymorphic; the trailing null filler is
 /// validator-visible but unreachable).
 pub const FT_STOP_ITER: u32 = 109;
+/// bughunt wasmfix: (f64, i32 ptr) -> i32 — append_f64 (D9 float repr).
+pub const FT_F_OI: u32 = 110;
+/// bughunt wasmfix: (i64 lo, i64 hi) -> o — widen a 128-bit product to a
+/// $pyobj int (D2 mul overflow promotion). 111.
+pub const FT_WIDEN_128: u32 = 111;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let o = || pyobj_ref();
@@ -1176,6 +1181,10 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     // 109 FT_STOP_ITER: (o value, i32 empty-flag) -> o — build+throw
     //     StopIteration(args); never returns (throw is stack-polymorphic)
     types.ty().function([o(), i32v()], [o()]);
+    // 110 FT_F_OI: (f64, i32 ptr) -> i32 — bughunt wasmfix append_f64
+    types.ty().function([f64v(), i32v()], [i32v()]);
+    // 111 FT_WIDEN_128: (i64 lo, i64 hi) -> o — bughunt wasmfix widen_128
+    types.ty().function([i64v(), i64v()], [o()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).

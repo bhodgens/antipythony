@@ -1371,15 +1371,62 @@ impl<'s> Lowerer<'s> {
         Ok(clauses)
     }
 
+    /// F2: render a big (u64-overflowing) integer literal as DECIMAL digits.
+    /// ruff stores such a literal as its original source token, which may be
+    /// hex/octal/binary/underscored — `Int::parse_base10` (the runtime bigint
+    /// parser) only accepts base-10, so the token must be transcoded here
+    /// where the radix is known. Small literals never reach this path.
+    fn bigint_decimal_digits(i: &ast::Int) -> String {
+        let token = i.to_string();
+        let (radix, digits) = if let Some(rest) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            (16u32, rest)
+        } else if let Some(rest) = token
+            .strip_prefix("0o")
+            .or_else(|| token.strip_prefix("0O"))
+        {
+            (8, rest)
+        } else if let Some(rest) = token
+            .strip_prefix("0b")
+            .or_else(|| token.strip_prefix("0B"))
+        {
+            (2, rest)
+        } else {
+            (10, token.as_str())
+        };
+        let cleaned: String = digits.chars().filter(|&c| c != '_').collect();
+        match u64::from_str_radix(&cleaned, radix) {
+            Ok(v) => v.to_string(),
+            // Genuine overflow beyond u64 in a non-decimal literal: fold the
+            // magnitude by hand (acc = acc*radix + d) so the decimal string is
+            // exact for arbitrarily wide literals.
+            Err(_) => {
+                let mut acc: u128 = 0;
+                for c in cleaned.chars() {
+                    let d = c.to_digit(radix).unwrap_or(0) as u128;
+                    acc = acc * (radix as u128) + d;
+                }
+                acc.to_string()
+            }
+        }
+    }
+
     fn lower_number(&mut self, n: &ast::Number) -> Expr {
         match n {
             ast::Number::Int(i) => {
                 // Literal ints are non-negative in source (unary minus is a
                 // separate expr). Small path: u64 -> i128. Big path: digits
-                // verbatim (C-12/C-13 arbitrary precision).
+                // verbatim (C-12/C-13 arbitrary precision). F2: a hex/oct/bin
+                // literal that overflows u64 is stored by ruff as the ORIGINAL
+                // token (e.g. `0x1_0000_0000_0000_0000`) — its digits are NOT
+                // base-10, so `Int::parse_base10` must never see them (that was
+                // the `SystemError: bad bigint literal`). Transcode the token
+                // to decimal here, where the radix is known.
                 match i.as_u64() {
                     Some(v) => self.b.int_lit(v as i128),
-                    None => self.b.int_big_lit(i.to_string()),
+                    None => self.b.int_big_lit(Self::bigint_decimal_digits(i)),
                 }
             }
             ast::Number::Float(f) => self.b.float_lit(*f),

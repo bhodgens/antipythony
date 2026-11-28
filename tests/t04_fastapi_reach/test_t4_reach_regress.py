@@ -22,6 +22,7 @@ def _bin():
     # The worktree layout: this file lives at <wt>/tests/t04_fastapi_reach/.
     wt = _osp.dirname(_osp.dirname(_osp.dirname(_osp.abspath(__file__))))
     for cand in (
+        _osp.join(wt, "target-0304c", "debug", "antipythony"),
         _osp.join(wt, "target-t4", "debug", "antipythony"),
         _osp.join(wt, "target", "debug", "antipythony"),
         shutil.which("antipythony"),

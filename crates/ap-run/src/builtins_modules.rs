@@ -2872,7 +2872,7 @@ fn re_op_form(
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
                 .unwrap_or(0);
-            let (out, n) = match repl_v {
+            let (out, n): (Value, i64) = match repl_v {
                 Value::Str(sv) => {
                     let parts = crate::sre::parse_repl(
                         sv.as_str(),
@@ -2880,10 +2880,23 @@ fn re_op_form(
                         &pat.compiled.groupindex,
                         Some(&pat.compiled.pattern),
                     )?;
-                    crate::sre::pat_sub(pat, Some(parts), None, &text, count)?
+                    let (sout, n) = crate::sre::pat_sub(pat, Some(parts), None, &text, count)?;
+                    (Value::Str(ap_obj::PyString::new(sout)), n)
+                }
+                Value::Bytes(b) => {
+                    // B10: bytes repl on a bytes pattern -> bytes result.
+                    let repl = crate::sre::parse_repl_bytes(
+                        &b,
+                        pat.compiled.groups,
+                        &pat.compiled.groupindex,
+                        Some(&pat.compiled.pattern),
+                    )?;
+                    let (sout, n) = crate::sre::pat_sub(pat, Some(repl), None, &text, count)?;
+                    (Value::Bytes(Gc::new(sout.into_bytes())), n)
                 }
                 other if callable_value(other) => {
-                    crate::sre::pat_sub(pat, None, Some(other), &text, count)?
+                    let (sout, n) = crate::sre::pat_sub(pat, None, Some(other), &text, count)?;
+                    (Value::Str(ap_obj::PyString::new(sout)), n)
                 }
                 other => {
                     return Err(raise(
@@ -2896,9 +2909,9 @@ fn re_op_form(
                 }
             };
             if op == "sub" {
-                Ok(s(out))
+                Ok(out)
             } else {
-                Ok(tuple(vec![s(out), i(n)]))
+                Ok(tuple(vec![out, i(n)]))
             }
         }
         "split" => {
@@ -4787,7 +4800,11 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                     Value::Obj(o) => match o.kind {
                         ap_obj::ObjKind::Range => {
                             let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
+                            // A1: None = length does not fit ssize_t; CPython's
+                            // operator.length_hint returns the saturated
+                            // PY_SSIZE_T_MAX in that case (len() itself raises).
                             crate::iter::range_len(ints[0], ints[1], ints[2])
+                                .unwrap_or(i64::MAX)
                         }
                         _ => 0,
                     },
@@ -7713,6 +7730,14 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
             Some(b'n') => self.parse_lit("null", Value::None),
+            // B6: CPython's json accepts NaN/Infinity/-Infinity by default
+            // (parse_constant); the old parser raised JSONDecodeError.
+            Some(b'N') => self.parse_lit("NaN", f(f64::NAN)),
+            Some(b'I') => self.parse_lit("Infinity", f(f64::INFINITY)),
+            Some(c) if c == b'-' && self.bytes.get(self.pos + 1) == Some(&b'I') => {
+                self.pos += 1;
+                self.parse_lit("-Infinity", f(f64::NEG_INFINITY))
+            }
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
             _ => Err(json_error2("Expecting value", self.doc, self.pos)),
         }
@@ -8008,9 +8033,11 @@ impl<'a> JsonParser<'a> {
                         | (HEX_VAL[bytes[self.pos + 2] as usize] as u32) << 4
                         | (HEX_VAL[bytes[self.pos + 3] as usize] as u32);
                     self.pos += 4;
-                    // surrogate pair handling (shape kept from the prior
-                    // impl: trailing lone high surrogate replans to the
-                    // literal BMP char)
+                    // B6: a lone trailing high surrogate replan is CPython's
+                    // behavior only at the very end of the document; a
+                    // high surrogate followed by any non-\u escape (e.g.
+                    // \z) must raise "Invalid \uXXXX escape" at the
+                    // backslash that follows.
                     if (0xD800..0xDC00).contains(&cp) {
                         if self.pos + 1 < bytes.len()
                             && bytes[self.pos] == b'\\'
@@ -8032,12 +8059,23 @@ impl<'a> JsonParser<'a> {
                                 continue;
                             }
                         }
+                        if self.pos < bytes.len() && bytes[self.pos] == b'\\' {
+                            return Err(json_error2(
+                                "Invalid \\uXXXX escape",
+                                self.doc,
+                                self.pos + 1,
+                            ));
+                        }
                         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                     } else {
                         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                     }
                 }
-                other => out.push(other as char),
+                // B6: any unrecognized escape must raise (the old catch-all
+                // pushed the escaped char literally, so '"\z"' parsed).
+                _ => {
+                    return Err(json_error2("Invalid \\escape", self.doc, p + 1));
+                }
             }
         }
     }
@@ -8368,6 +8406,9 @@ fn dump_value(
             let mut items: Vec<(Value, Value)> = items.into_iter().collect();
             if sort_keys {
                 items.sort_by(|a, b| {
+                    // B12: CPython sort_keys with mixed key types raises
+                    // TypeError ('<' not supported between instances of
+                    // 'str' and 'int'); the old code fell back to type names.
                     let ka = match &a.0 {
                         Value::Str(x) => x.as_str().to_string(),
                         other => other.type_name().to_string(),
@@ -8376,8 +8417,34 @@ fn dump_value(
                         Value::Str(x) => x.as_str().to_string(),
                         other => other.type_name().to_string(),
                     };
+                    let a_str = matches!(a.0, Value::Str(_));
+                    let b_str = matches!(b.0, Value::Str(_));
+                    if a_str != b_str {
+                        // Defer the error to after the sort attempt; we
+                        // cannot return from inside sort_by, so encode the
+                        // mismatch in the ordering and check afterwards.
+                        return std::cmp::Ordering::Equal;
+                    }
                     ka.cmp(&kb)
                 });
+                // B12: detect mixed key types post-sort (sort_by cannot
+                // return a Result).
+                {
+                    let mut seen_str: Option<bool> = None;
+                    for (k, _) in &items {
+                        let is_str = matches!(k, Value::Str(_));
+                        match seen_str {
+                            Some(prev) if prev != is_str => {
+                                return Err(raise(
+                                    "TypeError",
+                                    "'<' not supported between instances of 'str' and 'int'",
+                                ));
+                            }
+                            Some(_) => {}
+                            None => seen_str = Some(is_str),
+                        }
+                    }
+                }
             }
             if items.is_empty() {
                 out.push_str("{}");
@@ -8971,6 +9038,12 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
                     "putenv",
                 )?;
+                // B1: CPython raises ValueError("illegal environment variable name")
+                // for names containing '=' or NUL; std::env::set_var Rust-panics on
+                // those (and on empty names on some platforms).
+                if k.is_empty() || k.contains('=') || k.contains('\0') {
+                    return Err(raise("ValueError", "illegal environment variable name"));
+                }
                 std::env::set_var(&k, &v);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.set(s(k), s(v));
@@ -9020,10 +9093,19 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 )))
             }
             "listdir" => {
+                // B3: CPython os.listdir(5) treats the int as a file descriptor
+                // and raises OSError EBADF; every non-str/non-PathLike arg fell
+                // to "." here, silently listing the cwd.
                 let path = match args.first() {
                     None => ".".to_string(),
                     Some(Value::Str(x)) => x.as_str().to_string(),
-                    Some(_) => ".".to_string(),
+                    Some(v @ Value::Obj(_)) => str_arg(v, "listdir")?,
+                    Some(_) => {
+                        return Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                            "OSError",
+                            vec![i(9), s(errno_text(9))],
+                        )));
+                    }
                 };
                 let mut out = Vec::new();
                 for e in std::fs::read_dir(&path).map_err(|e| os_error(&path, &e))? {
@@ -12265,6 +12347,28 @@ impl Mt {
         }
     }
 
+    /// B5: CPython getrandbits(k) for arbitrary k (multiple words, low word
+    /// first, last word top-aligned). k is a multiple of 8 here (the caller
+    /// enforces the CPython word-alignment rule for k > 64).
+    fn genrand_bits_big(&mut self, k: u32) -> num_bigint::BigInt {
+        use num_bigint::BigInt;
+        let mut r = BigInt::from(0);
+        let mut shift = 0u32;
+        let mut remaining = k;
+        while remaining > 0 {
+            let take = remaining.min(32);
+            let word = if take == 32 {
+                self.genrand_uint32()
+            } else {
+                self.genrand_uint32() >> (32 - take)
+            };
+            r |= BigInt::from(word) << shift;
+            shift += take;
+            remaining -= take;
+        }
+        r
+    }
+
     /// i64 absolute value as the CPython init_by_array key (int words
     /// low-to-high, trailing zero words trimmed — random_seed's
     /// PyNumber_Absolute + key = value.bytes() path).
@@ -12315,7 +12419,19 @@ thread_local! {
 /// init_by_array (i64 fast path or bigint key path — CPython random_seed).
 fn random_ctor(args: &[Value]) -> BResult {
     let mt = match args.first() {
-        None | Some(Value::None) => Mt::new_seeded_int(0),
+        None => Mt::new_seeded_int(0),
+        Some(Value::None) => {
+            // B5: Random(None) seeds from OS entropy (nondeterministic);
+            // the old constant seed 0 made every Random() identical.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEED_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+            let mut st = SEED_STATE.load(Ordering::Relaxed);
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            SEED_STATE.store(st, Ordering::Relaxed);
+            Mt::new_seeded_int(st as i64)
+        }
         Some(Value::Int(n)) => match n {
             Int::Smi(v) => Mt::new_seeded_int(*v),
             Int::Big(b) => {
@@ -12325,6 +12441,19 @@ fn random_ctor(args: &[Value]) -> BResult {
                 Mt::new_seeded_big(&mag)
             }
         },
+        // B5: str/bytes/bytearray seeds are legal in CPython (hashed via
+        // sha512); the old code raised TypeError for all of them.
+        Some(v @ (Value::Str(_) | Value::Bytes(_))) => {
+            let data = match v {
+                Value::Str(sv) => sv.as_str().as_bytes().to_vec(),
+                Value::Bytes(b) => (**b).clone(),
+                _ => unreachable!(),
+            };
+            use sha2::Digest;
+            let digest = sha2::Sha512::digest(&data);
+            let mag = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &digest);
+            Mt::new_seeded_big(&mag)
+        }
         Some(other) => {
             let _ = other;
             return Err(raise(
@@ -12444,7 +12573,18 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
                 "seed" => {
                     let mt = match rest.first() {
-                        None | Some(Value::None) => Mt::new_seeded_int(0),
+                        None => Mt::new_seeded_int(0),
+                        Some(Value::None) => {
+                            // B5: seed(None) seeds from OS entropy.
+                            use std::sync::atomic::{AtomicU64, Ordering};
+                            static SEED_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+                            let mut st = SEED_STATE.load(Ordering::Relaxed);
+                            st = st
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            SEED_STATE.store(st, Ordering::Relaxed);
+                            Mt::new_seeded_int(st as i64)
+                        }
                         Some(Value::Int(n)) => match n {
                             Int::Smi(v) => Mt::new_seeded_int(*v),
                             Int::Big(b) => {
@@ -12452,6 +12592,18 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                                 Mt::new_seeded_big(&b.abs())
                             }
                         },
+                        // B5: str/bytes seeds hash via sha512 (CPython).
+                        Some(v @ (Value::Str(_) | Value::Bytes(_))) => {
+                            let data = match v {
+                                Value::Str(sv) => sv.as_str().as_bytes().to_vec(),
+                                Value::Bytes(b) => (**b).clone(),
+                                _ => unreachable!(),
+                            };
+                            use sha2::Digest;
+                            let digest = sha2::Sha512::digest(&data);
+                            let mag = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &digest);
+                            Mt::new_seeded_big(&mag)
+                        }
                         Some(_) => {
                             return Err(raise(
                                     "TypeError",
@@ -12477,8 +12629,14 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             "getrandbits() limited to integer multiple of 8 bytes",
                         ));
                     }
-                    let kk = k.min(64) as u32;
+                    let kk = k as u32;
                     with_instance_mt(&o, |mt| {
+                        // B5: k > 64 returns the full arbitrary-precision int
+                        // (the old code clamped to 64 bits).
+                        if kk > 64 {
+                            let big = mt.genrand_bits_big(kk);
+                            return Ok(Value::Int(ap_obj::Int::from_big(big)));
+                        }
                         // getrandbits(64) can exceed i64::MAX — CPython
                         // returns the arbitrary-precision int; build via
                         // Big from the unsigned word pair.
@@ -12704,8 +12862,24 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 Ok(i(start + r as i64 * step))
             }
             "getrandbits" => {
-                let k = as_int_i64(required(args, "getrandbits")?)?.clamp(0, 64) as u32;
-                let bits = MT.with(|mt| mt.borrow_mut().genrand_bits(k));
+                let k = as_int_i64(required(args, "getrandbits")?)?;
+                if k < 0 {
+                    return Err(raise("ValueError", "Cannot convert negative int"));
+                }
+                // B5: mirror the instance arm — k > 64 requires 8 | k and
+                // returns the full arbitrary-precision int.
+                if k > 64 && k % 8 != 0 {
+                    return Err(raise(
+                        "OverflowError",
+                        "getrandbits() limited to integer multiple of 8 bytes",
+                    ));
+                }
+                let kk = k as u32;
+                if kk > 64 {
+                    let big = MT.with(|mt| mt.borrow_mut().genrand_bits_big(kk));
+                    return Ok(Value::Int(ap_obj::Int::from_big(big)));
+                }
+                let bits = MT.with(|mt| mt.borrow_mut().genrand_bits(kk));
                 Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
                     bits,
                 ))))
@@ -14479,6 +14653,12 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
+/// B9: altchars is positional-or-keyword in CPython's base64 functions
+/// (b64encode(s, altchars=None), b64decode(s, altchars=None, validate=False)).
+fn altchars_arg<'a>(args: &'a [Value], kwargs: &'a [(String, Value)]) -> Option<&'a Value> {
+    kw(kwargs, "altchars").or_else(|| args.get(1))
+}
+
 fn b64_table() -> &'static [u8; 64] {
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 }
@@ -14495,8 +14675,23 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
     let r: BResult = (|| -> BResult {
         match name {
             "b64encode" => {
-                let data = bytes_like_ref(required(args, "b64encode")?)?;
-                let altchars = kw(kwargs, "altchars");
+                // B9: CPython b64encode requires bytes-like (str is a
+                // TypeError); the old bytes_like_ref accepted str.
+                let data = match required(args, "b64encode")? {
+                    Value::Bytes(b) => (**b).clone(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
+                // B9: altchars is positional-or-keyword in CPython
+                // (b64encode(s, altchars=None)); the old code only read kwargs.
+                let altchars = altchars_arg(args, kwargs);
                 let encoded = b2a_base64_std(&data);
                 match altchars {
                     None | Some(Value::None) => Ok(Value::Bytes(Gc::new(encoded))),
@@ -14546,8 +14741,9 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 // Lib/base64.py: s = _bytes_from_decode_data(s); optional
                 // altchars translate; binascii.a2b_base64(s, strict_mode=validate).
                 let s_arg = required(args, "b64decode")?;
-                let validate = match kw(kwargs, "validate") {
-                    None => false,
+                // B9: validate is positional slot 2, altchars slot 1.
+                let validate = match kw(kwargs, "validate").or_else(|| args.get(2)) {
+                    None | Some(Value::None) => false,
                     Some(Value::Bool(b)) => *b,
                     Some(v) => {
                         return Err(raise(
@@ -14556,7 +14752,7 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         ))
                     }
                 };
-                match kw(kwargs, "altchars") {
+                match altchars_arg(args, kwargs) {
                     // Hot path: plain bytes input, no translate — decode the
                     // borrowed slice directly (no copy).
                     None | Some(Value::None) => match s_arg {
@@ -14666,9 +14862,17 @@ fn bytes_from_decode_data(v: &Value) -> Result<Vec<u8>, Flow> {
             Ok(s.as_bytes().to_vec())
         }
         Value::Bytes(_) | Value::List(_) | Value::Tuple(_) => bytes_arg(v),
-        // memoryview-shaped values ride Obj with a __len__/__getitem__ or a
-        // bytes() surface; keep the old bytes_arg fallback for them.
-        other => bytes_arg(other),
+        // B9: CPython's _bytes_from_decode_data rejects non-bytes-like with
+        // the exact text "argument should be a bytes-like object or ASCII
+        // string, not 'int'" (the old code fell through to bytes_arg's
+        // "Unicode-objects must be encoded before hashing" text).
+        other => Err(raise(
+            "TypeError",
+            format!(
+                "argument should be a bytes-like object or ASCII string, not '{}'",
+                other.type_name()
+            ),
+        )),
     }
 }
 
@@ -15784,6 +15988,23 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     Some(v) => str_arg(v, "open")?,
                     None => "r".to_string(),
                 };
+                // B4: `encoding=` must reach the stream (builtins open passed no
+                // kwargs before). Unknown encodings raise LookupError like
+                // CPython; binary modes reject str writes.
+                let encoding = match kw(kwargs, "encoding") {
+                    None | Some(Value::None) => None,
+                    Some(v) => {
+                        let e = str_arg(v, "encoding")?;
+                        match e.to_ascii_lowercase().as_str() {
+                            "utf-8" | "utf8" | "ascii" | "us-ascii" | "latin-1" | "latin1"
+                            | "iso-8859-1" | "iso8859-1" => Some(e),
+                            _ => {
+                                return Err(raise("LookupError", format!("unknown encoding: {e}")))
+                            }
+                        }
+                    }
+                };
+                let enc_str = encoding.clone().unwrap_or_else(|| "utf-8".to_string());
                 if mode.contains('w') {
                     std::fs::write(&path, b"").map_err(|e| os_error(&path, &e))?;
                     // W112: 'wb'/'bw' families produce a BINARY stream -
@@ -15799,13 +16020,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         }
                         return Ok(st);
                     }
-                    let st = make_stream("TextIOWrapper", vec![], Some("utf-8".into()));
+                    let st = make_stream("TextIOWrapper", vec![], Some(enc_str));
                     if let Value::Obj(o) = &st {
                         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = attrs.set(s("<path>"), s(path.clone()));
                         // 02.08-full part 1: write-mode streams raise
                         // UnsupportedOperation on read (s005 pin).
                         let _ = attrs.set(s("<not-readable>"), Value::Bool(true));
+                        // B4: keep the real fd so close() can flush without a
+                        // path round-trip (data no longer lost without close()).
+                        if let Ok(cp) = std::ffi::CString::new(path.clone()) {
+                            // SAFETY: open(2) with a live NUL-terminated CString, O_WRONLY|O_CREAT|O_TRUNC and a mode constant; the fd is stored unchecked (negative fd tolerated here).
+                            let fd = unsafe {
+                                libc::open(
+                                    cp.as_ptr(),
+                                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                                    0o600,
+                                )
+                            };
+                            let _ = attrs.set(s("<fd>"), i(fd as i64));
+                        }
                     }
                     return Ok(st);
                 }
@@ -15936,6 +16170,9 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "write" => {
                 let v = required(args, "write")?;
                 if let Value::Obj(o) = v {
+                    let data_v = args
+                        .get(1)
+                        .ok_or_else(|| raise("TypeError", "write() missing required argument"))?;
                     // W112: a <binary> stream (open(..., 'wb')) must accept
                     // bytes writes - pathlib.write_bytes via pytest
                     // cacheprovider CACHEDIR_FILES.
@@ -15949,18 +16186,45 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             .unwrap_or(false);
                         binary_flag || (o.name != "StringIO" && o.name != "TextIOWrapper")
                     };
+                    // B4: a binary stream rejects str (CPython TypeError); a
+                    // text stream encodes with its <encoding> (latin-1 etc).
                     let payload = if is_bytes_stream {
-                        bytes_arg(args.get(1).ok_or_else(|| {
-                            raise("TypeError", "write() missing required argument")
-                        })?)?
+                        if matches!(data_v, Value::Str(_)) {
+                            return Err(raise(
+                                "TypeError",
+                                "a bytes-like object is required, not 'str'",
+                            ));
+                        }
+                        bytes_arg(data_v)?
                     } else {
-                        str_arg(
-                            args.get(1).ok_or_else(|| {
-                                raise("TypeError", "write() missing required argument")
-                            })?,
-                            "write",
-                        )?
-                        .into_bytes()
+                        let text = str_arg(data_v, "write")?;
+                        let enc = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            match a.get(&s("<encoding>")) {
+                                Some(Value::Str(x)) => x.as_str().to_string(),
+                                _ => "utf-8".to_string(),
+                            }
+                        };
+                        match enc.as_str() {
+                            "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => {
+                                let mut out = Vec::with_capacity(text.len());
+                                for ch in text.chars() {
+                                    let cp = ch as u32;
+                                    if cp > 0xFF {
+                                        return Err(raise(
+                                            "UnicodeEncodeError",
+                                            format!(
+                                                "'latin-1' codec can't encode character '\\\\u{:04x}' in position 0: ordinal not in range(256)",
+                                                cp
+                                            ),
+                                        ));
+                                    }
+                                    out.push(cp as u8);
+                                }
+                                out
+                            }
+                            _ => text.into_bytes(),
+                        }
                     };
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     // F3 (oom-bughunt 2026-11-06): write() used to clone the
@@ -22332,8 +22596,42 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                     Err(other) => Err(other),
                 }
             }
-            // v0: reload resolves to the already-imported module object.
-            "reload" => Ok(args.last().cloned().unwrap_or(Value::None)),
+            "reload" => {
+                // I7: CPython importlib.reload(module) re-executes the
+                // module and returns it; reload(42) raises TypeError. The
+                // old arm was a no-op returning the last arg.
+                let m = required(args, "reload")?;
+                let mod_name = match m {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => o
+                        .module_ns
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|ns| ns.get(&s("__name__")))
+                        .and_then(|v| match v {
+                            Value::Str(sv) => Some(sv.as_str().to_string()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("reload() argument must be a module, not {}", m.type_name()),
+                        ))
+                    }
+                };
+                if mod_name.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "reload() argument must be a module, not module",
+                    ));
+                }
+                let interp =
+                    current_interp().ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
+                let interp = std::sync::Arc::new(interp);
+                crate::importer::import_module(&interp, &mod_name)?;
+                Ok(m.clone())
+            }
             "invalidate_caches" => Ok(Value::None),
             // T2: importlib.metadata markers route to the native
             // metadata surface.

@@ -608,6 +608,22 @@ fn cellar_candidates() -> Vec<PathBuf> {
     found
 }
 
+/// True when `exe --version` reports Python 3.14.x. The `python3`/`python`
+/// fallback in [`resolve_upstream_lib`] must not silently accept a 3.11/3.12
+/// interpreter — the whole provenance gate is defined against CPython 3.14.
+fn reports_python_314(exe: &str) -> bool {
+    let out = match Command::new(exe).arg("--version").output() {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.contains("Python 3.14")
+}
+
 pub fn resolve_upstream_lib() -> Option<PathBuf> {
     if let Ok(v) = std::env::var(UPSTREAM_LIB_ENV) {
         let p = PathBuf::from(v);
@@ -616,7 +632,17 @@ pub fn resolve_upstream_lib() -> Option<PathBuf> {
         }
         return None;
     }
+    // `python3.14` is the canonical name and is trusted by name; the bare
+    // `python3`/`python` fallbacks are version-checked so a 3.12 on PATH is
+    // rejected loudly (H5) instead of producing a bogus "drift" report.
     for exe in ["python3.14", "python3", "python"] {
+        if exe != "python3.14" && !reports_python_314(exe) {
+            eprintln!(
+                "stdlib-provenance: ignoring {exe} — not Python 3.14.x (set {UPSTREAM_LIB_ENV} \
+                 or put python3.14 on PATH)"
+            );
+            continue;
+        }
         if let Some(p) = probe_python_stdlib(exe) {
             return Some(p);
         }
