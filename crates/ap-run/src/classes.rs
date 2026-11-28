@@ -5676,6 +5676,49 @@ pub fn is_list_derived_instance(v: &Value) -> bool {
     }
 }
 
+/// Issue #9: the string payload of a str-SUBCLASS instance (pygments
+/// `class include(str)`) — the builtin-base ctor parks it under __ap_str__.
+/// CPython: the instance IS the string; eq/hash/len/str/repr all answer from
+/// the payload. None for non-str-derived instances.
+pub fn str_derived_payload(v: &Value) -> Option<String> {
+    match v {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            let is_str_derived = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .map(|t| t.mro.lock().unwrap().iter().any(|m| m.name == "str"))
+                .unwrap_or(false);
+            if !is_str_derived {
+                return None;
+            }
+            match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_str__")))
+            {
+                Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Issue #9: does this class payload's MRO carry a synthesized `str` base?
+/// (The custom-__new__ super().__new__(cls, v) chain needs the MRO check
+/// alone — the instance payload isn't parked yet at that point.)
+pub fn str_derived_payload_of_class(t: &TypeRef) -> Option<()> {
+    if t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
+        Some(())
+    } else {
+        None
+    }
+}
+
 /// T2 (pytest -> pygments token.py `_TokenType(tuple)`): is this a
 /// UserInstance whose class MRO carries a synthesized `tuple` base? CPython
 /// tuple subclasses ARE tuples: len/index/slice/iter/contains/eq/`+` all

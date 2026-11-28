@@ -4050,12 +4050,6 @@ pub(crate) fn eval_expr(
                 }
             }
             attr_get(interp, &o, name)?.ok_or_else(|| {
-                let extra = match &o {
-                    Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
-                        format!(" (module '{}')", mo.name)
-                    }
-                    _ => String::new(),
-                };
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
                     let last = interp
                         .tb_frames
@@ -4123,15 +4117,34 @@ pub(crate) fn eval_expr(
                 // Flow-only inference).
                 let fv = w112_attr_fallback(&o, name);
                 let _ = fv;
-                raise(
-                    "AttributeError",
-                    format!(
-                        "'{}' object has no attribute '{}'{}",
-                        crate::classes::display_type_name(&o),
-                        name,
-                        { extra }
-                    ),
-                )
+                // CPython 3.14 module attribute-miss wording (issue #8
+                // family): "module 'json' has no attribute 'x'".
+                if let Value::Obj(mo) = &o {
+                    if mo.kind == ap_obj::ObjKind::Module {
+                        raise(
+                            "AttributeError",
+                            format!("module '{}' has no attribute '{}'", mo.name, name),
+                        )
+                    } else {
+                        raise(
+                            "AttributeError",
+                            format!(
+                                "'{}' object has no attribute '{}'",
+                                crate::classes::display_type_name(&o),
+                                name
+                            ),
+                        )
+                    }
+                } else {
+                    raise(
+                        "AttributeError",
+                        format!(
+                            "'{}' object has no attribute '{}'",
+                            crate::classes::display_type_name(&o),
+                            name
+                        ),
+                    )
+                }
             })
         }
         Expr::Subscript(obj, key, line) => {
@@ -5045,6 +5058,13 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             return Ok(r.is_truthy());
         }
         if matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
+            // Issue #9: str-SUBCLASS instances are str values — `in`
+            // is substring containment over the PAYLOAD.
+            if let Some(s) = crate::classes::str_derived_payload(b) {
+                if let Value::Str(needle) = a {
+                    return Ok(s.contains(needle.as_str()));
+                }
+            }
             // T2 (pygments _TokenType): tuple/list-derived instances contain
             // through their backing builtin (before the __iter__ miss).
             if crate::classes::is_tuple_derived_instance(b) {
@@ -8450,10 +8470,32 @@ fn call_value_inner_impl(
                                     }
                                 };
                                 let same = ap_obj::dict::values_eq(&x, &y);
-                                let out = if base.trim_start_matches('_') == "eq" {
-                                    same
+                                // Issue #9: str-SUBCLASS instances are str
+                                // values in CPython — str.__eq__ compares
+                                // the PAYLOAD (identity-eq alone returns
+                                // false for s == 'abc').
+                                let out = if !same {
+                                    let xs = crate::classes::str_derived_payload(&x);
+                                    let ys = crate::classes::str_derived_payload(&y);
+                                    match (&xs, &ys) {
+                                        (Some(a), Some(b)) => a == b,
+                                        (Some(a), None) => match &y {
+                                            Value::Str(sv) => a == sv.as_str(),
+                                            _ => false,
+                                        },
+                                        (None, Some(b)) => match &x {
+                                            Value::Str(sv) => sv.as_str() == b,
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    }
                                 } else {
-                                    !same
+                                    true
+                                };
+                                let out = if base.trim_start_matches('_') == "eq" {
+                                    out
+                                } else {
+                                    !out
                                 };
                                 return Ok(Value::Bool(out));
                             }
@@ -8484,7 +8526,13 @@ fn call_value_inner_impl(
                                             if !has_int_payload {
                                                 match attrs
                                                     .get(&Value::Str(PyString::new("_value_")))
-                                                {
+                                                    .or_else(|| {
+                                                        // Issue #9: str-subclass
+                                                        // instances hash by payload.
+                                                        attrs.get(&Value::Str(PyString::new(
+                                                            "__ap_str__",
+                                                        )))
+                                                    }) {
                                                     Some(p) => Some(p.clone()),
                                                     None => None,
                                                 }
@@ -8802,7 +8850,25 @@ fn call_value_inner_impl(
                             .cloned()
                             .unwrap_or(Value::None);
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
-                            return Ok(crate::classes::alloc_instance(&t));
+                            let obj = crate::classes::alloc_instance(&t);
+                            // Issue #9: str-SUBCLASS custom __new__ chains
+                            // (pygments pattern) — super().__new__(cls, v)
+                            // parks the string payload so repr/eq/len answer
+                            // from it (CPython: str.__new__(cls, v)).
+                            if let Some(s) = crate::classes::str_derived_payload_of_class(&t) {
+                                let val = args.get(1).cloned().unwrap_or(Value::None);
+                                if let Value::Str(sv) = val {
+                                    if let Value::Obj(io) = &obj {
+                                        let _ =
+                                            io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                                Value::Str(PyString::new("__ap_str__")),
+                                                Value::Str(sv.clone()),
+                                            );
+                                    }
+                                    let _ = s;
+                                }
+                            }
+                            return Ok(obj);
                         }
                         return Ok(Value::None);
                     }
@@ -8973,6 +9039,17 @@ fn call_value_inner_impl(
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "super" {
                                         return Ok(builtins::interned_type(interp, "super"));
                                     }
+                                    // Issue #5: hashlib hasher bound markers
+                                    // report builtin_function_or_method (bound
+                                    // C method), not "method".
+                                    if so.kind == ap_obj::ObjKind::BoundMethod
+                                        && so.name.starts_with("<hashlib.")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "builtin_function_or_method",
+                                        ));
+                                    }
                                     // T2 gate finding 3: type(int | str) is
                                     // types.UnionType, repr'd
                                     // <class 'typing.Union'> in CPython.
@@ -9099,6 +9176,29 @@ fn call_value_inner_impl(
                                                     } else {
                                                         o.name.as_str().to_string()
                                                     }
+                                                } else if o.kind == ap_obj::ObjKind::Opaque
+                                                    && o.name.ends_with("_HASH")
+                                                {
+                                                    // Issue #5: hashlib hash objects
+                                                    // are _hashlib.HASH (bare __name__
+                                                    // "HASH"; qualified form is repr).
+                                                    let t = builtins::interned_type(
+                                                        interp,
+                                                        "_hashlib.HASH",
+                                                    );
+                                                    if let Value::Obj(to) = &t {
+                                                        let mut rep = to
+                                                            .repr_text
+                                                            .lock()
+                                                            .unwrap_or_else(|p| p.into_inner());
+                                                        if rep.is_none() {
+                                                            *rep = Some(
+                                                                "<class '_hashlib.HASH'>"
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    return Ok(t);
                                                 } else if o.kind == ap_obj::ObjKind::Function
                                                     && o.attrs
                                                         .lock()
@@ -13102,6 +13202,11 @@ pub(crate) fn truthy(interp: &Arc<Interpreter>, v: &Value) -> Result<bool, Flow>
 
 /// User-protocol len(): __len__ via the type (S-03-22), exact error text.
 fn user_len(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<i64>, Flow> {
+    // Issue #9: str-SUBCLASS instances park their string under __ap_str__ —
+    // len(s) is the payload length (CPython: s IS a str).
+    if let Some(s) = crate::classes::str_derived_payload(v) {
+        return Ok(Some(s.chars().count() as i64));
+    }
     // T1 (scrapy fix pass): list-derived instances (traceback.StackSummary)
     // size via their backing list (synthesized `list` base has no __len__).
     if crate::classes::is_list_derived_instance(v) {
@@ -13562,6 +13667,11 @@ fn class_protocol_builtin(
                     _ => None,
                 };
                 payload_repr.unwrap_or_else(|| {
+                    // Issue #9: str-SUBCLASS instances are str values —
+                    // repr(s) is str.__repr__ of the PAYLOAD (quoted).
+                    if let Some(s) = crate::classes::str_derived_payload(subject.unwrap()) {
+                        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(&s))));
+                    }
                     Ok(Value::Str(PyString::new(default_instance_repr(
                         subject.unwrap(),
                     ))))
@@ -13647,13 +13757,21 @@ fn class_protocol_builtin(
                 .and_then(|e| e.py_str().map_err(Flow::from_py))
                 .map(|s| Value::Str(PyString::new(s))),
         ),
-        "str" if is_user_instance => Some(match user_repr(interp, subject.unwrap(), "__str__") {
-            Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
-            Ok(None) => Ok(Value::Str(PyString::new(default_instance_repr(
-                subject.unwrap(),
-            )))),
-            Err(f) => Err(f),
-        }),
+        "str" if is_user_instance => {
+            // Issue #9: str-SUBCLASS instances are str values in CPython —
+            // str(s) is the PAYLOAD even with no user __str__.
+            if let Some(s) = crate::classes::str_derived_payload(subject.unwrap()) {
+                Some(Ok(Value::Str(PyString::new(s))))
+            } else {
+                Some(match user_repr(interp, subject.unwrap(), "__str__") {
+                    Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
+                    Ok(None) => Ok(Value::Str(PyString::new(default_instance_repr(
+                        subject.unwrap(),
+                    )))),
+                    Err(f) => Err(f),
+                })
+            }
+        }
         "iter" if is_user_instance => Some(user_iter(interp, subject.unwrap())),
         "next" => {
             let v = args.first()?;
@@ -13843,6 +13961,18 @@ fn class_protocol_builtin(
                             })
                             .unwrap_or_else(|| "Thread".to_string());
                         let t = crate::builtins::interned_type(interp, &cls);
+                        return Some(Ok(t));
+                    }
+                    // Issue #5: hashlib hash objects are _hashlib.HASH —
+                    // __name__ bare "HASH", repr <class '_hashlib.HASH'>.
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name.ends_with("_HASH") {
+                        let t = crate::builtins::interned_type(interp, "_hashlib.HASH");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_hashlib.HASH'>".to_string());
+                            }
+                        }
                         return Some(Ok(t));
                     }
                 }
@@ -14265,6 +14395,10 @@ pub fn exception_value_of_instance_pub(v: &Value) -> Result<crate::exc_hier::Exc
 /// `<module.Class object at 0x...>` deterministiform (V066/C-24: the
 /// address digits are UNSPECIFIED; the prefix is byte-pinned).
 fn default_instance_repr(v: &Value) -> String {
+    // Issue #9: str-SUBCLASS instances are str values — repr is the payload.
+    if let Some(s) = crate::classes::str_derived_payload(v) {
+        return ap_obj::str_repr::str_repr(&s);
+    }
     match v {
         Value::Obj(o) => format!(
             "<{}.{} object at 0x{:x}>",
@@ -15207,6 +15341,18 @@ fn user_compare_value(
                         return Some(val.clone());
                     }
                 }
+                // Issue #9: str-SUBCLASS instances are str values in CPython —
+                // eq/hash against plain str compares the PAYLOAD.
+                if let Some(val) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_str__")))
+                {
+                    if matches!(val, Value::Str(_)) {
+                        return Some(val.clone());
+                    }
+                }
             }
         }
         None
@@ -15656,6 +15802,18 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 } else {
                     o.name.as_str()
                 }
+            }
+            // Issue #5: hashlib hash objects report _hashlib.HASH —
+            // __name__ is the bare "HASH"; the qualified form is the repr.
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name.ends_with("_HASH") => {
+                let t = crate::builtins::interned_type(interp, "_hashlib.HASH");
+                if let Value::Obj(to) = &t {
+                    let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                    if rep.is_none() {
+                        *rep = Some("<class '_hashlib.HASH'>".to_string());
+                    }
+                }
+                return Ok(Some(t));
             }
             // 02.08 (s029): operator.itemgetter/methodcaller markers
             // report their CPython class names via __class__.
@@ -18043,9 +18201,62 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         hit
                     };
                     if let Some(Value::Str(sv)) = str_payload {
-                        if crate::methods::call_method(interp, &Value::Str(sv.clone()), name, &[])
-                            .is_some()
-                        {
+                        // Existence probe: methods that VALIDATE args first
+                        // (join etc.) return None on an empty probe — treat
+                        // the CPython str surface names as bindable too
+                        // (issue #9: pygments S('x').join(...) chain).
+                        let probe =
+                            crate::methods::call_method(interp, &Value::Str(sv.clone()), name, &[])
+                                .is_some()
+                                || matches!(
+                                    name,
+                                    "join"
+                                        | "split"
+                                        | "rsplit"
+                                        | "replace"
+                                        | "find"
+                                        | "rfind"
+                                        | "index"
+                                        | "rindex"
+                                        | "count"
+                                        | "startswith"
+                                        | "endswith"
+                                        | "strip"
+                                        | "lstrip"
+                                        | "rstrip"
+                                        | "center"
+                                        | "ljust"
+                                        | "rjust"
+                                        | "zfill"
+                                        | "expandtabs"
+                                        | "partition"
+                                        | "rpartition"
+                                        | "splitlines"
+                                        | "encode"
+                                        | "format"
+                                        | "format_map"
+                                        | "removeprefix"
+                                        | "removesuffix"
+                                        | "translate"
+                                        | "maketrans"
+                                        | "casefold"
+                                        | "swapcase"
+                                        | "title"
+                                        | "capitalize"
+                                        | "islower"
+                                        | "isupper"
+                                        | "isalpha"
+                                        | "isdigit"
+                                        | "isalnum"
+                                        | "isspace"
+                                        | "istitle"
+                                        | "isascii"
+                                        | "isidentifier"
+                                        | "isprintable"
+                                        | "isnumeric"
+                                        | "isdecimal"
+                                );
+                        if probe {
                             let m = ap_obj::PyObject::with_self(
                                 ap_obj::ObjKind::BoundMethod,
                                 name,

@@ -1,0 +1,20 @@
+<class '_hashlib.HASH'>
+<class 'builtin_function_or_method'>
+9dd4e461268c8034f5c8564e155c67a6
+3e44107170a520582ade522fa73c1d15
+d16fb36f0911f878998c136191af705e
+3e44107170a520582ade522fa73c1d15
+b'>D\x10qp\xa5 X*\xdeR/\xa7<\x1d\x15'
+md5 16 64
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+da39a3ee5e6b4b0d3255bfef95601890afd80709
+TypeError: Strings must be encoded before hashing
+TypeError: object supporting the buffer API required
+TypeError: HASH.update() takes exactly one argument (0 given)
+4a0d129873403037c2cd9b9048203687f6233fb6738956e0349bd4320fec3e90
+3746ba2ac42c6821
+abd87225991f9734408f9c71d21cd04870c6f56f86b8f14e28a98f73072118634940edf39b642c9a8563c347b0be08c8e49c209f2498c3c801f5ba9b849eaed5
+11f6ad8ec52a2984abaafd7c3b516503785c2072
+True
+3590d7cf18ba3fea
+b'5\x90\xd7\xcf'
