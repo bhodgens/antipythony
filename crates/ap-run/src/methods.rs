@@ -1776,9 +1776,48 @@ pub fn call_method(
         (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::new(s.as_str().to_uppercase())))),
         (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::new(s.as_str().to_lowercase())))),
         (Value::Str(s), "join") => {
-            // Join accepts any iterable incl. generators; the error path
-            // here returns MResult where Flow is already wrapped.
-            let it = match crate::interp::iterable_of_public(one_arg(args)?) {
+            // fp-join-fast (fast-path 03-rollout): a list is the dominant
+            // join input and needs none of the iterable protocol — read
+            // `l.items()` directly into borrowed &str pieces and feed the
+            // SAME pre-sized writer below. Everything else (tuples,
+            // generators, dicts, custom iterables, non-iterables) keeps
+            // the generic iterable_of_public path byte-for-byte unchanged.
+            // PyList::items() materializes a boxed snapshot for an unboxed
+            // Smi list (whose elements are all ints, hence TypeError here)
+            // under one lock, so both storage arms are covered.
+            let arg = one_arg(args)?;
+            if let Value::List(l) = arg {
+                // Hold the ItemsRef guard across the write: the borrowed
+                // &str pieces point into the snapshot/boxed storage behind
+                // it. No user code runs between here and the finish, so
+                // the mutable-alias hazard of a joined str subclass cannot
+                // materialize (join never calls back into Python).
+                let items = l.items();
+                let mut strs: Vec<&str> = Vec::with_capacity(items.len());
+                let mut total = 0usize;
+                for (n, p) in items.iter().enumerate() {
+                    match p {
+                        Value::Str(x) => {
+                            total += x.as_str().len();
+                            strs.push(x.as_str());
+                        }
+                        other => {
+                            return Some(Err(raise(
+                                "TypeError",
+                                format!(
+                                    "sequence item {}: expected str instance, {} found",
+                                    n,
+                                    other.type_name()
+                                ),
+                            )));
+                        }
+                    }
+                }
+                return Some(Ok(str_join_writer(s, &strs, total)));
+            }
+            // Generic iterable path (unchanged): accepts generators, tuples,
+            // dicts, and any user iterable via the public protocol.
+            let it = match crate::interp::iterable_of_public(arg) {
                 Ok(it) => it,
                 Err(Flow::Raise(e)) => return Some(Err(Flow::Raise(e))),
                 Err(other) => return Some(Err(other)),
@@ -1789,7 +1828,7 @@ pub fn call_method(
             // which materialized a THIRD buffer internally).
             let mut strs: Vec<&str> = Vec::with_capacity(parts.len());
             let mut total = 0usize;
-            for p in &parts {
+            for (n, p) in parts.iter().enumerate() {
                 match p {
                     Value::Str(x) => {
                         total += x.as_str().len();
@@ -1800,25 +1839,14 @@ pub fn call_method(
                             "TypeError",
                             format!(
                                 "sequence item {}: expected str instance, {} found",
-                                {
-                                    // CPython indexes from 0
-                                    0
-                                },
+                                n,
                                 other.type_name()
                             ),
                         )));
                     }
                 }
             }
-            let sep = s.as_str();
-            let mut out = String::with_capacity(total + sep.len() * strs.len().saturating_sub(1));
-            for (n, piece) in strs.iter().enumerate() {
-                if n > 0 {
-                    out.push_str(sep);
-                }
-                out.push_str(piece);
-            }
-            Some(Ok(Value::Str(PyString::new(out))))
+            Some(Ok(str_join_writer(s, &strs, total)))
         }
         // 02.03b-fix: str.format(*args, **kwargs) — literal {}/`{name}`/
         // `{field!r}`/`{field!s}` template expansion (the pathlib __repr__
@@ -2538,6 +2566,21 @@ pub fn call_method(
         _ => None,
     };
     r
+}
+
+/// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
+/// homogeneous-list fast path and the generic iterable path hand it the
+/// same borrowed pieces, so output bytes cannot diverge between them.
+fn str_join_writer(sep: &Gc<PyString>, strs: &[&str], total: usize) -> Value {
+    let sep = sep.as_str();
+    let mut out = String::with_capacity(total + sep.len() * strs.len().saturating_sub(1));
+    for (n, piece) in strs.iter().enumerate() {
+        if n > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(piece);
+    }
+    Value::Str(PyString::new(out))
 }
 
 fn one_arg(args: &[Value]) -> Option<&Value> {
