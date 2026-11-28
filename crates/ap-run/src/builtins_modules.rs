@@ -19170,11 +19170,16 @@ pub fn call_builtin_values(
                     _ => None,
                 };
                 let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
-                let parts: Vec<String> = match (sep, fname) {
+                // FP-SPLIT-FUSE: build the final Vec<Value> directly. The old
+                // code materialized every piece as a String first, then
+                // copied each into a Value::Str — two allocations per piece.
+                // Pushing Value::Str(PyString::new(piece)) in each arm keeps
+                // byte-exact semantics with one allocation per piece.
+                let parts: Vec<Value> = match (sep, fname) {
                     (None, "split") => {
                         // CPython: whitespace split with maxsplit keeps the
                         // remainder as the last element (leading ws skipped).
-                        let mut out: Vec<String> = Vec::new();
+                        let mut out: Vec<Value> = Vec::new();
                         let mut rest = v;
                         let mut left = maxsplit;
                         loop {
@@ -19183,17 +19188,17 @@ pub fn call_builtin_values(
                                 break;
                             }
                             if left == 0 {
-                                out.push(rest.to_string());
+                                out.push(Value::Str(PyString::new(rest)));
                                 break;
                             }
                             match rest.find(char::is_whitespace) {
                                 Some(p) => {
-                                    out.push(rest[..p].to_string());
+                                    out.push(Value::Str(PyString::new(&rest[..p])));
                                     rest = &rest[p..];
                                     left -= 1;
                                 }
                                 None => {
-                                    out.push(rest.to_string());
+                                    out.push(Value::Str(PyString::new(rest)));
                                     break;
                                 }
                             }
@@ -19203,7 +19208,7 @@ pub fn call_builtin_values(
                     (None, "rsplit") => {
                         // Right-side whitespace split with maxsplit: the
                         // remainder (unsplit head) comes first.
-                        let mut out: Vec<String> = Vec::new();
+                        let mut out: Vec<Value> = Vec::new();
                         let mut rest = v;
                         let mut left = maxsplit;
                         loop {
@@ -19212,17 +19217,17 @@ pub fn call_builtin_values(
                                 break;
                             }
                             if left == 0 {
-                                out.push(rest.to_string());
+                                out.push(Value::Str(PyString::new(rest)));
                                 break;
                             }
                             match rest.rfind(char::is_whitespace) {
                                 Some(p) => {
-                                    out.push(rest[p + 1..].to_string());
+                                    out.push(Value::Str(PyString::new(&rest[p + 1..])));
                                     rest = &rest[..=p];
                                     left -= 1;
                                 }
                                 None => {
-                                    out.push(rest.to_string());
+                                    out.push(Value::Str(PyString::new(rest)));
                                     break;
                                 }
                             }
@@ -19235,10 +19240,12 @@ pub fn call_builtin_values(
                             return Err(raise("ValueError", "empty separator"));
                         }
                         if maxsplit < 0 {
-                            v.split(sp).map(String::from).collect()
+                            v.split(sp)
+                                .map(|piece| Value::Str(PyString::new(piece)))
+                                .collect()
                         } else {
                             v.splitn(maxsplit as usize + 1, sp)
-                                .map(String::from)
+                                .map(|piece| Value::Str(PyString::new(piece)))
                                 .collect()
                         }
                     }
@@ -19248,11 +19255,13 @@ pub fn call_builtin_values(
                         }
                         // Rust rsplitn yields right-to-left; CPython keeps
                         // left-to-right order, so reverse.
-                        let mut parts: Vec<String> = if maxsplit < 0 {
-                            v.rsplit(sp).map(String::from).collect()
+                        let mut parts: Vec<Value> = if maxsplit < 0 {
+                            v.rsplit(sp)
+                                .map(|piece| Value::Str(PyString::new(piece)))
+                                .collect()
                         } else {
                             v.rsplitn(maxsplit as usize + 1, sp)
-                                .map(String::from)
+                                .map(|piece| Value::Str(PyString::new(piece)))
                                 .collect()
                         };
                         parts.reverse();
@@ -19260,7 +19269,7 @@ pub fn call_builtin_values(
                     }
                     _ => return Err(raise("ValueError", "empty separator")),
                 };
-                Ok(list(parts.into_iter().map(s).collect()))
+                Ok(list(parts))
             }
             ("pystr", "replace") => {
                 let old_s = str_arg(
