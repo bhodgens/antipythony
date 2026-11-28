@@ -22365,8 +22365,13 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
 }
 
 /// 02.08-full part 1: dict view object factory (dict_keys/dict_items/
-/// dict_values). Payload is a snapshot; repr uses the CPython form. The
-/// snapshot is refreshed on iteration via the "<dict>" back-pointer.
+/// dict_values). L05 (memperf wave M2): the payload snapshot is built ONLY
+/// when there is no live <dict> back-pointer (the pydict method surface
+/// always passes one — those views are pure back-pointers now); the eager
+/// per-element repr() at construction is DROPPED — repr_text now renders
+/// lazily at repr time from the live state (same output, zero construction
+/// cost; a 10k-element d.keys() no longer reprs 10k elements just to build
+/// the view).
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
 fn make_dict_view(kind: &str, payload: Vec<Value>) -> Value {
     make_dict_view_of(kind, payload, None)
@@ -22377,27 +22382,19 @@ fn make_dict_view(kind: &str, payload: Vec<Value>) -> Value {
 /// views).
 fn make_dict_view_of(kind: &str, payload: Vec<Value>, live: Option<Value>) -> Value {
     let obj = PyObject::new(ap_obj::ObjKind::Opaque, kind);
+    let is_live = live.is_some();
     {
         let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = attrs.set(s("<payload>"), list(payload.clone()));
-        if let Some(dv) = live {
-            let _ = attrs.set(s("<dict>"), dv);
+        if !is_live {
+            // No back-pointer: the payload Vec is the only state — keep it.
+            let _ = attrs.set(s("<payload>"), list(payload));
+        } else {
+            let _ = attrs.set(s("<dict>"), live.unwrap());
         }
     }
-    // repr: dict_items([(1, 2), (3, 4)]) etc.
-    let mut out = String::new();
-    out.push_str(kind);
-    out.push_str("([");
-    let mut reprs: Vec<String> = Vec::new();
-    for v in &payload {
-        let r = ap_obj::ops::repr(v)
-            .map(|x| x.as_str().to_string())
-            .unwrap_or_default();
-        reprs.push(r);
-    }
-    out.push_str(&reprs.join(", "));
-    out.push_str("])");
-    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
+    // L05: repr is LAZY — default_repr falls through to the dict-view arm
+    // (app_obj object.rs) when repr_text is None; that arm renders from the
+    // live <dict>/<payload> at repr time (identical output, no eager walk).
     Value::Obj(obj)
 }
 

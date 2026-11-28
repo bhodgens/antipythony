@@ -125,6 +125,11 @@ struct Scan {
     /// $function cast (which traps on a class object).
     classes: Vec<String>,
     strings: Vec<Vec<u8>>,
+    /// leaf wasm-bigint (#31): big literal VALUES (digit strings normalized
+    /// to u32-LE limbs) in first-appearance order — the literal's SEGMENT
+    /// offset is its index here; rt_init materializes each one as a real
+    /// $bigint via FN_BIG_FROM_DIGITS and stashes it in a dedicated global.
+    bigints: Vec<Vec<u32>>,
     /// Registration-stack parent slots (nested-def parent links).
     parent_stack: Vec<usize>,
     /// HARDEN2: enclosing gen-loop depth WITHIN the fn currently being
@@ -141,6 +146,7 @@ impl Scan {
             module_binds: Vec::new(),
             classes: Vec::new(),
             strings: Vec::new(),
+            bigints: Vec::new(),
             parent_stack: Vec::new(),
             gen_loop_depth: vec![0],
         }
@@ -156,6 +162,19 @@ impl Scan {
         if !self.strings.iter().any(|b| b.as_slice() == s.as_bytes()) {
             self.strings.push(s.as_bytes().to_vec());
         }
+    }
+
+    /// leaf wasm-bigint (#31): intern a big literal (digits -> limbs);
+    /// returns the literal INDEX (its rt_init global slot offset). The
+    /// digit string may carry NO sign (parser keeps literals non-negative;
+    /// unary minus is a separate expr) and no underscores.
+    fn intern_bigint(&mut self, digits: &str) -> u32 {
+        let limbs = crate::bigint_lit::digits_to_limbs(digits);
+        if let Some(i) = self.bigints.iter().position(|v| *v == limbs) {
+            return i as u32;
+        }
+        self.bigints.push(limbs);
+        (self.bigints.len() - 1) as u32
     }
 }
 
@@ -914,12 +933,23 @@ fn collect_expr(
     scan: &mut Scan,
 ) -> Result<(), CodegenError> {
     match e {
-        Expr::LitInt(_)
-        | Expr::LitBigInt(_)
-        | Expr::LitFloat(_)
-        | Expr::LitBool(_)
-        | Expr::LitNone
-        | Expr::LitEllipsis => Ok(()),
+        Expr::LitInt(v) => {
+            // leaf wasm-bigint (#31): i128 values outside i64 materialize
+            // via the bigint-literal path — intern the magnitude digits at
+            // scan so emit's lookup finds the slot.
+            if *v > i64::MAX as i128 || *v < i64::MIN as i128 {
+                scan.intern_bigint(&v.unsigned_abs().to_string());
+            }
+            Ok(())
+        }
+        Expr::LitBigInt(digits) => {
+            // leaf wasm-bigint (#31): big literals materialize from a
+            // scan-time limb table (rt_init + a global); intern here so
+            // emit always finds the slot.
+            scan.intern_bigint(digits);
+            Ok(())
+        }
+        Expr::LitFloat(_) | Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
         Expr::LitStr(s) => {
             scan.intern_str(s);
             Ok(())
@@ -1503,17 +1533,37 @@ pub fn lower_module_ex(
         wasm_encoder::EntityType::Function(FT_PROC_EXIT),
     );
 
+    // leaf wasm-bigint (#31): the big-literal global base is computable
+    // BEFORE emission (frame globals + print cursor + 1) — set it here so
+    // rt_init's GlobalSet targets the right slots (the GlobalSection
+    // emitter sets the same value later; rt_init's bytes are emitted first).
+    BIGINT_GLOBAL_BASE.with(|b| b.set(G_MOD_BASE + scan.module_names.len() as u32 + 8));
+
     // ---- function section: rt_init(2), prelude, user fns, _start ----
     let mut funcs = FunctionSection::new();
     funcs.function(FT_VOID); // 2 rt_init
     let mut code = CodeSection::new();
     {
-        let mut f = Function::new([(1, ValType::I32)]);
+        // +1 bref local (leaf wasm-bigint): big-literal boxing stash
+        let mut f = Function::new([
+            (1, ValType::I32),
+            (
+                1,
+                ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: wasm_encoder::HeapType::Concrete(T_BIGINT),
+                }),
+            ),
+        ]);
         f.instruction(&Instruction::GlobalGet(G_RT_DONE));
         f.instruction(&Instruction::If(BlockType::Empty));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
         emit_rt_init_ordered(&mut f);
+        // leaf wasm-bigint (#31): materialize every big literal into its
+        // global (digits already pushed to `tab` — the data-section blob is
+        // snapshotted after this point).
+        emit_bigint_literals(&mut f, &mut tab, &scan);
         f.instruction(&Instruction::End);
         code.function(&f);
     }
@@ -1556,6 +1606,11 @@ pub fn lower_module_ex(
     // on miss (FN_ATTR_GET_EXC = 77) — dense append AFTER str_repeat; emit
     // order IS index assignment: FN_FIRST_USER moved 77 -> 78 (emitter_state).
     crate::prelude_classes::attr_get_or_raise(&mut funcs, &mut code, &mut tab, &g);
+    // leaf wasm-bigint (#31): promotion drivers (FN_BIG_POW = 78,
+    // FN_BIG_FROM_DIGITS = 79, FN_BIG_FIX = 80, limb arith 81..85, DECSTR 86)
+    // — dense append after attr_get_or_raise; FN_FIRST_USER moved 78 -> 87
+    // (emitter_state).
+    prelude::emit_big_drivers(&mut funcs, &mut code);
 
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
@@ -1759,6 +1814,24 @@ pub fn lower_module_ex(
        // depth, and restores both at the flush; a nested print inside
        // argument evaluation occupies the NEXT slot, so no locals (which
        // nested calls clobber) are needed to carry the start across.
+       // leaf wasm-bigint (#31): one nullable $bigint global per big literal
+       // (scan.bigints order); rt_init materializes each via FN_BIG_FROM_DIGITS
+       // from the digit bytes in the data segment. Emission reads them with
+       // GlobalGet — never null at module-body time.
+    let big_base = print_depth_g + 1;
+    BIGINT_GLOBAL_BASE.with(|b| b.set(big_base));
+    for _ in 0..scan.bigints.len() {
+        globals.global(
+            GlobalType {
+                val_type: pyobj_ref(),
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::extended([Instruction::RefNull(wasm_encoder::HeapType::Concrete(
+                T_PYOBJ,
+            ))]),
+        );
+    }
 
     // NOTE: the data-segment blob is snapshotted AFTER _start emission —
     // the EH-wrap prologue pushes the source filename + "<module>" into the
@@ -2104,6 +2177,125 @@ fn mod_global(name: &str, module_names: &[String]) -> u32 {
 // ===========================================================================
 // rt_init (03.02a skeleton, carried forward verbatim)
 // ===========================================================================
+
+// ---------------------------------------------------------------------------
+// leaf wasm-bigint (#31): big-literal emission + rt_init materialization.
+// ---------------------------------------------------------------------------
+
+/// Emit a load of a big literal — the $int object whose big slot was
+/// materialized by rt_init from the scan-time limb table.
+///
+/// `neg`: wrap in a unary NEG (the parser keeps literals non-negative;
+/// negative i128 LitInt values below i64::MIN materialize the positive
+/// literal and negate here — exactly the source's UnaryOp::Minus shape).
+fn push_bigint_literal(f: &mut Function, idx: u32, neg: bool, n_big: usize) {
+    let big_g = bigint_global(idx, n_big);
+    if neg {
+        f.instruction(&Instruction::I32Const(crate::emitter_state::OPS::NEG));
+        f.instruction(&Instruction::GlobalGet(big_g));
+        f.instruction(&Instruction::Call(fx::FN_UNARY));
+    } else {
+        f.instruction(&Instruction::GlobalGet(big_g));
+    }
+}
+
+/// Global index of big-literal slot `idx` (base computed at emit; rt_init
+/// fills the same slots in the same order). BIGINT_GLOBAL_BASE is set per
+/// module at emit (thread-local: globals are declared during the same
+/// lower_module call that emits the literal loads).
+fn bigint_global(idx: u32, _n_big: usize) -> u32 {
+    BIGINT_GLOBAL_BASE.with(|b| b.get()) + idx
+}
+
+/// Scan-time intern index lookup at EMIT time (the literal was already
+/// interned by collect_expr; find its slot by limbs value).
+fn bigint_lookup(scan: &Scan, digits: &str) -> u32 {
+    let limbs = crate::bigint_lit::digits_to_limbs(digits);
+    scan.bigints
+        .iter()
+        .position(|v| *v == limbs)
+        .expect("big literal interned at scan") as u32
+}
+
+// Per-module base global slot of the big-literal block (set when the
+// GlobalSection is emitted, read during function-body emission).
+thread_local! {
+    static BIGINT_GLOBAL_BASE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Emit rt_init materialization for every big literal: digits at their
+/// passive-segment offsets (appended to `tab` here so the data-section
+/// snapshot below includes them) -> FN_BIG_FROM_DIGITS -> global store.
+/// rt_init runs BEFORE _start's module body, so every GlobalGet of a
+/// literal global sees a materialized $int's $bigint.
+fn emit_bigint_literals(f: &mut Function, tab: &mut StrTab, scan: &Scan) {
+    for (idx, limbs) in scan.bigints.iter().enumerate() {
+        if limbs.is_empty() {
+            // value 0: normalized zero $bigint, boxed as $int below
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::ArrayNewDefault(T_LIMB_ARRAY));
+            f.instruction(&Instruction::StructNew(T_BIGINT));
+        } else {
+            // digit bytes (ASCII) into the prelude-side segment image
+            let digits: String = limbs_to_digits(limbs);
+            let (off, len) = tab.push(&digits);
+            f.instruction(&Instruction::I32Const(off as i32));
+            f.instruction(&Instruction::I32Const(len as i32));
+            f.instruction(&Instruction::Call(fx::FN_BIG_FROM_DIGITS));
+        }
+        // stash the raw $bigint (local 1), then box:
+        // $int { type, kind=1, smi=big_bits(big), big }
+        f.instruction(&Instruction::LocalSet(1));
+        f.instruction(&Instruction::GlobalGet(
+            builtin_type_global("int").unwrap_or(0),
+        ));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Call(fx::FN_BIG_BITS));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::StructNew(T_INT));
+        f.instruction(&Instruction::GlobalSet(bigint_global(
+            idx as u32,
+            scan.bigints.len(),
+        )));
+    }
+}
+
+/// u32-LE limbs -> decimal digit string (host side; the inverse of
+/// bigint_lit::digits_to_limbs — repeated divmod 10^9 per 32-bit limb
+/// window for O(n^2/9) but tiny literal counts).
+fn limbs_to_digits(limbs: &[u32]) -> String {
+    let mut limbs: Vec<u32> = limbs.to_vec();
+    let mut out = Vec::new();
+    let d: u64 = 1_000_000_000;
+    while !limbs.is_empty() {
+        // divmod the whole limb vector by 10^9 — rem < d < 2^30, so
+        // (rem << 32) | l < 2^62 and the quotient fits u32 (single div).
+        let mut rem: u64 = 0;
+        let mut cur: Vec<u32> = Vec::with_capacity(limbs.len());
+        for l in limbs.iter().rev() {
+            let v = (rem << 32) | (*l as u64);
+            let q = v / d;
+            rem = v % d;
+            cur.push(q as u32);
+        }
+        cur.reverse();
+        while cur.last() == Some(&0) {
+            cur.pop();
+        }
+        let chunk = rem as u32;
+        if cur.is_empty() {
+            // most-significant chunk: no zero padding
+            out.push(chunk.to_string());
+        } else {
+            out.push(format!("{:09}", chunk));
+        }
+        limbs = cur;
+    }
+    out.reverse();
+    out.join("")
+}
 
 fn emit_rt_init_ordered(f: &mut Function) {
     let mut str_off = 0u32;
@@ -4057,12 +4249,23 @@ fn gen_emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx, gen: &GenCtx) {
         }
         Expr::LitStr(s) => push_interned_str(f, s, ctx),
         Expr::LitInt(v) => {
-            f.instruction(&Instruction::I64Const(*v as i64));
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            if *v > i64::MAX as i128 || *v < i64::MIN as i128 {
+                // leaf wasm-bigint (#31): same promotion as the plain path
+                let idx = bigint_lookup(ctx.scan, &v.unsigned_abs().to_string());
+                push_bigint_literal(f, idx, *v < 0, ctx.scan.bigints.len());
+            } else {
+                f.instruction(&Instruction::I64Const(*v as i64));
+                f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            }
         }
         Expr::LitBigInt(digits) => {
-            // D2 FIX: emit a real $bigint (was: truncate to low 64 bits).
-            emit_bigint_literal(f, digits);
+            // leaf wasm-bigint (#31): the digit string materializes as a
+            // REAL $bigint (limbs folded at scan, emitted via rt_init) —
+            // the old path parsed to i128 and wrapped to i64, silently
+            // corrupting every >i64 literal (issue #31 probe: the 23-digit
+            // literal printed its i64 wrap 4807115922877859019).
+            let idx = bigint_lookup(ctx.scan, digits);
+            push_bigint_literal(f, idx, false, ctx.scan.bigints.len());
         }
         Expr::LitNone => {
             f.instruction(&Instruction::GlobalGet(G_NONE));
@@ -6506,12 +6709,25 @@ fn emit_bigint_literal(f: &mut Function, digits: &str) {
 fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
     match e {
         Expr::LitInt(v) => {
-            f.instruction(&Instruction::I64Const(*v as i64));
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            if *v > i64::MAX as i128 || *v < i64::MIN as i128 {
+                // leaf wasm-bigint (#31): an i128 literal outside i64
+                // promotes to the same bigint-literal path as LitBigInt
+                // (digits -> limbs -> rt_init global).
+                let idx = bigint_lookup(ctx.scan, &v.unsigned_abs().to_string());
+                push_bigint_literal(f, idx, *v < 0, ctx.scan.bigints.len());
+            } else {
+                f.instruction(&Instruction::I64Const(*v as i64));
+                f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            }
         }
         Expr::LitBigInt(digits) => {
-            // D2 FIX: emit a real $bigint (was: truncate to low 64 bits).
-            emit_bigint_literal(f, digits);
+            // leaf wasm-bigint (#31): the digit string materializes as a
+            // REAL $bigint (limbs folded at scan, emitted via rt_init) —
+            // the old path parsed to i128 and wrapped to i64, silently
+            // corrupting every >i64 literal (issue #31 probe: the 23-digit
+            // literal printed its i64 wrap 4807115922877859019).
+            let idx = bigint_lookup(ctx.scan, digits);
+            push_bigint_literal(f, idx, false, ctx.scan.bigints.len());
         }
         Expr::LitFloat(v) => {
             f.instruction(&Instruction::F64Const((*v).into()));

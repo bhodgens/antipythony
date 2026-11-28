@@ -2226,6 +2226,39 @@ fn run_frame(
                                 });
                             }
                             IterState::DictKeys(it2) => fast = Some(it2.next()),
+                            IterState::StrChars(st, cur) => {
+                                let txt = st.as_str();
+                                if *cur < txt.len() {
+                                    let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
+                                    *cur += c.len_utf8();
+                                    fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                } else {
+                                    fast = Some(None);
+                                }
+                            }
+                            IterState::BytesCursor(b, cur) => {
+                                fast = Some(if *cur < b.len() {
+                                    let v = Value::Int(Int::Smi(b[*cur] as i64));
+                                    *cur += 1;
+                                    Some(v)
+                                } else {
+                                    None
+                                });
+                            }
+                            IterState::SetCursor(st, elems, cur) => {
+                                if elems.is_none() {
+                                    *elems = Some(st.iter().collect());
+                                }
+                                let items = elems.as_ref().unwrap();
+                                fast = Some(if *cur < items.len() {
+                                    let v = items[*cur].clone();
+                                    *cur += 1;
+                                    Some(v)
+                                } else {
+                                    None
+                                });
+                            }
+
                             _ => {}
                         }
                     }
@@ -2276,6 +2309,39 @@ fn run_frame(
                                     });
                                 }
                                 IterState::DictKeys(dk) => fast = Some(dk.next()),
+                                IterState::StrChars(st, cur) => {
+                                    let txt = st.as_str();
+                                    if *cur < txt.len() {
+                                        let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
+                                        *cur += c.len_utf8();
+                                        fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                    } else {
+                                        fast = Some(None);
+                                    }
+                                }
+                                IterState::BytesCursor(b, cur) => {
+                                    fast = Some(if *cur < b.len() {
+                                        let v = Value::Int(Int::Smi(b[*cur] as i64));
+                                        *cur += 1;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    });
+                                }
+                                IterState::SetCursor(st, elems, cur) => {
+                                    if elems.is_none() {
+                                        *elems = Some(st.iter().collect());
+                                    }
+                                    let items = elems.as_ref().unwrap();
+                                    fast = Some(if *cur < items.len() {
+                                        let v = items[*cur].clone();
+                                        *cur += 1;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    });
+                                }
+
                                 _ => {}
                             }
                         }

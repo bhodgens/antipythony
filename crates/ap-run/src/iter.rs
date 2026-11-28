@@ -54,6 +54,22 @@ pub enum IterState {
     },
     /// Dict key iteration (insertion order).
     DictKeys(std::vec::IntoIter<Value>),
+    /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
+    /// eagerly minted one PyString per code point at iter() time (a 10MB
+    /// string cost 10M GC allocations before the for-loop's first step).
+    /// Cursor is a BYTE offset into the str; each next() decodes exactly one
+    /// char and mints its Value (same order + element types as the old
+    /// chars().map().collect() snapshot).
+    StrChars(Gc<PyString>, usize),
+    /// M05: lazy byte iteration over bytes — cursor over the shared Gc<Vec<u8>>
+    /// (old arm eagerly boxed one Smi per byte at iter() time).
+    BytesCursor(Gc<Vec<u8>>, usize),
+    /// M05: set/frozenset cursor over the SHARED set handle. The element
+    /// snapshot (one handle-clone Vec, built once at the first pull — not at
+    /// iter() time) preserves the exact old `s.iter().collect()` order;
+    /// per-element Values are existing handles cloned lazily per step.
+    /// None = not yet snapshotted (an empty set must not re-snapshot per pull).
+    SetCursor(Gc<ap_obj::dict::PySet>, Option<Vec<Value>>, usize),
     /// A suspended generator's id (executor resumes its frame).
     Generator(u64),
     /// enumerate wrapper over an inner iterator id.
@@ -143,26 +159,14 @@ impl PyIterator {
             // (a for-loop over a 100MB list was a 100MB copy per iter()).
             Value::List(l) => Ok(PyIterator::new(IterState::SharedList(l.clone(), 0))),
             Value::Tuple(t) => Ok(PyIterator::new(IterState::SharedTuple(t.clone(), 0))),
-            Value::Str(s) => Ok(PyIterator::new(IterState::Seq(
-                s.as_str()
-                    .chars()
-                    .map(|c| Value::Str(PyString::new(c.to_string())))
-                    .collect(),
-                0,
-            ))),
-            Value::Bytes(b) => Ok(PyIterator::new(IterState::Seq(
-                (**b)
-                    .iter()
-                    .map(|&x| Value::Int(Int::Smi(x as i64)))
-                    .collect(),
-                0,
-            ))),
+            Value::Str(s) => Ok(PyIterator::new(IterState::StrChars(s.clone(), 0))),
+            Value::Bytes(b) => Ok(PyIterator::new(IterState::BytesCursor(b.clone(), 0))),
             Value::Dict(d) => {
                 let keys = d.keys();
                 Ok(PyIterator::new(IterState::DictKeys(keys.into_iter())))
             }
             Value::Set(s) | Value::Frozen(s) => {
-                Ok(PyIterator::new(IterState::Seq(s.iter().collect(), 0)))
+                Ok(PyIterator::new(IterState::SetCursor(s.clone(), None, 0)))
             }
             Value::Obj(o) => match o.kind {
                 ap_obj::ObjKind::Range => {
@@ -301,6 +305,54 @@ impl PyIterator {
                 }
             }
             IterState::DictKeys(it) => it.next(),
+            // M05: lazy str char iteration — decode exactly one char per pull
+            // (byte-offset cursor; the WTF-8/surrogate domain is the raw str,
+            // and Rust's char_indices-style decode matches the old
+            // `s.as_str().chars()` snapshot exactly in order and content).
+            IterState::StrChars(s, cur) => {
+                let txt = s.as_str();
+                if *cur >= txt.len() {
+                    None
+                } else {
+                    // One char: clone the slice for the single code point.
+                    let rest = &txt[*cur..];
+                    let c = rest.chars().next().unwrap_or_else(|| {
+                        // A non-char boundary can only come from external
+                        // cursor corruption; fall back to a replacement char
+                        // rather than panicking inside a for-loop.
+                        '\u{fffd}'
+                    });
+                    *cur += c.len_utf8();
+                    Some(Value::Str(PyString::new(c.to_string())))
+                }
+            }
+            // M05: lazy bytes iteration — one Smi per byte per pull.
+            IterState::BytesCursor(b, cur) => {
+                if *cur < b.len() {
+                    let v = Value::Int(Int::Smi(b[*cur] as i64));
+                    *cur += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            // M05: set cursor — snapshot the elements ONCE at the first pull
+            // (not at iter() time; an immediately-abandoned iterator never
+            // pays the snapshot). Order matches the old eager
+            // `s.iter().collect()` exactly (same elements_snapshot source).
+            IterState::SetCursor(s, elems, cur) => {
+                if elems.is_none() {
+                    *elems = Some(s.iter().collect());
+                }
+                let items = elems.as_ref().unwrap();
+                if *cur < items.len() {
+                    let v = items[*cur].clone();
+                    *cur += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
             IterState::Generator(id) => {
                 // T2 root fix: resume through the interpreter. Collectors
                 // (list.extend, tuple, set, sorted, dict.update, snapshot)

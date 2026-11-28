@@ -9,6 +9,7 @@
 //!
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+pub mod bigint_lit;
 pub mod emitter_state;
 pub mod lower;
 pub mod prelude;

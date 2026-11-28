@@ -496,17 +496,28 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 // T2 (dict view objects): len(view) = payload count
                 // (P139: len(ks) corrupted the later dict-subclass
                 // setitem through the len error path).
-                let n = o
+                // L05 (memperf wave M2): the live <dict> back-pointer wins —
+                // CPython views are dynamic (len(d.keys()) tracks mutations
+                // after view creation); <payload> remains the fallback for
+                // payload-only views.
+                let live = o
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("<payload>")))
-                    .map(|pv| match pv {
-                        Value::List(l) => l.len(),
+                    .get(&Value::Str(PyString::new("<dict>")));
+                if let Some(Value::Dict(d)) = live {
+                    d.len()
+                } else {
+                    let payload = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<payload>")));
+                    match payload {
+                        Some(Value::List(l)) => l.len(),
                         _ => 0,
-                    })
-                    .unwrap_or(0);
-                n
+                    }
+                }
             }
             ap_obj::ObjKind::Opaque if o.name == "bytearray" => {
                 let _ = 0;
@@ -995,6 +1006,32 @@ pub fn builtin_bool(args: &[Value]) -> BResult {
                     _ => 0,
                 })
                 .unwrap_or(0);
+            return Ok(Value::Bool(n != 0));
+        }
+        // L05 (memperf wave M2): dict views are sized containers sized from
+        // the LIVE <dict> back-pointer (CPython: bool(d.keys()) tracks
+        // mutations after view creation; pydantic gates `if serializers:`).
+        if o.kind == ap_obj::ObjKind::Opaque
+            && matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items")
+        {
+            let live = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<dict>")));
+            let n = if let Some(Value::Dict(d)) = live {
+                d.len()
+            } else {
+                let payload = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<payload>")));
+                match payload {
+                    Some(Value::List(l)) => l.len(),
+                    _ => 0,
+                }
+            };
             return Ok(Value::Bool(n != 0));
         }
     }

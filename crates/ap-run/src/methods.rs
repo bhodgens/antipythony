@@ -2341,45 +2341,31 @@ pub fn call_method(
         (Value::Dict(d), "keys") => {
             // T1-d: return a dict_keys VIEW (membership `in`, iteration) —
             // sysconfig._extend_dict does `key in target_keys`.
-            // T1/T2 fix (enum/pluggy): carry BOTH <payload> (creation
-            // snapshot) AND <dict> (live back-pointer). The native_iter
-            // dict_keys/values/items arm reads <dict> first and re-snapshots;
-            // without <dict> the view iterated EMPTY (enum.EnumType.__new__'s
-            // `dict(classdict.items())` lost every member ->
-            // KeyError 'STRICT' unpacking FlagBoundary; import pluggy died
-            // the same way).
-            let items = d.keys();
+            // T1/T2 fix (enum/pluggy): carry the <dict> LIVE back-pointer.
+            // L05 (memperf wave M2): NO eager snapshot Vec anymore — the old
+            // arm materialized keys()+a PyList payload at view creation and
+            // native_iter re-snapshotted on EVERY iterate; now the view is
+            // just the back-pointer and iteration reads the dict at iterate
+            // time (CPython views are dynamic: insert-after-view is visible).
             let view = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "dict_keys");
             {
-                let payload = Value::List(PyList::from_vec(items));
                 let a = view.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = a.set(Value::Str(PyString::new("<payload>")), payload);
                 let _ = a.set(Value::Str(PyString::new("<dict>")), Value::Dict(d.clone()));
             }
             Some(Ok(Value::Obj(view)))
         }
         (Value::Dict(d), "values") => {
-            let items = d.items().into_iter().map(|(_, v)| v).collect();
             let view = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "dict_values");
             {
-                let payload = Value::List(PyList::from_vec(items));
                 let a = view.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = a.set(Value::Str(PyString::new("<payload>")), payload);
                 let _ = a.set(Value::Str(PyString::new("<dict>")), Value::Dict(d.clone()));
             }
             Some(Ok(Value::Obj(view)))
         }
         (Value::Dict(d), "items") => {
-            let items = d
-                .items()
-                .into_iter()
-                .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
-                .collect();
             let view = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "dict_items");
             {
-                let payload = Value::List(PyList::from_vec(items));
                 let a = view.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = a.set(Value::Str(PyString::new("<payload>")), payload);
                 let _ = a.set(Value::Str(PyString::new("<dict>")), Value::Dict(d.clone()));
             }
             Some(Ok(Value::Obj(view)))

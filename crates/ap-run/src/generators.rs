@@ -642,6 +642,14 @@ pub fn resume_live(
                 if let Some(f) = crate::interp::take_pending_generator_error() {
                     return Err(f);
                 }
+                // L10 (memperf M3): the take drained the DEFAULT slot or ANY
+                // map entry. When it found nothing, any entry still keyed to
+                // THIS fiber (staged earlier, e.g. an unraisable-hook error
+                // mid-body that no resumer ever picked up) would survive
+                // retirement forever — the Flow payload + map slot leak per
+                // fiber. Sweep this fiber's slot on retire: the fiber is
+                // retired; nothing reads its slot afterwards.
+                crate::interp::remove_pending_generator_error_for(id);
                 Ok(None)
             }
         };
@@ -935,14 +943,30 @@ pub fn make_fiber(
     args: Vec<Value>,
     kwargs: Vec<(String, Value)>,
     fiber_id: u64,
-) -> GenFiber {
-    let stack = PooledStack::new(gen_stack_size()).expect("generator fiber stack");
-    Coroutine::with_stack(stack, move |y, _first_input| {
+) -> Result<GenFiber, crate::Flow> {
+    // RESID-fiber (memperf M1): PooledStack::new mmaps; exhaustion used to
+    // `.expect()`-panic the process. Map the Err to a Python MemoryError at
+    // every construction site (CPython raises MemoryError from deep
+    // generator chains too).
+    let stack =
+        PooledStack::new(gen_stack_size()).map_err(|e| make_fiber_alloc_error(fiber_id, &e))?;
+    Ok(Coroutine::with_stack(stack, move |y, _first_input| {
         let yptr: *const FiberYielder = y;
         run_fiber_body(fiber_id, yptr, || {
             gen_fiber_body(interp, entry, func_obj, args, kwargs)
         })
-    })
+    }))
+}
+
+/// The panic->MemoryError mapping shared by both fiber builders: an mmap
+/// failure becomes Flow::Raise(MemoryError) with the errno surfaced in the
+/// message (unit-tested directly — deliberately exhausting a host's mmap
+/// pool is impractical in a suite).
+fn make_fiber_alloc_error(fiber_id: u64, e: &std::io::Error) -> crate::Flow {
+    crate::Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+        "MemoryError",
+        format!("unable to allocate generator fiber stack (fiber {fiber_id}): {e}"),
+    ))
 }
 
 // ===========================================================================
@@ -1046,14 +1070,48 @@ pub fn genexp_fiber_body(
 pub fn make_fiber_raw(
     fiber_id: u64,
     body: impl FnOnce(u64) -> Result<(), crate::Flow> + 'static,
-) -> GenFiber {
-    let stack = PooledStack::new(gen_stack_size()).expect("generator fiber stack");
-    Coroutine::with_stack(stack, move |y, _first_input| {
+) -> Result<GenFiber, crate::Flow> {
+    // RESID-fiber (memperf M1): same mmap-exhaustion mapping as make_fiber.
+    let stack =
+        PooledStack::new(gen_stack_size()).map_err(|e| make_fiber_alloc_error(fiber_id, &e))?;
+    Ok(Coroutine::with_stack(stack, move |y, _first_input| {
         let yptr: *const FiberYielder = y;
         let interp = crate::builtins_modules::current_interp()
             .expect("genexp fiber needs an active interpreter");
         run_fiber_body(fiber_id, yptr, || {
             genexp_fiber_body(interp, fiber_id, || body(fiber_id))
         })
-    })
+    }))
+}
+
+#[cfg(test)]
+mod fiber_alloc_tests {
+    use super::*;
+
+    /// RESID-fiber (memperf M1): the mmap failure path must map to a Python
+    /// MemoryError Flow, never panic. Deliberately exhausting a host's
+    /// address space in a suite is impractical, so this pins the mapping
+    /// function directly (the same fn both make_fiber call sites route the
+    /// PooledStack::new Err through).
+    #[test]
+    fn fiber_stack_alloc_error_maps_to_memory_error() {
+        let e = std::io::Error::new(std::io::ErrorKind::OutOfMemory, "mmap failed");
+        let flow = make_fiber_alloc_error(4242, &e);
+        let crate::Flow::Raise(ev) = flow else {
+            panic!("expected Flow::Raise (MemoryError), got another Flow variant");
+        };
+        assert_eq!(ev.class, "MemoryError");
+        let crate::Flow::Raise(ev2) = make_fiber_alloc_error(4242, &e) else {
+            unreachable!();
+        };
+        let text = format!("{:?}", ev2.args);
+        assert!(
+            text.contains("fiber stack"),
+            "message must name the stack: {text}"
+        );
+        assert!(
+            text.contains("4242"),
+            "message must carry the fiber id: {text}"
+        );
+    }
 }

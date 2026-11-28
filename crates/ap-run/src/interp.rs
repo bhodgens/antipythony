@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{PyList, PyString, Tuple, Value};
+use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
 
 use crate::exc_hier::{is_subclass, ExceptionValue};
 
@@ -277,10 +277,44 @@ pub fn run_module(
 /// Source echo for a traceback frame: the frame's OWN file when it differs
 /// from the driver script (library frames), else the in-memory source.
 /// Cached per (file) via a thread-local to avoid re-reading big stdlib files.
+///
+/// M07 (memperf M1): the cache used to be an uncapped HashMap<String,
+/// Option<String>> holding one full String per touched file forever, and it
+/// CLONED the whole cached String on every hit (per traceback frame). Now:
+/// values are `Rc<str>` (cheap refcount clone, no per-frame allocation) and
+/// the map is FIFO-capped at FILE_SRC_CAP files (a traceback echo only ever
+/// needs recently-touched files; eviction drops the OLDEST insertion —
+/// plain HashMap iteration order is unspecified, so a VecDeque ring tracks
+/// insertion order for the cap).
 fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option<String> {
+    const FILE_SRC_CAP: usize = 64;
     thread_local! {
-        static FILE_SRC: std::cell::RefCell<HashMap<String, Option<String>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static FILE_SRC: std::cell::RefCell<SourceCache> =
+            std::cell::RefCell::new(SourceCache::default());
+    }
+    struct SourceCache {
+        map: HashMap<std::rc::Rc<str>, Option<std::rc::Rc<str>>>,
+        order: std::collections::VecDeque<std::rc::Rc<str>>,
+    }
+    impl Default for SourceCache {
+        fn default() -> Self {
+            SourceCache {
+                map: HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            }
+        }
+    }
+    impl SourceCache {
+        fn insert(&mut self, file: std::rc::Rc<str>, content: Option<std::rc::Rc<str>>) {
+            if self.map.insert(file.clone(), content).is_none() {
+                self.order.push_back(file);
+                while self.order.len() > FILE_SRC_CAP {
+                    if let Some(evict) = self.order.pop_front() {
+                        self.map.remove(&evict);
+                    }
+                }
+            }
+        }
     }
     if file == interp.script_path {
         return interp
@@ -289,12 +323,15 @@ fn source_line_for(interp: &Arc<Interpreter>, file: &str, line: usize) -> Option
             .nth(line.saturating_sub(1))
             .map(|s| s.to_string());
     }
-    let content = FILE_SRC.with(|c| {
-        if let Some(hit) = c.borrow().get(file) {
+    let content: Option<std::rc::Rc<str>> = FILE_SRC.with(|c| {
+        if let Some(hit) = c.borrow().map.get(file) {
             return hit.clone();
         }
-        let loaded = std::fs::read_to_string(file).ok();
-        c.borrow_mut().insert(file.to_string(), loaded.clone());
+        let loaded = std::fs::read_to_string(file)
+            .ok()
+            .map(|s| -> std::rc::Rc<str> { std::rc::Rc::from(s.as_str()) });
+        c.borrow_mut()
+            .insert(std::rc::Rc::from(file), loaded.clone());
         loaded
     });
     content
@@ -1375,19 +1412,26 @@ fn exec_stmt(
                 let (af, _owner) = crate::classes::special_lookup(interp, &iterable, "__aiter__")
                     .expect("guarded above");
                 let it = call_value(interp, frame, &af, std::slice::from_ref(&iterable), &[])?;
+                // L09 (memperf wave M2): hoist the __anext__ binding out of
+                // the per-step loop — special_lookup walked the MRO on EVERY
+                // step; the iterator's __anext__ is fixed once at iteration
+                // start (CPython binds it via the type slot once too). The
+                // miss case (no __anext__) still raises the exact old
+                // TypeError text, once, at the same point (loop start).
+                let (anext, _anext_owner) =
+                    crate::classes::special_lookup(interp, &it, "__anext__").ok_or_else(|| {
+                        raise(
+                            "TypeError",
+                            format!(
+                                "'{}' object is not an async iterator",
+                                crate::classes::display_type_name(&it)
+                            ),
+                        )
+                    })?;
                 let mut broke = false;
                 loop {
-                    let (nf, _no) = crate::classes::special_lookup(interp, &it, "__anext__")
-                        .ok_or_else(|| {
-                            raise(
-                                "TypeError",
-                                format!(
-                                    "'{}' object is not an async iterator",
-                                    crate::classes::display_type_name(&it)
-                                ),
-                            )
-                        })?;
-                    let awaitable = call_value(interp, frame, &nf, std::slice::from_ref(&it), &[])?;
+                    let awaitable =
+                        call_value(interp, frame, &anext, std::slice::from_ref(&it), &[])?;
                     let next = match eval_await(interp, awaitable) {
                         Ok(v) => v,
                         Err(Flow::Raise(e)) if e.class == "StopAsyncIteration" => break,
@@ -3591,7 +3635,10 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
             ),
         )),
         crate::frame::Lookup::Miss => {
-            if let Some(v) = interp.builtins.get(&Value::Str(PyString::new(name))) {
+            // L12 (memperf M3): the builtins probe uses the INTERNED handle
+            // (cached hash, one Arc bump) — the old shape minted a fresh
+            // Gc<PyString> + full siphash on EVERY global/builtin miss walk.
+            if let Some(v) = interp.builtins.get(&Value::Str(interned_str_ref(name))) {
                 return Ok(v);
             }
             // T1-d fallback: fn frames whose entry.globals was captured as
@@ -3603,7 +3650,7 @@ fn lookup_name(interp: &Arc<Interpreter>, frame: &Arc<Frame>, name: &str) -> ERe
                     crate::builtins_modules::CURRENT_MODULE_GLOBALS.with(|c| c.borrow().clone())
                 {
                     if !Arc::ptr_eq(&mg, &frame.globals) {
-                        if let Some(v) = mg.get(&Value::Str(PyString::new(name))) {
+                        if let Some(v) = mg.get(&Value::Str(interned_str_ref(name))) {
                             return Ok(v);
                         }
                     }
@@ -5175,24 +5222,41 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
         }
         // T1-d: dict view objects (dict_keys/values/items) answer `in`
         // against their payload (sysconfig._extend_dict: key in keys()).
+        // L05 (memperf wave M2): the live <dict> back-pointer is the state —
+        // read it SEQUENTIALLY (the old chained or_else re-locked view.attrs
+        // inside the same statement while the first MutexGuard temporary was
+        // still alive — a guaranteed self-deadlock once views stopped
+        // carrying <payload>; membership now matches CPython's dynamic view).
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::Opaque
                 && matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items") =>
         {
-            let items: Vec<Value> = o
+            let live = o
                 .attrs
-                .lock().unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<items>")))
-                .or_else(|| {
-                    o.attrs
-                        .lock().unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("<payload>")))
-                })
-                .map(|pv| match pv {
-                    Value::List(l) => l.items().to_vec(),
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<dict>")));
+            let items: Vec<Value> = if let Some(Value::Dict(d)) = live {
+                match o.name.as_str() {
+                    "dict_keys" => d.keys(),
+                    "dict_values" => d.items().into_iter().map(|(_, v)| v).collect(),
+                    _ => d
+                        .items()
+                        .into_iter()
+                        .map(|(k, v)| Value::Tuple(Gc::new(Tuple(vec![k, v]))))
+                        .collect(),
+                }
+            } else {
+                let payload = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<payload>")));
+                match payload {
+                    Some(Value::List(l)) => l.items().to_vec(),
                     _ => Vec::new(),
-                })
-                .unwrap_or_default();
+                }
+            };
             for item in &items {
                 if eval_compare(a, CmpOp::Eq, item)? {
                     return Ok(true);
@@ -10650,6 +10714,7 @@ fn bind_params(
                     free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
+
                 if !wired && defining.is_module {
                     // T1-d: module frames pre-create cells in
                     // MODULE_FRAME_CELLS (keyed by monotone frame id).
@@ -10780,6 +10845,23 @@ pub(crate) fn set_pending_generator_error_for(fiber_id: u64, f: Flow) {
 /// Fiber id of the CURRENTLY RUNNING generator body (0 = none).
 fn current_fiber_id_for_pending() -> u64 {
     crate::generators::current_running_fiber_id()
+}
+
+/// L10 (memperf M3): remove-on-retire — drop the fiber's staged pending
+/// error when its fiber retires WITHOUT the resumer taking it (abandoned
+/// generator dropped mid-body with an un-raised staged error; gen_close /
+/// exhaustion-retire paths that never call take_pending_generator_error).
+/// The old shape left the entry in the thread-local map forever: the Flow
+/// (exception payload, args Vec, tb chain) plus the map slot leak per
+/// fiber. Called from the G8 exhaustion-retire arm and the close/retire
+/// paths in generators.rs. Absent-key remove = no-op (map stays flat).
+pub(crate) fn remove_pending_generator_error_for(fiber_id: u64) {
+    if fiber_id == 0 {
+        return;
+    }
+    PENDING_GEN_ERROR.with(|p| {
+        p.borrow_mut().remove(&fiber_id);
+    });
 }
 
 pub(crate) fn take_pending_generator_error() -> Option<Flow> {
@@ -11043,6 +11125,8 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         let reg2 = reg.clone();
         let eager2 = eager_iter;
         let interp2 = interp.clone();
+        // RESID-fiber: the genexp fiber's stack mmap can fail under memory
+        // exhaustion — surface the mapped MemoryError instead of panicking.
         let fiber = crate::generators::make_fiber_raw(id, move |_fiber_id| {
             // The genexp body runs against the DEFINING frame itself — the
             // v0 semantics (run_gen_body passed the defining frame) that the
@@ -11063,7 +11147,10 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
                 eager2,
                 true,
             )
-        });
+        })?;
+        // The GenExpr was removed from the table to build the fiber; on the
+        // alloc-error path above it is already gone (nothing re-inserts) —
+        // the error propagates as a fresh MemoryError at the resume site.
         interp
             .generators
             .lock()
@@ -11094,6 +11181,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
     else {
         return Ok(());
     };
+    // RESID-fiber: same exhaustion mapping for def-generator fibers.
     let fiber = crate::generators::make_fiber(
         interp.clone(),
         entry.clone(),
@@ -11101,7 +11189,7 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
         args.clone(),
         kwargs.clone(),
         id,
-    );
+    )?;
     interp
         .generators
         .lock()
@@ -11196,16 +11284,29 @@ pub(crate) fn gen_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> 
         .take();
     let r = crate::generators::resume_live(interp, id, crate::generators::GenInput::Close);
     match r {
-        Ok(Some(_)) => {
-            // A7: the body caught GeneratorExit and YIELDED again — CPython
-            // raises RuntimeError('generator ignored GeneratorExit'); close()
-            // returning Ok silently was the divergence.
-            Err(raise("RuntimeError", "generator ignored GeneratorExit"))
+        outcome_val => {
+            // L10 (memperf M3): a close-driven unwind may stage the body's
+            // exit as a pending error that close() consumes as "done". A
+            // staged entry keyed to THIS fiber that the take-arm above never
+            // drained would otherwise survive retirement forever (the Flow
+            // payload + map slot leak per fiber). Sweep this fiber's slot:
+            // the fiber is retired; nothing reads its slot afterwards.
+            crate::interp::remove_pending_generator_error_for(id);
+            // A7 (bughunt 2026-11-27): a body that caught GeneratorExit and
+            // YIELDED again must raise RuntimeError('generator ignored
+            // GeneratorExit') — close() returning Ok silently was the
+            // divergence. Some(value) = the body yielded again; None =
+            // clean exhaustion.
+            if matches!(outcome_val, Ok(Some(_))) {
+                return Err(raise("RuntimeError", "generator ignored GeneratorExit"));
+            }
+            Ok(())
         }
-        Ok(None) => Ok(()),
         Err(Flow::Raise(e)) => {
             // GeneratorExit (clean unwinding: close() returns None) and
-            // StopIteration (exhausted body) both complete the close.
+            // StopIteration (exhausted body) both complete the close. These
+            // paths CONSUMED the staged error (it IS the surfaced Flow), so
+            // the fiber's slot is already drained by the resumer's take.
             if e.class == "GeneratorExit" || e.class == "StopIteration" {
                 Ok(())
             } else {
@@ -15142,7 +15243,7 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
             .attrs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new(name)))
+            .get(&Value::Str(interned_str_ref(name)))
         {
             return Some(v.clone());
         }
@@ -15152,7 +15253,7 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
             .unwrap_or_else(|p| p.into_inner())
             .get(&Value::Str(PyString::new("__ap_dict__")))
         {
-            return d.get(&Value::Str(PyString::new(name)));
+            return d.get(&Value::Str(interned_str_ref(name)));
         }
     }
     None
@@ -15265,7 +15366,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         // dict item arm — enum.py's EnumDict reads its own ns keys).
         if let Value::Dict(d) = obj {
             if name.starts_with('_') && name != "__doc__" {
-                if let Some(v) = d.get(&Value::Str(PyString::new(name))) {
+                if let Some(v) = d.get(&Value::Str(interned_str_ref(name))) {
                     return Ok(Some(v));
                 }
             }
@@ -15350,7 +15451,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)));
+                .get(&Value::Str(interned_str_ref(name)));
             if let Some(v) = hit {
                 return Ok(Some(v));
             }
@@ -15608,7 +15709,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // the read to resolve.
     if let Value::Dict(d) = obj {
         if name.starts_with('_') {
-            if let Some(v) = d.get(&Value::Str(PyString::new(name))) {
+            if let Some(v) = d.get(&Value::Str(interned_str_ref(name))) {
                 return Ok(Some(v));
             }
         }
@@ -15663,7 +15764,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -16037,7 +16138,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -16206,7 +16307,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -16333,7 +16434,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 .attrs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new(name)))
+                .get(&Value::Str(interned_str_ref(name)))
             {
                 return Ok(Some(v));
             }
@@ -16756,7 +16857,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 }
                                 continue;
                             }
-                            if let Some(entry) = cls.dict.get(&Value::Str(PyString::new(name))) {
+                            if let Some(entry) = cls.dict.get(&Value::Str(interned_str_ref(name))) {
                                 if matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::Function)
                                 {
                                     // __new__ UNBOUND-marker arm: when the
@@ -16843,7 +16944,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         }
                         continue;
                     }
-                    if let Some(entry) = cls.dict.get(&Value::Str(PyString::new(name))) {
+                    if let Some(entry) = cls.dict.get(&Value::Str(interned_str_ref(name))) {
                         // Bind plain functions to the subject (owner = cls);
                         // classmethods bind cls (c023); staticmethods unwrap.
                         // __new__ UNBOUND-marker arm (implicit-staticmethod
@@ -17046,7 +17147,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v.clone()));
                 }
@@ -17091,7 +17192,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             return Ok(Some(Value::Dict(ns.clone())));
                         }
                         (
-                            ns.get(&Value::Str(PyString::new(name))),
+                            ns.get(&Value::Str(interned_str_ref(name))),
                             ns.get(&Value::Str(PyString::new("__getattr__"))),
                             ns.get(&Value::Str(PyString::new("__name__"))),
                         )
@@ -17162,7 +17263,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     (
                         at.get(&Value::Str(PyString::new("__origin__")))
                             .map(|v| v.clone()),
-                        at.get(&Value::Str(PyString::new(name))).map(|v| v.clone()),
+                        at.get(&Value::Str(interned_str_ref(name)))
+                            .map(|v| v.clone()),
                     )
                 };
                 if let Some(v) = attrs_hit {
@@ -17389,7 +17491,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v.clone()));
                     }
@@ -17399,7 +17501,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -17463,7 +17565,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v.clone()));
                     }
@@ -17543,7 +17645,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new(name)))
+                    .get(&Value::Str(interned_str_ref(name)))
                 {
                     return Ok(Some(v));
                 }
@@ -18033,7 +18135,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
+                        .get(&Value::Str(interned_str_ref(name)))
                     {
                         return Ok(Some(v));
                     }
@@ -18304,7 +18406,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // 02.03b-fix: dynamic attr writes on interned types
                         // (ast.py: Tuple.dims = property(...)) store on the
                         // PyObject; reads must see them.
-                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(PyString::new(name))) {
+                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(interned_str_ref(name))) {
                             return Ok(Some(v));
                         }
                         if builtin_method_exists(name) {
