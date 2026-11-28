@@ -1285,6 +1285,25 @@ static COLLECT: Mutex<()> = Mutex::new(());
 /// registry, so N allocations cost O(N) total instead of O(N²). Full
 /// passes (generation >= 1) scan everything, exactly as before.
 pub fn collect_gen(generation: usize) -> usize {
+    // C2 (bughunt 2026-11-27): a `__del__` that calls gc.collect() runs INSIDE
+    // call_del_finalizer while this thread holds COLLECT — locking it again
+    // self-deadlocks (CPython runs finalizers outside its collecting lock).
+    // Same-thread re-entry returns 0 (the outer pass owns the sweep; nothing
+    // new was traced since it started). Other threads still serialize on
+    // COLLECT as before.
+    thread_local! {
+        static COLLECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if COLLECTING.with(|c| c.get()) {
+        return 0;
+    }
+    COLLECTING.with(|c| c.set(true));
+    let result = collect_gen_guarded(generation);
+    COLLECTING.with(|c| c.set(false));
+    result
+}
+
+fn collect_gen_guarded(generation: usize) -> usize {
     // hp-nursery: THIS thread's ledger flushes FIRST (rows whose addresses
     // the pass scope must contain; a gen-0 scope built without them would
     // never scan freshly minted young objects). Worker rows reach the
