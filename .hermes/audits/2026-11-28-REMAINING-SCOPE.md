@@ -33,9 +33,17 @@ a leaf-sized unit unless noted.
 - Plan 10 S2/S4 remainder (pricing REFRESHED 2026-11-29, commit 25a710a):
   R1 LANDED (timeit/getopt + exec-locals + %.*g fixes); R2 LANDED
   (native _ctypes/dlopen: ctypes_mod.rs, RTLD consts, CDLL face,
-  platform.system Darwin, extension-suffix probe). Live torch-chain
-  wall NOW = the dlopen undefined-symbol abort naming _PyBaseObject_Type
-  (173-symbol delta) - R8's capture scope. Leaf list R1-R9 with effort estimates in
+  platform.system Darwin, extension-suffix probe); R3-R4 LANDED
+  (alias band 38 + S1-wrapper 81); R8 capture: 345-symbol demand
+  (320 public + 25 private), 89 mangled C++ out-of-scope; R5-token/
+  R7-threadstate/manageddict/eval-frame-hooks/arena/unicode-classify
+  ALL LANDED. Static-init SEGV ROOT-CAUSED (class a: token-handle
+  posture) and FIXED - the 15 torch-demand _Type exports are now
+  416-byte CPython-ABI TypeLayoutCell statics (exports_typelayout.rs,
+  lldb evidence in tests/t5-probe/lldb-evidence-r14/). Chain state:
+  torch/_C dlopen + ALL static initializers COMPLETE, exits GRACEFULLY
+  rc=0 with the PyInit-registration wall (issue #42: PyInit surface
+  never invoked after dlopen + 13 still-token-cell _Type symbols). Leaf list R1-R9 with effort estimates in
   NEXT-T5.md: R1 stdlib sweep 2-4h, R2 _ctypes 6-12h, R3 alias band
   (38 members, impls exist) 2-4h, R4 S1-wrapper 85 ~20-25h, R5 S1-token
   47 ~4-6h, R6 manageddict/unstable 7 ~4-6h, R7 threadstate/tss 17
