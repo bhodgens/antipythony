@@ -867,8 +867,12 @@ fn run_loaded(
 // The import entry points (called from interp.rs Import/ImportFrom arms)
 // ---------------------------------------------------------------------------
 
-/// Import a module by absolute dotted name; returns the module object (the
-/// TOP package for dotted names — the caller binds per CPython rules).
+/// Import a module by absolute dotted name; returns the resolved module
+/// object — the LEAF for dotted names. `from a.b import x` and
+/// `importlib.import_module('a.b')` both need a.b itself; every walked
+/// prefix is registered in sys.modules either way. CPython's
+/// `__import__(name)` level-0 contract (return the TOP package) is
+/// `import_module_top` below.
 /// `interp` is needed for registry extension + builtins dispatch.
 pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
     ap_trace(|| format!("import_module({name})"));
@@ -936,6 +940,27 @@ pub fn import_module(interp: &Arc<Interpreter>, name: &str) -> EResult {
         }
     }
     import_module_inner(interp, name)
+}
+
+/// I5: CPython `__import__('a.b.c')` level-0 contract — resolve the WHOLE
+/// dotted path (so every level lands in sys.modules and `import a.b.c`
+/// binds the top package) but RETURN the top-level package, not the leaf.
+/// Plain `import_module` keeps the leaf contract because `from a.b import x`
+/// and `importlib.import_module('a.b')` must receive a.b itself.
+///
+/// Pinned against CPython 3.14.7: `__import__('json.decoder') is json` ->
+/// True; `importlib.import_module('json.decoder').__name__` ->
+/// 'json.decoder'.
+pub fn import_module_top(interp: &Arc<Interpreter>, name: &str) -> EResult {
+    let leaf = import_module(interp, name)?;
+    // Level-0, empty fromlist: bind/return the TOP package. Non-dotted
+    // names (and malformed leading-dot names, which never reach here with a
+    // resolvable head) keep the resolved value.
+    let top = match name.split('.').next() {
+        Some(t) if !t.is_empty() && t != name => t,
+        _ => return Ok(leaf),
+    };
+    Ok(sys_modules_get(top).unwrap_or(leaf))
 }
 
 /// T2: RAII restore of the zero-arg-super stack across a module import (the
@@ -1379,18 +1404,17 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
                             .as_ref()
                             .and_then(|ns| ns.get_str(&part));
                         if let Some(Value::Obj(am)) = attr {
-                            let is_module = am.kind == ap_obj::ObjKind::Module
-                                || am
-                                    .type_ref
-                                    .read()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .as_ref()
-                                    .and_then(|tr| tr.upgrade())
-                                    .map(|tr| {
-                                        tr.mro.lock().unwrap().iter().any(|m| m.name == "module")
-                                    })
-                                    .unwrap_or(false);
-                            if is_module {
+                            // I5: the native package children (json.decoder /
+                            // json.encoder / json.scanner) are ObjKind::
+                            // Namespace objects named for the segment, not
+                            // Module objects — the old Module-only predicate
+                            // rejected them, so `import json.decoder` died
+                            // with ModuleNotFoundError even though
+                            // `json.decoder` was already a live parent
+                            // attribute. Accept them and stamp the module
+                            // identity surface CPython exposes.
+                            if is_submodule_like(&am, part) {
+                                stamp_submodule_identity(&am, &full);
                                 let mv = Value::Obj(am);
                                 sys_modules_insert(&full, &mv);
                                 parent_dir = module_path_dir(&mv);
@@ -2308,6 +2332,48 @@ fn link_parent_attr(full: &str, m: &Value) {
         if let Some(pns) = &*pp.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
             let _ = pns.set(s(child_name), m.clone());
         }
+    }
+}
+
+/// I5: does a PARENT-MODULE attribute resolve as the imported submodule?
+/// True for real module objects and for class-backed modules (six.moves — a
+/// _LazyModule instance whose class MRO contains `module`), plus the native
+/// package-child NAMESPACES: `builtins_modules::build_json` materializes the
+/// CPython package children (json.decoder / json.encoder / json.scanner) as
+/// `ObjKind::Namespace` objects named for the dotted segment. The
+/// `o.name == part` check keeps unrelated Namespace stubs (closure "cell",
+/// "<frame>", spec/loader objects) out of the adoption path.
+fn is_submodule_like(o: &Gc<PyObject>, part: &str) -> bool {
+    if o.kind == ap_obj::ObjKind::Module {
+        return true;
+    }
+    let mro_module = o
+        .type_ref
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|tr| tr.upgrade())
+        .map(|tr| tr.mro.lock().unwrap().iter().any(|m| m.name == "module"))
+        .unwrap_or(false);
+    mro_module || (o.kind == ap_obj::ObjKind::Namespace && o.name == part)
+}
+
+/// I5: CPython module identity surface for an adopted native submodule
+/// namespace — `__name__` is the FULL dotted name (`json.decoder`, not
+/// `decoder`) and `__package__` the parent. Write-once (idempotent): the
+/// parent attribute and the sys.modules row keep pointing at the same
+/// object, so a re-import is a cache hit.
+fn stamp_submodule_identity(o: &Gc<PyObject>, full: &str) {
+    if o.kind != ap_obj::ObjKind::Namespace {
+        return;
+    }
+    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    if a.get_str("__name__").is_none() {
+        let _ = a.set(s("__name__"), s(full));
+    }
+    if a.get_str("__package__").is_none() {
+        let parent = full.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        let _ = a.set(s("__package__"), s(parent));
     }
 }
 

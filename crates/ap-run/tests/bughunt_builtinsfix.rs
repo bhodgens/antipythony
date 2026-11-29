@@ -245,16 +245,45 @@ except TypeError as e:
     );
 }
 
+/// I5: dotted submodule of a NATIVE top-level module — `import json.decoder`.
+/// `json` is built natively (builtins_modules::build_json) and has no
+/// vendored package dir, so the child exists only as a parent-module
+/// attribute; importer.rs adopts it, registers `json.decoder` in
+/// sys.modules, and `__import__` returns the TOP package (level-0 default).
+///
+/// Reference transcript (live CPython 3.14.7, this host — do NOT paraphrase
+/// the error text, the "is not a package" suffix is NOT on this case):
+///   __import__('json.decoder') is json            -> True
+///   'json.decoder' in sys.modules                 -> True
+///   json.decoder is sys.modules['json.decoder']   -> True
+///   json.decoder.__name__                         -> json.decoder
+///   hasattr(json.decoder, 'JSONDecoder')          -> True
+///   import json.bogus -> ModuleNotFoundError: No module named 'json.bogus'
+///     (CPython's json IS a package, so NO "; 'json' is not a package"
+///      suffix. The suffix form belongs to PLAIN-module parents: probe
+///      `import math.bogus` -> "No module named 'math.bogus'; 'math' is not
+///      a package" — that family is a documented pre-existing divergence,
+///      crates/ap-run/tests/import_guard_differential.rs:42.)
 #[test]
-#[ignore = "i5 OPEN: dotted submodule of a native module (json.decoder) has no importer surface yet — needs parent-attr fallback in importer.rs; tracked in .hermes/audits/2026-11-27-fixwave-incident.md continuation"]
 fn i5_import_dotted_returns_top() {
     common::interpreter_gate();
     check(
         "i5-import",
         r#"
+import sys
 import json
 m = __import__("json.decoder")
 print(m is json)
+print("json.decoder" in sys.modules)
+import json.decoder
+print(json.decoder is sys.modules["json.decoder"])
+print(json.decoder.__name__)
+print(hasattr(json.decoder, "JSONDecoder"))
+try:
+    import json.bogus
+    print("NO-RAISE")
+except ImportError as e:
+    print(type(e).__name__, e)
 "#,
     );
 }
