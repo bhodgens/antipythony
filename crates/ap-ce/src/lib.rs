@@ -26,6 +26,7 @@ pub mod exports_alias;
 pub mod exports_buffer;
 pub mod exports_capsule;
 pub mod exports_containers;
+pub mod exports_dlopen;
 pub mod exports_errtb;
 pub mod exports_long_gc;
 pub mod exports_method_mem;

@@ -726,12 +726,25 @@ pub unsafe extern "C" fn PyModule_GetFilenameObject(m: PyObjPtr) -> PyObjPtr {
     std::ptr::null_mut()
 }
 
-/// PyModule_GetState — the per-module C state slot. CPython returns NULL
-/// for modules created without a non-negative m_size (multi-phase init);
-/// our S1 modules have no C state — NULL, no error.
+/// PyModule_GetState — the per-module C state slot. Modules created with
+/// m_size >= 0 own a zeroed state buffer allocated at PyModule_Create2
+/// (api::module_states — issue #42: torch/_C's initModule writes its
+/// per-module dict through GetState unconditionally, so NULL is fatal);
+/// NULL only for stateless modules (m_size < 0), CPython's contract.
 #[no_mangle]
-pub unsafe extern "C" fn PyModule_GetState(_m: PyObjPtr) -> *mut c_void {
-    std::ptr::null_mut()
+pub unsafe extern "C" fn PyModule_GetState(m: PyObjPtr) -> *mut c_void {
+    if m.is_null() {
+        return std::ptr::null_mut();
+    }
+    let key = m as usize;
+    // SAFETY: m is a live minted module handle (the C caller contract);
+    // the registry read is a short lock with no re-entrancy.
+    crate::api::module_states()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .map(|(ptr, _len)| *ptr as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// PyModule_AddObjectRef — the NEW-reference add (does NOT steal; 0 ok /

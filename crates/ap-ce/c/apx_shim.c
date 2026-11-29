@@ -341,6 +341,85 @@ PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Issue #42: the fault-free C-string probe for the PyModuleDef dialect */
+/* discriminator. module_create must decide between OUR header layout   */
+/* (m_name at +0) and the CPython full layout (m_name at +40); probing  */
+/* a bogus candidate pointer with a plain load SEGVs the process (the   */
+/* fault address IS the immortal ob_refcnt word reused as a pointer).   */
+/* vm_read_overwrite answers KERN_INVALID_ADDRESS instead of faulting.  */
+/* Returns 1 when addr holds a printable NUL-terminated C string within */
+/* 256 bytes, 0 otherwise (unreadable page or non-printable bytes).     */
+/* ------------------------------------------------------------------ */
+#include <mach/mach.h>
+
+/* Issue #42 follow-on: is `obj` a CPython-layout STATIC type object
+ * (a foreign image laid out with the real CPython ABI) rather than one of
+ * OUR minted CeObject handles? Reads two words through vm_read_overwrite
+ * (fault-free): a minted handle's ob_type (CeKind) is a tiny byte at +8
+ * with zero padding; a static PyTypeObject's ob_type points at PyType_Type
+ * (a real address) and ob_refcnt is 1 or the immortal sentinel. Returns
+ * 1 = foreign CPython-layout object, 0 = our handle / unreadable.       */
+int apx_foreign_cpython_object(const void *obj) {
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    unsigned char buf[32];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)obj,
+        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
+    if (kr != KERN_SUCCESS || got < 32) {
+        return 0;
+    }
+    unsigned long refcnt, ob_type;
+    __builtin_memcpy(&refcnt, buf, 8);
+    __builtin_memcpy(&ob_type, buf + 8, 8);
+    /* OUR handle: ob_type is a CeKind discriminant byte (0..17) with the
+     * rest of the word uninitialized-but-typically-zero; refcnt 1.
+     * FOREIGN static object: ob_type a real pointer (> 4096, and NOT a
+     * small discriminant), refcnt 1 or immortal (0xffffffff / 2^63-ish).
+     * A CeKind byte is at most 0x11, so ob_type <= 0x11 means ours. */
+    if (ob_type <= 0x11) {
+        return 0;
+    }
+    if (ob_type < 4096) {
+        return 0;
+    }
+    if (refcnt == 1 || refcnt == 0xffffffffUL || (refcnt >> 56) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int apx_cstr_plausible(const void *addr) {
+    if ((uintptr_t)addr < 4096) {
+        return 0;
+    }
+    unsigned char buf[256];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)addr,
+        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
+    if (kr != KERN_SUCCESS || got == 0) {
+        return 0;
+    }
+    unsigned char first = buf[0];
+    if (first < 0x20 || first > 0x7E) {
+        return 0;
+    }
+    for (vm_size_t i = 0; i < got && i < 255; i++) {
+        unsigned char b = buf[i];
+        if (b == 0) {
+            return 1;
+        }
+        if (b < 0x20 || b > 0x7E) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Module-init registration (the PyInit_<mod> seam)                    */
 /* ------------------------------------------------------------------ */
 

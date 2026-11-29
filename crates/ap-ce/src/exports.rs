@@ -450,6 +450,29 @@ pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_in
     crate::api::module_create(def_base) as PyObjPtr
 }
 
+/// int PyModule_AddStringConstant(PyObject *m, const char *name,
+/// const char *value) — CPython macro expanded to a real symbol (binary
+/// wheels reference the symbol, not the macro — issue #42 probe face).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddStringConstant(
+    m: PyObjPtr,
+    name: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    if name.is_null() || value.is_null() {
+        err_set("SystemError", "PyModule_AddStringConstant: NULL input");
+        return -1;
+    }
+    // SAFETY: both C strings were null-checked above and are static
+    // per the PyModule_AddStringConstant contract; the object face is
+    // PyModule_AddObject (the ONE OWNER of module-attr installs).
+    let v = unsafe { PyUnicode_FromString(value) };
+    if v.is_null() {
+        return -1;
+    }
+    unsafe { PyModule_AddObject(m, name, v) }
+}
+
 /// PyModule_AddObject (steals on success).
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddObject(

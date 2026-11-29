@@ -1629,19 +1629,23 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             // T5-R2: the extension-module load — dlopen NOW|LOCAL (CPython
             // sys.getdlopenflags default), surface dlerror as ImportError
             // (the torch symbol wall: undefined Py* symbols against the
-            // exporting process — R8's capture scope). A successful dlopen
-            // runs PyInit_<last-segment> through the ap-ce bridge; real
-            // C-API extensions that register objects our runtime cannot
-            // back fail LOUD at init, never silently.
-            let mode = libc::RTLD_NOW | libc::RTLD_LOCAL;
-            let dl = crate::ctypes_mod::dlopen_slot_pub(Some(file), mode as i64);
-            match dl {
-                Err(msg) => Err(raise(
-                    "ImportError",
-                    format!("dlopen({file}, {:#06x}): {msg}", mode),
-                )),
-                Ok(_handle) => {
-                    // dlopen succeeded: try PyInit through the ce bridge.
+            // exporting process — R8's capture scope).
+            //
+            // Issue #42: after a successful dlopen, RESOLVE AND CALL the
+            // PyInit_<shortname> export (PEP 489: shortname = everything
+            // after the last dot). The ap-ce dlopen face converts BOTH
+            // init dialects: single-phase against our bridge (the
+            // source-shim .so route — module_create filled the ce ns +
+            // method table) and multi-phase / CPython-layout PyModuleDef
+            // (the binary-wheel route — m_name at +40 after the
+            // PyModuleDef_Base, m_slots walk with Py_mod_exec). The
+            // converted module lands in the ce module registry; the
+            // native_ce_module seam then materializes the runtime module
+            // Value exactly as for registered C extensions (the
+            // pydantic_core path). Extensions whose init registers
+            // objects we cannot back fail LOUD at PyInit, never silently.
+            match ap_ce::exports_dlopen::dlopen_and_run_pyinit(file, name) {
+                Ok(()) => {
                     let base = name.rsplit('.').next().unwrap_or(name);
                     match crate::ce_bridge::native_ce_module(interp, base) {
                         Some(Ok(m)) => {
@@ -1649,14 +1653,28 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
                             Ok(())
                         }
                         Some(Err(f)) => Err(f),
-                        None => Err(raise(
-                            "ImportError",
-                            format!(
-                                "extension module '{name}' loaded but has no registered PyInit surface"
-                            ),
-                        )),
+                        None => {
+                            // dlopen + PyInit ran but the bridge never
+                            // registered a module ns — try the FULL name
+                            // before the graceful ImportError (the
+                            // multi-phase face registers under m_name,
+                            // which may be the dotted name itself).
+                            match crate::ce_bridge::native_ce_module(interp, name) {
+                                Some(Ok(m)) => {
+                                    sys_modules_insert(name, &m);
+                                    Ok(())
+                                }
+                                _ => Err(raise(
+                                    "ImportError",
+                                    format!(
+                                        "extension module '{name}' loaded but has no registered PyInit surface"
+                                    ),
+                                )),
+                            }
+                        }
                     }
                 }
+                Err((class, msg)) => Err(raise(&class, msg)),
             }
         }
         Found::Package { dir, init } => {
