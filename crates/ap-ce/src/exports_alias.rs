@@ -49,8 +49,28 @@ macro_rules! alias_data {
     };
 }
 
-alias_data! {
-    // ---- _Type identity tokens (19 of the torch demand) ----
+/// The layout-backed _Type symbols (R14 round-2): the symbol ITSELF is the
+/// 416-byte PyTypeObject-shaped block. The lldb round-1 evidence (this
+/// leaf) showed torch's ctors read `tp_as_sequence`/`tp_as_mapping`
+/// THROUGH the dyld-bound symbol address (`ldr x8,[GOT]` then
+/// `ldp x9,x10,[x8,#0x68]`) — no pointer hop — so the exported symbol must
+/// BE the layout, not a cell holding a pointer.
+macro_rules! alias_type_layout {
+    ($($sym:ident;)*) => {
+        $(
+            // The layout-backed data symbol: the symbol ITSELF is the 416-
+            // byte PyTypeObject-shaped block. Interior mutability via the
+            // AtomicU64 words (Sync); resolve_all writes through the raw
+            // addr (documented one-time install).
+            #[no_mangle]
+            pub static $sym: crate::exports_typelayout::TypeLayoutCell =
+                crate::exports_typelayout::TypeLayoutCell::new();
+        )*
+    };
+}
+
+
+alias_type_layout! {
     PyType_Type;
     PyBaseObject_Type;
     PyBool_Type;
@@ -66,6 +86,56 @@ alias_data! {
     PySet_Type;
     PyTuple_Type;
     PyUnicode_Type;
+}
+
+/// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
+/// (the populate_all contract). SAFETY: addr_of_mut! on the exported
+/// statics — Rust marks non-mut statics immutable in ITS type system, but
+/// the CPython ABI these symbols implement has always been a mutable C
+/// global (external consumers mutate type objects); the populate write is
+/// the documented one-time install, same posture as the pub_cell stores.
+fn layout_cell_addrs() -> [*mut crate::exports_typelayout::TypeLayoutCell; 15] {
+    // Bind through addr_of_mut! which permits mutation of the pointed-to
+    // memory (interior-mutable AtomicU64 words); the static itself is only
+    // read for its address.
+    [
+        &PyTuple_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyType_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBaseObject_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyList_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyDict_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyUnicode_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyLong_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFloat_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBool_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBytes_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PySet_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFrozenSet_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyComplex_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyByteArray_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyModule_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+    ]
+}
+
+
+alias_data! {
+    // ---- _Type identity tokens (9 REMAINING of the torch demand; the 15
+    // layout-backed ones moved to alias_type_layout! above) ----
     PyMethod_Type;
     PyFunction_Type;
     PyClassMethod_Type;
@@ -113,134 +183,130 @@ alias_data! {
 /// published value is what C consumers see, the accessor face stays
 /// untouched).
 pub fn resolve_all() {
+    // R14 round-2 FIRST: populate the layout-backed _Type symbols IN PLACE
+    // (the symbol address IS the type object — see alias_type_layout!).
+    let mut addrs = layout_cell_addrs();
+    let mut cells: [crate::exports_typelayout::TypeLayoutCell; 15] =
+        std::array::from_fn(|_| crate::exports_typelayout::TypeLayoutCell::new());
+    // SAFETY: the one-time install write; consumers cannot read before
+    // ce-bridge install completes (the dlopen contract).
+    unsafe {
+        crate::exports_typelayout::populate_all(&mut cells);
+    }
+    for (i, a) in addrs.iter_mut().enumerate() {
+        unsafe {
+            let src = &cells[i] as *const crate::exports_typelayout::TypeLayoutCell;
+            std::ptr::copy_nonoverlapping(
+                (*src).words.as_ptr() as *const u8,
+                (**a).words.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<crate::exports_typelayout::TypeLayoutCell>(),
+            );
+        }
+    }
     macro_rules! pub_cell {
-        ($sym:ident, $apx:path) => {{
+        ($sym:ident, $value:expr) => {{
             // SAFETY: the one-time install write; consumers cannot read
             // before ce-bridge install completes (the dlopen contract).
-            let p = $apx() as usize;
+            let p: usize = $value;
             unsafe {
                 let cell = &$sym as *const AtomicUsize as *mut AtomicUsize;
                 (*cell).store(p, Ordering::SeqCst);
             }
         }};
     }
-    pub_cell!(PyType_Type, crate::exports_pydantic::apx_PyType_Type);
-    pub_cell!(
-        PyBaseObject_Type,
-        crate::exports_pydantic::apx_PyBaseObject_Type
-    );
-    pub_cell!(PyBool_Type, crate::exports_pydantic::apx_PyBool_Type);
-    pub_cell!(
-        PyByteArray_Type,
-        crate::exports_pydantic::apx_PyByteArray_Type
-    );
-    pub_cell!(PyBytes_Type, crate::exports_pydantic::apx_PyBytes_Type);
-    pub_cell!(PyComplex_Type, crate::exports_pydantic::apx_PyComplex_Type);
-    pub_cell!(PyDict_Type, crate::exports_pydantic::apx_PyDict_Type);
-    pub_cell!(PyFloat_Type, crate::exports_pydantic::apx_PyFloat_Type);
-    pub_cell!(
-        PyFrozenSet_Type,
-        crate::exports_pydantic::apx_PyFrozenSet_Type
-    );
-    pub_cell!(PyList_Type, crate::exports_pydantic::apx_PyList_Type);
-    pub_cell!(PyLong_Type, crate::exports_pydantic::apx_PyLong_Type);
-    pub_cell!(PyModule_Type, crate::exports_pydantic::apx_PyModule_Type);
-    pub_cell!(PySet_Type, crate::exports_pydantic::apx_PySet_Type);
-    pub_cell!(PyTuple_Type, crate::exports_pydantic::apx_PyTuple_Type);
-    pub_cell!(PyUnicode_Type, crate::exports_pydantic::apx_PyUnicode_Type);
-    pub_cell!(PyMethod_Type, crate::exports_method_mem::apx_PyMethod_Type);
+    pub_cell!(PyMethod_Type, crate::exports_method_mem::apx_PyMethod_Type() as usize);
     pub_cell!(
         PyFunction_Type,
-        crate::exports_method_mem::apx_PyFunction_Type
+        crate::exports_method_mem::apx_PyFunction_Type() as usize
     );
     pub_cell!(
         PyClassMethod_Type,
-        crate::exports_method_mem::apx_PyClassMethod_Type
+        crate::exports_method_mem::apx_PyClassMethod_Type() as usize
     );
     pub_cell!(
         PyStaticMethod_Type,
-        crate::exports_method_mem::apx_PyStaticMethod_Type
+        crate::exports_method_mem::apx_PyStaticMethod_Type() as usize
     );
     pub_cell!(
         PyInstanceMethod_Type,
-        crate::exports_method_mem::apx_PyInstanceMethod_Type
+        crate::exports_method_mem::apx_PyInstanceMethod_Type() as usize
     );
-    pub_cell!(PyExc_ValueError, crate::exports::apx_PyExc_ValueError);
-    pub_cell!(PyExc_TypeError, crate::exports::apx_PyExc_TypeError);
-    pub_cell!(PyExc_RuntimeError, crate::exports::apx_PyExc_RuntimeError);
-    pub_cell!(PyExc_IndexError, crate::exports::apx_PyExc_IndexError);
-    pub_cell!(PyExc_KeyError, crate::exports::apx_PyExc_KeyError);
+    pub_cell!(PyExc_ValueError, crate::exports::apx_PyExc_ValueError() as usize);
+    pub_cell!(PyExc_TypeError, crate::exports::apx_PyExc_TypeError() as usize);
+    pub_cell!(PyExc_RuntimeError, crate::exports::apx_PyExc_RuntimeError() as usize);
+    pub_cell!(PyExc_IndexError, crate::exports::apx_PyExc_IndexError() as usize);
+    pub_cell!(PyExc_KeyError, crate::exports::apx_PyExc_KeyError() as usize);
     pub_cell!(
         PyExc_AttributeError,
-        crate::exports::apx_PyExc_AttributeError
+        crate::exports::apx_PyExc_AttributeError() as usize
     );
     pub_cell!(
         PyExc_NotImplementedError,
-        crate::exports::apx_PyExc_NotImplementedError
+        crate::exports::apx_PyExc_NotImplementedError() as usize
     );
-    pub_cell!(PyExc_OverflowError, crate::exports::apx_PyExc_OverflowError);
+    pub_cell!(PyExc_OverflowError, crate::exports::apx_PyExc_OverflowError() as usize);
     pub_cell!(
         PyExc_ZeroDivisionError,
-        crate::exports::apx_PyExc_ZeroDivisionError
+        crate::exports::apx_PyExc_ZeroDivisionError() as usize
     );
-    pub_cell!(PyExc_MemoryError, crate::exports::apx_PyExc_MemoryError);
-    pub_cell!(PyExc_SystemError, crate::exports::apx_PyExc_SystemError);
+    pub_cell!(PyExc_MemoryError, crate::exports::apx_PyExc_MemoryError() as usize);
+    pub_cell!(PyExc_SystemError, crate::exports::apx_PyExc_SystemError() as usize);
     pub_cell!(
         PyExc_BaseException,
-        crate::exports_pydantic::apx_PyExc_BaseException
+        crate::exports_pydantic::apx_PyExc_BaseException() as usize
     );
     pub_cell!(
         PyExc_Exception,
-        crate::exports_pydantic::apx_PyExc_Exception
+        crate::exports_pydantic::apx_PyExc_Exception() as usize
     );
     pub_cell!(
         PyExc_AssertionError,
-        crate::exports_pydantic::apx_PyExc_AssertionError
+        crate::exports_pydantic::apx_PyExc_AssertionError() as usize
     );
     pub_cell!(
         PyExc_ImportError,
-        crate::exports_pydantic::apx_PyExc_ImportError
+        crate::exports_pydantic::apx_PyExc_ImportError() as usize
     );
     pub_cell!(
         PyExc_LookupError,
-        crate::exports_pydantic::apx_PyExc_LookupError
+        crate::exports_pydantic::apx_PyExc_LookupError() as usize
     );
     pub_cell!(
         PyExc_DeprecationWarning,
-        crate::exports_pydantic::apx_PyExc_DeprecationWarning
+        crate::exports_pydantic::apx_PyExc_DeprecationWarning() as usize
     );
     pub_cell!(
         PyExc_UserWarning,
-        crate::exports_pydantic::apx_PyExc_UserWarning
+        crate::exports_pydantic::apx_PyExc_UserWarning() as usize
     );
     pub_cell!(
         PyExc_RecursionError,
-        crate::exports_pydantic::apx_PyExc_RecursionError
+        crate::exports_pydantic::apx_PyExc_RecursionError() as usize
     );
     // ---- T5 R8 down-payment wiring (NEXT-T5-R8 capture; the apx_ token
     // mint in exports_pydantic/exports is the ONE OWNER per symbol) ----
     pub_cell!(
         PyCFunction_Type,
-        crate::exports_pydantic::apx_PyCFunction_Type
+        crate::exports_pydantic::apx_PyCFunction_Type() as usize
     );
-    pub_cell!(PyCell_Type, crate::exports_pydantic::apx_PyCell_Type);
-    pub_cell!(PyCode_Type, crate::exports_pydantic::apx_PyCode_Type);
-    pub_cell!(PyFrame_Type, crate::exports_pydantic::apx_PyFrame_Type);
-    pub_cell!(PyGen_Type, crate::exports_pydantic::apx_PyGen_Type);
+    pub_cell!(PyCell_Type, crate::exports_pydantic::apx_PyCell_Type() as usize);
+    pub_cell!(PyCode_Type, crate::exports_pydantic::apx_PyCode_Type() as usize);
+    pub_cell!(PyFrame_Type, crate::exports_pydantic::apx_PyFrame_Type() as usize);
+    pub_cell!(PyGen_Type, crate::exports_pydantic::apx_PyGen_Type() as usize);
     pub_cell!(
         PyProperty_Type,
-        crate::exports_pydantic::apx_PyProperty_Type
+        crate::exports_pydantic::apx_PyProperty_Type() as usize
     );
-    pub_cell!(PySlice_Type, crate::exports_pydantic::apx_PySlice_Type);
-    pub_cell!(PyCapsule_Type, crate::exports_pydantic::apx_PyCapsule_Type);
-    pub_cell!(PyExc_BufferError, crate::exports::apx_PyExc_BufferError);
-    pub_cell!(PyExc_FutureWarning, crate::exports::apx_PyExc_FutureWarning);
+    pub_cell!(PySlice_Type, crate::exports_pydantic::apx_PySlice_Type() as usize);
+    pub_cell!(PyCapsule_Type, crate::exports_pydantic::apx_PyCapsule_Type() as usize);
+    pub_cell!(PyExc_BufferError, crate::exports::apx_PyExc_BufferError() as usize);
+    pub_cell!(PyExc_FutureWarning, crate::exports::apx_PyExc_FutureWarning() as usize);
     pub_cell!(
         PyExc_ModuleNotFoundError,
-        crate::exports::apx_PyExc_ModuleNotFoundError
+        crate::exports::apx_PyExc_ModuleNotFoundError() as usize
     );
-    pub_cell!(PyExc_StopIteration, crate::exports::apx_PyExc_StopIteration);
-    pub_cell!(PyExc_SyntaxError, crate::exports::apx_PyExc_SyntaxError);
+    pub_cell!(PyExc_StopIteration, crate::exports::apx_PyExc_StopIteration() as usize);
+    pub_cell!(PyExc_SyntaxError, crate::exports::apx_PyExc_SyntaxError() as usize);
     // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
     //      private singletons/weakref-type cells (owner accessors in
     //      exports_t5small) ----

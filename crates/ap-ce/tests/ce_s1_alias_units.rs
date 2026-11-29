@@ -37,10 +37,17 @@ fn apx_type_tokens_are_identity_stable() {
 fn alias_data_cells_resolve_to_the_tokens() {
     // resolve_all publishes the token pointers into the exported cells;
     // the cell value must BE the accessor's token (same handle).
+    // R14 round-2: PyType_Type is now a LAYOUT-BACKED symbol (the cell IS
+    // a 416-byte PyTypeObject block) — the check is "populated layout",
+    // not "holds the token". PyExc_ValueError stays an AtomicUsize token
+    // cell (torch does not layout-deref the exc objects).
     ap_ce::exports_alias::resolve_all();
-    let tok = ap_ce::exports_pydantic::apx_PyType_Type() as usize;
-    let cell = ap_ce::exports_alias::PyType_Type.load(Ordering::SeqCst);
-    assert_eq!(cell, tok, "PyType_Type cell must hold the token pointer");
+    assert!(
+        ap_ce::exports_typelayout::is_layout_populated(
+            &ap_ce::exports_alias::PyType_Type as *const _ as usize
+        ),
+        "PyType_Type symbol must be a populated PyTypeObject layout"
+    );
     let tok = ap_ce::exports::apx_PyExc_ValueError() as usize;
     let cell = ap_ce::exports_alias::PyExc_ValueError.load(Ordering::SeqCst);
     assert_eq!(

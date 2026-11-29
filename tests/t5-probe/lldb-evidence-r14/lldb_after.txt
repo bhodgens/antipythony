@@ -1,0 +1,19 @@
+Breakpoint 1: no locations (pending).
+WARNING:  Unable to resolve breakpoint to any actual locations.
+Process 14843 resuming
+Process 14843 stopped
+* thread #3, stop reason = EXC_BAD_ACCESS (code=1, address=0x10)
+    frame #0: 0x000000010e0d5ef0 libtorch_python.dylib`_GLOBAL__sub_I_Size.cpp + 12
+libtorch_python.dylib`_GLOBAL__sub_I_Size.cpp:
+->  0x10e0d5ef0 <+12>: ldr    x9, [x9, #0x10]
+    0x10e0d5ef4 <+16>: adrp   x11, 3201
+    0x10e0d5ef8 <+20>: add    x11, x11, #0x1c0          ; _MergedGlobals.161 + 16
+    0x10e0d5efc <+24>: str    x9, [x11]
+Target 0: (antipythony) stopped.
+state: 5
+after cont: state=5 reason=6
+pc=0x10e0d5ef0 fn=_GLOBAL__sub_I_Size.cpp
+x8 (cell) = 0x1024fb6d0
+[x8] cell value = 0x103309080
+[layout+0x68] seq=0x103307d20 [layout+0x70] map=0x103307d70
+[seq+0x10] readable=True val=0

@@ -1,0 +1,136 @@
+ret.Success=True
+libtorch_python.dylib`THPSize_reduce:
+    0x10e041df0 <+460>: 0x1400001d   b      0x10e041e64               ; <+576>
+    0x10e041df4 <+464>: 0xaa0103f4   mov    x20, x1
+    0x10e041df8 <+468>: 0xaa0003f3   mov    x19, x0
+    0x10e041dfc <+472>: 0x14000021   b      0x10e041e80               ; <+604>
+    0x10e041e00 <+476>: 0x97eb8670   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041e04 <+480>: 0x97eb866f   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041e08 <+484>: 0x97eb866e   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041e0c <+488>: 0xaa0003f3   mov    x19, x0
+    0x10e041e10 <+492>: 0x910023e0   add    x0, sp, #0x8
+    0x10e041e14 <+496>: 0x941ecaec   bl     0x10e7f49c4               ; THPPointer<_object>::free()
+    0x10e041e18 <+500>: 0x1400000a   b      0x10e041e40               ; <+540>
+    0x10e041e1c <+504>: 0x97eb8669   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041e20 <+508>: 0x14000007   b      0x10e041e3c               ; <+536>
+    0x10e041e24 <+512>: 0x14000006   b      0x10e041e3c               ; <+536>
+    0x10e041e28 <+516>: 0x14000003   b      0x10e041e34               ; <+528>
+    0x10e041e2c <+520>: 0xaa0003f3   mov    x19, x0
+    0x10e041e30 <+524>: 0x14000008   b      0x10e041e50               ; <+556>
+    0x10e041e34 <+528>: 0xaa0003f3   mov    x19, x0
+    0x10e041e38 <+532>: 0x14000004   b      0x10e041e48               ; <+548>
+    0x10e041e3c <+536>: 0xaa0003f3   mov    x19, x0
+    0x10e041e40 <+540>: 0x910043e0   add    x0, sp, #0x10
+    0x10e041e44 <+544>: 0x941ecae0   bl     0x10e7f49c4               ; THPPointer<_object>::free()
+    0x10e041e48 <+548>: 0x910063e0   add    x0, sp, #0x18
+    0x10e041e4c <+552>: 0x941ecade   bl     0x10e7f49c4               ; THPPointer<_object>::free()
+    0x10e041e50 <+556>: 0xaa1303e0   mov    x0, x19
+    0x10e041e54 <+560>: 0x941f01c1   bl     0x10e802558               ; symbol stub for: __cxa_begin_catch
+    0x10e041e58 <+564>: 0x52800028   mov    w8, #0x1                  ; =1 
+    0x10e041e5c <+568>: 0x390123e8   strb   w8, [sp, #0x48]
+    0x10e041e60 <+572>: 0x941f01d3   bl     0x10e8025ac               ; symbol stub for: __cxa_rethrow
+    0x10e041e64 <+576>: 0xd4200020   brk    #0x1
+    0x10e041e68 <+580>: 0x97eb8656   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041e6c <+584>: 0xaa0103f4   mov    x20, x1
+    0x10e041e70 <+588>: 0xaa0003f3   mov    x19, x0
+    0x10e041e74 <+592>: 0x941f01bf   bl     0x10e802570               ; symbol stub for: __cxa_end_catch
+    0x10e041e78 <+596>: 0x910083e0   add    x0, sp, #0x20
+    0x10e041e7c <+600>: 0x97fec641   bl     0x10dff3780               ; torch::PyWarningHandler::~PyWarningHandler()
+    0x10e041e80 <+604>: 0x71000a9f   cmp    w20, #0x2
+    0x10e041e84 <+608>: 0x54000281   b.ne   0x10e041ed4               ; <+688>
+    0x10e041e88 <+612>: 0xaa1303e0   mov    x0, x19
+    0x10e041e8c <+616>: 0x941f01b3   bl     0x10e802558               ; symbol stub for: __cxa_begin_catch
+    0x10e041e90 <+620>: 0x910083e8   add    x8, sp, #0x20
+    0x10e041e94 <+624>: 0x941f0187   bl     0x10e8024b0               ; symbol stub for: std::current_exception()
+    0x10e041e98 <+628>: 0x910083e0   add    x0, sp, #0x20
+    0x10e041e9c <+632>: 0x97febff8   bl     0x10dff1e7c               ; torch::translate_exception_to_python(std::exception_ptr const&)
+    0x10e041ea0 <+636>: 0x910083e0   add    x0, sp, #0x20
+    0x10e041ea4 <+640>: 0x941f005a   bl     0x10e80200c               ; symbol stub for: std::exception_ptr::~exception_ptr()
+    0x10e041ea8 <+644>: 0x941f01b2   bl     0x10e802570               ; symbol stub for: __cxa_end_catch
+    0x10e041eac <+648>: 0xd2800013   mov    x19, #0x0                 ; =0 
+    0x10e041eb0 <+652>: 0xaa1303e0   mov    x0, x19
+    0x10e041eb4 <+656>: 0xa9467bfd   ldp    x29, x30, [sp, #0x60]
+    0x10e041eb8 <+660>: 0xa9454ff4   ldp    x20, x19, [sp, #0x50]
+    0x10e041ebc <+664>: 0x9101c3ff   add    sp, sp, #0x70
+    0x10e041ec0 <+668>: 0xd65f03c0   ret    
+    0x10e041ec4 <+672>: 0xaa0003f3   mov    x19, x0
+    0x10e041ec8 <+676>: 0x910083e0   add    x0, sp, #0x20
+    0x10e041ecc <+680>: 0x941f0050   bl     0x10e80200c               ; symbol stub for: std::exception_ptr::~exception_ptr()
+    0x10e041ed0 <+684>: 0x941f01a8   bl     0x10e802570               ; symbol stub for: __cxa_end_catch
+    0x10e041ed4 <+688>: 0xaa1303e0   mov    x0, x19
+    0x10e041ed8 <+692>: 0x941ed22d   bl     0x10e7f678c               ; symbol stub for: _Unwind_Resume
+    0x10e041edc <+696>: 0x97eb8639   bl     0x10db237c0               ; __clang_call_terminate
+    0x10e041ee0 <+700>: 0x97eb8638   bl     0x10db237c0               ; __clang_call_terminate
+
+libtorch_python.dylib`_GLOBAL__sub_I_Size.cpp:
+    0x10e041ee4 <+0>:   0xb0005c68   adrp   x8, 2957
+    0x10e041ee8 <+4>:   0xf9440508   ldr    x8, [x8, #0x808]
+    0x10e041eec <+8>:   0xa946a909   ldp    x9, x10, [x8, #0x68]
+->  0x10e041ef0 <+12>:  0xf9400929   ldr    x9, [x9, #0x10]
+    0x10e041ef4 <+16>:  0xb000640b   adrp   x11, 3201
+    0x10e041ef8 <+20>:  0x9107016b   add    x11, x11, #0x1c0          ; _MergedGlobals.161 + 16
+    0x10e041efc <+24>:  0xf9000169   str    x9, [x11]
+    0x10e041f00 <+28>:  0xf9400549   ldr    x9, [x10, #0x8]
+    0x10e041f04 <+32>:  0xf9000569   str    x9, [x11, #0x8]
+    0x10e041f08 <+36>:  0xb0006429   adrp   x9, 3205
+    0x10e041f0c <+40>:  0x9102e129   add    x9, x9, #0xb8             ; THPSizeType
+    0x10e041f10 <+44>:  0xf900cd3f   str    xzr, [x9, #0x198]
+    0x10e041f14 <+48>:  0x6f00e400   movi.2d v0, #0000000000000000
+    0x10e041f18 <+52>:  0x3c8f8120   stur   q0, [x9, #0xf8]
+    0x10e041f1c <+56>:  0x3c8e8120   stur   q0, [x9, #0xe8]
+    0x10e041f20 <+60>:  0x3c8d8120   stur   q0, [x9, #0xd8]
+    0x10e041f24 <+64>:  0x3c8c8120   stur   q0, [x9, #0xc8]
+    0x10e041f28 <+68>:  0x3c8b8120   stur   q0, [x9, #0xb8]
+    0x10e041f2c <+72>:  0x3c8a8120   stur   q0, [x9, #0xa8]
+    0x10e041f30 <+76>:  0x3c898120   stur   q0, [x9, #0x98]
+    0x10e041f34 <+80>:  0x3c888120   stur   q0, [x9, #0x88]
+    0x10e041f38 <+84>:  0x3c878120   stur   q0, [x9, #0x78]
+    0x10e041f3c <+88>:  0x3c868120   stur   q0, [x9, #0x68]
+    0x10e041f40 <+92>:  0x3c858120   stur   q0, [x9, #0x58]
+    0x10e041f44 <+96>:  0x3c848120   stur   q0, [x9, #0x48]
+    0x10e041f48 <+100>: 0x3c838120   stur   q0, [x9, #0x38]
+    0x10e041f4c <+104>: 0x3c828120   stur   q0, [x9, #0x28]
+    0x10e041f50 <+108>: 0x3c818120   stur   q0, [x9, #0x18]
+    0x10e041f54 <+112>: 0xaa0903ea   mov    x10, x9
+    0x10e041f58 <+116>: 0x3c808d40   str    q0, [x10, #0x8]!
+    0x10e041f5c <+120>: 0xad0b8140   stp    q0, q0, [x10, #0x170]
+    0x10e041f60 <+124>: 0xad0a8140   stp    q0, q0, [x10, #0x150]
+    0x10e041f64 <+128>: 0xad098140   stp    q0, q0, [x10, #0x130]
+    0x10e041f68 <+132>: 0xad088140   stp    q0, q0, [x10, #0x110]
+    0x10e041f6c <+136>: 0x3d804140   str    q0, [x10, #0x100]
+    0x10e041f70 <+140>: 0xd2b8000a   mov    x10, #0xc0000000          ; =3221225472 
+    0x10e041f74 <+144>: 0xf2e000aa   movk   x10, #0x5, lsl #48
+    0x10e041f78 <+148>: 0xf900012a   str    x10, [x9]
+    0x10e041f7c <+152>: 0xb000578a   adrp   x10, 2801
+    0x10e041f80 <+156>: 0x9108fd4a   add    x10, x10, #0x23f          ; "torch.Size"
+    0x10e041f84 <+160>: 0x5280050b   mov    w11, #0x28                ; =40 
+    0x10e041f88 <+164>: 0xf0ffffec   adrp   x12, -1
+    0x10e041f8c <+168>: 0x9121a18c   add    x12, x12, #0x868          ; THPSize_repr(THPSize*)
+    0x10e041f90 <+172>: 0x9000606d   adrp   x13, 3084
+    0x10e041f94 <+176>: 0x9106c1ad   add    x13, x13, #0x1b0          ; _MergedGlobals
+    0x10e041f98 <+180>: 0xa901ad2a   stp    x10, x11, [x9, #0x18]
+    0x10e041f9c <+184>: 0x910321aa   add    x10, x13, #0xc8
+    0x10e041fa0 <+188>: 0xa905a92c   stp    x12, x10, [x9, #0x58]
+    0x10e041fa4 <+192>: 0x910061aa   add    x10, x13, #0x18
+    0x10e041fa8 <+196>: 0xa906b52a   stp    x10, x13, [x9, #0x68]
+    0x10e041fac <+200>: 0xf0ffffea   adrp   x10, -1
+    0x10e041fb0 <+204>: 0x9132714a   add    x10, x10, #0xc9c          ; THPSize_hash(_object*)
+    0x10e041fb4 <+208>: 0xf9003d2a   str    x10, [x9, #0x78]
+    0x10e041fb8 <+212>: 0xf940650a   ldr    x10, [x8, #0xc8]
+    0x10e041fbc <+216>: 0xf900652a   str    x10, [x9, #0xc8]
+    0x10e041fc0 <+220>: 0x9101a1aa   add    x10, x13, #0x68
+    0x10e041fc4 <+224>: 0xf900752a   str    x10, [x9, #0xe8]
+    0x10e041fc8 <+228>: 0xf9008128   str    x8, [x9, #0x100]
+    0x10e041fcc <+232>: 0xf0ffffe8   adrp   x8, -1
+    0x10e041fd0 <+236>: 0x9132d108   add    x8, x8, #0xcb4            ; THPSize_pynew(_typeobject*, _object*, _object*)
+    0x10e041fd4 <+240>: 0xf9009d28   str    x8, [x9, #0x138]
+    0x10e041fd8 <+244>: 0xd65f03c0   ret    
+
+libtorch_python.dylib`THPPointer<c10::StorageImpl>::free:
+    0x10e041fdc <+0>:   0xf9400000   ldr    x0, [x0]
+    0x10e041fe0 <+4>:   0xb4000040   cbz    x0, 0x10e041fe8           ; <+12>
+    0x10e041fe4 <+8>:   0x17ebd3b7   b      0x10db36ec0               ; c10::intrusive_ptr<c10::intrusive_ptr_target, c10::detail::intrusive_target_default_null_type<c10::intrusive_ptr_target>>::reset_not_null_(c10::intrusive_ptr_target*)
+    0x10e041fe8 <+12>:  0xd65f03c0   ret    
+
+libtorch_python.dylib`THPStorage_NewWithStorage:
+    0x10e041fec <+0>:   0xd10183ff   sub    sp, sp, #0x60
