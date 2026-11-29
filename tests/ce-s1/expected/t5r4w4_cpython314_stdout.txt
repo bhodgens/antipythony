@@ -1,0 +1,10 @@
+C1 triple=42
+C2 triple=-21
+C3 upper=HELLO WORLD
+C4 index=0
+C5 call_object=-9
+U1 utf8=abc enc=3 cmp_eq=1 cmp_lt=1 declen=5
+U2 fmt=x=42 s=strval kindlen=3 intern_ident=1
+U3 join=a-b
+B1 tuple=(1, 2)
+DONE

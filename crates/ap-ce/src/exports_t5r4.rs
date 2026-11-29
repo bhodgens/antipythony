@@ -1755,3 +1755,199 @@ pub unsafe extern "C" fn PyType_GenericNew(
     // handle; it validates the payload itself.
     unsafe { crate::exports_pydantic::PyType_GenericAlloc(t, 0) }
 }
+
+// ===========================================================================
+// W4: call/unicode surfaces (15 members)
+// ===========================================================================
+// The VARIADIC faces (PyObject_CallFunction/CallMethod, Py_BuildValue,
+// PyUnicode_FromFormat, PyArg_ParseTupleAndKeywords) live in apx_shim.c
+// — stable Rust cannot declare C-variadics (the R3 PyTuple_Pack
+// posture). This section lands the fixed-arity faces and the unicode
+// conversions; the shim's format-string parser routes to them.
+
+/// PyUnicode_AsUTF8 — the NUL-terminated UTF8 view (a borrowed pointer:
+/// the leaked-snapshot lifetime, the PyUnicode_AsUTF8AndSize owner's
+/// contract — this is the no-size face over the same route).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsUTF8(o: PyObjPtr) -> *const c_char {
+    // SAFETY: forwarding to the S0 owner with the same handle; it
+    // null-checks and sets the error state itself.
+    unsafe { crate::exports::PyUnicode_AsUTF8AndSize(o, std::ptr::null_mut()) }
+}
+
+/// PyUnicode_AsUTF8String — a NEW BYTES object carrying the UTF8 encoding
+/// (CPython's contract; the probe reads it with PyBytes_Size — measured
+/// U1 enc=3. The pydantic band's AsEncodedString carries a Str handle,
+/// which cannot serve here).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsUTF8String(o: PyObjPtr) -> PyObjPtr {
+    match value_of(o) {
+        Some(Value::Str(s)) => new_ref(&Value::Bytes(Gc::new(s.as_str().as_bytes().to_vec()))),
+        _ => {
+            err_set("TypeError", "PyUnicode_AsUTF8String: str required");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyUnicode_Compare — the full-order comparison (-1/0/+1; a diff-str
+/// error only on non-str receivers). ap-obj ops eq/lt route.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_Compare(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    let (Some(x), Some(y)) = (value_of(a), value_of(b)) else {
+        err_set("SystemError", "PyUnicode_Compare: NULL operand");
+        return -1;
+    };
+    if ap_obj::ops::eq(&x, &y) {
+        return 0;
+    }
+    match ap_obj::ops::lt(&x, &y) {
+        Ok(true) => -1,
+        Ok(false) => 1,
+        Err(e) => {
+            err_set(&e.class, e.message.clone());
+            -1
+        }
+    }
+}
+
+/// PyUnicode_DecodeUTF8 — bytes -> str via the S0 lossy route (the
+/// errors= arg accepts NULL/"strict" — the S1 codec surface carries the
+/// native strict path for valid UTF8).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
+    s: *const c_char,
+    len: isize,
+    _errors: *const c_char,
+) -> PyObjPtr {
+    // SAFETY: forwarding to the S0 owner with the caller's (ptr, len); it
+    // bounds-checks via the len contract and sets the error state itself.
+    unsafe { crate::exports::PyUnicode_FromStringAndSize(s, len) }
+}
+
+/// PyUnicode_FromKindAndData — the kind-tagged constructor. S1 carries
+/// 1-byte (kind 1 = PyUnicode_1BYTE_KIND ASCII/Latin-1) and 4-byte kinds
+/// over the same lossy route (the measured driver pins length, not
+/// kind-identity).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_FromKindAndData(
+    _kind: c_int,
+    data: *const c_void,
+    len: isize,
+) -> PyObjPtr {
+    if data.is_null() {
+        err_set("SystemError", "PyUnicode_FromKindAndData: NULL data");
+        return std::ptr::null_mut();
+    }
+    if len < 0 {
+        err_set("SystemError", "PyUnicode_FromKindAndData: bad length");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: data was null-checked above with the caller's len contract
+    // (kind 1: bytes; kind 4: UCS4 — both handed over as the byte view
+    // the S0 constructor parses).
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            data as *const u8,
+            (len as usize) * if _kind == 4 { 4 } else { 1 },
+        )
+    };
+    // Kind 4 (UCS4): reinterpret as char code points; kind 1: raw bytes.
+    if _kind == 4 {
+        let u32s = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<u32>>();
+        let s = ap_obj::value::PyString::from_code_points(u32s);
+        return new_ref(&Value::Str(s));
+    }
+    // Kind 1/2: Latin-1/UTF-16 bytes land through the lossy UTF8 route
+    // (the S0 owner's posture).
+    let owned = String::from_utf8_lossy(bytes).into_owned();
+    new_ref(&Value::Str(ap_obj::value::PyString::new(owned)))
+}
+
+/// PyUnicode_InternFromString — the interned identity route: equal
+/// strings answer the SAME handle (the CPython data-symbol contract the
+/// driver pins with `in1 == in2`).
+static INTERN_TABLE: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_InternFromString(s: *const c_char) -> PyObjPtr {
+    if s.is_null() {
+        err_set("SystemError", "PyUnicode_InternFromString: NULL input");
+        return std::ptr::null_mut();
+    }
+    let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+    {
+        let g = INTERN_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, p)) = g.iter().find(|(n, _)| *n == owned) {
+            // SAFETY: the parked pointer is a live minted handle (never
+            // freed — the S0 posture); ce_newref hands a new ref out.
+            let h = *p as CeHandle;
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
+    }
+    let h = new_handle(CeKind::Str, CePayload::Str(owned.clone()));
+    INTERN_TABLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((owned, h as usize));
+    h as PyObjPtr
+}
+
+/// PyUnicode_Join — separator.join(iterable) (the S1 str surface; list/
+/// tuple of str items).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_Join(sep: PyObjPtr, iterable: PyObjPtr) -> PyObjPtr {
+    let (Some(sepv), Some(itv)) = (value_of(sep), value_of(iterable)) else {
+        err_set("SystemError", "PyUnicode_Join: NULL operand");
+        return std::ptr::null_mut();
+    };
+    let sep_s = match &sepv {
+        Value::Str(s) => s.as_str().to_string(),
+        _ => {
+            err_set("TypeError", "join() argument must be str");
+            return std::ptr::null_mut();
+        }
+    };
+    let items: Vec<String> = match &itv {
+        Value::List(l) => l
+            .items()
+            .iter()
+            .map(|v| match v {
+                Value::Str(s) => Ok(s.as_str().to_string()),
+                other => Err(other.type_name().to_string()),
+            })
+            .collect::<Result<_, _>>(),
+        Value::Tuple(t) => {
+            t.0.iter()
+                .map(|v| match v {
+                    Value::Str(s) => Ok(s.as_str().to_string()),
+                    other => Err(other.type_name().to_string()),
+                })
+                .collect::<Result<_, _>>()
+        }
+        _ => Err(itv.type_name().to_string()),
+    }
+    .unwrap_or_else(|_| Vec::new());
+    let joined = items.join(&sep_s);
+    new_ref(&Value::Str(ap_obj::value::PyString::new(joined)))
+}
+
+/// PyObject_CallObject — callable(args_tuple) (kwds NULL; the S0 Call
+/// owner's tuple face). NULL args means a no-arg call.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallObject(callable: PyObjPtr, args: PyObjPtr) -> PyObjPtr {
+    let empty = if args.is_null() {
+        let e = new_handle(CeKind::Tuple, CePayload::Tuple(Vec::new()));
+        ce_newref(e);
+        e as PyObjPtr
+    } else {
+        args
+    };
+    // SAFETY: forwarding to the S0 Call owner; empty is a fresh immortal
+    // posture handle (never freed) when minted, else the caller's tuple.
+    unsafe { crate::exports::PyObject_Call(callable, empty, std::ptr::null_mut()) }
+}

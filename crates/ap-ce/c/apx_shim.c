@@ -374,3 +374,436 @@ PyObject *apx_run_module_init(const char *name) {
 int apx_c_init_count(void) {
     return apx_ninits;
 }
+
+/* ------------------------------------------------------------------ */
+/* T5 R4 W4: the call-family variadic faces + the format-string        */
+/* parser band. Stable Rust cannot declare C-variadics, so the         */
+/* exported symbols live here; the fixed-arity backends are the W2/W4  */
+/* Rust exports (one owner per C symbol preserved).                    */
+/* ------------------------------------------------------------------ */
+
+/* Rust backends (exports_t5r4.rs / exports.rs / containers). */
+extern PyObject *apx_PyTuple_Pack(Py_ssize_t n, PyObject *const *args);
+extern int apx_method_register(PyObject *m, const char *name, int flags,
+                               apx_PyObject *(*meth)(PyObject *, PyObject *));
+
+/* ------------------------------------------------------------------ */
+/* PyObject_CallFunction(callable, fmt, ...): parse the fmt args into  */
+/* a tuple, then the PyObject_Call owner. Formats: O (object), i/l/n   */
+/* (ints), d (double), s (str), S (str). Empty fmt = no-arg call.      */
+/* ------------------------------------------------------------------ */
+PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
+                                      const char *fmt, char **keywords,
+                                      ...);
+
+static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
+    switch (code) {
+    case 'O': {
+        PyObject **out = va_arg(*ap, PyObject **);
+        *out = item;
+        Py_RETURN_NONE;
+    }
+    case 'i':
+    case 'l': {
+        long *out = va_arg(*ap, long *);
+        long v = PyLong_AsLong(item);
+        if (v == -1 && PyErr_Occurred()) return NULL;
+        *out = v;
+        Py_RETURN_NONE;
+    }
+    case 'n': {
+        Py_ssize_t *out = va_arg(*ap, Py_ssize_t *);
+        long long v = PyLong_AsLongLong(item);
+        if (v == -1 && PyErr_Occurred()) return NULL;
+        *out = (Py_ssize_t)v;
+        Py_RETURN_NONE;
+    }
+    case 'd': {
+        double *out = va_arg(*ap, double *);
+        double v = PyFloat_AsDouble(item);
+        if (v != v && PyErr_Occurred()) return NULL;
+        *out = v;
+        Py_RETURN_NONE;
+    }
+    case 's':
+    case 'S':
+    case 'U': {
+        char **out = va_arg(*ap, char **);
+        Py_ssize_t size = 0;
+        const char *s = PyUnicode_AsUTF8AndSize(item, &size);
+        if (!s) return NULL;
+        *out = (char *)s;
+        Py_RETURN_NONE;
+    }
+    default:
+        PyErr_Format(PyExc_SystemError,
+                     "apx_ParseTuple: unsupported format char '%c'", code);
+        return NULL;
+    }
+}
+
+/* The shared fmt walk (PyArg_ParseTuple family). Returns 1 ok / 0 err. */
+static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
+    Py_ssize_t n = PyTuple_Size(args);
+    if (n < 0) return 0;
+    Py_ssize_t want = (Py_ssize_t)strlen(fmt);
+    if (n != want) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "function takes exactly %lld argument%s (%lld given)",
+                 (long long)want, want == 1 ? "" : "s", (long long)n);
+        PyErr_SetString(PyExc_TypeError, msg);
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < want; i++) {
+        char c = fmt[i];
+        if (c == '|') break; /* optional-marker: remaining may be absent */
+        PyObject *item = PyTuple_GetItem(args, i);
+        if (!item) return 0;
+        /* apx_parse_one consumes from the va_list via pointer. */
+        if (!apx_parse_one(c, item, &ap)) return 0;
+    }
+    return 1;
+}
+
+PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
+                                      const char *fmt, char **keywords,
+                                      ...) {
+    va_list ap;
+    va_start(ap, keywords);
+    /* Positional-only parse over the args tuple (kw merging is the S2
+       kwds surface — the torch demand passes positionals through this
+       face). */
+    int rc = apx_parse_fmt(args, fmt, ap);
+    va_end(ap);
+    (void)kw;
+    return rc ? Py_None /* dummy non-NULL success marker */ : NULL;
+}
+
+PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    for (const char *p = fmt; *p && n < 32; p++) {
+        PyObject *v = NULL;
+        switch (*p) {
+        case 'O': {
+            v = va_arg(ap, PyObject *);
+            break;
+        }
+        case 's':
+        case 'U': {
+            /* CPython's CallFunction "s" takes a UTF-8 char*. */
+            const char *s = va_arg(ap, const char *);
+            v = s ? PyUnicode_FromString(s) : NULL;
+            if (!v) { va_end(ap); return NULL; }
+            break;
+        }
+        case 'i':
+        case 'l':
+            v = PyLong_FromLong(va_arg(ap, long));
+            break;
+        case 'n':
+            v = PyLong_FromSsize_t(va_arg(ap, Py_ssize_t));
+            break;
+        case 'd':
+            v = PyFloat_FromDouble(va_arg(ap, double));
+            break;
+        case '\0':
+        case '|':
+        case ':':
+            p--; /* end-of-format sentinel: break the outer loop */
+            continue;
+        default:
+            PyErr_Format(PyExc_SystemError,
+                         "PyObject_CallFunction: bad format char '%c'", *p);
+            va_end(ap);
+            return NULL;
+        }
+        items[n++] = v;
+    }
+    va_end(ap);
+    PyObject *args = apx_PyTuple_Pack(n, (PyObject *const *)items);
+    if (!args) return NULL;
+    PyObject *r = PyObject_Call(callable, args, NULL);
+    Py_DECREF(args);
+    return r;
+}
+
+PyObject *PyObject_CallFunctionObjArgs(PyObject *callable, ...) {
+    va_list ap;
+    va_start(ap, callable);
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    PyObject *o;
+    while ((o = va_arg(ap, PyObject *)) != NULL && n < 32) {
+        items[n++] = o;
+    }
+    va_end(ap);
+    PyObject *args = apx_PyTuple_Pack(n, (PyObject *const *)items);
+    if (!args) return NULL;
+    PyObject *r = PyObject_Call(callable, args, NULL);
+    Py_DECREF(args);
+    return r;
+}
+
+PyObject *PyObject_CallMethod(PyObject *o, const char *method,
+                              const char *fmt, ...) {
+    if (!o || !method) {
+        PyErr_SetString(PyExc_SystemError, "PyObject_CallMethod: NULL arg");
+        return NULL;
+    }
+    /* Fetch the bound method, then reuse the CallFunction walk by
+       building the args tuple inline. */
+    PyObject *name = PyUnicode_FromString(method);
+    if (!name) return NULL;
+    PyObject *meth = PyObject_GetAttr(o, name);
+    Py_DECREF(name);
+    if (!meth) return NULL;
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    /* fmt NULL = no args (CPython's documented NULL-format contract). */
+    for (const char *p = fmt ? fmt : ""; *p && n < 32; p++) {
+        PyObject *v = NULL;
+        switch (*p) {
+        case 'O': {
+            v = va_arg(ap, PyObject *);
+            break;
+        }
+        case 's':
+        case 'U': {
+            const char *s = va_arg(ap, const char *);
+            v = s ? PyUnicode_FromString(s) : NULL;
+            if (!v) { va_end(ap); Py_DECREF(meth); return NULL; }
+            break;
+        }
+        case 'i':
+        case 'l':
+            v = PyLong_FromLong(va_arg(ap, long));
+            break;
+        case 'n':
+            v = PyLong_FromSsize_t(va_arg(ap, Py_ssize_t));
+            break;
+        case 'd':
+            v = PyFloat_FromDouble(va_arg(ap, double));
+            break;
+        case '\0':
+        case '|':
+        case ':':
+            p--;
+            continue;
+        default:
+            PyErr_Format(PyExc_SystemError,
+                         "PyObject_CallMethod: bad format char '%c'", *p);
+            va_end(ap);
+            Py_DECREF(meth);
+            return NULL;
+        }
+        items[n++] = v;
+    }
+    va_end(ap);
+    PyObject *args = apx_PyTuple_Pack(n, (PyObject *const *)items);
+    if (!args) { Py_DECREF(meth); return NULL; }
+    PyObject *r = PyObject_Call(meth, args, NULL);
+    Py_DECREF(args);
+    Py_DECREF(meth);
+    return r;
+}
+
+PyObject *PyObject_CallMethodObjArgs(PyObject *o, PyObject *name, ...) {
+    if (!o || !name) {
+        PyErr_SetString(PyExc_SystemError,
+                        "PyObject_CallMethodObjArgs: NULL arg");
+        return NULL;
+    }
+    PyObject *meth = PyObject_GetAttr(o, name);
+    if (!meth) return NULL;
+    va_list ap;
+    va_start(ap, name);
+    PyObject *items[32];
+    Py_ssize_t n = 0;
+    PyObject *arg;
+    while ((arg = va_arg(ap, PyObject *)) != NULL && n < 32) {
+        items[n++] = arg;
+    }
+    va_end(ap);
+    PyObject *args = apx_PyTuple_Pack(n, (PyObject *const *)items);
+    if (!args) { Py_DECREF(meth); return NULL; }
+    PyObject *r = PyObject_Call(meth, args, NULL);
+    Py_DECREF(args);
+    Py_DECREF(meth);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* PyUnicode_FromFormat: the PyErr_Format walk family (S1 proof band)  */
+/* extended with %s/%d/%zd/%u/%ld/%c/%%; object args render via str.   */
+/* ------------------------------------------------------------------ */
+PyObject *PyUnicode_FromFormat(const char *fmt, ...) {
+    char buf[1024];
+    size_t n = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    for (const char *p = fmt; *p && n < sizeof(buf) - 1; p++) {
+        if (*p != '%') { buf[n++] = *p; continue; }
+        p++;
+        switch (*p) {
+        case 'S':
+        case 'R':
+        case 'A':
+        case 'U': {
+            PyObject *o = va_arg(ap, PyObject *);
+            if (!o) {
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "NULL");
+            } else {
+                const char *s = PyUnicode_AsUTF8(PyObject_Str(o));
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s",
+                                      s ? s : "<str failed>");
+            }
+            break;
+        }
+        case 's': {
+            /* PyUnicode_FromFormat's %s takes a UTF-8 char* (NOT an
+               object — the PyErr_Format %s family is the object face). */
+            const char *s = va_arg(ap, const char *);
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s",
+                                  s ? s : "NULL");
+            break;
+        }
+        case 'd':
+        case 'i':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%d",
+                                  va_arg(ap, int));
+            break;
+        case 'u':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%lu",
+                                  va_arg(ap, unsigned long));
+            break;
+        case 'l':
+            p++;
+            if (*p == 'd')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%ld",
+                                      va_arg(ap, long));
+            else if (*p == 'u')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%lu",
+                                      va_arg(ap, unsigned long));
+            break;
+        case 'z':
+            p++;
+            if (*p == 'd')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%lld",
+                                      (long long)va_arg(ap, Py_ssize_t));
+            else if (*p == 'u')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%llu",
+                                      (unsigned long long)va_arg(ap, size_t));
+            break;
+        case 'c':
+            buf[n++] = (char)va_arg(ap, int);
+            break;
+        case '%':
+            buf[n++] = '%';
+            break;
+        default:
+            buf[n++] = '%';
+            if (*p) buf[n++] = *p;
+            break;
+        }
+    }
+    va_end(ap);
+    buf[n] = 0;
+    return PyUnicode_FromString(buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* Py_BuildValue: the {s:i}/(ii)/s/i/O family the demand exercises.    */
+/* ------------------------------------------------------------------ */
+static PyObject *apx_build_one(const char **p, va_list *ap) {
+    switch (**p) {
+    case 'i':
+    case 'b':
+    case 'h':
+        (*p)++;
+        return PyLong_FromLong(va_arg(*ap, int));
+    case 'l':
+        (*p)++;
+        return PyLong_FromLong(va_arg(*ap, long));
+    case 'n':
+        (*p)++;
+        return PyLong_FromSsize_t(va_arg(*ap, Py_ssize_t));
+    case 'd':
+    case 'f':
+        (*p)++;
+        return PyFloat_FromDouble(va_arg(*ap, double));
+    case 's':
+        (*p)++;
+        return PyUnicode_FromString(va_arg(*ap, const char *));
+    case 'O':
+        (*p)++;
+        return va_arg(*ap, PyObject *);
+    case 'N':
+        (*p)++;
+        return va_arg(*ap, PyObject *); /* steals: same handle face */
+    case '#': {
+        (*p)++;
+        const char *s = va_arg(*ap, const char *);
+        Py_ssize_t len = va_arg(*ap, Py_ssize_t);
+        return PyUnicode_FromStringAndSize(s, len);
+    }
+    default:
+        PyErr_Format(PyExc_SystemError,
+                     "Py_BuildValue: bad format char '%c'", **p);
+        return NULL;
+    }
+}
+
+PyObject *Py_BuildValue(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *r = NULL;
+    if (fmt[0] == '(') {
+        /* Tuple form: collect until the matching ')'. */
+        PyObject *items[32];
+        Py_ssize_t n = 0;
+        const char *p = fmt + 1;
+        int bad = 0;
+        while (*p && *p != ')' && n < 32) {
+            if (*p == ',' || *p == ' ') { p++; continue; }
+            PyObject *v = apx_build_one(&p, &ap);
+            if (!v) { bad = 1; break; }
+            items[n++] = v;
+        }
+        if (bad) {
+            for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
+            va_end(ap);
+            return NULL;
+        }
+        r = apx_PyTuple_Pack(n, (PyObject *const *)items);
+    } else if (fmt[0] == '{') {
+        /* Dict form: {s:i ...} — key/value char pairs until '}'. */
+        PyObject *d = PyDict_New();
+        if (!d) { va_end(ap); return NULL; }
+        const char *p = fmt + 1;
+        int bad = 0;
+        while (*p && *p != '}') {
+            if (*p == ',' || *p == ' ') { p++; continue; }
+            PyObject *k = apx_build_one(&p, &ap);
+            if (!k) { bad = 1; break; }
+            PyObject *v = apx_build_one(&p, &ap);
+            if (!v) { Py_DECREF(k); bad = 1; break; }
+            if (PyDict_SetItem(d, k, v) != 0) {
+                Py_DECREF(k); Py_DECREF(v); bad = 1; break;
+            }
+            Py_DECREF(k);
+            Py_DECREF(v);
+        }
+        if (bad) { Py_DECREF(d); va_end(ap); return NULL; }
+        r = d;
+    } else {
+        r = apx_build_one(&fmt, &ap);
+    }
+    va_end(ap);
+    return r;
+}
