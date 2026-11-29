@@ -1081,6 +1081,9 @@ pub const FT_LL_O: u32 = 114;
 /// (big, big) -> big — bigint limb arithmetic. APPENDED at the true tail
 /// (after FT_LL_O=114).
 pub const FT_BB_B: u32 = 115;
+/// leaf wasm-d9 (D9): (f64) -> $str — float repr (`print(1.5)` -> "1.5").
+/// APPENDED at the true tail (after FT_BB_B=115); ids never move.
+pub const FT_F_STR: u32 = 116;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1093,6 +1096,7 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let ta = || nullable_concrete(T_TYPE_ARR);
     let i32v = || ValType::I32;
     let i64v = || ValType::I64;
+    let f64v = || ValType::F64;
     // 63 FT_TAG: (exc) -> ()
     types.ty().function([ex()], []);
     // 63 FT_ATTR_GET: (o, str) -> o
@@ -1209,6 +1213,9 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     types.ty().function([i32v(), i64v(), i64v()], [o()]);
     // 115 FT_BB_B (leaf wasm-bigint): ($bigint, $bigint) -> $bigint
     types.ty().function([big(), big()], [big()]);
+    // 116 FT_F_STR (leaf wasm-d9, D9): (f64) -> $str — float repr driver
+    //     (FN_FLOAT_REPR, appended at the emit tail of the prelude)
+    types.ty().function([f64v()], [sg()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).

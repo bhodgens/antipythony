@@ -57,8 +57,43 @@ const CASES: &[(&str, &str, &str, i32)] = &[
     ),
     // D6: float == float must compare by value (was: fell to false).
     ("d6_float_eq", "x = 1.5\nprint(x == x + 0.0)\n", "True\n", 0),
-    // D9: print(1.5) must print 1.5 (was: truncated to 1).
+    // D9: print(1.5) must print 1.5 (was: truncated to 1 — the py_str
+    // float arm went through int_to_str(trunc(v))). FN_FLOAT_REPR (87).
     ("d9_print_float", "print(1.5)\n", "1.5\n", 0),
+    // D9: the rest of the pinned float slice — integer-part + trimmed
+    // fixed-decimal fraction is CPython repr byte-exact for these.
+    ("d9_float_two", "print(2.0)\n", "2.0\n", 0),
+    ("d9_float_half", "print(0.5)\n", "0.5\n", 0),
+    ("d9_float_negative", "print(-3.25)\n", "-3.25\n", 0),
+    (
+        "d9_float_dyadic",
+        "print(0.25)\nprint(-0.125)\nprint(0.0625)\n",
+        "0.25\n-0.125\n0.0625\n",
+        0,
+    ),
+    // D9: 17-SIGNIFICANT-digit cap (not 17 fraction digits) keeps the
+    // literal-shaped class CPython-exact — 123.456 and 1.1 print their
+    // shortest repr, not the double's long exact expansion.
+    (
+        "d9_float_shortest_literal",
+        "print(123.456)\nprint(1.1)\nprint(1234567890.0)\n",
+        "123.456\n1.1\n1234567890.0\n",
+        0,
+    ),
+    // D9: IEEE specials by bit pattern (nan via 0.0 * inf — `float('nan')`
+    // needs the float() builtin, outside this pin's surface).
+    (
+        "d9_float_special",
+        "print(1e400)\nprint(-1e400)\nprint(0.0 * 1e400)\n",
+        "inf\n-inf\nnan\n",
+        0,
+    ),
+    (
+        "d9_float_div",
+        "print(1.0 / 3.0)\nprint(7.0 / 2.0)\n",
+        "0.3333333333333333\n3.5\n",
+        0,
+    ),
     // D10: int precision beyond 2^53 must compare exactly.
     (
         "d10_int_precision",
@@ -66,12 +101,55 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "False\n",
         0,
     ),
-    // D11: finally body must run even when the try raises.
+    // D11: finally body must run even when the try raises (unhandled
+    // exception path — the parked half of the finding already covered by
+    // emit_try_finally's try_table catch).
     (
         "d11_finally_after_raise",
         "try:\n    raise ValueError('x')\nfinally:\n    print('fin')\n",
         "fin\n",
         1,
+    ),
+    // D11: ...and on the NORMAL path (was: skipped entirely — the shape had
+    // only the exception-path copy, so `try: print('body') finally: print`
+    // never printed fin).
+    (
+        "d11_finally_normal",
+        "try:\n    print('body')\nfinally:\n    print('fin')\nprint('after')\n",
+        "body\nfin\nafter\n",
+        0,
+    ),
+    // D11: ...and after a MATCHED handler (the handler Br exits $out inside
+    // the try_table region; the normal-path copy must run — once).
+    (
+        "d11_finally_handled",
+        "try:\n    raise ValueError('x')\nexcept ValueError:\n    print('caught')\nfinally:\n    print('fin')\nprint('after')\n",
+        "caught\nfin\nafter\n",
+        0,
+    ),
+    // D11: nested try/finally on the unhandled path: inner then outer, once
+    // each, then the rethrow.
+    (
+        "d11_finally_nested",
+        "try:\n    try:\n        raise ValueError('x')\n    finally:\n        print('inner-fin')\nfinally:\n    print('outer-fin')\n",
+        "inner-fin\nouter-fin\n",
+        1,
+    ),
+    // D11: an exception raised inside a handler still runs the finally
+    // exactly once before it propagates.
+    (
+        "d11_finally_handler_raises",
+        "try:\n    raise ValueError('x')\nexcept ValueError:\n    raise TypeError('y')\nfinally:\n    print('fin')\n",
+        "fin\n",
+        1,
+    ),
+    // D11: `return` in the body runs the finalbody before the wasm return
+    // (ctx.fin_bodies inlining) — must not double-run with the new copy.
+    (
+        "d11_finally_return",
+        "def f():\n    try:\n        return 1\n    finally:\n        print('fin')\nprint(f())\n",
+        "fin\n1\n",
+        0,
     ),
     // D12a: `1 in [1, 2]` must not trap.
     ("d12a_in_list", "print(1 in [1, 2])\n", "True\n", 0),
@@ -91,13 +169,13 @@ const CASES: &[(&str, &str, &str, i32)] = &[
 /// Open wasm-backend shapes (2026-11-27 recovery): their fixes were parked
 /// on wip-bench-20261127 in unrunnable form and were dropped at the merge.
 /// D2/D10 are owned by the wasm-bigint continuation leaf (branch
-/// fix-wasm-bigint, honest-stopped PARTIAL); D9 (float print) and the
-/// function-repr divergence need their own leaves. Each is #[ignore]'d with
-/// the owning leaf named rather than silently deleted.
+/// fix-wasm-bigint, honest-stopped PARTIAL); the function-repr divergence
+/// needs its own leaf. D9 (float print) LEFT this list when leaf wasm-d9
+/// landed FN_FLOAT_REPR — its rows are real pins above. Each remaining
+/// entry is skipped with the owning leaf named rather than silently deleted.
 const OPEN_CASES: &[(&str, &str)] = &[
     ("d2_mul_overflow", "D2/D10: owned by leaf fix-wasm-bigint (issue #31)"),
     ("d2_big_literal", "D2: owned by leaf fix-wasm-bigint (issue #31)"),
-    ("d9_print_float", "D9: float repr needs a re-numbered emit leaf"),
     ("d10_int_precision", "D10: owned by leaf fix-wasm-bigint (issue #31)"),
     ("new_print_method", "function repr: recorded designed divergence on main (NEXT-WASM-STRPLUS)"),
 ];
