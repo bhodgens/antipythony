@@ -5576,8 +5576,23 @@ pub fn call_builtin(
                 }
                 _ => None,
             });
+            // Plan 10.04 (pydantic shim): ce fns see Python kwargs as a
+            // TRAILING dict positional (the bridge contract; C reads it via
+            // the kwd_dict helper). Only the ce route forwards — native
+            // module surfaces keep their kw handling downstream.
+            let mut forwarded: Vec<Value> = args.to_vec();
+            let call_args: &[Value] = if name.starts_with("__ap_ce__.") && !kwargs.is_empty() {
+                let d = PyDict::new();
+                for (k, v) in kwargs {
+                    let _ = d.set(Value::Str(PyString::new(k.clone())), v.clone());
+                }
+                forwarded.push(Value::Dict(d));
+                &forwarded
+            } else {
+                args
+            };
             if let Some(r) =
-                crate::builtins_modules::call_native_marker_impl(name, marker_obj, args)
+                crate::builtins_modules::call_native_marker_impl(name, marker_obj, call_args)
             {
                 return r;
             }
