@@ -605,6 +605,21 @@ PyObject *PyCMethod_New(PyMethodDef *def, PyObject *self, PyObject *module,
                         PyObject *type_);
 int PyCallable_Check(PyObject *);
 void *PyCapsule_Import(const char *name, int no_block);
+/* Plan 10 S2 slice 2: the capsule tier (crates/ap-ce/src/exports_capsule.rs).
+   The stable-abi3 surface: New/GetPointer/IsValid/GetDestructor/SetDestructor/
+   GetContext/SetContext/GetName/SetName + the PyCapsule_Type token fn. */
+PyObject *PyCapsule_New(void *pointer, const char *name, void *destructor);
+void *PyCapsule_GetPointer(PyObject *capsule, const char *name);
+int PyCapsule_IsValid(PyObject *capsule, const char *name);
+void *PyCapsule_GetDestructor(PyObject *capsule);
+int PyCapsule_SetDestructor(PyObject *capsule, void *destructor);
+void *PyCapsule_GetContext(PyObject *capsule);
+int PyCapsule_SetContext(PyObject *capsule, void *context);
+const char *PyCapsule_GetName(PyObject *capsule);
+int PyCapsule_SetName(PyObject *capsule, const char *name);
+int PyCapsule_CheckExact(PyObject *capsule);
+#define PyCapsule_Type (*apx_PyCapsule_Type())
+PyObject *apx_PyCapsule_Type(void);
 PyObject *PyComplex_FromDoubles(double real, double imag);
 double PyComplex_RealAsDouble(PyObject *);
 double PyComplex_ImagAsDouble(PyObject *);

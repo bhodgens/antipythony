@@ -20,8 +20,10 @@
 //!   `Flow::Raise`.
 
 pub mod api;
+pub mod capsule_ctx;
 pub mod exports;
 pub mod exports_buffer;
+pub mod exports_capsule;
 pub mod exports_containers;
 pub mod exports_errtb;
 pub mod exports_long_gc;
