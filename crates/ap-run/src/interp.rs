@@ -2677,11 +2677,19 @@ fn exc_matches(tv: &Value, exc: &ExceptionValue) -> Result<bool, Flow> {
                 .as_ref()
                 .and_then(|iv| crate::classes::class_of_value(&interp, iv))
                 .is_some_and(|ec| ec.is_subclass(&t));
+            // Issue #4 (umbrella): native-module exception classes raised
+            // under dotted legacy names ("struct.error") must match builtin
+            // targets through the name table too — the legacy walk's
+            // LEGACY_KNOWN allowlist only covers bare names, so
+            // `except Exception` missed struct.error entirely (uncatchable
+            // by every bare builtin target).
             Ok(exc.class == t.name
                 || via_instance
                 || crate::classes::exc_class(&interp, &exc.class)
                     .is_some_and(|ec| ec.is_subclass(&t))
-                || legacy_exc_is_subclass(&exc.class, &t))
+                || legacy_exc_is_subclass(&exc.class, &t)
+                || (exc.class.contains('.')
+                    && crate::exc_hier::is_subclass(&exc.class, &t.name)))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             // s005: native surface exception types (io.UnsupportedOperation —

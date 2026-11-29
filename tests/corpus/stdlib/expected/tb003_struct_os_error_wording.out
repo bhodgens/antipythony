@@ -1,0 +1,6 @@
+error 'bad char in struct format'
+error 'required argument is not an integer'
+TypeError 'Struct() argument 1 must be a str or bytes object, not int'
+error 'unpack requires a buffer of 4 bytes'
+TypeError "a bytes-like object is required, not 'int'"
+FileNotFoundError 2 'No such file or directory'

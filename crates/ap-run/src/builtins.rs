@@ -4661,7 +4661,14 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     // object name — type(h).__name__/__qualname__ are the post-final-dot
     // component (CPython: 'HASH'), while the class repr keeps the full
     // path via repr_text ('<class '_hashlib.HASH'>').
-    let obj_name = name.rsplit('.').next().unwrap_or(name).to_string();
+    // typing._GenericAlias stays DOTTED: io19 pins type(C[int]).__module__
+    // == "typing" off this object's name, and its repr override below
+    // already carries the full path (issue #19).
+    let obj_name = if name == "typing._GenericAlias" {
+        name.to_string()
+    } else {
+        name.rsplit('.').next().unwrap_or(name).to_string()
+    };
     let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, &obj_name));
     if obj_name != name {
         if let Value::Obj(to) = &t {
