@@ -150,7 +150,12 @@ pub const FN_BIG_DECSTR: u32 = 86; // ($int) -> $str  full decimal print
 /// renumbering this leaf; calls never reached it because no wasm corpus
 /// case printed a float. The constants need renumbering to the real
 /// emit-order slots in a follow-up leaf.
-pub const FN_FIRST_USER: u32 = 87;
+/// bh-wasm D10/D2 (2026-11-29): big-operand binop drivers, appended after
+/// FN_BIG_DECSTR(86) — dense append, FN_FIRST_USER moved 87 -> 89.
+pub const FN_BIG_OBJ_ARITH: u32 = 87; // (op i32, a o, b o) -> o  exact big-operand int arith
+pub const FN_BIG_MOD_SMI: u32 = 88; // (a o, m i64) -> i64   Python % by a positive i64
+
+pub const FN_FIRST_USER: u32 = 89;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback

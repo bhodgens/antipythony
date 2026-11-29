@@ -1632,6 +1632,10 @@ pub fn lower_module_ex(
     // — dense append after attr_get_or_raise; FN_FIRST_USER moved 78 -> 87
     // (emitter_state).
     prelude::emit_big_drivers(&mut funcs, &mut code);
+    // bh-wasm D10/D2: big-operand binop drivers (FN_BIG_OBJ_ARITH = 87,
+    // FN_BIG_MOD_SMI = 88) — dense append after the 78..86 block;
+    // FN_FIRST_USER moved 87 -> 89 (emitter_state).
+    prelude::emit_big_obj_drivers(&mut funcs, &mut code, &mut tab);
 
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
@@ -2261,7 +2265,13 @@ fn emit_bigint_literals(f: &mut Function, tab: &mut StrTab, scan: &Scan) {
             // digit bytes (ASCII) into the prelude-side segment image
             let digits: String = limbs_to_digits(limbs);
             let (off, len) = tab.push(&digits);
-            f.instruction(&Instruction::I32Const(off as i32));
+            // D10 root fix (bh-wasm 2026-11-29): from_digits reads the digit
+            // bytes from LINEAR memory (i32.load8_u); linear memory carries
+            // the blob through the ACTIVE segment at SEG0_BASE (64) — the
+            // raw blob offset read SHIFTED bytes and corrupted every
+            // >i64::MAX literal (9223372036854775808 printed
+            // 3360948375865193475).
+            f.instruction(&Instruction::I32Const(off as i32 + prelude::SEG0_BASE));
             f.instruction(&Instruction::I32Const(len as i32));
             f.instruction(&Instruction::Call(fx::FN_BIG_FROM_DIGITS));
         }

@@ -1081,6 +1081,9 @@ pub const FT_LL_O: u32 = 114;
 /// (big, big) -> big — bigint limb arithmetic. APPENDED at the true tail
 /// (after FT_LL_O=114).
 pub const FT_BB_B: u32 = 115;
+/// bh-wasm D10 (2026-11-29): (o int-obj, i64 positive-modulus) -> i64 —
+/// big-operand % fold (FN_BIG_MOD_SMI).
+pub const FT_O_L_O: u32 = 116;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1209,6 +1212,8 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     types.ty().function([i32v(), i64v(), i64v()], [o()]);
     // 115 FT_BB_B (leaf wasm-bigint): ($bigint, $bigint) -> $bigint
     types.ty().function([big(), big()], [big()]);
+    // 116 FT_O_L_O (bh-wasm D10): (o int-obj, i64 modulus) -> i64
+    types.ty().function([o(), i64v()], [i64v()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).
