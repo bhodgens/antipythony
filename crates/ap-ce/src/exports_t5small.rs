@@ -12,16 +12,20 @@
 //!   char methods (they diverge from CPython; see that file's header).
 //! - S2-private-object-core (6): `_PyObject_{New,GC_New,GC_NewVar,
 //!   GetDictPtr}`, `_PyType_Lookup`, `_Py_Dealloc` — designed against the
-//!   CeHandle refcount-emulation model (state.rs); only the sound subset
-//!   is implemented, the unsound remainder records its design requirement
-//!   (per-fn docs below).
+//!   CeHandle refcount-emulation model (state.rs); `_Py_Dealloc` is the
+//!   DESIGN-PyDealloc phase-2 export face over `state::ce_dealloc` (the
+//!   HandleLife lease table: leased handles run the zero-crossing
+//!   tombstone path, plain handles stay inert per the never-free
+//!   emulation), the sound remainder is implemented, and the one
+//!   recorded DESIGN-REQUIRED item (`_PyObject_GC_NewVar`) errors and
+//!   returns NULL (per-fn docs below).
 //!
 //! [unsafe-ok: FFI wrappers over live minted ce handles + the resolve_all
 //! one-time static writes (the documented R3 install contract); every
 //! payload borrow is short and null-guarded (worker-serialization
 //! protocol, the markers.rs claim)]
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ffi_types::PyObjPtr;
@@ -489,54 +493,84 @@ fn class_type_ref_of(
 }
 
 // ---------------------------------------------------------------------------
-// _Py_Dealloc — DESIGN REQUIRED (recorded, NOT implemented)
+// _Py_Dealloc — DESIGN-PyDealloc.md phase 2 (the export face over ce_dealloc)
 // ---------------------------------------------------------------------------
 
 // void _Py_Dealloc(PyObject *o)
 //
-// NOT IMPLEMENTED — DESIGN REQUIRED. Recorded requirement (the R8
-// warning honored; forcing this corrupts torch lifetime assumptions
-// either way):
+// CPython 3.14.7 signature probed first-hand (refcount.h:237):
+//   PyAPI_FUNC(void) _Py_Dealloc(PyObject *);
+// It is the body of Py_DECREF's zero branch (refcount.h:404/421:
+// `if (--op->ob_refcnt == 0) { _Py_Dealloc(op); }`).
 //
-// CPython contract: `Py_DECREF` reaching 0 invokes `_Py_Dealloc(o)`,
-// which (1) runs the tp_dealloc slot chain (finalizers, weakref
-// callbacks, GC untrack) and (2) frees the object memory. torch's
-// THPVariable teardown routes through it; after the call the pointer is
-// DANGLING and the runtime must not reach it.
-//
-// Our model (state.rs CeHandle): ob_refcnt is an emulation that NEVER
-// drives reclamation ("tracing GC owns memory"); handles are
-// Box::into_raw'd and never freed; the runtime Value graph holds its
-// own strong edges independent of the emulated count. There is no
-// tp_dealloc chain at the handle layer and no hook from the emulated
-// count into the GC.
-//
-// Forcing this symbol would require choosing between two corruptions:
-// (a) real free of the CeObject -> use-after-free for every other
-//     holder of the same handle (the runtime Value graph, sibling C
-//     borrowed refs);
-// (b) no-op -> torch believes the object is destroyed (its THPVariable
-//     dtor completed) while the runtime keeps the value alive — refcount
-//     bookkeeping in extension code diverges from every lifetime
-//     assumption.
-//
-// DESIGN REQUIREMENT before landing:
-// 1. A per-handle dealloc path: emulated DECREF hitting 0 must run a
-//    registered tp_dealloc-equivalent chain (payload finalizer +
-//    HANDLE_PINS release + weakref/callback fire) AND tombstone the
-//    CeObject (a "freed" bit every accessor checks) before dropping the
-//    Box — with the runtime-side strong edge ownership decided first
-//    (does the runtime Value die with the handle, or does the handle
-//    ride the Value's lifetime? the current answer is the latter).
-// 2. A cross-layer lifetime contract: torch THPVariable objects wrap
-//    runtime tensors — the handle's emulated count is NOT the only
-//    owner. _Py_Dealloc needs an ownership model where the handle count
-//    hitting 0 is meaningful (a real interpreter-held reference the
-//    runtime drops), not an emulation over a graph that ignores it.
-// 3. Until both exist, any export of this symbol is unsound; the demand
-//    stays in the S2-private-object-core bucket.
-// (No #[no_mangle] fn: the symbol stays UNEXPORTED by design — dyld
-// keeps reporting it as the next abort, which is the honest posture.)
+// The phase-2 contract (DESIGN-PyDealloc.md §3.2/§4 phase 2): this symbol
+// is the C face of the phase-1 lease machinery in state.rs. The incoming
+// handle maps through the HandleLife table:
+// - LEASED handles run the zero-crossing path (ce_dealloc: tombstone FIRST
+//   for re-entrancy, payload take = the runtime Gc-edge hand-back, one-shot
+//   registered destructor via the C-21 fired bit). Calling _Py_Dealloc
+//   directly IS the zero-crossing statement — CPython semantics: the
+//   destructor chain fires NOW, the pointer is dead afterwards.
+// - PLAIN mints and immortals stay INERT (the never-free emulation): a
+//   non-leased handle has no HandleLife row, ce_dealloc returns without
+//   acting, so no landed band's transient-handle contract changes. This
+//   is the regression guard: the export cannot tombstone anything the
+//   lease table does not own.
+// - Double-dealloc (a torch bug class) is the C-21 no-op (fired bit).
+// - NULL is a no-op (the Py_DECREF macro never passes NULL; the defensive
+//   arm matches Py_IncRef/Py_DecRef's posture).
+// - Memory is NEVER freed (§0 verdict: tracing GC owns memory). A dead
+//   handle reads as dead through the accessor checks; the Box leaks by
+//   design until the phase-3 quarantine drains it.
+// Phase 3 (quarantine) + phase 4 (FromSpec tp_dealloc slot chain) remain
+// per the design — recorded, NOT this export.
+#[no_mangle]
+/// # Safety
+/// Caller preconditions per the apx FFI contract: `o` is a live minted ce
+/// handle or NULL; a non-NULL handle is never freed by this layer, so the
+/// tombstone/payload take inside ce_dealloc operates on a valid Box (see
+/// the module [unsafe-ok] note).
+pub unsafe extern "C" fn _Py_Dealloc(o: PyObjPtr) {
+    if o.is_null() {
+        return;
+    }
+    crate::state::ce_dealloc(o as CeHandle);
+}
+
+/// apx_PyObject *apx_Lease_New(void *dtor)
+///
+/// The differential driver's LEASED-OBJECT mint face (the t5dealloc probe;
+/// DESIGN-PyDealloc.md phase-2 gate cycle). Mints a handle through
+/// `state::new_leased_handle` so the C probe can drive INCREF/DECREF pairs
+/// against a real lease and observe the zero-crossing teardown. The C
+/// counterpart (the CPython arm of the dual-compile differential) is a
+/// destructor-carrying capsule — the CPython object whose C destructor
+/// fires synchronously at DECREF-zero (capsule_dealloc). The dtor argument
+/// is the capsule ABI: void (*)(PyObject *), called with the handle.
+/// antipythony-only export (the compat header maps the probe face to
+/// PyCapsule_New on CPython).
+#[no_mangle]
+/// # Safety
+/// `dtor` is NULL or a valid C fn pointer of the capsule-destructor ABI
+/// (void (*)(PyObject *), pointer-width arg, void return) supplied by C
+/// code compiled against our headers; the transmute preserves the honored
+/// ABI per the fire_capsule_destructor precedent (see the module
+/// [unsafe-ok] note).
+pub unsafe extern "C" fn apx_Lease_New(dtor: *mut c_void) -> PyObjPtr {
+    let d: Option<crate::state::CeDtor> = if dtor.is_null() {
+        None
+    } else {
+        // SAFETY: the C extension compiled against our headers passes a
+        // void(*)(PyObject*) fn (the capsule-destructor ABI); the
+        // pointer-width arg + void return collapse to the CeDtor shape on
+        // the honored ABI (the capsules.rs fire-path transmute precedent).
+        Some(std::mem::transmute::<*mut c_void, crate::state::CeDtor>(
+            dtor,
+        ))
+    };
+    let h = crate::state::new_leased_handle(CeKind::Opaque, CePayload::Str("leased".into()), d);
+    h as PyObjPtr
+}
 
 // ---------------------------------------------------------------------------
 // Section 5: S2S4-frame-code-eval-introspection (5 members, the torch R8
