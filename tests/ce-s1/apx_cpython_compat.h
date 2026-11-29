@@ -261,6 +261,10 @@ static PyObject *apx_PyMethod_Type_real = NULL;
 static inline int apx_iter_next(PyObject *it, PyObject **out) {
     return PyIter_NextItem(it, out);
 }
+/* T5 R3: the arm-neutral POINTER spelling of a _Type token — on CPython
+   the struct address IS the type object pointer (the antipythony header
+   spells the same macro as &(*accessor()), which collapses the same way). */
+#define APX_TYPE_TOKEN(t)  (&(t))
 /* PyMODINIT_FUNC: the antipythony header has no such token; the diff
    sources use the arm-neutral apx_modinit macro. */
 #define apx_modinit PyObject *

@@ -597,6 +597,12 @@ apx_PyObject *apx_PyUnicode_Type(void);
 #define PyTuple_Type       (*apx_PyTuple_Type())
 #define PyUnicode_Type     (*apx_PyUnicode_Type())
 
+/* T5 R3: the arm-neutral POINTER spelling of a _Type token (same-source
+   differential sources). Here &(*accessor()) collapses to the accessor's
+   token pointer. (The CPython compat header spells it (&X) — the struct
+   address IS the type object pointer there.) */
+#define APX_TYPE_TOKEN(t)  (&(t))
+
 /* Behavior members (Rust side; CPython-spelled symbols). */
 PyObject *PyByteArray_AsString(PyObject *);
 Py_ssize_t PyByteArray_Size(PyObject *);

@@ -91,7 +91,15 @@ macro_rules! apx_exc {
     ($fn_name:ident, $class:expr) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($class.to_string())) as PyObjPtr
+            // T5 R3: identity-stable mint (the CPython data-symbol dialect:
+            // PyExc_* are process-lifetime singletons — every read of the
+            // token yields the SAME pointer). First call mints + parks the
+            // handle in a process-global cell; later calls answer the cell.
+            static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let p = *CELL.get_or_init(|| {
+                new_handle(CeKind::Str, CePayload::Str($class.to_string())) as usize
+            });
+            p as PyObjPtr
         }
     };
 }
@@ -111,7 +119,15 @@ macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($name.to_string())) as PyObjPtr
+            // T5 R3: identity-stable mint (the CPython data-symbol dialect:
+            // the _Type tokens are process-lifetime singletons — every read
+            // of the token yields the SAME pointer). First call mints + parks
+            // the handle in a process-global cell; later calls answer it.
+            static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let p = *CELL.get_or_init(|| {
+                new_handle(CeKind::Str, CePayload::Str($name.to_string())) as usize
+            });
+            p as PyObjPtr
         }
     };
 }

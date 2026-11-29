@@ -316,6 +316,31 @@ PyObject *apx_PyTuple_PackV(Py_ssize_t n, ...) {
 }
 
 /* ------------------------------------------------------------------ */
+/* T5 R3 alias band: PyTuple_Pack's UNPREFIXED varargs face forwards    */
+/* here from exports_alias.rs (Rust cannot walk a va_list). Same walk   */
+/* + owner as apx_PyTuple_PackV.                                        */
+/* ------------------------------------------------------------------ */
+
+PyObject *apx_tuple_pack_trampoline(Py_ssize_t n, ...) {
+    return apx_PyTuple_PackV(n);
+}
+
+/* ------------------------------------------------------------------ */
+/* T5 R3 alias band: PyTuple_Pack's UNPREFIXED CPython varargs symbol. */
+/* Rust cannot declare C-variadic fns on stable (c_variadic is         */
+/* nightly-only), so the exported face lives here: same va_list walk   */
+/* as apx_PyTuple_PackV, same owner (apx_PyTuple_Pack).                */
+/* ------------------------------------------------------------------ */
+
+/* T5 R3: the header spells PyTuple_Pack as a macro routing to the V face;
+   the exported alias below IS the real symbol, so retire the macro first. */
+#undef PyTuple_Pack
+
+PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
+    return apx_PyTuple_PackV(n);
+}
+
+/* ------------------------------------------------------------------ */
 /* Module-init registration (the PyInit_<mod> seam)                    */
 /* ------------------------------------------------------------------ */
 

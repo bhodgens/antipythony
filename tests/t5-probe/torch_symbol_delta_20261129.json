@@ -335,5 +335,18 @@
   "S1-era-manageddict-unstable": 7,
   "S2S4-threadstate-tss-interp": 17,
   "S2S4-frame-code-eval-introspection": 5
+ },
+ "r3_alias_band": {
+  "landed_by": "leaf fix-t5-alias (T5 chain R3)",
+  "band_size": 38,
+  "band_members_in_delta": 37,
+  "bonus_exports_not_in_delta": [
+   "PyClassMethod_Type"
+  ],
+  "covered_after": 196,
+  "delta_after": 124,
+  "note": "37 of the delta closed (the task brief said 38; the fresh nm measurement against the R3 binary shows 37 of the delta are alias-shaped \u2014 PyClassMethod_Type is an in-family bonus export not in the torch demand). Delta 161 -> 124.",
+  "verified": "nm target/release/antipythony: all 38 unprefixed symbols present (34 data cells in __DATA,__common external + 4 fn faces in __TEXT); tests/ce-s1/alias38.c differential byte-exact vs CPython 3.14.7 (expected/alias38_cpython314_stdout.txt); cargo test -p ap-ce 40/0, -p ap-run 260/0",
+  "torch_chain_stop_point": "UNCHANGED \u2014 vendored_stdlib lacks timeit (torch/__init__ chain), _ctypes native module behind it; the 124-symbol dlopen wall is NOT yet the live failure"
  }
 }

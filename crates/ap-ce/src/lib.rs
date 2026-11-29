@@ -21,6 +21,7 @@
 
 pub mod api;
 pub mod exports;
+pub mod exports_alias;
 pub mod exports_containers;
 pub mod exports_errtb;
 pub mod exports_long_gc;
