@@ -369,6 +369,7 @@ print(json.dumps(chr(0x1f600)))
 print(len(chr(0xd800) + 'tail'))
 print((chr(0xd800) + 'tail').encode('utf-8', 'replace'))
 
+
 "#,
     );
 }
@@ -454,6 +455,7 @@ try:
     sys.stdout.write(chr(0xd800) + chr(0xdbff))
 except UnicodeEncodeError as e:
     print('W3:', repr(str(e)))
+
 
 "#,
     );

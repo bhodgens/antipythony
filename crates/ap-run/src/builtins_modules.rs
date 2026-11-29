@@ -20758,6 +20758,7 @@ pub fn call_builtin_values(
                     // probed against CPython 3.14.7 ('ab'.center(5) = '  ab '
                     // needs left=2; 'a'.center(4) = ' a  ' needs left=1) and
                     // the (total & width & 1) term is what matches — kept.
+
                     let left = total / 2 + (total & width & 1);
                     let right = total - left;
                     // bughunt A2: reserve with try_reserve so an unallocatable
@@ -21717,6 +21718,7 @@ pub fn call_builtin_values(
                     } else {
                         let total = width - len;
                         let left = total / 2 + (total & width & 1); // CPython unicode_pad parity
+
 
                         // bughunt A2: try_reserve — same as pystr arms.
                         let mut out = Vec::new();
