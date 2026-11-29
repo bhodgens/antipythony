@@ -30,6 +30,7 @@ pub mod exports_long_gc;
 pub mod exports_method_mem;
 pub mod exports_objproto;
 pub mod exports_pydantic;
+pub mod exports_weakdict;
 pub mod ffi_types;
 pub mod payloads;
 pub mod runtime_ctx;
@@ -37,6 +38,7 @@ pub mod slots;
 pub mod state;
 pub mod value_conv;
 pub mod value_map;
+pub mod weakref_ctx;
 
 pub use api::{method_registry, module_registry};
 pub use state::slot_registry;

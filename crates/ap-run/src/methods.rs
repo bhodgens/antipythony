@@ -1328,7 +1328,12 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                     }),
                 ));
             }
-            d.set(key.clone(), v).map_err(Flow::from_py)
+            // Plan 10 S2 slice 3: watcher events ride the store chokepoint
+            // (present/absent decides MODIFIED vs ADDED).
+            let existed = d.contains_key(key);
+            d.set(key.clone(), v.clone()).map_err(Flow::from_py)?;
+            crate::weakrefs::fire_dict_watch(obj, Some(key), Some(&v), if existed { 1 } else { 0 });
+            Ok(())
         }
         Value::Str(_) => Err(raise(
             "TypeError",
@@ -1529,6 +1534,8 @@ pub fn subscript_del(obj: &Value, key: &Value) -> Result<(), Flow> {
                     vec![key.clone()],
                 )));
             }
+            // Plan 10 S2 slice 3: the DELETED event (probed id 2).
+            crate::weakrefs::fire_dict_watch(obj, Some(key), None, 2);
             Ok(())
         }
         // 02.04 completion: weak containers route item deletion.
@@ -2472,12 +2479,24 @@ pub fn call_method(
         (Value::Dict(d), "__setitem__") => {
             let k = one_arg(args)?.clone();
             let v = args.get(1).cloned().unwrap_or(Value::None);
-            d.set(k, v).map_err(Flow::from_py).ok();
+            // Plan 10 S2 slice 3: watcher events ride the dict-mutation
+            // chokepoint (present/absent decides MODIFIED vs ADDED).
+            let existed = d.contains_key(&k);
+            d.set(k.clone(), v.clone()).map_err(Flow::from_py).ok();
+            crate::weakrefs::fire_dict_watch(
+                &Value::Dict(d.clone()),
+                Some(&k),
+                Some(&v),
+                if existed { 1 } else { 0 },
+            );
             Some(Ok(Value::None))
         }
         (Value::Dict(d), "__delitem__") => {
             let k = one_arg(args)?.clone();
-            let _ = d.pop(&k);
+            let gone = d.pop(&k);
+            if gone.is_some() {
+                crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), Some(&k), None, 2);
+            }
             Some(Ok(Value::None))
         }
         // 02.03b: dict.setdefault (EnumDict._ignore_ plumbing).
@@ -2487,13 +2506,17 @@ pub fn call_method(
             if let Some(v) = d.get(&k) {
                 return Some(Ok(v));
             }
-            d.set(k, dv.clone()).map_err(Flow::from_py).ok();
+            d.set(k.clone(), dv.clone()).map_err(Flow::from_py).ok();
+            crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), Some(&k), Some(&dv), 0);
             Some(Ok(dv))
         }
         (Value::Dict(d), "clear") => {
             for k in d.keys() {
                 let _ = d.pop(&k);
             }
+            // Plan 10 S2 slice 3: the CLEARED event (key=NULL), probed
+            // event id 4.
+            crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), None, None, 4);
             Some(Ok(Value::None))
         }
         (Value::Dict(d), "get") => {
@@ -2505,7 +2528,10 @@ pub fn call_method(
             let k = one_arg(args)?;
             let dv = args.get(1).cloned().unwrap_or(Value::None);
             match d.pop(k) {
-                Some(v) => Some(Ok(v)),
+                Some(v) => {
+                    crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), Some(k), None, 2);
+                    Some(Ok(v))
+                }
                 None => Some(Ok(dv)),
             }
         }

@@ -95,10 +95,22 @@ fn ensure_pycall_installed() {
         let _ = ap_ce::runtime_ctx::install_buffer(crate::buffers::runtime_buffer_dispatch);
         // Plan 10 S2 slice 2: the capsule seam (PyCapsule_* route through it).
         let _ = ap_ce::capsule_ctx::install_capsule(crate::capsules::runtime_capsule_dispatch);
+        // Plan 10 S2 slice 3: the weakref + dict-watcher seam
+        // (PyWeakref_* / PyObject_ClearWeakRefs / PyDict_Watch* route
+        // through it).
+        let _ = ap_ce::weakref_ctx::install_weakref(crate::weakrefs::runtime_weakref_dispatch);
     });
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).
     crate::ce_objproto::ensure_objproto_installed();
+}
+
+/// The ce-side seam-install entry (weakref_ctx::ensure_installed calls
+/// it through the extern "C" apx_ensure_ce_seams symbol — the runtime
+/// binary exports it via -export_dynamic). Idempotent.
+#[no_mangle]
+pub extern "C" fn apx_ensure_ce_seams() {
+    ensure_pycall_installed();
 }
 
 /// Leaf 10.04: tp_new payload allocation — allocate the C-visible instance

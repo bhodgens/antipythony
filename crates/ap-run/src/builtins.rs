@@ -2001,6 +2001,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
                 }
+                // Plan 10 S2 slice 3: weakref tokens report the interned
+                // "ref" Type (its __name__ reads ReferenceType — CPython
+                // type(weakref.ref(x))).
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                {
+                    return Ok(interned_type(interp, "ref"));
+                }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                 if let Value::Obj(o) = v {
@@ -2124,6 +2132,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // s016: dict views report dict_keys/values/items (protocol
                     // dicts seeded in interned_type for the ABC hooks).
                     | "dict_keys" | "dict_values" | "dict_items" => o.name.clone(),
+                    // Plan 10 S2 slice 3: weakref tokens report
+                    // ReferenceType (CPython: type(weakref.ref(x)) is
+                    // weakref.ReferenceType; __name__ == "ReferenceType").
+                    "_weakref_token" | "_weakref_proxy" => "ReferenceType".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -2158,6 +2170,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
                     return Ok(t);
+                }
+                // Plan 10 S2 slice 3: weakref tokens report ReferenceType
+                // (the interned "ref" Type; CPython type(weakref.ref(x)).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+                {
+                    "ReferenceType".to_string()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -4471,6 +4491,10 @@ pub fn install_builtins(interp: &Interpreter) {
         "memoryview",
         // Plan 10 S2 slice 2: type(c).__name__ / isinstance gates.
         "PyCapsule",
+        // Plan 10 S2 slice 3: the weakref ref type (type(weakref.ref(x))
+        // identity; __name__ reads ReferenceType via the interned "ref"
+        // Type display override).
+        "ref",
         // 02.04a fix pass: typing.py (Protocol machinery) reads `complex`.
         "complex",
         // 02.03b-fix: pathlib/itertools read `slice` as a type (islice
@@ -4656,6 +4680,15 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         if let Value::Obj(to) = &t {
             *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some("<class 'typing._GenericAlias'>".to_string());
+        }
+    }
+    // Plan 10 S2 slice 3: the weakref ref type is the interned "ref"
+    // Type whose __name__ reads "ReferenceType" (CPython: the class
+    // object IS weakref.RefType with __name__ "ReferenceType").
+    if name == "ref" {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 'ReferenceType'>".to_string());
         }
     }
     interp

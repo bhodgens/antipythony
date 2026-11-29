@@ -1036,10 +1036,25 @@ fn mark_reachable_scoped(
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
         )
     };
+    // Plan 10 S2 slice 3 (weakref tier): objects fronted by TRANSIENT ce
+    // handles don't seed either. The ce from_value mints a strong Gc
+    // clone into the handle payload (the faithful-handle contract) for
+    // every handle->C projection; that clone bumps the target's strong
+    // count for the handle's lifetime, which would read as an external
+    // reference forever (handles are never freed). CPython's borrowed-
+    // handle convention says a PyObject* the extension didn't INCREF'd
+    // keeps nothing alive — so the bridge notes each projection here and
+    // the seeding skips those targets exactly like capsules (an object
+    // with a live strong ref from a REAL root still seeds through that
+    // root; one projected only into C reads garbage — the CPython del
+    // semantics the weakref tier pins).
     match scope {
         None => {
             for (addr, t) in registry.iter() {
                 if is_capsule(&t.value) {
+                    continue;
+                }
+                if transient_ce_fronted(*addr) {
                     continue;
                 }
                 let sc = strong_count_of(&t.value);
@@ -1055,6 +1070,9 @@ fn mark_reachable_scoped(
                     continue;
                 };
                 if is_capsule(&t.value) {
+                    continue;
+                }
+                if transient_ce_fronted(*addr) {
                     continue;
                 }
                 let sc = strong_count_of(&t.value);
@@ -1985,6 +2003,51 @@ pub fn weakref_take_dead() -> Vec<(usize, Option<Value>)> {
     out
 }
 
+/// Plan 10 S2 slice 3 (weakref tier): transient ce-handle payload notes.
+/// The bridge calls `transient_ce_note(handle_addr, target_addr)` when a
+/// from_value-minted handle carries an Opaque/Value payload clone into
+/// C; `transient_ce_fronted(target_addr)` answers whether any such
+/// payload clone currently fronts the target in the seeding-skip probe.
+/// The table is process-global (02.09b posture), bounded by live
+/// projections, and cleared per major collect when the handle side has
+/// no other refs — approximated by clearing on every collect sweep
+/// (stale rows only ever SKIP a seed, which the root-seeded floors
+/// catch; the soundness direction is skip-safe, never false-keep).
+static TRANSIENT_CE_PAYLOADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Note a handle payload clone fronting `target_addr` (the bridge call).
+pub fn transient_ce_note(_handle_addr: usize, target_addr: usize) {
+    if target_addr == 0 {
+        return;
+    }
+    TRANSIENT_CE_PAYLOADS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(target_addr);
+}
+
+/// Does a transient ce payload clone front this address? (seeding-skip)
+fn transient_ce_fronted(target_addr: usize) -> bool {
+    if target_addr == 0 {
+        return false;
+    }
+    TRANSIENT_CE_PAYLOADS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&target_addr)
+}
+
+/// Clear the transient-payload table (called at each collect sweep —
+/// stale rows are re-noted on the next projection).
+pub fn transient_ce_clear() {
+    TRANSIENT_CE_PAYLOADS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
 /// Is this weakref (by target address + registration order) dead?
 pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
     let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
@@ -1993,6 +2056,25 @@ pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
         .and_then(|positions| positions.get(nth))
         .and_then(|&p| st.entries.get(p))
         .map(|e| e.dead)
+}
+
+/// Plan 10 S2 slice 3: mark every entry watching `target_addr` dead
+/// WITHOUT returning it for callback firing (PyObject_ClearWeakRefs's
+/// dealloc-path contract — CPython clears the refs silently there; the
+/// callbacks are NOT run and the entries stay put so ref() reads None).
+/// The normal death path (weakref_take_dead via the collector) is
+/// unchanged.
+pub fn weakref_mark_dead(target_addr: usize) {
+    let mut st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+    let positions: Vec<usize> = match st.index.get(&target_addr) {
+        Some(v) => v.clone(),
+        None => return,
+    };
+    for p in positions {
+        if let Some(e) = st.entries.get_mut(p) {
+            e.dead = true;
+        }
+    }
 }
 
 /// Append a gc.callbacks observer.

@@ -18045,7 +18045,8 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     .get(&s("<encoding>")),
                 // 02.04: weakref/finalize token surfaces (alive, detach,
                 // __call__ handling rides the call path in interp.rs).
-                "_weakref_token" | "_finalize_token" => match name {
+                "_weakref_token" | "_weakref_proxy" | "_finalize_token" => match name {
+                    "__class__" => Some(marker("weakref.ref")),
                     "alive" => Some(Value::Bool(crate::gcsupport::finalize_alive(o))),
                     "detach" | "__call__" => {
                         let mname = format!("weakref.{name}");
@@ -21743,6 +21744,8 @@ pub fn call_builtin_values(
                     for k in d.keys() {
                         let _ = d.pop(&k);
                     }
+                    // Plan 10 S2 slice 3: the CLEARED event (probed id 4).
+                    crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), None, None, 4);
                     return Ok(Value::None);
                 }
                 Err(raise(

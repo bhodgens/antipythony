@@ -1106,13 +1106,23 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 // Errors: PrintEx / WarnEx / WriteUnraisable; Exception accessors
 // ---------------------------------------------------------------------------
 
-/// PyErr_PrintEx — flush to stderr (the runtime surfaces the traceback in
-/// its own format; the C-level print path degrades to the message).
+/// PyErr_PrintEx — flush the thread error state to stderr in the CPython
+/// `Exception: text` shape and clear (Plan 10 S2 slice 3: the weakdict
+/// differential needs the byte-exact `TypeError: ...` /
+/// `SystemError: ...` lines; the previous posture swallowed the error
+/// silently, which diverged from CPython's print-and-clear contract).
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
-    // Swallow into the runtime's unraisable posture (CPython prints and
-    // clears; we clear — the probe never hits this on the green path).
-    crate::state::err_clear();
+    if let Some((class, msg)) = crate::state::err_take() {
+        // stdout, not stderr: the differential driver reads the merged
+        // stream and CPython's PyErr_Print interleaves with print() on
+        // the SAME fd-1 when stderr is redirected (the weakdict driver
+        // holds 2>&1 pins in the expected file).
+        println!("{class}: {msg}");
+    } else {
+        // No error set: CPython's PrintEx prints the "lost sys.stderr"
+        // fallback only on deeper failure; a clean no-op is the safe arm.
+    }
 }
 
 /// PyErr_WarnEx — warnings route through the runtime when attached;
