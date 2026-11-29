@@ -83,6 +83,49 @@ pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
     new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(v))) as PyObjPtr
 }
 
+/// PyObject *PyLong_FromString(const char *str, char **pend, int base)
+///
+/// The decimal/probe face: parse `str` in `base` (0/8/10/16 and the rest
+/// of CPython's bases via the runtime int parser; 99999999999999999999-
+/// shaped probe strings are the t5efh differential's demand). pend ==
+/// NULL (the probe dialect); parse failure -> NULL + ValueError (the
+/// CPython contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromString(
+    str: *const std::ffi::c_char,
+    pend: *mut *mut std::ffi::c_char,
+    base: c_int,
+) -> PyObjPtr {
+    if str.is_null() {
+        err_set("ValueError", "PyLong_FromString: NULL string");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: str is the caller's NUL-terminated C string per the
+    // signature; CStr borrow ends before any mint.
+    let s = unsafe { std::ffi::CStr::from_ptr(str) }
+        .to_string_lossy()
+        .into_owned();
+    // Parse via the runtime int parser (Int::parse_base — CPython's
+    // bases 0/2..36 incl. the base-0 prefix dialect).
+    let parsed = ap_obj::int::Int::parse_base(s.trim(), base.max(0) as u32).ok();
+    match parsed {
+        Some(i) => {
+            if !pend.is_null() {
+                // SAFETY: pend is the caller's char** out-slot.
+                unsafe { *pend = (str as *mut std::ffi::c_char).byte_add(s.trim_end().len()) };
+            }
+            new_handle(CeKind::Int, CePayload::Int(i)) as PyObjPtr
+        }
+        None => {
+            err_set(
+                "ValueError",
+                format!("invalid literal for int() with base {base}"),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: std::ffi::c_ulong) -> PyObjPtr {
     new_handle(
