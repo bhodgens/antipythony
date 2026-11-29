@@ -309,3 +309,71 @@ except TypeError as e:
 "#,
     );
 }
+
+#[test]
+fn a2_rjust_huge_width_memory_error() {
+    common::interpreter_gate();
+    check(
+        "a2-rjust-huge",
+        r#"
+try:
+    r = "a".rjust(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a".ljust(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a".center(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a" * (2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = b"a".center(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+# Small cases stay byte-exact: negative width returns the string unchanged.
+print(repr("a".rjust(5)), repr("a".ljust(5)), repr("a".center(5)), repr("a".zfill(5)))
+print(repr("a".rjust(-3)), repr("a".ljust(-3)), repr("a".center(-3)), repr("a".zfill(-3)))
+"#,
+    );
+}
+
+#[test]
+fn a11_slice_indices_negative_step() {
+    common::interpreter_gate();
+    check(
+        "a11-slice-indices-negstep",
+        r#"
+cases = [
+    (slice(None, None, -1), 3),
+    (slice(None, None, -2), 5),
+    (slice(4, None, -1), 6),
+    (slice(None, 1, -1), 4),
+    (slice(-5, None, -3), 10),
+    (slice(None, None, -1), 0),
+    (slice(None, 10, -1), 3),
+    (slice(10, None, -1), 3),
+    (slice(None, -10, -1), 3),
+    (slice(5, 1, -2), 10),
+    (slice(-100, 100, -1), 5),
+    (slice(None, None, 1), 3),
+    (slice(None, None, 2), 7),
+    (slice(-5, None, -3), 3),
+    (slice(None, None, -1), 1),
+    (slice(None, None, -1), 2),
+]
+for sl, n in cases:
+    print(sl.indices(n))
+"#,
+    );
+}

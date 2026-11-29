@@ -59,6 +59,18 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
     }
 }
 
+/// bughunt A2 (fixwave-unsafe-soundness): clamp a user-supplied pad width to
+/// usize the way CPython clamps to non-negative. The MemoryError itself is
+/// raised at the allocation site (try_reserve), matching CPython's
+/// malloc-failure -> MemoryError behavior instead of a hard abort.
+pub(crate) fn just_width_to_usize(width: i64) -> usize {
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
+}
+
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
     match v {
         Value::Int(i) => i.to_i64().ok_or_else(|| {
@@ -20582,7 +20594,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "center") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20598,9 +20611,22 @@ pub fn call_builtin_values(
                         return Ok(s(src.to_string()));
                     }
                     let total = width - len;
-                    let left = total / 2;
+                    // bughunt A2 side-fix (CPython byte-exactness): CPython's
+                    // center splits pads as left = total/2 + (total & width
+                    // & 1) — extra pad on the RIGHT except when total and
+                    // width are BOTH odd (unicode_pad in unicodeobject.c).
+                    let left = total / 2 + (total & width & 1);
                     let right = total - left;
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * total);
+                    // bughunt A2: reserve with try_reserve so an unallocatable
+                    // padded length raises MemoryError (CPython behavior)
+                    // instead of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * total)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.extend(std::iter::repeat_n(fill, left));
                     out.push_str(src);
                     out.extend(std::iter::repeat_n(fill, right));
@@ -20617,7 +20643,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "zfill") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     // D9 (memperf audit 2026-11-06): cached len + borrowed
                     // str slices (was: Vec<char> copy of the receiver plus
                     // sign/rest Vec copies plus collect-to-String rebuilds).
@@ -20632,7 +20659,12 @@ pub fn call_builtin_values(
                     };
                     // sign.chars().count() + rest.chars().count() == x.len().
                     let pad = width - x.len();
-                    let mut out = String::with_capacity(src.len() + pad);
+                    // bughunt A2: try_reserve — same abort-vs-MemoryError
+                    // shape as ljust/rjust/center above.
+                    let mut out = String::new();
+                    if out.try_reserve(src.len() + pad).is_err() {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.push_str(sign);
                     for _ in 0..pad {
                         out.push('0');
@@ -20651,7 +20683,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "ljust") | ("pystr", "rjust") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20664,7 +20697,16 @@ pub fn call_builtin_values(
                     let len = x.len();
                     let pad = width.saturating_sub(len);
                     let src = x.as_str();
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * pad);
+                    // bughunt A2: try_reserve so an unallocatable padded
+                    // length raises MemoryError (CPython behavior) instead
+                    // of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * pad)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     if fname != "ljust" {
                         out.extend(std::iter::repeat_n(fill, pad));
                     }
@@ -21505,7 +21547,8 @@ pub fn call_builtin_values(
             }
             ("pybytes", "center") | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Bytes(f)) if !f.is_empty() => f[0],
                         _ => b' ',
@@ -21514,19 +21557,28 @@ pub fn call_builtin_values(
                     let out: Vec<u8> = if width <= len {
                         b.to_vec()
                     } else if fname == "zfill" {
-                        let mut out = Vec::with_capacity(width);
                         let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
                             Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
                             _ => (Vec::new(), b.to_vec()),
                         };
+                        // bughunt A2: try_reserve — unallocatable padded
+                        // length raises MemoryError (CPython) not abort.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend_from_slice(&sign);
                         out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
                         out.extend_from_slice(&body);
                         out
                     } else {
                         let total = width - len;
-                        let left = total / 2;
-                        let mut out = Vec::with_capacity(width);
+                        let left = total / 2 + (total & width & 1); // CPython unicode_pad parity
+                        // bughunt A2: try_reserve — same as pystr arms.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend(std::iter::repeat_n(fill, left));
                         out.extend_from_slice(b);
                         out.extend(std::iter::repeat_n(fill, total - left));
