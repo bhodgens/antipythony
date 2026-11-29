@@ -960,6 +960,10 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // T5-R2: native _ctypes (dlopen/dlsym/RTLD_* + CDLL ctor) — the
+        // registry entry answers `import _ctypes` BEFORE the file finder;
+        // the vendored ctypes shim imports from it (CPython's split).
+        ("_ctypes", crate::ctypes_mod::build_ctypes),
     ]
 }
 
@@ -8802,6 +8806,12 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ("O_TEMPORARY", 0),
         ("O_NOFOLLOW", libc::O_NOFOLLOW as i64),
         ("O_SYNC", libc::O_SYNC as i64),
+        // T5-R2: dlopen flags — torch's USE_RTLD_GLOBAL arm does
+        // sys.setdlopenflags(os.RTLD_GLOBAL | os.RTLD_LAZY).
+        ("RTLD_LAZY", libc::RTLD_LAZY as i64),
+        ("RTLD_NOW", libc::RTLD_NOW as i64),
+        ("RTLD_LOCAL", libc::RTLD_LOCAL as i64),
+        ("RTLD_GLOBAL", libc::RTLD_GLOBAL as i64),
     ] {
         ns_const(&ns, k, i(v));
     }
@@ -11375,8 +11385,18 @@ fn os_release() -> String {
 }
 
 pub fn call_platform(name: &str, _args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    // T5-R2 en-route fix: CPython's platform.system() reports the KERNEL
+    // name (Darwin/Windows/Linux), not Rust's env::consts::OS ("macos").
+    // torch/__init__ gates `lib_ext = ".dylib" if platform.system() ==
+    // "Darwin"` on this exact string.
+    let system = match std::env::consts::OS {
+        "macos" => "Darwin",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
     let r: BResult = match name {
-        "system" => Ok(s(std::env::consts::OS)),
+        "system" => Ok(s(system)),
         "machine" => Ok(s(std::env::consts::ARCH)),
         "node" => Ok(s(hostname())),
         "processor" => Ok(s("")),
@@ -17049,6 +17069,18 @@ pub fn call_native(
             }
         }
         "math" => call_math(fname, args, kwargs),
+        // T5-R2: native _ctypes markers (_ctypes.CDLL / dlopen / dlsym / dlclose).
+        // torch calls CDLL(path, mode=ctypes.RTLD_GLOBAL) — fold the `mode`
+        // kwarg into positional position 1 (CPython ctor: 2nd param).
+        "_ctypes" => {
+            let mut a2: Vec<Value> = args.to_vec();
+            for (k, v) in kwargs {
+                if k == "mode" && a2.len() < 2 {
+                    a2.push(v.clone());
+                }
+            }
+            crate::ctypes_mod::call_ctypes(fname, &a2)
+        }
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -17822,6 +17854,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     Some(Value::Obj(bm))
                 }
                 "struct.Struct" => crate::structmod::struct_attr(obj, name),
+                // T5-R2: CDLL getattr = dlsym (missing symbol -> the
+                // __ap_attr_err__ marker whose call raises with the dlerror
+                // text; dunders fall through to AttributeError at the caller).
+                "ctypes.CDLL" => crate::ctypes_mod::cdll_attr_pub(obj, name),
                 "textwrap.TextWrapper" if name == "wrap" => {
                     let mname = "textwrap.TextWrapper.wrap";
                     let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname, obj.clone());

@@ -1291,8 +1291,8 @@ path = "ctypes/__init__.py"
 upstream_path = "ctypes/__init__.py"
 status = "deviated"
 upstream_sha256 = "72f2df568380c275a5596944810953124ff2ee8d678c5f8ddcf50f0f77577eb3"
-deviated_sha256 = "5b31b8e10eb4555b7a8cc9a388c549ae7e3c6f79f46102cedebb64ab5c7d2885"
-note = "antipythony shim replacing CPython's C _ctypes-backed ctypes (149 lines vs 683): inert CDLL/cdll loader whose attribute calls return 0; only scrapy.utils.display's libc terminal-width probe is exercised (4b228b8)."
+deviated_sha256 = "7dd0ab7ec9d520351b652ddf42c6fde9b6e8f6c9648244da2635e4bae7f40ea6"
+note = "antipythony shim replacing CPython's C _ctypes-backed ctypes (v2, ~145 lines vs 683): thin ctypes over the NATIVE _ctypes module (crates/ap-run/src/ctypes_mod.rs) — RTLD_*/CDLL/dlopen imported from the native face (CPython's split); Structure/POINTER/CFUNCTYPE stay inert shim classes (deviation documented in-file). v0 was the inert scrapy probing shim (4b228b8); v2 is the T5 chain R2 dlopen face (torch/_load_global_deps)."
 
 [[file]]
 path = "ctypes/util.py"
