@@ -82,3 +82,33 @@ file) updated check() but left its unit test asserting the OLD shape
   ap-gc PENDING_MAP re-key, ic_len byte-vs-cell-count, ob_refcnt
   non-atomic) — none addressed here; this wave was the 7 UNSOUND only.
 - tier_seam_differential needs a quiet window (free pages > 2GB) to run.
+
+## WAVE 2 (2026-11-28 later): compiler-proven Send/Sync (commit ed8564e + 3d08819)
+
+All audit weak-types fixed where the fix costs no hot-path performance:
+- PyList.allocated Cell -> AtomicUsize; ob_refcnt isize -> AtomicIsize
+  (data-race item); SharedDoc/WeakDoc/LxDoc Arc<RefCell> -> Arc<Mutex>
+  (the DOCS-Mutex claim was false for all 37 borrow sites);
+  ThreadEntry/EntryArc RefCell -> Mutex; CellSlotHandle RefCell -> Mutex
+  (17 sites); active_gen_sink inner RefCell -> Mutex.
+- 23 staged unsafe impl Send/Sync markers DELETED (15 ap-obj, 8 lxml/
+  threading/cell_slot) — all those types are now auto-trait, compiler-
+  proven. ap-obj/markers.rs is a documentation ledger.
+- h_osr_load: release-mode bounds guard (was debug_assert-only).
+- ExecCtx.ic_len: byte->cell normalization at AoT setup (32x-lax guard).
+- PyBytes_FromStringAndSize n<0: strlen parity.
+- NOT converted (documented): Frame.locals/line Cells (hot path, ~15ns/
+  access tax), ap-gc dormant feeds, static mut Py_Version (FFI keep).
+
+## MERGE PROCEDURE (main is intentionally unmoved at f11795d)
+
+`git merge --ff-only fixwave-unsafe-soundness` in ~/git/antipythony
+REFUSES: sibling sessions hold ~1150 staged diff lines on 7 files the
+branch also touches (interp.rs 549, builtins_modules.rs 354, builtins.rs
+100, classes.rs 83, bytecode_interp.rs 44, frame.rs 17, lib.rs 3).
+Once those sessions commit their work:
+  cd ~/git/antipythony
+  git merge --ff-only fixwave-unsafe-soundness
+(Still a fast-forward — the branch is strictly ahead of f11795d. If the
+siblings' commits land first, a regular merge resolves the 7-file overlap;
+expect conflicts near interp.rs 3.6-4.2k and 10.6-11k regions.)
