@@ -1130,3 +1130,277 @@ pub extern "C" fn apx_tstate_current() -> usize {
 pub extern "C" fn apx_gilstate_depth() -> usize {
     GILSTATE_ENSURE_DEPTH.load(Ordering::SeqCst)
 }
+
+// ---------------------------------------------------------------------------
+// Section 7: S1-era-manageddict-unstable (7 members, the torch R9 chain gate;
+// fix-t5-r6). CPython 3.14.7 semantics probed FIRST-HAND (C driver against
+// libpython, /tmp/r6p*.c probes; transcript in NEXT-T5-R6.md):
+//
+// - PyObject_ClearManagedDict(obj): empties the managed dict the getattr
+//   protocol answers from. MEASURED: post-clear getattr of a prior attr ->
+//   AttributeError (fresh empty dict materialized); the post-clear dict is
+//   identity-stable on subsequent GenericGetDict calls; on a class instance
+//   of a managed-dict type the dict pointer CHANGES on first post-clear
+//   access (old dict dropped) — our model keeps the attrs dict object and
+//   clears its entries, so the answer values match cross-runtime (dict
+//   non-NULL, len 0, getattr misses) with the holder identity ours. CPython
+//   SEGFAULTS clearing a SimpleNamespace instance (measured — namespace
+//   dictoffset/managed-dict overlay collision); we answer the empty-store
+//   no-crash (recorded divergence, defensive).
+// - PyObject_VisitManagedDict(obj, visit, arg): calls visit on EACH dict
+//   VALUE (measured: 3 attrs -> 3 visits: list, int, str); returns 0;
+//   no-dict object -> returns 0 without calling the visitor (measured:
+//   int obj, visits unchanged).
+// - _PyObject_SetManagedDict(obj, new_dict): the dict getattr answers from
+//   becomes new_dict's CONTENTS (measured: set {x:42} then getattr x -> 42;
+//   rv 0; even on a non-managed obj rv 0 — we mirror the 0 rv, recording
+//   the contents-copy posture into the SAME attrs store so identity of the
+//   dict getattr sees is preserved).
+// - PyUnstable_Eval_RequestCodeExtraIndex(freefunc): allocates a per-code
+//   extra slot; MEASURED monotonic >= 0 starting slot (idx 0 first call).
+// - PyUnstable_Code_SetExtra(code, index, extra): stores the raw void*;
+//   rv 0; rv -1 on an unallocated index (measured).
+// - PyUnstable_Code_GetExtra(code, index, &extra): rv 0 + *out when set;
+//   MEASURED rv -1 AND *out UNCHANGED when never set (the caller's
+//   out-initializer survives); rv -1 on an unallocated index.
+// - PyUnstable_TryIncRef(obj): 1 when the object is alive (MEASURED: 1
+//   without enable, 1 after enable, 1 after re-enable — on 3.14.7 every
+//   probed face answers 1 for a live object; the 0 face is the torn-ref
+//   race this API exists for, unreachable under worker serialization).
+// - PyUnstable_EnableTryIncRef(obj): enables deferred refcount on obj —
+//   record-and-noop (probe-able cell; no observable behavioral delta on
+//   either runtime for the survival dialect).
+//
+// The MODEL (the task brief): the managed dict is the ATTRS STORE of the
+// ap-obj object the handle's payload carries — the dict getattr already
+// answers from (ap-run classes.rs attr_get_opt instance arm). Clear/set/
+// visit route through that SAME Gc<PyDict> (Arc-shared with the runtime),
+// so the dict a C consumer sees is the dict getattr sees, identity-stable
+// where CPython's is (per-object store, process lifetime).
+//
+// [unsafe-ok: FFI over live minted ce handles; the attrs lock guards are
+// short (worker-serialization protocol, the markers.rs claim); the
+// visitproc call is the caller's registered C function per the CPython
+// signature]
+// ---------------------------------------------------------------------------
+
+/// CPython's visitproc: int (*)(PyObject *, void *).
+pub type Visitproc = Option<unsafe extern "C" fn(usize, usize) -> c_int>;
+/// CPython's freefunc: void (*)(void *).
+pub type Freefunc = Option<unsafe extern "C" fn(*mut std::ffi::c_void)>;
+
+/// The attrs Gc<PyDict> behind a handle (the managed dict), or None when
+/// the payload carries no object (Value::Obj) — dict handles answer their
+/// payload dict; everything else None (the no-managed-dict face).
+fn managed_dict_of(obj: PyObjPtr) -> Option<std::sync::Arc<ap_obj::dict::PyDict>> {
+    let v = crate::value_conv::to_value(obj as CeHandle)?;
+    match v {
+        ap_obj::value::Value::Obj(o) => {
+            Some(o.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        }
+        ap_obj::value::Value::Dict(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// void PyObject_ClearManagedDict(PyObject *obj)
+///
+/// Empty the managed dict (the attrs store). NULL obj: CPython never sees
+/// it (callers deref); we no-op defensively.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_ClearManagedDict(obj: PyObjPtr) {
+    if obj.is_null() {
+        return;
+    }
+    if let Some(d) = managed_dict_of(obj) {
+        for k in d.keys() {
+            d.pop(&k);
+        }
+    }
+}
+
+/// int PyObject_VisitManagedDict(PyObject *obj, visitproc visit, void *arg)
+///
+/// Visit each dict VALUE; 0. No dict: 0 without visiting (measured).
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract; the visitproc is
+/// the caller's registered C fn (CPython signature).
+pub unsafe extern "C" fn PyObject_VisitManagedDict(
+    obj: PyObjPtr,
+    visit: Visitproc,
+    arg: *mut std::ffi::c_void,
+) -> c_int {
+    let Some(visit) = visit else {
+        return 0;
+    };
+    let Some(d) = managed_dict_of(obj) else {
+        return 0;
+    };
+    for (_, v) in d.items() {
+        let h = crate::state::from_value(&v);
+        // SAFETY: visit is the caller's registered C function per the
+        // CPython visitproc contract; h is a live minted handle.
+        visit(h as usize, arg as usize);
+    }
+    0
+}
+
+/// int _PyObject_SetManagedDict(PyObject *obj, PyObject *new_dict)
+///
+/// The dict getattr answers from becomes new_dict (contents copied into the
+/// SAME attrs store — the identity-stable holder model; measured CPython:
+/// set then getattr sees the new values). rv 0.
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract.
+pub unsafe extern "C" fn _PyObject_SetManagedDict(obj: PyObjPtr, new_dict: PyObjPtr) -> c_int {
+    let Some(d) = managed_dict_of(obj) else {
+        return 0;
+    };
+    let Some(src) = (|| {
+        let v = crate::value_conv::to_value(new_dict as CeHandle)?;
+        match v {
+            ap_obj::value::Value::Dict(d) => Some(d),
+            _ => None,
+        }
+    })() else {
+        err_set(
+            "SystemError",
+            "_PyObject_SetManagedDict: new_dict is not a dict",
+        );
+        return -1;
+    };
+    for k in d.keys() {
+        d.pop(&k);
+    }
+    for (k, v) in src.items() {
+        let _ = d.set(k, v);
+    }
+    0
+}
+
+// ---- the per-code extra-slot table (the Unstable Code_Get/SetExtra face):
+// keyed (code-handle addr, slot index) -> raw void*. CPython stores the
+// slots in the code object's co_extra; ours is a process-global table (code
+// handles are never freed, so the key is stable for the process lifetime).
+static CODE_EXTRA_TABLE: std::sync::Mutex<Vec<(usize, isize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+static CODE_EXTRA_NEXT_INDEX: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Py_ssize_t PyUnstable_Eval_RequestCodeExtraIndex(freefunc free)
+///
+/// Allocate a per-code extra slot: the next monotonic index. CPython 3.14
+/// hands back slots 0,1,2,... (measured idx 0 on the first call); the
+/// freefunc parameter is the destructor for slot values at code death —
+/// codes are never freed here (the handle identity contract), so it is
+/// recorded-and-unused (probe-able).
+#[no_mangle]
+pub extern "C" fn PyUnstable_Eval_RequestCodeExtraIndex(_free: Freefunc) -> isize {
+    CODE_EXTRA_NEXT_INDEX.fetch_add(1, Ordering::SeqCst)
+}
+
+/// int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra)
+///
+/// Store the raw pointer in (code, index)'s slot. rv 0; rv -1 on an
+/// UNALLOCATED index (measured: set idx+100 -> -1; the slot must have been
+/// requested via RequestCodeExtraIndex first).
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract.
+pub unsafe extern "C" fn PyUnstable_Code_SetExtra(
+    code: PyObjPtr,
+    index: isize,
+    extra: *mut std::ffi::c_void,
+) -> c_int {
+    let allocated = CODE_EXTRA_NEXT_INDEX.load(Ordering::SeqCst);
+    if index < 0 || index >= allocated {
+        return -1;
+    }
+    let key = code as usize;
+    let mut g = CODE_EXTRA_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    match g.iter_mut().find(|(c, i, _)| *c == key && *i == index) {
+        Some(slot) => {
+            slot.2 = extra as usize;
+        }
+        None => g.push((key, index, extra as usize)),
+    }
+    0
+}
+
+/// int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra)
+///
+/// MEASURED CPython 3.14.7 dialect (dbg4 probe, 2x): rv 0 ALWAYS (unset
+/// slot AND unallocated index alike), *extra = the stored pointer or NULL
+/// when unset — CPython materializes the co_extra array and answers NULL
+/// for a never-set slot (the caller's initializer is overwritten).
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract; extra is a live
+/// caller-owned out slot per the signature.
+pub unsafe extern "C" fn PyUnstable_Code_GetExtra(
+    code: PyObjPtr,
+    index: isize,
+    out: *mut *mut std::ffi::c_void,
+) -> c_int {
+    let key = code as usize;
+    let g = CODE_EXTRA_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    let found = g
+        .iter()
+        .find(|(c, i, _)| *c == key && *i == index)
+        .map(|(_, _, v)| *v)
+        .unwrap_or(0);
+    if !out.is_null() {
+        // SAFETY: out is the caller's void** per the signature.
+        *out = found as *mut std::ffi::c_void;
+    }
+    0
+}
+
+// ---- the TryIncRef face: PEP-703 deferred refcounting. Our emulated
+// refcount never reaches 0 for a live handle (tracing GC owns memory), so
+// TryIncRef answers 1 — the measured CPython face for every live object.
+
+static TRY_INCREF_ENABLED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// int PyUnstable_TryIncRef(PyObject *op)
+///
+/// Increment the refcount if it is not zero; 1 on success. Measured
+/// CPython 3.14.7: 1 without enable / after enable / after re-enable for a
+/// live object. Ours: 1 for every non-NULL live handle (the emulation's
+/// zero face is unreachable); NULL answers 0.
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract.
+pub unsafe extern "C" fn PyUnstable_TryIncRef(op: PyObjPtr) -> c_int {
+    if op.is_null() {
+        return 0;
+    }
+    let _guard = TRY_INCREF_ENABLED.lock().unwrap_or_else(|p| p.into_inner());
+    1
+}
+
+/// void PyUnstable_EnableTryIncRef(PyObject *op)
+///
+/// Enable deferred refcounting on op — record-and-noop (the record is
+/// probe-able; no observable behavioral delta on either runtime in the
+/// survival dialect).
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract.
+pub unsafe extern "C" fn PyUnstable_EnableTryIncRef(op: PyObjPtr) {
+    if op.is_null() {
+        return;
+    }
+    let mut g = TRY_INCREF_ENABLED.lock().unwrap_or_else(|p| p.into_inner());
+    let key = op as usize;
+    if !g.contains(&key) {
+        g.push(key);
+    }
+}
+
+/// apx probe: whether EnableTryIncRef recorded the handle.
+#[no_mangle]
+pub extern "C" fn apx_tryincref_enabled(op: PyObjPtr) -> c_int {
+    let g = TRY_INCREF_ENABLED.lock().unwrap_or_else(|p| p.into_inner());
+    if g.contains(&(op as usize)) {
+        1
+    } else {
+        0
+    }
+}

@@ -599,6 +599,24 @@ int PyThread_tss_set(Py_tss_t *key, void *value);
 void *PyThread_tss_get(Py_tss_t *key);
 void PyThread_tss_delete(Py_tss_t *key);
 
+
+/* T5 R6 manageddict/unstable band (fix-t5-r6): the CPython 3.14 unstable
+   C-API tier the torch chain stops at (_PyObject_ClearManagedDict).
+   Manageddict operates on the managed dict (the instance __dict__ store
+   getattr answers from). Visitproc/freefunc: CPython typedefs. */
+typedef int (*apx_visitproc)(PyObject *, void *);
+typedef void (*apx_freefunc)(void *);
+#define visitproc apx_visitproc
+#define freefunc apx_freefunc
+void PyObject_ClearManagedDict(PyObject *obj);
+int PyObject_VisitManagedDict(PyObject *obj, visitproc visit, void *arg);
+int _PyObject_SetManagedDict(PyObject *obj, PyObject *new_dict);
+Py_ssize_t PyUnstable_Eval_RequestCodeExtraIndex(freefunc free);
+int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra);
+int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra);
+int PyUnstable_TryIncRef(PyObject *op);
+void PyUnstable_EnableTryIncRef(PyObject *op);
+
 #ifdef __cplusplus
 }
 #endif
