@@ -1,0 +1,10 @@
+N1 add=9 and=2 or=7 xor=5 inv=-7 fl=6 long=2
+N2 check_int=1 check_str=0 addstr_null=1 err=1
+S1 size=3 g1=20 gm1=30 oob=1 err=1
+S2 idx=1 miss=-1 misserr=1 tup=(10, 20, 30) list=[10, 20, 30] fast=1
+S3 after_del=[20, 30] del_oob=-1 err=1
+P1 unpack rc=0 s=1 t=5 st=2 adj=2
+P2 neg rc=0 s=9 t=-1 st=0 adj=10 zero_rc=-1 err=1
+T1 list_seq_flag=1 int_flags_nonzero=1 getdict=1 modified_ok=1
+T2 dealloc=1 getattro=1 repr_nonnull=1
+DONE

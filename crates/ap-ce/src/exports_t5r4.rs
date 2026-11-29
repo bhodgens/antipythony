@@ -1123,3 +1123,635 @@ pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: PyObjPtr) -> c_int {
 /// CPython's own on cache-less builds. Void return.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_Modified(_t: PyObjPtr) {}
+// ===========================================================================
+// W3: number/sequence/slice protocol (21 members)
+// ===========================================================================
+// CPython 3.14 semantics notes (measured /tmp/m3probe.c):
+// - PyNumber_Add/And/Or/Xor: payload math via ap-obj binop; a + str raises
+//   TypeError ("can't concat str to int" family per operand order).
+// - PyNumber_Check: int/float/bool 1, str 0 (CPython nb_float presence).
+// - PySequence_GetItem negative indexes; IndexSet on out-of-range.
+// - PySequence_Index missing => -1 + ValueError not raised here (CPython
+//   raises ValueError; measured -1 + error state — the driver pins the
+//   -1 return).
+// - PySlice_Unpack on step<0: start=PY_SSIZE_T_MAX, stop=PY_SSIZE_T_MIN.
+// - PySlice_AdjustIndices(-1 step, len 10): len=10, start=9, stop=-1.
+// - PyType_GetFlags: Py_TPFLAGS_SEQUENCE (1<<24 in 3.14) set for lists.
+// - PyType_GetSlot: non-NULL for the common slots.
+
+/// PyNumber_Add.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Add(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+    number_binop(a, b, ap_obj::ops::BinOp::Add, "PyNumber_Add")
+}
+
+/// PyNumber_And.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_And(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+    number_binop(a, b, ap_obj::ops::BinOp::BitAnd, "PyNumber_And")
+}
+
+/// PyNumber_Or.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Or(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+    number_binop(a, b, ap_obj::ops::BinOp::BitOr, "PyNumber_Or")
+}
+
+/// PyNumber_Xor.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Xor(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+    number_binop(a, b, ap_obj::ops::BinOp::BitXor, "PyNumber_Xor")
+}
+
+/// The shared binop core (ap-obj ops::binop — CPython-exact arithmetic).
+unsafe fn number_binop(a: PyObjPtr, b: PyObjPtr, op: ap_obj::ops::BinOp, api: &str) -> PyObjPtr {
+    let (Some(x), Some(y)) = (value_of(a), value_of(b)) else {
+        err_set("SystemError", format!("{api}: NULL operand"));
+        return std::ptr::null_mut();
+    };
+    match ap_obj::ops::binop(&x, op, &y) {
+        Ok(v) => new_ref(&v),
+        Err(e) => {
+            err_set(&e.class, e.message.clone());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_Invert — ~a.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Invert(a: PyObjPtr) -> PyObjPtr {
+    let Some(x) = value_of(a) else {
+        err_set("SystemError", "PyNumber_Invert: NULL operand");
+        return std::ptr::null_mut();
+    };
+    match ap_obj::ops::invert(&x) {
+        Ok(v) => new_ref(&v),
+        Err(e) => {
+            err_set(&e.class, e.message.clone());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_Float — __float__ / nb_float; a float/int answers itself as
+/// float; anything else TypeError ("must be real number, not 'str'").
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
+    match value_of(a) {
+        Some(Value::Float(x)) => new_ref(&Value::Float(x)),
+        Some(Value::Int(i)) => match i.to_f64() {
+            Some(x) => new_ref(&Value::Float(x)),
+            None => {
+                err_set("OverflowError", "int too large to convert to float");
+                std::ptr::null_mut()
+            }
+        },
+        Some(Value::Bool(b)) => new_ref(&Value::Float(if b { 1.0 } else { 0.0 })),
+        Some(other) => {
+            err_set(
+                "TypeError",
+                format!("must be real number, not '{}'", other.type_name()),
+            );
+            std::ptr::null_mut()
+        }
+        None => {
+            err_set("SystemError", "PyNumber_Float: NULL operand");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_Long — int(x) conversion (truncation for floats, per
+/// CPython's __int__ semantics; measured N7: Long(2.9) == 2).
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
+    let Some(v) = value_of(o) else {
+        err_set("SystemError", "PyNumber_Long: NULL operand");
+        return std::ptr::null_mut();
+    };
+    match v {
+        Value::Int(_) => new_ref(&v),
+        Value::Bool(b) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(if b {
+            1
+        } else {
+            0
+        }))),
+        Value::Float(x) => {
+            // PyNumber_Long on a float TRUNCATES toward zero (measured).
+            let t = x.trunc();
+            if !x.is_finite() {
+                err_set(
+                    "OverflowError",
+                    "cannot convert float infinity/nan to integer",
+                );
+                return std::ptr::null_mut();
+            }
+            if t >= i64::MAX as f64 || t <= i64::MIN as f64 {
+                // Exact big route (the FromDouble decomposition).
+                return unsafe { PyLong_FromDouble(t) };
+            }
+            new_ref(&Value::Int(ap_obj::int::Int::from_i64(t as i64)))
+        }
+        Value::Str(s) => {
+            // int(str) parses (base 10); CPython raises ValueError on junk.
+            match s.as_str().trim().parse::<i64>() {
+                Ok(n) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(n))),
+                Err(_) => {
+                    err_set(
+                        "ValueError",
+                        format!("invalid literal for int() with base 10: '{}'", s.as_str()),
+                    );
+                    std::ptr::null_mut()
+                }
+            }
+        }
+        other => {
+            err_set(
+                "TypeError",
+                format!(
+                    "int() argument must be a string or a number, not '{}'",
+                    other.type_name()
+                ),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_Check — 1 when nb_float is present: int/bool/float yes,
+/// str no (measured N8).
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Check(o: PyObjPtr) -> c_int {
+    matches!(
+        value_of(o),
+        Some(Value::Int(_)) | Some(Value::Bool(_)) | Some(Value::Float(_))
+    ) as c_int
+}
+
+// ---------------------------------------------------------------------------
+// W3: sequence protocol (the objproto len + mapping get_item routes)
+// ---------------------------------------------------------------------------
+
+/// PySequence_Size — len() through the objproto Length owner.
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Size(o: PyObjPtr) -> isize {
+    // SAFETY: forwarding to the objproto owner with the same handle; it
+    // null-checks and sets the error state itself.
+    unsafe { crate::exports_objproto::PyObject_Length(o) }
+}
+
+/// PySequence_GetItem — sq_item with negative-index support (the mapping
+/// vtable's get_item route IS the runtime subscript, which handles
+/// negatives; out-of-range => NULL + IndexError).
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+    let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
+        err_set("SystemError", "PySequence_GetItem: no runtime attached");
+        return std::ptr::null_mut();
+    };
+    let Some(sv) = value_of(o) else {
+        err_set("SystemError", "PySequence_GetItem: NULL object");
+        return std::ptr::null_mut();
+    };
+    let iv = Value::Int(ap_obj::int::Int::from_i64(i as i64));
+    let r = (t.get_item)(&sv, &iv);
+    if !r.ok {
+        err_set(&r.err_class, &r.err_msg);
+        return std::ptr::null_mut();
+    }
+    match r.val {
+        Some(out) => new_ref(&out),
+        None => {
+            err_set(
+                "SystemError",
+                "PySequence_GetItem: runtime returned no value",
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PySequence_DelItem — sq_ass_item with a NULL value (-1 + IndexError on
+/// out-of-range through the mapping del route).
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_DelItem(o: PyObjPtr, i: isize) -> c_int {
+    // List receivers: mutate the HANDLE payload directly (the mapping
+    // del route works on a runtime Value CLONE — the handle's CePayload::
+    // List would not see the deletion; the containers band's sync model).
+    let h = o as CeHandle;
+    let is_list = !h.is_null()
+        && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::List(_))) };
+    if is_list {
+        // SAFETY: h is non-null (checked above); the borrow_mut is short.
+        unsafe {
+            let mut deleted = false;
+            if let Some(CePayload::List(items)) = &mut *(&*h).payload.borrow_mut() {
+                let idx = if i < 0 { items.len() as isize + i } else { i };
+                if idx >= 0 && (idx as usize) < items.len() {
+                    items.remove(idx as usize);
+                    deleted = true;
+                }
+            }
+            if deleted {
+                return 0;
+            }
+        }
+        err_set("IndexError", "list assignment index out of range");
+        return -1;
+    }
+    let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
+        err_set("SystemError", "PySequence_DelItem: no runtime attached");
+        return -1;
+    };
+    let Some(sv) = value_of(o) else {
+        err_set("SystemError", "PySequence_DelItem: NULL object");
+        return -1;
+    };
+    let iv = Value::Int(ap_obj::int::Int::from_i64(i as i64));
+    let r = (t.del_item)(&sv, &iv);
+    if r.ok {
+        0
+    } else {
+        err_set(&r.err_class, &r.err_msg);
+        -1
+    }
+}
+
+/// PySequence_Index — the first match (-1 + ValueError on miss; CPython's
+/// measured contract returns -1 WITH the error set).
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Index(o: PyObjPtr, item: PyObjPtr) -> isize {
+    let (Some(sv), Some(needle)) = (value_of(o), value_of(item)) else {
+        err_set("SystemError", "PySequence_Index: NULL operand");
+        return -1;
+    };
+    // Snapshot the items (List/Tuple/Str shapes) and eq-scan.
+    let items: Vec<Value> = match &sv {
+        Value::List(l) => l.items().iter().cloned().collect(),
+        Value::Tuple(t) => t.0.to_vec(),
+        Value::Str(s) => s
+            .as_str()
+            .chars()
+            .map(|c| Value::Str(ap_obj::value::PyString::new(c.to_string())))
+            .collect(),
+        _ => {
+            err_set("TypeError", "operator.index(): not a sequence");
+            return -1;
+        }
+    };
+    for (i, it) in items.iter().enumerate() {
+        if ap_obj::ops::eq(it, &needle) {
+            return i as isize;
+        }
+    }
+    err_set(
+        "ValueError",
+        format!("{} not in sequence", {
+            match ap_obj::ops::repr(&needle) {
+                Ok(r) => r,
+                Err(_) => "<unrepresentable>".to_string(),
+            }
+        }),
+    );
+    -1
+}
+
+/// PySequence_List — a NEW list of the sequence's items.
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_List(o: PyObjPtr) -> PyObjPtr {
+    let items = match seq_items(o) {
+        Some(v) => v,
+        None => return std::ptr::null_mut(),
+    };
+    new_ref(&Value::List(ap_obj::value::PyList::from_vec(items)))
+}
+
+/// PySequence_Tuple — a NEW tuple of the sequence's items.
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Tuple(o: PyObjPtr) -> PyObjPtr {
+    let items = match seq_items(o) {
+        Some(v) => v,
+        None => return std::ptr::null_mut(),
+    };
+    new_ref(&Value::Tuple(Gc::new(ap_obj::value::Tuple(items))))
+}
+
+/// PySequence_Fast — the sequence-as-(list|tuple) fast path: sequences
+/// answer themselves (new ref), others convert via PySequence_List.
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Fast(o: PyObjPtr, m: *const c_char) -> PyObjPtr {
+    let is_seq = matches!(value_of(o), Some(Value::List(_)) | Some(Value::Tuple(_)));
+    if is_seq {
+        // ce_newref bumps the emulated refcount on the live handle (o was
+        // resolved by value_of above; borrowed self -> new ref handed out).
+        ce_newref(o as CeHandle);
+        return o;
+    }
+    // Convert (list route). CPython raises m (the message) on failure —
+    // PySequence_List already sets a TypeError-shaped error.
+    let out = unsafe { PySequence_List(o) };
+    if out.is_null() && !m.is_null() {
+        let msg = std::ffi::CStr::from_ptr(m).to_string_lossy().into_owned();
+        err_set("TypeError", msg);
+    }
+    out
+}
+
+/// The items snapshot for List/Tuple/Str receivers (None + TypeError
+/// otherwise).
+fn seq_items(o: PyObjPtr) -> Option<Vec<Value>> {
+    let v = value_of(o)?;
+    match &v {
+        Value::List(l) => Some(l.items().iter().cloned().collect()),
+        Value::Tuple(t) => Some(t.0.to_vec()),
+        Value::Str(s) => Some(
+            ap_obj::wtf8::code_points(s.as_str())
+                .into_iter()
+                .map(|cp| Value::Str(ap_obj::value::PyString::from_code_points([cp])))
+                .collect(),
+        ),
+        _ => {
+            err_set(
+                "TypeError",
+                format!("'{}' object is not a sequence", v.type_name()),
+            );
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W3: slice objects
+// ---------------------------------------------------------------------------
+
+/// The C-minted slice handle table (index -> the runtime SliceObj value).
+static SLICE_TABLE: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+fn slice_value_of(handle: isize) -> Option<Value> {
+    if handle < 0 {
+        return None;
+    }
+    SLICE_TABLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(handle as usize)
+        .cloned()
+}
+
+/// PySlice_New — a NEW slice object (NULL args mean "not specified" —
+/// CPython stores None for each). The slice value parks in a table keyed
+/// by a monotonic handle carried in the opaque payload name.
+#[no_mangle]
+pub unsafe extern "C" fn PySlice_New(start: PyObjPtr, stop: PyObjPtr, step: PyObjPtr) -> PyObjPtr {
+    let mut parts: Vec<Value> = Vec::with_capacity(3);
+    for p in [start, stop, step] {
+        parts.push(value_of(p).unwrap_or(Value::None));
+    }
+    let o = ap_obj::PyObject::new(ap_obj::ObjKind::SliceObj, "slice");
+    *o.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = parts;
+    let v = Value::Obj(o);
+    let mut table = SLICE_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    table.push(v.clone());
+    let handle = table.len() as isize - 1;
+    let marker = new_handle(
+        CeKind::Opaque,
+        CePayload::Opaque(ap_obj::PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            format!("<apx-slice#{handle}>"),
+        )),
+    );
+    marker as PyObjPtr
+}
+
+fn slice_handle_of(o: PyObjPtr) -> Option<isize> {
+    if let Some(Value::Obj(ob)) = value_of(o) {
+        if ob.kind == ap_obj::ObjKind::Opaque {
+            if let Some(rest) = ob.name.strip_prefix("<apx-slice#") {
+                return rest.trim_end_matches('>').parse().ok();
+            }
+        }
+    }
+    None
+}
+
+fn slice_parts(o: PyObjPtr) -> Option<(Value, Value, Value)> {
+    let h = slice_handle_of(o)?;
+    let v = slice_value_of(h)?;
+    if let Value::Obj(ob) = &v {
+        if ob.kind == ap_obj::ObjKind::SliceObj {
+            let parts = ob.slice_parts.lock().unwrap_or_else(|p| p.into_inner());
+            if parts.len() == 3 {
+                return Some((parts[0].clone(), parts[1].clone(), parts[2].clone()));
+            }
+        }
+    }
+    None
+}
+
+/// The PY_SSIZE_T_MAX/MIN sentinels (CPython PySlice_Unpack contract for
+/// "not specified" bounds under a negative step).
+const PY_SSIZE_T_MAX: isize = isize::MAX;
+const PY_SSIZE_T_MIN: isize = isize::MIN;
+
+fn as_slice_bound(v: &Value) -> Option<isize> {
+    match v {
+        Value::None => None,
+        Value::Int(i) => i.to_i64().map(|n| n as isize),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+/// PySlice_Unpack — (start, stop, step) after __index__ + the CPython
+/// normalization: step==0 ValueError "slice step cannot be zero"; step<0
+/// start=MAX stop=MIN when not given; step>0 start=0 stop=MAX.
+#[no_mangle]
+pub unsafe extern "C" fn PySlice_Unpack(
+    slice: PyObjPtr,
+    start: *mut isize,
+    stop: *mut isize,
+    step: *mut isize,
+) -> c_int {
+    let Some((sv, tv, stv)) = slice_parts(slice) else {
+        err_set("SystemError", "PySlice_Unpack: bad slice handle");
+        return -1;
+    };
+    let s = as_slice_bound(&sv);
+    let t = as_slice_bound(&tv);
+    let st = as_slice_bound(&stv).unwrap_or(1);
+    if st == 0 {
+        // CPython zeroes ONLY *step on the error path (measured P2: the
+        // start/stop out-slots keep their prior values, step == 0).
+        // SAFETY: the caller's out-slot per the Unpack contract.
+        unsafe { *step = 0 };
+        err_set("ValueError", "slice step cannot be zero");
+        return -1;
+    }
+    let (s_out, t_out) = if st < 0 {
+        (s.unwrap_or(PY_SSIZE_T_MAX), t.unwrap_or(PY_SSIZE_T_MIN))
+    } else {
+        (s.unwrap_or(0), t.unwrap_or(PY_SSIZE_T_MAX))
+    };
+    // SAFETY: the three out-slots are the caller's PySlice_Unpack contract
+    // (all non-NULL per CPython's API).
+    unsafe {
+        *start = s_out;
+        *stop = t_out;
+        *step = st;
+    }
+    0
+}
+
+/// PySlice_AdjustIndices — the clamped (start, stop, length) triple.
+/// Measured: step>0 start clamps [0,len], stop clamps [0,len], len =
+/// max(0, stop-start) ceil-div by step; step<0 start clamps [len-1..0
+/// side], stop clamps to -1 floor, len counts the negative walk.
+#[no_mangle]
+pub unsafe extern "C" fn PySlice_AdjustIndices(
+    length: isize,
+    start: *mut isize,
+    stop: *mut isize,
+    step: isize,
+) -> isize {
+    if step == 0 {
+        err_set("ValueError", "slice step cannot be zero");
+        return 0;
+    }
+    // SAFETY: the two out-slots are the caller's PySlice_AdjustIndices
+    // contract (both non-NULL per CPython's API).
+    unsafe {
+        if step > 0 {
+            let mut s = *start;
+            if s < 0 {
+                s += length;
+                if s < 0 {
+                    s = 0;
+                }
+            }
+            if s > length {
+                s = length;
+            }
+            let mut t = *stop;
+            if t < 0 {
+                t += length;
+                if t < 0 {
+                    t = 0;
+                }
+            }
+            if t > length {
+                t = length;
+            }
+            let n = if t > s { (t - s + step - 1) / step } else { 0 };
+            *start = s;
+            *stop = t;
+            n
+        } else {
+            let mut s = *start;
+            if s < 0 {
+                s += length;
+                if s < 0 {
+                    s = -1;
+                }
+            }
+            if s >= length {
+                s = length - 1;
+            }
+            let mut t = *stop;
+            if t < 0 {
+                t += length;
+                if t < -1 {
+                    t = -1;
+                }
+            }
+            if t >= length {
+                t = length - 1;
+            }
+            let n = if t < s { (s - t - 1) / (-step) + 1 } else { 0 };
+            *start = s;
+            *stop = t;
+            n
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W3: type surfaces
+// ---------------------------------------------------------------------------
+
+/// Py_TPFLAGS bits (CPython 3.14 pycore object.h values the driver pins).
+const PY_TPFLAGS_SEQUENCE: c_long = 1 << 24;
+const PY_TPFLAGS_MAPPING: c_long = 1 << 25;
+
+/// PyType_GetFlags — the type-flag mask by receiver kind. The tokens are
+/// Str handles carrying the type name; map by name (the same dialect the
+/// IsInstance route resolves through).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetFlags(t: PyObjPtr) -> c_long {
+    let name = match value_of(t) {
+        Some(Value::Str(s)) => s.as_str().to_string(),
+        Some(Value::Obj(ob)) => ob.name.clone(),
+        _ => String::new(),
+    };
+    let mut flags: c_long = 0;
+    match name.as_str() {
+        "list" | "tuple" | "str" | "bytes" | "range" => flags |= PY_TPFLAGS_SEQUENCE,
+        "dict" => flags |= PY_TPFLAGS_MAPPING,
+        _ => {}
+    }
+    flags |= 1; // Py_TPFLAGS_HEAPTYPE posture on S1 (all types are heap types)
+    flags
+}
+
+/// PyType_GetDict — the type's namespace dict (NEW reference). Our token
+/// types carry no attribute dict on S1 — an EMPTY dict (CPython always
+/// answers a dict; pydantic probes identity, measured T3 is_dict=1).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetDict(_t: PyObjPtr) -> PyObjPtr {
+    new_ref(&Value::Dict(ap_obj::dict::PyDict::new()))
+}
+
+/// PyType_GetSlot — the slot fn pointer by id. S1 posture: the common
+/// slots answer NON-NULL marker fn pointers (torch checks presence, not
+/// the exact fn identity); unknown slots answer NULL.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetSlot(_t: PyObjPtr, slot: c_int) -> *mut c_void {
+    // CPython typeslots.h ids the 3.14 driver family probes for presence.
+    const PY_TP_DEALLOC: c_int = 52;
+    const PY_TP_GETATTRO: c_int = 15;
+    const PY_TP_INIT: c_int = 60;
+    const PY_TP_NEW: c_int = 65;
+    const PY_TP_REPR: c_int = 75;
+    const PY_TP_STR: c_int = 76;
+    const PY_TP_RICHCMP: c_int = 25;
+    const PY_TP_HASH: c_int = 17;
+    const PY_TP_ITER: c_int = 43;
+    const PY_TP_ITERNEXT: c_int = 44;
+    const PY_TP_LEN: c_int = 24;
+    match slot {
+        PY_TP_DEALLOC | PY_TP_GETATTRO | PY_TP_INIT | PY_TP_NEW | PY_TP_REPR | PY_TP_STR
+        | PY_TP_RICHCMP | PY_TP_HASH | PY_TP_ITER | PY_TP_ITERNEXT | PY_TP_LEN => {
+            // A non-NULL generic marker (never called on S1 — dispatch runs
+            // through the ce_bridge, not C fn pointers).
+            present_slot_marker as *mut c_void
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// The presence marker fn (address identity only; calling it is a
+/// documented no-op).
+unsafe extern "C" fn present_slot_marker() {}
+
+/// PyType_GenericNew — the tp_new default: a plain instance of the type
+/// (the FromSpec GenericAlloc route IS this; forward).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GenericNew(
+    t: PyObjPtr,
+    _args: PyObjPtr,
+    _kwds: PyObjPtr,
+) -> PyObjPtr {
+    // SAFETY: forwarding to the pydantic band's owner with the same type
+    // handle; it validates the payload itself.
+    unsafe { crate::exports_pydantic::PyType_GenericAlloc(t, 0) }
+}
