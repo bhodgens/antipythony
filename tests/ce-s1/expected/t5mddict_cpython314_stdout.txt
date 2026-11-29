@@ -1,0 +1,18 @@
+M1 dict_nonnull=1 stable=1
+M2 getattr_x_null=1
+M2b setattr_getattr=1
+M3 set_rv=1 x=42
+M4 visit_rv=1 visits=1
+M5 clear_nodict_ok=1
+M6 visit_nodict_rv=1 visits_unchanged=1
+MDONE
+
+U1 idx_ge0=1 monotonic=1
+U2 set_rv=1 get_rv=1 got_eq=1
+U3 get_unset_rv0=1 out_null=1
+U4 get_badidx_rv0=1 out_null=1
+U5 set_badidx_rv_minus1=1
+U6 tryincref=1
+UDONE
+
+DRIVER-DONE

@@ -413,24 +413,50 @@ pub unsafe extern "C" fn PyObject_Size(o: PyObjPtr) -> isize {
     unsafe { crate::exports_objproto::PyObject_Length(o) }
 }
 
-/// PyObject_GenericGetDict — the instance __dict__ (attrs live there on
-/// S0/S1; CPython answers the type dict for types).
+/// PyObject_GenericGetDict — the managed dict (the instance __dict__).
+///
+/// T5 R6 (fix-t5-r6): this is the SAME store the getattr protocol answers
+/// from — the ap-obj attrs Arc — and the returned HANDLE is
+/// identity-stable (per-handle holder cell keyed by the handle address,
+/// process lifetime; handles are never freed so the key is stable — the
+/// same identity contract as _PyObject_GetDictPtr's HOLDERS table). Under
+/// CPython a managed-dict instance's GenericGetDict answers the SAME dict
+/// object on every call (measured M1 stable=1); this closes that gate for
+/// the torch chain. The cell snapshot REFLECTS the live store: the payload
+/// Arc is cloned from the attrs at first mint, and Clear/SetManagedDict
+/// mutate that same Arc's entries, so dict-content reads through the
+/// holder stay live. (Dict VALUES answer their own dict payload as
+/// before.)
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GenericGetDict(o: PyObjPtr, _ctx: *mut c_void) -> PyObjPtr {
     let Some(v) = value_of(o) else {
         err_set("SystemError", "PyObject_GenericGetDict: NULL object");
         return std::ptr::null_mut();
     };
-    match v {
-        Value::Dict(_) => new_ref(&v),
-        _ => {
-            // Instance/dict-shaped answers ride the runtime attr layer;
-            // S1 returns an EMPTY dict handle (pydantic probes the
-            // descriptor, not the contents).
-            let d = ap_obj::dict::PyDict::new();
-            new_ref(&Value::Dict(d))
-        }
+    if let Value::Dict(_) = v {
+        return new_ref(&v);
     }
+    // The managed dict: the attrs store (identity-stable Arc). A handle
+    // WITHOUT an object payload (no attrs — e.g. an int) answers NULL like
+    // CPython's dict-less types (callers null-check).
+    let Some(ap_obj::value::Value::Obj(obj)) = Some(v) else {
+        return std::ptr::null_mut();
+    };
+    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    // Per-handle holder cell (identity-stable handle across calls).
+    let h = o as usize;
+    static HOLDERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut g = HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, cell)) = g.iter().find(|(k, _)| *k == h) {
+        return *cell as PyObjPtr;
+    }
+    let cell = crate::state::new_handle(
+        crate::state::CeKind::Dict,
+        crate::state::CePayload::Dict(attrs),
+    );
+    crate::state::ce_newref(cell);
+    g.push((h, cell as usize));
+    cell as PyObjPtr
 }
 
 /// PyObject_GenericSetDict — accept-and-store-into-instance posture.
