@@ -89,20 +89,20 @@ pub fn utf_7_encode(text: &str, _errors: &str) -> Result<Vec<u8>, crate::Flow> {
 
 /// UTF-7 decode: '+' introduces a modified-base64 run terminated by '-' (or
 /// end / non-base64 char); everything else passes through as ASCII.
-pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<String, crate::Flow> {
-    let mut out = String::new();
+pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
         if b[i] != b'+' {
             // direct byte (high bytes are an error in strict utf-7, but the
             // vendored codecs pass them through — documented v0 relaxation)
-            out.push(b[i] as char);
+            push_ch(&mut out, b[i] as char);
             i += 1;
             continue;
         }
         i += 1;
         if i < b.len() && b[i] == b'-' {
-            out.push('+');
+            out.push(b'+');
             i += 1;
             continue;
         }
@@ -145,17 +145,24 @@ pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<String, crate::Flow> {
                     let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + (lo as u32 - 0xDC00);
                     buf.clear();
                     if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
+                        push_ch(&mut out, ch);
                     }
                     k += 2;
                     continue;
                 }
             }
             if let Some(ch) = char::from_u32(u as u32) {
-                out.push(ch);
+                push_ch(&mut out, ch);
             }
             k += 1;
         }
     }
-    Ok(out)
+    Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
+}
+
+/// Append one scalar's WTF-8 bytes (B2/F1: the decoder's buffer is bytes,
+/// never a `str`).
+fn push_ch(out: &mut Vec<u8>, ch: char) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 }

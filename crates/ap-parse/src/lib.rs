@@ -50,8 +50,9 @@ pub fn parse(source: &str) -> Result<ModuleAst, ParseError> {
 
     // V016: ruff maps \u/\U surrogate escapes to U+FFFD (Rust char cannot
     // hold a lone surrogate). Re-decode accepted string literals from the
-    // source with CPython semantics, keeping surrogates as WTF-8.
-    surrogates::patch_module(&mut module, source);
+    // source with CPython semantics; lone surrogates are recorded in a side
+    // table (B2/F1) so the ruff AST stays valid UTF-8.
+    let surrogates = surrogates::patch_module(&mut module, source);
 
     // Post-parse validation for diagnostic gaps (wave-7 frontend audit)
     validate_module(&module, source)?;
@@ -59,6 +60,7 @@ pub fn parse(source: &str) -> Result<ModuleAst, ParseError> {
     Ok(ModuleAst {
         module,
         source: source.to_string(),
+        surrogates,
     })
 }
 
@@ -198,12 +200,21 @@ pub fn collect_stmt_lines(ast: &ModuleAst) -> Vec<usize> {
 pub struct ModuleAst {
     module: ModModule,
     source: String,
+    /// B2/F1: literal source range -> true code points for literals whose
+    /// decoded content carries a lone surrogate. Empty for almost every
+    /// module; lowering emits `Expr::LitWtf8` on a hit.
+    surrogates: surrogates::SurrogateTable,
 }
 
 impl ModuleAst {
     /// The ruff module node.
     pub fn module(&self) -> &ModModule {
         &self.module
+    }
+
+    /// B2/F1: the lone-surrogate side table (keyed by literal range).
+    pub fn surrogates(&self) -> &surrogates::SurrogateTable {
+        &self.surrogates
     }
 
     /// The original source text.

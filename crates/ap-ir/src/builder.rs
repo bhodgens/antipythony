@@ -66,6 +66,12 @@ impl Builder {
         Expr::LitStr(s.into())
     }
 
+    /// B2/F1: string literal carrying a lone surrogate, as WTF-8 bytes.
+    /// Materialized as `PyString::from_wtf8` — never a Rust `str`.
+    pub fn wtf8_lit(&self, b: impl Into<Box<[u8]>>) -> Expr {
+        Expr::LitWtf8(b.into())
+    }
+
     /// Bytes literal. Clauses: S-01-17, S-01-18.
     pub fn bytes_lit(&self, b: impl Into<Vec<u8>>) -> Expr {
         Expr::LitBytes(b.into())

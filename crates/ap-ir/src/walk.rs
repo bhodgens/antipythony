@@ -95,6 +95,7 @@ pub fn expr_yields(e: &Expr) -> bool {
         | Expr::LitFloat(_)
         | Expr::LitComplex(..)
         | Expr::LitStr(_)
+        | Expr::LitWtf8(_)
         | Expr::LitBytes(_)
         | Expr::LitBool(_)
         | Expr::LitNone

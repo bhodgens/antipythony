@@ -135,6 +135,8 @@ pub enum ConstValue {
     Int(i64),
     Float(f64),
     Str(String),
+    /// B2/F1: string literal carrying a lone surrogate (WTF-8 bytes).
+    Wtf8(Box<[u8]>),
 }
 
 /// A region of code protected by an exception handler (pon exception
@@ -827,6 +829,14 @@ impl<'a> Lowerer<'a> {
             Expr::LitStr(s) => {
                 let t = self.temp();
                 self.push_inst(Inst::Const(ConstValue::Str(s.clone()), t));
+                Ok(t)
+            }
+            Expr::LitWtf8(b) => {
+                // B2/F1: WTF-8 payload — boxed by apjit_h_const_wtf8 (which
+                // materializes `PyString::from_wtf8`, no `str`, no
+                // SystemError).
+                let t = self.temp();
+                self.push_inst(Inst::Const(ConstValue::Wtf8(b.clone()), t));
                 Ok(t)
             }
             Expr::BinOp(op, a, b, _) => {

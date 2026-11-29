@@ -140,7 +140,7 @@ pub struct ScopeInfoModule {
 /// invariant violation (unreachable on accepted programs) is
 /// [`LowerError::Bug`].
 pub fn lower(ast: &ModuleAst) -> Result<(ap_ir::Module, ScopeInfoModule), LowerError> {
-    let mut l = Lowerer::new(ast.source());
+    let mut l = Lowerer::new(ast.source(), ast.surrogates());
     let items = l.lower_stmt_list(&ast.module().body)?;
     let module = l.b.module(items);
     let scopes = l.finish_scopes();
@@ -258,10 +258,13 @@ struct Lowerer<'s> {
     /// per module (profiled: dominated the unittest-import probe's samples
     /// at 3M+ newline-count iterations).
     line_starts: Vec<usize>,
+    /// B2/F1: the parser's lone-surrogate side table (literal range -> true
+    /// code points). Empty for nearly every module.
+    surrogates: &'s crate::surrogates::SurrogateTable,
 }
 
 impl<'s> Lowerer<'s> {
-    fn new(src: &'s str) -> Self {
+    fn new(src: &'s str, surrogates: &'s crate::surrogates::SurrogateTable) -> Self {
         let mut line_starts = Vec::with_capacity(64);
         line_starts.push(0usize);
         for (i, byte) in src.bytes().enumerate() {
@@ -277,6 +280,7 @@ impl<'s> Lowerer<'s> {
             deferred_frees: Vec::new(),
             finished_bounds: BTreeMap::new(),
             line_starts,
+            surrogates,
         }
     }
 
@@ -1036,6 +1040,17 @@ impl<'s> Lowerer<'s> {
                 // Implicit concatenation is resolved by ruff into one value;
                 // lowering joins the parts. Unobservable: concatenated
                 // literals are a single object at runtime (C-18).
+                //
+                // B2/F1: a literal whose decoded content carries a lone
+                // surrogate is emitted through the WTF-8 byte carrier — it
+                // must never become a Rust `str` (U+D800..U+DFFF are not
+                // scalar values). The side table is keyed by literal range.
+                let r = s.range;
+                let key = (u32::from(r.start()), u32::from(r.end()));
+                if let Some(cps) = self.surrogates.get(&key).cloned() {
+                    let bytes = crate::surrogates::from_code_points(cps);
+                    return Ok(self.b.wtf8_lit(bytes));
+                }
                 Ok(self.b.str_lit(s.value.to_str().to_string()))
             }
             ast::Expr::BytesLiteral(bs) => {

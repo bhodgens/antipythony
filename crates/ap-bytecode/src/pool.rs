@@ -23,6 +23,9 @@ pub enum Const {
     Float(f64),
     /// String literal (already unescaped/joined by the frontend).
     Str(String),
+    /// B2/F1: string literal carrying a lone surrogate, as WTF-8 bytes
+    /// (never a `str` — U+D800..U+DFFF are not scalar values).
+    Wtf8(Box<[u8]>),
     /// Bytes literal (already unescaped/joined).
     Bytes(Vec<u8>),
 }
@@ -34,6 +37,8 @@ enum ConstKey {
     BigInt(String),
     FloatBits(u64),
     Str(String),
+    /// B2/F1: WTF-8 bytes (surrogate-carrying string literal).
+    Wtf8(Vec<u8>),
     Bytes(Vec<u8>),
 }
 
@@ -52,6 +57,7 @@ fn key_of(c: &Const) -> ConstKey {
             ConstKey::FloatBits(bits)
         }
         Const::Str(s) => ConstKey::Str(s.clone()),
+        Const::Wtf8(b) => ConstKey::Wtf8(b.to_vec()),
         Const::Bytes(b) => ConstKey::Bytes(b.clone()),
     }
 }
@@ -117,6 +123,7 @@ impl ConstPool {
                 }
             }
             Const::Str(s) => format!("{s:?}"),
+            Const::Wtf8(b) => format!("wtf8({b:?})"),
             Const::Bytes(b) => format!("{b:?}"),
         }
     }

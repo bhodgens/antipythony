@@ -2066,26 +2066,26 @@ pub fn call_method(
             match name.as_str() {
                 "utf_8" | "utf8" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "utf-8", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "utf-8", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "ascii" | "us_ascii" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "ascii", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "ascii", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "latin_1" | "latin1" | "iso8859_1" | "iso_8859_1" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "latin-1", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "latin-1", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "utf_16" | "utf16" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16",
                             &errors,
                             16,
@@ -2098,7 +2098,7 @@ pub fn call_method(
                 "utf_16_le" | "utf16le" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16-le",
                             &errors,
                             16,
@@ -2111,7 +2111,7 @@ pub fn call_method(
                 "utf_16_be" | "utf16be" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16-be",
                             &errors,
                             16,
@@ -2124,7 +2124,7 @@ pub fn call_method(
                 "utf_32" | "utf32" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32",
                             &errors,
                             32,
@@ -2137,7 +2137,7 @@ pub fn call_method(
                 "utf_32_le" | "utf32le" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32-le",
                             &errors,
                             32,
@@ -2150,7 +2150,7 @@ pub fn call_method(
                 "utf_32_be" | "utf32be" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32-be",
                             &errors,
                             32,
@@ -2694,7 +2694,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // _codecs.utf_7_decode primitives; CPython bytes.decode('utf_7')).
     if matches!(codec_l.as_str(), "utf-7" | "utf_7" | "utf7" | "u7") {
         return match crate::mbc::mbc_utf7::utf_7_decode(b, errors) {
-            Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+            Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
             Err(f) => Err(f),
         };
     }
@@ -2702,7 +2702,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // engine — strict rejects surrogate sequences, surrogatepass keeps
     // them, surrogateescape maps bad bytes to U+DCnn, exact CPython texts.
     if matches!(codec_l.as_str(), "utf-8" | "utf8" | "utf_8") {
-        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::new(t)));
+        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::from_wtf8(t)));
     }
     // V016: utf-16/32 (+le/be) decode with surrogate handling.
     match codec_l.as_str() {
@@ -2719,15 +2719,15 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 (b, true, "utf-16-le", 0)
             };
             return crate::surr_codec::decode_utf16_off(body, sel, errors, le, base)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-16-le" | "utf16-le" | "utf_16_le" => {
             return crate::surr_codec::decode_utf16(b, "utf-16-le", errors, true)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-16-be" | "utf16-be" | "utf_16_be" => {
             return crate::surr_codec::decode_utf16(b, "utf-16-be", errors, false)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32" | "utf32" | "utf_32" => {
             let (body, le) = if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
@@ -2738,15 +2738,15 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 (b, true)
             };
             return crate::surr_codec::decode_utf32(body, "utf-32", errors, le)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32-le" | "utf32-le" | "utf_32_le" => {
             return crate::surr_codec::decode_utf32(b, "utf-32-le", errors, true)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32-be" | "utf32-be" | "utf_32_be" => {
             return crate::surr_codec::decode_utf32(b, "utf-32-be", errors, false)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         _ => {}
     }
@@ -2809,7 +2809,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
         let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
         if crate::mbc::tables_for_pub(&name).is_some() {
             return match crate::mbc::decode(&name, b, errors) {
-                Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+                Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
                 Err(f) => Err(f),
             };
         }
@@ -2824,7 +2824,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
         let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
         if crate::mbc::tables_for_pub(&name).is_some() {
             return match crate::mbc::decode(&name, b, "strict") {
-                Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+                Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
                 Err(f) => Err(f),
             };
         }

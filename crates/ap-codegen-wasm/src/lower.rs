@@ -164,6 +164,15 @@ impl Scan {
         }
     }
 
+    /// B2/F1: intern a WTF-8 literal payload (may carry a lone surrogate).
+    /// The pool is byte-based already, so this shares `strings` with
+    /// `intern_str` — only the lookup key differs (bytes, not `&str`).
+    fn intern_wtf8(&mut self, b: &[u8]) {
+        if !self.strings.iter().any(|x| x.as_slice() == b) {
+            self.strings.push(b.to_vec());
+        }
+    }
+
     /// leaf wasm-bigint (#31): intern a big literal (digits -> limbs);
     /// returns the literal INDEX (its rt_init global slot offset). The
     /// digit string may carry NO sign (parser keeps literals non-negative;
@@ -798,6 +807,11 @@ fn collect_pattern_lit(e: &Expr, scan: &mut Scan) -> Result<(), CodegenError> {
             scan.intern_str(s);
             Ok(())
         }
+        // B2/F1: a surrogate-carrying literal is interned as WTF-8 bytes.
+        Expr::LitWtf8(b) => {
+            scan.intern_wtf8(b);
+            Ok(())
+        }
         _ => Err(CodegenError::Unsupported(
             "match literal pattern beyond the constant slice (03.04c)",
         )),
@@ -952,6 +966,11 @@ fn collect_expr(
         Expr::LitFloat(_) | Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
         Expr::LitStr(s) => {
             scan.intern_str(s);
+            Ok(())
+        }
+        Expr::LitWtf8(b) => {
+            // B2/F1: WTF-8 bytes, interned in the same pool.
+            scan.intern_wtf8(b);
             Ok(())
         }
         Expr::LitBytes(_) => Err(CodegenError::Unsupported("bytes literal (03.03 surface)")),
@@ -4248,6 +4267,9 @@ fn gen_emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx, gen: &GenCtx) {
             f.instruction(&Instruction::Call(fx::FN_ATTR_GET));
         }
         Expr::LitStr(s) => push_interned_str(f, s, ctx),
+        // B2/F1: interned WTF-8 bytes — same $str object shape (byte array
+        // + length), so no `str` is involved at any point.
+        Expr::LitWtf8(b) => push_interned_bytes(f, b, ctx),
         Expr::LitInt(v) => {
             if *v > i64::MAX as i128 || *v < i64::MIN as i128 {
                 // leaf wasm-bigint (#31): same promotion as the plain path
@@ -5413,6 +5435,41 @@ fn push_interned_str(f: &mut Function, s: &str, ctx: &EmitCtx) {
         .unwrap_or_else(|| panic!("scan interned all strings: missing {s:?}"));
     // passive-segment base = the combined name blob (TYPE_ORDER + the
     // EXC_TREE names, leaf 03.03)
+    let mut off = TYPE_ORDER
+        .iter()
+        .chain(EXC_TREE.iter().map(|(n, _)| n))
+        .map(|n| n.len() as u32)
+        .sum::<u32>();
+    for b in ctx.strs.iter().take(idx) {
+        off += b.len() as u32;
+    }
+    f.instruction(&Instruction::GlobalGet(
+        builtin_type_global("str").unwrap_or(0),
+    ));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Const(s.len() as i32));
+    f.instruction(&Instruction::I32Const(off as i32));
+    f.instruction(&Instruction::I32Const(s.len() as i32));
+    f.instruction(&Instruction::ArrayNewData {
+        array_type_index: T_BYTE_ARR,
+        array_data_index: 1,
+    });
+    f.instruction(&Instruction::StructNew(T_STR));
+}
+
+/// B2/F1: push an interned $str built from WTF-8 BYTES.
+///
+/// Identical object shape to [`push_interned_str`] — the Wasm $str is a
+/// byte array plus a length, with no UTF-8 validity assumption at
+/// construction — so a lone-surrogate literal materializes without any
+/// `str` ever existing. Only the pool lookup differs (byte key).
+fn push_interned_bytes(f: &mut Function, s: &[u8], ctx: &EmitCtx) {
+    let idx = ctx
+        .strs
+        .iter()
+        .position(|b| b.as_slice() == s)
+        .unwrap_or_else(|| panic!("scan interned all wtf8 literals: missing {s:?}"));
     let mut off = TYPE_ORDER
         .iter()
         .chain(EXC_TREE.iter().map(|(n, _)| n))
@@ -6746,6 +6803,8 @@ fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
             f.instruction(&Instruction::GlobalGet(G_ELLIPSIS));
         }
         Expr::LitStr(s) => push_interned_str(f, s, ctx),
+        // B2/F1: WTF-8 payload (see push_interned_bytes).
+        Expr::LitWtf8(b) => push_interned_bytes(f, b, ctx),
         Expr::Name(n) => emit_name_load(f, n.as_str(), ctx),
         Expr::BinOp(op, a, b, _) => {
             f.instruction(&Instruction::I32Const(binop_op(*op)));

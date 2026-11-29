@@ -578,10 +578,27 @@ pub fn repr(v: &Value) -> Result<String, PyException> {
 
 /// `str(v)`: identical to repr for builtins (S-01-40/41/44; str(container)
 /// == repr(container)), and str(str) is the string itself (S-01-42).
+///
+/// B2/F1: a lone-surrogate string has no `String` form — `as_str()` is the
+/// fence and panics. Consumers that must survive surrogates use
+/// [`to_wtf8`], which hands back the byte carrier.
 pub fn to_str(v: &Value) -> Result<String, PyException> {
     match v {
         Value::Str(s) => Ok(s.as_str().to_string()),
         other => repr(other),
+    }
+}
+
+/// `str(v)` as WTF-8 bytes (B2/F1 byte carrier).
+///
+/// Same text as [`to_str`], but a surrogate-carrying string passes through
+/// as its bytes instead of being forced into a `str`.
+pub fn to_wtf8(v: &Value) -> Result<crate::wtf8::Wtf8Bytes, PyException> {
+    match v {
+        Value::Str(s) => Ok(crate::wtf8::Wtf8Bytes::new(s.as_bytes().into())),
+        other => Ok(crate::wtf8::Wtf8Bytes::from(
+            repr(other)?.into_bytes(),
+        )),
     }
 }
 

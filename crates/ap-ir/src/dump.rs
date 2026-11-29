@@ -467,6 +467,7 @@ fn tree_expr(out: &mut String, e: &Expr, depth: usize) {
         | Expr::LitFloat(_)
         | Expr::LitComplex(..)
         | Expr::LitStr(_)
+        | Expr::LitWtf8(_)
         | Expr::LitBytes(_)
         | Expr::LitBool(_)
         | Expr::LitNone
@@ -960,6 +961,11 @@ fn dump_expr(out: &mut String, e: &Expr, _depth: usize) {
         }
         Expr::LitStr(s) => {
             let _ = write!(out, "{}", quote_str(s));
+        }
+        Expr::LitWtf8(b) => {
+            // B2/F1: bytes, never a `str` — rendered as a bytes-shaped
+            // literal so the dump stays unambiguous.
+            let _ = write!(out, "wtf8({})", quote_bytes(b));
         }
         Expr::LitBytes(b) => {
             let _ = write!(out, "{}", quote_bytes(b));

@@ -1148,6 +1148,12 @@ impl Lowerer {
                 self.emit_at_line(Instr::LoadConst(idx), self.cur_line);
                 Ok(())
             }
+            Expr::LitWtf8(b) => {
+                // B2/F1: WTF-8 bytes — never a `str`.
+                let idx = self.consts.intern(Const::Wtf8(b.clone()));
+                self.emit_at_line(Instr::LoadConst(idx), self.cur_line);
+                Ok(())
+            }
             Expr::LitBytes(b) => {
                 let idx = self.consts.intern(Const::Bytes(b.clone()));
                 self.emit_at_line(Instr::LoadConst(idx), self.cur_line);

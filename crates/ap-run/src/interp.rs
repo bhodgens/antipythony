@@ -3908,6 +3908,8 @@ pub(crate) fn eval_expr(
             Ok(crate::builtins_modules::make_complex_value(*r, *i))
         }
         Expr::LitStr(s) => Ok(Value::Str(PyString::new(s.clone()))),
+        // B2/F1: WTF-8 literal — materialized without ever forming a `str`.
+        Expr::LitWtf8(b) => Ok(Value::Str(PyString::from_wtf8(b.clone()))),
         Expr::LitBytes(b) => Ok(Value::Bytes(Gc::new(b.clone()))),
         Expr::LitBool(b) => Ok(Value::Bool(*b)),
         Expr::LitNone => Ok(Value::None),

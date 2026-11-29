@@ -183,7 +183,7 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Int(i) => !i.is_zero(),
             Value::Float(f) => *f != 0.0, // -0.0 == 0.0 is falsy (S-01-27)
-            Value::Str(s) => !s.as_str().is_empty(),
+            Value::Str(s) => !s.as_bytes().is_empty(),
             Value::Bytes(b) => !b.is_empty(),
             Value::List(l) => l.len() != 0,
             Value::Tuple(t) => !t.0.is_empty(),
@@ -228,6 +228,9 @@ enum StrRepr {
     Ascii(Box<str>),
     /// Contains non-ASCII: UTF-8 (Rust String).
     Unicode(Box<str>),
+    /// B2/F1: contains a lone surrogate. WTF-8 bytes — NEVER a `str`
+    /// (see `wtf8.rs`; a `str` cannot hold U+D800..U+DFFF).
+    Wtf8(Box<[u8]>),
 }
 
 impl PyString {
@@ -245,26 +248,78 @@ impl PyString {
         })
     }
 
+    /// B2/F1: build from WTF-8 bytes (surrogates allowed).
+    ///
+    /// Surrogate-free payloads are classified exactly like [`Self::new`]
+    /// (ASCII / UTF-8 arms), so every non-surrogate string keeps its
+    /// previous representation, hash, and fast paths byte-for-byte.
+    pub fn from_wtf8(b: impl Into<Box<[u8]>>) -> Gc<PyString> {
+        let b = b.into();
+        let repr = match std::str::from_utf8(&b) {
+            Ok(s) => {
+                if s.is_ascii() {
+                    StrRepr::Ascii(s.into())
+                } else {
+                    StrRepr::Unicode(s.into())
+                }
+            }
+            // Not valid UTF-8 => the payload carries a lone surrogate
+            // (the only way this crate mints such bytes).
+            Err(_) => StrRepr::Wtf8(b),
+        };
+        Gc::new(PyString {
+            repr,
+            cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
+            cached_hash: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+
+    /// The string's bytes (UTF-8, or WTF-8 when it carries a surrogate).
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.repr {
+            StrRepr::Ascii(s) | StrRepr::Unicode(s) => s.as_bytes(),
+            StrRepr::Wtf8(b) => b,
+        }
+    }
+
+    /// The string as `&str` — only defined for surrogate-free values.
+    ///
+    /// B2/F1 fence: a lone surrogate cannot be a `str` (U+D800..U+DFFF are
+    /// not scalar values), so this panics LOUDLY instead of handing out a
+    /// `str` over WTF-8 bytes. Callers that must handle surrogates use
+    /// [`Self::as_str_opt`] / [`Self::as_bytes`] / [`Self::code_points`].
     pub fn as_str(&self) -> &str {
         match &self.repr {
             StrRepr::Ascii(s) | StrRepr::Unicode(s) => s,
+            StrRepr::Wtf8(_) => panic!(
+                "B2/F1: PyString carries a lone surrogate (WTF-8); as_str() would \
+                 create an invalid `str`. Use as_str_opt()/as_bytes()/code_points()."
+            ),
+        }
+    }
+
+    /// B2/F1: `Some(&str)` iff this value is surrogate-free.
+    pub fn as_str_opt(&self) -> Option<&str> {
+        match &self.repr {
+            StrRepr::Ascii(s) | StrRepr::Unicode(s) => Some(s),
+            StrRepr::Wtf8(_) => None,
         }
     }
 
     /// V016: build from code points, allowing lone surrogates (WTF-8).
     /// `chr(0xd800)` and the parser shim's surrogate literals route here.
     pub fn from_code_points(cps: impl IntoIterator<Item = u32>) -> Gc<PyString> {
-        PyString::new(crate::wtf8::from_code_points(cps))
+        PyString::from_wtf8(crate::wtf8::from_code_points(cps).into_boxed())
     }
 
     /// V016: code points of the string (surrogates kept as D800..DFFF).
     pub fn code_points(&self) -> Vec<u32> {
-        crate::wtf8::code_points(self.as_str())
+        crate::wtf8::code_points(self.as_bytes())
     }
 
     /// V016: true if the string carries a lone surrogate.
     pub fn has_surrogates(&self) -> bool {
-        crate::wtf8::has_surrogates(self.as_str())
+        matches!(self.repr, StrRepr::Wtf8(_))
     }
 
     pub fn is_ascii(&self) -> bool {
@@ -289,7 +344,9 @@ impl PyString {
             StrRepr::Ascii(s) => s.len(),
             // V016: WTF-8 surrogate sequences are 3 bytes per code point;
             // chars() would miscount them. cp_len fast-paths valid UTF-8.
-            StrRepr::Unicode(s) => crate::wtf8::cp_len(s),
+            StrRepr::Unicode(s) => crate::wtf8::cp_len(s.as_bytes()),
+            // B2/F1: Wtf8 arm — code points, never bytes.
+            StrRepr::Wtf8(b) => crate::wtf8::cp_len(b),
         };
         self.cached_len
             .store(n, std::sync::atomic::Ordering::Relaxed);
@@ -326,19 +383,19 @@ impl PyString {
         if cached != 0 {
             return cached;
         }
-        let text = self.as_str();
+        let bytes = self.as_bytes();
         let mut h = if self.is_ascii() {
-            crate::hash::hash_bytes(text.as_bytes())
-        } else if crate::wtf8::has_surrogates(text) {
+            crate::hash::hash_bytes(bytes)
+        } else if self.has_surrogates() {
             // V016: hash the WTF-8 bytes. chr(0xd800) and "\ud800" produce
             // identical bytes, so equal-content-equal-hash holds (S-01-38
             // leaves the exact hash value UNSPECIFIED per implementation).
-            crate::hash::hash_bytes(text.as_bytes())
-        } else if text.chars().all(|c| (c as u32) <= 0xFF) {
-            let latin1: Vec<u8> = text.chars().map(|c| c as u8).collect();
+            crate::hash::hash_bytes(bytes)
+        } else if self.as_str().chars().all(|c| (c as u32) <= 0xFF) {
+            let latin1: Vec<u8> = self.as_str().chars().map(|c| c as u8).collect();
             crate::hash::hash_bytes(&latin1)
         } else {
-            crate::hash::hash_bytes(text.as_bytes())
+            crate::hash::hash_bytes(bytes)
         };
         if h == -1 {
             // CPython parity: -1 is the error/sentinel slot; map to -2.
@@ -366,14 +423,24 @@ impl Clone for PyString {
 
 impl std::fmt::Debug for PyString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PyString({:?})", self.as_str())
+        match self.as_str_opt() {
+            Some(s) => write!(f, "PyString({s:?})"),
+            // B2/F1: WTF-8 payload — render code points, never a `str`.
+            None => write!(
+                f,
+                "PyString(wtf8 {:?})",
+                crate::str_repr::str_repr(self.as_bytes())
+            ),
+        }
     }
 }
 
 impl PartialEq for PyString {
     /// Content equality only; caches are pure optimization (monty's rule).
+    /// B2/F1: byte equality — WTF-8 is injective per code point, so this is
+    /// exactly `str` equality for surrogate-free values.
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 impl Eq for PyString {}
@@ -876,7 +943,7 @@ impl Value {
             Value::Bool(false) => out.push_str("False"),
             Value::Int(i) => out.push_str(&i.to_string_raw()),
             Value::Float(f) => out.push_str(&crate::float_repr::py_float_repr(*f)),
-            Value::Str(s) => out.push_str(&crate::str_repr::str_repr(s.as_str())),
+            Value::Str(s) => out.push_str(&crate::str_repr::str_repr(s.as_bytes())),
             Value::Bytes(b) => out.push_str(&crate::str_repr::bytes_repr(b)),
             Value::List(l) => l.fmt_repr(out, active, addr_of(l)),
             Value::Tuple(t) => {

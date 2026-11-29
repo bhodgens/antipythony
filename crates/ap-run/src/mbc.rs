@@ -31,6 +31,7 @@ use crate::builtins_modules::{finish, i, marker, new_module, raise, s, str_arg, 
 use ap_obj::int::Gc;
 use ap_obj::object::{ObjKind, PyObject};
 use ap_obj::value::Value;
+use ap_obj::wtf8;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -501,9 +502,9 @@ fn hex_decode(hex: &str) -> Vec<u8> {
 }
 
 /// HZ decode: ~{ ... ~} switches between ASCII and GB2312 modes; ~~ -> ~.
-fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::Flow> {
+fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let handler = dec_handler_of(errors);
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut gb = false;
     let mut i = 0usize;
     let n = b.len();
@@ -519,7 +520,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
                         ))
                     }
                     DecHandler::Replace => {
-                        out.push('\u{fffd}');
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                         i += 1;
                     }
                     DecHandler::Ignore => i += 1,
@@ -542,7 +543,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
                     i += 2;
                 }
                 0x7E => {
-                    out.push('~');
+                    wtf8::push_cp(&mut out, ('~') as u32);
                     i += 2;
                 }
                 0x7C => {
@@ -563,7 +564,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
                             ))
                         }
                         DecHandler::Replace => {
-                            out.push('\u{fffd}');
+                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                             i += 2;
                         }
                         DecHandler::Ignore => i += 2,
@@ -592,7 +593,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
                         ))
                     }
                     DecHandler::Replace => {
-                        out.push('\u{fffd}');
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                         i += 1;
                     }
                     DecHandler::Ignore => i += 1,
@@ -611,7 +612,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
             let key = format!("{:02x}{:02x}", b[i] | 0x80, b[i + 1] | 0x80);
             match t.dec.get(key.as_str()) {
                 Some(&cp) => {
-                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
                     i += 2;
                 }
                 None => match handler {
@@ -625,7 +626,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
                         ))
                     }
                     DecHandler::Replace => {
-                        out.push('\u{fffd}');
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                         i += 2;
                     }
                     DecHandler::Ignore => i += 2,
@@ -642,11 +643,11 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::F
             }
         } else {
             // ASCII mode
-            out.push(b[i] as char);
+            wtf8::push_cp(&mut out, (b[i] as char) as u32);
             i += 1;
         }
     }
-    Ok(out)
+    Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
 
 /// HZ encode: ASCII stays; CJK -> ~{ gb2 ~}; literal ~ -> ~~.
@@ -705,10 +706,10 @@ fn hz_encode(t: &CodecTables, text: &str, _errors: &str) -> Result<Vec<u8>, crat
 
 /// ISO-2022 decode: ESC designations switch the G0 charset; payload bytes
 /// resolve through the ACTIVE charset's table (2 bytes for CJK sets).
-fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::Flow> {
+fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let spec = t.iso.expect("iso tables");
     let handler = dec_handler_of(errors);
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut cs: Cs = Cs::Ascii;
     let mut i = 0usize;
     let n = b.len();
@@ -745,7 +746,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                         break;
                     }
                     DecHandler::Replace => {
-                        out.push('\u{fffd}');
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                         i += 1;
                     }
                     DecHandler::Ignore => i += 1,
@@ -769,13 +770,13 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
         }
         match cs {
             Cs::Ascii => {
-                out.push(b[i] as char);
+                wtf8::push_cp(&mut out, (b[i] as char) as u32);
                 i += 1;
             }
             Cs::JisX0201Kana => {
                 // halfwidth kana: single bytes 0x21..0x5F -> U+FF61..
                 if (0x21..=0x5F).contains(&b[i]) {
-                    out.push(char::from_u32(0xFF61 + (b[i] as u32 - 0x21)).unwrap_or('\u{fffd}'));
+                    wtf8::push_cp(&mut out, (char::from_u32(0xFF61 + (b[i] as u32 - 0x21)).unwrap_or('\u{fffd}')) as u32);
                     i += 1;
                 } else {
                     match handler {
@@ -784,7 +785,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                             break;
                         }
                         DecHandler::Replace => {
-                            out.push('\u{fffd}');
+                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                             i += 1;
                         }
                         DecHandler::Ignore => i += 1,
@@ -803,7 +804,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                             break;
                         }
                         DecHandler::Replace => {
-                            out.push('\u{fffd}');
+                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                             i += 1;
                         }
                         DecHandler::Ignore => i += 1,
@@ -826,8 +827,8 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                     other => other,
                 };
                 if payload_cs == Cs::Ascii {
-                    out.push(b[i] as char);
-                    out.push(b[i + 1] as char);
+                    wtf8::push_cp(&mut out, (b[i] as char) as u32);
+                    wtf8::push_cp(&mut out, (b[i + 1] as char) as u32);
                     i += 2;
                     continue;
                 }
@@ -863,7 +864,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                 let _ = t;
                 match hit {
                     Some(cp) => {
-                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
                         i += 2;
                     }
                     None => match handler {
@@ -872,7 +873,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
                             break;
                         }
                         DecHandler::Replace => {
-                            out.push('\u{fffd}');
+                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                             i += 2;
                         }
                         DecHandler::Ignore => i += 2,
@@ -907,14 +908,14 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::
             ),
         ));
     }
-    Ok(out)
+    Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
 
 /// Plain (stateless) decode: longest-match over the byte-sequence table +
 /// gb18030 4-byte linear ranges.
-fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate::Flow> {
+fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let handler = dec_handler_of(errors);
-    let mut out = String::with_capacity(b.len());
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0usize;
     let n = b.len();
     let mut err: Option<(usize, usize, bool)> = None; // (start, end, incomplete?)
@@ -964,7 +965,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate
                 }
                 match cp {
                     Some(c) => {
-                        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                        wtf8::push_cp(&mut out, (char::from_u32(c).unwrap_or('\u{fffd}')) as u32);
                         i += 4;
                         matched = true;
                     }
@@ -976,7 +977,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate
                                 break;
                             }
                             DecHandler::Replace => {
-                                out.push('\u{fffd}');
+                                wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                                 i += 1;
                             }
                             DecHandler::Ignore => i += 1,
@@ -1002,7 +1003,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate
                     key.push_str(&format!("{:02x}", b[i + j]));
                 }
                 if let Some(&cp) = t.dec.get(key.as_str()) {
-                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
                     i += k;
                     matched = true;
                     break;
@@ -1018,7 +1019,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate
                     break;
                 }
                 DecHandler::Replace => {
-                    out.push('\u{fffd}');
+                    wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
                     i += 1;
                 }
                 DecHandler::Ignore => i += 1,
@@ -1043,7 +1044,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<String, crate
             ),
         ));
     }
-    Ok(out)
+    Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
 
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
@@ -1381,7 +1382,7 @@ pub fn encode(name: &str, text: &str, errors: &str) -> Result<Vec<u8>, crate::Fl
 }
 
 /// Full engine entry: decode `bytes` under codec `name`.
-pub fn decode(name: &str, b: &[u8], errors: &str) -> Result<String, crate::Flow> {
+pub fn decode(name: &str, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let t = tables_for(name)
         .ok_or_else(|| raise("LookupError", format!("unknown encoding: {}", name)))?;
     if t.hz {
@@ -1498,7 +1499,7 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                 Some(Value::Bytes(bb)) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            Ok(s(decode(&codec_name, &b, &errors)?))
+            Ok(crate::builtins_modules::s_wtf8(decode(&codec_name, &b, &errors)?))
         }
         "decode_bridge_prefix" => {
             // Decode the longest clean prefix; return (str, pending_bytes).
@@ -1519,7 +1520,7 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
             }
             let txt = decode(&codec_name, &b[..best], "strict").unwrap_or_default();
             let rest: Vec<u8> = b[best..].to_vec();
-            Ok(tuple(vec![s(txt), Value::Bytes(Gc::new(rest))]))
+            Ok(tuple(vec![crate::builtins_modules::s_wtf8(txt), Value::Bytes(Gc::new(rest))]))
         }
         _ => {
             let _ = errors;
@@ -1761,7 +1762,7 @@ pub fn call_mbc(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 }
             };
             let txt = decode(codec, &b, &errors)?;
-            Ok(tuple(vec![s(txt), i(b.len() as i64)]))
+            Ok(tuple(vec![crate::builtins_modules::s_wtf8(txt), i(b.len() as i64)]))
         }
     })();
     Some(r)
@@ -1829,7 +1830,7 @@ fn mbc_incremental_method(recv: &Value, method: &str, args: &[Value]) -> Option<
                 let acc = incr_take_bytes(recv);
                 let txt = decode(&codec_name, &acc, incr_errors(recv))?;
                 incr_reset(recv);
-                Ok(s(txt))
+                Ok(crate::builtins_modules::s_wtf8(txt))
             } else {
                 // Drain only a WHOLE-UNIT prefix: walk the table's unit
                 // boundaries (1-byte ASCII rows + multi-byte rows); a tail
@@ -1877,7 +1878,7 @@ fn mbc_incremental_method(recv: &Value, method: &str, args: &[Value]) -> Option<
                 if consumed > 0 {
                     let txt = decode(&codec_name, &acc[..consumed], incr_errors(recv))?;
                     incr_drop_bytes(recv, consumed);
-                    Ok(s(txt))
+                    Ok(crate::builtins_modules::s_wtf8(txt))
                 } else {
                     Ok(s(String::new()))
                 }
@@ -1898,7 +1899,7 @@ fn mbc_incremental_method(recv: &Value, method: &str, args: &[Value]) -> Option<
 /// Decode a maximal decodable PREFIX; returns (text, consumed_bytes) or None
 /// when nothing decodable yet. Strict errors on the prefix still raise.
 #[allow(dead_code)]
-fn decode_prefix(name: &str, b: &[u8], errors: &str) -> Option<(String, usize)> {
+fn decode_prefix(name: &str, b: &[u8], errors: &str) -> Option<(ap_obj::wtf8::Wtf8Bytes, usize)> {
     // find the longest prefix that decodes cleanly
     for end in (0..=b.len()).rev() {
         // try decoding b[..end] — prefer largest clean prefix; incomplete

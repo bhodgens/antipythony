@@ -104,6 +104,11 @@ pub(crate) fn s(x: impl Into<String>) -> Value {
     Value::Str(PyString::new(x.into()))
 }
 
+/// B2/F1: build a str value from WTF-8 bytes (may carry a lone surrogate).
+pub(crate) fn s_wtf8(b: impl Into<Vec<u8>>) -> Value {
+    Value::Str(PyString::from_wtf8(b.into()))
+}
+
 pub(crate) fn tuple(v: Vec<Value>) -> Value {
     Value::Tuple(Gc::new(Tuple(v)))
 }
@@ -1333,7 +1338,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 _ => Vec::new(),
             };
             match crate::mbc::mbc_utf7::utf_7_decode(&raw, "strict") {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)]))),
                 Err(flow) => Some(Err(flow)),
             }
         }
@@ -1359,7 +1364,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
         "utf_8_encode" => {
             // Native utf-8 encode (s037): strict = byte copy; surrogate
             // rejection mirrors CPython (V016).
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1402,10 +1407,10 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             if !final_flag {
                 match std::str::from_utf8(&raw) {
-                    Ok(sv) => return Some(Ok(crate::surr_codec::dec_tuple(sv.to_string(), raw.len()))),
+                    Ok(sv) => return Some(Ok(crate::surr_codec::dec_tuple(ap_obj::wtf8::Wtf8Bytes::from(sv.as_bytes().to_vec()), raw.len()))),
                     Err(e) if e.error_len().is_none() => {
                         let txt = String::from_utf8_lossy(&raw[..e.valid_up_to()]).to_string();
-                        return Some(Ok(crate::surr_codec::dec_tuple(txt, e.valid_up_to())));
+                        return Some(Ok(crate::surr_codec::dec_tuple(ap_obj::wtf8::Wtf8Bytes::from(txt.into_bytes()), e.valid_up_to())));
                     }
                     Err(_) => {}
                 }
@@ -1450,7 +1455,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             if raw.iter().all(|&x| x < 0x80) {
                 let txt: String = raw.iter().map(|&x| x as char).collect();
-                return Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)])));
+                return Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)])));
             }
             let pos = raw.iter().take_while(|&&x| x < 0x80).count();
             Some(Err(raise(
@@ -1499,7 +1504,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 _ => Vec::new(),
             };
             let txt: String = raw.iter().map(|&x| x as char).collect();
-            Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)])))
+            Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)])))
         }
         "utf_16_encode" => {
             // codecs.utf_16_* (encodings/utf_16.py wrapper): native BE-BOM form.
@@ -1509,7 +1514,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             call_codecs("decode_utf16", args, _kwargs)
         }
         "utf_16_le_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1545,7 +1550,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             }
         }
         "utf_16_be_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1604,7 +1609,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf16(body, "utf-16-ex", &errors, le) {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64), i(bom)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
                 Err(f) => Some(Err(f)),
             }
         }
@@ -1616,7 +1621,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             call_codecs("decode_utf32", args, _kwargs)
         }
         "utf_32_le_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1651,7 +1656,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             }
         }
         "utf_32_be_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1707,12 +1712,12 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf32(body, "utf-32-ex", &errors, le) {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64), i(bom)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
                 Err(f) => Some(Err(f)),
             }
         }
         "encode_utf16" | "encode_utf32" => {
-            let v = match str_arg(match required(args, "encode") { Ok(v) => v, Err(e) => return Some(Err(e)) }, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") { Ok(v) => v, Err(e) => return Some(Err(e)) }, "encode") {
                 Ok(x) => x, Err(e) => return Some(Err(e)),
             };
             let errors = match args.get(1) {
@@ -6513,6 +6518,17 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
     match r {
         Err(Flow::Next) => None,
         other => Some(other),
+    }
+}
+
+/// B2/F1: the BYTES of a str argument (codec arms).
+///
+/// Same acceptance as [`str_arg`], but a lone-surrogate payload passes
+/// through as WTF-8 bytes instead of panicking in `as_str()`.
+pub(crate) fn str_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
+    match v {
+        Value::Str(x) => Ok(x.as_bytes().to_vec()),
+        _ => Ok(str_arg(v, fname)?.into_bytes()),
     }
 }
 

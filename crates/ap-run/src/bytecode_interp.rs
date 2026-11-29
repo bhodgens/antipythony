@@ -2614,6 +2614,9 @@ fn const_value(code: &CodeObject, idx: u32) -> Result<Value, Flow> {
         },
         Const::Float(f) => Ok(Value::Float(*f)),
         Const::Str(s) => Ok(Value::Str(PyString::new(s.clone()))),
+        // B2/F1: WTF-8 bytes — the only literal path that may hold a lone
+        // surrogate.
+        Const::Wtf8(b) => Ok(Value::Str(PyString::from_wtf8(b.clone()))),
         Const::Bytes(b) => Ok(Value::Bytes(Gc::new(b.clone()))),
     }
 }
