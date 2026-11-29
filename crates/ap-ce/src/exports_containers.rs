@@ -60,19 +60,20 @@ fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
-    unsafe {
-        let p = (&*h).payload.borrow();
-        match p.as_ref() {
-            Some(CePayload::List(items)) => {
-                let vals: Vec<Value> = items
-                    .iter()
-                    .filter_map(|hh| crate::value_conv::to_value(*hh))
-                    .collect();
-                Some(PyList::from_vec(vals))
-            }
+    // G5: clone the item-handle vec under a SHORT read guard and convert
+    // AFTER it drops — the conversions must not run under this handle's
+    // payload lock (a writer queueing behind them would stall the thread).
+    let items = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::List(items)) => Some(items.clone()),
             _ => None,
         }
-    }
+    }?;
+    let vals: Vec<Value> = items
+        .iter()
+        .filter_map(|hh| crate::value_conv::to_value(*hh))
+        .collect();
+    Some(PyList::from_vec(vals))
 }
 
 fn tuple_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
@@ -1248,10 +1249,20 @@ pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> Py
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
-        std::slice::from_raw_parts(args, n as usize)
-            .iter()
-            .map(|p| *p as CeHandle)
-            .collect()
+        // G4 (bughunt 2026-11-28): n is extension-controlled. Reserve the
+        // destination FALLIBLY before forming a slice over the caller's argv —
+        // an impossible n must be MemoryError, not the from_raw_parts UB abort
+        // (rc 134) the unchecked slice produced, and not an over-read.
+        let mut v: Vec<CeHandle> = Vec::new();
+        if v.try_reserve_exact(n as usize).is_err() {
+            err_set("MemoryError", "");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the varargs shim guarantees args points at n live handle
+        // slots for the duration of the call, and n > 0 here.
+        let argv = std::slice::from_raw_parts(args, n as usize);
+        v.extend(argv.iter().map(|p| *p as CeHandle));
+        v
     };
     new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
 }

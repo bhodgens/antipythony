@@ -223,6 +223,10 @@ fn newexc_fn() -> Option<NewExcFn> {
 pub fn frame_rows() -> Option<Vec<FrameRow>> {
     let f = frame_query_fn()?;
     const CAP: usize = 256;
+    // G8 (bughunt 2026-11-28): WARNING to the callee — this is spare capacity,
+    // i.e. UNINITIALISED FrameRow slots (len 0). The query MUST move rows in
+    // with std::ptr::write (ap-run's runtime_frame_query does); a plain
+    // assignment would drop the garbage slot and free an unallocated pointer.
     let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
     let mut buf = FrameBuf {
         rows: storage.as_mut_ptr(),
@@ -451,17 +455,31 @@ pub unsafe extern "C" fn PyErr_Restore(exc: PyObjPtr, val: PyObjPtr, tb: PyObjPt
         return;
     }
     let o = &*v;
-    match o.payload.borrow().as_ref() {
-        Some(CePayload::Opaque(v)) => {
+    // G5: the payload is read under a SHORT guard and the decision carried
+    // out of it — the fallback arm calls `to_value(v)` on this SAME handle,
+    // which would re-enter the payload lock (read-under-read on one thread
+    // is a hazard the moment a writer queues on the handle).
+    enum Decide {
+        Instance(ap_obj::int::Gc<ap_obj::object::PyObject>),
+        Text(String),
+        Other,
+    }
+    let decided = match o.payload.borrow().as_ref() {
+        Some(CePayload::Opaque(v)) => Decide::Instance(v.clone()),
+        Some(CePayload::Str(s)) => Decide::Text(s.clone()),
+        _ => Decide::Other,
+    };
+    match decided {
+        Decide::Instance(obj) => {
             // Exception instance round-trip: rich state carries it.
-            errtb_set_instance(&Value::Obj(v.clone()));
+            errtb_set_instance(&Value::Obj(obj));
             // errtb_set_instance derived class/str from the instance; but
             // the EXC slot's class is authoritative when it names a builtin
             // token (the instance arm of CPython's Restore keeps type(exc)).
             errtb_patch_class(&class);
         }
-        Some(CePayload::Str(s)) => errtb_set(&class, s.clone()),
-        _ => {
+        Decide::Text(s) => errtb_set(&class, s),
+        Decide::Other => {
             let text = crate::value_conv::to_value(v)
                 .map(|vv| ap_obj::ops::to_str(&vv).unwrap_or_default())
                 .unwrap_or_default();
@@ -551,14 +569,24 @@ pub unsafe extern "C" fn PyErr_SetObject(exc: PyObjPtr, value: PyObjPtr) {
     }
     let v = value as CeHandle;
     let o = &*v;
-    match o.payload.borrow().as_ref() {
+    // G5: decision out of a SHORT read guard; `to_value(v)` in the fallback
+    // re-enters this handle's payload lock.
+    enum Decide {
+        Instance(ap_obj::int::Gc<ap_obj::object::PyObject>),
+        Text(String),
+        Other,
+    }
+    let decided = match o.payload.borrow().as_ref() {
         // Exception instance (or any runtime object): carry it faithfully.
-        Some(CePayload::Opaque(v)) => errtb_set_instance(&Value::Obj(v.clone())),
-        Some(CePayload::Str(s)) => errtb_set(&class, s.clone()),
-        Some(CePayload::Int(i)) => {
-            errtb_set(&class, i.to_string_raw());
-        }
-        _ => {
+        Some(CePayload::Opaque(v)) => Decide::Instance(v.clone()),
+        Some(CePayload::Str(s)) => Decide::Text(s.clone()),
+        Some(CePayload::Int(i)) => Decide::Text(i.to_string_raw()),
+        _ => Decide::Other,
+    };
+    match decided {
+        Decide::Instance(obj) => errtb_set_instance(&Value::Obj(obj)),
+        Decide::Text(t) => errtb_set(&class, t),
+        Decide::Other => {
             let text = crate::value_conv::to_value(v)
                 .map(|vv| ap_obj::ops::to_str(&vv).unwrap_or_default())
                 .unwrap_or_default();
@@ -598,9 +626,14 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
     }
     let v = exc as CeHandle;
     let o = &*v;
-    match o.payload.borrow().as_ref() {
-        Some(CePayload::Opaque(v)) => errtb_set_instance(&Value::Obj(v.clone())),
-        _ => {
+    // G5: decision out of a SHORT read guard (see PyErr_SetObject).
+    let instance = match o.payload.borrow().as_ref() {
+        Some(CePayload::Opaque(v)) => Some(v.clone()),
+        _ => None,
+    };
+    match instance {
+        Some(obj) => errtb_set_instance(&Value::Obj(obj)),
+        None => {
             // Non-Opaque handles (Str value etc.) degrade to a class+text
             // raise under the runtime's generic Exception — recorded as a
             // finding (SetRaisedException contracts an instance).
@@ -697,6 +730,17 @@ unsafe fn new_exception_impl(name: *const c_char, base: PyObjPtr, doc: *const c_
                 return std::ptr::null_mut();
             }
             match crate::value_map::take_runtime_value(key) {
+                // G6 (bughunt 2026-11-28): hand the class back as a FAITHFUL
+                // Opaque handle. `from_value` reverse-resolves a UserClass by
+                // NAME through slots::spec_index_for_class_name, so a dynamic
+                // class whose bare name collided with a PyType_FromSpec type
+                // came back as THAT type — a class with is_exception=false,
+                // which made `except <returned class>` raise "catching classes
+                // that do not inherit from BaseException is not allowed"
+                // (shape A). The handle now carries the exception class itself.
+                Some(ap_obj::value::Value::Obj(o)) => {
+                    crate::state::new_handle(CeKind::Opaque, CePayload::Opaque(o)) as PyObjPtr
+                }
                 Some(v) => crate::state::from_value(&v) as PyObjPtr,
                 None => {
                     errtb_set("SystemError", "PyErr_NewException: class value lost");

@@ -39,9 +39,14 @@ pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
         0
     } else {
         // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
-        // CeObject the ce layer never frees; this is a plain isize read of the
-        // emulated refcount field.
-        unsafe { (*(o as CeHandle)).ob_refcnt }
+        // CeObject the ce layer never frees; this is a plain atomic read of the
+        // emulated refcount field (G5: atomic, so shared-handle traffic is
+        // race-free).
+        unsafe {
+            (*(o as CeHandle))
+                .ob_refcnt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
@@ -180,6 +185,14 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL must be a Python exception, not a deref abort.
+    // CPython 3.14 dereferences PyFloat_AsDouble(NULL) and dies; we answer the
+    // API's own error return (-1.0) with the error state set. Recorded
+    // divergence (tests/ce-s1/expected/g11_nullargs_*.txt).
+    if h.is_null() {
+        err_set("SystemError", "PyFloat_AsDouble: NULL argument");
+        return -1.0;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -228,8 +241,32 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize)
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
         return std::ptr::null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
-    let owned = String::from_utf8_lossy(bytes).into_owned();
+    // G4 (bughunt 2026-11-28): the LENGTH is extension-controlled. CPython
+    // 3.14.7 raises SystemError for a negative size and MemoryError for a size
+    // the allocator cannot serve. The old code cast n straight to usize, so
+    // n = -1 became a ~2^64-byte slice (the from_raw_parts UB check aborted
+    // the process, rc 134) and a huge n died inside the allocator. Reject the
+    // negative half with CPython's own message, then reserve FALLIBLY before
+    // touching the caller's buffer: an impossible size is an exception, never
+    // an abort.
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Negative size passed to PyUnicode_FromStringAndSize",
+        );
+        return std::ptr::null_mut();
+    }
+    let n = n as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    if bytes.try_reserve_exact(n).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: PyUnicode_FromStringAndSize's contract is that s points at n
+    // readable bytes for the duration of the call; n is non-negative and the
+    // destination allocation has already succeeded.
+    bytes.extend_from_slice(std::slice::from_raw_parts(s as *const u8, n));
+    let owned = String::from_utf8_lossy(&bytes).into_owned();
     new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
 }
 
@@ -242,6 +279,12 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     size_out: *mut isize,
 ) -> *const c_char {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL argument -> SystemError + NULL return, not the
+    // deref abort CPython 3.14 takes (recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyUnicode_AsUTF8AndSize: NULL argument");
+        return std::ptr::null();
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -316,15 +359,35 @@ pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
-    new_handle(
-        CeKind::Tuple,
-        CePayload::Tuple(Vec::with_capacity(n.max(0) as usize)),
-    ) as PyObjPtr
+    // G4 (bughunt 2026-11-28): extension-controlled length. CPython 3.14.7:
+    // negative -> SystemError (Objects/tupleobject.c:40), unreservable ->
+    // MemoryError. The old `n.max(0)` clamped the negative half to an empty
+    // tuple with NO error set, and with_capacity(huge) panicked
+    // ("capacity overflow", rc 134).
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Objects/tupleobject.c:40: bad argument to internal function",
+        );
+        return std::ptr::null_mut();
+    }
+    let mut items: Vec<CeHandle> = Vec::new();
+    if items.try_reserve_exact(n as usize).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL -> SystemError + -1 (CPython aborts; recorded
+    // divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyTuple_Size: NULL argument");
+        return -1;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -386,10 +449,29 @@ pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
-    new_handle(
-        CeKind::List,
-        CePayload::List(vec![py_none(); n.max(0) as usize]),
-    ) as PyObjPtr
+    // G4 (bughunt 2026-11-28): extension-controlled length. CPython 3.14.7:
+    // negative -> SystemError (Objects/listobject.c:238), unreservable ->
+    // MemoryError. The old `n.max(0)` clamp returned an empty list with no
+    // error for the negative half, and `vec![py_none(); huge]` aborted with
+    // "capacity overflow" (rc 134) for the huge half.
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Objects/listobject.c:238: bad argument to internal function",
+        );
+        return std::ptr::null_mut();
+    }
+    let n = n as usize;
+    let mut items: Vec<CeHandle> = Vec::new();
+    if items.try_reserve_exact(n).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    // Capacity is already reserved, so resize cannot reallocate (and cannot
+    // panic on the OOM path); every slot is a real None handle like CPython's
+    // PyList_New, which fills the array with NULL and lets the caller overwrite.
+    items.resize(n, py_none());
+    new_handle(CeKind::List, CePayload::List(items)) as PyObjPtr
 }
 
 #[no_mangle]
@@ -423,6 +505,16 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
     }
     let key = std::ffi::CStr::from_ptr(k).to_string_lossy().into_owned();
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL dict -> SystemError + -1 instead of the deref
+    // abort (CPython 3.14 aborts; recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyDict_SetItemString: NULL argument");
+        return -1;
+    }
+    // G5: convert the value BEFORE taking the write guard. `d[k] = d` is
+    // legal C, and to_value on the SAME handle would need this lock's read
+    // side — write-then-read on one thread blocks forever.
+    let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // SAFETY: k was null-checked and is NUL-terminated (PyDict_SetItemString
     // contract), so from_ptr is in-bounds; h is a live minted handle, the
     // deref valid, the borrow_mut short (worker-serialization protocol).
@@ -430,7 +522,7 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         if let Some(CePayload::Dict(d)) = &mut *(&*h).payload.borrow_mut() {
             let _ = d.set(
                 ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
-                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+                val,
             );
             0
         } else {
@@ -481,12 +573,24 @@ pub unsafe extern "C" fn PyModule_AddObject(
     v: PyObjPtr,
 ) -> c_int {
     if name.is_null() {
+        // G11 (2026-11-28): a failure return must carry the exception; a bare
+        // -1 leaves the caller with "error without exception".
+        err_set("SystemError", "PyModule_AddObject: NULL name");
         return -1;
     }
     let key = std::ffi::CStr::from_ptr(name)
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
+    // G11 (2026-11-28): NULL module -> SystemError + -1 (CPython aborts;
+    // recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyModule_AddObject: NULL argument");
+        return -1;
+    }
+    // G5: hoist the value conversion out of the write guard (same-handle
+    // self-add would re-enter the payload lock's read side).
+    let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -494,7 +598,7 @@ pub unsafe extern "C" fn PyModule_AddObject(
         if let Some(CePayload::Module { ns, .. }) = &mut *(&*h).payload.borrow_mut() {
             let _ = ns.set(
                 ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
-                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+                val,
             );
             0
         } else {

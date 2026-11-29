@@ -1,0 +1,12 @@
+uni_neg -> SystemError: Negative size passed to PyUnicode_FromStringAndSize
+uni_huge -> MemoryError: 
+tuple_neg -> SystemError: Objects/tupleobject.c:40: bad argument to internal function
+tuple_huge -> MemoryError: 
+list_neg -> SystemError: Objects/listobject.c:238: bad argument to internal function
+list_huge -> MemoryError: 
+pack_neg -> SystemError: Objects/tupleobject.c:207: bad argument to internal function
+pack_huge -> MemoryError: 
+lw_neg -> ValueError: ndigits must be positive
+lw_huge -> OverflowError: too many digits in integer
+bytes_neg -> SystemError: Negative size passed to PyBytes_FromStringAndSize
+G4 SURVIVED

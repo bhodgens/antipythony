@@ -1,0 +1,6 @@
+A noarg hi
+B onearg ('add', 5)
+C offset ('add', 7)
+D stateful 3 calls 3
+E ce-instance 9
+F AttributeError raised

@@ -16,7 +16,7 @@
 use crate::exc_hier::ExceptionValue;
 use crate::Flow;
 use ap_ce::ffi_types::PyObjPtr;
-use ap_ce::state::{ce_newref, err_is_set, err_take, from_value, CeHandle, CeKind, CePayload};
+use ap_ce::state::{ce_newref, err_take, from_value, CeHandle, CeKind, CePayload};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
@@ -41,13 +41,17 @@ unsafe extern "C" fn runtime_pycall(
         ap_ce::state::err_set("SystemError", "PyObject_Call: bad callable handle");
         return std::ptr::null_mut();
     };
-    let arg_vals: Vec<Value> = match (&*(args as CeHandle)).payload.borrow().as_ref() {
-        Some(CePayload::Tuple(items)) => items
-            .iter()
-            .filter_map(|h| ap_ce::value_conv::to_value(*h))
-            .collect(),
+    // G5: clone the arg-handle vec under a SHORT payload read guard, then
+    // convert outside it (the conversions must not run under this handle's
+    // payload lock).
+    let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref() {
+        Some(CePayload::Tuple(items)) => items.clone(),
         _ => Vec::new(),
     };
+    let arg_vals: Vec<Value> = arg_handles
+        .iter()
+        .filter_map(|h| ap_ce::value_conv::to_value(*h))
+        .collect();
     // kwargs dict-or-NULL (CPython PyObject_Call shape).
     let kw_pairs: Vec<(String, Value)> = if kwds.is_null() {
         Vec::new()
@@ -124,6 +128,15 @@ pub extern "C" fn apx_ensure_ce_seams() {
 /// struct (spec tp_basicsize) + register the runtime Value so C handles
 /// minted for this instance resolve back faithfully.
 fn alloc_ce_instance(spec_index: usize) -> Result<Value, Flow> {
+    alloc_ce_instance_with_key(spec_index, None)
+}
+
+/// G10 (bughunt 2026-11-28): `adopt_key` is a payload key a CeInstance handle
+/// already owns (PyType_GenericAlloc allocated its block under a counter key
+/// before any runtime object existed). We mint the runtime instance and MOVE
+/// that block to the instance's ADDRESS key, so the handle, ApxInstancePayload
+/// and the G12 teardown path all agree on one key.
+fn alloc_ce_instance_with_key(spec_index: usize, adopt_key: Option<usize>) -> Result<Value, Flow> {
     let snap = ap_ce::slots::record_clone(spec_index)
         .ok_or_else(|| raise("SystemError", "spec lost its record"))?;
     let t = ap_ce::slots::type_ref_for_spec(spec_index)
@@ -131,31 +144,20 @@ fn alloc_ce_instance(spec_index: usize) -> Result<Value, Flow> {
     // Runtime-side instance FIRST (its Arc address is the payload key —
     // stable for the object's lifetime; Gc<T> = Arc).
     let inst = crate::classes::alloc_instance(&t);
-    let key = if snap.basicsize > 0 {
-        let v = Value::Obj(match &inst {
-            Value::Obj(o) => o.clone(),
-            _ => unreachable!("alloc_instance returns Value::Obj"),
-        });
-        let key = ap_obj::Gc::as_ptr(match &v {
-            Value::Obj(o) => o,
-            _ => unreachable!(),
-        }) as *const std::ffi::c_void as usize;
+    let key = match &inst {
+        Value::Obj(o) => ap_obj::Gc::as_ptr(o) as *const std::ffi::c_void as usize,
+        _ => unreachable!("alloc_instance returns Value::Obj"),
+    };
+    let adopted = adopt_key
+        .map(|k| ap_ce::payloads::payload_rekey(k, key))
+        .unwrap_or(false);
+    if !adopted && snap.basicsize > 0 {
         let block = ap_ce::payloads::payload_alloc(key, spec_index, snap.basicsize);
         if block.is_null() {
             return Err(raise("SystemError", "tp_basicsize payload alloc failed"));
         }
-        ap_ce::value_map::set_runtime_value(key, v);
-        key
-    } else {
-        let v = inst.clone();
-        let key = match &v {
-            Value::Obj(o) => ap_obj::Gc::as_ptr(o) as *const std::ffi::c_void as usize,
-            _ => unreachable!(),
-        };
-        ap_ce::value_map::set_runtime_value(key, v);
-        key
-    };
-    let _ = key; // key ride documented; handle carries it below
+    }
+    ap_ce::value_map::set_runtime_value(key, inst.clone());
     Ok(inst)
 }
 
@@ -201,18 +203,42 @@ fn args_to_handle(args: &[Value]) -> CeHandle {
     t
 }
 
-/// Handle -> Result<Value, Flow>: NULL => take the error state => raise.
-fn handle_to_result(h: *mut ap_ce::state::CeObject) -> Result<Value, Flow> {
+/// `SystemError: <label> returned a result with an exception set`, with the
+/// C function's own error chained as `__cause__` — CPython's
+/// `_Py_CheckFunctionResult` shape.
+fn result_with_error(label: &str, class: &str, msg: String) -> Flow {
+    let mut ev = ExceptionValue::msg(
+        "SystemError",
+        format!("{label} returned a result with an exception set"),
+    );
+    ev.cause = Some(Box::new(ExceptionValue::msg(class, msg)));
+    Flow::Raise(ev)
+}
+
+/// Handle -> Result<Value, Flow>: the CPython call-boundary contract
+/// (`_Py_CheckFunctionResult`).
+///
+/// G7 (bughunt 2026-11-28): the error indicator is consulted FIRST, before
+/// the returned value is even looked at. An exception set on return means
+/// the value is NOT meaningful (CPython ignores it), so the boundary raises
+/// `SystemError: <label> returned a result with an exception set` and
+/// CONSUMES the indicator. The old code read-and-discarded it
+/// (`let _ = err_is_set();`), returned the value, and left a stale flag that
+/// the next unrelated C call observed (probe p3/run3c: `after stale: miss ->
+/// RAISED SystemError lookup failed`).
+fn handle_to_result(h: *mut ap_ce::state::CeObject, label: &str) -> Result<Value, Flow> {
     if h.is_null() {
         if let Some((class, msg)) = err_take() {
             return Err(raise(&class, msg));
         }
         return Err(raise(
             "SystemError",
-            "C extension returned NULL without an error",
+            format!("{label} returned NULL without setting an exception"),
         ));
     }
-    let _ = err_is_set(); // read to keep the fn total
+    if let Some((class, msg)) = err_take() {
+        return Err(result_with_error(label, &class, msg));
+    }
     Ok(ap_ce::value_conv::to_value(h).unwrap_or(Value::None))
 }
 
@@ -281,6 +307,26 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             }
             _ => return Err(raise("SystemError", format!("unknown ce slot '{entry}'"))),
         };
+        // G7: the CPython-visible label for this callable, so the
+        // call-boundary SystemError reads like CPython's
+        // "<built-in function NAME> returned ...".
+        let label = match entry.as_str() {
+            "__new__" => "<built-in function __new__>".to_string(),
+            "__init__" => "<built-in function __init__>".to_string(),
+            e if e.starts_with('m') => e[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|mi| snap.methods.get(mi))
+                .map(|(n, _, _)| format!("<built-in function {n}>"))
+                .unwrap_or_else(|| format!("<built-in function spec{spec_index}>")),
+            e if e.starts_with('g') => e[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|gi| snap.getsets.get(gi))
+                .map(|(n, _, _)| format!("<built-in function {n}>"))
+                .unwrap_or_else(|| format!("<built-in function spec{spec_index}>")),
+            _ => format!("<built-in function spec{spec_index}>"),
+        };
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[ap-ce] marker {full} entry={entry} nargs={}", args.len());
         }
@@ -318,18 +364,95 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             }
             return Err(raise(
                 "SystemError",
-                "C function returned NULL without setting an error",
+                format!("{label} returned NULL without setting an exception"),
             ));
+        }
+        // G7: an exception set on a NON-NULL return makes the value
+        // meaningless (CPython `_Py_CheckFunctionResult`); consume the
+        // indicator HERE so it cannot go stale into the next C call — this
+        // also covers the tp_new route below, which ignores `r`.
+        if let Some((class, msg)) = err_take() {
+            return Err(result_with_error(&label, &class, msg));
         }
         let _ = ce_newref(r as CeHandle);
         if is_new {
-            // S1 (leaf 10.04): the C fn VALIDATES the ctor args; the runtime
-            // allocates the instance AND its tp_basicsize C payload block,
-            // keyed so every later C handle for this object round-trips
-            // faithfully (payload + identity, not a repr pin).
+            // G10 (bughunt 2026-11-28): HONOR tp_new's return value, like
+            // CPython's type_call:
+            //   * Py_None            -> the call answers None and tp_init is
+            //                           SKIPPED (None is not an instance of the
+            //                           type), so a factory tp_new stops being
+            //                           wrapped in a fresh instance;
+            //   * an instance of the type (PyType_GenericAlloc, a cached
+            //     singleton, ...) -> THAT object is the result: identity is
+            //     preserved and tp_init still runs on it each call;
+            //   * anything else (the `return cls` validate-and-hand-back shape
+            //     every existing ap-ce probe uses) -> allocate the instance as
+            //     before.
+            // The old code newref'd r and dropped it, always minting.
+            let h = r as CeHandle;
+            // SAFETY: r is non-null (checked above) and is a live ce handle for
+            // the duration of the marker call; reading ob_type is a plain field
+            // read. [unsafe-ok: G10 reads the returned handle's kind/payload]
+            let kind = unsafe { (*h).ob_type };
+            if kind == ap_ce::state::CeKind::None {
+                return Ok(Value::None);
+            }
+            if kind == ap_ce::state::CeKind::Instance {
+                // SAFETY: same live-handle precondition; the guard is dropped
+                // before any bridge call below. [unsafe-ok: G10 handle payload read]
+                let adopted = unsafe {
+                    let g = (&*h).payload.borrow();
+                    match g.as_ref() {
+                        Some(CePayload::CeInstance {
+                            class_spec,
+                            payload_key,
+                        }) => Some((*class_spec, *payload_key)),
+                        _ => None,
+                    }
+                };
+                if let Some((class_spec, key)) = adopted {
+                    if let Some(v) = ap_ce::value_map::get_runtime_value(key) {
+                        // Cached instance: the SAME object every call (CPython),
+                        // and tp_init runs again on it (classes.rs does that
+                        // from the isinstance check on our answer).
+                        return Ok(v);
+                    }
+                    // First sight of this handle: adopt it. The C block already
+                    // exists under the handle's key (PyType_GenericAlloc
+                    // allocated it); mint the runtime instance and park it under
+                    // the instance's ADDRESS, then re-key the block so
+                    // ApxInstancePayload and the G12 teardown path (both
+                    // address-keyed) keep working.
+                    let spec_for_alloc = if ap_ce::slots::type_ref_for_spec(class_spec).is_some() {
+                        class_spec
+                    } else {
+                        spec_index
+                    };
+                    let inst = alloc_ce_instance_with_key(spec_for_alloc, Some(key))?;
+                    // The block moved to the instance's address: keep the C
+                    // handle pointing at it (ApxInstancePayload reads
+                    // payload_key from the handle).
+                    if let Value::Obj(o) = &inst {
+                        let addr = ap_obj::Gc::as_ptr(o) as *const std::ffi::c_void as usize;
+                        if addr != key {
+                            // SAFETY: h is the live handle whose block was just
+                            // adopted; the borrow is short and no other guard is
+                            // live here. [unsafe-ok: G10 rewrites the handle's payload key]
+                            unsafe {
+                                let mut g = (&*h).payload.borrow_mut();
+                                if let Some(CePayload::CeInstance { payload_key, .. }) = g.as_mut()
+                                {
+                                    *payload_key = addr;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(inst);
+                }
+            }
             return alloc_ce_instance(spec_index);
         }
-        handle_to_result(r as CeHandle)
+        handle_to_result(r as CeHandle, &label)
     })())
 }
 
@@ -400,17 +523,37 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
         // METH_FASTCALL-shaped (self, args) handle ABI; both handle args were just minted
         // by from_value/args_to_handle and outlive the call; the NULL return is handled.
         let r = unsafe { (f)(self_h as PyObjPtr, args_h as PyObjPtr) };
+        let label = format!(
+            "<built-in function {}>",
+            fname.rsplit('.').next().unwrap_or(fname)
+        );
         if r.is_null() {
             if let Some((class, msg)) = err_take() {
                 return Err(raise(&class, msg));
             }
             return Err(raise(
                 "SystemError",
-                "C function returned NULL without setting an error",
+                format!("{label} returned NULL without setting an exception"),
             ));
         }
-        handle_to_result(r as CeHandle)
+        handle_to_result(r as CeHandle, &label)
     })())
+}
+
+/// G7: the import seam's call-boundary rule (CPython
+/// `_PyImport_LoadDynamicModuleWithSpec`). A PyInit that hands back a module
+/// object with the exception indicator still set is
+/// `SystemError: initialization of <mod> raised unreported exception`, and
+/// the indicator is CONSUMED — leaving it set let the next unrelated C call
+/// observe a stale error (probe g7_init_stale).
+fn take_init_error(name: &str) -> Option<Flow> {
+    let (class, msg) = err_take()?;
+    let mut ev = ExceptionValue::msg(
+        "SystemError",
+        format!("initialization of {name} raised unreported exception"),
+    );
+    ev.cause = Some(Box::new(ExceptionValue::msg(&class, msg)));
+    Some(Flow::Raise(ev))
 }
 
 /// Route 3: the import seam. Returns the module Value for a registered
@@ -430,6 +573,11 @@ pub fn native_ce_module(
         // binary exports them via -export_dynamic — the source-shim model).
         if !ensure_loaded(name) {
             return None;
+        }
+        // G7: the dlopen route calls PyInit directly, so the import-seam
+        // error check lands here.
+        if let Some(flow) = take_init_error(name) {
+            return Some(Err(flow));
         }
     }
     if ap_ce::api::module_registered(name) {
@@ -455,6 +603,11 @@ pub fn native_ce_module(
             "ImportError",
             format!("extension module '{name}' init failed"),
         )));
+    }
+    // G7: the same import-seam rule when the init ran through the
+    // registered-init shim instead of the dlopen fast path.
+    if let Some(flow) = take_init_error(name) {
+        return Some(Err(flow));
     }
     let _ = h;
     match ap_ce::api::module_ns(name) {
@@ -692,7 +845,19 @@ unsafe extern "C" fn runtime_frame_query(
     let out = &mut *buf;
     let n = rows.len().min(out.cap);
     for (i, r) in rows.into_iter().take(n).enumerate() {
-        *out.rows.add(i) = r;
+        // G8 (bughunt 2026-11-28): the caller's buffer is Vec::with_capacity(N)
+        // spare capacity — UNINITIALISED (String, String, i64, i64) slots. The
+        // old `*out.rows.add(i) = r` was an ASSIGNMENT, so each store dropped
+        // the garbage slot it overwrote and called free() on an unallocated
+        // pointer ("malloc: pointer being freed was not allocated", rc 134).
+        // ptr::write moves the row in without dropping what was there; the
+        // caller then publishes the rows with set_len.
+        //
+        // SAFETY: columns [0, n) of out.rows are in-bounds spare capacity per
+        // the FrameBuf contract (cap elements, len 0) and were never
+        // initialised, so overwriting them without a drop is the correct move.
+        // [unsafe-ok: writing into the caller's uninitialised Vec spare capacity]
+        unsafe { std::ptr::write(out.rows.add(i), r) };
     }
     out.len = n;
     0
@@ -858,6 +1023,18 @@ unsafe extern "C" fn runtime_new_exception(
             // the MRO — the bare name-Type fallback broke custom_sub).
             interp
                 .user_class_values
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(bare.clone(), class_v.clone());
+            // G6 (bughunt 2026-11-28): ALSO register in the exception table the
+            // `except`/isinstance predicate actually reads (classes::exc_class).
+            // Without it a dynamic class was catchable only by OBJECT identity
+            // (`except exc_obj`): `except Exception:` and `except ValueError:`
+            // look the RAISED name up in exc_classes, missed, and the exception
+            // escaped the handler (rc 1). Same table, same MRO as the static
+            // builtin exceptions, so subclass matching is identical.
+            interp
+                .exc_classes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(bare.clone(), class_v.clone());

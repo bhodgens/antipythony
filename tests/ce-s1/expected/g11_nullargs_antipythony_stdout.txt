@@ -1,0 +1,8 @@
+A PyFloat_AsDouble(NULL) ret=-1 exc=set
+B PyUnicode_AsUTF8AndSize(NULL) ret=NULL exc=set
+C PyTuple_Size(NULL) ret=-1 exc=set
+D PyDict_SetItemString(NULL) ret=-1 exc=set
+E PyModule_AddObject(NULL) ret=-1 exc=set
+F PyType_GetName(NULL) ret=NULL exc=set
+G PyLong_AsLong(NULL) ret=-1 exc=set
+H SystemError PyFloat_AsDouble: NULL argument

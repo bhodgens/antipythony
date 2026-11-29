@@ -1,0 +1,15 @@
+B name Dyn
+B roundtrip is cls True
+B issubclass ValueError True
+B except cls MATCHED
+B except ValueError MATCHED
+B except Exception MATCHED
+B instance isinstance cls True
+A name Box
+A roundtrip is cls True
+A issubclass ValueError True
+A except cls MATCHED
+A except ValueError MATCHED
+A except Exception MATCHED
+A instance isinstance cls True
+G6 SURVIVED
