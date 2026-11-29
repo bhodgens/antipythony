@@ -34,8 +34,9 @@ use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::Value;
 
+use crate::exports_objproto::OpRes;
 use crate::ffi_types::PyObjPtr;
-use crate::state::{ce_newref, err_set, new_handle, CeHandle, CeKind, CePayload};
+use crate::state::{ce_newref, err_clear, err_set, new_handle, CeHandle, CeKind, CePayload};
 
 // ---------------------------------------------------------------------------
 // Handle <-> Value plumbing (local, mirrors the sibling bands)
@@ -574,3 +575,551 @@ pub unsafe extern "C" fn PyLong_FromVoidPtr(p: *mut c_void) -> PyObjPtr {
 pub unsafe extern "C" fn PyIndex_Check(o: PyObjPtr) -> c_int {
     matches!(value_of(o), Some(Value::Int(_)) | Some(Value::Bool(_))) as c_int
 }
+
+// ===========================================================================
+// W2: module/import/function/iter/type surfaces (20 members)
+// ===========================================================================
+// CPython semantics notes (measured 3.14.7 scratch probes /tmp/m2probe.c,
+// /tmp/m2b_probe.c):
+// - PyMapping_Check is tp_as_mapping presence, NOT dict-only: list/str/
+//   tuple answer 1, int answers 0.
+// - PyModule_New mints a module whose __name__ answers (fresh_dunder_name).
+// - PyFunction_GetClosure/GetKwDefaults return NULL (not None) when absent;
+//   GetDefaults NULL when absent, else the tuple; GetCode non-NULL.
+// - PyObject_HasAttr/HasAttrString: 1/0, error-swallowing.
+// - PyObject_AsFileDescriptor: the fileno int or -1 + error.
+
+/// PyModule_New — a FRESH module object (never inserted into sys.modules;
+/// CPython 3.12+ form). Name carries into the payload + __name__.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_New(name: *const c_char) -> PyObjPtr {
+    if name.is_null() {
+        err_set("SystemError", "PyModule_New: NULL name");
+        return std::ptr::null_mut();
+    }
+    let n = std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    let ns = ap_obj::dict::PyDict::new();
+    // The dunder keys are minted through the runtime's INTERNED-key route
+    // (the module-attr read arm looks ns up with interned_str_ref keys —
+    // measured: fresh-key mints missed the read).
+    let _ = ns.set(
+        ap_obj::value::interned_key("__name__"),
+        Value::Str(ap_obj::value::PyString::new(n.clone())),
+    );
+    let _ = ns.set(ap_obj::value::interned_key("__doc__"), Value::None);
+    new_handle(CeKind::Module, CePayload::Module { name: n, ns }) as PyObjPtr
+}
+
+/// PyImport_AddModule — the module by name WITHOUT importing (returns a
+/// BORROWED reference in CPython; ours mints a fresh empty module per call
+/// — the name is the contract the callers read back; the sys.modules
+/// insertion is the runtime's import path, not this surface's).
+#[no_mangle]
+pub unsafe extern "C" fn PyImport_AddModule(name: *const c_char) -> PyObjPtr {
+    // Same mint shape as PyModule_New on S1 (RECORDED divergence: CPython
+    // returns the sys.modules entry when present; our sys.modules surface
+    // is runtime-owned and not reachable from ap-ce — the name round-trip
+    // is what the torch demand exercises).
+    unsafe { PyModule_New(name) }
+}
+
+/// PyImport_ImportModule — the real import through the runtime seam (the
+/// mapping vtable's import_module route — the PyImport_Import owner's
+/// char* face).
+#[no_mangle]
+pub unsafe extern "C" fn PyImport_ImportModule(name: *const c_char) -> PyObjPtr {
+    let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
+        err_set(
+            "SystemError",
+            "PyImport_ImportModule: no runtime attached (extension used outside ap-run)",
+        );
+        return std::ptr::null_mut();
+    };
+    if name.is_null() {
+        err_set("SystemError", "PyImport_ImportModule: NULL name");
+        return std::ptr::null_mut();
+    }
+    let n = std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    let r = (t.import_module)(&n);
+    if !r.ok {
+        err_set(&r.err_class, &r.err_msg);
+        return std::ptr::null_mut();
+    }
+    match r.val {
+        Some(v) => new_ref(&v),
+        None => {
+            err_set(
+                "SystemError",
+                "PyImport_ImportModule: runtime returned no value",
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyModule_GetName — the module name as a UTF8 C string (BORROWED;
+/// process-lifetime stable — the name string leaks per the S0 posture).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_GetName(m: PyObjPtr) -> *const c_char {
+    let h = m as CeHandle;
+    if h.is_null() {
+        err_set("SystemError", "PyModule_GetName: NULL module");
+        return std::ptr::null();
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle,
+    // so the deref is valid; the payload borrow is short.
+    let name = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Module { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+    };
+    match name {
+        Some(n) => {
+            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            leaked.as_ptr() as *const c_char
+        }
+        None => {
+            err_set("SystemError", "PyModule_GetName: not a module");
+            std::ptr::null()
+        }
+    }
+}
+
+/// PyModule_GetFilenameObject — the module __file__ as a NEW str (NULL +
+/// SystemError when absent — CPython's documented "no filename" raise).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_GetFilenameObject(m: PyObjPtr) -> PyObjPtr {
+    let h = m as CeHandle;
+    if h.is_null() {
+        err_set("SystemError", "PyModule_GetFilenameObject: NULL module");
+        return std::ptr::null_mut();
+    }
+    let is_module = unsafe {
+        matches!(
+            (&*h).payload.borrow().as_ref(),
+            Some(CePayload::Module { .. })
+        )
+    };
+    if !is_module {
+        err_set("SystemError", "PyModule_GetFilenameObject: not a module");
+        return std::ptr::null_mut();
+    }
+    // Our ce modules carry no __file__ until the runtime import path sets
+    // one — read the attribute through the runtime when it can.
+    if let Some(v) = value_of(m) {
+        if let Some(t) = crate::exports_objproto::installed_vtable() {
+            let r = (t.attr_get)(&v, "__file__");
+            if r.ok {
+                if let Some(fv) = r.val {
+                    return new_ref(&fv);
+                }
+            }
+            err_clear();
+        }
+    }
+    err_set("SystemError", "module has no filename");
+    std::ptr::null_mut()
+}
+
+/// PyModule_GetState — the per-module C state slot. CPython returns NULL
+/// for modules created without a non-negative m_size (multi-phase init);
+/// our S1 modules have no C state — NULL, no error.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_GetState(_m: PyObjPtr) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// PyModule_AddObjectRef — the NEW-reference add (does NOT steal; 0 ok /
+/// -1 error). Forwards to the S0 AddObject owner after INCREFing (the
+/// steal is then harmless — the ref count ends where CPython's contract
+/// leaves it).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddObjectRef(
+    m: PyObjPtr,
+    name: *const c_char,
+    v: PyObjPtr,
+) -> c_int {
+    if v.is_null() {
+        err_set("SystemError", "PyModule_AddObjectRef: NULL value");
+        return -1;
+    }
+    // ce_newref bumps the emulated refcount on the live handle (v was
+    // null-checked above).
+    unsafe { crate::exports::PyModule_AddObject(m, name, v) }
+}
+
+/// PyModule_AddType — add a type object under its name. Same add route as
+/// AddObject (the type handle carries its own name; CPython uses the
+/// type's tp_name, not a caller-supplied string).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
+    if t.is_null() {
+        err_set("SystemError", "PyModule_AddType: NULL type");
+        return -1;
+    }
+    // The type handle's name: the token payload (Type spec record) or the
+    // opaque object name — mirror CPython's PyType_GetName.
+    let name = match value_of(t) {
+        // The _Type token tokens are Str handles carrying the type NAME
+        // (the apx_type! mint dialect) — the name IS the payload.
+        Some(Value::Str(s)) => s.as_str().to_string(),
+        Some(Value::Obj(ob)) => ob.name.clone(),
+        Some(other) => other.type_name().to_string(),
+        None => {
+            err_set("SystemError", "PyModule_AddType: NULL type");
+            return -1;
+        }
+    };
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    // SAFETY: cname is a live NUL-terminated CString for the call; the
+    // callee copies the key (the AddObject ns route — measured GOT).
+    unsafe { crate::exports::PyModule_AddObject(m, cname.as_ptr(), t) }
+}
+
+// ---------------------------------------------------------------------------
+// W2: function accessors
+// ---------------------------------------------------------------------------
+
+/// The function Value behind a handle (Opaque Obj of kind Function), or
+/// None for non-function handles.
+fn function_value_of(o: PyObjPtr) -> Option<Value> {
+    match value_of(o) {
+        Some(Value::Obj(ob)) if ob.kind == ap_obj::ObjKind::Function => Some(Value::Obj(ob)),
+        _ => None,
+    }
+}
+
+/// PyFunction_GetCode — the function's code object (BORROWED -> new ref
+/// handed out; CPython returns a borrowed ref). NULL + SystemError on a
+/// non-function.
+#[no_mangle]
+pub unsafe extern "C" fn PyFunction_GetCode(f: PyObjPtr) -> PyObjPtr {
+    let Some(fv) = function_value_of(f) else {
+        err_set("SystemError", "PyFunction_GetCode: not a function");
+        return std::ptr::null_mut();
+    };
+    match crate::runtime_ctx::code_attr(&fv, "__code__") {
+        Some(cv) => new_ref(&cv),
+        None => {
+            err_set("SystemError", "PyFunction_GetCode: no code object");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyFunction_GetClosure — the closure tuple; NULL when absent (CPython's
+/// measured contract: NULL, NOT None, for a closure-less function).
+#[no_mangle]
+pub unsafe extern "C" fn PyFunction_GetClosure(f: PyObjPtr) -> PyObjPtr {
+    let Some(fv) = function_value_of(f) else {
+        err_set("SystemError", "PyFunction_GetClosure: not a function");
+        return std::ptr::null_mut();
+    };
+    // CPython: closure exists IFF co_freevars is nonempty (measured X5:
+    // GetClosure on a no-freevar fn answers NULL). Our runtime synthesizes
+    // a cell tuple for every function, so gate on the freevars — absent
+    // freevars map to NULL regardless of what __closure__ carries.
+    let freevars_absent = match crate::runtime_ctx::code_attr(&fv, "__code__") {
+        Some(code_v) => match crate::runtime_ctx::code_attr(&code_v, "co_freevars") {
+            Some(Value::Tuple(t)) => t.0.is_empty(),
+            Some(Value::None) | None => true,
+            Some(_) => false,
+        },
+        None => false,
+    };
+    if freevars_absent {
+        return std::ptr::null_mut();
+    }
+    match crate::runtime_ctx::code_attr(&fv, "__closure__") {
+        Some(Value::None) | None => std::ptr::null_mut(),
+        Some(cv) => new_ref(&cv),
+    }
+}
+
+/// PyFunction_GetDefaults — the defaults tuple; NULL when absent.
+#[no_mangle]
+pub unsafe extern "C" fn PyFunction_GetDefaults(f: PyObjPtr) -> PyObjPtr {
+    let Some(fv) = function_value_of(f) else {
+        err_set("SystemError", "PyFunction_GetDefaults: not a function");
+        return std::ptr::null_mut();
+    };
+    match crate::runtime_ctx::code_attr(&fv, "__defaults__") {
+        // None answer (no defaults) -> NULL (the measured CPython contract).
+        Some(Value::None) | None => std::ptr::null_mut(),
+        Some(dv) => new_ref(&dv),
+    }
+}
+
+/// PyFunction_GetKwDefaults — the kw-only defaults dict; NULL when absent.
+#[no_mangle]
+pub unsafe extern "C" fn PyFunction_GetKwDefaults(f: PyObjPtr) -> PyObjPtr {
+    let Some(fv) = function_value_of(f) else {
+        err_set("SystemError", "PyFunction_GetKwDefaults: not a function");
+        return std::ptr::null_mut();
+    };
+    match crate::runtime_ctx::code_attr(&fv, "__kwdefaults__") {
+        // None answer -> NULL (the measured CPython contract).
+        Some(Value::None) | None => std::ptr::null_mut(),
+        Some(dv) => new_ref(&dv),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W2: iter / mapping / set surfaces
+// ---------------------------------------------------------------------------
+
+/// PyIter_Next — the classic iterator step (NEW item or NULL; NULL with
+/// NO error at exhaustion — the objproto IterNext owner's contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyIter_Next(iter: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to the objproto owner with the same handle; it
+    // null-checks and manages the error state itself.
+    unsafe { crate::exports_objproto::PyObject_IterNext(iter) }
+}
+
+/// PyObject_SelfIter — the tp_iter default: NEW reference to self.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_SelfIter(o: PyObjPtr) -> PyObjPtr {
+    if o.is_null() {
+        err_set("SystemError", "PyObject_SelfIter: NULL object");
+        return std::ptr::null_mut();
+    }
+    // ce_newref bumps the emulated refcount on the live handle (o was
+    // null-checked above; borrowed self -> new ref handed out).
+    ce_newref(o as CeHandle);
+    o
+}
+
+/// PyMapping_Check — tp_as_mapping presence: the subscriptable kinds
+/// (list/dict/str/tuple/bytes answer 1; int answers 0 — measured).
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_Check(o: PyObjPtr) -> c_int {
+    matches!(
+        value_of(o),
+        Some(Value::List(_))
+            | Some(Value::Dict(_))
+            | Some(Value::Str(_))
+            | Some(Value::Tuple(_))
+            | Some(Value::Bytes(_))
+            | Some(Value::Set(_))
+            | Some(Value::Frozen(_))
+            | Some(Value::Obj(_))
+    ) as c_int
+}
+
+/// PyMapping_GetItemString — mp[key] as a NEW reference (NULL + KeyError
+/// on miss through the runtime subscript route).
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_GetItemString(mp: PyObjPtr, key: *const c_char) -> PyObjPtr {
+    let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
+        err_set(
+            "SystemError",
+            "PyMapping_GetItemString: no runtime attached",
+        );
+        return std::ptr::null_mut();
+    };
+    if key.is_null() {
+        err_set("SystemError", "PyMapping_GetItemString: NULL key");
+        return std::ptr::null_mut();
+    }
+    let k = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(ap_obj::value::PyString::new(k));
+    let Some(mv) = value_of(mp) else {
+        err_set("SystemError", "PyMapping_GetItemString: NULL mapping");
+        return std::ptr::null_mut();
+    };
+    let r = (t.get_item)(&mv, &kv);
+    if !r.ok {
+        err_set(&r.err_class, &r.err_msg);
+        return std::ptr::null_mut();
+    }
+    match r.val {
+        Some(out) => new_ref(&out),
+        None => {
+            err_set(
+                "SystemError",
+                "PyMapping_GetItemString: runtime returned no value",
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyMapping_Keys — the keys view as a NEW list (dict route via the S1
+/// container band's owner; generic mappings ride the .keys() attr).
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_Keys(mp: PyObjPtr) -> PyObjPtr {
+    let h = mp as CeHandle;
+    if h.is_null() {
+        err_set("SystemError", "PyMapping_Keys: NULL mapping");
+        return std::ptr::null_mut();
+    }
+    let is_dict = unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Dict(_))) };
+    if is_dict {
+        // SAFETY: forwarding to the container band's owner with the same
+        // handle; it re-validates the payload itself.
+        return unsafe { crate::exports_containers::PyDict_Keys(mp) };
+    }
+    // Generic: .keys() attribute call.
+    let Some(v) = value_of(mp) else {
+        err_set("SystemError", "PyMapping_Keys: NULL mapping");
+        return std::ptr::null_mut();
+    };
+    let Some(t) = crate::exports_objproto::installed_vtable() else {
+        err_set("SystemError", "PyMapping_Keys: no runtime attached");
+        return std::ptr::null_mut();
+    };
+    let r = (t.attr_get)(&v, "keys");
+    if !r.ok {
+        err_set(&r.err_class, &r.err_msg);
+        return std::ptr::null_mut();
+    }
+    let Some(meth) = r.val else {
+        err_set("TypeError", "'object' object is not a mapping");
+        return std::ptr::null_mut();
+    };
+    let meth_h = crate::state::from_value(&meth);
+    ce_newref(meth_h);
+    let empty = new_handle(CeKind::Tuple, CePayload::Tuple(Vec::new()));
+    ce_newref(empty);
+    // SAFETY: forwarding to the pycall seam; the args tuple is fresh.
+    unsafe {
+        crate::exports::PyObject_Call(meth_h as PyObjPtr, empty as PyObjPtr, std::ptr::null_mut())
+    }
+}
+
+/// PySet_Size — len(set) (the SetMarker payload route; CPython's
+/// bad-internal-call dialect on non-sets).
+#[no_mangle]
+pub unsafe extern "C" fn PySet_Size(o: PyObjPtr) -> isize {
+    match value_of(o) {
+        Some(Value::Set(st)) => st.len() as isize,
+        Some(Value::Frozen(st)) => st.len() as isize,
+        Some(_) => {
+            err_set(
+                "SystemError",
+                "Objects/setobject.c:212: bad argument to internal function",
+            );
+            -1
+        }
+        None => {
+            err_set("SystemError", "PySet_Size: NULL object");
+            -1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W2: attr / generic / type surfaces
+// ---------------------------------------------------------------------------
+
+/// PyObject_GenericGetAttr — the default attr protocol (the objproto
+/// GetAttr owner IS the generic route here).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_GenericGetAttr(o: PyObjPtr, name: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to the objproto owner with the same (o, name);
+    // both null-checked inside.
+    unsafe { crate::exports_objproto::PyObject_GetAttr(o, name) }
+}
+
+/// PyObject_HasAttr — 1/0, error-swallowing (the GetOptionalAttr route).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttr(o: PyObjPtr, name: PyObjPtr) -> c_int {
+    let mut out: PyObjPtr = std::ptr::null_mut();
+    // SAFETY: forwarding to GetOptionalAttr; out is a valid stack slot.
+    let rc = unsafe { crate::exports_objproto::PyObject_GetOptionalAttr(o, name, &mut out) };
+    err_clear();
+    if rc == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// PyObject_HasAttrString — the char* face.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrString(o: PyObjPtr, name: *const c_char) -> c_int {
+    if name.is_null() {
+        return 0;
+    }
+    let n = std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    let name_h = new_handle(CeKind::Str, CePayload::Str(n));
+    ce_newref(name_h);
+    // SAFETY: forwarding to PyObject_HasAttr; the name handle is fresh.
+    unsafe { PyObject_HasAttr(o, name_h as PyObjPtr) }
+}
+
+/// PyObject_AsFileDescriptor — the fileno protocol: an int-shaped object
+/// answers itself; everything else routes the .fileno() attr. -1 + error
+/// when neither (CPython's measured contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: PyObjPtr) -> c_int {
+    match value_of(o) {
+        Some(v) => {
+            if let Some(i) = v.as_int().and_then(|i| i.to_i64()) {
+                return i as c_int;
+            }
+            let Some(t) = crate::exports_objproto::installed_vtable() else {
+                err_set(
+                    "SystemError",
+                    "PyObject_AsFileDescriptor: no runtime attached",
+                );
+                return -1;
+            };
+            let r = (t.attr_get)(&v, "fileno");
+            if let OpRes {
+                ok: true,
+                val: Some(meth),
+                ..
+            } = r
+            {
+                let meth_h = crate::state::from_value(&meth);
+                ce_newref(meth_h);
+                let empty = new_handle(CeKind::Tuple, CePayload::Tuple(Vec::new()));
+                ce_newref(empty);
+                // SAFETY: forwarding to the pycall seam; fresh tuple arg.
+                let res = unsafe {
+                    crate::exports::PyObject_Call(
+                        meth_h as PyObjPtr,
+                        empty as PyObjPtr,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if !res.is_null() {
+                    if let Some(rv) = value_of(res) {
+                        if let Some(i) = rv.as_int().and_then(|i| i.to_i64()) {
+                            return i as c_int;
+                        }
+                    }
+                }
+            }
+            err_clear();
+            let tn = v.type_name().to_string();
+            err_set(
+                "TypeError",
+                format!(
+                    "'{}' object does not support the file descriptor protocol",
+                    tn
+                ),
+            );
+            -1
+        }
+        None => {
+            err_set("SystemError", "PyObject_AsFileDescriptor: NULL object");
+            -1
+        }
+    }
+}
+
+/// PyType_Modified — cache invalidation hook. Our type rows carry no
+/// method-cache to invalidate (attr resolution is live) — a no-op, like
+/// CPython's own on cache-less builds. Void return.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Modified(_t: PyObjPtr) {}

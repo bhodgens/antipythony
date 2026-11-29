@@ -15275,6 +15275,17 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     None
 }
 
+/// ce-bridge face for the interpreter's own attr route (the objproto
+/// vtable's primitive/module receiver arm routes here so C-side attr reads
+/// see the same surface Python-level LoadAttr sees - dict.keys etc).
+pub(crate) fn attr_get_for_ce(
+    interp: &Arc<Interpreter>,
+    obj: &Value,
+    name: &str,
+) -> Result<Option<Value>, Flow> {
+    attr_get(interp, obj, name)
+}
+
 fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option<Value>, Flow> {
     // hp-lazydunders: bound-method mint fast path for PRIMITIVE receivers
     // (dict/list/set/frozenset/str). The full walk below is ~1200 lines of

@@ -62,6 +62,12 @@ fn mv() -> Option<MappingVTable> {
     MAPPING.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Clone-out accessor for sibling bands (the W2 import/mapping surfaces
+/// route through the SAME table — one runtime, one vtable).
+pub fn mapping_vtable_pub() -> Option<MappingVTable> {
+    mv()
+}
+
 /// Alias the objproto install so the ce_bridge seam references one fn.
 pub fn ensure_installed() -> bool {
     // Real vtable install happens through exports_objproto; this fn exists
