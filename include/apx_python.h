@@ -570,6 +570,35 @@ void *PyEval_SaveThread(void);
 void PyEval_RestoreThread(void *tstate);
 int PyEval_ThreadsInitialized(void);
 
+/* T5 R7 threadstate/tss/interp band (fix-t5-r7): the bookkeeping model
+   (single interpreter, no GIL — states are opaque identity tokens; the
+   attach/detach bracket is a process-global cell flip). CPython 3.14.7
+   signatures, exact spellings; opaque tokens ride as void*. */
+void *PyThreadState_Get(void);
+void *PyThreadState_GetUnchecked(void);
+void *_PyThreadState_GetCurrent(void);
+void PyEval_AcquireThread(void *tstate);
+void PyEval_ReleaseThread(void *tstate);
+void *PyGILState_GetThisThreadState(void);
+void *PyInterpreterState_Get(void);
+void *PyInterpreterState_GetDict(void *interp);
+void *PyInterpreterState_ThreadHead(void *interp);
+void *PyThreadState_New(void *interp);
+void PyThreadState_Clear(void *tstate);
+void PyThreadState_Delete(void *tstate);
+void PyThreadState_DeleteCurrent(void);
+void *PyThreadState_Swap(void *tstate);
+void *PyThreadState_Next(void *tstate);
+void *PyThreadState_GetDict(void);
+void *PyThreadState_GetFrame(void *tstate);
+/* The TSS keyed table. The key struct is opaque here; Py_tss_NEEDS_INIT
+   is zero-initialization (declare the struct layout for the caller). */
+typedef struct { unsigned long long _apx_key; } Py_tss_t;
+int PyThread_tss_create(Py_tss_t *key);
+int PyThread_tss_set(Py_tss_t *key, void *value);
+void *PyThread_tss_get(Py_tss_t *key);
+void PyThread_tss_delete(Py_tss_t *key);
+
 #ifdef __cplusplus
 }
 #endif
