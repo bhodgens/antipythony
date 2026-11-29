@@ -144,7 +144,18 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: isize) -
         err_set("SystemError", "PyBytes_FromStringAndSize: NULL buffer");
         return std::ptr::null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s as *const u8, n.max(0) as usize);
+    // CPython ABI: n < 0 means strlen(s). The old `n.max(0) as usize` arm
+    // silently produced an EMPTY Bytes for negative n (no OOB — but wrong);
+    // match PyUnicode_FromStringAndSize's strlen parity instead.
+    let bytes = if n < 0 {
+        // SAFETY: s non-null (checked above); CStr reads to the NUL.
+        std::ffi::CStr::from_ptr(s).to_bytes()
+    } else {
+        // SAFETY: s non-null (checked above) and names at least n bytes
+        // (n >= 0 here), per the C API contract. (Inside the enclosing
+        // this whole fn is already an unsafeness context.)
+        std::slice::from_raw_parts(s as *const u8, n as usize)
+    };
     new_ref(&Value::Bytes(std::sync::Arc::new(bytes.to_vec())))
 }
 

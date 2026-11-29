@@ -286,7 +286,7 @@ impl Frame {
         let mut locals = self.locals.borrow_mut();
         match locals.get(name) {
             Some(Loc::Slot(slot)) => *slot.borrow_mut() = Some(v),
-            Some(Loc::CellSlot(cell)) => *cell.borrow_mut() = Some(v),
+            Some(Loc::CellSlot(cell)) => *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v),
             None => {
                 locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
             }
@@ -324,7 +324,7 @@ impl Frame {
                         Some(v) => Lookup::Found(v.clone()),
                         None => Lookup::UnboundLocal,
                     },
-                    Loc::CellSlot(cell) => match &*cell.borrow() {
+                    Loc::CellSlot(cell) => match &*cell.lock().unwrap_or_else(|p| p.into_inner()) {
                         Some(v) => Lookup::Found(v.clone()),
                         None => Lookup::UnboundLocal,
                     },
@@ -332,7 +332,7 @@ impl Frame {
             }
         }
         if let Some(cell) = self.free_cells.get(name) {
-            return match &*cell.borrow() {
+            return match &*cell.lock().unwrap_or_else(|p| p.into_inner()) {
                 Some(v) => Lookup::Found(v.clone()),
                 None => Lookup::UnboundLocal,
             };
@@ -359,7 +359,9 @@ impl Frame {
                 if let Some(loc) = locals.get(name) {
                     let found = match loc {
                         Loc::Slot(cell) => cell.borrow().clone(),
-                        Loc::CellSlot(cell) => cell.borrow().clone(),
+                        Loc::CellSlot(cell) => {
+                            cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     drop(locals);
                     if let Some(v) = found {
@@ -454,7 +456,7 @@ impl Frame {
                         return true;
                     }
                     Loc::CellSlot(cell) => {
-                        *cell.borrow_mut() = None;
+                        *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         // The cell survives del (other closures may read it);
                         // rebind as cleared.
                         return true;

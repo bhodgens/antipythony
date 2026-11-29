@@ -4474,9 +4474,9 @@ pub fn attr_set_protocol(
             };
             if let Some(cell) = live {
                 if matches!(v, Value::None) {
-                    *cell.borrow_mut() = None;
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 } else {
-                    *cell.borrow_mut() = Some(v);
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
                 }
                 return Ok(());
             }

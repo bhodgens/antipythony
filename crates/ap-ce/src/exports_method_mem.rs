@@ -314,8 +314,7 @@ struct PyMutexState {
 
 static PYMUTEX: std::sync::Mutex<
     Option<std::collections::HashMap<usize, std::sync::Arc<PyMutexState>>>,
-> =
-    std::sync::Mutex::new(None);
+> = std::sync::Mutex::new(None);
 
 fn mutex_state(addr: usize) -> bool {
     let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());

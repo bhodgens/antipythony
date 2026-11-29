@@ -112,7 +112,12 @@ impl std::fmt::Debug for CePayload {
 #[repr(C)]
 pub struct CeObject {
     /// Emulated refcount (survey commitment 1). Never drives reclamation.
-    pub ob_refcnt: isize,
+    /// Audit 2026-11-28 (NEEDS-PROOF data-race item): was a plain `isize`
+    /// read/written from multiple workers — formally a data race even
+    /// though the count is decorative. Atomic now; Relaxed everywhere (the
+    /// count never drives reclamation or synchronizes anything). Layout is
+    /// unchanged: AtomicIsize is same-size/same-align as isize.
+    pub ob_refcnt: std::sync::atomic::AtomicIsize,
     pub ob_type: CeKind,
     pub payload: RefCell<Option<CePayload>>,
 }
@@ -141,7 +146,7 @@ pub fn py_false() -> CeHandle {
 
 fn immortal(kind: CeKind, payload: CePayload) -> usize {
     let o = Box::new(CeObject {
-        ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
+        ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal: INCREF/DECREF never reach 0
         ob_type: kind,
         payload: RefCell::new(Some(payload)),
     });
@@ -154,7 +159,7 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     Box::into_raw(Box::new(CeObject {
-        ob_refcnt: 1,
+        ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
         ob_type: kind,
         payload: RefCell::new(Some(payload)),
     }))
@@ -273,11 +278,14 @@ pub fn ce_newref(h: CeHandle) {
 /// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {
+    use std::sync::atomic::Ordering;
     // SAFETY: h is a Box::into_raw'd CeObject (new_handle/from_value) that
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX {
-            *r += 1;
+        let r = &(*h).ob_refcnt;
+        // fetch_add saturates at isize::MAX via the check (the immortal
+        // sentinel never moves); Relaxed — the count drives nothing.
+        if r.load(Ordering::Relaxed) != isize::MAX {
+            r.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -289,11 +297,13 @@ pub fn ce_xdecref(h: CeHandle) {
 
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
 fn drop_refcnt(h: CeHandle) {
+    use std::sync::atomic::Ordering;
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed (tracing
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX && *r > 0 {
-            *r -= 1;
+        let r = &(*h).ob_refcnt;
+        let cur = r.load(Ordering::Relaxed);
+        if cur != isize::MAX && cur > 0 {
+            r.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -307,7 +317,7 @@ fn read_refcnt(h: CeHandle) -> isize {
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed; this is
     // a race-tolerated refcount read by design (the emulation never drives
     // reclamation — the tracing GC owns memory).
-    unsafe { (*h).ob_refcnt }
+    unsafe { (*h).ob_refcnt.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 // ---------------------------------------------------------------------------

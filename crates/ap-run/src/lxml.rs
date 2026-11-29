@@ -38,7 +38,6 @@
 //! attribute-namespace handling, CDATA node identity, processing instructions
 //! as nodes, iterparse streaming.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::exc_hier::ExceptionValue;
@@ -109,16 +108,10 @@ pub struct LxDoc {
     pub base_url: Option<String>,
 }
 
-// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
-// LxDoc itself is an immutable arena; the RefCell the compiler flags lives
-// in the DOCS table's Arc<RefCell<LxDoc>> slots. All slot mutation happens
-// under the process-global DOCS Mutex (the table's lock is the
-// serialization the type system cannot see); refcount traffic is Arc.
-// SAFETY: 02.09a P4/P5 staged marker (see comment above) — slot mutation
-// happens only under the DOCS Mutex; refcount traffic is Arc.
-unsafe impl Send for LxDoc {}
-// SAFETY: same DOCS-Mutex serialization as the Send marker above.
-unsafe impl Sync for LxDoc {}
+// Audit 2026-11-28: staged markers deleted — LxDoc is a plain data struct
+// (Vec arena + strings) and its shared form is Arc<Mutex<LxDoc>>, which is
+// auto Send+Sync. The old marker claimed DOCS-Mutex serialization that the
+// borrow sites (post-upgrade, table lock dropped) never actually had.
 
 impl LxDoc {
     fn get(&self, idx: usize) -> &LxNode {
@@ -130,18 +123,21 @@ impl LxDoc {
 }
 
 /// The shared document every element object of one parse points at.
-/// Strong doc slot: newtype over `Arc<RefCell<LxDoc>` so the DOCS registry
-/// (process-global, Mutex-guarded) can claim Send/Sync. 02.09a P4/P5 staged
-/// marker (see ap_obj::markers + int.rs contract): the slot's RefCell is
-/// touched ONLY under the DOCS table Mutex (and the historical GIL before
-/// this leaf); borrow-flag UB stays unreachable by protocol. Orphan rules
-/// forbid marking `RefCell` itself, hence the wrapper. Deref keeps every
-/// existing borrow()/borrow_mut() call site unchanged.
-pub struct SharedDoc(pub Arc<std::cell::RefCell<LxDoc>>);
+/// Strong doc slot: newtype over `Arc<Mutex<LxDoc>>` so the DOCS registry
+/// (process-global, Mutex-guarded) can claim Send/Sync.
+/// Audit 2026-11-28 (weak-type fix): was `Arc<RefCell<LxDoc>>` with a
+/// staged "touched only under the DOCS table Mutex" protocol marker — but
+/// the borrow()/borrow_mut() call sites run AFTER doc_of() has already
+/// upgraded and dropped the table lock, so the claimed serialization never
+/// actually held for the borrows. Now the payload Mutex IS the
+/// serialization (compiler-enforced); the staged Send/Sync markers on
+/// SharedDoc/WeakDoc/LxDoc are DELETED — auto traits. Deref keeps every
+/// call site's shape (borrow() -> lock(), borrow_mut() -> lock()).
+pub struct SharedDoc(pub Arc<std::sync::Mutex<LxDoc>>);
 
 impl std::ops::Deref for SharedDoc {
-    type Target = std::cell::RefCell<LxDoc>;
-    fn deref(&self) -> &std::cell::RefCell<LxDoc> {
+    type Target = std::sync::Mutex<LxDoc>;
+    fn deref(&self) -> &std::sync::Mutex<LxDoc> {
         &self.0
     }
 }
@@ -1555,21 +1551,16 @@ pub fn is_lx_element(v: &Value) -> bool {
 /// are reusable but the id field rides the slot index; a reused slot
 /// address CANNOT alias an old element because old elements' lookups fail
 /// on upgrade() before any indexing).
-/// Weak doc slot: the SharedDoc newtype's weak twin (same lock protocol;
-/// the DOCS table Mutex serializes every slot touch).
-pub struct WeakDoc(pub std::sync::Weak<std::cell::RefCell<LxDoc>>);
+/// Weak doc slot: the SharedDoc newtype's weak twin.
+/// Audit 2026-11-28: inner is Weak<Mutex<LxDoc>> now; markers deleted (auto
+/// Send+Sync — the Mutex is the serialization, compiler-enforced).
+pub struct WeakDoc(pub std::sync::Weak<std::sync::Mutex<LxDoc>>);
 
 impl WeakDoc {
     fn upgrade(&self) -> Option<SharedDoc> {
         self.0.upgrade().map(SharedDoc)
     }
 }
-
-// SAFETY: WeakDoc upgrades to SharedDoc only; every upgrade+mutate
-// sequence runs under the DOCS Mutex (02.09a P4/P5 marker chain).
-unsafe impl Send for WeakDoc {}
-// SAFETY: same DOCS-Mutex serialization as the Send marker above.
-unsafe impl Sync for WeakDoc {}
 
 impl Clone for WeakDoc {
     fn clone(&self) -> Self {
@@ -1599,19 +1590,9 @@ pub(crate) struct DocRegistry {
 // Vec, and any later element read from another thread resolved doc_id in
 // the WRONG table (None, or a different document). GIL-serialized access
 // throughout, same retired unsafe carrier as the threading tables.
-// 02.09a P4/P5 staged marker: the DocRegistry pins hold Arc<RefCell<LxDoc>>
-// slots; every slot mutation happens under the DOCS Mutex (the table's lock
-// is the serialization the type system cannot see). LxDoc's own marker is
-// at its definition.
-#[allow(dead_code)] // witness type: carries the marker, never constructed
-struct PinsAreTableLocked {
-    _p: std::marker::PhantomData<Arc<std::cell::RefCell<LxDoc>>>,
-}
-// SAFETY: witness type (never constructed); its PhantomData carries the
-// Arc<RefCell<LxDoc>> slots whose mutations are DOCS-Mutex-serialized.
-unsafe impl Send for PinsAreTableLocked {}
-// SAFETY: same witness/PhantomData argument as the Send marker above.
-unsafe impl Sync for PinsAreTableLocked {}
+// Audit 2026-11-28: the witness type is deleted — the pins hold
+// Arc<Mutex<LxDoc>> now, whose serialization is compiler-enforced, so the
+// staged marker it carried has nothing left to claim.
 static DOCS: std::sync::LazyLock<std::sync::Mutex<DocRegistry>> = std::sync::LazyLock::new(|| {
     std::sync::Mutex::new(DocRegistry {
         docs: Vec::new(),
@@ -1626,7 +1607,7 @@ static DOCS: std::sync::LazyLock<std::sync::Mutex<DocRegistry>> = std::sync::Laz
 const DOC_PIN_WINDOW: usize = 64;
 
 fn register_doc(doc: LxDoc) -> usize {
-    let rc = SharedDoc(Arc::new(RefCell::new(doc)));
+    let rc = SharedDoc(Arc::new(std::sync::Mutex::new(doc)));
     let mut r = DOCS.lock().unwrap();
     // E9 harvest: released-while-in-flight slots whose doc has since died.
     if !r.awaiting.is_empty() {
@@ -1706,7 +1687,7 @@ fn doc_by_id(doc_id: usize) -> Option<SharedDoc> {
 /// G3: set base_url on a freshly-parsed doc (always inside the pin window).
 fn set_doc_base_url(doc_id: usize, url: &str) {
     if let Some(d) = doc_by_id(doc_id) {
-        d.borrow_mut().base_url = Some(url.to_string());
+        d.lock().unwrap_or_else(|p| p.into_inner()).base_url = Some(url.to_string());
     }
 }
 
@@ -1832,7 +1813,7 @@ impl<T> Tap for T {}
 
 /// Run one xpath on an element receiver; Err = unsupported (XPathEvalError).
 fn run_xpath(recv_doc: &SharedDoc, idx: usize, doc_id: usize, html: bool, expr: &str) -> BResult {
-    let doc_borrow = recv_doc.borrow();
+    let doc_borrow = recv_doc.lock().unwrap_or_else(|p| p.into_inner());
     match xpath_eval(&doc_borrow, idx, expr) {
         Some(v) => Ok(xvalue_to_python(recv_doc, doc_id, html, v)),
         None => Err(raise("lxml.etree.XPathEvalError", "Invalid expression")),
@@ -1844,7 +1825,7 @@ fn tostring(elem: &Value, method: &str, with_tail: bool) -> BResult {
     let Some((doc, idx, _)) = doc_of(elem) else {
         return Err(raise("TypeError", "tostring() argument must be an Element"));
     };
-    let d = doc.borrow();
+    let d = doc.lock().unwrap_or_else(|p| p.into_inner());
     let mut out = String::new();
     serialize(&d, idx, method, with_tail, &mut out);
     if method == "text" {
@@ -2214,7 +2195,7 @@ pub fn call_lxml(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
             let Some((doc, pidx, _)) = doc_of(&parent_val) else {
                 return Err(raise("TypeError", "SubElement() argument must be _Element"));
             };
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let idx = d.nodes.len();
             let mut node = LxNode::new(&tag, false);
             node.parent = Some(pidx);
@@ -2300,7 +2281,7 @@ pub fn call_lxml(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                 // returns it; >1 elements or body-level stray text wraps
                 // ALL body content in a <span> and returns the span.
                 let (pick, needs_span) = {
-                    let dd = d.borrow();
+                    let dd = d.lock().unwrap_or_else(|p| p.into_inner());
                     let body = dd
                         .get(root)
                         .children
@@ -2320,7 +2301,7 @@ pub fn call_lxml(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                 if let Some(p) = pick {
                     p
                 } else if needs_span {
-                    let mut dd = d.borrow_mut();
+                    let mut dd = d.lock().unwrap_or_else(|p| p.into_inner());
                     let body = dd
                         .get(root)
                         .children
@@ -2362,7 +2343,7 @@ pub fn call_lxml(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
             let text = str_arg(&raw, "fragment_fromstring()")?;
             let (doc_id, root) = parse_to_doc(&text, true);
             let d = doc_by_id(doc_id).expect("fragment_fromstring doc just registered");
-            let dd = d.borrow();
+            let dd = d.lock().unwrap_or_else(|p| p.into_inner());
             let top = dd.get(root).children.clone();
             let root_idx = match top.len() {
                 0 => root,
@@ -2512,11 +2493,17 @@ pub fn elem_attr(obj: &Value, name: &str) -> Option<Value> {
         // Plain property reads first.
         match name {
             "tag" => {
-                return Some(s(doc.borrow().get(idx).tag.clone()));
+                return Some(s(doc
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(idx)
+                    .tag
+                    .clone()));
             }
             "text" => {
                 return Some(
-                    doc.borrow()
+                    doc.lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .get(idx)
                         .text
                         .clone()
@@ -2526,7 +2513,8 @@ pub fn elem_attr(obj: &Value, name: &str) -> Option<Value> {
             }
             "tail" => {
                 return Some(
-                    doc.borrow()
+                    doc.lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .get(idx)
                         .tail
                         .clone()
@@ -2538,17 +2526,24 @@ pub fn elem_attr(obj: &Value, name: &str) -> Option<Value> {
                 // LIVE mapping: mutations via el.set/attrib-writes through the
                 // method markers; the returned dict is a snapshot (parsel only
                 // reads .attrib / dict(el.attrib) / iterate).
-                let d = doc.borrow();
+                let d = doc.lock().unwrap_or_else(|p| p.into_inner());
                 return Some(attrib_value(&d, idx));
             }
             "sourceline" | "sourcepos" | "prefix" | "base" => return Some(Value::None),
             "nsmap" => return Some(Value::Dict(ap_obj::dict::PyDict::new())),
             "base_url" if html => {
-                return Some(doc.borrow().base_url.clone().map(s).unwrap_or(Value::None));
+                return Some(
+                    doc.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .base_url
+                        .clone()
+                        .map(s)
+                        .unwrap_or(Value::None),
+                );
             }
             "classes" if html => {
                 // lxml.html.Classes (a live list); a plain list snapshot.
-                let d = doc.borrow();
+                let d = doc.lock().unwrap_or_else(|p| p.into_inner());
                 let cls = attr_value(d.get(idx), "class").unwrap_or("");
                 let items: Vec<Value> = cls.split_whitespace().map(|c| s(c.to_string())).collect();
                 return Some(Value::List(PyList::from_vec(items)));
@@ -2557,7 +2552,7 @@ pub fn elem_attr(obj: &Value, name: &str) -> Option<Value> {
         }
         // HtmlElement structural reads.
         if html && matches!(name, "body" | "head") {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let root = d.root;
             if let Some(found) = d.get(root).children.iter().copied().find(|&c| {
                 d.get(c).tag == name || d.get(c).children.iter().any(|&cc| d.get(cc).tag == name)
@@ -2655,7 +2650,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
         }
         // 02.08-c: len(r) — child element count.
         "__len__" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let n = d.nodes[idx].children.len();
             drop(d);
             Ok(Value::Int(ap_obj::Int::from_i64(n as i64)))
@@ -2679,7 +2674,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                     Err(_) => return Err(raise("TypeError", "element indices must be integers")),
                 },
             };
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let kids: Vec<usize> = d.nodes[idx].children.clone();
             let n = kids.len() as i64;
             let pick = if key < 0 { n + key } else { key };
@@ -2704,7 +2699,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                 _ => return Err(raise("TypeError", "get() argument must be str")),
             };
             let dflt = rest.get(1).cloned().unwrap_or(Value::None);
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             Ok(attr_value(d.get(idx), &key).map(s).unwrap_or(dflt))
         }
         "set" => {
@@ -2716,18 +2711,23 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                 Some(Value::Str(x)) => x.as_str().to_string(),
                 _ => return Err(raise("TypeError", "set() value must be str")),
             };
-            set_attrib_key(&mut doc.borrow_mut(), idx, &key, &val);
+            set_attrib_key(
+                &mut doc.lock().unwrap_or_else(|p| p.into_inner()),
+                idx,
+                &key,
+                &val,
+            );
             Ok(Value::None)
         }
         "getparent" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             match d.get(idx).parent {
                 Some(p) if p != 0 => Ok(make_element(doc_id, p, html)),
                 _ => Ok(Value::None),
             }
         }
         "getprevious" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let parent = match d.get(idx).parent {
                 Some(p) => p,
                 None => return Ok(Value::None),
@@ -2740,7 +2740,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             }
         }
         "getnext" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let parent = match d.get(idx).parent {
                 Some(p) => p,
                 None => return Ok(Value::None),
@@ -2760,7 +2760,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                 })
                 .unwrap_or_else(|| "*".to_string());
             let tag = if tag == "*" { "*".to_string() } else { tag };
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let mut out = Vec::new();
             if tag == "*" || d.get(idx).tag == tag {
                 out.push(idx);
@@ -2793,12 +2793,16 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             } else {
                 format!("./{path}")
             };
-            match xpath_eval(&doc.borrow(), idx, &expr) {
+            match xpath_eval(&doc.lock().unwrap_or_else(|p| p.into_inner()), idx, &expr) {
                 Some(XValue::Nodes(nodes)) => {
                     if fname == "findtext" {
                         let mut out = String::new();
                         if let Some(&first) = nodes.first() {
-                            collect_string_content(&doc.borrow(), first, &mut out);
+                            collect_string_content(
+                                &doc.lock().unwrap_or_else(|p| p.into_inner()),
+                                first,
+                                &mut out,
+                            );
                         }
                         return Ok(s(out));
                     }
@@ -2820,7 +2824,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             }
         }
         "getchildren" | "getiterator" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let items: Vec<Value> = d
                 .get(idx)
                 .children
@@ -2830,7 +2834,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             Ok(Value::List(PyList::from_vec(items)))
         }
         "itertext" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let mut out = String::new();
             collect_string_content(&d, idx, &mut out);
             // lxml yields per-text-node strings; flatten to one list of the
@@ -2854,7 +2858,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             Ok(Value::List(PyList::from_vec(pieces)))
         }
         "clear" => {
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             {
                 let node = d.get_mut(idx);
                 node.attrib.clear();
@@ -2864,7 +2868,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             Ok(Value::None)
         }
         "text_content" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let mut out = String::new();
             collect_string_content(&d, idx, &mut out);
             Ok(s(out))
@@ -2884,7 +2888,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             run_xpath(&doc, idx, doc_id, html, &xpath_expr)
         }
         "drop_tree" | "drop_tag" => {
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let parent = match d.get(idx).parent {
                 Some(p) => p,
                 None => return Err(raise("AssertionError", "element to drop has no parent")),
@@ -2930,9 +2934,14 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
         "make_links_absolute" => {
             let base = match rest.first() {
                 Some(Value::Str(x)) => x.as_str().to_string(),
-                _ => doc.borrow().base_url.clone().unwrap_or_default(),
+                _ => doc
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .base_url
+                    .clone()
+                    .unwrap_or_default(),
             };
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let mut targets: Vec<usize> = Vec::new();
             collect_descendants(&d, d.root, "a", &mut targets);
             for t in targets {
@@ -2951,7 +2960,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             let Some(tag) = tag else {
                 return Err(raise("TypeError", "makeelement() missing tag"));
             };
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let ix = d.nodes.len();
             let mut node = LxNode::new(&tag, d.get(idx).html);
             node.parent = Some(idx);
@@ -2966,13 +2975,13 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             let Some((_, cidx, _)) = elem_parts(child) else {
                 return Err(raise("TypeError", "append() argument must be _Element"));
             };
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             d.get_mut(cidx).parent = Some(idx);
             d.get_mut(idx).children.push(cidx);
             Ok(Value::None)
         }
         "index" => {
-            let d = doc.borrow();
+            let d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let child = rest.first().and_then(elem_parts).map(|(_, ci, _)| ci);
             let posn = child.and_then(|ci| d.get(idx).children.iter().position(|&c| c == ci));
             match posn {
@@ -3198,7 +3207,7 @@ pub fn elem_attr_set(obj: &Value, name: &str, v: Value) -> Result<(), crate::Flo
             let sval = crate::builtins::py_str_of(&v)
                 .map(|s| s.as_str().to_string())
                 .unwrap_or_default();
-            let mut d = doc.borrow_mut();
+            let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
             let node = &mut d.nodes[idx];
             if name == "text" {
                 node.text = if v.is_truthy() { Some(sval) } else { None };
@@ -3224,7 +3233,7 @@ pub fn children_public(v: &Value) -> Vec<Value> {
         return Vec::new();
     };
     let doc_id = doc_id_of(v);
-    let d = doc.borrow();
+    let d = doc.lock().unwrap_or_else(|p| p.into_inner());
     d.get(idx)
         .children
         .iter()

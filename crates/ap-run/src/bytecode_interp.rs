@@ -964,7 +964,7 @@ fn run_frame(
             }
             let v = match fl.get(&p.name) {
                 Some(Loc::Slot(s)) => s.borrow().clone(),
-                Some(Loc::CellSlot(cell)) => cell.borrow().clone(),
+                Some(Loc::CellSlot(cell)) => cell.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 None => None,
             };
             locals[i] = v;
@@ -983,7 +983,9 @@ fn run_frame(
                 if locals.len() > slot as usize && locals[slot as usize].is_none() {
                     let lv = match v {
                         Loc::Slot(s) => s.borrow().clone(),
-                        Loc::CellSlot(cell) => cell.borrow().clone(),
+                        Loc::CellSlot(cell) => {
+                            cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     if lv.is_some() {
                         locals[slot as usize] = lv;

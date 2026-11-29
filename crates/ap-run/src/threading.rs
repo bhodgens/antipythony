@@ -127,16 +127,9 @@ pub struct ThreadEntry {
     pub native_id: Option<i64>,
 }
 
-// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
-// ThreadEntry lives behind EntryArc slots in the
-// process-global THREADS table; every borrow is table-lock + GIL
-// serialized (E-safety: the done flag is a shared AtomicBool precisely so
-// completion marking never borrows). Refcount traffic is Arc.
-// SAFETY: ThreadEntry fields are atomics/Arc handles; the raw tid is a
-// plain integer. All interior state moves through those atomic fields.
-unsafe impl Send for ThreadEntry {}
-// SAFETY: same atomics-only interior as the Send marker above.
-unsafe impl Sync for ThreadEntry {}
+// Audit 2026-11-28: ThreadEntry staged markers deleted — the entry cell is
+// Mutex'd (see EntryArc), making Send+Sync auto/compiler-proven. The E-safety
+// done-flag atom stays (completion marking needs no entry lock at all).
 
 // ---------------------------------------------------------------------------
 // GLOBAL registry state (02.07 redesign): worker OS threads run the SAME
@@ -168,11 +161,16 @@ unsafe impl Sync for ThreadEntry {}
 /// `done` is a shared AtomicBool so completion marking never borrows);
 /// refcount traffic is Arc. Orphan rules forbid marking `RefCell`, hence
 /// the wrapper. Deref keeps borrow sites unchanged.
-pub struct EntryArc(pub std::sync::Arc<std::cell::RefCell<ThreadEntry>>);
+/// Audit 2026-11-28 (weak-type fix): was `Arc<RefCell<ThreadEntry>>` — a
+/// non-Sync interior shared cross-thread with only a staged-marker claim.
+/// The inner cell is a Mutex now, so EntryArc/ThreadEntry are auto
+/// Send+Sync and their 4 staged markers are DELETED (compiler-proven).
+/// Same call shapes: borrow()/borrow_mut() -> lock().
+pub struct EntryArc(pub std::sync::Arc<std::sync::Mutex<ThreadEntry>>);
 
 impl std::ops::Deref for EntryArc {
-    type Target = RefCell<ThreadEntry>;
-    fn deref(&self) -> &RefCell<ThreadEntry> {
+    type Target = std::sync::Mutex<ThreadEntry>;
+    fn deref(&self) -> &std::sync::Mutex<ThreadEntry> {
         &self.0
     }
 }
@@ -183,11 +181,8 @@ impl Clone for EntryArc {
     }
 }
 
-// SAFETY: EntryArc is an Arc handle over mutex-protected reclaim state;
-// refcount traffic is atomic, so a move between threads is sound.
-unsafe impl Send for EntryArc {}
-// SAFETY: same Arc/mutex interior as the Send marker above.
-unsafe impl Sync for EntryArc {}
+// Audit 2026-11-28: EntryArc markers deleted — Arc<Mutex<ThreadEntry>> is
+// auto Send+Sync.
 
 pub struct ThreadSlot {
     pub entry: EntryArc,
@@ -255,7 +250,7 @@ impl ThreadsTable {
             // try_borrow: a worker may hold its entry mutably mid-stamp
             // (native thread, no GIL); that path never changes obj_addr,
             // so the mirrored value stays correct for a skipped slot.
-            if let Ok(b) = s.entry.try_borrow() {
+            if let Ok(b) = s.entry.try_lock() {
                 s.addr = b.obj_addr;
             }
         }
@@ -318,7 +313,7 @@ fn stamp_worker_identity(self_addr: usize) {
     for _ in 0..200 {
         let e = entry_for(self_addr);
         match e {
-            Some(e) => match e.try_borrow_mut() {
+            Some(e) => match e.try_lock() {
                 Ok(mut b) => {
                     let old_tid = b.native_id.unwrap_or(0);
                     b.native_id = Some(me);
@@ -420,7 +415,7 @@ pub fn bootstrap_main(_interp: &Arc<Interpreter>) {
     };
     let main_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     THREADS.lock().unwrap().push_slot(ThreadSlot {
-        entry: EntryArc(Arc::new(RefCell::new(ThreadEntry {
+        entry: EntryArc(Arc::new(std::sync::Mutex::new(ThreadEntry {
             obj_addr: maddr,
             serial: -1,
             name: "MainThread".to_string(),
@@ -439,7 +434,7 @@ pub fn bootstrap_main(_interp: &Arc<Interpreter>) {
 }
 
 /// E-safety: mark an entry done THROUGH THE SLOT atom — zero RefCell
-/// borrows (the old `entry.borrow_mut().done = true` panicked against a
+/// borrows (the old `entry.lock().unwrap_or_else(|p| p.into_inner()).done = true` panicked against a
 /// peer's stamp-time borrow of the same cell under addr-recycling).
 /// The exit rendezvous marks the MainThread slot done (serial -1, slot
 /// order stable) without borrowing the entry RefCell off-lock.
@@ -472,7 +467,7 @@ fn mark_done(addr: usize) {
 /// E-safety: completion read — never panics (try_borrow-based).
 fn entry_done(entry: &EntryArc) -> bool {
     entry
-        .try_borrow()
+        .try_lock()
         .map(|b| b.done.load(std::sync::atomic::Ordering::SeqCst))
         .unwrap_or(false)
 }
@@ -507,7 +502,7 @@ fn main_thread_entry() -> Option<EntryArc> {
         .iter()
         .find(|s| {
             s.entry
-                .try_borrow()
+                .try_lock()
                 .map(|b| b.name == "MainThread")
                 .unwrap_or(false)
         })
@@ -707,7 +702,7 @@ fn thread_state(o: &Gc<PyObject>) -> (&'static str, bool) {
     let st = match thread_entry_for_obj(o) {
         None => "initial",
         Some(e) => {
-            let b = e.borrow();
+            let b = e.lock().unwrap_or_else(|p| p.into_inner());
             if b.started && !b.done.load(std::sync::atomic::Ordering::SeqCst) {
                 "started"
             } else if b.done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -760,7 +755,7 @@ pub fn thread_start(interp: &Arc<Interpreter>, o: &Gc<PyObject>) -> EvalResult {
         let dup = candidates.iter().any(|e| {
             // A worker thread may hold its entry borrow while stamping its
             // identity; a contended borrow is NOT evidence of double-start.
-            e.try_borrow()
+            e.try_lock()
                 .map(|b| b.started && b.obj_addr != usize::MAX)
                 .unwrap_or(false)
         });
@@ -848,7 +843,7 @@ pub fn thread_start(interp: &Arc<Interpreter>, o: &Gc<PyObject>) -> EvalResult {
     }
     let wdone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     THREADS.lock().unwrap().push_slot(ThreadSlot {
-        entry: EntryArc(Arc::new(RefCell::new(ThreadEntry {
+        entry: EntryArc(Arc::new(std::sync::Mutex::new(ThreadEntry {
             obj_addr: addr,
             serial: my_serial.unwrap_or(-2),
             name: name.clone(),
@@ -1051,7 +1046,7 @@ pub fn join_wait(entry: EntryArc, timeout: Option<f64>) -> bool {
 /// observe completion with atomics ONLY (no borrow-flag reads, no
 /// non-atomic refcount traffic off-lock).
 pub fn entry_done_flag(entry: &EntryArc) -> Arc<std::sync::atomic::AtomicBool> {
-    match entry.try_borrow() {
+    match entry.try_lock() {
         Ok(b) => b.done.clone(),
         // Contended (only reachable from a non-GIL caller): the done flag
         // is process-stable once set; fall back to a bounded poll then an
@@ -1059,7 +1054,7 @@ pub fn entry_done_flag(entry: &EntryArc) -> Arc<std::sync::atomic::AtomicBool> {
         // wakes a waiter parked on a false snapshot (the loop re-checks).
         Err(_) => {
             for _ in 0..2000 {
-                if let Ok(b) = entry.try_borrow() {
+                if let Ok(b) = entry.try_lock() {
                     return b.done.clone();
                 }
                 std::thread::sleep(Duration::from_micros(50));
@@ -1206,7 +1201,11 @@ fn thread_value_for_entry(e: Option<EntryArc>) -> Value {
     // obj-table. Entries store their obj handle at construction (thread_start
     // holds it via the attrs of nothing) — simplest: MAIN side keeps a
     // mirror table addr -> Value.
-    mirror_get(e.map(|x| x.borrow().obj_addr).unwrap_or(0)).unwrap_or(Value::None)
+    mirror_get(
+        e.map(|x| x.lock().unwrap_or_else(|p| p.into_inner()).obj_addr)
+            .unwrap_or(0),
+    )
+    .unwrap_or(Value::None)
 }
 
 /// M3 (memperf audit 2026-11-06): addr -> Thread/Timer PyObject mirror. The
@@ -1383,7 +1382,7 @@ pub fn current_thread_value() -> Value {
     let e = entry_for_current().or_else(main_thread_entry);
     match e {
         Some(e) => {
-            let addr = e.borrow().obj_addr;
+            let addr = e.lock().unwrap_or_else(|p| p.into_inner()).obj_addr;
             if let Some(v) = mirror_get(addr) {
                 return v;
             }
@@ -1399,9 +1398,9 @@ pub fn current_thread_value() -> Value {
             );
             if let Value::Obj(o) = &v {
                 let new_addr = Arc::as_ptr(o).addr();
-                let old_addr = e.borrow().obj_addr;
+                let old_addr = e.lock().unwrap_or_else(|p| p.into_inner()).obj_addr;
                 mirror_put(new_addr, &v);
-                e.borrow_mut().obj_addr = new_addr;
+                e.lock().unwrap_or_else(|p| p.into_inner()).obj_addr = new_addr;
                 if old_addr != new_addr {
                     // M2: the addr mirror + by_addr index must follow the
                     // lazy bind (once per process; full rebuild is fine).
@@ -1418,7 +1417,7 @@ pub fn current_thread_value() -> Value {
 pub fn main_thread_value() -> Value {
     match main_thread_entry() {
         Some(e) => {
-            let addr = e.borrow().obj_addr;
+            let addr = e.lock().unwrap_or_else(|p| p.into_inner()).obj_addr;
             if let Some(v) = mirror_get(addr) {
                 return v;
             }
@@ -1435,7 +1434,7 @@ pub fn active_count() -> usize {
         .entries
         .iter()
         .filter(|s| {
-            let b = s.entry.borrow();
+            let b = s.entry.lock().unwrap_or_else(|p| p.into_inner());
             b.started && !b.done.load(std::sync::atomic::Ordering::SeqCst)
         })
         .count()
@@ -1448,7 +1447,7 @@ pub fn enumerate_values() -> Vec<Value> {
         .entries
         .iter()
         .filter(|s| {
-            let b = s.entry.borrow();
+            let b = s.entry.lock().unwrap_or_else(|p| p.into_inner());
             b.started && !b.done.load(std::sync::atomic::Ordering::SeqCst)
         })
         .map(|s| s.addr)
@@ -1458,13 +1457,13 @@ pub fn enumerate_values() -> Vec<Value> {
 
 pub fn get_ident_value() -> i64 {
     entry_for_current()
-        .and_then(|e| e.borrow().ident)
+        .and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).ident)
         .unwrap_or(0)
 }
 
 pub fn get_native_id_value() -> i64 {
     entry_for_current()
-        .and_then(|e| e.borrow().native_id)
+        .and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).native_id)
         .unwrap_or(current_os_tid() as i64)
 }
 
@@ -1870,7 +1869,9 @@ pub fn cancel_timer(addr: usize) {
             .and_then(|v| v.as_int())
             .and_then(|i| i.to_i64())
             .unwrap_or(-2),
-        _ => entry_for(addr).map(|e| e.borrow().serial).unwrap_or(-2),
+        _ => entry_for(addr)
+            .map(|e| e.lock().unwrap_or_else(|p| p.into_inner()).serial)
+            .unwrap_or(-2),
     };
     cancel_timer_serial(addr, serial);
 }

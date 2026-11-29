@@ -1109,7 +1109,7 @@ fn load_slots_into_ctx(ctx: &mut ExecCtx, frame: &Frame, names: &[String]) {
         }
         let v = match frame.locals.borrow().get(name) {
             Some(Loc::Slot(s)) => s.borrow().clone(),
-            Some(Loc::CellSlot(cell)) => cell.borrow().clone(),
+            Some(Loc::CellSlot(cell)) => cell.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             None => None,
         };
         ctx.slots[i] = v.unwrap_or(Value::None);

@@ -3771,7 +3771,7 @@ pub fn store_name(
     }
     if frame.declared_nonlocals.contains(name) {
         if let Some(cell) = frame.free_cells.get(name) {
-            *cell.borrow_mut() = Some(v);
+            *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
             return Ok(());
         }
         return Err(raise(
@@ -3780,7 +3780,7 @@ pub fn store_name(
         ));
     }
     if let Some(cell) = frame.my_cells.get(name) {
-        *cell.borrow_mut() = Some(v);
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
         return Ok(());
     }
     if let Some(ns) = &frame.class_ns {
@@ -10900,7 +10900,7 @@ fn bind_params(
             match locals.get(name) {
                 Some(Loc::Slot(slot)) => {
                     let cell = my_cells.get_mut(name).unwrap();
-                    *cell.borrow_mut() = slot.borrow().clone();
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = slot.borrow().clone();
                     locals.insert(name.clone(), Loc::CellSlot(cell.clone()));
                 }
                 // 02.04: forward-classified cells that are NOT bound yet
@@ -10970,10 +10970,9 @@ fn bind_params(
                         .get(name)
                         .and_then(|loc| match loc {
                             Loc::Slot(s) => s.borrow().clone(),
-                            Loc::CellSlot(c) => c.borrow().clone(),
+                            Loc::CellSlot(c) => c.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                         });
-                    let cell: CellSlot =
-                        CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
+                    let cell: CellSlot = CellSlotHandle(Arc::new(std::sync::Mutex::new(slot_val)));
                     free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
@@ -16889,7 +16888,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     let c =
                                         ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "cell");
-                                    let cur = cell.borrow().clone().unwrap_or(Value::None);
+                                    let cur = cell
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                        .unwrap_or(Value::None);
                                     let _ = c
                                         .attrs
                                         .lock()
@@ -17525,7 +17528,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     rs::with_active(rs::CELL_BACKING_T_acc(), |reg| reg.get(&key).cloned())
                 };
                 if let Some(cell) = live {
-                    return Ok(Some(cell.borrow().clone().unwrap_or(Value::None)));
+                    return Ok(Some(
+                        cell.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ));
                 }
                 if let Some(v) = o
                     .attrs

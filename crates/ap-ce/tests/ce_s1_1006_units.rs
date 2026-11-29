@@ -133,7 +133,10 @@ fn pymutex_lock_unlock_islocked() {
 fn pyfloat_as_double_null_is_nan_not_crash() {
     // SAFETY: test FFI call — NULL is the case under test (issue #27 SAFETY wave).
     let v = unsafe { ap_ce::exports::PyFloat_AsDouble(std::ptr::null_mut()) };
-    assert!(v.is_nan(), "PyFloat_AsDouble(NULL) must be NaN (CPython ABI)");
+    assert!(
+        v.is_nan(),
+        "PyFloat_AsDouble(NULL) must be NaN (CPython ABI)"
+    );
 }
 
 #[test]
@@ -141,13 +144,16 @@ fn pyunicode_as_utf8_and_size_null_is_null_not_crash() {
     let mut size: isize = 1234;
     // SAFETY: test FFI call — NULL is the case under test (issue #27 SAFETY wave).
     let p = unsafe {
-        ap_ce::exports::PyUnicode_AsUTF8AndSize(
-            std::ptr::null_mut(),
-            &mut size as *mut isize,
-        )
+        ap_ce::exports::PyUnicode_AsUTF8AndSize(std::ptr::null_mut(), &mut size as *mut isize)
     };
-    assert!(p.is_null(), "PyUnicode_AsUTF8AndSize(NULL) must return NULL");
-    assert_eq!(size, -1, "size_out must be -1 on the NULL path (CPython ABI)");
+    assert!(
+        p.is_null(),
+        "PyUnicode_AsUTF8AndSize(NULL) must return NULL"
+    );
+    assert_eq!(
+        size, -1,
+        "size_out must be -1 on the NULL path (CPython ABI)"
+    );
 }
 
 #[test]
@@ -161,7 +167,10 @@ fn pyunicode_from_string_and_size_negative_n_uses_strlen() {
     let mut size: isize = 0;
     // SAFETY: test FFI call — h is live (never freed; issue #27 SAFETY wave).
     let p = unsafe { ap_ce::exports::PyUnicode_AsUTF8AndSize(h, &mut size as *mut isize) };
-    assert_eq!(size, 5, "n=-1 must use strlen (old code wrapped to a giant len -> OOB read)");
+    assert_eq!(
+        size, 5,
+        "n=-1 must use strlen (old code wrapped to a giant len -> OOB read)"
+    );
     assert!(!p.is_null());
     // SAFETY: p points at size readable bytes + NUL (AsUTF8AndSize contract).
     let got = unsafe { std::ffi::CStr::from_ptr(p).to_str().unwrap() };

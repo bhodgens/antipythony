@@ -3919,7 +3919,9 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
                 for (k, loc) in fr.locals.borrow().iter() {
                     let v = match loc {
                         crate::frame::Loc::Slot(c) => c.borrow().clone(),
-                        crate::frame::Loc::CellSlot(c) => c.borrow().clone(),
+                        crate::frame::Loc::CellSlot(c) => {
+                            c.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     if let Some(v) = v {
                         let _ = d.set(Value::Str(PyString::new(k.as_str())), v);

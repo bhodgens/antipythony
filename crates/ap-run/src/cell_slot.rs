@@ -1,19 +1,25 @@
-//! 02.09a P4/P5: the `CellSlot` handle (`Arc<RefCell<Option<Value>>>`) with
-//! a staged Send+Sync marker. See ap_obj::markers + the int.rs contract
-//! block: the interior RefCell is touched only under the GIL v1 protocol /
-//! the owning table's Mutex; refcount traffic is Arc (Decision 1). Orphan
-//! rules forbid marking `RefCell`, hence the Deref newtype.
+//! Closure-cell handles: `Arc<Mutex<Option<Value>>>`.
+//!
+//! Audit 2026-11-28 (weak-type fix): was `Arc<RefCell<Option<Value>>>` with
+//! a staged Send+Sync marker claiming "the owning table's lock serializes
+//! mutation" — but the frame.rs borrow sites hold no such table lock (the
+//! cells travel inside `Loc` values inside frames shared cross-thread).
+//! The Mutex IS the serialization now (compiler-enforced); both staged
+//! markers are DELETED — auto Send+Sync. Hot-path note: an uncontended
+//! lock/unlock is ~15ns on the supported targets vs ~1ns for a RefCell
+//! flag; cell traffic is per-lookup (not per-bytecode) so the delta stays
+//! inside interpreter-dispatch noise.
 
 use std::ops::Deref;
 use std::sync::Arc;
 
 use ap_obj::Value;
 
-pub struct CellSlotHandle(pub Arc<std::cell::RefCell<Option<Value>>>);
+pub struct CellSlotHandle(pub Arc<std::sync::Mutex<Option<Value>>>);
 
 impl Deref for CellSlotHandle {
-    type Target = std::cell::RefCell<Option<Value>>;
-    fn deref(&self) -> &std::cell::RefCell<Option<Value>> {
+    type Target = std::sync::Mutex<Option<Value>>;
+    fn deref(&self) -> &std::sync::Mutex<Option<Value>> {
         &self.0
     }
 }
@@ -24,14 +30,8 @@ impl Clone for CellSlotHandle {
     }
 }
 
-// SAFETY: the handle is an Arc over a slot whose interior mutation is
-// serialized by the owning table's lock; the pointer itself is immutable.
-unsafe impl Send for CellSlotHandle {}
-// SAFETY: same table-lock serialization as the Send marker above.
-unsafe impl Sync for CellSlotHandle {}
-
 impl CellSlotHandle {
     pub fn new(v: Option<Value>) -> Self {
-        CellSlotHandle(Arc::new(std::cell::RefCell::new(v)))
+        CellSlotHandle(Arc::new(std::sync::Mutex::new(v)))
     }
 }

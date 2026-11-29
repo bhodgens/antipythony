@@ -39,9 +39,13 @@ pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
         0
     } else {
         // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
-        // CeObject the ce layer never frees; this is a plain isize read of the
+        // CeObject the ce layer never frees; atomic Relaxed read of the
         // emulated refcount field.
-        unsafe { (*(o as CeHandle)).ob_refcnt }
+        unsafe {
+            (*(o as CeHandle))
+                .ob_refcnt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
