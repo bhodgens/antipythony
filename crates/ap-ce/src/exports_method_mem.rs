@@ -94,8 +94,18 @@ pub extern "C" fn apx_PyFunction_Type() -> PyObjPtr {
 }
 
 fn type_token(name: &str) -> PyObjPtr {
+    // T5 R3: identity-stable mint (the CPython data-symbol dialect — the
+    // _Type tokens are process-lifetime singletons). One cache keyed by
+    // the type name; first mint wins.
+    static CACHE: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, p)) = g.iter().find(|(n, _)| n == name) {
+        return *p as PyObjPtr;
+    }
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Type, name);
-    new_handle(CeKind::Opaque, CePayload::Opaque(o)) as PyObjPtr
+    let p = new_handle(CeKind::Opaque, CePayload::Opaque(o)) as usize;
+    g.push((name.to_string(), p));
+    p as PyObjPtr
 }
 
 /// The owned type NAME behind a handle (the objectproto vtable's

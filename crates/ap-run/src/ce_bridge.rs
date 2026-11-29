@@ -94,6 +94,10 @@ fn ensure_pycall_installed() {
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).
     crate::ce_objproto::ensure_objproto_installed();
+    // T5 R3: the alias band's UNPREFIXED data symbols (PyType_Type /
+    // PyExc_* cells) must be populated before any dlopen consumer binds
+    // them — the install point is the earliest runtime-ready moment.
+    ap_ce::exports_alias::resolve_all();
 }
 
 /// Leaf 10.04: tp_new payload allocation — allocate the C-visible instance
