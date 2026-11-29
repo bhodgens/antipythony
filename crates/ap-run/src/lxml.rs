@@ -148,11 +148,8 @@ impl Clone for SharedDoc {
     }
 }
 
-// SAFETY: SharedDoc is an Arc<RefCell<LxDoc>> handle; interior mutation
-// runs under the DOCS Mutex (02.09a P4/P5 marker chain above).
-unsafe impl Send for SharedDoc {}
-// SAFETY: same DOCS-Mutex serialization as the Send marker above.
-unsafe impl Sync for SharedDoc {}
+// Audit 2026-11-28: SharedDoc's staged markers deleted — Arc<Mutex<LxDoc>>
+// is auto Send+Sync (compiler-enforced serialization).
 
 // ===========================================================================
 // HTML tokenizer + lenient tree builder (libxml2-recover-flavored subset)
