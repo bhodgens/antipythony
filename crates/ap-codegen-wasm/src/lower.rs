@@ -1611,7 +1611,11 @@ pub fn lower_module_ex(
     // — dense append after attr_get_or_raise; FN_FIRST_USER moved 78 -> 87
     // (emitter_state).
     prelude::emit_big_drivers(&mut funcs, &mut code);
-
+    // leaf wasm-d9 (D9): float repr driver (FN_FLOAT_REPR = 87) — dense
+    // append AFTER emit_big_drivers (emit order IS index assignment, so it
+    // lands on the next free slot 87); FN_FIRST_USER moved 87 -> 88
+    // (emitter_state). New FT appended at the tail: FT_F_STR = 116.
+    prelude::float_repr(&mut funcs, &mut code, &mut tab);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame
@@ -6420,11 +6424,29 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
     f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
     f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
     f.instruction(&Instruction::Throw(TAG_PYEXC));
-    // (the Throw makes the $fin-catch tail stack-polymorphic; its End was
-    // already emitted above — right after the try_table End + RefNull —
-    // mirroring emit_try_handlers)
+    // (the Throw is stack-polymorphic: control never falls out of the
+    // exception path, so the normal-path copy below can sit right after
+    // $fin-done without being reachable from an exception.)
     ctx.depth -= 1;
-    f.instruction(&Instruction::End); // $fin-done
+    // $fin-done ends here.
+    f.instruction(&Instruction::End);
+    // D11 NORMAL/HANDLED PATH (bughunt 04-wasm, 2026-11-28): the success
+    // Br(1) above targets the END of $fin-done, so the finalbody must be
+    // emitted AFTER that End to be reachable on success — while the
+    // exception path above ends in a Throw and can never fall through into
+    // it. This is the copy the old shape was missing entirely (a plain
+    // `try: ... finally: print('fin')` never printed 'fin'), and it is
+    // also the copy a MATCHED handler reaches: the handler's Br exits
+    // $out inside the try_table region, the region then completes with the
+    // null success payload, and the null test Br's here — so the
+    // exception-path copy inside the block is skipped on exactly the paths
+    // CPython skips it, and every path runs the finalbody exactly once.
+    // fin_bodies stays DISABLED while emitting this copy: it is this
+    // try's own finally, so a `return` inside it must not run it again
+    // (outer finalbodies still inline from ctx.fin_bodies).
+    for s in &ts.finalbody {
+        emit_stmt(f, s, ctx);
+    }
 }
 
 /// try/except/else without finally.

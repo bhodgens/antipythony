@@ -2516,6 +2516,308 @@ fn append_i64(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder
     });
 }
 
+// ===========================================================================
+// leaf wasm-d9 (D9): float repr — FN_FLOAT_REPR = 87, FT_F_STR = 116.
+// ===========================================================================
+/// float_repr (FT_F_STR): (f64) -> $str — CPython `repr(float)` for the
+/// corpus slice; the py_str float arm (selector 1) calls this.
+///
+/// Freestanding prelude fn: there are NO user-frame spill slots
+/// (TEMP_LOCAL_*) in the prelude, so every working value rides a local
+/// DECLARED by this function (param 0 + 12 declared, indices 1..=11 —
+/// every LocalGet/LocalSet in this body is < 12).
+///
+/// ALGORITHM. Special forms by the IEEE bit pattern
+/// (i64.reinterpret_f64): NaN -> "nan", +-Inf -> "inf"/"-inf", +-0 -> the
+/// signed zero literal. Otherwise: integer part = i64.trunc_sat(|v|)
+/// printed by FN_APPEND_I64, then fraction digits by the repeated
+/// `frac *= 10; d = trunc(frac); frac -= d` walk (each step is an exact
+/// f64 op whenever the decimal expansion terminates inside the double's
+/// precision: 1.5, 2.0, 0.5, -3.25, 123.456, 0.1, 1.1, 1/3), capped at
+/// 17 SIGNIFICANT digits (17 minus the integer digits; the integer "0"
+/// counts as none), trailing zeros trimmed (never past the last fraction
+/// digit).
+///
+/// This is the FIXED-DECIMAL (exact-expansion) form, not CPython's
+/// shortest-round-trip search. Recorded divergence classes (leaf report
+/// §5): values whose exact expansion is longer than their shortest repr
+/// (1.2 -> "1.1999999999999999", 2.675 -> "2.6749999999999998",
+/// 3.14159), magnitudes >= 1e16 and
+/// < 1e-4 (CPython switches to e-notation; the integer part here is
+/// exact up to 2^63 and SATURATED at i64 for larger magnitudes, where the
+/// fraction is dropped rather than emitting garbage digits).
+pub fn float_repr(
+    funcs: &mut wasm_encoder::FunctionSection,
+    code: &mut wasm_encoder::CodeSection,
+    strings: &mut StrTab,
+) {
+    let (nan_off, nan_len) = strings.push("nan");
+    let (inf_off, inf_len) = strings.push("inf");
+    let (ninf_off, ninf_len) = strings.push("-inf");
+    let (z_off, z_len) = strings.push("0.0");
+    let (nz_off, nz_len) = strings.push("-0.0");
+    add(
+        funcs,
+        code,
+        FT_F_STR,
+        &[
+            (2, ValType::I64), // 1 = bits, 2 = absbits
+            (1, ValType::I32), // 3 = sign
+            (1, ValType::F64), // 4 = ax (|v|)
+            (1, ValType::I64), // 5 = ip (integer part magnitude)
+            (1, ValType::I32), // 6 = ptr (write cursor)
+            (1, ValType::I32), // 7 = dot (offset of '.')
+            (1, ValType::F64), // 8 = frac
+            (3, ValType::I32), // 9 = n (digits written), 10 = digit / len,
+                               // 11 = fraction-digit cap (17 - integer digits)
+        ],
+        |f| {
+            // 1 = bits, 2 = absbits, 3 = sign
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64ReinterpretF64);
+            f.instruction(&Instruction::LocalSet(1));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64Const(0x7FFF_FFFF_FFFF_FFFF));
+            f.instruction(&Instruction::I64And);
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64Const(63));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I32WrapI64);
+            f.instruction(&Instruction::LocalSet(3));
+            // NaN: absbits > 0x7FF0_0000_0000_0000
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Const(0x7FF0_0000_0000_0000));
+            f.instruction(&Instruction::I64GtU);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            push_str_literal_seg(f, nan_off, nan_len);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            // +-Inf: absbits == 0x7FF0_0000_0000_0000
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Const(0x7FF0_0000_0000_0000));
+            f.instruction(&Instruction::I64Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            push_str_literal_seg(f, ninf_off, ninf_len);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::Else);
+            push_str_literal_seg(f, inf_off, inf_len);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // +-0: absbits == 0 (`-0.0` keeps the sign, CPython prints it)
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            push_str_literal_seg(f, nz_off, nz_len);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::Else);
+            push_str_literal_seg(f, z_off, z_len);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // finite, nonzero
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::F64Abs);
+            f.instruction(&Instruction::LocalSet(4));
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I64TruncSatF64S);
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::I32Const(fx::FLOAT_SCRATCH));
+            f.instruction(&Instruction::LocalSet(6));
+            // sign byte
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const('-' as i32));
+            f.instruction(&Instruction::I32Store8(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::End);
+            // integer digits: ptr = append_i64(ip, ptr)
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::Call(fx::FN_APPEND_I64));
+            f.instruction(&Instruction::LocalSet(6));
+            // frac = ax - convert(ip); a saturated ip (|v| >= 2^63) leaves
+            // frac >= 1 — drop the fraction instead of garbage digits.
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::F64ConvertI64S);
+            f.instruction(&Instruction::F64Sub);
+            f.instruction(&Instruction::LocalSet(8));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::F64Const(1.0f64.into()));
+            f.instruction(&Instruction::F64Ge);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::F64Const(0.0f64.into()));
+            f.instruction(&Instruction::LocalSet(8));
+            f.instruction(&Instruction::End);
+            // '.' (always present: Python floats print as "N.0", never "N")
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const('.' as i32));
+            f.instruction(&Instruction::I32Store8(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(7));
+            // cap = 17 - (significant INTEGER digits): a value whose decimal
+            // form fits CPython's 17-significant-digit budget terminates
+            // inside that budget, so capping at 17 TOTAL significant digits
+            // (not 17 fraction digits) makes the fixed-decimal slice agree
+            // with shortest-round-trip for the literal-shaped class
+            // (123.456, 1.1, 0.14285714285714285). The integer part `0`
+            // contributes no significant digit.
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Const(fx::FLOAT_SCRATCH));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I64Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::I32Const(17));
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(11));
+            // cap >= 1: a saturated magnitude must still print ".0"
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::End);
+            // dot = offset of the '.' just written; frac == 0 -> ".0",
+            // else the digit walk
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::F64Const(0.0f64.into()));
+            f.instruction(&Instruction::F64Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const('0' as i32));
+            f.instruction(&Instruction::I32Store8(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            // n >= cap -> stop (17-significant-digit budget exhausted)
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::I32GeU);
+            f.instruction(&Instruction::BrIf(1));
+            // frac == 0 -> stop (exact expansion terminated)
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::F64Const(0.0f64.into()));
+            f.instruction(&Instruction::F64Eq);
+            f.instruction(&Instruction::BrIf(1));
+            // frac *= 10; digit = trunc(frac); write; frac -= digit
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::F64Const(10.0f64.into()));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(8));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I32TruncSatF64S);
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(10));
+            f.instruction(&Instruction::I32Const('0' as i32));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::I32Store8(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::LocalGet(10));
+            f.instruction(&Instruction::F64ConvertI32S);
+            f.instruction(&Instruction::F64Sub);
+            f.instruction(&Instruction::LocalSet(8));
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // trailing-zero trim, never past the last fraction digit
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32LeU);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::I32Load8U(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::I32Const('0' as i32));
+            f.instruction(&Instruction::I32Ne);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // str_from_bytes(FLOAT_SCRATCH, ptr - FLOAT_SCRATCH)
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Const(fx::FLOAT_SCRATCH));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::I32Const(fx::FLOAT_SCRATCH));
+            f.instruction(&Instruction::LocalGet(10));
+            f.instruction(&Instruction::Call(fx::FN_STR_FROM_BYTES));
+        },
+    );
+}
+
 /// int_to_str (FT_O_STR): (x) -> $str — decimal repr of an int/bool.
 fn int_to_str(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::CodeSection) {
     add(
@@ -2812,9 +3114,10 @@ fn py_str(
             f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // float (1): v1 goes through int_to_str on the truncated value —
-            // documented gap (float repr = 03.02c); the values slice prints
-            // floats only via `bool()` paths.
+            // float (1): D9 — FN_FLOAT_REPR renders the full decimal repr.
+            // The arm this replaces stopped at int_to_str(trunc(v)), so
+            // `print(1.5)` printed "1"; the truncation shape is GONE (no
+            // fallback: a float always formats exactly or is documented).
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Eq);
@@ -2823,9 +3126,7 @@ fn py_str(
 
             f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
             sget(f, T_FLOAT, F_FLOAT_VAL);
-            f.instruction(&Instruction::I64TruncSatF64S);
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
-            f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
+            f.instruction(&Instruction::Call(fx::FN_FLOAT_REPR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
             // str (3): identity (cast $pyobj -> $str)
