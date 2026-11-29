@@ -112,6 +112,32 @@ pub(crate) fn list(v: Vec<Value>) -> Value {
     Value::List(PyList::from_vec(v))
 }
 
+/// Ceiling on a *padding* count (chars for str, bytes for bytes) that any
+/// str/bytes pad arm will honour. Mirrors `ap_obj::ops::to_repeat_count`'s
+/// 1 GiB repeat cap so the two "build a huge buffer from a count" surfaces
+/// agree.
+const MAX_PAD_LEN: usize = 1 << 30;
+
+/// A2: CPython's str/bytes padding width is a `Py_ssize_t` handed to
+/// `PyUnicode_New`/`PyBytes_New`, so a width the allocator can never
+/// satisfy raises `MemoryError` ("'a'.rjust(2**62)" -> MemoryError with an
+/// EMPTY message, probed on 3.14.7; 2**63 overflows the ssize_t conversion
+/// and raises OverflowError, which `as_int_i64` already matches).
+/// `String::with_capacity`/`Vec::with_capacity` on the same width ABORTS
+/// the process instead (allocation failure -> SIGABRT), so every
+/// width-derived capacity goes through here first. Returns the capacity
+/// (`len` + `pad * fill_utf8` bytes), or MemoryError when the pad count
+/// exceeds the bound or the byte count would overflow `usize`.
+fn pad_capacity(len: usize, pad: usize, fill_utf8: usize) -> Result<usize, Flow> {
+    if pad > MAX_PAD_LEN {
+        return Err(raise("MemoryError", ""));
+    }
+    fill_utf8
+        .checked_mul(pad)
+        .and_then(|extra| extra.checked_add(len))
+        .ok_or_else(|| raise("MemoryError", ""))
+}
+
 pub(crate) fn kw<'a>(kwargs: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
@@ -20610,7 +20636,9 @@ pub fn call_builtin_values(
             }
             ("pystr", "center") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    // A2: width is a Py_ssize_t in CPython; a width it cannot
+                    // allocate raises MemoryError, it never aborts.
+                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20622,13 +20650,14 @@ pub fn call_builtin_values(
                     // the receiver, then a second Vec<char>, then collect).
                     let len = x.len();
                     let src = x.as_str();
-                    if width <= len {
+                    if width <= len as i64 {
                         return Ok(s(src.to_string()));
                     }
-                    let total = width - len;
+                    let total = (width - len as i64) as usize;
+                    let mut out =
+                        String::with_capacity(pad_capacity(src.len(), total, fill.len_utf8())?);
                     let left = total / 2;
                     let right = total - left;
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * total);
                     out.extend(std::iter::repeat_n(fill, left));
                     out.push_str(src);
                     out.extend(std::iter::repeat_n(fill, right));
@@ -20645,12 +20674,13 @@ pub fn call_builtin_values(
             }
             ("pystr", "zfill") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    // A2: same width guard as center/ljust/rjust.
+                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // D9 (memperf audit 2026-11-06): cached len + borrowed
                     // str slices (was: Vec<char> copy of the receiver plus
                     // sign/rest Vec copies plus collect-to-String rebuilds).
                     let src = x.as_str();
-                    if width <= x.len() {
+                    if width <= x.len() as i64 {
                         return Ok(s(src.to_string()));
                     }
                     // Sign stays at position 0: "-5".zfill(3) = "-05".
@@ -20659,8 +20689,8 @@ pub fn call_builtin_values(
                         _ => ("", src),
                     };
                     // sign.chars().count() + rest.chars().count() == x.len().
-                    let pad = width - x.len();
-                    let mut out = String::with_capacity(src.len() + pad);
+                    let pad = (width - x.len() as i64) as usize;
+                    let mut out = String::with_capacity(pad_capacity(src.len(), pad, 1)?);
                     out.push_str(sign);
                     for _ in 0..pad {
                         out.push('0');
@@ -20679,7 +20709,9 @@ pub fn call_builtin_values(
             }
             ("pystr", "ljust") | ("pystr", "rjust") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    // A2: width is a Py_ssize_t in CPython; an unallocatable
+                    // width raises MemoryError instead of aborting.
+                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20690,9 +20722,13 @@ pub fn call_builtin_values(
                     // pre-sized String (was: chars().count() walk, then a
                     // separate pad_s alloc + format! concat buffer).
                     let len = x.len();
-                    let pad = width.saturating_sub(len);
                     let src = x.as_str();
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * pad);
+                    if width <= len as i64 {
+                        return Ok(s(src.to_string()));
+                    }
+                    let pad = (width - len as i64) as usize;
+                    let mut out =
+                        String::with_capacity(pad_capacity(src.len(), pad, fill.len_utf8())?);
                     if fname != "ljust" {
                         out.extend(std::iter::repeat_n(fill, pad));
                     }
@@ -21533,32 +21569,38 @@ pub fn call_builtin_values(
             }
             ("pybytes", "center") | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    // A2: same width guard as the str pad arms (CPython's
+                    // bytes width is a Py_ssize_t too: b''.center(2**62) ->
+                    // MemoryError, never abort).
+                    let width_i = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     let fill = match a(2) {
                         Some(Value::Bytes(f)) if !f.is_empty() => f[0],
                         _ => b' ',
                     };
                     let len = b.len();
-                    let out: Vec<u8> = if width <= len {
+                    let out: Vec<u8> = if width_i <= len as i64 {
                         b.to_vec()
-                    } else if fname == "zfill" {
-                        let mut out = Vec::with_capacity(width);
-                        let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
-                            Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
-                            _ => (Vec::new(), b.to_vec()),
-                        };
-                        out.extend_from_slice(&sign);
-                        out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
-                        out.extend_from_slice(&body);
-                        out
                     } else {
-                        let total = width - len;
-                        let left = total / 2;
-                        let mut out = Vec::with_capacity(width);
-                        out.extend(std::iter::repeat_n(fill, left));
-                        out.extend_from_slice(b);
-                        out.extend(std::iter::repeat_n(fill, total - left));
-                        out
+                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        if fname == "zfill" {
+                            let mut out = Vec::with_capacity(width);
+                            let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
+                                Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
+                                _ => (Vec::new(), b.to_vec()),
+                            };
+                            out.extend_from_slice(&sign);
+                            out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
+                            out.extend_from_slice(&body);
+                            out
+                        } else {
+                            let total = width - len;
+                            let left = total / 2;
+                            let mut out = Vec::with_capacity(width);
+                            out.extend(std::iter::repeat_n(fill, left));
+                            out.extend_from_slice(b);
+                            out.extend(std::iter::repeat_n(fill, total - left));
+                            out
+                        }
                     };
                     return Ok(Value::Bytes(Gc::new(out)));
                 }

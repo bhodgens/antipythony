@@ -8322,8 +8322,19 @@ fn call_value_inner_impl(
                                 parts.get(2).cloned().unwrap_or(Value::None),
                             )
                         };
+                        // A11: an out-of-ssize_t index is NOT "absent" — it
+                        // saturates to the ssize_t extreme and AdjustIndices
+                        // clamps it (CPython slice(10**30, None).indices(5)
+                        // == (5, -1, -1) for step -1, (5, 5, 1) for step 1).
                         let as_i = |x: &Value, dflt: i64| -> i64 {
-                            x.as_int().and_then(|i| i.to_i64()).unwrap_or(dflt)
+                            match x.as_int() {
+                                Some(v) => v.to_i64().unwrap_or(if v.is_negative() {
+                                    i64::MIN
+                                } else {
+                                    i64::MAX
+                                }),
+                                None => dflt,
+                            }
                         };
                         let n = args
                             .first()
@@ -8338,8 +8349,18 @@ fn call_value_inner_impl(
                         if step == 0 {
                             return Err(raise("ValueError", "slice step cannot be zero"));
                         }
-                        let dflt_lo = if step < 0 { n - 1 } else { 0 };
-                        let dflt_hi = if step < 0 { -1 } else { n };
+                        // A11: PySlice_Unpack + PySlice_AdjustIndices,
+                        // translated exactly (Objects/sliceobject.c). The
+                        // None bounds are *sentinels*, not indexes: unpack
+                        // substitutes PY_SSIZE_T_MAX (or PY_SSIZE_T_MIN for
+                        // stop when step < 0) and AdjustIndices then clamps
+                        // them to len-1/len (or -1). The old code seeded the
+                        // default stop with -1 and ran it through the
+                        // negative-index arm, so -1 became len-1 and
+                        // slice(None, None, -1).indices(3) collapsed to
+                        // (2, 2, -1) instead of (2, -1, -1).
+                        let dflt_lo = if step < 0 { i64::MAX } else { 0 };
+                        let dflt_hi = if step < 0 { i64::MIN } else { i64::MAX };
                         let mut start = if matches!(lo, Value::None) {
                             dflt_lo
                         } else {
@@ -8351,22 +8372,20 @@ fn call_value_inner_impl(
                             as_i(&hi, dflt_hi)
                         };
                         if start < 0 {
-                            start += n;
+                            start = start.saturating_add(n);
                             if start < 0 {
                                 start = if step < 0 { -1 } else { 0 };
                             }
-                        }
-                        if start > n {
-                            start = n;
+                        } else if start >= n {
+                            start = if step < 0 { n - 1 } else { n };
                         }
                         if stop < 0 {
-                            stop += n;
+                            stop = stop.saturating_add(n);
                             if stop < 0 {
                                 stop = if step < 0 { -1 } else { 0 };
                             }
-                        }
-                        if stop > n {
-                            stop = n;
+                        } else if stop >= n {
+                            stop = if step < 0 { n - 1 } else { n };
                         }
                         return Ok(Value::Tuple(Gc::new(Tuple(vec![
                             Value::Int(Int::from_i64(start)),
