@@ -17215,16 +17215,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // key rides the code stub so PyCode_Addr2Line resolves
                     // this code object to its lowered line table.
                     if let Some(def) = &sig {
-                        let _ = code
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(
-                                Value::Str(PyString::new("__ap_fn_key__")),
-                                Value::Int(ap_obj::Int::from_i64(
-                                    std::sync::Arc::as_ptr(def) as i64,
-                                )),
-                            );
+                        let _ = code.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                            Value::Str(PyString::new("__ap_fn_key__")),
+                            Value::Int(ap_obj::Int::from_i64(std::sync::Arc::as_ptr(def) as i64)),
+                        );
                     }
                     // T1 (logging stack-walk): co_filename for findsource.
                     // W110: the DEFINING module's file (fn_entry_file),

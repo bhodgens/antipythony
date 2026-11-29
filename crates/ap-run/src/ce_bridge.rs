@@ -1235,9 +1235,7 @@ unsafe extern "C" fn runtime_frame_eval_dispatch(
             // FRESH dict per call; MODULE frames return f_locals = the
             // globals dict ITSELF (identity stable across calls).
             if f.is_module {
-                *out = ap_ce::runtime_ctx::ErrTbOut::Value(Value::Dict(
-                    f.globals.clone(),
-                ));
+                *out = ap_ce::runtime_ctx::ErrTbOut::Value(Value::Dict(f.globals.clone()));
                 return 0;
             }
             let snap = ap_obj::dict::PyDict::new();
