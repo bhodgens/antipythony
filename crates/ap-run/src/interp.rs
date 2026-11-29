@@ -8279,36 +8279,66 @@ fn call_value_inner_impl(
                         if step == 0 {
                             return Err(raise("ValueError", "slice step cannot be zero"));
                         }
-                        let dflt_lo = if step < 0 { n - 1 } else { 0 };
-                        let dflt_hi = if step < 0 { -1 } else { n };
-                        let mut start = if matches!(lo, Value::None) {
-                            dflt_lo
-                        } else {
-                            as_i(&lo, dflt_lo)
-                        };
-                        let mut stop = if matches!(hi, Value::None) {
-                            dflt_hi
-                        } else {
-                            as_i(&hi, dflt_hi)
-                        };
-                        if start < 0 {
-                            start += n;
-                            if start < 0 {
-                                start = if step < 0 { -1 } else { 0 };
+                        // bughunt A11 (fixwave-unsafe-soundness): port the
+                        // EXACT _PySlice_GetLongIndices semantics
+                        // (Objects/sliceobject.c — slice.indices uses the
+                        // LONG path, not PySlice_AdjustIndices): bounds are
+                        // lower = (step<0) ? -1 : 0 and upper = (step<0) ?
+                        // n-1 : n. None start/stop default to the bound on
+                        // the correct side DIRECTLY (never the += n
+                        // adjustment); a negative given index adjusts by n
+                        // then clamps to lower; a non-negative index clamps
+                        // to upper. The old code fed the -1 default through
+                        // the += n arm, so slice(None,None,-1).indices(3)
+                        // returned (2,2,-1) instead of CPython's (2,-1,-1).
+                        let lower = if step < 0 { -1 } else { 0 };
+                        let upper = if step < 0 { n - 1 } else { n };
+                        let adj = |x: &Value| -> i64 {
+                            let raw = as_i(x, if step < 0 { i64::MIN / 4 } else { i64::MAX / 4 });
+                            let raw = if matches!(x, Value::None) {
+                                if step < 0 {
+                                    i64::MIN / 4
+                                } else {
+                                    i64::MAX / 4
+                                }
+                            } else {
+                                raw
+                            };
+                            if raw < 0 {
+                                let v = raw.saturating_add(n);
+                                if v < lower {
+                                    lower
+                                } else {
+                                    v
+                                }
+                            } else if raw > upper {
+                                upper
+                            } else {
+                                raw
                             }
-                        }
-                        if start > n {
-                            start = n;
-                        }
-                        if stop < 0 {
-                            stop += n;
-                            if stop < 0 {
-                                stop = if step < 0 { -1 } else { 0 };
+                        };
+                        let start = if matches!(lo, Value::None) {
+                            // CPython: None start = upper for step<0, lower
+                            // for step>0.
+                            if step < 0 {
+                                upper
+                            } else {
+                                lower
                             }
-                        }
-                        if stop > n {
-                            stop = n;
-                        }
+                        } else {
+                            adj(&lo)
+                        };
+                        let stop = if matches!(hi, Value::None) {
+                            // CPython: None stop = lower for step<0, upper
+                            // for step>0.
+                            if step < 0 {
+                                lower
+                            } else {
+                                upper
+                            }
+                        } else {
+                            adj(&hi)
+                        };
                         return Ok(Value::Tuple(Gc::new(Tuple(vec![
                             Value::Int(Int::from_i64(start)),
                             Value::Int(Int::from_i64(stop)),
