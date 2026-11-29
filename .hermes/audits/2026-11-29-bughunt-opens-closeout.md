@@ -1,0 +1,95 @@
+# bughunt-opens-20261128 — campaign close-out (2026-11-29)
+
+Plan tree: plans/bughunt-opens-20261128/. Integration tip: branch
+plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
+
+## Status: 14 of 15 leaves landed, 1 blocked on an owner decision
+
+| Leaf | Finding | State | Commit |
+|---|---|---|---|
+| 01/01 | C1 weakref liveness after address reuse | LANDED | 099930b |
+| 01/02 | I5 dotted submodule of a native module | LANDED | d115003 |
+| 01/03 | A2 huge str/bytes pad raises MemoryError | LANDED | c8425cf |
+| 01/04 | A11 slice.indices default stop for negative step | LANDED | c8425cf |
+| 02/01 | B2/F1 surrogate representation design | LANDED (doc) | b3ebffd |
+| 02/02 | B2/F1 surrogate land, leaf A (byte carriers) | LANDED | 1c54a871 |
+| 02/02 | B2/F1 surrogate land, leaf B (consumers) | LANDED | fdf6b75f |
+| 03/01 | E1 JIT bare except SystemError | LANDED | 2a77d53 |
+| 04/01 | D9 wasm float repr | LANDED PARTIAL | 71bd376 |
+| 04/02 | D11 wasm finally on the unhandled path | LANDED | 71bd376 |
+| 04/03 | D10/D2 big-int coordination | CLOSED by verification (D2 fixed; D10 and the 3-limb print gap stay with fix-wasm-bigint) | docs commit |
+| 04/04 | Dnew3 wasm function repr | BLOCKED: owner decision | — |
+| 05/01 | C-API survey G1-G12 | LANDED (survey) | — |
+| 05/02 | G2, G5, G7 | LANDED | 63b72c5f |
+| 05/03 | G1, G3, G9, G11 | LANDED | 17ed8ef |
+| 05/04 | G4, G6, G8, G10, G12 | LANDED | 4e4e43ea |
+
+## What the fixes change, in one line each
+
+- C1: a weakref entry dies when the registry holds the only strong clone, and a
+  taken death is latched on the token, so a recycled address cannot resurrect it.
+- I5: `import json.decoder` resolves native package children as parent-module
+  attributes; `__import__` returns the top package unless fromlist is non-empty.
+- A2: str/bytes pad widths are bounded before allocation and raise MemoryError.
+- A11: `slice.indices` is an exact `PySlice_Unpack`/`PySlice_AdjustIndices`
+  translation (24-row CPython truth table pinned).
+- B2/F1: lone surrogates live in a WTF-8 byte carrier, never in a Rust `str`;
+  no `from_utf8_unchecked` call site remains. json, format, f-strings, print,
+  str.encode, iteration, slicing and the chars()-based methods are CPython-exact.
+- E1: the vestigial MatchExc region comparison is gone (the helper ABI also had
+  one parameter too few, which wrote `ctx.slots[0xFFFFFFFF]`).
+- D9: a float repr driver at the true prelude tail; PARTIAL because it prints a
+  fixed decimal, not the shortest round-trip (issue #43).
+- D11: the finalbody now runs on the normal and handled paths, which had been
+  skipping it entirely (the filed report had the polarity inverted).
+- C-API: vectorcall argument marshalling, contended PyMutex, shared-handle
+  payloads (RwLock + atomic refcount), error-state discipline at the call and
+  import-init boundaries, length validation, catchable dynamic exceptions,
+  tp_new return values, uninitialised frame-row writes, and instance payload
+  plus value_map retention.
+
+## Verification actually performed on the merged tree (main@a64e995f + 4 stacks)
+
+- `cargo test --workspace`: 27 suites, 26 ok on the first pass; the 27th
+  (`ast_getattr_fence`) was a build-profile artifact — it ran the debug probe
+  with the release probe's 600 s deadline and passed at 3600 s (1594 s actual).
+  See issue #50.
+- ap-conform values slice: 53/53.
+- recheck2: 14 rows, 0 diff. recheck1: 26 rows, 1 diff (I5), and that row prints
+  a module, so it measures module `__repr__` (issue #49), not the import.
+- C-API: 12/12 probes green (g1/g3/g5/g6/g7/g7_init/g10 byte-identical to their
+  CPython arms; g2/g4/g8/g9/g11 match their antipythony pins).
+- wasm: `print(1.5)`, `print(2.0)`, `print(-3.25)` and the normal-finally shape
+  byte-identical; the unhandled-finally shape matches on stdout+rc.
+
+## Deliberate divergences recorded (not defects to re-fix)
+
+- CPython crashes on NULL/misaligned C-API arguments; we raise SystemError
+  (tests/ce-s1/ce03-conversion-probes.md).
+- G2 has no CPython oracle: under the GIL CPython deadlocks on the contended
+  probe shape. The pin is termination plus deterministic rows.
+- D9 prints exact-expansion decimals, so non-dyadic values can differ in the
+  digits (issue #43).
+- Tracebacks omit CPython's source-line echo and caret, and stdout is flushed
+  before stderr on the abort path; both are pre-existing renderer divergences.
+- AST for a literal whose source had `\ud800` shows U+FFFD (the AST must stay
+  ruff-valid); the runtime value is exact.
+
+## Open follow-ups filed during the campaign
+
+#43 wasm float shortest round-trip, #44 wasm finally with break/continue,
+#45 JIT bare re-raise, #46 C1 address-only weakref residual in interp.rs,
+#47 Vectorcall/VectorcallDict nargsf masking, #48 seven surrogate consumer
+families still hitting the fence, #49 module `__repr__`, #50 ast fence
+debug-deadline fallback.
+
+## Blocked: Dnew3 (wasm function repr)
+
+The only unstarted leaf. CPython prints `<function A.m at 0x...>`; wasm prints
+`<function m>`. Because an address differs every run, byte-exact pins are
+impossible if one is printed. The three options (match CPython with a minted id
+and mask the pin to `0xADDR`; keep the deterministic shape and record the
+divergence; print a fixed placeholder) are priced in the plan's master.md. The
+leaf also loses the qualname (`<function m>` where CPython prints
+`<function A.m>`) and bound methods print `<m object at 0x...>` on both
+backends, so the qualname and bound-method shapes are separate defects.
