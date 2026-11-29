@@ -1,0 +1,283 @@
+# unsafe review sheet: ap-cli   total sites: 14
+========================================================================
+crates/ap-cli/tests/ast_getattr_fence.rs:19  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+include!("gate_watchdog.rs");
+
+fn interpreter_gate() {
+    gate_watchdog_acquire();
+}
+
+#[cfg(target_os = "macos")]
+fn memory_pressure_ok() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr() as *const libc::c_char,
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+
+========================================================================
+crates/ap-cli/tests/common/gate_watchdog.rs:80  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        },
+        Err(_) => Some(DEFAULT_WAIT_SECS),
+    }
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/common/gate_watchdog.rs:81  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Err(_) => Some(DEFAULT_WAIT_SECS),
+    }
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+
+========================================================================
+crates/ap-cli/tests/common/gate_watchdog.rs:137  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+fn holder_liveness(pid: u32, recorded_start: u64) -> HolderLiveness {
+    match process_start_time_secs(pid) {
+        Some(start) if start == recorded_start => HolderLiveness::Alive,
+        Some(_) => HolderLiveness::Reused,
+        None => {
+            // Uninspectable: fall back to signal-0 probing. On EPERM (a
+            // foreign-uid process with the same pid) treat as Gone — the
+            // takeover attempt is still protected by LOCK_NB.
+            let rc = unsafe { libc::kill(pid as libc::c_int, 0) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/common/gate_watchdog.rs:193  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let _ = std::io::Seek::seek(file, std::io::SeekFrom::Start(0));
+    let _ = std::io::Write::write_all(file, record.as_bytes());
+    let _ = std::io::Write::flush(file); // &mut File: Write impl is via &File
+    let _ = file.sync_all();
+}
+
+/// One non-blocking exclusive flock attempt: `Ok(())` = acquired.
+fn try_flock_ex(file: &std::fs::File) -> bool {
+    use std::os::fd::AsFd as _;
+    use std::os::fd::AsRawFd as _;
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/common/mod.rs:166  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let path = std::env::temp_dir().join("aprun_heavy_gate.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open heavy-gate lock file");
+        // Blocking flock: the second gate script waits here, it does not
+        // fail. libc is a direct dependency of ap-run (os.utime arm), so it
+        // is already in this test crate's dependency closure.
+        let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/common/mod.rs:174  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // fail. libc is a direct dependency of ap-run (os.utime arm), so it
+        // is already in this test crate's dependency closure.
+        let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "flock on heavy-gate lock failed");
+        Self { file }
+    }
+}
+
+impl Drop for HeavyGateLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_fd().as_raw_fd(), libc::LOCK_UN) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/common/mod.rs:196  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// kern.memorystatus_vm_pressure_level (macOS, 1=normal 2=warning
+/// 3=critical) or checks Linux PSI-free fallback (MemAvailable). Errors OPEN
+/// (skip the gate) on any read failure: an unreadable pressure metric must
+/// not break the suite, only a READ pressure value gates.
+#[cfg(target_os = "macos")]
+fn memory_pressure_ok() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let sysctl_name =
+        std::ffi::CString::new("kern.memorystatus_vm_pressure_level").expect("static sysctl name");
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        libc::sysctlbyname(
+            sysctl_name.as_ptr(),
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+
+========================================================================
+crates/ap-cli/tests/common/mod.rs:336  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    child.wait_with_output().expect("collect fenced output")
+}
+
+/// Resident footprint of `pid` in BYTES. macOS: proc_pid_rusage
+/// ri_phys_footprint (jetsam's own metric). Linux: /proc/<pid>/status VmRSS.
+/// `None` = unreadable - the watchdog counts consecutive failures and kills
+/// the child (fail closed). Mirrors crates/ap-run/tests/common/mod.rs.
+#[cfg(target_os = "macos")]
+fn footprint_bytes_of(pid: u32) -> Option<u64> {
+    unsafe {
+--- site ---
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V0,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        );
+        if rc != 0 {
+            return None;
+        }
+        Some(info.ri_phys_footprint)
+
+========================================================================
+crates/ap-cli/tests/gate_watchdog.rs:80  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        },
+        Err(_) => Some(DEFAULT_WAIT_SECS),
+    }
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/gate_watchdog.rs:81  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Err(_) => Some(DEFAULT_WAIT_SECS),
+    }
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+
+========================================================================
+crates/ap-cli/tests/gate_watchdog.rs:137  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+fn holder_liveness(pid: u32, recorded_start: u64) -> HolderLiveness {
+    match process_start_time_secs(pid) {
+        Some(start) if start == recorded_start => HolderLiveness::Alive,
+        Some(_) => HolderLiveness::Reused,
+        None => {
+            // Uninspectable: fall back to signal-0 probing. On EPERM (a
+            // foreign-uid process with the same pid) treat as Gone — the
+            // takeover attempt is still protected by LOCK_NB.
+            let rc = unsafe { libc::kill(pid as libc::c_int, 0) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/gate_watchdog.rs:193  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let _ = std::io::Seek::seek(file, std::io::SeekFrom::Start(0));
+    let _ = std::io::Write::write_all(file, record.as_bytes());
+    let _ = std::io::Write::flush(file); // &mut File: Write impl is via &File
+    let _ = file.sync_all();
+}
+
+/// One non-blocking exclusive flock attempt: `Ok(())` = acquired.
+fn try_flock_ex(file: &std::fs::File) -> bool {
+    use std::os::fd::AsFd as _;
+    use std::os::fd::AsRawFd as _;
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+--- site ---
+
+
+========================================================================
+crates/ap-cli/tests/tier_mode_differential.rs:51  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+fn interpreter_gate() {
+    gate_watchdog_acquire();
+}
+
+#[cfg(target_os = "macos")]
+fn memory_pressure_ok() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let name = b"kern.memorystatus_vm_pressure_level\0";
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )

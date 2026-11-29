@@ -1,0 +1,269 @@
+# unsafe review sheet: ap-gc   total sites: 12
+========================================================================
+crates/ap-gc/src/gcmod.rs:1152  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    // payload pointer is the first word. Probe it as the
+                    // registry key (the same shape value_addr derives).
+                    // SAFETY: slot_addr = frame_fp + slot.fp_offset is an
+                    // interior stack address named by the safepoint map compiled
+                    // for this JIT frame; mapped_frames_from resolved it against
+                    // a live captured fp chain, so the frame is on-stack and live
+                    // for the whole walk. Stack slots hold 16-byte `Value`s whose
+                    // first word is the heap payload pointer (the same shape
+                    // value_addr derives), so reading one usize from the aligned
+                    // slot cannot fault or misinterpret memory.
+                    let payload = unsafe { *(slot_addr as *const usize) };
+--- site ---
+
+
+========================================================================
+crates/ap-gc/src/gcmod.rs:1185  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if slot.fp_offset >= 0 {
+                    let slot_addr = frame_fp.wrapping_add(slot.fp_offset as usize);
+                    // SAFETY: slot_addr = frame_fp + slot.fp_offset is an
+                    // interior stack address named by the safepoint map compiled
+                    // for this JIT frame; mapped_frames_from resolved it against
+                    // a live captured fp chain, so the frame is on-stack and live
+                    // for the whole walk. Stack slots hold 16-byte `Value`s whose
+                    // first word is the heap payload pointer (the same shape
+                    // value_addr derives), so reading one usize from the aligned
+                    // slot cannot fault or misinterpret memory.
+                    let payload = unsafe { *(slot_addr as *const usize) };
+--- site ---
+
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:184  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+///
+/// # Safety
+///
+/// `fp` must be the caller's own frame-pointer base (the intended call
+/// site is the JIT entry seam immediately after the prologue, reading
+/// its rbp via inline asm), and the frame must stay live until
+/// [`clear_capture_point`] runs on the same thread. A stale capture
+/// makes the collector read dangling stack memory — the seam MUST clear
+/// on every exit path (pon's trampoline discipline).
+#[cfg_attr(not(test), allow(dead_code))] // consumed by the ap-run jit_hook seam
+pub unsafe fn set_capture_point(fp: usize) {
+--- site ---
+pub unsafe fn set_capture_point(fp: usize) {
+    CAPTURE_POINT.with(|c| c.set(fp));
+}
+
+/// Clear this thread's capture (the JIT exit seam).
+pub fn clear_capture_point() {
+    CAPTURE_POINT.with(|c| c.set(0));
+}
+
+/// Read the caller's own frame-pointer base (aarch64: `fp` = x29 = bp).
+///
+/// This is the ONLY inline-asm site in the shim and it is trivially
+/// shape-checked: it copies the frame register into a local.
+#[inline(always)]
+pub fn caller_frame_pointer() -> usize {
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:203  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Read the caller's own frame-pointer base (aarch64: `fp` = x29 = bp).
+///
+/// This is the ONLY inline-asm site in the shim and it is trivially
+/// shape-checked: it copies the frame register into a local.
+#[inline(always)]
+pub fn caller_frame_pointer() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fp: usize;
+        // SAFETY: reads the frame-pointer register; pure, no memory access.
+        unsafe { std::arch::asm!("mov {}, fp", out(reg) fp, options(nomem, nostack)) };
+--- site ---
+
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:210  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    {
+        let fp: usize;
+        // SAFETY: reads the frame-pointer register; pure, no memory access.
+        unsafe { std::arch::asm!("mov {}, fp", out(reg) fp, options(nomem, nostack)) };
+        fp
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fp: usize;
+        // SAFETY: reads the base-pointer register; pure, no memory access.
+        unsafe { std::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack)) };
+--- site ---
+
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:258  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+///
+/// # Safety
+///
+/// `first_fp` must be a valid frame-pointer base for a LIVE frame on the
+/// calling thread's stack (the intended caller reads rbp at a safepoint
+/// or passes a captured value). Every dereference here walks the chain
+/// per the contract above; the monotonic + depth guards make a corrupted
+/// link a bounded stop, not a fault window wider than the raw walk
+/// itself. Callers inside the collector use the captured-at-safepoint
+/// fp handed up by the codegen trampoline, never a synthesized value.
+pub unsafe fn fp_chain_walk(first_fp: usize) -> Vec<WalkedFrame> {
+--- site ---
+pub unsafe fn fp_chain_walk(first_fp: usize) -> Vec<WalkedFrame> {
+    let mut out = Vec::new();
+    let mut fp = first_fp;
+    let mut prev_fp = usize::MAX;
+    for _ in 0..FP_CHAIN_MAX_DEPTH {
+        if fp == 0 {
+            break;
+        }
+        // The return address lives at [fp+8], the caller's fp at [fp].
+        let saved_fp = *(fp as *const usize);
+        let ret = *(fp.wrapping_add(8) as *const usize);
+        out.push(WalkedFrame {
+            fp,
+            return_address: ret,
+        });
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:319  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// a registered map contributes that map's live slots (as
+/// `(slot_fp_address, &[StackRootSlot])` pairs the consumer reads root
+/// payload pointers from); every UNMAPPED frame is counted (probe
+/// surface) and covered by the conservative floor instead of enumerated.
+/// This is the exact shape the MMTk `Scanning::scan_roots_in_mutator_thread`
+/// native-frame arm hands to the binding in stage 2 — the data, not the
+/// policy, is the shim.
+pub fn mapped_frames_from(first_fp: usize) -> Vec<(usize, SafepointEntry)> {
+    // SAFETY: `first_fp` is captured from a live frame per the raw walk
+    // contract above; the guards bound every iteration.
+    let frames = unsafe { fp_chain_walk(first_fp) };
+--- site ---
+
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:497  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    fn walker_stops_at_null_link() {
+        // Build a chain trailer in a local buffer: [fp+0] = 0 (null
+        // caller link), [fp+8] = the synthetic return address. The walk
+        // must yield exactly one frame and stop.
+        let mut buf = [0usize; 4];
+        let base = buf.as_mut_ptr() as usize;
+        // SAFETY: `base` is a live local buffer this test owns for the whole
+        // walk; the two writes build one synthetic frame trailer inside it and
+        // the null saved-fp terminates the chain on the first frame, so the
+        // walker dereferences only this buffer.
+        unsafe {
+--- site ---
+        unsafe {
+            *(base as *mut usize) = 0; // saved fp: null => terminator
+            *((base + 8) as *mut usize) = 0x0000_5aa3; // return address
+            let frames = fp_chain_walk(base);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].return_address, 0x0000_5aa3);
+            assert_eq!(frames[0].fp, base);
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:518  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    fn walker_stops_at_non_monotonic_link() {
+        // saved fp BELOW the current fp = corrupted link: the guard must
+        // stop before following it (one frame reported, no wild read).
+        let mut buf = [0usize; 4];
+        let base = buf.as_mut_ptr() as usize;
+        let bogus = base.wrapping_sub(0x1000); // "caller" below us
+                                               // SAFETY: `base` addresses a live local buffer owned for the
+                                               // whole walk; the written link is deliberately below the
+                                               // current fp, so the monotonic guard stops before
+                                               // dereferencing it — only this buffer is read.
+        unsafe {
+--- site ---
+        unsafe {
+            *(base as *mut usize) = bogus;
+            *((base + 8) as *mut usize) = 0x0000_5aa4;
+            let frames = fp_chain_walk(base);
+            assert_eq!(frames.len(), 1, "non-monotonic link must stop the walk");
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:539  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // garbage) must stop at FP_CHAIN_MAX_DEPTH, not loop forever.
+        // Build a ring: each link points 16 bytes up within one buffer
+        // is non-monotonic... so instead build a monotonic ASCENDING
+        // chain in a big buffer (caller fp ABOVE current — legal shape).
+        let n = 64usize;
+        let mut buf = vec![0usize; n * 2];
+        let base = buf.as_mut_ptr() as usize;
+        // SAFETY: every fp the chain links to (base + i*16, i < n) is inside
+        // this live n*2-usize heap buffer the test owns for the walk's
+        // duration; the terminating link is null.
+        unsafe {
+--- site ---
+        unsafe {
+            for i in 0..n {
+                let fp = base + i * 16;
+                let next = if i + 1 < n { fp + 16 } else { 0 };
+                *(fp as *mut usize) = next; // caller fp (above => monotonic)
+                *((fp + 8) as *mut usize) = 0x0000_5aa5;
+            }
+            let frames = fp_chain_walk(base);
+            assert_eq!(frames.len(), n, "chain of {n} links walks fully");
+            // The stats counter observed every walked frame (probe seam).
+            assert!(
+                walked_frame_count() >= n as u64,
+                "walk counter must track walked frames"
+            );
+            // Depth guard is structural: FP_CHAIN_MAX_DEPTH bounds any
+            // walk; assert the constant is the documented value.
+            assert_eq!(FP_CHAIN_MAX_DEPTH, 16_384);
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:570  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    fn mapped_frames_joins_walk_and_maps() {
+        let _g = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_safepoints();
+        let mut buf = [0usize; 4];
+        let base = buf.as_mut_ptr() as usize;
+        let ra = 0x0000_5aa6usize;
+        register_safepoint(ra, vec![StackRootSlot { fp_offset: 24 }]);
+        // SAFETY: `base` addresses a live local buffer owned for the whole
+        // walk; the written trailer builds one frame with a null caller link,
+        // so only this buffer is dereferenced.
+        unsafe {
+--- site ---
+        unsafe {
+            *(base as *mut usize) = 0; // null caller link
+            *((base + 8) as *mut usize) = ra;
+            let mapped = mapped_frames_from(base);
+            assert_eq!(mapped.len(), 1);
+            assert_eq!(mapped[0].0, base);
+            assert_eq!(mapped[0].1.roots, vec![StackRootSlot { fp_offset: 24 }]);
+
+========================================================================
+crates/ap-gc/src/rootscan.rs:584  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            assert_eq!(mapped.len(), 1);
+            assert_eq!(mapped[0].0, base);
+            assert_eq!(mapped[0].1.roots, vec![StackRootSlot { fp_offset: 24 }]);
+        }
+        // An unmapped frame is counted, not reported.
+        let mut buf2 = [0usize; 4];
+        let base2 = buf2.as_mut_ptr() as usize;
+        // SAFETY: same shape as the block above — a live local buffer holds
+        // one synthetic frame (null caller link), so the walk stays inside
+        // this test's memory.
+        unsafe {
+--- site ---
+        unsafe {
+            *(base2 as *mut usize) = 0;
+            *((base2 + 8) as *mut usize) = 0x0000_0c0f_fee0_usize & 0xffff_ffff;
+            let mapped2 = mapped_frames_from(base2);
+            assert!(mapped2.is_empty(), "unmapped frame contributes nothing");
+            assert!(unmapped_frame_count() >= 1);

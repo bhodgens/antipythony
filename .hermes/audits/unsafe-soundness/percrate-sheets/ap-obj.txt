@@ -1,0 +1,252 @@
+# unsafe review sheet: ap-obj   total sites: 14
+========================================================================
+crates/ap-obj/src/int.rs:753  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        debug_assert!(limb_bytes >= mag_bytes);
+        // Clamp to `length`: any limb byte beyond it is proven zero (the
+        // magnitude fits in `length` bytes — bits() check above), so
+        // truncating the copy is exact (the not-limb-aligned-length case:
+        // 71 bits -> 3 limbs = 12 bytes but length may be 9).
+        let n = limb_bytes.min(length);
+        if cfg!(target_endian = "little") {
+            // SAFETY: `limbs` is a valid u32 slice (in-bounds via len()*4);
+            // reinterpreted as u8 bytes, the first `n` (<= limb_bytes, proven
+            // above) are read and copied — alignment holds for u8.
+            let src = unsafe { std::slice::from_raw_parts(limbs.as_ptr() as *const u8, n) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/src/wtf8.rs:57  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    } else {
+        buf[0] = 0xF0 | (cp >> 18) as u8;
+        buf[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+        buf[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        buf[3] = 0x80 | (cp & 0x3F) as u8;
+        4
+    };
+    // SAFETY: buf[..n] is byte-well-formed UTF-8 by construction (the
+    // WTF-8 surrogate form included); str's invariant is byte-well-
+    // formedness, and has_surrogates gates every chars()-based consumer.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..n]) });
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/common/gate_watchdog.rs:83  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/common/gate_watchdog.rs:87  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+
+========================================================================
+crates/ap-obj/tests/common/gate_watchdog.rs:146  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match process_start_time_secs(pid) {
+        Some(start) if start == recorded_start => HolderLiveness::Alive,
+        Some(_) => HolderLiveness::Reused,
+        None => {
+            // Uninspectable: fall back to signal-0 probing. On EPERM (a
+            // foreign-uid process with the same pid) treat as Gone — the
+            // takeover attempt is still protected by LOCK_NB.
+            // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+            // on fds and pid values this harness itself created or probed;
+            // no lifetime crosses the block.
+            let rc = unsafe { libc::kill(pid as libc::c_int, 0) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/common/gate_watchdog.rs:205  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let _ = file.sync_all();
+}
+
+/// One non-blocking exclusive flock attempt: `Ok(())` = acquired.
+fn try_flock_ex(file: &std::fs::File) -> bool {
+    use std::os::fd::AsFd as _;
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/common/mod.rs:135  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// True when the machine is NOT under critical memory pressure (same
+/// metrics + open-on-unreadable policy as ap-run's common::memory_pressure_ok).
+#[cfg(target_os = "macos")]
+fn memory_pressure_ok() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: test-only harness — libc flock on an fd this harness
+    // opened; the file guard keeps the fd alive for the call.
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr() as *const libc::c_char,
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+
+========================================================================
+crates/ap-obj/tests/gate_wait_expiry_smoke.rs:50  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let mut holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open holder");
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let acquired = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_wait_expiry_smoke.rs:86  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "waiter must exit 7 (actionable panic at deadline); got {status:?}"
+    );
+
+    // Release our hold.
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_watchdog_test.rs:68  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+fn gate_free() -> bool {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path())
+        .expect("open gate lock");
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_watchdog_test.rs:73  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        .open(lock_path())
+        .expect("open gate lock");
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+        // on fds and pid values this harness itself created or probed;
+        // no lifetime crosses the block.
+        unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_UN) };
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_watchdog_test.rs:107  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path())
+        .expect("child: open gate lock");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let acquired = loop {
+        // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+        // on fds and pid values this harness itself created or probed;
+        // no lifetime crosses the block.
+        if unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 } {
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_watchdog_test.rs:239  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path())
+        .expect("open gate lock");
+    assert!(
+        // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+        // on fds and pid values this harness itself created or probed;
+        // no lifetime crosses the block.
+        unsafe { libc::flock(holder.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 },
+--- site ---
+
+
+========================================================================
+crates/ap-obj/tests/gate_watchdog_test.rs:263  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(pid, std::process::id());
+    assert_eq!(
+        common::gate_watchdog::process_start_time_secs(pid),
+        Some(start),
+        "live holder must present a matching start time (no false-stale)"
+    );
+
+    // SAFETY: test-only harness — libc flock/proc_bsdinfo/kill calls
+    // on fds and pid values this harness itself created or probed;
+    // no lifetime crosses the block.
+    unsafe { libc::flock(holder.as_fd().as_raw_fd(), libc::LOCK_UN) };
+--- site ---
+

@@ -1,0 +1,1095 @@
+# impl/trait-only sheet (extractor v2 - these were missed by v1)
+# total: 39 sites
+
+======================================================================
+crates/ap-codegen-native/src/tierup.rs:149  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+pub struct FastPathHandle {
+    /// `extern "C" fn(*mut ExecCtx) -> i32` fast-path entry.
+    pub fast_ptr: *const u8,
+    /// Typed-region count (diagnostics / the install stats line).
+    pub regions: usize,
+}
+
+// SAFETY: `fast_ptr` points into JIT memory that is never freed
+// (`free_memory` is never called anywhere; the cranelift-jit default
+// memory provider leaks mapped code on drop by design) and is immutable
+// after finalize_definitions. Nothing is mutated through it.
+unsafe impl Send for FastPathHandle {}
+--- site + 12 lines ---
+unsafe impl Send for FastPathHandle {}
+
+// ===========================================================================
+// 02.05f — OSR-entry compile requests (through the SAME driver: the OSR
+// entry compile is the expensive half moved off the mutator, exactly the
+// discipline the tier-1 fast path follows).
+// ===========================================================================
+
+/// An OSR-entry compile request (mutator → compiler thread): the fn
+/// identity the registry keys on (the def-pointer fn_key) + the header
+/// to enter at + the lowered cfg (moved; deterministic lowering).
+pub struct OsrCompileRequest {
+
+======================================================================
+crates/ap-codegen-native/src/tierup.rs:178  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+/// A finished OSR entry, shipped from the compiler thread to a mutator.
+/// Plain data (blob pinned on the compiler thread — pin-until-retire).
+#[derive(Debug, Clone, Copy)]
+pub struct OsrEntryHandle {
+    /// `extern "C" fn(*mut ExecCtx, *const OsrTransferBuffer) -> i32`.
+    pub ptr: *const u8,
+    pub header: u32,
+}
+
+// SAFETY: same reasoning as FastPathHandle — never-freed JIT memory,
+// immutable after finalize.
+unsafe impl Send for OsrEntryHandle {}
+--- site + 12 lines ---
+unsafe impl Send for OsrEntryHandle {}
+
+/// Compiler-thread OSR completion: the handle or a disable marker
+/// (ineligible live set / compile error — never retried; the poll then
+/// answers null forever for that header).
+pub type OsrCompletion = Result<OsrEntryHandle, ()>;
+
+/// Call an OSR entry with a transfer buffer, returning its raw status
+/// (0 = completed — ret parked in ctx; 1 = exception parked in
+/// ctx.pending_exc). The mutator's dispatch arm consumes the status.
+///
+/// # Safety
+
+======================================================================
+crates/ap-codegen-native/src/tierup.rs:283  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    #[allow(dead_code)]
+    ptr: *const u8,
+    /// The fast path's owning blob — retained on the compiler thread until
+    /// shutdown (pin-until-retire; the mapped code survives the drop via
+    /// the provider's leak-on-drop design).
+    _blob: cranelift_jit::JITModule,
+}
+
+// SAFETY: the blob is never freed and the pointer is immutable after
+// finalize; the map is local to the compiler thread (no cross-thread
+// access at all — pointers are handed out by value).
+unsafe impl Send for PinnedFastPath {}
+--- site + 12 lines ---
+unsafe impl Send for PinnedFastPath {}
+
+/// Compiler-thread completion record: the handle for installs, or a
+/// disable marker (compile failed / no typed region).
+type Completion = Result<FastPathHandle, ()>;
+
+/// The per-driver completion hand-off (compiler → mutator). Per-INSTANCE,
+/// not process-global: concurrent drivers (parallel test binaries, the
+/// unit suite) must never see each other's completions.
+#[derive(Default)]
+struct Completions {
+    inner: Mutex<HashMap<usize, Completion>>,
+
+======================================================================
+crates/ap-obj/src/markers.rs:23  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+use crate::classes::TypeObject;
+use crate::dict::{PyDict, PySet};
+use crate::object::PyObject;
+use crate::value::{PyList, PyString, Tuple};
+
+// PyString: interior state is two atomic idempotent caches (entry 27
+// CONVERTED; entry 28 converted in 02.09a P4 after the hash-domain audit —
+// the -1 => -2 CPython-parity normalization keeps the 0-sentinel domain
+// clean; both same-value races, benign by construction). Sync is actually
+// PROVEN for this type, not just staged.
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Send for PyString {}
+--- site + 12 lines ---
+unsafe impl Send for PyString {}
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Sync for PyString {}
+
+// Tuple: immutable payload (Vec<Value> fixed at construction; audit entry
+// 30 — "first candidate for unsafe impl Sync once the refcount story
+// lands"). The Vec is never mutated; only the Arc counts move.
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+
+
+======================================================================
+crates/ap-obj/src/markers.rs:25  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+use crate::object::PyObject;
+use crate::value::{PyList, PyString, Tuple};
+
+// PyString: interior state is two atomic idempotent caches (entry 27
+// CONVERTED; entry 28 converted in 02.09a P4 after the hash-domain audit —
+// the -1 => -2 CPython-parity normalization keeps the 0-sentinel domain
+// clean; both same-value races, benign by construction). Sync is actually
+// PROVEN for this type, not just staged.
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Send for PyString {}
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Sync for PyString {}
+--- site + 12 lines ---
+unsafe impl Sync for PyString {}
+
+// Tuple: immutable payload (Vec<Value> fixed at construction; audit entry
+// 30 — "first candidate for unsafe impl Sync once the refcount story
+// lands"). The Vec is never mutated; only the Arc counts move.
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+
+======================================================================
+crates/ap-obj/src/markers.rs:31  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// clean; both same-value races, benign by construction). Sync is actually
+// PROVEN for this type, not just staged.
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Send for PyString {}
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Sync for PyString {}
+
+// Tuple: immutable payload (Vec<Value> fixed at construction; audit entry
+// 30 — "first candidate for unsafe impl Sync once the refcount story
+// lands"). The Vec is never mutated; only the Arc counts move.
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Send for Tuple {}
+--- site + 12 lines ---
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+
+======================================================================
+crates/ap-obj/src/markers.rs:33  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Send for PyString {}
+// SAFETY: interior state is two atomic idempotent caches (hash normalized -1=>-2 and the converted-entry cache) whose same-value races are benign by construction — Sync is proven for this type, not just staged (module docs / 02.09a P4 audit).
+unsafe impl Sync for PyString {}
+
+// Tuple: immutable payload (Vec<Value> fixed at construction; audit entry
+// 30 — "first candidate for unsafe impl Sync once the refcount story
+// lands"). The Vec is never mutated; only the Arc counts move.
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+--- site + 12 lines ---
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+
+======================================================================
+crates/ap-obj/src/markers.rs:40  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// lands"). The Vec is never mutated; only the Arc counts move.
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+--- site + 12 lines ---
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+
+======================================================================
+crates/ap-obj/src/markers.rs:42  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+unsafe impl Send for Tuple {}
+// SAFETY: the payload Vec<Value> is fixed at construction and never mutated afterward, so cross-thread shared access is read-only over immutable data (audit entry 30).
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+--- site + 12 lines ---
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+
+======================================================================
+crates/ap-obj/src/markers.rs:44  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+unsafe impl Sync for Tuple {}
+
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+--- site + 12 lines ---
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+
+======================================================================
+crates/ap-obj/src/markers.rs:46  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// Staged (RefCell/Mutex interiors — sound under the GIL/mutex protocol):
+// PyObject (18 RefCell fields), PyDict (state + epoch), PySet (state),
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+--- site + 12 lines ---
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+
+======================================================================
+crates/ap-obj/src/markers.rs:48  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// PyList (items + allocated), TypeObject (mro[Mutex, write-once frozen in
+// 02.09a P4]/dict/metaclass/class_value).
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+--- site + 12 lines ---
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+
+
+======================================================================
+crates/ap-obj/src/markers.rs:50  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Send for PyObject {}
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+--- site + 12 lines ---
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+
+// The non-Gc Value payloads are plain data (Send+Sync by construction).
+// `Value` itself derives them once every Gc payload is covered — the
+
+======================================================================
+crates/ap-obj/src/markers.rs:52  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: all interior mutability lives in RefCell/Mutex fields that the no-GIL worker-serialization protocol keeps from concurrent borrows (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyObject {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+--- site + 12 lines ---
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+
+// The non-Gc Value payloads are plain data (Send+Sync by construction).
+// `Value` itself derives them once every Gc payload is covered — the
+// enum-level marker the registry tables' Send bounds resolve through.
+
+======================================================================
+crates/ap-obj/src/markers.rs:54  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyDict {}
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+--- site + 12 lines ---
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+
+// The non-Gc Value payloads are plain data (Send+Sync by construction).
+// `Value` itself derives them once every Gc payload is covered — the
+// enum-level marker the registry tables' Send bounds resolve through.
+
+======================================================================
+crates/ap-obj/src/markers.rs:56  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: interior state (state + epoch cells) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyDict {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+--- site + 12 lines ---
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+
+// The non-Gc Value payloads are plain data (Send+Sync by construction).
+// `Value` itself derives them once every Gc payload is covered — the
+// enum-level marker the registry tables' Send bounds resolve through.
+
+======================================================================
+crates/ap-obj/src/markers.rs:58  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PySet {}
+// SAFETY: interior state (state cell) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PySet {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Send for PyList {}
+// SAFETY: interior state (items + allocated flag) is only mutated under the no-GIL worker-serialization protocol (02.09a P4/P5 staged markers).
+unsafe impl Sync for PyList {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Send for TypeObject {}
+// SAFETY: interior state (mro Mutex write-once frozen per 02.09a P4, plus dict/metaclass/class_value) is only mutated under the no-GIL worker-serialization protocol.
+unsafe impl Sync for TypeObject {}
+--- site + 12 lines ---
+unsafe impl Sync for TypeObject {}
+
+// The non-Gc Value payloads are plain data (Send+Sync by construction).
+// `Value` itself derives them once every Gc payload is covered — the
+// enum-level marker the registry tables' Send bounds resolve through.
+
+======================================================================
+crates/ap-run/src/aot_runtime.rs:53  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    pub name_table: Vec<String>,
+    /// The static IC payload pointer + slot count (never recorded in
+    /// tier-0-native code; the layout rides the row for the future
+    /// in-binary adaptive tier).
+    pub ic_ptr: *mut u8,
+    pub ic_len: u32,
+}
+
+// SAFETY: shared with jit_hook's pointer discipline — the manifest lives
+// in the binary's __DATA segment for the process lifetime; entries are
+// registered once before any module code runs and read-only afterwards.
+unsafe impl Send for AotFnEntry {}
+--- site + 12 lines ---
+unsafe impl Send for AotFnEntry {}
+// SAFETY: same read-only-after-registration invariant as the Send marker
+// above; concurrent readers never mutate an AotFnEntry.
+unsafe impl Sync for AotFnEntry {}
+
+static MANIFEST: OnceLock<Vec<AotFnEntry>> = OnceLock::new();
+static BY_NAME: OnceLock<HashMap<String, usize>> = OnceLock::new();
+
+/// CRT registration (once, before run_module).
+pub fn set_manifest(entries: Vec<AotFnEntry>) {
+    let mut by_name = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+
+======================================================================
+crates/ap-run/src/aot_runtime.rs:56  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    /// in-binary adaptive tier).
+    pub ic_ptr: *mut u8,
+    pub ic_len: u32,
+}
+
+// SAFETY: shared with jit_hook's pointer discipline — the manifest lives
+// in the binary's __DATA segment for the process lifetime; entries are
+// registered once before any module code runs and read-only afterwards.
+unsafe impl Send for AotFnEntry {}
+// SAFETY: same read-only-after-registration invariant as the Send marker
+// above; concurrent readers never mutate an AotFnEntry.
+unsafe impl Sync for AotFnEntry {}
+--- site + 12 lines ---
+unsafe impl Sync for AotFnEntry {}
+
+static MANIFEST: OnceLock<Vec<AotFnEntry>> = OnceLock::new();
+static BY_NAME: OnceLock<HashMap<String, usize>> = OnceLock::new();
+
+/// CRT registration (once, before run_module).
+pub fn set_manifest(entries: Vec<AotFnEntry>) {
+    let mut by_name = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        by_name.insert(e.qualname.clone(), i);
+    }
+    let _ = BY_NAME.set(by_name);
+
+======================================================================
+crates/ap-run/src/cell_slot.rs:29  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    }
+}
+
+impl Clone for CellSlotHandle {
+    fn clone(&self) -> Self {
+        CellSlotHandle(self.0.clone())
+    }
+}
+
+// SAFETY: the handle is an Arc over a slot whose interior mutation is
+// serialized by the owning table's lock; the pointer itself is immutable.
+unsafe impl Send for CellSlotHandle {}
+--- site + 12 lines ---
+unsafe impl Send for CellSlotHandle {}
+// SAFETY: same table-lock serialization as the Send marker above.
+unsafe impl Sync for CellSlotHandle {}
+
+impl CellSlotHandle {
+    pub fn new(v: Option<Value>) -> Self {
+        CellSlotHandle(Arc::new(std::cell::RefCell::new(v)))
+    }
+}
+
+======================================================================
+crates/ap-run/src/cell_slot.rs:31  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+
+impl Clone for CellSlotHandle {
+    fn clone(&self) -> Self {
+        CellSlotHandle(self.0.clone())
+    }
+}
+
+// SAFETY: the handle is an Arc over a slot whose interior mutation is
+// serialized by the owning table's lock; the pointer itself is immutable.
+unsafe impl Send for CellSlotHandle {}
+// SAFETY: same table-lock serialization as the Send marker above.
+unsafe impl Sync for CellSlotHandle {}
+--- site + 12 lines ---
+unsafe impl Sync for CellSlotHandle {}
+
+impl CellSlotHandle {
+    pub fn new(v: Option<Value>) -> Self {
+        CellSlotHandle(Arc::new(std::cell::RefCell::new(v)))
+    }
+}
+
+======================================================================
+crates/ap-run/src/frame.rs:729  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// every shared executor interior on Interpreter (frame_stack, registry,
+// iterators, generators, super_stack, current_exception, stdout, tb_frames,
+// depth, exit_code, ...) is a Mutex/RwLock with a documented cross-thread
+// contract at the field; FnRegistry is RwLock (F1); refcount traffic is Arc
+// (Decision 1). The remaining Cell fields (depth/recursion_limit/exit_code
+// were converted too) — no Cell remains on a cross-thread path. Any new
+// RefCell/Cell added to this struct breaks the marker's soundness proof.
+// SAFETY: 02.09b worker-only-serialization discipline — fields are Arc
+// handles (refcount traffic atomic, Decision 1); the FnRegistry is an
+// RwLock (F1); no RefCell/Cell remains on a cross-thread path. Any new
+// interior-mutability field added here breaks this marker's soundness.
+unsafe impl Send for Interpreter {}
+--- site + 12 lines ---
+unsafe impl Send for Interpreter {}
+// SAFETY: same Arc/RwLock interior as the Send marker above; every
+// mutation path holds the registry or worker lock first.
+unsafe impl Sync for Interpreter {}
+
+impl Interpreter {
+    /// The Arc'd handle (panics when called before run_module sets it).
+    pub fn rc(&self) -> std::sync::Arc<Interpreter> {
+        self.self_rc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+
+======================================================================
+crates/ap-run/src/frame.rs:732  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// contract at the field; FnRegistry is RwLock (F1); refcount traffic is Arc
+// (Decision 1). The remaining Cell fields (depth/recursion_limit/exit_code
+// were converted too) — no Cell remains on a cross-thread path. Any new
+// RefCell/Cell added to this struct breaks the marker's soundness proof.
+// SAFETY: 02.09b worker-only-serialization discipline — fields are Arc
+// handles (refcount traffic atomic, Decision 1); the FnRegistry is an
+// RwLock (F1); no RefCell/Cell remains on a cross-thread path. Any new
+// interior-mutability field added here breaks this marker's soundness.
+unsafe impl Send for Interpreter {}
+// SAFETY: same Arc/RwLock interior as the Send marker above; every
+// mutation path holds the registry or worker lock first.
+unsafe impl Sync for Interpreter {}
+--- site + 12 lines ---
+unsafe impl Sync for Interpreter {}
+
+impl Interpreter {
+    /// The Arc'd handle (panics when called before run_module sets it).
+    pub fn rc(&self) -> std::sync::Arc<Interpreter> {
+        self.self_rc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .expect("interpreter self handle set at entry")
+    }
+
+======================================================================
+crates/ap-run/src/generators.rs:888  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    }
+}
+
+// SAFETY: the region has a guard page at its low end (the first `page_size`
+// bytes of the mapping are PROT_NONE), exposes >= MIN_STACK_SIZE usable
+// bytes, base/limit are page-aligned (mmap_len is page-rounded, base is the
+// mapping end), and nothing else aliases the usable span while a Coroutine
+// owns it. Same contract as corosensei's DefaultStack (we replicate its
+// unix layout 1:1); on Drop the region is either pooled (exclusive owner
+// hand-off) or unmapped.
+#[cfg(unix)]
+unsafe impl corosensei::stack::Stack for PooledStack {
+--- site + 12 lines ---
+unsafe impl corosensei::stack::Stack for PooledStack {
+    #[inline]
+    fn base(&self) -> corosensei::stack::StackPointer {
+        self.base
+    }
+    #[inline]
+    fn limit(&self) -> corosensei::stack::StackPointer {
+        corosensei::stack::StackPointer::new(self.base.get() - self.mmap_len).unwrap()
+    }
+}
+
+#[cfg(not(unix))]
+
+======================================================================
+crates/ap-run/src/generators.rs:912  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    fn new(usable: usize) -> Result<Self, std::io::Error> {
+        Ok(PooledStack {
+            raw: 0,
+            mmap_len: 0,
+            base: corosensei::stack::StackPointer::new(corosensei::stack::STACK_ALIGNMENT).unwrap(),
+            inner: corosensei::stack::DefaultStack::new(usable)?,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+unsafe impl corosensei::stack::Stack for PooledStack {
+--- site + 12 lines ---
+unsafe impl corosensei::stack::Stack for PooledStack {
+    #[inline]
+    fn base(&self) -> corosensei::stack::StackPointer {
+        self.inner.base()
+    }
+    #[inline]
+    fn limit(&self) -> corosensei::stack::StackPointer {
+        self.inner.limit()
+    }
+    #[inline]
+    fn teb_fields(&self) -> corosensei::stack::StackTebFields {
+        self.inner.teb_fields()
+
+======================================================================
+crates/ap-run/src/lxml.rs:119  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    pub root: usize,
+    pub base_url: Option<String>,
+}
+
+// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
+// LxDoc itself is an immutable arena; the RefCell the compiler flags lives
+// in the DOCS table's Arc<RefCell<LxDoc>> slots. All slot mutation happens
+// under the process-global DOCS Mutex (the table's lock is the
+// serialization the type system cannot see); refcount traffic is Arc.
+// SAFETY: 02.09a P4/P5 staged marker (see comment above) — slot mutation
+// happens only under the DOCS Mutex; refcount traffic is Arc.
+unsafe impl Send for LxDoc {}
+--- site + 12 lines ---
+unsafe impl Send for LxDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for LxDoc {}
+
+impl LxDoc {
+    fn get(&self, idx: usize) -> &LxNode {
+        &self.nodes[idx]
+    }
+    fn get_mut(&mut self, idx: usize) -> &mut LxNode {
+        &mut self.nodes[idx]
+    }
+}
+
+======================================================================
+crates/ap-run/src/lxml.rs:121  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+}
+
+// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
+// LxDoc itself is an immutable arena; the RefCell the compiler flags lives
+// in the DOCS table's Arc<RefCell<LxDoc>> slots. All slot mutation happens
+// under the process-global DOCS Mutex (the table's lock is the
+// serialization the type system cannot see); refcount traffic is Arc.
+// SAFETY: 02.09a P4/P5 staged marker (see comment above) — slot mutation
+// happens only under the DOCS Mutex; refcount traffic is Arc.
+unsafe impl Send for LxDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for LxDoc {}
+--- site + 12 lines ---
+unsafe impl Sync for LxDoc {}
+
+impl LxDoc {
+    fn get(&self, idx: usize) -> &LxNode {
+        &self.nodes[idx]
+    }
+    fn get_mut(&mut self, idx: usize) -> &mut LxNode {
+        &mut self.nodes[idx]
+    }
+}
+
+/// The shared document every element object of one parse points at.
+
+======================================================================
+crates/ap-run/src/lxml.rs:157  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    }
+}
+
+impl Clone for SharedDoc {
+    fn clone(&self) -> Self {
+        SharedDoc(self.0.clone())
+    }
+}
+
+// SAFETY: SharedDoc is an Arc<RefCell<LxDoc>> handle; interior mutation
+// runs under the DOCS Mutex (02.09a P4/P5 marker chain above).
+unsafe impl Send for SharedDoc {}
+--- site + 12 lines ---
+unsafe impl Send for SharedDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for SharedDoc {}
+
+// ===========================================================================
+// HTML tokenizer + lenient tree builder (libxml2-recover-flavored subset)
+// ===========================================================================
+
+/// Void elements (HTML5): never take children, serialize unclosed in html mode.
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+
+======================================================================
+crates/ap-run/src/lxml.rs:159  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+
+impl Clone for SharedDoc {
+    fn clone(&self) -> Self {
+        SharedDoc(self.0.clone())
+    }
+}
+
+// SAFETY: SharedDoc is an Arc<RefCell<LxDoc>> handle; interior mutation
+// runs under the DOCS Mutex (02.09a P4/P5 marker chain above).
+unsafe impl Send for SharedDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for SharedDoc {}
+--- site + 12 lines ---
+unsafe impl Sync for SharedDoc {}
+
+// ===========================================================================
+// HTML tokenizer + lenient tree builder (libxml2-recover-flavored subset)
+// ===========================================================================
+
+/// Void elements (HTML5): never take children, serialize unclosed in html mode.
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+
+======================================================================
+crates/ap-run/src/lxml.rs:1570  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+/// the DOCS table Mutex serializes every slot touch).
+pub struct WeakDoc(pub std::sync::Weak<std::cell::RefCell<LxDoc>>);
+
+impl WeakDoc {
+    fn upgrade(&self) -> Option<SharedDoc> {
+        self.0.upgrade().map(SharedDoc)
+    }
+}
+
+// SAFETY: WeakDoc upgrades to SharedDoc only; every upgrade+mutate
+// sequence runs under the DOCS Mutex (02.09a P4/P5 marker chain).
+unsafe impl Send for WeakDoc {}
+--- site + 12 lines ---
+unsafe impl Send for WeakDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for WeakDoc {}
+
+impl Clone for WeakDoc {
+    fn clone(&self) -> Self {
+        WeakDoc(self.0.clone())
+    }
+}
+
+pub(crate) struct DocRegistry {
+    docs: Vec<Option<WeakDoc>>,
+
+======================================================================
+crates/ap-run/src/lxml.rs:1572  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+
+impl WeakDoc {
+    fn upgrade(&self) -> Option<SharedDoc> {
+        self.0.upgrade().map(SharedDoc)
+    }
+}
+
+// SAFETY: WeakDoc upgrades to SharedDoc only; every upgrade+mutate
+// sequence runs under the DOCS Mutex (02.09a P4/P5 marker chain).
+unsafe impl Send for WeakDoc {}
+// SAFETY: same DOCS-Mutex serialization as the Send marker above.
+unsafe impl Sync for WeakDoc {}
+--- site + 12 lines ---
+unsafe impl Sync for WeakDoc {}
+
+impl Clone for WeakDoc {
+    fn clone(&self) -> Self {
+        WeakDoc(self.0.clone())
+    }
+}
+
+pub(crate) struct DocRegistry {
+    docs: Vec<Option<WeakDoc>>,
+    /// Pin window: doc ids whose strong Arc is retained, oldest-first.
+    pins: std::collections::VecDeque<SharedDoc>,
+
+======================================================================
+crates/ap-run/src/lxml.rs:1612  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// throughout, same retired unsafe carrier as the threading tables.
+// 02.09a P4/P5 staged marker: the DocRegistry pins hold Arc<RefCell<LxDoc>>
+// slots; every slot mutation happens under the DOCS Mutex (the table's lock
+// is the serialization the type system cannot see). LxDoc's own marker is
+// at its definition.
+#[allow(dead_code)] // witness type: carries the marker, never constructed
+struct PinsAreTableLocked {
+    _p: std::marker::PhantomData<Arc<std::cell::RefCell<LxDoc>>>,
+}
+// SAFETY: witness type (never constructed); its PhantomData carries the
+// Arc<RefCell<LxDoc>> slots whose mutations are DOCS-Mutex-serialized.
+unsafe impl Send for PinsAreTableLocked {}
+--- site + 12 lines ---
+unsafe impl Send for PinsAreTableLocked {}
+// SAFETY: same witness/PhantomData argument as the Send marker above.
+unsafe impl Sync for PinsAreTableLocked {}
+static DOCS: std::sync::LazyLock<std::sync::Mutex<DocRegistry>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(DocRegistry {
+        docs: Vec::new(),
+        pins: std::collections::VecDeque::new(),
+        free: Vec::new(),
+        awaiting: Vec::new(),
+    })
+});
+
+
+======================================================================
+crates/ap-run/src/lxml.rs:1614  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// slots; every slot mutation happens under the DOCS Mutex (the table's lock
+// is the serialization the type system cannot see). LxDoc's own marker is
+// at its definition.
+#[allow(dead_code)] // witness type: carries the marker, never constructed
+struct PinsAreTableLocked {
+    _p: std::marker::PhantomData<Arc<std::cell::RefCell<LxDoc>>>,
+}
+// SAFETY: witness type (never constructed); its PhantomData carries the
+// Arc<RefCell<LxDoc>> slots whose mutations are DOCS-Mutex-serialized.
+unsafe impl Send for PinsAreTableLocked {}
+// SAFETY: same witness/PhantomData argument as the Send marker above.
+unsafe impl Sync for PinsAreTableLocked {}
+--- site + 12 lines ---
+unsafe impl Sync for PinsAreTableLocked {}
+static DOCS: std::sync::LazyLock<std::sync::Mutex<DocRegistry>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(DocRegistry {
+        docs: Vec::new(),
+        pins: std::collections::VecDeque::new(),
+        free: Vec::new(),
+        awaiting: Vec::new(),
+    })
+});
+
+/// Max simultaneously-pinned document DOMs (the working set). Scrapy/pytest
+/// touch one page at a time; 64 covers any table-heavy script too.
+
+======================================================================
+crates/ap-run/src/send_value.rs:29  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+use ap_obj::Value;
+
+/// A `Value` legally transferred across threads. NOT `Sync` — deref only
+/// behind the owning table's mutex.
+pub struct SendValue(pub Value);
+
+// SAFETY: `Value` is a plain data enum over `Arc` handles; moving it across
+// threads copies the 16 bytes and bumps/drops atomic refcounts. No
+// thread-local state is reachable through the move itself. Consumers are
+// required (contract above) to touch the interior only under the owning
+// table's mutex, which preserves the happens-before the old GIL provided.
+unsafe impl Send for SendValue {}
+--- site + 12 lines ---
+unsafe impl Send for SendValue {}
+
+/// A boxed payload legally transferred across threads (worker reclaim
+/// queue). Same move-safety argument as `SendValue`; same mutex contract.
+pub struct SendBox(pub Box<dyn std::any::Any>);
+
+// SAFETY: same move-safety argument as SendValue above; the payload is
+// touched only by the thread that dequeues it from the reclaim queue.
+unsafe impl Send for SendBox {}
+
+======================================================================
+crates/ap-run/src/send_value.rs:37  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+// thread-local state is reachable through the move itself. Consumers are
+// required (contract above) to touch the interior only under the owning
+// table's mutex, which preserves the happens-before the old GIL provided.
+unsafe impl Send for SendValue {}
+
+/// A boxed payload legally transferred across threads (worker reclaim
+/// queue). Same move-safety argument as `SendValue`; same mutex contract.
+pub struct SendBox(pub Box<dyn std::any::Any>);
+
+// SAFETY: same move-safety argument as SendValue above; the payload is
+// touched only by the thread that dequeues it from the reclaim queue.
+unsafe impl Send for SendBox {}
+--- site + 12 lines ---
+unsafe impl Send for SendBox {}
+
+======================================================================
+crates/ap-run/src/threading.rs:137  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    pub ident: Option<i64>,
+    pub native_id: Option<i64>,
+}
+
+// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
+// ThreadEntry lives behind EntryArc slots in the
+// process-global THREADS table; every borrow is table-lock + GIL
+// serialized (E-safety: the done flag is a shared AtomicBool precisely so
+// completion marking never borrows). Refcount traffic is Arc.
+// SAFETY: ThreadEntry fields are atomics/Arc handles; the raw tid is a
+// plain integer. All interior state moves through those atomic fields.
+unsafe impl Send for ThreadEntry {}
+--- site + 12 lines ---
+unsafe impl Send for ThreadEntry {}
+// SAFETY: same atomics-only interior as the Send marker above.
+unsafe impl Sync for ThreadEntry {}
+
+// ---------------------------------------------------------------------------
+// GLOBAL registry state (02.07 redesign): worker OS threads run the SAME
+// interpreter object, so the thread registry / primitive table / local
+// namespaces must be process-global. Every access is GIL-serialized by
+// protocol; the Mutex wrappers satisfy the compiler. Value-payload slots
+// (ThreadEntry cells, prim payloads) are staged Send+Sync via per-type
+// markers (02.09a P4/P5 — see ap_obj::markers + int.rs contract); the
+// retired retired unsafe carrier  is gone.
+
+======================================================================
+crates/ap-run/src/threading.rs:139  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+}
+
+// 02.09a P4/P5 staged marker (see ap_obj::markers + int.rs contract):
+// ThreadEntry lives behind EntryArc slots in the
+// process-global THREADS table; every borrow is table-lock + GIL
+// serialized (E-safety: the done flag is a shared AtomicBool precisely so
+// completion marking never borrows). Refcount traffic is Arc.
+// SAFETY: ThreadEntry fields are atomics/Arc handles; the raw tid is a
+// plain integer. All interior state moves through those atomic fields.
+unsafe impl Send for ThreadEntry {}
+// SAFETY: same atomics-only interior as the Send marker above.
+unsafe impl Sync for ThreadEntry {}
+--- site + 12 lines ---
+unsafe impl Sync for ThreadEntry {}
+
+// ---------------------------------------------------------------------------
+// GLOBAL registry state (02.07 redesign): worker OS threads run the SAME
+// interpreter object, so the thread registry / primitive table / local
+// namespaces must be process-global. Every access is GIL-serialized by
+// protocol; the Mutex wrappers satisfy the compiler. Value-payload slots
+// (ThreadEntry cells, prim payloads) are staged Send+Sync via per-type
+// markers (02.09a P4/P5 — see ap_obj::markers + int.rs contract); the
+// retired retired unsafe carrier  is gone.
+// ---------------------------------------------------------------------------
+
+
+======================================================================
+crates/ap-run/src/threading.rs:188  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+    }
+}
+
+impl Clone for EntryArc {
+    fn clone(&self) -> Self {
+        EntryArc(self.0.clone())
+    }
+}
+
+// SAFETY: EntryArc is an Arc handle over mutex-protected reclaim state;
+// refcount traffic is atomic, so a move between threads is sound.
+unsafe impl Send for EntryArc {}
+--- site + 12 lines ---
+unsafe impl Send for EntryArc {}
+// SAFETY: same Arc/mutex interior as the Send marker above.
+unsafe impl Sync for EntryArc {}
+
+pub struct ThreadSlot {
+    pub entry: EntryArc,
+    /// E-safety: clone of the entry's done atom — the worker marks
+    /// completion through the table index WITHOUT borrowing the RefCell.
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+    /// Mirror of ThreadEntry.daemon (immutable after push; lets
+    /// wait_for_non_daemons filter via atomics — zero Arc clones).
+    pub daemon: bool,
+
+======================================================================
+crates/ap-run/src/threading.rs:190  [impl]
+--- before (last 8 lines, SAFETY comments) ---
+
+impl Clone for EntryArc {
+    fn clone(&self) -> Self {
+        EntryArc(self.0.clone())
+    }
+}
+
+// SAFETY: EntryArc is an Arc handle over mutex-protected reclaim state;
+// refcount traffic is atomic, so a move between threads is sound.
+unsafe impl Send for EntryArc {}
+// SAFETY: same Arc/mutex interior as the Send marker above.
+unsafe impl Sync for EntryArc {}
+--- site + 12 lines ---
+unsafe impl Sync for EntryArc {}
+
+pub struct ThreadSlot {
+    pub entry: EntryArc,
+    /// E-safety: clone of the entry's done atom — the worker marks
+    /// completion through the table index WITHOUT borrowing the RefCell.
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+    /// Mirror of ThreadEntry.daemon (immutable after push; lets
+    /// wait_for_non_daemons filter via atomics — zero Arc clones).
+    pub daemon: bool,
+    /// Mirror of ThreadEntry.obj_addr (the MainThread lazy-bind path
+    /// refreshes it via reindex_addr).

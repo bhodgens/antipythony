@@ -1,0 +1,17 @@
+# unsafe review sheet: ap-parse   total sites: 1
+========================================================================
+crates/ap-parse/src/surrogates.rs:65  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        3
+    } else {
+        buf[0] = 0xF0 | (cp >> 18) as u8;
+        buf[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+        buf[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        buf[3] = 0x80 | (cp & 0x3F) as u8;
+        4
+    };
+    // SAFETY: buf[..n] is a well-formed UTF-8 sequence by construction
+    // (including the WTF-8 surrogate form, which is byte-well-formed).
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..n]) });
+--- site ---
+

@@ -1,0 +1,2921 @@
+# unsafe review sheet: ap-run   total sites: 147
+========================================================================
+crates/ap-run/src/aot_runtime.rs:37  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use ap_codegen_native::runtime::ExecCtx;
+use ap_obj::value::Value;
+
+/// One registered AOT function (one manifest row, filled by the CRT).
+pub struct AotFnEntry {
+    /// `apfn_<def-name>` — matched against the main module's def names.
+    pub qualname: String,
+    /// The linked function's entry (`extern "C" fn(*mut ExecCtx) -> i32`).
+--- site ---
+    /// The linked function's entry (`extern "C" fn(*mut ExecCtx) -> i32`).
+
+========================================================================
+crates/ap-run/src/aot_runtime.rs:112  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// at the CRT boundary (catch_unwind), not here.
+pub fn call_body(
+    index: usize,
+    interp: &Arc<crate::frame::Interpreter>,
+    frame: &Arc<crate::frame::Frame>,
+    entry: &crate::frame::FnEntry,
+) -> Result<Value, crate::Flow> {
+    let manifest = MANIFEST.get().expect("AOT dispatch before registration");
+    let aot = &manifest[index];
+    // SAFETY: aot.code_ptr is a finalized native code entry registered by the AoT
+    // linker with exactly this extern "C" fn(*mut ExecCtx) -> i32 signature; the
+--- site ---
+    // linker with exactly this extern "C" fn(*mut ExecCtx) -> i32 signature; the
+
+========================================================================
+crates/ap-run/src/aot_runtime.rs:114  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    index: usize,
+    interp: &Arc<crate::frame::Interpreter>,
+    frame: &Arc<crate::frame::Frame>,
+    entry: &crate::frame::FnEntry,
+) -> Result<Value, crate::Flow> {
+    let manifest = MANIFEST.get().expect("AOT dispatch before registration");
+    let aot = &manifest[index];
+    // SAFETY: aot.code_ptr is a finalized native code entry registered by the AoT
+    // linker with exactly this extern "C" fn(*mut ExecCtx) -> i32 signature; the
+    // manifest is built from the same emit that produced the pointer.
+    let code: extern "C" fn(*mut ExecCtx) -> i32 = unsafe { std::mem::transmute(aot.code_ptr) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/aot_runtime.rs:114  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    index: usize,
+    interp: &Arc<crate::frame::Interpreter>,
+    frame: &Arc<crate::frame::Frame>,
+    entry: &crate::frame::FnEntry,
+) -> Result<Value, crate::Flow> {
+    let manifest = MANIFEST.get().expect("AOT dispatch before registration");
+    let aot = &manifest[index];
+    // SAFETY: aot.code_ptr is a finalized native code entry registered by the AoT
+    // linker with exactly this extern "C" fn(*mut ExecCtx) -> i32 signature; the
+    // manifest is built from the same emit that produced the pointer.
+    let code: extern "C" fn(*mut ExecCtx) -> i32 = unsafe { std::mem::transmute(aot.code_ptr) };
+--- site ---
+    let code: extern "C" fn(*mut ExecCtx) -> i32 = unsafe { std::mem::transmute(aot.code_ptr) };
+
+========================================================================
+crates/ap-run/src/aot_runtime.rs:151  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // these cells by layout — all EMPTY, pitch-frozen).
+    ctx.ic_base = aot.ic_ptr as *mut ap_codegen_native::feedback::FeedbackCell;
+    ctx.ic_len = aot.ic_len;
+    crate::jit_hook::aot_load_slots(&mut ctx, frame, &names);
+
+    // 02.05g root-shim seam (identical to jit_call_body): capture this
+    // host frame as the fp-chain walk start for the duration of the call.
+    // SAFETY: caller_frame_pointer() is read at the seam itself (the caller's
+    // own frame) and the frame outlives the code() call below; clear_capture_point()
+    // runs on every exit path immediately after, per rootscan's capture-point contract.
+    unsafe { ap_gc::set_capture_point(ap_gc::caller_frame_pointer()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3591  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if x.is_nan() || x.is_infinite() {
+                    return Ok(f(f64::NAN));
+                }
+                let ax = x.abs();
+                if ax == 0.0 {
+                    return Ok(f(f64::MIN_POSITIVE));
+                }
+                Ok(f(f64::from_bits(ax.to_bits() + 1) - ax))
+            }
+            // SAFETY: libc math function cbrt() with a plain f64 argument and f64 return — no pointer or lifetime preconditions.
+            "cbrt" => Ok(f(unsafe { sysmath::cbrt(one_f64_arg(args, "cbrt")?) })),
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3594  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let ax = x.abs();
+                if ax == 0.0 {
+                    return Ok(f(f64::MIN_POSITIVE));
+                }
+                Ok(f(f64::from_bits(ax.to_bits() + 1) - ax))
+            }
+            // SAFETY: libc math function cbrt() with a plain f64 argument and f64 return — no pointer or lifetime preconditions.
+            "cbrt" => Ok(f(unsafe { sysmath::cbrt(one_f64_arg(args, "cbrt")?) })),
+            "erf" => Ok(f(erf(one_f64_arg(args, "erf")?))),
+            // SAFETY: libc math function erfc() with a plain f64 argument and f64 return — no pointer or lifetime preconditions.
+            "erfc" => Ok(f(unsafe { sysmath::erfc(one_f64_arg(args, "erfc")?) })),
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3935  [externC]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    {
+        r = (absx - 0.5).mul_add(ln_f64(absx + LANCZOS_G - 0.5) - 1.0, r);
+    }
+    if x < 0.0 {
+        r = LOG_PI - ln_f64(m_sinpi(absx).abs()) - ln_f64(absx) - r;
+    }
+    r
+}
+
+mod sysmath {
+    extern "C" {
+--- site ---
+    extern "C" {
+        pub fn erf(x: f64) -> f64;
+        pub fn erfc(x: f64) -> f64;
+        // NOT plain `cbrt`: the link pulls a LOCAL `cbrt` symbol (pow
+        // (x,1/3) semantics -> cbrt(27)==3.0 exactly) which wins static-
+        // link resolution over glibc's true cbrt (3.0000000000000004) and
+        // silently diverged from the linux reference CPython's math.cbrt
+        // (CI stdlib differential, 2026-11-25). The single-@ versioned
+        // link_name binds glibc's implementation directly (verified on the
+        // x86_64-gnu probe; gated to that triple because symbol versions
+        // are arch/glibc-specific — aarch64 says @GLIBC_2.17, and
+        // darwin/musl have no versioned symbols at all).
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        #[link_name = "cbrt@GLIBC_2.2.5"]
+        pub fn cbrt(x: f64) -> f64;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+        pub fn cbrt(x: f64) -> f64;
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3957  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        #[link_name = "cbrt@GLIBC_2.2.5"]
+        pub fn cbrt(x: f64) -> f64;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+        pub fn cbrt(x: f64) -> f64;
+    }
+}
+
+fn erf(x: f64) -> f64 {
+    // SAFETY: libc math function erf() with a plain f64 argument and f64 return — no pointer or lifetime preconditions.
+    unsafe { sysmath::erf(x) }
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3977  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// on x86_64 glibc). Rust f64::ln() binds compiler_builtins (musl-derived)
+// and diverges from glibc by 1 ulp on x86_64 (CI stdlib differential
+// math_basics, 2026-11-25). Route ln through the host libm on that target
+// so m_lgamma rounds exactly like the reference CPython per host. musl
+// (our linux release target) shares compiler_builtins' lineage — no
+// redirect needed there; darwin libSystem matches today.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[inline]
+fn ln_f64(x: f64) -> f64 {
+    // SAFETY: host libm log() with a plain f64 argument and f64 return — no pointer or lifetime preconditions.
+    unsafe { sysmath_ln::log(x) }
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:3987  [externC]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    unsafe { sysmath_ln::log(x) }
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+#[inline]
+fn ln_f64(x: f64) -> f64 {
+    x.ln()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod sysmath_ln {
+    extern "C" {
+--- site ---
+    extern "C" {
+        // Single-@ versioned name binds glibc's log directly (bypasses any
+        // local compiler_builtins copy in the link). @2.29 is the current
+        // default log CPython's m_lgamma resolves to on glibc >= 2.29
+        // (@2.2.5 is the old slow path — verified distinct on x86_64).
+        #[link_name = "log@GLIBC_2.29"]
+        pub fn log(x: f64) -> f64;
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:7693  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    /// ppfix-json: bulk whitespace skip — slice-memchr-free plain u8 scan
+    /// with a ptr-advance (same shape as CPython's py_skip_whitespace).
+    fn skip_ws(&mut self) {
+        let bytes = self.bytes;
+        let mut p = self.pos;
+        // SAFETY: p < bytes.len() is guaranteed by the short-circuit && guard preceding this read; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
+        while p < bytes.len() && is_json_ws(unsafe { *bytes.get_unchecked(p) }) {
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:7896  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let open = self.pos;
+        self.expect(b'"', "Expecting property name enclosed in double quotes")?;
+        let bytes = self.bytes;
+        // ppfix-json fast path: escape-free string = scan to the closing
+        // quote and return the doc slice directly (zero intermediate
+        // buffer; one alloc when the caller owns it via PyString::new).
+        {
+            let mut p = self.pos;
+            while p < bytes.len() {
+                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
+                let b = unsafe { *bytes.get_unchecked(p) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:7917  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        // slow path: escapes / control chars / unterminated
+        let mut out = String::new();
+        loop {
+            // --- bulk scan for the next significant byte
+            let span_start = self.pos;
+            let mut p = self.pos;
+            let mut sig = 0u8; // 0=end, 1=quote, 2=backslash, 3=control
+            while p < bytes.len() {
+                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
+                let b = unsafe { *bytes.get_unchecked(p) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9100  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    Some(v) => as_int_i64(v)?,
+                    None => 1,
+                };
+                let mut ws = libc::winsize {
+                    ws_row: 0,
+                    ws_col: 0,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                // SAFETY: ioctl(2) with a TIOCGWINSZ request and a &mut libc::winsize (exact C struct, zero-initialized); fd is a caller int, rc checked.
+                let rc = unsafe { libc::ioctl(fd as i32, libc::TIOCGWINSZ, &mut ws) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9125  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                }
+                let _ = o.repr_text.lock().unwrap_or_else(|p| p.into_inner()).take();
+                *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
+                Ok(Value::Obj(o))
+            }
+            "getuid" | "geteuid" => {
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: getuid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+                    Ok(i(unsafe { libc::getuid() as i64 }))
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9130  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+            "getuid" | "geteuid" => {
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: getuid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+                    Ok(i(unsafe { libc::getuid() as i64 }))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    // SAFETY: getuid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+                    Ok(i(unsafe { libc::getuid() as i64 }))
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9134  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    // SAFETY: getuid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+                    Ok(i(unsafe { libc::getuid() as i64 }))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    // SAFETY: getuid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+                    Ok(i(unsafe { libc::getuid() as i64 }))
+                }
+            }
+            // SAFETY: getgid(2) takes no arguments and cannot fail — no pointer or memory preconditions.
+            "getgid" | "getegid" => Ok(i(unsafe { libc::getgid() as i64 })),
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9165  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    .and_then(|v| v.as_int())
+                    .and_then(|n| n.to_i64())
+                    .unwrap_or(-1);
+                if mask >= 0 {
+                    // W112: os.umask(mask) must return the PREVIOUS mask
+                    // (CPython contract) - cacheprovider._make_cachedir
+                    // does 0o777 - os.umask(0o022) and needs the int.
+                    #[cfg(unix)]
+                    {
+                        // SAFETY: umask(2) takes a plain mode_t value and cannot fail — no pointer or memory preconditions.
+                        let old = unsafe { libc::umask(mask as libc::mode_t) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9177  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = mask;
+                        Ok(i(0o022))
+                    }
+                } else {
+                    #[cfg(unix)]
+                    {
+                        // SAFETY: umask(2) probe (sets 0o022 to read the current mask); value-only call, cannot fail.
+                        let cur = unsafe { libc::umask(0o022) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9179  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    {
+                        let _ = mask;
+                        Ok(i(0o022))
+                    }
+                } else {
+                    #[cfg(unix)]
+                    {
+                        // SAFETY: umask(2) probe (sets 0o022 to read the current mask); value-only call, cannot fail.
+                        let cur = unsafe { libc::umask(0o022) };
+                        // SAFETY: umask(2) restores the mask captured on the previous line; value-only call, cannot fail.
+                        unsafe {
+--- site ---
+                        unsafe {
+                            libc::umask(cur);
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9264  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Str(m) => Some(m.as_str().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "r".to_string());
+                let readable = mode.contains('r');
+                let mut data: Vec<u8> = vec![];
+                if readable {
+                    // SAFETY: lseek(2)/read(2) on a caller-supplied int fd; buf is a live 4096-byte local and reads are bounded by its size; n <= 0 ends the loop before any slice use.
+                    unsafe {
+--- site ---
+                    unsafe {
+                        let saved = libc::lseek(fd, 0, libc::SEEK_CUR);
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let n = libc::read(fd, buf.as_mut_ptr() as *mut _, 4096);
+                            if n <= 0 {
+                                break;
+                            }
+                            data.extend_from_slice(&buf[..n as usize]);
+                            if (n as usize) < 4096 {
+                                break;
+                            }
+                        }
+                        // readable fd exhausted; leave offset where it is
+                        let _ = saved;
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9333  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    // probes. v1 keeps lstat := nofollow semantics.
+                    let _ = follow;
+                }
+                let dfd = match dir_fd {
+                    Some(v) if !matches!(v, Value::None) => as_int_i64(v)? as i32,
+                    _ => libc::AT_FDCWD,
+                };
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9340  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let flags = if name == "lstat" || !follow {
+                    libc::AT_SYMLINK_NOFOLLOW
+                } else {
+                    0
+                };
+                // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, and dfd/flags from validated ints; rc checked.
+                let rc = unsafe { libc::fstatat(dfd, c_path.as_ptr(), &mut st, flags) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9351  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(stat_result_value(&st))
+            }
+            // A-2 item 3: os.fstat(fd) (donor vm/stdlib/os.rs fstat, MIT) —
+            // same stat_result shape as the path forms.
+            "fstat" => {
+                let fd = as_int_i64(required(args, "fstat")?)? as i32;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9353  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                }
+                Ok(stat_result_value(&st))
+            }
+            // A-2 item 3: os.fstat(fd) (donor vm/stdlib/os.rs fstat, MIT) —
+            // same stat_result shape as the path forms.
+            "fstat" => {
+                let fd = as_int_i64(required(args, "fstat")?)? as i32;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: fstat(2) with a caller int fd and &mut stat into the zeroed struct above; rc checked (EBADF surfaces as OSError).
+                let rc = unsafe { libc::fstat(fd, &mut st) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9364  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(stat_result_value(&st))
+            }
+            // A-2 item 3: os.dup/dup2 (donor vm/stdlib/posix.rs
+            // dup/dup2 + host_env dup_noninheritable, MIT).
+            "dup" => {
+                let fd = as_int_i64(required(args, "dup")?)? as i32;
+                // SAFETY: dup(2) with a caller-supplied int fd; no pointers, return checked for EBADF.
+                let nfd = unsafe { libc::dup(fd) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9370  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // dup/dup2 + host_env dup_noninheritable, MIT).
+            "dup" => {
+                let fd = as_int_i64(required(args, "dup")?)? as i32;
+                // SAFETY: dup(2) with a caller-supplied int fd; no pointers, return checked for EBADF.
+                let nfd = unsafe { libc::dup(fd) };
+                if nfd < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                // dup_noninheritable: the new fd is CLOEXEC.
+                // SAFETY: fcntl(2) F_SETFD/FD_CLOEXEC on the dup-verified fd; return ignored — best-effort CLOEXEC per the donor semantics.
+                unsafe { libc::fcntl(nfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9380  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                unsafe { libc::fcntl(nfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                Ok(i(nfd as i64))
+            }
+            "dup2" => {
+                let fd = as_int_i64(required(args, "dup2")?)? as i32;
+                let fd2 = as_int_i64(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "dup2() missing required argument"))?,
+                )? as i32;
+                // SAFETY: dup2(2) with two caller-supplied int fds; no pointers, return checked.
+                let nfd = unsafe { libc::dup2(fd, fd2) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9388  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                )? as i32;
+                // SAFETY: dup2(2) with two caller-supplied int fds; no pointers, return checked.
+                let nfd = unsafe { libc::dup2(fd, fd2) };
+                if nfd < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                // CPython dup2(fd, fd2, inheritable=False) sets CLOEXEC on
+                // the target; inheritable=True (default) leaves it clear.
+                if !kw(_kwargs, "inheritable").map(truthy).unwrap_or(true) {
+                    // SAFETY: fcntl(2) F_SETFD/FD_CLOEXEC on the dup2-verified fd; return ignored — best-effort CLOEXEC.
+                    unsafe { libc::fcntl(nfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9404  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            "read" => {
+                let fd = as_int_i64(required(args, "read")?)? as i32;
+                let n = args
+                    .get(1)
+                    .and_then(|v| v.as_int())
+                    .and_then(|x| x.to_i64())
+                    .unwrap_or(4096)
+                    .max(0) as usize;
+                let mut buf = vec![0u8; n];
+                // SAFETY: read(2) into a live Vec buffer of exactly n bytes via as_mut_ptr; n is clamped to >= 0 and the return is checked before truncating.
+                let got = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, n) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9419  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                Ok(Value::Bytes(Gc::new(buf)))
+            }
+            "write" => {
+                let fd = as_int_i64(required(args, "write")?)? as i32;
+                let data = bytes_arg(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "write() missing required argument"))?,
+                )?;
+                let n =
+                    // SAFETY: write(2) on a caller int fd with a valid (ptr, len) into the live bytes buffer from bytes_arg; return checked.
+                    unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9428  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    // SAFETY: write(2) on a caller int fd with a valid (ptr, len) into the live bytes buffer from bytes_arg; return checked.
+                    unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+                if n < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(i(n as i64))
+            }
+            "close" => {
+                let fd = as_int_i64(required(args, "close")?)? as i32;
+                // SAFETY: close(2) with a caller-supplied int fd; no memory preconditions, rc checked.
+                let rc = unsafe { libc::close(fd) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9446  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let off = as_int_i64(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "lseek() missing required argument"))?,
+                )?;
+                let whence = args
+                    .get(2)
+                    .and_then(|v| v.as_int())
+                    .and_then(|x| x.to_i64())
+                    .unwrap_or(0) as i32;
+                // SAFETY: lseek(2) with integer fd/off/whence only; no pointers, return checked.
+                let pos = unsafe { libc::lseek(fd, off, whence) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9457  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if pos < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(i(pos as i64))
+            }
+            // A-1 item 5: os.pipe() -> (r, w) real fds (adapted from
+            // RustPython host_env/posix.rs pipe + vm/stdlib/posix.rs arm).
+            "pipe" => {
+                let mut fds = [0i32; 2];
+                // SAFETY: pipe(2) writes exactly two ints through as_mut_ptr of a live [i32; 2] array; rc checked before the fds are used.
+                let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9468  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(tuple(vec![i(fds[0] as i64), i(fds[1] as i64)]))
+            }
+            // pipe2(flags): darwin lacks pipe2; emulate with pipe + fcntl.
+            "pipe2" => {
+                let flags = as_int_i64(required(args, "pipe2")?)? as i32;
+                let mut fds = [0i32; 2];
+                // SAFETY: pipe(2) writes exactly two ints through as_mut_ptr of a live [i32; 2] array; rc checked before emulation continues.
+                let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9477  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                // SAFETY: pipe(2) writes exactly two ints through as_mut_ptr of a live [i32; 2] array; rc checked before emulation continues.
+                let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                let (rfd, wfd) = (fds[0], fds[1]);
+                #[cfg(target_os = "macos")]
+                {
+                    if flags & libc::O_CLOEXEC != 0 {
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9479  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                let (rfd, wfd) = (fds[0], fds[1]);
+                #[cfg(target_os = "macos")]
+                {
+                    if flags & libc::O_CLOEXEC != 0 {
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9483  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                #[cfg(target_os = "macos")]
+                {
+                    if flags & libc::O_CLOEXEC != 0 {
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                    }
+                    if flags & libc::O_NONBLOCK != 0 {
+                        // SAFETY: fcntl(2) F_SETFL on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFL, libc::O_NONBLOCK) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9485  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    if flags & libc::O_CLOEXEC != 0 {
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                        // SAFETY: fcntl(2) F_SETFD on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                    }
+                    if flags & libc::O_NONBLOCK != 0 {
+                        // SAFETY: fcntl(2) F_SETFL on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(rfd, libc::F_SETFL, libc::O_NONBLOCK) };
+                        // SAFETY: fcntl(2) F_SETFL on a pipe fd created just above; return ignored — best-effort pipe2 emulation.
+                        unsafe { libc::fcntl(wfd, libc::F_SETFL, libc::O_NONBLOCK) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9499  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+            // A-1 item 5: os.kill(pid, signal) / os.killpg(pgid, signal) —
+            // adapted from RustPython vm/stdlib/posix.rs kill/killpg.
+            "kill" => {
+                let pid = as_int_i64(required(args, "kill")?)? as i32;
+                let sig = as_int_i64(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "kill() missing required argument"))?,
+                )? as i32;
+                // SAFETY: kill(2) with integer pid/sig only; no memory preconditions, rc checked.
+                let rc = unsafe { libc::kill(pid, sig) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9512  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                }
+                Ok(Value::None)
+            }
+            "killpg" => {
+                let pgid = as_int_i64(required(args, "killpg")?)? as i32;
+                let sig = as_int_i64(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "killpg() missing required argument"))?,
+                )? as i32;
+                // SAFETY: killpg(2) with integer pgid/sig only; no memory preconditions, rc checked.
+                let rc = unsafe { libc::killpg(pgid, sig) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9524  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::None)
+            }
+            // A-2 item 4: os.uname() — real uname(2) structseq with the five
+            // CPython fields (adapted from RustPython vm/stdlib/posix.rs
+            // uname + host_env uname_info, MIT). Repr/type shape matches
+            // posix.uname_result: 5 fields, n_fields=5, str() == repr().
+            "uname" => {
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct (fixed byte arrays) — all-zero is valid per the C API.
+                let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9526  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                Ok(Value::None)
+            }
+            // A-2 item 4: os.uname() — real uname(2) structseq with the five
+            // CPython fields (adapted from RustPython vm/stdlib/posix.rs
+            // uname + host_env uname_info, MIT). Repr/type shape matches
+            // posix.uname_result: 5 fields, n_fields=5, str() == repr().
+            "uname" => {
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct (fixed byte arrays) — all-zero is valid per the C API.
+                let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+                // SAFETY: uname(2) with &mut utsname into the zeroed struct above; the kernel writes only within the struct, rc checked.
+                let rc = unsafe { libc::uname(&mut uts) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9591  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let linkpath = str_arg(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "symlink() missing required argument"))?,
+                    "symlink",
+                )?;
+                let c_target = std::ffi::CString::new(target.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let c_link = std::ffi::CString::new(linkpath.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: symlink(2) with two NUL-terminated CStrings alive at the call; rc checked.
+                let rc = unsafe { libc::symlink(c_target.as_ptr(), c_link.as_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9603  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::None)
+            }
+            "readlink" => {
+                let p = str_arg(required(args, "readlink")?, "readlink")?;
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let mut buf = vec![0u8; 1024];
+                // SAFETY: readlink(2) with a live NUL-terminated CString and a writable buffer addressed by its own len(); n checked and used to truncate before reading back.
+                let n = unsafe {
+--- site ---
+                let n = unsafe {
+                    libc::readlink(
+                        c_path.as_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                    )
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9641  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                };
+                // O_CREAT requires the mode argument; without it new
+                // files get 0o000 (sandbox reads then EACCES - the
+                // '.lock'/log-file ghosts).
+                let mode = if flags & libc::O_CREAT != 0 {
+                    py_mode
+                } else {
+                    0
+                };
+                // SAFETY: openat(2) with a NUL-terminated CString alive at the call, dfd/flags/mode from validated ints; fd checked (negative -> OSError).
+                let fd = unsafe { libc::openat(dfd, c_path.as_ptr(), flags, mode) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9758  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    libc::timespec {
+                        tv_sec: m_s,
+                        tv_nsec: m_ns,
+                    },
+                ];
+                let dfd = match dir_fd {
+                    Some(v) if !matches!(v, Value::None) => as_int_i64(v)? as i32,
+                    _ => libc::AT_FDCWD,
+                };
+                // SAFETY: utimensat(2) with a live NUL-terminated CString and a pointer into a live 2-element timespec array declared above; rc checked.
+                let rc = unsafe { libc::utimensat(dfd, c_path.as_ptr(), times_v.as_ptr(), flags) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9774  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // T2 (pytest tmp_path): chmod/lchmod family — libc calls.
+            "chmod" | "lchmod" => {
+                let p = str_arg(required(args, name)?, name)?;
+                let mode = match args.get(1) {
+                    Some(v) => as_int_i64(v)?,
+                    None => 0o644,
+                };
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: chmod(2) with a NUL-terminated CString alive at the call and an integer mode; rc checked.
+                let rc = unsafe { libc::chmod(c_path.as_ptr(), mode as libc::mode_t) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9794  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    None => -1,
+                };
+                let gid = match args.get(2) {
+                    Some(v) => as_int_i64(v)?,
+                    None => -1,
+                };
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let rc =
+                    // SAFETY: chown(2) with a NUL-terminated CString alive at the call and integer uid/gid; rc checked.
+                    unsafe { libc::chown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:9805  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                if rc != 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::None)
+            }
+            "chroot" => {
+                let p = str_arg(required(args, name)?, name)?;
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: chroot(2) with a NUL-terminated CString alive at the call; rc checked (the call writes no memory through the pointer).
+                let rc = unsafe { libc::chroot(c_path.as_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:10244  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let p = str_arg(required(args, "isfile")?, "isfile")?;
+                Ok(Value::Bool(std::path::Path::new(&p).is_file()))
+            }
+            // A-3: real lstat-based islink (was a hardcoded false — broke
+            // os.path.islink on every symlink once os.symlink landed).
+            "islink" => {
+                let p = str_arg(required(args, "islink")?, "islink")?;
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:10246  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+            // A-3: real lstat-based islink (was a hardcoded false — broke
+            // os.path.islink on every symlink once os.symlink landed).
+            "islink" => {
+                let p = str_arg(required(args, "islink")?, "islink")?;
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: fstatat(2) with AT_FDCWD, a live NUL-terminated CString, and &mut stat into the zeroed struct above; rc checked.
+                let rc = unsafe {
+--- site ---
+                let rc = unsafe {
+                    libc::fstatat(
+                        libc::AT_FDCWD,
+                        c_path.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:10625  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        let newpath = if path.ends_with('/') {
+            format!("{path}{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        // lstat the candidate.
+        let st_mode = (|| -> Option<i64> {
+            let c = std::ffi::CString::new(newpath.as_str()).ok()?;
+            // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:10627  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            format!("{path}{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        // lstat the candidate.
+        let st_mode = (|| -> Option<i64> {
+            let c = std::ffi::CString::new(newpath.as_str()).ok()?;
+            // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: lstat(2) with a live NUL-terminated CString and &mut stat into the zeroed struct above; rc checked (failure maps to None).
+            let rc = unsafe { libc::lstat(c.as_ptr(), &mut st) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:10690  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            if strict {
+                return Err(io_flow(std::io::Error::from_raw_os_error(62)));
+            }
+            path = newpath;
+            continue;
+        }
+        let target = (|| -> Option<String> {
+            let c = std::ffi::CString::new(newpath.as_str()).ok()?;
+            let mut buf = vec![0u8; 1024];
+            // SAFETY: readlink(2) with a live NUL-terminated CString and a writable 1024-byte Vec addressed by its own len(); n checked and used to truncate before use.
+            let n = unsafe {
+--- site ---
+            let n = unsafe {
+                libc::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:11239  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    finish(m, ns)
+}
+
+fn uname_tuple() -> Vec<String> {
+    // A-2 item 4: derive from the REAL uname(2) (os.uname) — CPython's
+    // platform.uname forwards sysname..machine from os.uname verbatim. The
+    // old std::env::consts path reported "macos"/"aarch64" where CPython
+    // reports "Darwin"/"arm64".
+    // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct (fixed byte arrays) — all-zero is valid per the C API.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:11241  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+fn uname_tuple() -> Vec<String> {
+    // A-2 item 4: derive from the REAL uname(2) (os.uname) — CPython's
+    // platform.uname forwards sysname..machine from os.uname verbatim. The
+    // old std::env::consts path reported "macos"/"aarch64" where CPython
+    // reports "Darwin"/"arm64".
+    // SAFETY: std::mem::zeroed() on the plain-old-data libc::utsname struct (fixed byte arrays) — all-zero is valid per the C API.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: uname(2) with &mut utsname into the zeroed struct above; the kernel writes only within the struct, fields read only when rc == 0.
+    if unsafe { libc::uname(&mut uts) } == 0 {
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13752  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                                "filedescriptor out of range in select()",
+                            ));
+                        }
+                        fds.push(fd as i32);
+                    }
+                    Ok(fds)
+                };
+                let mut rfds = to_fdlist(&rd)?;
+                let mut wfds = to_fdlist(&wr)?;
+                // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
+                let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13754  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                        }
+                        fds.push(fd as i32);
+                    }
+                    Ok(fds)
+                };
+                let mut rfds = to_fdlist(&rd)?;
+                let mut wfds = to_fdlist(&wr)?;
+                // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
+                let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
+                // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
+                let mut write_set: libc::fd_set = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13756  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    }
+                    Ok(fds)
+                };
+                let mut rfds = to_fdlist(&rd)?;
+                let mut wfds = to_fdlist(&wr)?;
+                // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
+                let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
+                // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
+                let mut write_set: libc::fd_set = unsafe { std::mem::zeroed() };
+                // SAFETY: FD_ZERO/FD_SET macros on the zeroed fd_sets above with i32 fds from to_fdlist (validated ints, checked < 1024 before this point).
+                unsafe {
+--- site ---
+                unsafe {
+                    libc::FD_ZERO(&mut read_set);
+                    libc::FD_ZERO(&mut write_set);
+                    for fd in &rfds {
+                        libc::FD_SET(*fd, &mut read_set);
+                    }
+                    for fd in &wfds {
+                        libc::FD_SET(*fd, &mut write_set);
+                    }
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13772  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    for fd in &wfds {
+                        libc::FD_SET(*fd, &mut write_set);
+                    }
+                }
+                let tv = timeout.map(|t| libc::timeval {
+                    tv_sec: t.floor() as libc::time_t,
+                    tv_usec: ((t - t.floor()) * 1e6).round() as libc::suseconds_t,
+                });
+                let mut tv = tv;
+                // SAFETY: select(2) with &mut to the initialized fd_sets, a legal NULL exceptset, and either a live timeval or NULL timeout; rc checked.
+                let rc = unsafe {
+--- site ---
+                let rc = unsafe {
+                    match tv.as_mut() {
+                        Some(t) => libc::select(
+                            1024,
+                            &mut read_set,
+                            &mut write_set,
+                            std::ptr::null_mut(),
+                            t,
+                        ),
+                        None => libc::select(
+                            1024,
+                            &mut read_set,
+                            &mut write_set,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        ),
+                    }
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13796  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                            std::ptr::null_mut(),
+                        ),
+                    }
+                };
+                if rc < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                let keep = |fds: &mut Vec<i32>, set: *const libc::fd_set| -> Vec<Value> {
+                    let mut out = Vec::new();
+                    // SAFETY: FD_ISSET macro reads only within the fd_set populated by the select() above; fds were FD_SET into it in the matching range.
+                    fds.retain(|fd| unsafe { libc::FD_ISSET(*fd, set) });
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:13959  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            let mut pfds: Vec<libc::pollfd> = snapshot_pfds
+                .iter()
+                .map(|(fd, ev)| libc::pollfd {
+                    fd: *fd as i32,
+                    events: *ev,
+                    revents: 0,
+                })
+                .collect();
+            let rc =
+                // SAFETY: poll(2) with pfds.as_mut_ptr() and nfds == pfds.len() — pointer and count describe the same live Vec; rc checked.
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14111  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    for (k, v) in kwargs {
+        if k == "flags" {
+            flags = as_int_i64(v)?;
+        }
+    }
+    if flags != 0 && flags != 524288 {
+        return Err(raise("OSError", "invalid flags"));
+    }
+    // SAFETY: epoll_create1(2) with only the EPOLL_CLOEXEC flag constant; no pointers, return checked.
+    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14218  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    7u32
+                }
+            };
+            // CPython sets ev.data.fd = fd (packed little-endian u32 in
+            // the u64 on x86_64).
+            let mut ev = libc::epoll_event {
+                events,
+                u64: (fd as u32) as u64,
+            };
+            // SAFETY: epoll_ctl(2) with epfd/fd validated above and &mut to a fully-initialized stack epoll_event; rc checked.
+            let rc = unsafe { libc::epoll_ctl(epfd, op, fd, &mut ev) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14248  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    )))
+                }
+            };
+            // Pre-2.6.9 kernels want a non-NULL event ptr for DEL; CPython
+            // passes one (stack garbage harmless). Zero it deterministically.
+            let mut ev = libc::epoll_event {
+                events: 0u32,
+                u64: 0u64,
+            };
+            // SAFETY: epoll_ctl(2) EPOLL_CTL_DEL with epfd/fd validated above and &mut to an explicitly zero-initialized epoll_event (pre-2.6.9 non-NULL quirk); rc checked.
+            let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, &mut ev) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14318  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                        } else {
+                            n.min(i32::MAX as i64) as i32
+                        }
+                    }
+                    Err(f) => return Some(Err(f)),
+                },
+                None => 1023,
+            };
+            let mut evs: Vec<libc::epoll_event> =
+                // SAFETY: std::mem::zeroed() on plain-old-data libc::epoll_event (u32 + u64) — all-zero is valid; entries are overwritten by the kernel.
+                vec![unsafe { std::mem::zeroed() }; maxevents as usize];
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14321  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    }
+                    Err(f) => return Some(Err(f)),
+                },
+                None => 1023,
+            };
+            let mut evs: Vec<libc::epoll_event> =
+                // SAFETY: std::mem::zeroed() on plain-old-data libc::epoll_event (u32 + u64) — all-zero is valid; entries are overwritten by the kernel.
+                vec![unsafe { std::mem::zeroed() }; maxevents as usize];
+            let nfds = loop {
+                // SAFETY: epoll_wait(2) with evs.as_mut_ptr() and maxevents bounded by the Vec length allocated just above; the kernel writes at most maxevents entries; rc checked.
+                let rc = unsafe { libc::epoll_wait(epfd, evs.as_mut_ptr(), maxevents, ms) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:14356  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    Some(slot) if *slot >= 0 => {
+                        let f = *slot;
+                        *slot = -1;
+                        Some(f)
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(fd) = fd {
+                // SAFETY: close(2) on the control fd atomically taken (slot set to -1) above — single-owner close; return ignored per CPython.
+                unsafe { libc::close(fd) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:15834  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                        existing,
+                        Some("utf-8".into()),
+                    );
+                    if let Value::Obj(o) = &st {
+                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = attrs.set(s("<path>"), s(path.clone()));
+                        let _ = attrs.set(s("<append>"), Value::Bool(true));
+                        let _ = attrs.set(s("<not-readable>"), Value::Bool(true));
+                        if let Ok(cp) = std::ffi::CString::new(path.clone()) {
+                            // SAFETY: open(2) with a live NUL-terminated CString, O_WRONLY|O_CREAT|O_APPEND and a mode constant; the fd is stored unchecked (negative fd tolerated here).
+                            let fd = unsafe {
+--- site ---
+                            let fd = unsafe {
+                                libc::open(
+                                    cp.as_ptr(),
+                                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                                    0o600,
+                                )
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:15866  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                // T2 (pytest FDCapture fd=0 opens os.devnull): real-mode open
+                // carries a real fd for fileno()/dup2()-based capture.
+                if let Value::Obj(o) = &st {
+                    if let Ok(cp) = std::ffi::CString::new(path.clone()) {
+                        let flags = if mode.contains('w') {
+                            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC
+                        } else {
+                            libc::O_RDONLY
+                        };
+                        // SAFETY: open(2) with a live NUL-terminated CString, validated flag bits and a mode constant; the fd is stored unchecked (negative fd tolerated here).
+                        let fd = unsafe { libc::open(cp.as_ptr(), flags, 0o600) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:16022  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    // T2 (capsys): fd-backed streams write through to
+                    // the real fd (the buffer stays for readback). Note the
+                    // fast path may have MOVED payload into the buffer —
+                    // the fd write reads len from the pre-computed n.
+                    let fdv = attrs.get(&s("<fd>"));
+                    drop(attrs);
+                    if let Some(fdv) = fdv {
+                        let fd = as_int_i64(&fdv)? as i32;
+                        // SAFETY: write(2) loop over the live payload buffer: buf.add(off) stays within ptr..ptr+len while off < len, and off advances by the checked return count.
+                        unsafe {
+--- site ---
+                        unsafe {
+                            let mut off = 0usize;
+                            let buf = payload.as_ptr();
+                            while off < payload.len() {
+                                let w =
+                                    libc::write(fd, buf.add(off) as *const _, payload.len() - off);
+                                if w <= 0 {
+                                    break;
+                                }
+                                off += w as usize;
+                            }
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:16626  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    .transpose()?
+                    .unwrap_or_default();
+                let path = temp_name(&prefix, &suffix);
+                // T2 (capsys/pytest): return a REAL fd (CPython opens the
+                // file O_CREAT|O_EXCL|O_RDWR and returns the fd). The old
+                // hardcoded fd=0 closed stdin on close and broke every
+                // fdopen() consumer.
+                let c_path = std::ffi::CString::new(path.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: open(2) with a live NUL-terminated CString, O_CREAT|O_EXCL|O_RDWR and mode 0o600; fd checked below (negative -> OSError).
+                let fd = unsafe {
+--- site ---
+                let fd = unsafe {
+                    libc::open(
+                        c_path.as_ptr(),
+                        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                        0o600,
+                    )
+
+========================================================================
+crates/ap-run/src/builtins_modules.rs:16713  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    let _ = fa.set(s("name"), s("<fd>"));
+                    let _ = fa.set(s("closed"), Value::Bool(false));
+                    // T2 (pytest FDCapture): capture machinery dup2()s the
+                    // file's real fd onto the target fd, so fileno() must
+                    // return an actual OS descriptor (buffering=0 in pytest =
+                    // unbuffered; our <buf> stays the in-memory content).
+                    let cpath = std::ffi::CString::new(path.clone())
+                        .map_err(|_| raise("ValueError", "embedded null byte in temp path"))?;
+                    let fd =
+                        // SAFETY: open(2) with a live NUL-terminated CString, O_RDWR|O_CREAT and mode 0o600; the fd is stored unchecked (negative fd tolerated here).
+                        unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:33  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// Leaf 10.04: the call-back registration. Installed once (first ce import);
+// PyObject_Call family in ap-ce dispatches back through this pointer. The
+// interpreter handle rides the runtime's existing thread-local
+// (interp::current_interp_handle — the 02.09 per-worker model).
+// ---------------------------------------------------------------------------
+
+static PYCALL_INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// C ABI: (callable, args tuple, kwargs dict-or-NULL) -> result handle.
+unsafe extern "C" fn runtime_pycall(
+--- site ---
+unsafe extern "C" fn runtime_pycall(
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:269  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        };
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!("[ap-ce] marker {full} entry={entry} nargs={}", args.len());
+        }
+        let is_new = entry == "__new__";
+        let is_init = entry == "__init__";
+        // SAFETY: f.0 is a slot pointer from the registered type-spec snapshot with the
+        // CPython slot ABI this entry name promises (tp_new/tp_init/getter/method);
+        // slf_h/args_h handles are live across the call and the return is post-processed
+        // per-entry (int rc for tp_init, handle/NULL otherwise).
+        let r = unsafe { (f.0)(slf_h as PyObjPtr, args_h as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:367  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::sync::Arc::new(ns.clone()));
+                Value::Obj(m)
+            })
+            .unwrap_or(Value::None);
+        let self_h = from_value(&self_v);
+        let args_h = args_to_handle(args);
+        // SAFETY: f is a C function pointer from a registered ap_ce module spec with the
+        // METH_FASTCALL-shaped (self, args) handle ABI; both handle args were just minted
+        // by from_value/args_to_handle and outlive the call; the NULL return is handled.
+        let r = unsafe { (f)(self_h as PyObjPtr, args_h as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:407  [externC]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            return None;
+        }
+    }
+    if ap_ce::api::module_registered(name) {
+        ensure_pycall_installed();
+    }
+    if let Some(ns) = ap_ce::api::module_ns(name) {
+        return Some(Ok(finish_module(name, &ns)));
+    }
+    // Run the C init (registered via apx_register_module_init).
+    extern "C" {
+--- site ---
+    extern "C" {
+        fn apx_run_module_init(name: *const std::ffi::c_char) -> PyObjPtr;
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:414  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        return Some(Ok(finish_module(name, &ns)));
+    }
+    // Run the C init (registered via apx_register_module_init).
+    extern "C" {
+        fn apx_run_module_init(name: *const std::ffi::c_char) -> PyObjPtr;
+    }
+    let cname = std::ffi::CString::new(name).ok()?;
+    // SAFETY: cname is a live NUL-terminated CString at the call; apx_run_module_init
+    // is the C ABI shim fn(const char*) -> PyObjPtr registered by ap-ce, and its
+    // NULL return is handled below.
+    let h = unsafe { apx_run_module_init(cname.as_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:510  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Test hook: convert a Flow error to the C error state (call sites that
+/// round-trip into C and back).
+pub fn flow_into_err_pub(f: &Flow) {
+    flow_to_err(f);
+}
+
+// ---------------------------------------------------------------------------
+// dlopen seam
+// ---------------------------------------------------------------------------
+
+unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::c_void {
+--- site ---
+unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::c_void {
+    // SAFETY: caller keeps libc_name alive as a NUL-terminated CString across the
+    // dlopen(3) call; RTLD_NOW|RTLD_LOCAL impose no further preconditions and a
+    // NULL return is handled by the caller.
+    unsafe { libc::dlopen(libc_name, libc::RTLD_NOW | libc::RTLD_LOCAL) }
+}
+
+/// Is a loadable extension library visible for `name`?
+fn ext_lib_candidates(name: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(".")];
+    if let Ok(d) = std::env::var("APX_EXT_DIR") {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    // The RUNNING SCRIPT's directory (the interpreter's argv[0] analog):
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:514  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+// ---------------------------------------------------------------------------
+// dlopen seam
+// ---------------------------------------------------------------------------
+
+unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::c_void {
+    // SAFETY: caller keeps libc_name alive as a NUL-terminated CString across the
+    // dlopen(3) call; RTLD_NOW|RTLD_LOCAL impose no further preconditions and a
+    // NULL return is handled by the caller.
+    unsafe { libc::dlopen(libc_name, libc::RTLD_NOW | libc::RTLD_LOCAL) }
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:574  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!("[ap-ce] ensure_loaded({name}): dlopen {}", lib.display());
+    }
+    let Some(cpath) = std::ffi::CString::new(lib.to_string_lossy().as_bytes()).ok() else {
+        return false;
+    };
+    // SAFETY: cpath is a live NUL-terminated CString at the dlopen call; dlopen may
+    // return NULL (handled); dlerror() returns NULL or a valid C string per the C API
+    // and is read immediately; csym stays alive across dlsym; the sym->init cast
+    // assumes the PyInit_<name> C signature by extension-module convention.
+    unsafe {
+--- site ---
+    unsafe {
+        let handle = dlopen_fullname(cpath.as_ptr());
+        if handle.is_null() {
+            let dlerr = std::ffi::CStr::from_ptr(libc::dlerror()).to_string_lossy();
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[ap-ce] ensure_loaded({name}): dlopen FAILED: {dlerr}");
+            }
+            ap_ce::state::err_set(
+                "ImportError",
+                format!("dlopen {}: {}", lib.display(), dlerr),
+            );
+            return false;
+        }
+        let sym = format!("PyInit_{name}");
+        let csym = std::ffi::CString::new(sym).unwrap();
+        let init = libc::dlsym(handle, csym.as_ptr());
+        if init.is_null() {
+            ap_ce::state::err_set(
+                "ImportError",
+                format!("extension '{}' has no PyInit symbol", lib.display()),
+            );
+            return false;
+        }
+        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
+        let r = f();
+        if r.is_null() {
+            // error state set by the init
+            return false;
+        }
+        true
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:597  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let sym = format!("PyInit_{name}");
+        let csym = std::ffi::CString::new(sym).unwrap();
+        let init = libc::dlsym(handle, csym.as_ptr());
+        if init.is_null() {
+            ap_ce::state::err_set(
+                "ImportError",
+                format!("extension '{}' has no PyInit symbol", lib.display()),
+            );
+            return false;
+        }
+        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
+--- site ---
+        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:597  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let sym = format!("PyInit_{name}");
+        let csym = std::ffi::CString::new(sym).unwrap();
+        let init = libc::dlsym(handle, csym.as_ptr());
+        if init.is_null() {
+            ap_ce::state::err_set(
+                "ImportError",
+                format!("extension '{}' has no PyInit symbol", lib.display()),
+            );
+            return false;
+        }
+        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
+--- site ---
+        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:615  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+// ===========================================================================
+// Leaf 1005c: the error/traceback runtime seams (installed alongside the
+// pycall pointer). See ap-ce/src/exports_errtb.rs for the C-side contract.
+// ===========================================================================
+
+/// The live Python frame chain as (qualname, filename, lineno, f_lasti)
+/// rows, OUTERMOST FIRST (interp.py_frames order). C ABI: fills the
+/// caller's FrameBuf; each row is written by value into the buffer.
+unsafe extern "C" fn runtime_frame_query(
+--- site ---
+unsafe extern "C" fn runtime_frame_query(
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:652  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    for (i, r) in rows.into_iter().take(n).enumerate() {
+        *out.rows.add(i) = r;
+    }
+    out.len = n;
+    0
+}
+
+/// The runtime's exception-subclass predicate: builtin tree walk
+/// (exc_hier::is_subclass) PLUS the real class payloads (user classes
+/// derive through their MRO — the except-clause semantics).
+unsafe extern "C" fn runtime_exc_matches(
+--- site ---
+unsafe extern "C" fn runtime_exc_matches(
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:720  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+        }
+    }
+    0
+}
+
+/// PyErr_NewException backend: build a REAL exception class via
+/// dynamic_type (base Exception defaults; is_exception flows from the
+/// base). The class Value parks in the ce->runtime value map under the
+/// returned key (usize::MAX on failure; error state set).
+unsafe extern "C" fn runtime_new_exception(
+--- site ---
+unsafe extern "C" fn runtime_new_exception(
+
+========================================================================
+crates/ap-run/src/ce_bridge.rs:837  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            } else {
+                ap_ce::state::err_set("SystemError", "PyErr_NewException failed");
+            }
+            usize::MAX
+        }
+    }
+}
+
+/// The value-level ErrTbOp interpreter (ap-ce runtime_ctx::ErrTbOp).
+/// Every op is total: Some -> ErrTbOut::Value, None -> None_/NoIdx.
+unsafe extern "C" fn runtime_errtb_dispatch(
+--- site ---
+unsafe extern "C" fn runtime_errtb_dispatch(
+
+========================================================================
+crates/ap-run/src/frame.rs:842  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // fd 1, so byte-order is preserved. G6-repair: the drained prefix is
+        // retained in stdout_flushed_prefix ONLY when stdout_capture is on
+        // (an embedder that consumes RunOutcome.stdout); the default keeps
+        // nothing — fd 1 already has the bytes and the production callers
+        // never read RunOutcome.stdout (verifier: 2x full output resident).
+        if buf.len() >= STDOUT_FLUSH_THRESHOLD {
+            let n = buf.len();
+            // SAFETY: write(2) on fd 1 (always open in a process) with a valid (ptr, len)
+            // into the live local buf; a short/failed write is handled by keeping the
+            // bytes buffered for the end-of-run flush.
+            let ok = unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, n) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/gcsupport.rs:1854  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// Send+Sync carrier is RETIRED. It was `pub struct GilSendCarrier<T>(pub T);
+// unsafe impl Send/Sync for GilSendCarrier<T>` — sound only while a
+// process-wide lock serializes every access.
+// Decision 1 landed first (Gc<T> = Arc<T>): refcount traffic is now atomic
+// in the type system, so the plain Arc payloads behind the table Mutexes
+// (THREADS/LOCALS/EXCEPTHOOK/WORKER_INTERP/PRIMS/OBJ_MIRROR) satisfy Sync
+// through their own locks, and the two CROSS-THREAD TRANSFER crossings
+// (the gc-registration channel and the worker reclaim queue) carry their
+// payloads in the Send-only `SendValue`/`SendBox` wrappers
+// (crate::send_value) — Send is sound now that counts are atomic; Sync is
+// deliberately NOT claimed. The worker closure transmute at the spawn site
+--- site ---
+// deliberately NOT claimed. The worker closure transmute at the spawn site
+
+========================================================================
+crates/ap-run/src/generators.rs:199  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let y = yielder_for(fiber_id);
+    if y.is_null() {
+        return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+            "SyntaxError",
+            "'yield' outside function",
+        )));
+    }
+    // SAFETY: the yielder lives in the suspended coroutine's initial frame;
+    // the coroutine object stays alive in interp.generators for the whole
+    // suspension window.
+    let resume_in = unsafe { (*y).suspend(GenOutput::Yield(v)) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/generators.rs:728  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub struct StackPool(std::collections::HashMap<usize, Vec<usize>>);
+
+impl Drop for StackPool {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (len, regions) in self.0.iter() {
+            for raw in regions {
+                // SAFETY: each (raw, len) was recorded from a successful map_region mmap on
+                // this thread and pooling is thread-local; at thread exit no live coroutine
+                // can alias a pooled region, so munmap of the exact original span is valid.
+                unsafe {
+--- site ---
+                unsafe {
+                    libc::munmap(*raw as *mut libc::c_void, *len);
+
+========================================================================
+crates/ap-run/src/generators.rs:763  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[cfg(unix)]
+impl PooledStack {
+    /// Reserve `usable` bytes with a low guard page, mirroring DefaultStack's
+    /// layout exactly (page-rounded mmap_len, PROT_NONE map then mprotect RW
+    /// on the usable span).
+    fn map_region(mmap_len: usize, usable: usize) -> Result<usize, std::io::Error> {
+        let map_flags = libc::MAP_ANONYMOUS | libc::MAP_PRIVATE;
+        // SAFETY: mmap MAP_ANONYMOUS|MAP_PRIVATE with a page-rounded length (result
+        // checked against MAP_FAILED); mprotect targets [mmap+page, mmap+page+usable)
+        // fully inside the mapping; munmap runs only on the mprotect-failure path.
+        unsafe {
+--- site ---
+        unsafe {
+            let mmap = libc::mmap(
+                std::ptr::null_mut(),
+                mmap_len,
+                libc::PROT_NONE,
+                map_flags,
+                -1,
+                0,
+            );
+            if mmap == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            let page = page_size();
+            if libc::mprotect(
+                (mmap as *mut u8).add(page).cast::<libc::c_void>(),
+                usable,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                libc::munmap(mmap, mmap_len);
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(mmap as usize)
+
+========================================================================
+crates/ap-run/src/generators.rs:821  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+#[cfg(unix)]
+fn page_size() -> usize {
+    use std::sync::OnceLock;
+    static PS: OnceLock<usize> = OnceLock::new();
+    *PS.get_or_init(|| {
+        // SAFETY: sysconf(3) with a pure name query (_SC_PAGESIZE), no pointer
+        // arguments; the return is sanity-checked before use.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/generators.rs:848  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            if v.len() < STACK_POOL_CLASS_CAP {
+                // Drop the resident pages (RSS) while keeping the mapping
+                // (VA + no mmap churn). Usable range ONLY — the low guard
+                // page keeps its PROT_NONE mapping for the region's whole
+                // life (madvise on it could return zero-filled RW pages
+                // on some platforms and silently kill the overflow guard).
+                let page = page_size();
+                // SAFETY: MADV_DONTNEED on the usable span only — [raw+page, raw+mmap_len)
+                // lies inside this thread's own mapping (page-rounded sizes), and the low
+                // PROT_NONE guard page is deliberately excluded.
+                unsafe {
+--- site ---
+                unsafe {
+                    libc::madvise(
+                        (self.raw + page) as *mut libc::c_void,
+                        self.mmap_len - page,
+                        libc::MADV_DONTNEED,
+                    );
+
+========================================================================
+crates/ap-run/src/generators.rs:865  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                v.push(self.raw);
+                true
+            } else {
+                false
+            }
+        });
+        if !keep {
+            // SAFETY: self.raw/self.mmap_len describe one mapping produced by map_region
+            // (or popped from this thread's pool) with no live stack aliasing it — Drop
+            // ownership was just taken; munmap of the exact original (addr, len) is valid.
+            unsafe {
+--- site ---
+            unsafe {
+                libc::munmap(self.raw as *mut _, self.mmap_len);
+
+========================================================================
+crates/ap-run/src/interp.rs:424  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// Register a module's scope table for the process lifetime (B1).
+    /// Leaks the table once (process-shaped program, same lifetime the old
+    /// per-import leak had — but now ONE leak per module, no union copies)
+    /// and builds the joined-path index ONCE.
+    pub fn register_scopes(&self, scopes: ScopeInfoModule) -> &'static ScopeInfoModule {
+        let leaked: &'static ScopeInfoModule = Box::leak(Box::new(scopes));
+        let mut index: HashMap<String, &'static ap_parse::ScopeInfo> = HashMap::new();
+        for s in leaked.scopes.iter() {
+            // Safe rewrite (issue #22): `leaked` is a Box::leak (=&'static), so
+            // iterating its scopes already yields &'static ScopeInfo — the old
+            // transmute was a no-op lifetime cast.
+--- site ---
+            // transmute was a no-op lifetime cast.
+
+========================================================================
+crates/ap-run/src/interp.rs:481  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        path: &str,
+    ) -> Option<&'static ap_parse::ScopeInfo> {
+        let tables = self.scope_tables.read().unwrap_or_else(|p| p.into_inner());
+        for t in tables.iter() {
+            if std::ptr::addr_eq(t.table as *const ScopeInfoModule, table as *const _) {
+                return t.index.get(path).copied();
+            }
+        }
+        // Not registered (defensive: a table built outside register_scopes
+        // — e.g. exec_module's pre-registration adopt): scan it directly.
+        // Issue #30 proof (transmute REMOVED): `table` is typed
+--- site ---
+        // Issue #30 proof (transmute REMOVED): `table` is typed
+
+========================================================================
+crates/ap-run/src/interp.rs:487  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+        }
+        // Not registered (defensive: a table built outside register_scopes
+        // — e.g. exec_module's pre-registration adopt): scan it directly.
+        // Issue #30 proof (transmute REMOVED): `table` is typed
+        // &'static ScopeInfoModule and every source of that reference is
+        // compiler-checked: `register_scopes` (Box::leak), `exec_module`
+        // (Box::leak before FnRegistry::build) and `FnEntry.scope_table` /
+        // `Frame.scope_table` (only ever set from those two). Iterating a
+        // &'static Vec therefore already yields &'static ScopeInfo — the
+        // old transmute was a no-op lifetime cast, so this arm needs no
+--- site ---
+        // old transmute was a no-op lifetime cast, so this arm needs no
+
+========================================================================
+crates/ap-run/src/interp.rs:530  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    fn build<'a>(
+        items: impl Iterator<Item = &'a ap_ir::Item>,
+        scopes: &'static ScopeInfoModule,
+        module_globals: Gc<PyDict>,
+    ) -> FnRegistry {
+        let mut entries = Vec::new();
+        let mut by_path = HashMap::new();
+        let mut index: HashMap<String, &'static ap_parse::ScopeInfo> = HashMap::new();
+        for s in scopes.scopes.iter() {
+            // Safe rewrite (issue #22): `scopes` is &'static, so iteration already
+            // yields &'static ScopeInfo — the old transmute was a no-op lifetime cast.
+--- site ---
+            // yields &'static ScopeInfo — the old transmute was a no-op lifetime cast.
+
+========================================================================
+crates/ap-run/src/jit_hook.rs:884  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn aot_rebuild(ev: PyException) -> crate::exc_hier::ExceptionValue {
+    rebuild(ev)
+}
+
+/// Read the HostState out of an ExecCtx (raw-pointer seam).
+fn host(ctx: &mut ExecCtx) -> &mut HostState {
+    // SAFETY: ctx.host_data was set to the raw pointer of the caller's live
+    // Box<HostState> (jit_call_body / aot_runtime::call_body) before the compiled
+    // code runs and is not nulled or overwritten while this accessor is called,
+    // so the recovery is to the unique live HostState behind &mut ctx.
+    unsafe {
+--- site ---
+    unsafe {
+        let p = ctx.host_data as *mut HostState;
+        &mut *p
+
+========================================================================
+crates/ap-run/src/jit_hook.rs:1300  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    // 02.05g root-shim seam: capture this host frame as the fp-chain walk
+    // start for the duration of the JIT call. The collector (ap-gc
+    // rootscan feed) walks the native chain from HERE when a GC fires
+    // inside the JIT'd body; the ExecCtx slot array (`ctx`) is a local of
+    // THIS frame, so the walk must be able to name it. Cleared on every
+    // exit path below — a stale capture would dangle.
+    // SAFETY: `caller_frame_pointer()` reads this function's own fp; the
+    // frame stays live across `je.jit.call` (all exits clear before
+    // returning).
+    unsafe { ap_gc::set_capture_point(ap_gc::caller_frame_pointer()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/jit_hook.rs:1342  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // hp-forloop (s031 gate): use the raw outcome. The Raised arm (status 1
+    // + empty pending_exc) is the h_raise terminator's exit — ret carries
+    // the raised exception INSTANCE; convert through the same interpreter
+    // surface the AoT boundary uses (aot_runtime::call_body's 0206-embed
+    // arm). The tier-1 fast path keeps its own call (its status contract
+    // 0/2 hand-off is unchanged); the twin's outcome rides call_status.
+    let call_outcome = match fast_for_call {
+        // SAFETY: fast_ptr is a live finalized fast-path entry from the TierUpDriver
+        // snapshot for this JitEntry, and ctx is exclusively borrowed for the call —
+        // call_fast's documented contract, satisfied here.
+        Some(fast_ptr) => match unsafe { tierup::call_fast(fast_ptr, &je.jit, &mut ctx) } {
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/jit_hook.rs:1349  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // SAFETY: fast_ptr is a live finalized fast-path entry from the TierUpDriver
+        // snapshot for this JitEntry, and ctx is exclusively borrowed for the call —
+        // call_fast's documented contract, satisfied here.
+        Some(fast_ptr) => match unsafe { tierup::call_fast(fast_ptr, &je.jit, &mut ctx) } {
+            Ok(()) => ap_codegen_native::clif::CallOutcome::Completed,
+            Err(e) => ap_codegen_native::clif::CallOutcome::Parked(e),
+        },
+        // SAFETY: call_status is unsafe by contract (compiled code writes ctx slots);
+        // ctx is a local exclusively borrowed for the call and the capture point was
+        // set before the call arm, cleared after (see below).
+        None => unsafe { je.jit.call_status(&mut ctx) },
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/rss_guard.rs:66  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                }
+            }
+        }
+    }
+    // Default: 25% of physical RAM, min 2 GB. On this 64 GB box that is
+    // 16 GB — comfortably above the legitimate debug-build scrapy-chain
+    // footprint (~0.9-1.4 GB) while leaving the OS + other apps half the
+    // machine.
+    // SAFETY: sysconf(3) _SC_PHYS_PAGES name query, no pointer arguments; the
+    // <=0 error return is checked in the branch below.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/rss_guard.rs:69  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    // Default: 25% of physical RAM, min 2 GB. On this 64 GB box that is
+    // 16 GB — comfortably above the legitimate debug-build scrapy-chain
+    // footprint (~0.9-1.4 GB) while leaving the OS + other apps half the
+    // machine.
+    // SAFETY: sysconf(3) _SC_PHYS_PAGES name query, no pointer arguments; the
+    // <=0 error return is checked in the branch below.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    // SAFETY: sysconf(3) _SC_PAGESIZE name query, no pointer arguments; the
+    // <=0 error return is checked in the branch below.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/rss_guard.rs:86  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    Ok((total / 4).max(2 * 1024 * 1024 * 1024))
+}
+
+/// Current physical footprint in bytes (jetsam's metric). `None` = syscall
+/// failed; the monitor treats repeated failure as over-cap (fail closed).
+#[cfg(target_os = "macos")]
+fn current_footprint_bytes() -> Option<u64> {
+    // SAFETY: rusage_info_v0 is a plain-data struct whose all-zero bit pattern is
+    // valid; proc_pid_rusage is passed the address of that live local and its
+    // return code is checked before the field is read.
+    unsafe {
+--- site ---
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V0,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        );
+        if rc != 0 {
+            return None;
+        }
+        Some(info.ri_phys_footprint)
+
+========================================================================
+crates/ap-run/src/scheduler.rs:233  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let y = task_yielder_ptr(tid);
+    if y.is_null() {
+        arm_budget();
+        return;
+    }
+    sched_trace(&format!("task={tid} quantum-yield"));
+    // SAFETY: the yielder lives in the suspended coroutine's initial frame;
+    // the Coroutine stays in THIS worker's READY deque for the whole
+    // suspension window (started tasks never migrate). Same audited pattern
+    // as generators.rs gen_yield.
+    let resumed = unsafe { (*y).suspend(SchedulerOut::YieldScheduler) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:37  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub const NEON_MIN_ENCODE: usize = 24;
+/// Shorter inputs are faster with the scalar loops alone (PR #162443).
+pub const NEON_MIN_DECODE: usize = 32;
+
+/// NEON encode driver: `input.len() >= 24`, `out` empty with sufficient
+/// capacity. Returns bytes written (= n/3*4 where n = input.len()/3*3).
+///
+/// # Safety
+/// Caller guarantees the capacity preconditions of `encode_prefix`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn encode_neon(input: &[u8], out: &mut Vec<u8>) -> usize {
+--- site ---
+unsafe fn encode_neon(input: &[u8], out: &mut Vec<u8>) -> usize {
+    use neon::*;
+    let tbl = load_table(STD_TABLE.as_ptr());
+    let ptr = out.as_mut_ptr();
+    encode_all(input.as_ptr(), input.len(), ptr, tbl) / 3 * 4
+}
+
+/// NEON decode driver: `input.len() >= 32`, `out` empty with sufficient
+/// capacity. Returns bytes written (= consumed/4*3).
+///
+/// # Safety
+/// Caller guarantees the capacity preconditions of `decode_std_prefix`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn decode_std_neon(input: &[u8], out: &mut Vec<u8>) -> usize {
+    let ptr = out.as_mut_ptr();
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:50  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let ptr = out.as_mut_ptr();
+    encode_all(input.as_ptr(), input.len(), ptr, tbl) / 3 * 4
+}
+
+/// NEON decode driver: `input.len() >= 32`, `out` empty with sufficient
+/// capacity. Returns bytes written (= consumed/4*3).
+///
+/// # Safety
+/// Caller guarantees the capacity preconditions of `decode_std_prefix`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn decode_std_neon(input: &[u8], out: &mut Vec<u8>) -> usize {
+--- site ---
+unsafe fn decode_std_neon(input: &[u8], out: &mut Vec<u8>) -> usize {
+    let ptr = out.as_mut_ptr();
+    neon::decode_blocks(input, ptr)
+}
+
+const STD_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode complete 3-byte groups of `input` into `out`, NEON-powered.
+///
+/// Preconditions (checked by the caller, asserted here): `out` is empty and
+/// has capacity >= `input.len().div_ceil(3) * 4`. On success exactly
+/// `n / 3 * 4` bytes were written and `out.len()` reflects them.
+///
+/// Returns the number of consumed input bytes (a multiple of 3, possibly 0).
+#[cfg(target_arch = "aarch64")]
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:74  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[cfg(target_arch = "aarch64")]
+pub fn encode_prefix(input: &[u8], out: &mut Vec<u8>) -> usize {
+    let n = input.len() / 3 * 3;
+    if n < NEON_MIN_ENCODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len().div_ceil(3) * 4);
+    // SAFETY: capacity checked above; the kernels write at most
+    // n/3*4 <= input.len().div_ceil(3)*4 bytes into out's spare buffer.
+    let written = unsafe { encode_neon(input, out) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:77  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if n < NEON_MIN_ENCODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len().div_ceil(3) * 4);
+    // SAFETY: capacity checked above; the kernels write at most
+    // n/3*4 <= input.len().div_ceil(3)*4 bytes into out's spare buffer.
+    let written = unsafe { encode_neon(input, out) };
+    debug_assert_eq!(written, n / 3 * 4);
+    // SAFETY: encode_neon wrote exactly `written` bytes into out's buffer.
+    unsafe {
+--- site ---
+    unsafe {
+        out.set_len(written);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:104  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if input.len() < NEON_MIN_DECODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    let max_produced = input.len() / 4 * 3;
+    debug_assert!(out.capacity() >= max_produced);
+    // SAFETY: capacity checked above; decode_blocks writes at most
+    // input.len()/4*3 bytes into out's spare buffer.
+    // decode_blocks returns the number of INPUT characters consumed
+    // (a multiple of 4); it wrote consumed/4*3 output bytes.
+    let consumed = unsafe { decode_std_neon(input, out) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:108  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let max_produced = input.len() / 4 * 3;
+    debug_assert!(out.capacity() >= max_produced);
+    // SAFETY: capacity checked above; decode_blocks writes at most
+    // input.len()/4*3 bytes into out's spare buffer.
+    // decode_blocks returns the number of INPUT characters consumed
+    // (a multiple of 4); it wrote consumed/4*3 output bytes.
+    let consumed = unsafe { decode_std_neon(input, out) };
+    debug_assert_eq!(consumed % 4, 0);
+    debug_assert!(consumed / 4 * 3 <= max_produced);
+    // SAFETY: decode_std_neon wrote exactly consumed/4*3 bytes.
+    unsafe {
+--- site ---
+    unsafe {
+        out.set_len(consumed / 4 * 3);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:143  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    pub type Tbl4 = uint8x16x4_t;
+
+    /// Load the 64-byte alphabet into four TBL registers.
+    ///
+    /// # Safety
+    /// `table` must point to 64 readable bytes.
+    pub unsafe fn load_table(table: *const u8) -> Tbl4 {
+--- site ---
+    pub unsafe fn load_table(table: *const u8) -> Tbl4 {
+        vld1q_u8_x4(table)
+    }
+
+    /// 48 input bytes -> 64 output characters (PR b64neon_encode48).
+    ///
+    /// # Safety
+    /// `in_` must be readable for 48 bytes, `out` writable for 64.
+    pub unsafe fn encode48(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+        let s = vld3q_u8(in_);
+        let mut d: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+        let m = vdupq_n_u8(0x3f);
+
+        d.0 = vshrq_n_u8(s.0, 2);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:151  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// # Safety
+    /// `table` must point to 64 readable bytes.
+    pub unsafe fn load_table(table: *const u8) -> Tbl4 {
+        vld1q_u8_x4(table)
+    }
+
+    /// 48 input bytes -> 64 output characters (PR b64neon_encode48).
+    ///
+    /// # Safety
+    /// `in_` must be readable for 48 bytes, `out` writable for 64.
+    pub unsafe fn encode48(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+--- site ---
+    pub unsafe fn encode48(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+        let s = vld3q_u8(in_);
+        let mut d: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+        let m = vdupq_n_u8(0x3f);
+
+        d.0 = vshrq_n_u8(s.0, 2);
+        d.1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s.1, 4), s.0, 4), m);
+        d.2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s.2, 6), s.1, 2), m);
+        d.3 = vandq_u8(s.2, m);
+
+        d.0 = vqtbl4q_u8(tbl, d.0);
+        d.1 = vqtbl4q_u8(tbl, d.1);
+        d.2 = vqtbl4q_u8(tbl, d.2);
+        d.3 = vqtbl4q_u8(tbl, d.3);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:173  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        d.1 = vqtbl4q_u8(tbl, d.1);
+        d.2 = vqtbl4q_u8(tbl, d.2);
+        d.3 = vqtbl4q_u8(tbl, d.3);
+        vst4q_u8(out, d);
+    }
+
+    /// 24 input bytes -> 32 output characters (PR b64neon_encode24).
+    ///
+    /// # Safety
+    /// `in_` must be readable for 24 bytes, `out` writable for 32.
+    pub unsafe fn encode24(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+--- site ---
+    pub unsafe fn encode24(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+        let s = vld3_u8(in_);
+        let mut d: uint8x8x4_t =
+            uint8x8x4_t(vdup_n_u8(0), vdup_n_u8(0), vdup_n_u8(0), vdup_n_u8(0));
+        let m = vdup_n_u8(0x3f);
+
+        d.0 = vshr_n_u8(s.0, 2);
+        d.1 = vand_u8(vsli_n_u8(vshr_n_u8(s.1, 4), s.0, 4), m);
+        d.2 = vand_u8(vsli_n_u8(vshr_n_u8(s.2, 6), s.1, 2), m);
+        d.3 = vand_u8(s.2, m);
+
+        d.0 = vqtbl4_u8(tbl, d.0);
+        d.1 = vqtbl4_u8(tbl, d.1);
+        d.2 = vqtbl4_u8(tbl, d.2);
+        d.3 = vqtbl4_u8(tbl, d.3);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:200  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    /// Encode all complete 3-byte groups; requires `n >= 24` where
+    /// `n = in_len / 3 * 3` (PR base64_encode_neon). A length that is not a
+    /// multiple of the block size is finished by one overlapping block; the
+    /// overlapping part is rewritten with the same characters because block
+    /// boundaries stay on 3-byte group boundaries. Returns `n`.
+    ///
+    /// # Safety
+    /// `in_` readable for `in_len` bytes (with `in_len >= 24`), `out`
+    /// writable for `in_len / 3 * 4` bytes.
+    pub unsafe fn encode_all(in_: *const u8, in_len: usize, out: *mut u8, tbl: Tbl4) -> usize {
+--- site ---
+    pub unsafe fn encode_all(in_: *const u8, in_len: usize, out: *mut u8, tbl: Tbl4) -> usize {
+        let n = in_len / 3 * 3;
+        let mut i = 0usize;
+
+        if n < 48 {
+            encode24(in_, out, tbl);
+            if n > 24 {
+                encode24(in_.add(n - 24), out.add((n - 24) / 3 * 4), tbl);
+            }
+            return n;
+        }
+
+        while i + 96 <= n {
+            encode48(in_.add(i), out.add(i / 3 * 4), tbl);
+            encode48(in_.add(i + 48), out.add(i / 3 * 4 + 64), tbl);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:233  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        n
+    }
+
+    /// Muła/Lemire nibble lookup for the standard alphabet
+    /// (PR b64neon_translate_std). For each input byte, `err` becomes
+    /// nonzero iff the byte is not in the alphabet.
+    ///
+    /// # Safety
+    /// NEON kernel context; no memory effects beyond the register file.
+    pub unsafe fn translate_std(x: uint8x16_t, err: &mut uint8x16_t) -> uint8x16_t {
+--- site ---
+    pub unsafe fn translate_std(x: uint8x16_t, err: &mut uint8x16_t) -> uint8x16_t {
+        const LUT_LO: [u8; 16] = [
+            0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, //
+            0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A,
+        ];
+        const LUT_HI: [u8; 16] = [
+            0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, //
+            0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        ];
+        // i8 negatives widened to u8 exactly as the C literals.
+        const LUT_ROLL: [u8; 16] = [
+            0, 16, 19, 4, 191, 191, 185, 185, // -65, -65, -71, -71
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let hi = vshrq_n_u8(x, 4);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:265  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let idx = vaddq_u8(hi, vceqq_u8(x, vdupq_n_u8(b'/')));
+        *err = vorrq_u8(*err, e);
+        vaddq_u8(x, vqtbl1q_u8(vld1q_u8(LUT_ROLL.as_ptr()), idx))
+    }
+
+    /// Pack 16 6-bit values (4 quads) into 12 bytes and store exactly 12
+    /// (PR b64neon_pack16).
+    ///
+    /// # Safety
+    /// `out` must be writable for 12 bytes.
+    pub unsafe fn pack16(v: uint8x16_t, out: *mut u8) {
+--- site ---
+    pub unsafe fn pack16(v: uint8x16_t, out: *mut u8) {
+        const SHUF: [u8; 16] = [
+            2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let mut w16 = vreinterpretq_u16_u8(v);
+        w16 = vandq_u16(
+            vsliq_n_u16(vshrq_n_u16(w16, 8), w16, 6),
+            vdupq_n_u16(0x0fff),
+        );
+        let mut w32 = vreinterpretq_u32_u16(w16);
+        w32 = vsliq_n_u32(vshrq_n_u32(w32, 16), w32, 12);
+        let r = vqtbl1q_u8(vreinterpretq_u8_u32(w32), vld1q_u8(SHUF.as_ptr()));
+        vst1_u8(out, vget_low_u8(r));
+        vst1q_lane_u32(out.add(8) as *mut u32, vreinterpretq_u32_u8(r), 2);
+    }
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:289  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+
+    /// Decode blocks of 64, then 16, characters (PR b64neon_decode_blocks,
+    /// standard-alphabet specialization). Stops before the first block
+    /// containing a rejected character; the scalar loop finds the exact
+    /// position. Returns the number of characters consumed (multiple of 4).
+    ///
+    /// # Safety
+    /// `input` readable to its length, `out` writable for
+    /// `input.len() / 4 * 3` bytes.
+    pub unsafe fn decode_blocks(input: &[u8], out: *mut u8) -> usize {
+--- site ---
+    pub unsafe fn decode_blocks(input: &[u8], out: *mut u8) -> usize {
+        let start = input.as_ptr();
+        let mut ip = start;
+        let mut op = out;
+        let mut in_len = input.len();
+
+        while in_len >= 64 {
+            let s = vld4q_u8(ip);
+            let mut e0 = vdupq_n_u8(0);
+            let mut e1 = vdupq_n_u8(0);
+            let a = translate_std(s.0, &mut e0);
+            let b = translate_std(s.1, &mut e1);
+            let c = translate_std(s.2, &mut e0);
+            let q = translate_std(s.3, &mut e1);
+            let e = vmaxvq_u8(vorrq_u8(e0, e1));
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:367  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn hex_encode_prefix(input: &[u8], out: &mut Vec<u8>) -> usize {
+    use core::arch::aarch64::vld1q_u8;
+    use hex_neon::*;
+    let n = input.len() & !1; // complete byte PAIRS (out stays 2n)
+    if n < HEX_MIN_ENCODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len() * 2);
+    // SAFETY: both tables are 16 readable bytes; the kernels write exactly 2n.
+    let (tbl_lo, tbl_hi) = unsafe {
+--- site ---
+    let (tbl_lo, tbl_hi) = unsafe {
+        (
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_LO.as_ptr()),
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_HI.as_ptr()),
+        )
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:374  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len() * 2);
+    // SAFETY: both tables are 16 readable bytes; the kernels write exactly 2n.
+    let (tbl_lo, tbl_hi) = unsafe {
+        (
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_LO.as_ptr()),
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_HI.as_ptr()),
+        )
+    };
+    // SAFETY: capacity checked above; hex_encode_all writes exactly 2n bytes.
+    let written = unsafe { hex_encode_all(input.as_ptr(), n, out.as_mut_ptr(), tbl_lo, tbl_hi) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:377  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let (tbl_lo, tbl_hi) = unsafe {
+        (
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_LO.as_ptr()),
+            core::arch::aarch64::vld1q_u8(HEX_TABLE_HI.as_ptr()),
+        )
+    };
+    // SAFETY: capacity checked above; hex_encode_all writes exactly 2n bytes.
+    let written = unsafe { hex_encode_all(input.as_ptr(), n, out.as_mut_ptr(), tbl_lo, tbl_hi) };
+    debug_assert_eq!(written, n * 2);
+    // SAFETY: hex_encode_all wrote exactly `written` bytes into out's buffer.
+    unsafe {
+--- site ---
+    unsafe {
+        out.set_len(written);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:396  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn hex_decode_prefix(input: &[u8], out: &mut Vec<u8>) -> usize {
+    use hex_neon::*;
+    let n = input.len() & !1;
+    if n < HEX_MIN_DECODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len() / 2);
+    // SAFETY: capacity checked above; hex_decode_all writes exactly
+    // consumed/2 bytes into out's spare buffer.
+    let consumed = unsafe { hex_decode_all(input.as_ptr(), n, out.as_mut_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:399  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if n < HEX_MIN_DECODE {
+        return 0;
+    }
+    debug_assert!(out.is_empty());
+    debug_assert!(out.capacity() >= input.len() / 2);
+    // SAFETY: capacity checked above; hex_decode_all writes exactly
+    // consumed/2 bytes into out's spare buffer.
+    let consumed = unsafe { hex_decode_all(input.as_ptr(), n, out.as_mut_ptr()) };
+    debug_assert!(consumed % 32 == 0);
+    // SAFETY: hex_decode_all wrote exactly consumed/2 bytes.
+    unsafe {
+--- site ---
+    unsafe {
+        out.set_len(consumed / 2);
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:427  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+mod hex_neon {
+    use core::arch::aarch64::*;
+
+    /// 16 bytes -> 32 hex chars. Nibble-split + two 16-byte TBL lookups.
+    /// vzipq_u8 produces EXACTLY [h0 l0 h1 l1 ... h7 l7] in .0 and
+    /// [h8 l8 ... h15 l15] in .1 (AArch64 ZIP two-half layout) — store the
+    /// halves sequentially with two vst1q.
+    ///
+    /// # Safety
+    /// `in_` readable for 16 bytes, `out` writable for 32.
+    pub unsafe fn encode16(in_: *const u8, out: *mut u8, tbl_lo: uint8x16_t, tbl_hi: uint8x16_t) {
+--- site ---
+    pub unsafe fn encode16(in_: *const u8, out: *mut u8, tbl_lo: uint8x16_t, tbl_hi: uint8x16_t) {
+        let s = vld1q_u8(in_);
+        let hi = vshrq_n_u8(s, 4);
+        let lo = vandq_u8(s, vdupq_n_u8(0x0f));
+        let ascii_hi = vqtbl1q_u8(tbl_lo, hi);
+        let ascii_lo = vqtbl1q_u8(tbl_lo, lo);
+        let d = vzipq_u8(ascii_hi, ascii_lo);
+        vst1q_u8(out, d.0);
+        vst1q_u8(out.add(16), d.1);
+    }
+
+    /// 32 hex chars -> 16 bytes (Muła/Lemire clamp-subtract nibble lookup).
+    ///
+    /// # Safety
+    /// `in_` readable for 32 VALID lowercase hex chars, `out` writable for
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:443  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let d = vzipq_u8(ascii_hi, ascii_lo);
+        vst1q_u8(out, d.0);
+        vst1q_u8(out.add(16), d.1);
+    }
+
+    /// 32 hex chars -> 16 bytes (Muła/Lemire clamp-subtract nibble lookup).
+    ///
+    /// # Safety
+    /// `in_` readable for 32 VALID lowercase hex chars, `out` writable for
+    /// 16 bytes. Caller checks validity first (see `hex_decode_all`).
+    pub unsafe fn decode16(in_: *const u8, out: *mut u8) {
+--- site ---
+    pub unsafe fn decode16(in_: *const u8, out: *mut u8) {
+        let x0 = vld1q_u8(in_);
+        let x1 = vld1q_u8(in_.add(16));
+        let nib = |x: uint8x16_t| {
+            // Clamp lowercase hex chars to nibble values:
+            // '0'..'9' = 0x30..0x39 -> 0..9,  'a'..'f' = 0x61..0x66 -> 10..15.
+            // dig = saturating(x - '0')    : digits -> 0..9, letters -> >= 0x28
+            // let = saturating(x - 'a'+10): digits -> 0,    letters -> 10..15
+            // is_letter = dig > 9 (all-ones mask for letters).
+            // nibble = min(dig, letter | is_letter) — for letters
+            // letter|0xFF = 0xFF > letter... no: OR with 0xFF gives 0xFF.
+            // Use bitwise select instead: select(letter, dig, is_letter).
+            let dig = vqsubq_u8(x, vdupq_n_u8(b'0'));
+            let letter = vqsubq_u8(x, vdupq_n_u8(b'a' - 10));
+            let is_letter = vcgtq_u8(dig, vdupq_n_u8(9));
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:489  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    /// Encode all complete byte pairs; requires `n >= 16`, even
+    /// (`n = in_len & !1`). A ragged multiple-of-2 length finishes with one
+    /// overlapping 16-byte block — safe because block boundaries stay on
+    /// 2-byte pair boundaries, so the overlapping pairs are rewritten with
+    /// the same characters. Returns `n`.
+    ///
+    /// # Safety
+    /// `in_` readable for `n` bytes (`n >= 16`, even), `out` writable for
+    /// `2 * n` bytes.
+    pub unsafe fn hex_encode_all(
+--- site ---
+    pub unsafe fn hex_encode_all(
+        in_: *const u8,
+        n: usize,
+        out: *mut u8,
+        tbl_lo: uint8x16_t,
+        tbl_hi: uint8x16_t,
+    ) -> usize {
+        let mut i = 0usize;
+        while i + 16 <= n {
+            encode16(in_.add(i), out.add(2 * i), tbl_lo, tbl_hi);
+            i += 16;
+        }
+        if i < n {
+            // Overlap: rewrite the last complete 16-byte block at its final
+            // position (block start stays even / pair-aligned).
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:522  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// `nib(c) recomputes` only for real lowercase hex, so we test the
+    /// classification bits instead: `is_hex = (c-'0' <= 9) | ('a'-c as i8
+    /// handled by range test)`. Measured faster than the scalar scan on
+    /// M2 Ultra (1MiB blocks).
+    #[inline]
+    fn valid_hex_run(s: &[u8]) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON loads over the slice; s.len() >= 16 guaranteed by
+            // the chunk count, tail handled scalar-side.
+            unsafe {
+--- site ---
+            unsafe {
+                use core::arch::aarch64::*;
+                let chunks = s.len() / 16;
+                let mut n = 0usize;
+                let lo = vdupq_n_u8(b'0');
+                let nine = vdupq_n_u8(9);
+                let la = vdupq_n_u8(b'a');
+                let lf = vdupq_n_u8(b'f');
+                for chunk in 0..chunks {
+                    let x = vld1q_u8(s[chunk * 16..].as_ptr());
+                    let is_dig = vcleq_u8(vsubq_u8(x, lo), nine);
+                    let is_let = vandq_u8(vcgeq_u8(x, la), vcleq_u8(x, lf));
+                    let ok = vorrq_u8(is_dig, is_let);
+                    // all 16 lanes set?
+                    if vminvq_u8(ok) == 0xFF {
+                        n += 16;
+                    } else {
+                        break;
+                    }
+                }
+                if n < s.len() {
+                    // finish scalar
+                    for &b in &s[n..] {
+                        if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+                            n += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                n
+
+========================================================================
+crates/ap-run/src/simd_encode.rs:571  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+
+    /// Decode all complete char pairs; requires `n >= 16`, even. Stops at
+    /// the first invalid (non-lowercase-hex) char; the scalar loop finds the
+    /// exact position and owns EVERY error. Returns the number of leading
+    /// VALID chars consumed (even, possibly 0); exactly that/2 bytes written.
+    ///
+    /// # Safety
+    /// `in_` readable for `n` bytes (`n >= 16`, even), `out` writable for
+    /// `n / 2` bytes.
+    pub unsafe fn hex_decode_all(in_: *const u8, n: usize, out: *mut u8) -> usize {
+--- site ---
+    pub unsafe fn hex_decode_all(in_: *const u8, n: usize, out: *mut u8) -> usize {
+        let s = core::slice::from_raw_parts(in_, n);
+        let valid = valid_hex_run(s) & !1;
+        // 32 chars -> 16 bytes per block. Process complete non-overlapping
+        // blocks; NO overlapping tail (any 16..31-char remainder goes back
+        // to the scalar loop by returning the 32-block boundary).
+        if valid < 32 {
+            return 0;
+        }
+        let mut i = 0usize;
+        while i + 32 <= valid {
+            decode16(in_.add(i), out.add(i / 2));
+            i += 32;
+        }
+        i
+
+========================================================================
+crates/ap-run/src/sre.rs:1540  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                Some(t) if self.set_matches(set, t, false) => k(self, pos + 1, groups),
+                _ => Ok(None),
+            },
+            Node::InIgnore(set) => match self.at(pos) {
+                Some(t) if self.set_matches(set, t, true) => k(self, pos + 1, groups),
+                _ => Ok(None),
+            },
+            Node::Seq(items) => {
+                let ptr = items.as_ptr();
+                let n = items.len();
+                // items lives in the AST; transmute to 'a lifetime.
+--- site ---
+                // items lives in the AST; transmute to 'a lifetime.
+
+========================================================================
+crates/ap-run/src/sre.rs:1743  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        pos: usize,
+        groups: &mut Groups,
+        k: &mut dyn FnMut(&mut Matcher<'a>, usize, &mut Groups) -> MRes,
+    ) -> MRes {
+        if idx == len {
+            return k(self, pos, groups);
+        }
+        // SAFETY: idx < len (the idx == len arm returned above) and items points at
+        // the first element of a len-element slice of the immutable pattern AST,
+        // which is never mutated during a match, so items.add(idx) derefs a live Node.
+        let item: &'a Node = unsafe { &*items.add(idx) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/sre.rs:1941  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+// m_seq recursion: the AST (`items`) is an immutable borrow that outlives
+// the matcher; Rust cannot express that through a `&mut Matcher` closure, so
+// m_seq carries the rest-slice as a raw pointer and rebuilds the reference
+// per level. Sound: the AST is never mutated during a match.
+#[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
+fn items_rest(items: &[Node], from: usize) -> *const Node {
+    // SAFETY: from <= items.len() (slice bounds of a valid slice); the returned
+    // raw pointer keeps no provenance beyond the slice's own lifetime — callers
+    // (m_seq) only rebuild references while the AST borrow is live.
+    unsafe { items.as_ptr().add(from) }
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/sre.rs:1975  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    fn restore(&mut self, snap: &[(usize, usize)]) {
+        self.spans.clear();
+        self.spans.extend_from_slice(snap);
+    }
+}
+
+impl<'a> Matcher<'a> {
+    /// Search: leftmost match starting at each position in [from, end).
+    ///
+    /// Issue #30 proof (transmute REMOVED): `run` borrows the AST root for
+--- site ---
+    /// Issue #30 proof (transmute REMOVED): `run` borrows the AST root for
+
+========================================================================
+crates/ap-run/src/sre.rs:1986  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// exactly the duration of the call and never lets the reference
+    /// escape (m/m_seq carry node data only as re-borrows or raw pointers
+    /// re-dereferenced inside the call). Every caller passes a root that
+    /// outlives the statement: sre.rs pat_exec/pat_sub/pat_split/pat_findall
+    /// and builtins_modules.rs re_dispatch `run_from` all borrow
+    /// `&pat.compiled.root` (an Arc<PatBox> held across the call) or a
+    /// local `wrapped` clone, with the local `chars` vec as the text.
+    /// RE_CACHE reuse is not a hazard: the cache stores the Gc pattern
+    /// OBJECT, and each match re-borrows through the live Arc — a cached
+    /// Compiled can never dangle because no borrow outlives its `pat`
+    /// parameter. The old transmute to &'a existed only so m_seq's
+--- site ---
+    /// parameter. The old transmute to &'a existed only so m_seq's
+
+========================================================================
+crates/ap-run/src/threading.rs:641  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // Arc allocation layout is identical for Arc<T> and the coerced
+    // Arc<dyn Any> (same ArcInner), so recovering the original thin pointer
+    // from the fat-pointer data word and rebuilding the handle is sound.
+    // SAFETY: type identity by key provenance (above); the input handle is
+    // consumed by into_raw, so no double-drop; GIL v1 serializes the table.
+    let raw = Arc::into_raw(slot) as *const T;
+    // SAFETY: raw is the data pointer just produced by Arc::into_raw on the
+    // cloned dyn-slot handle, coerced back to the concrete T recorded in this
+    // key's provenance (doc block above); rebuilding consumes exactly the one
+    // strong ref that into_raw relinquished — no double-drop.
+    Some(unsafe { Arc::from_raw(raw) })
+--- site ---
+
+
+========================================================================
+crates/ap-run/src/threading.rs:885  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // E1-E4 parity: pin the mirror while the thread runs — enumerate()/
+    // active_count()/excepthook must see a RUNNING thread even when the
+    // script dropped its reference (CPython's _active holds it). The
+    // eviction sweep drops the pin the first sweep after done flips.
+    mirror_pin(addr, &Value::Obj(o.clone()));
+
+    let interp2 = interp.clone();
+    // 02.09a P5: the worker closure is Send by construction now — its
+    // captures (Arc<Interpreter> + Vec<Value> target/args) are staged
+    // Send+Sync via the Decision-1 + marker contract (ap_obj::markers +
+    // int.rs). The `std::mem::transmute` box crossing that used to live
+--- site ---
+    // int.rs). The `std::mem::transmute` box crossing that used to live
+
+========================================================================
+crates/ap-run/tests/common/gate_watchdog.rs:83  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Process start time (seconds since boot epoch) for `pid`, or `None` when
+/// the process does not exist / cannot be inspected. Used as a PID-reuse
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    // SAFETY: zeroed proc_bsdinfo is a valid all-zero representation of the
+    // plain C struct; proc_pidinfo fully overwrites it when it returns
+    // success (checked against size_of below) and only reads the pid int.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+--- site ---
+
+
+========================================================================
+crates/ap-run/tests/common/gate_watchdog.rs:87  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// guard: a reused PID has a different start time.
+#[cfg(target_os = "macos")]
+pub fn process_start_time_secs(pid: u32) -> Option<u64> {
+    // SAFETY: zeroed proc_bsdinfo is a valid all-zero representation of the
+    // plain C struct; proc_pidinfo fully overwrites it when it returns
+    // success (checked against size_of below) and only reads the pid int.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: raw-pointer arg points at `info` (live, correctly typed,
+    // writable for the call's duration — single-threaded use here); length
+    // is exactly size_of::<proc_bsdinfo>(); libc validates the pid.
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+
+========================================================================
+crates/ap-run/tests/common/gate_watchdog.rs:145  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+fn holder_liveness(pid: u32, recorded_start: u64) -> HolderLiveness {
+    match process_start_time_secs(pid) {
+        Some(start) if start == recorded_start => HolderLiveness::Alive,
+        Some(_) => HolderLiveness::Reused,
+        None => {
+            // Uninspectable: fall back to signal-0 probing. On EPERM (a
+            // foreign-uid process with the same pid) treat as Gone — the
+            // takeover attempt is still protected by LOCK_NB.
+            // SAFETY: kill(pid, 0) performs only existence/permission
+            // checks — no memory is touched; a bogus pid is a harmless ESRCH.
+            let rc = unsafe { libc::kill(pid as libc::c_int, 0) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/tests/common/gate_watchdog.rs:203  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let _ = std::io::Write::flush(file); // &mut File: Write impl is via &File
+    let _ = file.sync_all();
+}
+
+/// One non-blocking exclusive flock attempt: `Ok(())` = acquired.
+fn try_flock_ex(file: &std::fs::File) -> bool {
+    use std::os::fd::AsFd as _;
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: flock(2) LOCK_EX|LOCK_NB on our own opened fd — kernel-side
+    // only, the fd is valid for this process's lifetime here.
+    let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/tests/common/mod.rs:158  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open heavy-gate lock file");
+        // Blocking flock: the second gate script waits here, it does not
+        // fail. libc is a direct dependency of ap-run (os.utime arm), so it
+        // is already in this test crate's dependency closure.
+        // SAFETY: flock(2) on our own opened fd with LOCK_EX is total; the
+        // kernel owns all lock state and the fd is valid for this process.
+        let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/tests/common/mod.rs:168  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let rc = unsafe { libc::flock(file.as_fd().as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "flock on heavy-gate lock failed");
+        Self { file }
+    }
+}
+
+impl Drop for HeavyGateLock {
+    fn drop(&mut self) {
+        // SAFETY: flock(2) LOCK_UN on an fd we still own; releasing an
+        // already-released lock is a no-op (result ignored).
+        let _ = unsafe { libc::flock(self.file.as_fd().as_raw_fd(), libc::LOCK_UN) };
+--- site ---
+
+
+========================================================================
+crates/ap-run/tests/common/mod.rs:308  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// 3=critical) or checks Linux PSI-free fallback (MemAvailable). Errors OPEN
+/// (skip the gate) on any read failure: an unreadable pressure metric must
+/// not break the suite, only a READ pressure value gates.
+#[cfg(target_os = "macos")]
+fn memory_pressure_ok() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: sysctlbyname with a static NUL-terminated name; old/newp pair
+    // is a live c_int + its exact size (kernel clamps size on short writes);
+    // the write side is NULL/0 (read-only query).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr() as *const libc::c_char,
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+
+========================================================================
+crates/ap-run/tests/common/mod.rs:495  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// ri_phys_footprint (jetsam's own metric). Linux: /proc/<pid>/status VmRSS.
+/// `None` = unreadable (process gone, or the metric is unavailable) — the
+/// watchdog counts consecutive failures and kills the probe (fail closed).
+#[cfg(target_os = "macos")]
+fn footprint_bytes_of(pid: u32) -> Option<u64> {
+    // SAFETY: proc_pid_rusage writes at most size_of(rusage_info_v0) bytes
+    // into `info` (a live, correctly-typed local cast to the opaque
+    // rusage_info_t*); RUSAGE_INFO_V0 is the version matching the struct;
+    // a dead/foreign pid just returns an error code. zeroed() on the plain
+    // C POD struct is a valid initial value.
+    unsafe {
+--- site ---
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V0,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        );
+        if rc != 0 {
+            return None;
+        }
+        Some(info.ri_phys_footprint)

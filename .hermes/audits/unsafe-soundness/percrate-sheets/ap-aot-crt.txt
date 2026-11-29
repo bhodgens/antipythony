@@ -1,0 +1,196 @@
+# unsafe review sheet: ap-aot-crt   total sites: 9
+========================================================================
+crates/ap-aot-crt/src/lib.rs:58  [externC]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    qualname_len: u64,
+    entry_ptr: u64,
+    num_slots: u64,
+    names_ptr: u64,
+    names_len: u64,
+    ic_ptr: u64,
+    ic_len: u64,
+}
+
+// The linker resolves these against the program object's Export data.
+extern "C" {
+--- site ---
+extern "C" {
+    static ap_aot_manifest: u8;
+    static ap_aot_source: u8;
+    /// u64 byte length of ap_aot_source + the "APSRCEND" sentinel (the
+    /// length word lets the CRT read exactly the embedded program bytes).
+    static ap_aot_source_len: u8;
+    /// 0206-embed: the ORIGINAL .py path recorded at build time — reported
+    /// as script_path/__file__ (CPython: __file__ names the source file).
+    /// NUL-terminated (no separate length needed).
+    static ap_aot_script_path: u8;
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:85  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// entry; the linker's start files call it).
+///
+/// # Safety
+/// Called by the C runtime start files; the process environment and the
+/// manifest symbol are guaranteed by the link contract (ap_aot_prog.o
+/// always defines ap_aot_manifest — even def-less programs emit a
+/// zero-row manifest, see emit_program_object).
+// not(test): the test harness links its own main; a staticlib exporting
+// `main` collides with it.
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn main() -> i32 {
+--- site ---
+pub extern "C" fn main() -> i32 {
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:149  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // runtime reports: the binary's argv[0], matching CPython's
+    // sys.argv[0] = script path convention for `./app` runs).
+    let args: Vec<String> = std::env::args().collect();
+    // 0206-embed: __file__ must name the ORIGINAL source file (CPython
+    // semantics), not the artifact path. The linker embeds the build-time
+    // .py path as a NUL-terminated blob; fall back to argv[0] if absent
+    // (defensive — the blob is always emitted by link.rs today).
+    // SAFETY: ap_aot_script_path is emitted by link.rs as NUL-terminated
+    // bytes in the binary's read-only data (always defined by the link
+    // contract), so the scan terminates inside the image.
+    let script_path = unsafe {
+--- site ---
+    let script_path = unsafe {
+        let start = std::ptr::addr_of!(ap_aot_script_path) as *const u8;
+        let mut end = start;
+        while *end != 0 {
+            end = end.add(1);
+        }
+        let n = end as usize - start as usize;
+        if n > 0 {
+            String::from_utf8_lossy(std::slice::from_raw_parts(start, n)).into_owned()
+        } else {
+            args.first().cloned().unwrap_or_else(|| "app".to_string())
+        }
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:184  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // The program body IS the embedded ap_aot_source blob (a
+            // static binary carries its program; nothing is read from
+            // disk). sys.argv[0] = the binary path (CPython's `./app`
+            // convention).
+            let s0 = std::ptr::addr_of!(ap_aot_source);
+            let lenp = std::ptr::addr_of!(ap_aot_source_len) as *const u64;
+            // SAFETY: ap_aot_source_len is the u64 length word link.rs
+            // defines beside the source blob (link contract); read_unaligned
+            // because the linker may place the symbol on a non-8-aligned
+            // address.
+            let len = unsafe { lenp.read_unaligned() } as usize;
+--- site ---
+
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:187  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // convention).
+            let s0 = std::ptr::addr_of!(ap_aot_source);
+            let lenp = std::ptr::addr_of!(ap_aot_source_len) as *const u64;
+            // SAFETY: ap_aot_source_len is the u64 length word link.rs
+            // defines beside the source blob (link contract); read_unaligned
+            // because the linker may place the symbol on a non-8-aligned
+            // address.
+            let len = unsafe { lenp.read_unaligned() } as usize;
+            // SAFETY: link.rs emits exactly `len` contiguous source bytes at
+            // ap_aot_source (the blob + length + sentinel link contract).
+            let source = unsafe {
+--- site ---
+            let source = unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(s0, len)).into_owned()
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:217  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Walk the linked manifest and register every row through ap-run's
+/// runtime seam. The walk reads ONLY layout-stable words; a count/size
+/// drift would misalign the FIRST row — guarded by the static assert
+/// above (the assembler's MANIFEST_ROW_SIZE is the same 64).
+fn register_manifest() {
+    // Manifest symbol address (relocated by the static linker).
+    let base = std::ptr::addr_of!(ap_aot_manifest) as *const u64;
+    // SAFETY: ap_aot_manifest is the u64 row count link.rs emits as the
+    // first word of the manifest blob (read_unaligned: linker placement
+    // makes no alignment promise).
+    let count = unsafe { base.read_unaligned() } as usize;
+--- site ---
+
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:221  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+fn register_manifest() {
+    // Manifest symbol address (relocated by the static linker).
+    let base = std::ptr::addr_of!(ap_aot_manifest) as *const u64;
+    // SAFETY: ap_aot_manifest is the u64 row count link.rs emits as the
+    // first word of the manifest blob (read_unaligned: linker placement
+    // makes no alignment promise).
+    let count = unsafe { base.read_unaligned() } as usize;
+    // SAFETY: link.rs emits count 64-byte rows (MANIFEST_ROW_SIZE, pinned
+    // by the const assert below) immediately after the count word, in the
+    // binary's read-only data for the process lifetime.
+    let rows = unsafe { std::slice::from_raw_parts(base.add(1) as *const ManifestRow, count) };
+--- site ---
+
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:227  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let count = unsafe { base.read_unaligned() } as usize;
+    // SAFETY: link.rs emits count 64-byte rows (MANIFEST_ROW_SIZE, pinned
+    // by the const assert below) immediately after the count word, in the
+    // binary's read-only data for the process lifetime.
+    let rows = unsafe { std::slice::from_raw_parts(base.add(1) as *const ManifestRow, count) };
+    let mut entries = Vec::with_capacity(count);
+    for row in rows {
+        // SAFETY: qualname_ptr/len come from a row inside the link.rs
+        // manifest blob; the pair names bytes of that same read-only image
+        // (null/zero rows are handled inline).
+        let qualname = unsafe {
+--- site ---
+        let qualname = unsafe {
+            let p = row.qualname_ptr as *const u8;
+            let n = row.qualname_len as usize;
+            if p.is_null() || n == 0 {
+                String::new()
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
+            }
+
+========================================================================
+crates/ap-aot-crt/src/lib.rs:240  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            if p.is_null() || n == 0 {
+                String::new()
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
+            }
+        };
+        // SAFETY: names_ptr/len come from a row inside the link.rs manifest
+        // blob and name an array of n 16-byte (ptr, len) pairs, each pair's
+        // ptr living in the same read-only image (null/zero entries handled
+        // inline).
+        let names: Vec<String> = unsafe {
+--- site ---
+        let names: Vec<String> = unsafe {
+            let p = row.names_ptr as *const u8;
+            let n = row.names_len as usize;
+            let mut out = Vec::with_capacity(n);
+            for cursor in 0..n {
+                let ptr = p.add(cursor * 16).cast::<u64>().read_unaligned() as *const u8;
+                let len = p.add(cursor * 16 + 8).cast::<u64>().read_unaligned() as usize;
+                if !ptr.is_null() && len > 0 {
+                    out.push(
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned(),
+                    );
+                } else {
+                    out.push(String::new());
+                }
+            }
+            out

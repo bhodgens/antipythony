@@ -1,0 +1,1209 @@
+# unsafe review sheet: ap-codegen-native   total sites: 67
+========================================================================
+crates/ap-codegen-native/src/clif.rs:88  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        self.sites.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+}
+
+/// One compiled JIT function: raw code + the entry signature.
+pub struct JitFunc {
+    /// `extern "C" fn(*mut ExecCtx) -> i32` pointer into JIT memory.
+--- site ---
+    /// `extern "C" fn(*mut ExecCtx) -> i32` pointer into JIT memory.
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:114  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+impl JitFunc {
+    /// Call the compiled function. Returns Err(parked exception) on a
+    /// raised Python exception.
+    ///
+    /// # Safety
+    ///
+    /// The code blob is alive as long as `self` is; `ctx` is
+    /// exclusively borrowed for the call duration.
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+--- site ---
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+        match self.call_status(ctx) {
+            CallOutcome::Completed => Ok(()),
+            CallOutcome::Raised => Ok(()), // ret carries the raise; host reads it
+            CallOutcome::Parked(e) => Err(e),
+            CallOutcome::Malformed => Err(ap_obj::PyException::new(
+                "SystemError",
+                "JIT helper failed without parking an exception",
+            )),
+        }
+    }
+}
+
+/// What [`JitFunc::call_status`] observed at the compiled boundary.
+pub enum CallOutcome {
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:154  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// continue.
+    Malformed,
+}
+
+impl JitFunc {
+    /// Call with the raw outcome (see [`CallOutcome`]).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`JitFunc::call`].
+    pub unsafe fn call_status(&self, ctx: &mut rt::ExecCtx) -> CallOutcome {
+--- site ---
+    pub unsafe fn call_status(&self, ctx: &mut rt::ExecCtx) -> CallOutcome {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.code_ptr);
+        let status = f(ctx as *mut rt::ExecCtx);
+        match status {
+            0 => CallOutcome::Completed,
+            _ => match ctx.pending_exc.take() {
+                Some(e) => CallOutcome::Parked(e),
+                None => {
+                    if matches!(ctx.ret, ap_obj::value::Value::None) {
+                        CallOutcome::Malformed
+                    } else {
+                        CallOutcome::Raised
+                    }
+                }
+            },
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:155  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    Malformed,
+}
+
+impl JitFunc {
+    /// Call with the raw outcome (see [`CallOutcome`]).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`JitFunc::call`].
+    pub unsafe fn call_status(&self, ctx: &mut rt::ExecCtx) -> CallOutcome {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.code_ptr);
+--- site ---
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.code_ptr);
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:155  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    Malformed,
+}
+
+impl JitFunc {
+    /// Call with the raw outcome (see [`CallOutcome`]).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`JitFunc::call`].
+    pub unsafe fn call_status(&self, ctx: &mut rt::ExecCtx) -> CallOutcome {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.code_ptr);
+--- site ---
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.code_ptr);
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:1655  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//   exits:  h_store_smi (write-through re-box), then the block's normal
+//           terminator edge (twin block / boxed return via h_return_smi).
+//
+// The fast path never raises: every guard/arith failure side-exits to the
+// twin, which re-executes the block with exact baseline semantics (cold
+// twin deopt — the study optimizing.rs:287 analogue).
+// ===========================================================================
+
+/// A compiled tier-1 function pair: the fast path plus its cold twin.
+pub struct Tier1Func {
+    /// `extern "C" fn(*mut ExecCtx) -> i32` fast-path entry. Status 0 =
+--- site ---
+    /// `extern "C" fn(*mut ExecCtx) -> i32` fast-path entry. Status 0 =
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:1683  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+impl Tier1Func {
+    /// Run the fast path; on the hand-off status, run the twin from the
+    /// top. The twin is a FULL baseline compile, so a hand-off re-executes
+    /// from function entry — semantically identical because the fast path
+    /// has made no observable progress before its first guard (guards are
+    /// the first thing it emits; see emit_typed_fastpath).
+    ///
+    /// # Safety
+    /// Same contract as [`JitFunc::call`]: code blobs alive, `ctx`
+    /// exclusively borrowed.
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+--- site ---
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.fast_ptr);
+        let status = f(ctx as *mut rt::ExecCtx);
+        match status {
+            0 => Ok(()),
+            2 => {
+                // Guard failure at region entry: zero observable progress
+                // made; run the boxed twin from the top.
+                self.twin.call(ctx)
+            }
+            _ => match ctx.pending_exc.take() {
+                Some(e) => Err(e),
+                None => Err(ap_obj::PyException::new(
+                    "SystemError",
+                    "tier-1 fast path failed without parking an exception",
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:1684  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// Run the fast path; on the hand-off status, run the twin from the
+    /// top. The twin is a FULL baseline compile, so a hand-off re-executes
+    /// from function entry — semantically identical because the fast path
+    /// has made no observable progress before its first guard (guards are
+    /// the first thing it emits; see emit_typed_fastpath).
+    ///
+    /// # Safety
+    /// Same contract as [`JitFunc::call`]: code blobs alive, `ctx`
+    /// exclusively borrowed.
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.fast_ptr);
+--- site ---
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.fast_ptr);
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:1684  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// Run the fast path; on the hand-off status, run the twin from the
+    /// top. The twin is a FULL baseline compile, so a hand-off re-executes
+    /// from function entry — semantically identical because the fast path
+    /// has made no observable progress before its first guard (guards are
+    /// the first thing it emits; see emit_typed_fastpath).
+    ///
+    /// # Safety
+    /// Same contract as [`JitFunc::call`]: code blobs alive, `ctx`
+    /// exclusively borrowed.
+    pub unsafe fn call(&self, ctx: &mut rt::ExecCtx) -> Result<(), ap_obj::PyException> {
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.fast_ptr);
+--- site ---
+        let f: extern "C" fn(*mut rt::ExecCtx) -> i32 = std::mem::transmute(self.fast_ptr);
+
+========================================================================
+crates/ap-codegen-native/src/clif.rs:2071  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// discipline, osr.rs module docs).
+//
+// One entry per (function, loop header); a single JITModule per
+// compilation (the poll's call is indirect through the registry pointer,
+// so entries are independent blobs).
+// ===========================================================================
+
+/// A compiled OSR entry: raw pointer + owning blob (pin-until-retire on
+/// the compiler thread — same ownership discipline as Tier1Func).
+pub struct OsrEntryFunc {
+    /// `extern "C" fn(*mut ExecCtx, *const OsrTransferBuffer) -> i32`.
+--- site ---
+    /// `extern "C" fn(*mut ExecCtx, *const OsrTransferBuffer) -> i32`.
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:11  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//! Runtime context + helper functions the baseline JIT calls into.
+//!
+//! Every Python-visible behavior here goes through the ap-obj public
+//! surface ONLY (cross-crate rule 2): `ap_obj::ops`, `Value`,
+//! `PyException`. Interpreter-owned behavior (calling arbitrary Python
+//! callables, attribute resolution against the runtime object model)
+//! arrives as callbacks registered on [`ExecCtx`] by ap-run's entry hook
+//! (leaf T1) — ap-codegen-native cannot depend on ap-run (ap-run depends
+//! on US), so the seam is function pointers on the context.
+//!
+//! ABI: the JIT'd function is `extern "C" fn(*mut ExecCtx) -> i32`
+--- site ---
+//! ABI: the JIT'd function is `extern "C" fn(*mut ExecCtx) -> i32`
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:84  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// Region id whose handler is currently matching (MatchExc writes).
+    pub match_region: u32,
+    /// The exception object bound by MatchExc (host reads for `as n`).
+    pub matched_exc: Option<PyException>,
+    /// stdout accumulator (h_print writes; the host drains).
+    pub out: Vec<u8>,
+    /// Host callbacks (see [`HostCallbacks`]).
+    pub host: HostCallbacks,
+    /// Host-owned state pointer (02.05a entry-hook seam): ap-run parks
+    /// its per-frame HostState (interpreter + frame + name table) here;
+    /// the helpers transmute it back. The runtime itself never derefs it.
+--- site ---
+    /// the helpers transmute it back. The runtime itself never derefs it.
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:134  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    /// never a wrong-answer path).
+    #[inline]
+    pub fn ic_cell(&self, slot: u32) -> Option<&FeedbackCell> {
+        if slot < self.ic_len && !self.ic_base.is_null() {
+            // SAFETY: ic_base points at ic_len FeedbackCells installed by
+            // the caller before the JIT call (jit_hook parks the JitFunc-owned
+            // cells; aot_runtime points it at the AOT module's IC data, which
+            // link.rs allocates as slot_count * IC_CELL_PITCH bytes with
+            // 8-byte alignment). slot < ic_len keeps the add() in bounds,
+            // so the reference is valid for the ctx borrow's lifetime.
+            Some(unsafe { &*self.ic_base.add(slot as usize) })
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:235  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let ta = TypeTag::of(a);
+        let tb = b.map(TypeTag::of);
+        cell.record(ta, tb);
+    }
+}
+
+/// BinOp through ap_obj::ops::binop (clauses S-01-3..S-03-25 preserved by
+/// that surface — the JIT adds no semantics of its own). 02.05b: `slot`
+/// carries the feedback slot id; both operand tags feed the cell.
+#[export_name = "apjit_h_binop"]
+pub extern "C" fn h_binop(
+--- site ---
+pub extern "C" fn h_binop(
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:257  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            ic_record_tag(ctx, slot, &a, Some(&b));
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// UnaryOp through the ap-obj surface.
+#[export_name = "apjit_h_unaryop"]
+pub extern "C" fn h_unaryop(ctx: &mut ExecCtx, op: i64, a: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_unaryop(ctx: &mut ExecCtx, op: i64, a: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:311  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let r = match op {
+        CMP_LT => ap_obj::ops::lt(a, b),
+        CMP_LTE => ap_obj::ops::lt(b, a).map(|gt| !gt),
+        CMP_GT => ap_obj::ops::lt(b, a),
+        CMP_GTE => ap_obj::ops::lt(a, b).map(|lt| !lt),
+        _ => unreachable!("static_compare: non-ordering op"),
+    };
+    r.map(|v| ap_obj::value::Value::Bool(v))
+}
+#[export_name = "apjit_h_compare"]
+pub extern "C" fn h_compare(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_compare(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:448  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // was unconditionally false, so every `is` over objects diverged
+        // from the tree-walker. Same allocation ⇒ same object (the same
+        // rule interp.rs's `is` uses).
+        (Value::Obj(x), Value::Obj(y)) => std::sync::Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Truthiness test (S-01-27 falsy set) — result is a boxed bool.
+#[export_name = "apjit_h_truthy"]
+pub extern "C" fn h_truthy(ctx: &mut ExecCtx, a: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_truthy(ctx: &mut ExecCtx, a: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:456  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Truthiness test (S-01-27 falsy set) — result is a boxed bool.
+#[export_name = "apjit_h_truthy"]
+pub extern "C" fn h_truthy(ctx: &mut ExecCtx, a: u32, dst: u32) -> HelperStatus {
+    let t = ctx.slots[a as usize].is_truthy();
+    ctx.slots[dst as usize] = Value::Bool(t);
+    0
+}
+
+/// Load a local slot into another slot (NULL-if-unbound modeled as None).
+#[export_name = "apjit_h_load_local"]
+pub extern "C" fn h_load_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_load_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:464  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Load a local slot into another slot (NULL-if-unbound modeled as None).
+#[export_name = "apjit_h_load_local"]
+pub extern "C" fn h_load_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+    let v = ctx.slots[src as usize].clone();
+    ctx.slots[dst as usize] = v;
+    0
+}
+
+/// Store a value into a local slot.
+#[export_name = "apjit_h_store_local"]
+pub extern "C" fn h_store_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_store_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:473  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[export_name = "apjit_h_store_local"]
+pub extern "C" fn h_store_local(ctx: &mut ExecCtx, src: u32, dst: u32) -> HelperStatus {
+    let v = ctx.slots[src as usize].clone();
+    ctx.slots[dst as usize] = v;
+    0
+}
+
+/// Global load through the host seam (NameError on unbound — S-02-1).
+/// 02.05b: `slot` keys the GlobalIC (host cache + feedback cell).
+#[export_name = "apjit_h_load_global"]
+pub extern "C" fn h_load_global(
+--- site ---
+pub extern "C" fn h_load_global(
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:488  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+) -> HelperStatus {
+    match (ctx.host.load_global)(ctx, slot, name_idx, dst) {
+        Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// Attribute load through the host seam (S-03-9). 02.05b: `slot` keys the
+/// AttrIC (host cache + feedback cell).
+#[export_name = "apjit_h_load_attr"]
+pub extern "C" fn h_load_attr(
+--- site ---
+pub extern "C" fn h_load_attr(
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:503  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    dst: u32,
+) -> HelperStatus {
+    match (ctx.host.load_attr)(ctx, slot, obj, name_idx, dst) {
+        Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// Attribute store through the host seam (S-03-10).
+#[export_name = "apjit_h_store_attr"]
+pub extern "C" fn h_store_attr(ctx: &mut ExecCtx, obj: u32, name_idx: u32, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_store_attr(ctx: &mut ExecCtx, obj: u32, name_idx: u32, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:515  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// Call through the host seam (S-02-7..S-02-10, S-03-28). Args are staged
+/// in ctx.args[arg_start..arg_start+argc] by the JIT'd code before the call.
+/// 02.05b: `slot` keys the CallIC (host cache + feedback cell; the callee
+/// tag feeds the cell).
+#[export_name = "apjit_h_call"]
+pub extern "C" fn h_call(
+--- site ---
+pub extern "C" fn h_call(
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:533  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match (ctx.host.call)(ctx, slot, callee, arg_start, argc, dst) {
+        Ok(()) => 0,
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// print() fast path used by the hello-world parity probe: str() the value
+/// (ap_obj::ops::to_str — C-18 rendering through the ap-obj surface) and
+/// append to ctx.out; the host flushes.
+#[export_name = "apjit_h_print"]
+pub extern "C" fn h_print(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_print(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:547  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            ctx.out.extend_from_slice(s.as_bytes());
+            ctx.out.push(b'\n');
+            0
+        }
+        Err(e) => park_exc(ctx, e),
+    }
+}
+
+/// PushExcInfo: open a protected region.
+#[export_name = "apjit_h_push_exc"]
+pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:555  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PushExcInfo: open a protected region.
+#[export_name = "apjit_h_push_exc"]
+pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+    ctx.exc_stack.push(region);
+    0
+}
+
+/// PopExcInfo: close a protected region (VERIFIER RULE companion — the
+/// cfg verifier guarantees every exit edge emits this call).
+#[export_name = "apjit_h_pop_exc"]
+pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:581  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            )
+        }
+    }
+}
+
+/// MatchExc: bind the in-flight exception for the region's handler chain.
+/// The typed-handler test is host-owned (ap-run classes.rs); the baseline
+/// accepts bare-except shapes only (typed handlers fail-closed at cfg
+/// lowering).
+#[export_name = "apjit_h_match_exc"]
+pub extern "C" fn h_match_exc(ctx: &mut ExecCtx, region: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_match_exc(ctx: &mut ExecCtx, region: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:598  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // The exception object itself is host-represented; the baseline binds
+    // None into the name slot (bare except doesn't bind). If a name binds,
+    // the host patches ctx.slots[dst] from its exception record.
+    ctx.slots[dst as usize] = Value::None;
+    0
+}
+
+/// Reraise: propagate the in-flight exception outward (host reads
+/// pending_exc at the function boundary).
+#[export_name = "apjit_h_reraise"]
+pub extern "C" fn h_reraise(ctx: &mut ExecCtx) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_reraise(ctx: &mut ExecCtx) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:613  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        );
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Const materialization helpers (clif.rs Const lowering)
+// ---------------------------------------------------------------------------
+
+#[export_name = "apjit_h_const_none"]
+pub extern "C" fn h_const_none(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_const_none(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:619  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// Const materialization helpers (clif.rs Const lowering)
+// ---------------------------------------------------------------------------
+
+#[export_name = "apjit_h_const_none"]
+pub extern "C" fn h_const_none(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
+    ctx.slots[dst as usize] = Value::None;
+    0
+}
+
+#[export_name = "apjit_h_const_bool"]
+pub extern "C" fn h_const_bool(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_const_bool(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:625  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    0
+}
+
+#[export_name = "apjit_h_const_bool"]
+pub extern "C" fn h_const_bool(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+    ctx.slots[dst as usize] = Value::Bool(v != 0);
+    0
+}
+
+#[export_name = "apjit_h_const_int"]
+pub extern "C" fn h_const_int(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_const_int(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:631  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    0
+}
+
+#[export_name = "apjit_h_const_int"]
+pub extern "C" fn h_const_int(ctx: &mut ExecCtx, dst: u32, v: i64) -> HelperStatus {
+    ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(v));
+    0
+}
+
+#[export_name = "apjit_h_const_float"]
+pub extern "C" fn h_const_float(ctx: &mut ExecCtx, dst: u32, bits: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_const_float(ctx: &mut ExecCtx, dst: u32, bits: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:640  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[export_name = "apjit_h_const_float"]
+pub extern "C" fn h_const_float(ctx: &mut ExecCtx, dst: u32, bits: i64) -> HelperStatus {
+    let f = f64::from_bits(bits as u64);
+    ctx.slots[dst as usize] = Value::Float(f);
+    0
+}
+
+/// `ptr` points at a static byte payload in the JIT data section (alive
+/// for the module's lifetime — the JitFunc owns the blob).
+#[export_name = "apjit_h_const_str"]
+pub extern "C" fn h_const_str(ctx: &mut ExecCtx, dst: u32, ptr: i64, len: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_const_str(ctx: &mut ExecCtx, dst: u32, ptr: i64, len: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:646  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// `ptr` points at a static byte payload in the JIT data section (alive
+/// for the module's lifetime — the JitFunc owns the blob).
+#[export_name = "apjit_h_const_str"]
+pub extern "C" fn h_const_str(ctx: &mut ExecCtx, dst: u32, ptr: i64, len: i64) -> HelperStatus {
+    // SAFETY: ptr/len are the JIT-emitted const-str operand pair: ptr
+    // targets a static byte payload in the JIT data section owned by
+    // the JitFunc (alive for the module's lifetime) and len is the
+    // emitter-recorded byte length of that same constant, so the
+    // [ptr, ptr+len) range is valid, initialized, and never mutated.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:685  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// compares and branches to the cold-twin hand-off.
+pub const GUARD_FAIL_SENTINEL: i64 = i64::MIN;
+
+/// Guard-load: read ctx slot `idx`; `Value::Int(Int::Smi(v))` → `v`, ANY
+/// other boxed shape (Bool, bigint Int, Float, Str, …) → the sentinel.
+/// Bool never enters the fast path as a loaded local (bool ⊂ int for
+/// arithmetic, but the BOXED shape must round-trip — `return flag` must
+/// return `True`, not `1` — so bools deopt to the twin, which boxes
+/// exactly).
+#[export_name = "apjit_h_slot_smi_v"]
+pub extern "C" fn h_slot_smi_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
+--- site ---
+pub extern "C" fn h_slot_smi_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:697  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Value::Int(ap_obj::Int::Smi(s)) => *s,
+        _ => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Typed multiply with exact-overflow detection (the one typed op whose
+/// i64 result can leave i64). Exact: `checked_mul`, `None` → the sentinel
+/// (the caller side-exits; the cold twin recomputes with bigint promotion
+/// — same value, exact).
+#[export_name = "apjit_h_mul_smi"]
+pub extern "C" fn h_mul_smi(a: i64, b: i64) -> i64 {
+--- site ---
+pub extern "C" fn h_mul_smi(a: i64, b: i64) -> i64 {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:708  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match a.checked_mul(b) {
+        Some(v) => v,
+        None => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Typed store (write-through): box the i64 into a ctx slot. By the typed
+/// invariant every fast-path value is in the smi domain (each BinOp result
+/// is range-checked), so this never allocates.
+#[export_name = "apjit_h_store_smi"]
+pub extern "C" fn h_store_smi(ctx: &mut ExecCtx, slot: u32, v: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_store_smi(ctx: &mut ExecCtx, slot: u32, v: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:715  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// invariant every fast-path value is in the smi domain (each BinOp result
+/// is range-checked), so this never allocates.
+#[export_name = "apjit_h_store_smi"]
+pub extern "C" fn h_store_smi(ctx: &mut ExecCtx, slot: u32, v: i64) -> HelperStatus {
+    ctx.slots[slot as usize] = Value::Int(ap_obj::Int::from_i64(v));
+    0
+}
+
+/// Typed return: park the boxed result and complete.
+#[export_name = "apjit_h_return_smi"]
+pub extern "C" fn h_return_smi(ctx: &mut ExecCtx, v: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_return_smi(ctx: &mut ExecCtx, v: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:726  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    ctx.ret = Value::Int(ap_obj::Int::from_i64(v));
+    0
+}
+
+/// Cold-twin entry selector (the 02.05c region-exit seam): the fast path
+/// parks the twin's start block via [`h_set_twin_start`] before handing
+/// off (status 2), and the twin reads it here (0 = from the top). The
+/// BASELINE clears the field after each call (jit_hook's exit path) so a
+/// stale start can never leak into an independent later call.
+#[export_name = "apjit_h_twin_start"]
+pub extern "C" fn h_twin_start(ctx: &mut ExecCtx) -> i32 {
+--- site ---
+pub extern "C" fn h_twin_start(ctx: &mut ExecCtx) -> i32 {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:733  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// BASELINE clears the field after each call (jit_hook's exit path) so a
+/// stale start can never leak into an independent later call.
+#[export_name = "apjit_h_twin_start"]
+pub extern "C" fn h_twin_start(ctx: &mut ExecCtx) -> i32 {
+    ctx.twin_start as i32
+}
+
+/// Park the twin start block (fast-path region-exit seam; see
+/// [`h_twin_start`]).
+#[export_name = "apjit_h_set_twin_start"]
+pub extern "C" fn h_set_twin_start(ctx: &mut ExecCtx, block: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_set_twin_start(ctx: &mut ExecCtx, block: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:746  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Side-exit note (the 02.05d thrash backoff entry): called on every
+/// fast-path guard-failure edge, just before the hand-off. `fn_key` is
+/// the executing function's stable identity (the same def-pointer key
+/// jit_hook's cache uses — see [`deopt_hook_id`]), so the epoch/thrash
+/// state machine in [`crate::deopt`] is PER FUNCTION, not process-wide.
+/// The process-wide side-exit total (read through [`tier1_stats`]) is
+/// kept as a coarse counter for the stats line.
+#[export_name = "apjit_h_deopt_note"]
+pub extern "C" fn h_deopt_note(_ctx: &mut ExecCtx, fn_key: i64) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_deopt_note(_ctx: &mut ExecCtx, fn_key: i64) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:814  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// The APX_OSRDBG flag, resolved once (no per-call env::var allocation —
+/// the 02.05e pipe-buffer lesson: per-call diagnostics must not allocate
+/// on hot paths).
+fn osr_dbg() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("APX_OSRDBG").is_ok())
+}
+
+#[export_name = "apjit_h_osr_poll"]
+pub extern "C" fn h_osr_poll(_ctx: &mut ExecCtx, fn_key: i64, header: i64) -> i64 {
+--- site ---
+pub extern "C" fn h_osr_poll(_ctx: &mut ExecCtx, fn_key: i64, header: i64) -> i64 {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:840  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// OsrPlan): idx < live_count <= OSR_MAX_LIVE, and the pointer is a live
+/// stack address for the whole OSR call (tier-0's frame — the buffer's
+/// home — is parked for the entry's duration by the OSR-by-call
+/// discipline).
+///
+/// # Safety
+///
+/// `buf` must point at a populated `OsrTransferBuffer` with at least
+/// `idx + 1` populated slots (the shared-table contract above).
+#[export_name = "apjit_h_osr_load"]
+pub extern "C" fn h_osr_load(ctx: &mut ExecCtx, buf: *const u8, idx: i64, dst: u32) {
+--- site ---
+pub extern "C" fn h_osr_load(ctx: &mut ExecCtx, buf: *const u8, idx: i64, dst: u32) {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:854  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // idx == 0 marks an OSR entry PROLOGUE start (one per transfer — the
+    // loads run once, in order, at the head of the entry). Counting here
+    // makes the [OSR-STATS] transfers= counter prove the OSR path RAN
+    // (the gate suite's exercise proof); the entry always runs to the
+    // function's end (baseline lowering — it cannot side-exit).
+    if idx == 0 {
+        note_osr_transfer();
+    }
+    let b = buf as *const crate::osr::OsrTransferBuffer;
+    // SAFETY: the shared-table contract above (idx in bounds; buffer live).
+    let v = unsafe { &(*b).slots[idx as usize] };
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:863  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // SAFETY: the shared-table contract above (idx in bounds; buffer live).
+    let v = unsafe { &(*b).slots[idx as usize] };
+    ctx.slots[dst as usize] = v.clone();
+}
+
+/// The OSR ENTRY's header reader (diagnostics: which header/count the
+/// transfer carried).
+pub fn osr_buffer_header(buf: *const u8) -> (u32, u32) {
+    let b = buf as *const crate::osr::OsrTransferBuffer;
+    // SAFETY: repr(C) header, pointer from a populated buffer (call sites).
+    unsafe { ((*b).loop_header, (*b).live_count) }
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:900  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        OSR_TRANSFERS.load(std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+/// Tier-0's buffer FILL: clone ctx.slots[src] into buf.slots[idx] (the
+/// 16-byte boxed Value moves Rust-side; the CLIF only passes indices).
+/// SAFETY: idx < OSR_MAX_LIVE (enforced by the eligibility gate that
+/// compiled this poll — an out-of-range idx is an emitter bug and
+/// panics loudly rather than corrupting the transfer).
+#[export_name = "apjit_h_osr_fill"]
+pub extern "C" fn h_osr_fill(ctx: &mut ExecCtx, buf: *mut u8, src: i64, idx: i64) {
+--- site ---
+pub extern "C" fn h_osr_fill(ctx: &mut ExecCtx, buf: *mut u8, src: i64, idx: i64) {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:915  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let b = buf as *mut crate::osr::OsrTransferBuffer;
+    // SAFETY: buf is a live Explicit stack slot of the caller's frame
+    // (the OSR-BY-CALL discipline parks that frame for the whole entry
+    // call), idx is in range per the gate.
+    let v = ctx.slots[src as usize].clone();
+    // SAFETY: buf is the caller's live OsrTransferBuffer (the OSR-BY-CALL
+    // discipline parks the caller's frame for the whole entry call, so
+    // the buffer is not concurrently written) and idx is in range per
+    // the eligibility gate that compiled this poll (debug_assert above
+    // pins the invariant; an out-of-range idx is an emitter bug).
+    unsafe { (*b).slots[idx as usize] = v };
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1020  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// Install the host subscript writer (ap-run calls once at JIT init).
+pub fn set_subscript_set_fn(f: Option<HostSubscriptSet>) {
+    if let Ok(mut g) = SUBSCRIPT_SET_FN.write() {
+        *g = f;
+    }
+}
+
+/// `obj[key] = v` — boxed protocol store (dict.build loop shape).
+#[export_name = "apjit_h_set_subscript"]
+pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1064  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+        },
+        None => {
+            let exc = PyException::new("SystemError", "set_subscript: host fn not installed");
+            park_exc(ctx, exc)
+        }
+    }
+}
+
+#[export_name = "apjit_h_subscript"]
+pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1179  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    let (class, message) = match class_msg.split_once(": ") {
+        Some((c, m)) => (c, m.to_string()),
+        None => (default_class, class_msg.to_string()),
+    };
+    PyException::new(intern_class(class), message)
+}
+
+/// `iter(obj)` — boxed protocol build (for-loop entry, S-02-17).
+#[export_name = "apjit_h_iter_new"]
+pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1204  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+/// `next(it)` — one protocol step. Writes the VALUE into `dst` and the
+/// exhausted flag into `st` (boxed bool: True = StopIteration, False =
+/// value produced). The st convention makes the loop's exit edge an
+/// ordinary Branch — StopIteration never enters the exception machinery
+/// here (CPython bytecode: FOR_ITER jumps on the stack-empty condition).
+/// Returns 0 on both produced and exhausted; 1 = real exception parked.
+#[export_name = "apjit_h_iter_next"]
+pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1232  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        },
+        None => park_exc(
+            ctx,
+            PyException::new("SystemError", "iter-next: host fn not installed"),
+        ),
+    }
+}
+
+/// Stage one call argument into ctx.args[k] (clif.rs Call lowering).
+#[export_name = "apjit_h_stage_arg"]
+pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1243  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let k = k as usize;
+    if ctx.args.len() <= k {
+        ctx.args.resize(k + 1, Value::None);
+    }
+    ctx.args[k] = ctx.slots[src as usize].clone();
+    0
+}
+
+/// Branch-side truthiness: unboxed 0/1 for CLIF brif (no allocation).
+#[export_name = "apjit_h_truthy_bit"]
+pub extern "C" fn h_truthy_bit(ctx: &mut ExecCtx, a: u32) -> i32 {
+--- site ---
+pub extern "C" fn h_truthy_bit(ctx: &mut ExecCtx, a: u32) -> i32 {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1249  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Branch-side truthiness: unboxed 0/1 for CLIF brif (no allocation).
+#[export_name = "apjit_h_truthy_bit"]
+pub extern "C" fn h_truthy_bit(ctx: &mut ExecCtx, a: u32) -> i32 {
+    ctx.slots[a as usize].is_truthy() as i32
+}
+
+/// Return terminator: park the value and complete.
+#[export_name = "apjit_h_return"]
+pub extern "C" fn h_return(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_return(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1258  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[export_name = "apjit_h_return"]
+pub extern "C" fn h_return(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+    ctx.ret = ctx.slots[v as usize].clone();
+    0
+}
+
+/// Raise terminator: park the exception object and take the raise edge.
+/// The boxed exception value converts to the payload layer here; the host
+/// re-materializes the traceback-wrapped exception at the boundary.
+#[export_name = "apjit_h_raise"]
+pub extern "C" fn h_raise(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_raise(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/runtime.rs:1273  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // the value entirely (call_body then failed with the generic
+    // "AOT body failed without parking an exception" SystemError). Park
+    // the instance in ret (a free temp-shaped slot the raise edge never
+    // reads as a return value) for the host boundary to convert.
+    ctx.ret = ctx.slots[v as usize].clone();
+    1
+}
+
+/// Generator suspend: record state, park the yielded value.
+#[export_name = "apjit_h_suspend"]
+pub extern "C" fn h_suspend(ctx: &mut ExecCtx, state: u32, v: u32) -> HelperStatus {
+--- site ---
+pub extern "C" fn h_suspend(ctx: &mut ExecCtx, state: u32, v: u32) -> HelperStatus {
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:139  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ===========================================================================
+// Completion payload (the only thing crossing threads)
+// ===========================================================================
+
+/// A finished fast path, shipped from the compiler thread to a mutator.
+/// Plain data: the blob stays pinned on the compiler thread (see the
+/// module docs — pin-until-retire + leak-on-drop provider make the pointer
+/// valid for the process lifetime).
+#[derive(Debug, Clone, Copy)]
+pub struct FastPathHandle {
+    /// `extern "C" fn(*mut ExecCtx) -> i32` fast-path entry.
+--- site ---
+    /// `extern "C" fn(*mut ExecCtx) -> i32` fast-path entry.
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:171  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    pub fn_key: u64,
+    pub fn_name: String,
+    pub header: u32,
+    pub func: crate::cfg::Func,
+}
+
+/// A finished OSR entry, shipped from the compiler thread to a mutator.
+/// Plain data (blob pinned on the compiler thread — pin-until-retire).
+#[derive(Debug, Clone, Copy)]
+pub struct OsrEntryHandle {
+    /// `extern "C" fn(*mut ExecCtx, *const OsrTransferBuffer) -> i32`.
+--- site ---
+    /// `extern "C" fn(*mut ExecCtx, *const OsrTransferBuffer) -> i32`.
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:194  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// Call an OSR entry with a transfer buffer, returning its raw status
+/// (0 = completed — ret parked in ctx; 1 = exception parked in
+/// ctx.pending_exc). The mutator's dispatch arm consumes the status.
+///
+/// # Safety
+///
+/// `ptr` must be a live finalized OSR entry (an `OsrEntryHandle` the
+/// driver handed out); `buf` a populated `OsrTransferBuffer`, live for
+/// the whole call (the tier-0 frame parking discipline — osr.rs).
+pub unsafe fn call_osr_status(
+--- site ---
+pub unsafe fn call_osr_status(
+    ptr: *const u8,
+    ctx: &mut crate::runtime::ExecCtx,
+    buf: *const crate::osr::OsrTransferBuffer,
+) -> i32 {
+    let f: extern "C" fn(
+        *mut crate::runtime::ExecCtx,
+        *const crate::osr::OsrTransferBuffer,
+    ) -> i32 = std::mem::transmute(ptr);
+    f(ctx as *mut crate::runtime::ExecCtx, buf)
+}
+
+/// Run an async-compiled fast path with the mutator's own baseline as the
+/// cold twin. Status contract identical to [`crate::clif::Tier1Func::call`]
+/// (0 = done, 2 = guard failure at region entry → zero observable progress
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:199  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// # Safety
+///
+/// `ptr` must be a live finalized OSR entry (an `OsrEntryHandle` the
+/// driver handed out); `buf` a populated `OsrTransferBuffer`, live for
+/// the whole call (the tier-0 frame parking discipline — osr.rs).
+pub unsafe fn call_osr_status(
+    ptr: *const u8,
+    ctx: &mut crate::runtime::ExecCtx,
+    buf: *const crate::osr::OsrTransferBuffer,
+) -> i32 {
+    let f: extern "C" fn(
+--- site ---
+    let f: extern "C" fn(
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:202  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// driver handed out); `buf` a populated `OsrTransferBuffer`, live for
+/// the whole call (the tier-0 frame parking discipline — osr.rs).
+pub unsafe fn call_osr_status(
+    ptr: *const u8,
+    ctx: &mut crate::runtime::ExecCtx,
+    buf: *const crate::osr::OsrTransferBuffer,
+) -> i32 {
+    let f: extern "C" fn(
+        *mut crate::runtime::ExecCtx,
+        *const crate::osr::OsrTransferBuffer,
+    ) -> i32 = std::mem::transmute(ptr);
+--- site ---
+    ) -> i32 = std::mem::transmute(ptr);
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:219  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// → run the twin from the top). The twin here is the JitEntry's ORIGINAL
+/// baseline — the deterministic cfg lowering (Risk-5) makes its slot
+/// layout identical to the compiler's clone, so the hand-off is exact.
+///
+/// # Safety
+///
+/// `fast_ptr` must be a live finalized fast-path entry (a
+/// [`FastPathHandle`] the driver handed out) and `ctx` exclusively
+/// borrowed for the call duration — same contract as
+/// [`crate::clif::Tier1Func::call`].
+pub unsafe fn call_fast(
+--- site ---
+pub unsafe fn call_fast(
+    fast_ptr: *const u8,
+    twin: &crate::clif::JitFunc,
+    ctx: &mut crate::runtime::ExecCtx,
+) -> Result<(), ap_obj::PyException> {
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+    let status = f(ctx as *mut crate::runtime::ExecCtx);
+    // Diagnostic-only, env-gated (02.05e union fix): the unconditional
+    // eprintln here fired PER CALL — 40k lines for a single race-stress
+    // probe, filling the 64KB stderr pipe and deadlocking any harness that
+    // spawns the interpreter with piped stderr before draining it (the
+    // tierup_race_stress suite died at its own 300s deadline this way).
+    if std::env::var("APX_CALLDBG").is_ok() {
+        eprintln!("[CALLFAST-DBG] status={status}");
+    }
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:224  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+///
+/// `fast_ptr` must be a live finalized fast-path entry (a
+/// [`FastPathHandle`] the driver handed out) and `ctx` exclusively
+/// borrowed for the call duration — same contract as
+/// [`crate::clif::Tier1Func::call`].
+pub unsafe fn call_fast(
+    fast_ptr: *const u8,
+    twin: &crate::clif::JitFunc,
+    ctx: &mut crate::runtime::ExecCtx,
+) -> Result<(), ap_obj::PyException> {
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+--- site ---
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+
+========================================================================
+crates/ap-codegen-native/src/tierup.rs:224  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+///
+/// `fast_ptr` must be a live finalized fast-path entry (a
+/// [`FastPathHandle`] the driver handed out) and `ctx` exclusively
+/// borrowed for the call duration — same contract as
+/// [`crate::clif::Tier1Func::call`].
+pub unsafe fn call_fast(
+    fast_ptr: *const u8,
+    twin: &crate::clif::JitFunc,
+    ctx: &mut crate::runtime::ExecCtx,
+) -> Result<(), ap_obj::PyException> {
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+--- site ---
+    let f: extern "C" fn(*mut crate::runtime::ExecCtx) -> i32 = std::mem::transmute(fast_ptr);
+
+========================================================================
+crates/ap-codegen-native/tests/osr_entry_tests.rs:131  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    // Reference: the baseline from the TOP with n=10 returns 90.
+    let baseline = compile_baseline(&cfg).expect("baseline");
+    let mut ctx_ref = ExecCtx::new(num_slots_of(&cfg), no_host());
+    // Param bridging (the 02.05a off-by-one): params live at
+    // [num_params..num_params+n_params) — pre-bumped slot 0 is dead.
+    // Here num_params == 1, so the param `n` sits at slot 1.
+    let n_slot = 1;
+    ctx_ref.slots[n_slot] = ap_obj::value::Value::Int(ap_obj::Int::Smi(10));
+    // SAFETY: code blob alive (baseline outlives the call); ctx exclusive.
+    unsafe { baseline.call(&mut ctx_ref) }.expect("baseline run");
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/tests/osr_entry_tests.rs:182  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        vals.push(ap_obj::value::Value::None);
+    }
+    for (idx, v) in vals.iter().enumerate() {
+        buf.slots[idx] = v.clone();
+    }
+    buf.live_count = vals.len() as u32;
+    // SAFETY: entry.ptr is a live finalized OSR entry handed out by
+    // the tierup driver and buf is populated + live for the whole
+    // call — the documented precondition of call_osr_status
+    // (crates/ap-codegen-native/src/tierup.rs # Safety section).
+    let status = unsafe { ap_codegen_native::tierup::call_osr_status(entry.ptr, &mut ctx, &buf) };
+--- site ---
+
+
+========================================================================
+crates/ap-codegen-native/tests/tierup_tests.rs:401  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let snaps = mono_int_snapshots(func.num_locals as usize + 64);
+    let mut ptrs = Vec::new();
+    for _ in 0..4 {
+        let t1 = compile_tier1(&func, &snaps, 0)
+            .expect("tier-1 compile")
+            .expect("typed region");
+        ptrs.push(t1.fast_ptr as usize);
+        drop(t1); // twin blob drops; fast blob leaks-on-drop by provider design
+    }
+    // Distinct compilations, all non-null, all still readable via the
+    // transmute-and-call contract being pointer-stable (we only assert
+--- site ---
+    // transmute-and-call contract being pointer-stable (we only assert

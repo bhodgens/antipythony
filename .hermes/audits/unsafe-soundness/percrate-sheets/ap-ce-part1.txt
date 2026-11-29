@@ -1,0 +1,2893 @@
+# unsafe review sheet: ap-ce   total sites: 468
+# ap-ce chunk 1 of 3, sites 0-155
+
+========================================================================
+crates/ap-ce/src/api.rs:63  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    pub ml_name: *const std::ffi::c_char,
+    pub ml_meth: Option<PyCFunctionRaw>,
+    pub ml_flags: std::ffi::c_int,
+    pub ml_doc: *const std::ffi::c_char,
+}
+
+/// CStr -> &str (lossy on non-UTF8; extension names are ASCII).
+// SAFETY: p is caller-supplied per the CPython ABI: NULL (handled below) or a valid
+// NUL-terminated C string whose storage outlives the returned borrow (module/method names
+// live in static or GC-heap memory for at least the call duration; AUDIT: verify).
+unsafe fn cstr<'a>(p: *const std::ffi::c_char) -> &'a str {
+--- site ---
+unsafe fn cstr<'a>(p: *const std::ffi::c_char) -> &'a str {
+    if p.is_null() {
+        return "";
+    }
+    std::str::from_utf8(CStr::from_ptr(p).to_bytes()).unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// PyModule_Create2
+// ---------------------------------------------------------------------------
+
+/// Register a module def. `def_base` points at the C `PyModuleDef` whose
+/// first field is `m_name` (char*); the layout contract lives in the
+/// header shim. Returns the module handle (new ref).
+pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
+
+========================================================================
+crates/ap-ce/src/api.rs:77  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    std::str::from_utf8(CStr::from_ptr(p).to_bytes()).unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// PyModule_Create2
+// ---------------------------------------------------------------------------
+
+/// Register a module def. `def_base` points at the C `PyModuleDef` whose
+/// first field is `m_name` (char*); the layout contract lives in the
+/// header shim. Returns the module handle (new ref).
+pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
+--- site ---
+pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
+    // PyModuleDef layout (our header, CPython source shape):
+    // m_name at offset 0, then m_doc, m_size, m_methods.
+    let fields = def_base as *const [*const std::ffi::c_char; 4];
+    let name_ptr = (*fields)[0];
+    let methods_ptr = (*fields)[3] as *const ApxCMethodDef;
+    let name = cstr(name_ptr).to_string();
+    let ns = PyDict::new();
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__name__")),
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new(name.clone())),
+    );
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__doc__")),
+        ap_obj::value::Value::None,
+
+========================================================================
+crates/ap-ce/src/api.rs:136  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                module_add_function(h, &mn, (*md).ml_flags, meth);
+            }
+            md = md.add(1);
+        }
+    }
+    h
+}
+
+/// Add a function to a registered module (the PyModule_AddFunctions route;
+/// the header shim walks the C method table and calls this per entry).
+pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: PyCFunctionRaw) {
+--- site ---
+pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: PyCFunctionRaw) {
+    // Find the module name from the handle.
+    let mod_name = {
+        let o = &*module;
+        match o.payload.borrow().as_ref() {
+            Some(CePayload::Module {
+                name: mod_name_payload,
+                ns,
+            }) => {
+                let n = mod_name_payload.clone();
+                // Install the dotted marker callable in the ns under the
+                // METHOD name (the fn's `name` param — the payload's
+                // `name` field is the module name; the earlier shadowing
+                // bug installed every fn under the module name).
+                let _ = ns.set(
+
+========================================================================
+crates/ap-ce/src/api.rs:188  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        .map(|m| (m.flags, m.f))
+}
+
+/// The module ns dict for the import seam (builds the native module Value).
+pub fn module_ns(name: &str) -> Option<ap_obj::dict::PyDict> {
+    let tab = module_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let rec = tab.iter().find(|m| m.name == name)?;
+    // SAFETY: rec.handle was minted by module_create (a Box::into_raw'd
+    // CeObject that the ce layer never frees), so the deref is valid; the
+    // payload borrow is short with no re-entrant borrow on this path.
+    unsafe {
+--- site ---
+    unsafe {
+        match (*(rec.handle as CeHandle)).payload.borrow().as_ref() {
+            Some(CePayload::Module { ns, .. }) => Some(ns.as_ref().clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/api.rs:223  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+) -> Result<usize, String> {
+    // tp_new is PyCFunction-shaped on S0 (PyType_Slot stores void*; the
+    // generic new signature reduces to (cls, args) with kwds NULL — the
+    // caller's C code was written against our headers).
+    from_spec(
+        name,
+        tp_new.map(SlotFn),
+        // SAFETY: tp_init came from the extension's PyType_Slot table compiled
+        // against OUR apx headers; on S0 the InitRaw (self, args, kwds) signature
+        // collapses to the PyCFunctionRaw (self, args) shape, preserving the ABI.
+        tp_init.map(|f| SlotFn(unsafe { std::mem::transmute::<InitRaw, PyCFunctionRaw>(f) })),
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/api.rs:223  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+) -> Result<usize, String> {
+    // tp_new is PyCFunction-shaped on S0 (PyType_Slot stores void*; the
+    // generic new signature reduces to (cls, args) with kwds NULL — the
+    // caller's C code was written against our headers).
+    from_spec(
+        name,
+        tp_new.map(SlotFn),
+        // SAFETY: tp_init came from the extension's PyType_Slot table compiled
+        // against OUR apx headers; on S0 the InitRaw (self, args, kwds) signature
+        // collapses to the PyCFunctionRaw (self, args) shape, preserving the ABI.
+        tp_init.map(|f| SlotFn(unsafe { std::mem::transmute::<InitRaw, PyCFunctionRaw>(f) })),
+--- site ---
+        tp_init.map(|f| SlotFn(unsafe { std::mem::transmute::<InitRaw, PyCFunctionRaw>(f) })),
+
+========================================================================
+crates/ap-ce/src/api.rs:238  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            .collect(),
+        getsets
+            .into_iter()
+            .map(|(n, g, s)| {
+                (
+                    n,
+                    g.map(|f| {
+                        // SAFETY: GetterRaw (self, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<GetterRaw, PyCFunctionRaw>(f) })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/api.rs:238  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            .collect(),
+        getsets
+            .into_iter()
+            .map(|(n, g, s)| {
+                (
+                    n,
+                    g.map(|f| {
+                        // SAFETY: GetterRaw (self, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<GetterRaw, PyCFunctionRaw>(f) })
+--- site ---
+                        SlotFn(unsafe { std::mem::transmute::<GetterRaw, PyCFunctionRaw>(f) })
+
+========================================================================
+crates/ap-ce/src/api.rs:244  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    g.map(|f| {
+                        // SAFETY: GetterRaw (self, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<GetterRaw, PyCFunctionRaw>(f) })
+                    }),
+                    s.map(|f| {
+                        // SAFETY: SetterRaw (self, value, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<SetterRaw, PyCFunctionRaw>(f) })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/api.rs:244  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                    g.map(|f| {
+                        // SAFETY: GetterRaw (self, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<GetterRaw, PyCFunctionRaw>(f) })
+                    }),
+                    s.map(|f| {
+                        // SAFETY: SetterRaw (self, value, closure) collapses to the PyCFunctionRaw
+                        // (self, args) shape on S0 per type_from_spec_normalized; the pointer came
+                        // from the extension's PyType_Slot table compiled against our headers.
+                        SlotFn(unsafe { std::mem::transmute::<SetterRaw, PyCFunctionRaw>(f) })
+--- site ---
+                        SlotFn(unsafe { std::mem::transmute::<SetterRaw, PyCFunctionRaw>(f) })
+
+========================================================================
+crates/ap-ce/src/api.rs:260  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        basicsize,
+    )
+}
+
+pub fn spec_snapshot(spec_index: usize) -> Option<SpecSnapshot> {
+    crate::slots::record_clone(spec_index)
+}
+
+/// Call a registered slot fn: (self_or_cls, args tuple handle) -> handle.
+/// NULL return + err_is_set => Python exception in flight.
+pub unsafe fn call_slot(
+--- site ---
+pub unsafe fn call_slot(
+    f: SlotFn,
+    slf: PyObjPtr,
+    args: PyObjPtr,
+) -> Result<CeHandle, (String, String)> {
+    let r = (f.0)(slf, args);
+    if r.is_null() {
+        Err(crate::state::err_take().unwrap_or_else(|| {
+            (
+                "SystemError".to_string(),
+                "<C function returned NULL without setting an error>".to_string(),
+            )
+        }))
+    } else {
+        Ok(r as CeHandle)
+
+========================================================================
+crates/ap-ce/src/api.rs:318  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn module_install_class(mod_name: &str, bare: &str, class_value: &ap_obj::value::Value) {
+    let tab = module_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let rec = match tab.iter().find(|m| m.name == mod_name) {
+        Some(r) => r,
+        None => return,
+    };
+    let h = rec.handle as CeHandle;
+    // SAFETY: rec.handle was minted by module_create (Box::into_raw'd and
+    // never freed), so the deref is valid; borrow_mut has no concurrent or
+    // re-entrant borrow on this path (worker-serialization protocol).
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Module { ns, .. }) = (*h).payload.borrow_mut().as_mut() {
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(bare.to_string())),
+                class_value.clone(),
+            );
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:1  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//! The exported S0 C-API symbols (`#[no_mangle] extern "C"`) — the surface
+--- site ---
+//! The exported S0 C-API symbols (`#[no_mangle] extern "C"`) — the surface
+
+========================================================================
+crates/ap-ce/src/exports.rs:21  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    ce_newref, ce_xdecref, err_set, from_value, new_handle, py_false, py_none, py_true, CeHandle,
+    CeKind, CePayload,
+};
+
+// ---------------------------------------------------------------------------
+// Refcount protocol
+// ---------------------------------------------------------------------------
+
+/// Py_INCREF.
+#[no_mangle]
+pub extern "C" fn Py_IncRef(o: PyObjPtr) {
+--- site ---
+pub extern "C" fn Py_IncRef(o: PyObjPtr) {
+
+========================================================================
+crates/ap-ce/src/exports.rs:29  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Py_INCREF.
+#[no_mangle]
+pub extern "C" fn Py_IncRef(o: PyObjPtr) {
+    if !o.is_null() {
+        ce_newref(o as CeHandle);
+    }
+}
+
+/// Py_DECREF.
+#[no_mangle]
+pub extern "C" fn Py_DecRef(o: PyObjPtr) {
+--- site ---
+pub extern "C" fn Py_DecRef(o: PyObjPtr) {
+
+========================================================================
+crates/ap-ce/src/exports.rs:37  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Py_DECREF.
+#[no_mangle]
+pub extern "C" fn Py_DecRef(o: PyObjPtr) {
+    if !o.is_null() {
+        ce_xdecref(o as CeHandle);
+    }
+}
+
+/// Py_REFCNT (debug/diagnostic surface).
+#[no_mangle]
+pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
+--- site ---
+pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
+
+========================================================================
+crates/ap-ce/src/exports.rs:44  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// Py_REFCNT (debug/diagnostic surface).
+#[no_mangle]
+pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
+    if o.is_null() {
+        0
+    } else {
+        // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
+        // CeObject the ce layer never frees; this is a plain isize read of the
+        // emulated refcount field.
+        unsafe { (*(o as CeHandle)).ob_refcnt }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:55  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Singletons (Py_None / Py_True / Py_False live as FUNCTIONS in v0 — the
+// header shim binds `#define Py_None (apx_Py_None())` so source compat
+// holds without exporting data symbols).
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn apx_Py_None() -> PyObjPtr {
+--- site ---
+pub extern "C" fn apx_Py_None() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:60  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// header shim binds `#define Py_None (apx_Py_None())` so source compat
+// holds without exporting data symbols).
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn apx_Py_None() -> PyObjPtr {
+    py_none() as PyObjPtr
+}
+
+#[no_mangle]
+pub extern "C" fn apx_Py_True() -> PyObjPtr {
+--- site ---
+pub extern "C" fn apx_Py_True() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:65  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub extern "C" fn apx_Py_None() -> PyObjPtr {
+    py_none() as PyObjPtr
+}
+
+#[no_mangle]
+pub extern "C" fn apx_Py_True() -> PyObjPtr {
+    py_true() as PyObjPtr
+}
+
+#[no_mangle]
+pub extern "C" fn apx_Py_False() -> PyObjPtr {
+--- site ---
+pub extern "C" fn apx_Py_False() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:74  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub extern "C" fn apx_Py_False() -> PyObjPtr {
+    py_false() as PyObjPtr
+}
+
+// ---------------------------------------------------------------------------
+// Constructors (PyLong/PyFloat/PyUnicode/PyBool/PyTuple/PyList/PyDict)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:82  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+    new_handle(
+        CeKind::Int,
+        CePayload::Int(ap_obj::int::Int::from_i64(v as i64)),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:87  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        CePayload::Int(ap_obj::int::Int::from_i64(v as i64)),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
+    new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(v))) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: std::ffi::c_ulong) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: std::ffi::c_ulong) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:95  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: std::ffi::c_ulong) -> PyObjPtr {
+    new_handle(
+        CeKind::Int,
+        CePayload::Int(ap_obj::int::Int::from_i64(v as i64)),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
+--- site ---
+pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
+
+========================================================================
+crates/ap-ce/src/exports.rs:103  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
+    let h = o as CeHandle;
+    match crate::value_conv::as_i64(h) {
+        Some(v) => v as std::ffi::c_long,
+        None => {
+            // SAFETY: h is non-null here (as_i64 returned None only for a
+            // non-int payload); type_name_of null-checks and derefs a live,
+            // never-freed handle, so the call is sound.
+            let tn = unsafe { type_name_of(h) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:114  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            err_set(
+                "TypeError",
+                format!("'{}' object cannot be interpreted as an integer", tn),
+            );
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLongLong(o: PyObjPtr) -> i64 {
+--- site ---
+pub unsafe extern "C" fn PyLong_AsLongLong(o: PyObjPtr) -> i64 {
+
+========================================================================
+crates/ap-ce/src/exports.rs:122  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLongLong(o: PyObjPtr) -> i64 {
+    let h = o as CeHandle;
+    match crate::value_conv::as_i64(h) {
+        Some(v) => v,
+        None => {
+            // SAFETY: h is non-null here (as_i64 returned None only for a
+            // non-int payload); type_name_of null-checks and derefs a live,
+            // never-freed handle, so the call is sound.
+            let tn = unsafe { type_name_of(h) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:133  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            err_set(
+                "TypeError",
+                format!("'{}' object cannot be interpreted as an integer", tn),
+            );
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:138  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
+    new_handle(CeKind::Float, CePayload::Float(v)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+--- site ---
+pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+
+========================================================================
+crates/ap-ce/src/exports.rs:143  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
+    new_handle(CeKind::Float, CePayload::Float(v)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Float(x)) => *x,
+            Some(CePayload::Int(i)) => i.to_f64().unwrap_or(f64::NAN),
+            Some(CePayload::Bool(b)) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => {
+                let tn = type_name_of(h);
+                err_set("TypeError", format!("must be real number, not '{tn}'"));
+                f64::NAN
+            }
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:164  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            _ => {
+                let tn = type_name_of(h);
+                err_set("TypeError", format!("must be real number, not '{tn}'"));
+                f64::NAN
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyBool_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyBool_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:173  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PyBool_FromLong(v: std::ffi::c_long) -> PyObjPtr {
+    if v != 0 {
+        py_true() as PyObjPtr
+    } else {
+        py_false() as PyObjPtr
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:183  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
+    if s.is_null() {
+        err_set("SystemError", "PyUnicode_FromString: NULL input");
+        return std::ptr::null_mut();
+    }
+    let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:197  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
+    let owned = String::from_utf8_lossy(bytes).into_owned();
+    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+}
+
+/// PyUnicode_AsUTF8AndSize: hands out a pointer INTO the handle's string
+/// (stable: the payload String lives as long as the process — we never
+/// free, tracing-GC ownership).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
+--- site ---
+pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
+
+========================================================================
+crates/ap-ce/src/exports.rs:205  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// free, tracing-GC ownership).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
+    o: PyObjPtr,
+    size_out: *mut isize,
+) -> *const c_char {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Str(s)) => {
+                if !size_out.is_null() {
+                    *size_out = s.len() as isize;
+                }
+                // CPython ABI: the returned pointer is NUL-terminated and
+                // stays valid for the object's lifetime — extensions
+                // strlen() it (spike.c snprintf(buf,..) did; CI linux
+                // 2026-11-25 read past the payload into adjacent heap and
+                // returned garbage suffixes). Rust String::as_ptr() does
+                // NOT carry a trailing NUL, so hand out a leaked
+                // NUL-terminated copy instead (the file's ownership model
+                // never frees; per-call leak bounded by call count).
+                let mut term = s.clone().into_bytes();
+                term.push(0);
+                let leaked = term.leak().as_ptr() as *const c_char;
+                leaked
+            }
+            _ => {
+                let tn = type_name_of(h);
+                /* CPython 3.14 ParseTuple-'s' dialect: "argument N must be
+                str, not int" (older PyUnicode_FromString surfaces said
+                "expected str, not 'int'" — measured-divergent 10.03). */
+                err_set("TypeError", format!("argument 1 must be str, not {tn}"));
+                std::ptr::null()
+            }
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:238  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                "expected str, not 'int'" — measured-divergent 10.03). */
+                err_set("TypeError", format!("argument 1 must be str, not {tn}"));
+                std::ptr::null()
+            }
+        }
+    }
+}
+
+/// PyObject_Str fallback for the S0 dispatch surface.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:257  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        None => {
+            err_set("SystemError", "PyObject_Str: NULL input");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyObject_Repr.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:275  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+        },
+        None => {
+            err_set("SystemError", "PyObject_Repr: NULL input");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:283  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
+    new_handle(
+        CeKind::Tuple,
+        CePayload::Tuple(Vec::with_capacity(n.max(0) as usize)),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
+--- site ---
+pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
+
+========================================================================
+crates/ap-ce/src/exports.rs:288  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        CePayload::Tuple(Vec::with_capacity(n.max(0) as usize)),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Tuple(items)) => items.len() as isize,
+            _ => {
+                let tn = type_name_of(h);
+                err_set("TypeError", format!("expected tuple, not '{tn}'"));
+                -1
+            }
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:302  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                let tn = type_name_of(h);
+                err_set("TypeError", format!("expected tuple, not '{tn}'"));
+                -1
+            }
+        }
+    }
+}
+
+/// PyTuple_SetItem: STEALS a reference on success (CPython contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:307  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+/// PyTuple_SetItem: STEALS a reference on success (CPython contract).
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> c_int {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        let ok = matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Tuple(_)));
+        if !ok {
+            let tn = type_name_of(h);
+            err_set("SystemError", format!("expected tuple, not '{tn}'"));
+            return -1;
+        }
+        if let Some(CePayload::Tuple(items)) = &mut *(&*h).payload.borrow_mut() {
+            let idx = i as usize;
+            while items.len() <= idx {
+                items.push(py_none());
+            }
+            items[idx] = v as CeHandle;
+        }
+        0
+
+========================================================================
+crates/ap-ce/src/exports.rs:326  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            while items.len() <= idx {
+                items.push(py_none());
+            }
+            items[idx] = v as CeHandle;
+        }
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:331  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Tuple(items)) = (&*h).payload.borrow().as_ref() {
+            if i >= 0 && (i as usize) < items.len() {
+                let r = items[i as usize];
+                ce_newref(r); // borrowed -> new ref
+                return r as PyObjPtr;
+            }
+        }
+        err_set("IndexError", "tuple index out of range");
+        std::ptr::null_mut()
+
+========================================================================
+crates/ap-ce/src/exports.rs:345  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                ce_newref(r); // borrowed -> new ref
+                return r as PyObjPtr;
+            }
+        }
+        err_set("IndexError", "tuple index out of range");
+        std::ptr::null_mut()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:353  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[no_mangle]
+pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
+    new_handle(
+        CeKind::List,
+        CePayload::List(vec![py_none(); n.max(0) as usize]),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Append(o: PyObjPtr, v: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Append(o: PyObjPtr, v: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:358  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        CePayload::List(vec![py_none(); n.max(0) as usize]),
+    ) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Append(o: PyObjPtr, v: PyObjPtr) -> c_int {
+    let h = o as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::List(items)) = &mut *(&*h).payload.borrow_mut() {
+            items.push(v as CeHandle);
+            0
+        } else {
+            let tn = type_name_of(h);
+            err_set("SystemError", format!("expected list, not '{tn}'"));
+            -1
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:371  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            0
+        } else {
+            let tn = type_name_of(h);
+            err_set("SystemError", format!("expected list, not '{tn}'"));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_New() -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_New() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:376  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_New() -> PyObjPtr {
+    new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new())) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:386  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: PyObjPtr) -> c_int {
+    if k.is_null() {
+        err_set("SystemError", "PyDict_SetItemString: NULL key");
+        return -1;
+    }
+    let key = std::ffi::CStr::from_ptr(k).to_string_lossy().into_owned();
+    let h = o as CeHandle;
+    // SAFETY: k was null-checked and is NUL-terminated (PyDict_SetItemString
+    // contract), so from_ptr is in-bounds; h is a live minted handle, the
+    // deref valid, the borrow_mut short (worker-serialization protocol).
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Dict(d)) = &mut *(&*h).payload.borrow_mut() {
+            let _ = d.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+            );
+            0
+        } else {
+            let tn = type_name_of(h);
+            err_set("SystemError", format!("expected dict, not '{tn}'"));
+            -1
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:406  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            -1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module API
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_int) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_int) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:412  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// Module API
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_int) -> PyObjPtr {
+    crate::api::module_create(def_base) as PyObjPtr
+}
+
+/// PyModule_AddObject (steals on success).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddObject(
+--- site ---
+pub unsafe extern "C" fn PyModule_AddObject(
+
+========================================================================
+crates/ap-ce/src/exports.rs:427  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if name.is_null() {
+        return -1;
+    }
+    let key = std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    let h = m as CeHandle;
+    // SAFETY: name was null-checked above; m is a live minted module handle
+    // (the ce layer never frees handles), so the deref is valid and the
+    // borrow is short (worker-serialization protocol).
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Module { ns, .. }) = &mut *(&*h).payload.borrow_mut() {
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+            );
+            0
+        } else {
+            -1
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:447  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type API (PyType_FromSpec — the survey's measured PyO3 path)
+// ---------------------------------------------------------------------------
+
+/// PyType_Ready: a no-op on S0 (heap types only; static PyTypeObject
+/// layouts are OURS and don't need CPython's ready sequence).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Ready(_t: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyType_Ready(_t: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:453  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyType_Ready: a no-op on S0 (heap types only; static PyTypeObject
+/// layouts are OURS and don't need CPython's ready sequence).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Ready(_t: PyObjPtr) -> c_int {
+    0
+}
+
+/// PyObject_TypeCheck-ish helper the header shim uses for Py_TYPE.
+#[no_mangle]
+pub unsafe extern "C" fn apx_TypeName(o: PyObjPtr) -> *const c_char {
+--- site ---
+pub unsafe extern "C" fn apx_TypeName(o: PyObjPtr) -> *const c_char {
+
+========================================================================
+crates/ap-ce/src/exports.rs:461  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PyObject_TypeCheck-ish helper the header shim uses for Py_TYPE.
+#[no_mangle]
+pub unsafe extern "C" fn apx_TypeName(o: PyObjPtr) -> *const c_char {
+    let h = o as CeHandle;
+    if h.is_null() {
+        return b"?\0".as_ptr() as *const c_char;
+    }
+    // Names are static; a per-kind static table keeps the pointer valid.
+    // SAFETY: h is non-null (checked above); type_name_of only reads the
+    // handle payload and type_name_cstr returns a static literal pointer.
+    unsafe { type_name_cstr(type_name_of(h)) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:467  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    // Names are static; a per-kind static table keeps the pointer valid.
+    // SAFETY: h is non-null (checked above); type_name_of only reads the
+    // handle payload and type_name_cstr returns a static literal pointer.
+    unsafe { type_name_cstr(type_name_of(h)) }
+}
+
+// SAFETY: callers pass h as a live minted ce handle (Box::into_raw'd, never freed) or
+// null (handled below); the payload RefCell borrow is short (worker-serialization
+// protocol, the markers.rs claim).
+unsafe fn type_name_of(h: CeHandle) -> String {
+--- site ---
+unsafe fn type_name_of(h: CeHandle) -> String {
+    if h.is_null() {
+        return "<null>".to_string();
+    }
+    let o = &*h;
+    match o.payload.borrow().as_ref() {
+        Some(CePayload::Type { spec_index }) => crate::slots::record_clone(*spec_index)
+            .map(|s| s.name)
+            .unwrap_or_else(|| o.type_name().to_string()),
+        Some(CePayload::Instance { class_spec, .. }) => crate::slots::record_clone(*class_spec)
+            .map(|s| s.name)
+            .unwrap_or_else(|| "object".to_string()),
+        _ => o.type_name().to_string(),
+    }
+}
+
+========================================================================
+crates/ap-ce/src/exports.rs:494  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // Static names only for the S0 error paths (int/str/tuple/...); heap
+    // type names route through PyErr_Format messages instead.
+    b"object\0".as_ptr() as *const c_char
+}
+
+// ---------------------------------------------------------------------------
+// Error protocol
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_SetString(exc: PyObjPtr, msg: *const c_char) {
+--- site ---
+pub unsafe extern "C" fn PyErr_SetString(exc: PyObjPtr, msg: *const c_char) {
+
+========================================================================
+crates/ap-ce/src/exports.rs:508  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let m = if msg.is_null() {
+        "".to_string()
+    } else {
+        std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned()
+    };
+    // The exception token is a Str handle carrying the class name (header
+    // shim: apx_PyExc_<Name>() returns those).
+    // SAFETY: exc is null-checked inside this block; a non-null exc is a
+    // live minted handle (usually the apx_PyExc_<Name> Str token), so the
+    // deref inside the block is valid and the payload borrow is short.
+    let class = unsafe {
+--- site ---
+    let class = unsafe {
+        if exc.is_null() {
+            "Exception".to_string()
+        } else if let Some(CePayload::Str(s)) = (&*(exc as CeHandle)).payload.borrow().as_ref() {
+            s.clone()
+        } else {
+            "Exception".to_string()
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:521  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        } else if let Some(CePayload::Str(s)) = (&*(exc as CeHandle)).payload.borrow().as_ref() {
+            s.clone()
+        } else {
+            "Exception".to_string()
+        }
+    };
+    err_set(&class, m);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_Clear() {
+--- site ---
+pub unsafe extern "C" fn PyErr_Clear() {
+
+========================================================================
+crates/ap-ce/src/exports.rs:526  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    err_set(&class, m);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_Clear() {
+    crate::state::err_clear();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:541  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        std::ptr::null_mut()
+    }
+}
+
+/// apx exception tokens: the header shim's PyExc_<Name> macros call these;
+/// each returns a Str handle carrying the class name (interned per call —
+/// cheap and identity-stable for the S0 raise path).
+macro_rules! apx_exc {
+    ($fn_name:ident, $class:expr) => {
+        #[no_mangle]
+        pub extern "C" fn $fn_name() -> PyObjPtr {
+--- site ---
+        pub extern "C" fn $fn_name() -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:563  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+apx_exc!(apx_PyExc_NotImplementedError, "NotImplementedError");
+apx_exc!(apx_PyExc_OverflowError, "OverflowError");
+apx_exc!(apx_PyExc_ZeroDivisionError, "ZeroDivisionError");
+apx_exc!(apx_PyExc_MemoryError, "MemoryError");
+apx_exc!(apx_PyExc_SystemError, "SystemError");
+
+/// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
+/// registered runtime pycall (runtime_ctx). NULL callable => TypeError;
+/// NULL return from the runtime => error state (already set by the bridge).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Call(
+--- site ---
+pub unsafe extern "C" fn PyObject_Call(
+
+========================================================================
+crates/ap-ce/src/exports.rs:581  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            "PyObject_Call: no runtime attached (extension used outside ap-run)",
+        );
+        return std::ptr::null_mut();
+    };
+    if callable.is_null() {
+        err_set("TypeError", "'NoneType' object is not callable");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: f is the pycall seam ap-run's ce_bridge installed (PycallFn
+    // ABI, OnceLock first-wins) and callable/args/kwds are live handles or
+    unsafe { f(callable, args, kwds) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:586  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        err_set("TypeError", "'NoneType' object is not callable");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: f is the pycall seam ap-run's ce_bridge installed (PycallFn
+    // ABI, OnceLock first-wins) and callable/args/kwds are live handles or
+    unsafe { f(callable, args, kwds) }
+}
+
+/// PyObject_CallNoArgs (PyO3 emission set).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallNoArgs(callable: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyObject_CallNoArgs(callable: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:588  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    // SAFETY: f is the pycall seam ap-run's ce_bridge installed (PycallFn
+    // ABI, OnceLock first-wins) and callable/args/kwds are live handles or
+    unsafe { f(callable, args, kwds) }
+}
+
+/// PyObject_CallNoArgs (PyO3 emission set).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallNoArgs(callable: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to PyObject_Call with the same live callable (its
+    unsafe { PyObject_Call(callable, py_none() as PyObjPtr, std::ptr::null_mut()) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:593  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyObject_CallNoArgs (PyO3 emission set).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallNoArgs(callable: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to PyObject_Call with the same live callable (its
+    unsafe { PyObject_Call(callable, py_none() as PyObjPtr, std::ptr::null_mut()) }
+}
+
+/// PyObject_CallOneArg (PyO3 emission set; arity-checked like CPython).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallOneArg(callable: PyObjPtr, arg: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyObject_CallOneArg(callable: PyObjPtr, arg: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:597  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // SAFETY: forwarding to PyObject_Call with the same live callable (its
+    unsafe { PyObject_Call(callable, py_none() as PyObjPtr, std::ptr::null_mut()) }
+}
+
+/// PyObject_CallOneArg (PyO3 emission set; arity-checked like CPython).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallOneArg(callable: PyObjPtr, arg: PyObjPtr) -> PyObjPtr {
+    let args = crate::state::new_handle(CeKind::Tuple, CePayload::Tuple(vec![arg as CeHandle]));
+    ce_newref(args);
+    // SAFETY: forwarding to PyObject_Call; the fresh 1-tuple handle was
+    unsafe { PyObject_Call(callable, args as PyObjPtr, std::ptr::null_mut()) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:602  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallOneArg(callable: PyObjPtr, arg: PyObjPtr) -> PyObjPtr {
+    let args = crate::state::new_handle(CeKind::Tuple, CePayload::Tuple(vec![arg as CeHandle]));
+    ce_newref(args);
+    // SAFETY: forwarding to PyObject_Call; the fresh 1-tuple handle was
+    unsafe { PyObject_Call(callable, args as PyObjPtr, std::ptr::null_mut()) }
+}
+
+/// PyObject_Vectorcall (minimal S1: kwnames NULL => positional vector).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Vectorcall(
+--- site ---
+pub unsafe extern "C" fn PyObject_Vectorcall(
+
+========================================================================
+crates/ap-ce/src/exports.rs:620  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(args, n)
+            .iter()
+            .map(|p| *p as CeHandle)
+            .collect()
+    };
+    let args_t = crate::state::new_handle(CeKind::Tuple, CePayload::Tuple(items));
+    ce_newref(args_t);
+    // SAFETY: forwarding to PyObject_Call; the args tuple was minted from
+    unsafe { PyObject_Call(callable, args_t as PyObjPtr, std::ptr::null_mut()) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:638  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn handle_from_value(v: &ap_obj::value::Value) -> CeHandle {
+    from_value(v)
+}
+
+// ---------------------------------------------------------------------------
+// Shim-backend registrations (called from apx_shim.c)
+// ---------------------------------------------------------------------------
+
+/// apx_PyModule_AddFunctions backend: register + install the ns marker.
+#[no_mangle]
+pub unsafe extern "C" fn apx_method_register(
+--- site ---
+pub unsafe extern "C" fn apx_method_register(
+
+========================================================================
+crates/ap-ce/src/exports.rs:652  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    meth: crate::ffi_types::PyCFunctionRaw,
+) -> c_int {
+    if name.is_null() || m.is_null() {
+        return -1;
+    }
+    let n = std::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    let h = m as CeHandle;
+    // SAFETY: name and m were null-checked above; m is a live minted module
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Module { name: mod_name, ns }) = &mut *(&*h).payload.borrow_mut() {
+            let mn = mod_name.clone();
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
+                crate::state::marker_for(&mn, &n),
+            );
+        } else {
+            return -1;
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:684  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            },
+            name: n,
+            flags: flags as i32,
+            f: meth,
+        });
+    0
+}
+
+/// apx_PyType_FromSpec backend: normalized registration.
+#[no_mangle]
+pub unsafe extern "C" fn apx_type_register(
+--- site ---
+pub unsafe extern "C" fn apx_type_register(
+
+========================================================================
+crates/ap-ce/src/exports.rs:738  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            gs.push((gn, (*gd).get, (*gd).set));
+            gd = gd.add(1);
+        }
+    }
+    let newf: Option<PyCFunctionRaw> = if tp_new.is_null() {
+        None
+    } else {
+        // SAFETY: tp_new came from the extension's PyType_Slot table; on S0
+        // the tp_new signature is already PyCFunction-shaped (see
+        // type_from_spec_normalized), so the pun preserves the honored ABI.
+        Some(unsafe { std::mem::transmute(tp_new) })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:738  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            gs.push((gn, (*gd).get, (*gd).set));
+            gd = gd.add(1);
+        }
+    }
+    let newf: Option<PyCFunctionRaw> = if tp_new.is_null() {
+        None
+    } else {
+        // SAFETY: tp_new came from the extension's PyType_Slot table; on S0
+        // the tp_new signature is already PyCFunction-shaped (see
+        // type_from_spec_normalized), so the pun preserves the honored ABI.
+        Some(unsafe { std::mem::transmute(tp_new) })
+--- site ---
+        Some(unsafe { std::mem::transmute(tp_new) })
+
+========================================================================
+crates/ap-ce/src/exports.rs:746  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // the tp_new signature is already PyCFunction-shaped (see
+        // type_from_spec_normalized), so the pun preserves the honored ABI.
+        Some(unsafe { std::mem::transmute(tp_new) })
+    };
+    let initf: Option<InitRaw> = if tp_init.is_null() {
+        None
+    } else {
+        // SAFETY: tp_init came from the extension's PyType_Slot table; the
+        // InitRaw (self, args, kwds) signature collapses to PyCFunctionRaw on
+        // S0, so the pun preserves the ABI the caller already honors.
+        Some(unsafe { std::mem::transmute(tp_init) })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:746  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // the tp_new signature is already PyCFunction-shaped (see
+        // type_from_spec_normalized), so the pun preserves the honored ABI.
+        Some(unsafe { std::mem::transmute(tp_new) })
+    };
+    let initf: Option<InitRaw> = if tp_init.is_null() {
+        None
+    } else {
+        // SAFETY: tp_init came from the extension's PyType_Slot table; the
+        // InitRaw (self, args, kwds) signature collapses to PyCFunctionRaw on
+        // S0, so the pun preserves the ABI the caller already honors.
+        Some(unsafe { std::mem::transmute(tp_init) })
+--- site ---
+        Some(unsafe { std::mem::transmute(tp_init) })
+
+========================================================================
+crates/ap-ce/src/exports.rs:754  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // InitRaw (self, args, kwds) signature collapses to PyCFunctionRaw on
+        // S0, so the pun preserves the ABI the caller already honors.
+        Some(unsafe { std::mem::transmute(tp_init) })
+    };
+    let delf: Option<PyCFunctionRaw> = if tp_dealloc.is_null() {
+        None
+    } else {
+        // SAFETY: tp_dealloc came from the extension's PyType_Slot table; the
+        // pointer is a valid fn compiled against our headers and the
+        // PyCFunctionRaw shape preserves the honored (self, args) ABI.
+        Some(unsafe { std::mem::transmute(tp_dealloc) })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:754  [transmute]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // InitRaw (self, args, kwds) signature collapses to PyCFunctionRaw on
+        // S0, so the pun preserves the ABI the caller already honors.
+        Some(unsafe { std::mem::transmute(tp_init) })
+    };
+    let delf: Option<PyCFunctionRaw> = if tp_dealloc.is_null() {
+        None
+    } else {
+        // SAFETY: tp_dealloc came from the extension's PyType_Slot table; the
+        // pointer is a valid fn compiled against our headers and the
+        // PyCFunctionRaw shape preserves the honored (self, args) ABI.
+        Some(unsafe { std::mem::transmute(tp_dealloc) })
+--- site ---
+        Some(unsafe { std::mem::transmute(tp_dealloc) })
+
+========================================================================
+crates/ap-ce/src/exports.rs:795  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+struct ApxCGetSetDef {
+    name: *const c_char,
+    get: Option<crate::ffi_types::GetterRaw>,
+    set: Option<crate::ffi_types::SetterRaw>,
+    doc: *mut c_void,
+    closure: *mut c_void,
+}
+
+/// Spec-index escape for tests/bridge: the CLASS Value of a FromSpec type.
+#[no_mangle]
+pub unsafe extern "C" fn apx_spec_class_value(spec_index: c_long) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn apx_spec_class_value(spec_index: c_long) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports.rs:804  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn apx_spec_class_value(spec_index: c_long) -> PyObjPtr {
+    match crate::slots::class_value_for_spec(spec_index as usize) {
+        Some(v) => from_value(&v) as PyObjPtr,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The shim's module-init runner re-export (C lives in apx_shim.c).
+#[no_mangle]
+pub extern "C" fn apx_init_count() -> c_int {
+--- site ---
+pub extern "C" fn apx_init_count() -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:808  [externC]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The shim's module-init runner re-export (C lives in apx_shim.c).
+#[no_mangle]
+pub extern "C" fn apx_init_count() -> c_int {
+    // apx_run_module_init is defined in C; this count fn exists so the
+    // runtime can enumerate before probing. Backed by the C static table
+    // through a tiny C helper below.
+    extern "C" {
+--- site ---
+    extern "C" {
+        fn apx_c_init_count() -> c_int;
+
+========================================================================
+crates/ap-ce/src/exports.rs:813  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub extern "C" fn apx_init_count() -> c_int {
+    // apx_run_module_init is defined in C; this count fn exists so the
+    // runtime can enumerate before probing. Backed by the C static table
+    // through a tiny C helper below.
+    extern "C" {
+        fn apx_c_init_count() -> c_int;
+    }
+    // SAFETY: apx_c_init_count is defined in apx_shim.c (linked into this
+    // binary by the build); calling the linked C-ABI fn with its exact
+    unsafe { apx_c_init_count() }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:825  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+// ---------------------------------------------------------------------------
+// Leaf 10.04: instance payload + call-back seams (consumed by ap-run's
+// ce_bridge and by the header shim's macros).
+// ---------------------------------------------------------------------------
+
+/// The C payload block for a ce instance handle (NULL when the spec has no
+/// payload / the handle is not a ce instance). Header shim:
+/// apx_InstancePayload(self) macro route — the pydantic-core `&self` shape.
+#[no_mangle]
+pub unsafe extern "C" fn apx_InstancePayload(o: PyObjPtr) -> *mut c_void {
+--- site ---
+pub unsafe extern "C" fn apx_InstancePayload(o: PyObjPtr) -> *mut c_void {
+
+========================================================================
+crates/ap-ce/src/exports.rs:833  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// apx_InstancePayload(self) macro route — the pydantic-core `&self` shape.
+#[no_mangle]
+pub unsafe extern "C" fn apx_InstancePayload(o: PyObjPtr) -> *mut c_void {
+    let h = o as CeHandle;
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::CeInstance { payload_key, .. }) => {
+                crate::payloads::payload_of(*payload_key)
+            }
+            _ => std::ptr::null_mut(),
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:847  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            }
+            _ => std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Register the runtime call-back (called ONCE by ap-run's ce_bridge at
+/// first ce dispatch). Returns 0 on success, -1 when already installed
+/// with a different pointer.
+#[no_mangle]
+pub extern "C" fn apx_install_pycall(f: crate::runtime_ctx::PycallFn) -> c_int {
+--- site ---
+pub extern "C" fn apx_install_pycall(f: crate::runtime_ctx::PycallFn) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:858  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if crate::runtime_ctx::install_pycall(f) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Attach the runtime-side instance Value for a payload key (called by
+/// ap-run's ce_bridge at tp_new alloc).
+#[no_mangle]
+pub extern "C" fn apx_set_instance_value(key: usize, v: *const ap_obj::value::Value) -> c_int {
+--- site ---
+pub extern "C" fn apx_set_instance_value(key: usize, v: *const ap_obj::value::Value) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:873  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    crate::value_map::set_runtime_value(key, v);
+    0
+}
+
+/// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
+/// (deny-by-default) rejects raw-pointer derefs in public fn bodies (issue #27),
+/// and the C ABI entry point above must keep its safe signature.
+fn clone_value_ptr(v: *const ap_obj::value::Value) -> ap_obj::value::Value {
+    // SAFETY: v was null-checked by the caller and points at a runtime Value
+    // the bridge owns for the call's duration, so the deref-and-clone is valid.
+    unsafe { &*v }.clone()
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports.rs:882  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // the bridge owns for the call's duration, so the deref-and-clone is valid.
+    unsafe { &*v }.clone()
+}
+
+/// Resolve the runtime Value behind a ce instance handle (called by the
+/// bridge when converting CeInstance handles back into runtime values —
+/// the pointer form of value_conv's CeInstance arm).
+/// Returns 0 on success (*out filled), -1 when the handle has no attached
+/// runtime value.
+#[no_mangle]
+pub unsafe extern "C" fn apx_instance_value(o: PyObjPtr, out: *mut ap_obj::value::Value) -> c_int {
+--- site ---
+pub unsafe extern "C" fn apx_instance_value(o: PyObjPtr, out: *mut ap_obj::value::Value) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports.rs:890  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// runtime value.
+#[no_mangle]
+pub unsafe extern "C" fn apx_instance_value(o: PyObjPtr, out: *mut ap_obj::value::Value) -> c_int {
+    let h = o as CeHandle;
+    if h.is_null() || out.is_null() {
+        return -1;
+    }
+    // SAFETY: h and out were null-checked above; h is a live minted handle,
+    // so the payload deref is valid and the borrow is short (this arm only
+    // reads the payload_key integer — no ownership crosses the borrow).
+    let key = unsafe {
+--- site ---
+    let key = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::CeInstance { payload_key, .. }) => *payload_key,
+            _ => return -1,
+        }
+
+========================================================================
+crates/ap-ce/src/exports.rs:900  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let key = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::CeInstance { payload_key, .. }) => *payload_key,
+            _ => return -1,
+        }
+    };
+    match crate::value_map::take_runtime_value(key) {
+        Some(v) => {
+            // SAFETY: out was null-checked above and points at the caller's Value
+            // slot, valid and aligned for the write (apx header contract).
+            unsafe { *out = v };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:48  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+
+/// Read the dict payload out of a handle (clone of the Gc<PyDict>).
+fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Dict(d)) => Some(d.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:63  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe {
+--- site ---
+    unsafe {
+        let p = (&*h).payload.borrow();
+        match p.as_ref() {
+            Some(CePayload::List(items)) => {
+                let vals: Vec<Value> = items
+                    .iter()
+                    .filter_map(|hh| crate::value_conv::to_value(*hh))
+                    .collect();
+                Some(PyList::from_vec(vals))
+            }
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:85  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+fn tuple_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Tuple(items)) => Some(items.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:110  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    );
+}
+
+fn type_name_of(h: CeHandle) -> String {
+    if h.is_null() {
+        return "<null>".to_string();
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe { (&*h).type_name().to_string() }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:129  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// this via the CeKind check; kept local for readability).
+fn v_of(h: CeHandle) -> Option<Value> {
+    crate::value_conv::to_value(h)
+}
+
+/// Re-materialize a CePayload::List handle from a Value list (the in-place
+/// mutation family works on the runtime list then syncs back).
+fn sync_list_from_value(h: CeHandle, l: &ap_obj::int::Gc<PyList>) {
+    let items: Vec<CeHandle> = l.items().iter().map(h_from_value).collect();
+    // SAFETY: h is the live minted list handle this sync targets (the caller
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+            *slot = items;
+        }
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:165  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyLong_FromSsize_t (leaf 1005a): the container band's size return route.
+// ---------------------------------------------------------------------------
+
+/// PyLong_FromSsize_t: Py_ssize_t -> Python int (no error path; raises
+/// OverflowError only beyond 64-bit, which Py_ssize_t cannot be).
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromSsize_t(v: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromSsize_t(v: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:180  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+// ---------------------------------------------------------------------------
+// PyDict — lookups
+// ---------------------------------------------------------------------------
+
+/// PyDict_GetItem: BORROWED return; missing key OR unhashable key => NULL
+/// with NO error set (the masking contract; 3.14 prints an unraisable
+/// notice for the unhashable case on the stderr side, not via PyErr).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_GetItem(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_GetItem(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:210  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // probe in containers.c never asserts GetItem borrow counts
+            // against CPython's (impossible across layouts; PEP 703).
+            h_from_value(&v) as PyObjPtr
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PyDict_GetItemWithError: like GetItem but hash errors SET the error.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_GetItemWithError(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_GetItemWithError(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:236  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PyDict_GetItemRef: 1 present (strong ref out), 0 missing (NULL out),
+/// -1 error (unhashable key / non-dict). NULL `result` is a caller
+/// contract violation on CPython (it crashes) — we return -1 + SystemError
+/// instead (strictly safer, unobservable in correct programs).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_GetItemRef(
+--- site ---
+pub unsafe extern "C" fn PyDict_GetItemRef(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:270  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(v) => {
+            *result = h_from_value(&v) as PyObjPtr;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// PyDict_GetItemString: borrowed-or-NULL like GetItem, str key.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_GetItemString(dp: PyObjPtr, key: *const c_char) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_GetItemString(dp: PyObjPtr, key: *const c_char) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:291  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(v) => {
+            // Borrowed on CPython: fresh mint, no bump.
+            h_from_value(&v) as PyObjPtr
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PyDict_GetItemStringRef: like GetItemRef with a C-string key.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_GetItemStringRef(
+--- site ---
+pub unsafe extern "C" fn PyDict_GetItemStringRef(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:328  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyDict — mutation
+// ---------------------------------------------------------------------------
+
+/// PyDict_SetItem: key hash errors raise the dict-key TypeError dialect.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:352  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Err(e) => {
+            err_set(e.class, e.message);
+            -1
+        }
+    }
+}
+
+/// PyDict_DelItem: missing key => KeyError carrying the key's repr (the
+/// runtime renders KeyError str() = repr(args[0]); the arg IS the key).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_DelItem(mp: PyObjPtr, key: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_DelItem(mp: PyObjPtr, key: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:374  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(_) => 0,
+        None => {
+            err_set("KeyError", ap_obj::ops::repr(&kv).unwrap_or_default());
+            -1
+        }
+    }
+}
+
+/// PyDict_DelItemString.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_DelItemString(dp: PyObjPtr, key: *const c_char) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_DelItemString(dp: PyObjPtr, key: *const c_char) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:381  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyDict_DelItemString.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_DelItemString(dp: PyObjPtr, key: *const c_char) -> c_int {
+    if key.is_null() {
+        return -1;
+    }
+    let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(PyString::new(ks));
+    // SAFETY: forwarding to PyDict_DelItem; kv is a freshly minted Str
+    unsafe { PyDict_DelItem(dp, h_from_value(&kv) as PyObjPtr) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:387  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(PyString::new(ks));
+    // SAFETY: forwarding to PyDict_DelItem; kv is a freshly minted Str
+    unsafe { PyDict_DelItem(dp, h_from_value(&kv) as PyObjPtr) }
+}
+
+/// PyDict_Clear: void on CPython; we no-op NULL (CPython crashes; strict
+/// superset, unobservable in correct programs).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
+--- site ---
+pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:405  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if let Some(d) = dict_of(mp as CeHandle) {
+        // No PyDict::clear on ap-obj's surface — drain via popitem (LIFO
+        // order irrelevant; the dict ends empty either way).
+        while d.popitem().is_some() {}
+    }
+}
+
+/// PyDict_Contains: 1/0; unhashable key raises (measured 3.14: TypeError
+/// dict-key dialect, rc -1).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:425  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    if d.contains_key(&kv) {
+        1
+    } else {
+        0
+    }
+}
+
+/// PyDict_ContainsString (3.13+).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_ContainsString(mp: PyObjPtr, key: *const c_char) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_ContainsString(mp: PyObjPtr, key: *const c_char) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:432  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyDict_ContainsString (3.13+).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_ContainsString(mp: PyObjPtr, key: *const c_char) -> c_int {
+    if key.is_null() {
+        return -1;
+    }
+    let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(PyString::new(ks));
+    // SAFETY: forwarding to PyDict_Contains; kv is a freshly minted Str
+    unsafe { PyDict_Contains(mp, h_from_value(&kv) as PyObjPtr) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:439  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(PyString::new(ks));
+    // SAFETY: forwarding to PyDict_Contains; kv is a freshly minted Str
+    unsafe { PyDict_Contains(mp, h_from_value(&kv) as PyObjPtr) }
+}
+
+/// PyDict_Pop: 1 popped (strong ref out unless result NULL), 0 missing
+/// (NULL out), -1 error (non-dict / unhashable key — measured 3.14 raises
+/// for unhashable).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Pop(mp: PyObjPtr, key: PyObjPtr, result: *mut PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_Pop(mp: PyObjPtr, key: PyObjPtr, result: *mut PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:472  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            if !result.is_null() {
+                *result = std::ptr::null_mut();
+            }
+            0
+        }
+    }
+}
+
+/// PyDict_PopString.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_PopString(
+--- site ---
+pub unsafe extern "C" fn PyDict_PopString(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:480  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PyDict_PopString.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_PopString(
+    mp: PyObjPtr,
+    key: *const c_char,
+    result: *mut PyObjPtr,
+) -> c_int {
+    if key.is_null() {
+        if !result.is_null() {
+            // SAFETY: result was null-checked above and points at the caller's
+            unsafe { *result = std::ptr::null_mut() };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:487  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if key.is_null() {
+        if !result.is_null() {
+            // SAFETY: result was null-checked above and points at the caller's
+            unsafe { *result = std::ptr::null_mut() };
+        }
+        return -1;
+    }
+    let ks = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+    let kv = Value::Str(PyString::new(ks));
+    // SAFETY: forwarding to PyDict_Pop; kv is a freshly minted Str handle
+    unsafe { PyDict_Pop(mp, h_from_value(&kv) as PyObjPtr, result) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:496  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // SAFETY: forwarding to PyDict_Pop; kv is a freshly minted Str handle
+    unsafe { PyDict_Pop(mp, h_from_value(&kv) as PyObjPtr, result) }
+}
+
+/// PyDict_SetDefault: borrowed-or-new STRONG ref return (CPython returns a
+/// borrowed ref; we hand a new ref — INCREF-safe superset, per the S0
+/// convention that C code DECREFs what it receives from any non-borrow
+/// call... GetItem-family borrows are the exception; SetDefault sits in
+/// the Ref family on 3.14's docs). Unhashable key raises.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_SetDefault(
+--- site ---
+pub unsafe extern "C" fn PyDict_SetDefault(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:527  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    };
+    let r = h_from_value(&v);
+    ce_newref(r);
+    r as PyObjPtr
+}
+
+/// PyDict_SetDefaultRef: -1 error / 0 inserted / 1 existing (strong ref in
+/// *result on 0 AND 1; *result untouched... measured 3.14: set on both).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_SetDefaultRef(
+--- site ---
+pub unsafe extern "C" fn PyDict_SetDefaultRef(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:576  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// PyDict — views / bulk
+// ---------------------------------------------------------------------------
+
+fn dict_list_of(d: &ap_obj::int::Gc<PyDict>, f: fn(&PyDict) -> Vec<Value>) -> PyObjPtr {
+    let vals = f(d);
+    let handles: Vec<CeHandle> = vals.iter().map(h_from_value).collect();
+    new_handle(CeKind::List, CePayload::List(handles)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Keys(mp: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_Keys(mp: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:585  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Keys(mp: PyObjPtr) -> PyObjPtr {
+    let Some(d) = dict_of(mp as CeHandle) else {
+        bad_internal("Objects/dictobject.c:3561");
+        return std::ptr::null_mut();
+    };
+    dict_list_of(&d, PyDict::keys)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Values(mp: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_Values(mp: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:596  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let Some(d) = dict_of(mp as CeHandle) else {
+        bad_internal("Objects/dictobject.c:3610");
+        return std::ptr::null_mut();
+    };
+    let vals: Vec<Value> = d.items().into_iter().map(|(_, v)| v).collect();
+    let handles: Vec<CeHandle> = vals.iter().map(h_from_value).collect();
+    new_handle(CeKind::List, CePayload::List(handles)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Items(mp: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_Items(mp: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:615  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            new_handle(
+                CeKind::Tuple,
+                CePayload::Tuple(vec![h_from_value(&k), h_from_value(&v)]),
+            )
+        })
+        .collect();
+    new_handle(CeKind::List, CePayload::List(pairs)) as PyObjPtr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Size(mp: PyObjPtr) -> isize {
+--- site ---
+pub unsafe extern "C" fn PyDict_Size(mp: PyObjPtr) -> isize {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:624  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Size(mp: PyObjPtr) -> isize {
+    let Some(d) = dict_of(mp as CeHandle) else {
+        bad_internal("Objects/dictobject.c:4248");
+        return -1;
+    };
+    d.len() as isize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Copy(mp: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyDict_Copy(mp: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:657  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        if let Err(e) = d.set(k, v) {
+            err_set(e.class, e.message);
+            return -1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Merge(mp: PyObjPtr, other: PyObjPtr, override_: c_int) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_Merge(mp: PyObjPtr, other: PyObjPtr, override_: c_int) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:680  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            err_set(
+                "AttributeError",
+                format!("'{tn}' object has no attribute 'keys'"),
+            );
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Update(mp: PyObjPtr, other: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyDict_Update(mp: PyObjPtr, other: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:683  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            );
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Update(mp: PyObjPtr, other: PyObjPtr) -> c_int {
+    // SAFETY: PyDict_Merge re-validates both handles (live minted, never
+    // freed), so forwarding the caller's (mp, other) unchanged is sound.
+    unsafe { PyDict_Merge(mp, other, 1) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:694  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyDict_MergeFromSeq2: pairs iterable into the dict. CPython 3.14
+/// measured texts: non-iterable => TypeError "object is not iterable";
+/// bad item arity (after iterating the item) => ValueError "dictionary
+/// update sequence element #N has length L; 2 is required" or TypeError
+/// "element N is a tuple of length 1; 2 is required" family. We support
+/// the iterable-of-2-sequence shapes ap-obj carries natively (list/tuple
+/// of pairs) and raise the measured texts otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_MergeFromSeq2(
+--- site ---
+pub unsafe extern "C" fn PyDict_MergeFromSeq2(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:842  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    }
+}
+
+/// PyDict_Next: iteration with a pos cursor; returns 0 when exhausted /
+/// on a non-dict (CPython crashes on non-dict — measured via omission; we
+/// return 0 with the line-pinned SystemError, strictly safer). Keys and
+/// values are BORROWED (we hand new refs; ce DECREF discipline treats
+/// them like GetItem borrows).
+#[no_mangle]
+pub unsafe extern "C" fn PyDict_Next(
+--- site ---
+pub unsafe extern "C" fn PyDict_Next(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:882  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+// ---------------------------------------------------------------------------
+// PyList — element access
+// ---------------------------------------------------------------------------
+
+/// PyList_GetItem: borrowed; negative or OOB => IndexError (measured:
+/// "list index out of range"; NEGATIVE indexes also fail here — the C
+/// API does not wrap). Borrow on CPython = fresh handle mint, no bump.
+#[no_mangle]
+pub unsafe extern "C" fn PyList_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyList_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:906  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// The live item handles of a CePayload::List handle (clone of the Vec).
+fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe {
+--- site ---
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::List(items)) => Some(items.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:917  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::List(items)) => Some(items.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// PyList_GetItemRef (3.13+): NEW strong reference out, NULL + IndexError
+/// out-of-band (no -1 path: only IndexError exists per CPython docs).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:934  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        return std::ptr::null_mut();
+    }
+    let r = items[i as usize];
+    ce_newref(r);
+    r as PyObjPtr
+}
+
+/// PyList_SetItem: STEALS on success (no INCREF — the item handle moves
+/// into the list); negative/OOB => "list assignment index out of range".
+#[no_mangle]
+pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:956  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        *slot = items;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// PyList — size / slice / in-place
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Size(o: PyObjPtr) -> isize {
+--- site ---
+pub unsafe extern "C" fn PyList_Size(o: PyObjPtr) -> isize {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:967  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let Some(items) = list_items_of(o as CeHandle) else {
+        bad_internal("Objects/listobject.c:306");
+        return -1;
+    };
+    items.len() as isize
+}
+
+/// PyList_GetSlice: clamped like CPython (both bounds clamp into
+/// [0, len]; lo > hi => empty list; NO error on OOB).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyList_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:987  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    } else {
+        Vec::new()
+    };
+    new_handle(CeKind::List, CePayload::List(slice)) as PyObjPtr
+}
+
+/// PyList_SetSlice: assign an iterable (list/tuple/dict-shapes ap-obj
+/// carries) over [ilow, ihigh), clamped; NULL value deletes the range;
+/// non-iterable value => TypeError "can only assign an iterable" (measured).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_SetSlice(
+--- site ---
+pub unsafe extern "C" fn PyList_SetSlice(
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1042  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// 3.14 "Objects/listobject.c:542: bad argument..." — divergent dialect,
+/// recorded as a finding for the exports.rs owner (cannot fix without
+/// touching off-limits exports.rs). The steal-on-success contract is
+/// already faithful on S0. The differential probe exercises Append on
+/// VALID receivers only (identical both runtimes).
+
+/// PyList_Insert: clamps like CPython's list.insert (negative wraps from
+/// the end clamped at 0; beyond-len clamps at len). Measured:
+/// [-1, 0, 9, 1, 8] for inserts (0,0)(0,0)(1,9)(100,8)(-100,-1).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1061  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+        *slot = items;
+    }
+    0
+}
+
+/// PyList_Extend: append every item of an iterable. Measured non-iterable
+/// text: TypeError "'int' object is not iterable" (mention included here,
+/// unlike MergeFromSeq2's bare text).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1095  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    items.extend(add.iter().map(|v| h_from_value(v)));
+    let h = o as CeHandle;
+    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+        *slot = items;
+    }
+    0
+}
+
+/// PyList_Clear (3.13+).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1112  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+        *slot = items;
+    }
+    0
+}
+
+/// PyList_Sort: homogeneous int/str sorts byte-exact; mixed types raise
+/// the CPython text "'<' not supported between instances of 'str' and
+/// 'int'" (measured; ORDER of type names follows the compared pair).
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1164  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    let h = o as CeHandle;
+    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+        *slot = sorted;
+    }
+    0
+}
+
+/// PyList_Reverse.
+#[no_mangle]
+pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1179  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    items.reverse();
+    let h = o as CeHandle;
+    if let Some(CePayload::List(slot)) = &mut *(&*h).payload.borrow_mut() {
+        *slot = items;
+    }
+    0
+}
+
+/// PyList_AsTuple: non-list => the measured line-pinned SystemError.
+#[no_mangle]
+pub unsafe extern "C" fn PyList_AsTuple(o: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyList_AsTuple(o: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1221  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//     IndexError).
+// The differential probe (containers.c) exercises tuple Size/GetItem/
+// SetItem only on VALID inputs (identical behavior both runtimes) and
+// pins the OOB paths on GetItem ("tuple index out of range", matching)
+// — the wrong-receiver + negative-index divergences are recorded as
+// findings for the exports.rs owner, not assertable here.
+// ---------------------------------------------------------------------------
+
+/// PyTuple_GetSlice: clamped, lo > hi => () (measured incl. negatives).
+#[no_mangle]
+pub unsafe extern "C" fn PyTuple_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyTuple_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_containers.rs:1240  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        items[lo as usize..hi as usize].to_vec()
+    } else {
+        Vec::new()
+    };
+    new_handle(CeKind::Tuple, CePayload::Tuple(slice)) as PyObjPtr
+}
+
+/// PyTuple_Pack: new tuple from n C args (array form; varargs cross in
+/// the shim's apx_PyTuple_PackV — see apx_shim.c + the header macro).
+#[no_mangle]
+pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:173  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+// ---------------------------------------------------------------------------
+// The registered runtime-context fns (ap-run installs at first ce dispatch)
+// ---------------------------------------------------------------------------
+
+/// One live frame row: (code name/qualname, co_filename, lineno, f_lasti).
+pub type FrameRow = (String, String, i64, i64);
+
+/// Resolve the live Python frame chain, OUTERMOST FIRST
+/// (interp.py_frames order; sys._getframe(0) = the LAST row).
+pub type FrameQueryFn = unsafe extern "C" fn(*mut FrameBuf) -> c_int;
+--- site ---
+pub type FrameQueryFn = unsafe extern "C" fn(*mut FrameBuf) -> c_int;
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:186  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[repr(C)]
+pub struct FrameBuf {
+    pub rows: *mut FrameRow,
+    pub cap: usize,
+    pub len: usize,
+}
+
+/// Exception-subclass predicate: (raised class name, target class name) ->
+/// 1 when `raised` IS `target` or derives from it per the runtime's
+/// subclass semantics (builtin tree + user-class MRO edges).
+pub type MatchesFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+--- site ---
+pub type MatchesFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:191  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Exception-subclass predicate: (raised class name, target class name) ->
+/// 1 when `raised` IS `target` or derives from it per the runtime's
+/// subclass semantics (builtin tree + user-class MRO edges).
+pub type MatchesFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+/// PyErr_NewException backend: (dotted name, base class name-or-NULL,
+/// members json-or-NULL) -> the new class as a runtime Value parked in
+/// value_map under the returned key (usize::MAX on failure).
+pub type NewExcFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> usize;
+--- site ---
+pub type NewExcFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> usize;
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:195  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// subclass semantics (builtin tree + user-class MRO edges).
+pub type MatchesFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+/// PyErr_NewException backend: (dotted name, base class name-or-NULL,
+/// members json-or-NULL) -> the new class as a runtime Value parked in
+/// value_map under the returned key (usize::MAX on failure).
+pub type NewExcFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> usize;
+
+/// Describe an exception instance Value: (class, str(exc)) — used by
+/// errtb_set_instance. Implemented as a small ABI over the runtime.
+pub type DescribeFn = unsafe extern "C" fn(*const Value, *mut Value, *mut Value) -> c_int;
+--- site ---
+pub type DescribeFn = unsafe extern "C" fn(*const Value, *mut Value, *mut Value) -> c_int;
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:235  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    const CAP: usize = 256;
+    let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
+    let mut buf = FrameBuf {
+        rows: storage.as_mut_ptr(),
+        cap: CAP,
+        len: 0,
+    };
+    // SAFETY: f is ap-run's installed frame-query fn (FrameQueryFn ABI,
+    // OnceLock first-wins); it fills at most buf.cap rows into the CAP-slot
+    // storage behind buf.rows, so callee writes stay in-bounds.
+    unsafe { (f)(&mut buf) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:242  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    // SAFETY: f is ap-run's installed frame-query fn (FrameQueryFn ABI,
+    // OnceLock first-wins); it fills at most buf.cap rows into the CAP-slot
+    // storage behind buf.rows, so callee writes stay in-bounds.
+    unsafe { (f)(&mut buf) };
+    if buf.len > CAP {
+        buf.len = CAP;
+    }
+    // SAFETY: storage backs CAP FrameRow slots and buf.len was clamped to
+    // CAP by the check above, so every element in [0, buf.len) was
+    // initialised by the callee and set_len is sound.
+    unsafe { storage.set_len(buf.len) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:256  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Runtime subclass check by NAME with the registered predicate; falls
+/// back to state.rs's class-name equality when no runtime is attached.
+pub fn runtime_matches(raised: &str, target: &str) -> bool {
+    if raised == target {
+        return true;
+    }
+    if let Some(f) = matches_fn() {
+        let r = std::ffi::CString::new(raised).unwrap_or_default();
+        let t = std::ffi::CString::new(target).unwrap_or_default();
+        // SAFETY: f is the matches fn ap-run installed (MatchesFn ABI); r and t
+        let ok = unsafe { (f)(r.as_ptr(), t.as_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:271  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+// ---------------------------------------------------------------------------
+// PyErr_Format family (the fixed-arity backends; `PyErr_Format` itself is
+// the C varargs dispatcher in apx_shim.c routing here per format char).
+// ---------------------------------------------------------------------------
+
+/// PyErr_Format with an argument object under %S / %s(str() form) —
+/// msg pre-rendered by the shim; class from the token handle.
+#[no_mangle]
+pub unsafe extern "C" fn apx_PyErr_Format_1(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn apx_PyErr_Format_1(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:278  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PyErr_Format with an argument object under %S / %s(str() form) —
+/// msg pre-rendered by the shim; class from the token handle.
+#[no_mangle]
+pub unsafe extern "C" fn apx_PyErr_Format_1(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
+    apx_PyErr_Format_s(exc, msg)
+}
+
+/// Backend: class token + fully-rendered message (the shim renders the
+/// format string from its va_args; %S/%s/%d/%zd/... resolve C-side).
+#[no_mangle]
+pub unsafe extern "C" fn apx_PyErr_Format_s(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn apx_PyErr_Format_s(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:294  [ufn]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let class = exception_class_of_token(exc);
+    errtb_set(&class, m);
+    std::ptr::null_mut()
+}
+
+/// The exception CLASS NAME behind a PyExc_* token handle (a Str handle
+/// carrying the class name per the S0 convention; a real class Value
+/// (Opaque) reads its object name).
+// SAFETY: callers pass exc as a live minted ce handle (PyExc_* token or Opaque) or null
+// (handled below); the payload RefCell borrow is short (worker-serialization protocol).
+unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
+--- site ---
+unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
+    if exc.is_null() {
+        return "Exception".to_string();
+    }
+    let h = exc as CeHandle;
+    let o = &*h;
+    let decoded = match o.payload.borrow().as_ref() {
+        Some(CePayload::Str(s)) => Some(s.clone()),
+        Some(CePayload::Opaque(v)) => {
+            let val = Value::Obj(v.clone());
+            crate::runtime_ctx::class_name_of(&val)
+        }
+        _ => None,
+    };
+    let _ = o;
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:329  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// PyErr_ExceptionMatches / PyErr_GivenExceptionMatches
+// ---------------------------------------------------------------------------
+
+/// PyErr_ExceptionMatches(exc): match the CURRENT error against a class.
+/// The S0 machine is the single raise-side authority (PyErr_SetString and
+/// the PyErr_Format backend both write it) — its class is what matches.
+/// The ERRTB instance only refines GivenExceptionMatches (explicit
+/// instance argument); ExceptionMatches is a pure class-pair check.
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_ExceptionMatches(exc: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyErr_ExceptionMatches(exc: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:350  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        None => return 0,
+    };
+    let target = exception_class_of_token(exc);
+    runtime_matches(&raised, &target) as c_int
+}
+
+/// PyErr_GivenExceptionMatches(given, exc): match an EXPLICIT exception
+/// class-or-instance against a class. `given` may be a class token
+/// (Str/Opaque class) or an instance (Opaque exception instance).
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_GivenExceptionMatches(given: PyObjPtr, exc: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyErr_GivenExceptionMatches(given: PyObjPtr, exc: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:391  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// PyErr_Fetch / PyErr_Restore / PyErr_SetObject / raisedException pair
+// ---------------------------------------------------------------------------
+
+/// PyErr_Fetch(exc, val, tb): MOVES the error into the three slots (new
+/// references) and clears the indicator. Value = str(exc) handle when the
+/// error was class+message shaped, else the normalized instance. The tb
+/// slot gets the frame chain snapshot encoded as an opaque FrameRow-list
+/// handle (CPython hands a traceback object; our snapshot is what the
+/// projections below read — honest about the shape: a `<tb>` marker).
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_Fetch(
+--- site ---
+pub unsafe extern "C" fn PyErr_Fetch(
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:439  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if !val_out.is_null() {
+        *val_out = val_h as PyObjPtr;
+    }
+    if !tb_out.is_null() {
+        *tb_out = tb_h as PyObjPtr;
+    }
+}
+
+/// PyErr_Restore(exc, val, tb): moves the three back INTO the indicator.
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_Restore(exc: PyObjPtr, val: PyObjPtr, tb: PyObjPtr) {
+--- site ---
+pub unsafe extern "C" fn PyErr_Restore(exc: PyObjPtr, val: PyObjPtr, tb: PyObjPtr) {
+
+========================================================================
+crates/ap-ce/src/exports_errtb.rs:496  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+/// PyErr_NormalizeException(exc, val, tb): normalize a (class, value, tb)
+/// triple so val IS a real exception instance. Our raise path already
+/// normalizes (the rich error state carries the instance when one was
+/// raised), so this materializes the instance when the val slot is a bare
+/// message and passes the class through — CPython semantics for the
+/// normalized shape. NULL slots pass through untouched.
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_NormalizeException(
+--- site ---
+pub unsafe extern "C" fn PyErr_NormalizeException(

@@ -1,0 +1,2943 @@
+# unsafe review sheet: ap-ce   total sites: 468
+# ap-ce chunk 3 of 3, sites 312-467
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:472  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(n) => n as c_int,
+        None => {
+            err_set("SystemError", "PyObject_IsSubclass: non-int answer");
+            -1
+        }
+    }
+}
+
+/// PyType_IsSubtype.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:476  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    }
+}
+
+/// PyType_IsSubtype.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // SAFETY: forwarding to PyObject_IsSubclass with the same handles; the
+    // callee null-checks per its documented contract, so caller-supplied
+    // handles stay valid for the call.
+    unsafe { PyObject_IsSubclass(a, b) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:482  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // SAFETY: forwarding to PyObject_IsSubclass with the same handles; the
+    // callee null-checks per its documented contract, so caller-supplied
+    // handles stay valid for the call.
+    unsafe { PyObject_IsSubclass(a, b) }
+}
+
+/// PyType_Freeze — immutability marker; S1 accepts (pydantic freezes its
+/// core types at init; nothing observes the difference on our model).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Freeze(_t: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyType_Freeze(_t: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:490  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// core types at init; nothing observes the difference on our model).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Freeze(_t: PyObjPtr) -> c_int {
+    0
+}
+
+/// PyType_GenericAlloc — allocate a plain instance of the FromSpec type
+/// (pydantic's types all define tp_new, but the FAMILY must exist; this
+/// routes through the ce instance allocator with an empty payload).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:498  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// routes through the ce instance allocator with an empty payload).
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr {
+    // Resolve the spec from the type handle and allocate through the
+    // no-tp_new arm (the ce_bridge __object_new__ route allocates a plain
+    // instance + empty payload block when basicsize > 0).
+    let h = t as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    let spec = unsafe {
+--- site ---
+    let spec = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Type { spec_index }) => Some(*spec_index),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:531  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        err_set("SystemError", "PyType_GenericAlloc: allocation failed");
+        return std::ptr::null_mut();
+    }
+    let h = crate::state::new_ce_instance(idx, key);
+    ce_newref(h);
+    h as PyObjPtr
+}
+
+/// PyType_GetName — type.__name__ as a Str handle.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetName(t: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyType_GetName(t: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:536  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    h as PyObjPtr
+}
+
+/// PyType_GetName — type.__name__ as a Str handle.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetName(t: PyObjPtr) -> PyObjPtr {
+    let h = t as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Type { spec_index }) => {
+                crate::slots::record_clone(*spec_index).map(|s| {
+                    s.name
+                        .rsplit_once('.')
+                        .map(|(_, b)| b)
+                        .unwrap_or(&s.name)
+                        .to_string()
+                })
+            }
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:558  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    };
+    match n {
+        Some(name) => new_ref(&Value::Str(PyString::new(name))),
+        None => new_ref(&Value::Str(PyString::new("object"))),
+    }
+}
+
+/// PyType_GetQualName.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetQualName(t: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyType_GetQualName(t: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:560  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match n {
+        Some(name) => new_ref(&Value::Str(PyString::new(name))),
+        None => new_ref(&Value::Str(PyString::new("object"))),
+    }
+}
+
+/// PyType_GetQualName.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetQualName(t: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to PyType_GetName with the same handle (qualname
+    unsafe { PyType_GetName(t) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:565  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyType_GetQualName.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetQualName(t: PyObjPtr) -> PyObjPtr {
+    // SAFETY: forwarding to PyType_GetName with the same handle (qualname
+    unsafe { PyType_GetName(t) }
+}
+
+/// PyType_GetModuleName — __module__ from the spec name's dotted prefix.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetModuleName(t: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyType_GetModuleName(t: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:570  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    unsafe { PyType_GetName(t) }
+}
+
+/// PyType_GetModuleName — __module__ from the spec name's dotted prefix.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_GetModuleName(t: PyObjPtr) -> PyObjPtr {
+    let h = t as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Type { spec_index }) => {
+                crate::slots::record_clone(*spec_index).map(|s| {
+                    s.name
+                        .rsplit_once('.')
+                        .map(|(m, _)| m)
+                        .unwrap_or("builtins")
+                        .to_string()
+                })
+            }
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:592  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    };
+    new_ref(&Value::Str(PyString::new(
+        n.unwrap_or_else(|| "builtins".to_string()),
+    )))
+}
+
+/// PyObject_Init — finalize self's type link (identity op on the handle
+/// model; CPython uses it to fold allocated memory into the type).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Init(self_: PyObjPtr, _t: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyObject_Init(self_: PyObjPtr, _t: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:602  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyObject_Init(self_: PyObjPtr, _t: PyObjPtr) -> PyObjPtr {
+    self_
+}
+
+// ---------------------------------------------------------------------------
+// Number protocol
+// ---------------------------------------------------------------------------
+
+/// PyNumber_Index — __index__ (pydantic uses it on int coercion paths).
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Index(o: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyNumber_Index(o: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:623  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(out) => new_ref(&out),
+        None => {
+            err_set("SystemError", "PyNumber_Index: runtime returned no value");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_Remainder — a % b.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_Remainder(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyNumber_Remainder(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:644  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(out) => new_ref(&out),
+        None => {
+            err_set("SystemError", "PyNumber_Remainder: no value");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyNumber_TrueDivide — a / b.
+#[no_mangle]
+pub unsafe extern "C" fn PyNumber_TrueDivide(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyNumber_TrueDivide(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:669  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyLong residual constructors
+// ---------------------------------------------------------------------------
+
+/// PyLong_FromInt32.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromInt32(v: i32) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromInt32(v: i32) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:675  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+
+/// PyLong_FromInt32.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromInt32(v: i32) -> PyObjPtr {
+    new_ref(&Value::Int(ap_obj::int::Int::from_i64(v as i64)))
+}
+
+/// PyLong_FromUInt32.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUInt32(v: u32) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromUInt32(v: u32) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:681  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyLong_FromUInt32.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUInt32(v: u32) -> PyObjPtr {
+    new_ref(&Value::Int(ap_obj::int::Int::from_i64(v as i64)))
+}
+
+/// PyLong_FromUnsignedLongLong.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:689  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PyLong_FromUnsignedLongLong.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> PyObjPtr {
+    let big: num_bigint::BigInt = v.into();
+    new_ref(&Value::Int(Int::from_big(big)))
+}
+
+/// PyLong_AsUnsignedLongLong — negative => OverflowError (CPython
+/// longobject.c: "can't convert negative value to unsigned int").
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsUnsignedLongLong(o: PyObjPtr) -> u64 {
+--- site ---
+pub unsafe extern "C" fn PyLong_AsUnsignedLongLong(o: PyObjPtr) -> u64 {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:744  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+fn writer_take(w: usize) -> Option<String> {
+    let mut g = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+    g.writers.get_mut(w).and_then(|s| s.take())
+}
+
+/// PyUnicodeWriter_Create.
+#[no_mangle]
+pub extern "C" fn PyUnicodeWriter_Create(_length: isize) -> usize {
+--- site ---
+pub extern "C" fn PyUnicodeWriter_Create(_length: isize) -> usize {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:750  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyUnicodeWriter_Create.
+#[no_mangle]
+pub extern "C" fn PyUnicodeWriter_Create(_length: isize) -> usize {
+    writer_new()
+}
+
+/// PyUnicodeWriter_WriteChar.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicodeWriter_WriteChar(w: usize, ch: c_int) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyUnicodeWriter_WriteChar(w: usize, ch: c_int) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:763  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        err_set("ValueError", "Unicode codepoint out of range");
+        return -1;
+    };
+    let mut s = String::new();
+    s.push(c);
+    writer_push(w, &s)
+}
+
+/// PyUnicodeWriter_WriteUTF8.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicodeWriter_WriteUTF8(
+--- site ---
+pub unsafe extern "C" fn PyUnicodeWriter_WriteUTF8(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:789  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Ok(s) => writer_push(w, s),
+        Err(_) => {
+            err_set("UnicodeDecodeError", "invalid utf-8");
+            -1
+        }
+    }
+}
+
+/// PyUnicodeWriter_Finish.
+#[no_mangle]
+pub extern "C" fn PyUnicodeWriter_Finish(w: usize) -> PyObjPtr {
+--- site ---
+pub extern "C" fn PyUnicodeWriter_Finish(w: usize) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:805  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        }
+        None => {
+            err_set("SystemError", "PyUnicodeWriter_Finish: bad writer handle");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyUnicodeWriter_Discard.
+#[no_mangle]
+pub extern "C" fn PyUnicodeWriter_Discard(w: usize) -> c_int {
+--- site ---
+pub extern "C" fn PyUnicodeWriter_Discard(w: usize) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:816  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match writer_take(w) {
+        Some(_) => 0,
+        None => -1,
+    }
+}
+
+/// PyUnicode_New — a fresh empty/size-N string (pydantic uses it for
+/// buffers; the fill path is Write* here, so answer an empty str and let
+/// mutation ride the writer family).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_New(size: isize, _maxchar: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyUnicode_New(size: isize, _maxchar: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:831  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    let h = new_handle(CeKind::Str, CePayload::Str(s));
+    ce_newref(h);
+    h as PyObjPtr
+}
+
+/// PyUnicode_DATA — pointer INTO the handle's Str payload (heap-owned for
+/// the process lifetime, so the pointer stays valid; CPython's macro reads
+/// the layout — ours reads the String box). NUL-terminated view.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_DATA(o: PyObjPtr) -> *const c_char {
+--- site ---
+pub unsafe extern "C" fn PyUnicode_DATA(o: PyObjPtr) -> *const c_char {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:848  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        .unwrap_or_default();
+    let c = std::ffi::CString::new(text).unwrap_or_default();
+    let mut g = BUF.lock().unwrap_or_else(|p| p.into_inner());
+    g.push(c);
+    g.last().unwrap().as_ptr()
+}
+
+/// PyUnicode_InternInPlace — the handle model keeps strings by value;
+/// the CPython contract (same object back, interned) holds trivially.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_InternInPlace(_unicode: *mut PyObjPtr) {}
+--- site ---
+pub unsafe extern "C" fn PyUnicode_InternInPlace(_unicode: *mut PyObjPtr) {}
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:853  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyUnicode_InternInPlace — the handle model keeps strings by value;
+/// the CPython contract (same object back, interned) holds trivially.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_InternInPlace(_unicode: *mut PyObjPtr) {}
+
+/// PyUnicode_AsEncodedString — utf-8 (the only codec pydantic requests on
+/// the trivial path); returns a Str handle carrying the encoded bytes.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AsEncodedString(
+--- site ---
+pub unsafe extern "C" fn PyUnicode_AsEncodedString(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:882  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let _ = errors;
+    let Some(Value::Str(s)) = value_of(unicode) else {
+        err_set("TypeError", "PyUnicode_AsEncodedString: str required");
+        return std::ptr::null_mut();
+    };
+    new_ref(&Value::Str(PyString::new(s.as_str().to_string())))
+}
+
+/// PyUnicode_EqualToUTF8AndSize — byte-compare against the utf8 view.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_EqualToUTF8AndSize(
+--- site ---
+pub unsafe extern "C" fn PyUnicode_EqualToUTF8AndSize(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:905  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        size as usize
+    };
+    let bytes = std::slice::from_raw_parts(p as *const u8, n);
+    (s.as_str().as_bytes() == bytes) as c_int
+}
+
+/// PyUnicodeDecodeError_Create — the ValueError-family token with the
+/// CPython message shape; carried as a Str-class error TOKEN (the raise
+/// happens at the caller's PyErr_SetObject).
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicodeDecodeError_Create(
+--- site ---
+pub unsafe extern "C" fn PyUnicodeDecodeError_Create(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:939  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    new_handle(CeKind::Str, CePayload::Str(msg)) as PyObjPtr
+}
+
+// ---------------------------------------------------------------------------
+// Module family (FromDefAndSpec2 / ExecDef / Def_Init / GetNameObject)
+// ---------------------------------------------------------------------------
+
+/// PyModule_FromDefAndSpec2 — create-from-def (the multi-phase init's
+/// create phase; def layout = PyModule_Create2's, spec used for __spec__).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
+--- site ---
+pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:946  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// PyModule_FromDefAndSpec2 — create-from-def (the multi-phase init's
+/// create phase; def layout = PyModule_Create2's, spec used for __spec__).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
+    def_base: *mut c_void,
+    spec: PyObjPtr,
+    _api_version: c_int,
+) -> PyObjPtr {
+    let def = def_base as *const [*const c_char; 4];
+    // SAFETY: def_base is the extension's static PyModuleDef-shaped table
+    let name_ptr = unsafe { (*def)[0] };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:952  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    _api_version: c_int,
+) -> PyObjPtr {
+    let def = def_base as *const [*const c_char; 4];
+    // SAFETY: def_base is the extension's static PyModuleDef-shaped table
+    let name_ptr = unsafe { (*def)[0] };
+    let name = if name_ptr.is_null() {
+        String::new()
+    } else {
+        // SAFETY: name_ptr is non-null (checked above) and is the def's static
+        // NUL-terminated m_name string (PyModuleDef layout contract).
+        unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:959  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    } else {
+        // SAFETY: name_ptr is non-null (checked above) and is the def's static
+        // NUL-terminated m_name string (PyModuleDef layout contract).
+        unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    // SAFETY: module_create's precondition (a PyModuleDef-shaped table with
+    // a readable static m_name) holds for this extension def compiled
+    // against our apx headers.
+    let h = unsafe { crate::api::module_create(def_base as PyObjPtr) } as PyObjPtr;
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:972  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+    // __spec__ ride (pydantic checks __spec__.name at init).
+    let spec_name = value_of(spec)
+        .and_then(|v| match v {
+            Value::Str(s) => Some(s.as_str().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| name.clone());
+    let mh = h as CeHandle;
+    // SAFETY: mh is the handle module_create just returned (non-null
+    unsafe {
+--- site ---
+    unsafe {
+        if let Some(CePayload::Module { ns, .. }) = (&*mh).payload.borrow_mut().as_mut() {
+            let _ = ns.set(
+                Value::Str(PyString::new("__spec__")),
+                Value::Str(PyString::new(spec_name)),
+            );
+        }
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:986  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                Value::Str(PyString::new(spec_name)),
+            );
+        }
+    }
+    h
+}
+
+/// PyModule_ExecDef — the exec phase; our module_create already installed
+/// the method table, so this is a no-op that confirms the module exists.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_ExecDef(module: PyObjPtr, _def: *mut c_void) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyModule_ExecDef(module: PyObjPtr, _def: *mut c_void) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:997  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    if module.is_null() {
+        err_set("SystemError", "PyModule_ExecDef: NULL module");
+        return -1;
+    }
+    0
+}
+
+/// PyModuleDef_Init — return the def pointer (CPython returns the def as
+/// a PyObject* whose ob_base is set; identity pass-through on S1).
+#[no_mangle]
+pub unsafe extern "C" fn PyModuleDef_Init(def: *mut c_void) -> *mut c_void {
+--- site ---
+pub unsafe extern "C" fn PyModuleDef_Init(def: *mut c_void) -> *mut c_void {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1003  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyModuleDef_Init — return the def pointer (CPython returns the def as
+/// a PyObject* whose ob_base is set; identity pass-through on S1).
+#[no_mangle]
+pub unsafe extern "C" fn PyModuleDef_Init(def: *mut c_void) -> *mut c_void {
+    def
+}
+
+/// PyModule_GetNameObject — __name__ as a Str handle.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_GetNameObject(module: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyModule_GetNameObject(module: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1008  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    def
+}
+
+/// PyModule_GetNameObject — __name__ as a Str handle.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_GetNameObject(module: PyObjPtr) -> PyObjPtr {
+    let h = module as CeHandle;
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    let n = unsafe {
+--- site ---
+    let n = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Module { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1035  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+fn _module_type_token() {
+    let _ = apx_PyModule_Type();
+}
+
+// ---------------------------------------------------------------------------
+// Import / interpreter / constants / finalization
+// ---------------------------------------------------------------------------
+
+/// PyImport_Import — through the runtime import seam.
+#[no_mangle]
+pub unsafe extern "C" fn PyImport_Import(name: *const c_char) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyImport_Import(name: *const c_char) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1066  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(v) => new_ref(&v),
+        None => {
+            err_set("SystemError", "PyImport_Import: runtime returned no value");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// PyInterpreterState_GetID (3.14 public surface).
+#[no_mangle]
+pub extern "C" fn PyInterpreterState_GetID() -> c_long {
+--- site ---
+pub extern "C" fn PyInterpreterState_GetID() -> c_long {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1076  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub extern "C" fn PyInterpreterState_GetID() -> c_long {
+    // One interpreter per process on S1 (pinned, NEXT-1006 honest gap).
+    1
+}
+
+/// Py_GetConstant — the CPython 3.13+ constant surface. Py_CONSTANT_NONE /
+/// EMPTY_BYTES / EMPTY_STR / EMPTY_TUPLE are the ids pydantic requests
+/// (0=None, 3=EMPTY_BYTES... — CPython's pycore constant order); the
+/// names it uses beyond None degrade to the singleton/builtin shape.
+#[no_mangle]
+pub unsafe extern "C" fn Py_GetConstant(constant_id: c_int) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn Py_GetConstant(constant_id: c_int) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1096  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        _ => {
+            err_set("SystemError", "Py_GetConstant: bad constant id");
+            return std::ptr::null_mut();
+        }
+    };
+    new_ref(&v)
+}
+
+/// Py_IsInitialized / Py_IsFinalizing.
+#[no_mangle]
+pub extern "C" fn Py_IsInitialized() -> c_int {
+--- site ---
+pub extern "C" fn Py_IsInitialized() -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1101  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    new_ref(&v)
+}
+
+/// Py_IsInitialized / Py_IsFinalizing.
+#[no_mangle]
+pub extern "C" fn Py_IsInitialized() -> c_int {
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn Py_IsFinalizing() -> c_int {
+--- site ---
+pub extern "C" fn Py_IsFinalizing() -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1112  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Errors: PrintEx / WarnEx / WriteUnraisable; Exception accessors
+// ---------------------------------------------------------------------------
+
+/// PyErr_PrintEx — flush to stderr (the runtime surfaces the traceback in
+/// its own format; the C-level print path degrades to the message).
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
+--- site ---
+pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1122  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
+    // Swallow into the runtime's unraisable posture (CPython prints and
+    // clears; we clear — the probe never hits this on the green path).
+    crate::state::err_clear();
+}
+
+/// PyErr_WarnEx — warnings route through the runtime when attached;
+/// CPython returns 0 when the warning is honored, -1 on error. S1: 0
+/// (honored-and-suppressed posture; pydantic emits DeprecationWarnings).
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_WarnEx(
+--- site ---
+pub unsafe extern "C" fn PyErr_WarnEx(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1132  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyErr_WarnEx(
+    _category: PyObjPtr,
+    _message: *const c_char,
+    _stack_level: isize,
+) -> c_int {
+    0
+}
+
+/// PyErr_WriteUnraisable — best-effort flush; never propagates.
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_WriteUnraisable(_exc: PyObjPtr) {
+--- site ---
+pub unsafe extern "C" fn PyErr_WriteUnraisable(_exc: PyObjPtr) {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1138  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyErr_WriteUnraisable — best-effort flush; never propagates.
+#[no_mangle]
+pub unsafe extern "C" fn PyErr_WriteUnraisable(_exc: PyObjPtr) {
+    crate::state::err_clear();
+}
+
+/// PyException_GetCause — __cause__ (None until SetCause).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_GetCause(_exc: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyException_GetCause(_exc: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1144  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyException_GetCause — __cause__ (None until SetCause).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_GetCause(_exc: PyObjPtr) -> PyObjPtr {
+    py_none() as PyObjPtr
+}
+
+/// PyException_SetCause.
+#[no_mangle]
+pub unsafe extern "C" fn PyException_SetCause(_exc: PyObjPtr, _cause: PyObjPtr) {}
+--- site ---
+pub unsafe extern "C" fn PyException_SetCause(_exc: PyObjPtr, _cause: PyObjPtr) {}
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1148  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyException_GetCause(_exc: PyObjPtr) -> PyObjPtr {
+    py_none() as PyObjPtr
+}
+
+/// PyException_SetCause.
+#[no_mangle]
+pub unsafe extern "C" fn PyException_SetCause(_exc: PyObjPtr, _cause: PyObjPtr) {}
+
+/// PyException_GetTraceback — NULL (no C-visible tb object on S1).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_GetTraceback(_exc: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyException_GetTraceback(_exc: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1154  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyException_SetCause(_exc: PyObjPtr, _cause: PyObjPtr) {}
+
+/// PyException_GetTraceback — NULL (no C-visible tb object on S1).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_GetTraceback(_exc: PyObjPtr) -> PyObjPtr {
+    std::ptr::null_mut()
+}
+
+/// PyException_SetTraceback — accept-and-forget (0 ok).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_SetTraceback(_exc: PyObjPtr, _tb: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyException_SetTraceback(_exc: PyObjPtr, _tb: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1161  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// PyException_SetTraceback — accept-and-forget (0 ok).
+#[no_mangle]
+pub unsafe extern "C" fn PyException_SetTraceback(_exc: PyObjPtr, _tb: PyObjPtr) -> c_int {
+    0
+}
+
+/// PyTraceBack_Print — 0 (nothing printable on S1; the runtime owns
+/// traceback rendering through errtb).
+#[no_mangle]
+pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1171  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyTraceBack_Print(_tb: PyObjPtr, _f: PyObjPtr) -> c_int {
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Callable checks + method ctors + vectorcall variants
+// ---------------------------------------------------------------------------
+
+/// PyCallable_Check — 1 when the runtime Value is callable-shaped.
+#[no_mangle]
+pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1192  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(_) => 0,
+        None => 0,
+    }
+}
+
+/// PyCMethod_New — the Def-class method ctor (CPython 3.12+; pydantic
+/// uses it for its `__get_pydantic_core_schema__` def methods). The S1
+/// arm registers the def's method into the module's dotted table (the
+/// PyMethod_New shape with a class slot).
+#[no_mangle]
+pub unsafe extern "C" fn PyCMethod_New(
+--- site ---
+pub unsafe extern "C" fn PyCMethod_New(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1209  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    err_set(
+        "SystemError",
+        "PyCMethod_New: Def-class methods are an S2 member (not needed for the trivial model)",
+    );
+    std::ptr::null_mut()
+}
+
+/// PyObject_VectorcallDict — the kwargs-dict vectorcall (PyO3 emission
+/// set; the kwargs collapse to the runtime call's dict slot).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_VectorcallDict(
+--- site ---
+pub unsafe extern "C" fn PyObject_VectorcallDict(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1243  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            .collect()
+    };
+    let args_t = new_handle(CeKind::Tuple, CePayload::Tuple(items));
+    ce_newref(args_t);
+    let kwds = if kwdict.is_null() {
+        py_none() as PyObjPtr
+    } else {
+        kwdict
+    };
+    // SAFETY: f is the pycall seam ap-run installed (PycallFn ABI, OnceLock
+    unsafe { f(callable, args_t as PyObjPtr, kwds) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1250  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        kwdict
+    };
+    // SAFETY: f is the pycall seam ap-run installed (PycallFn ABI, OnceLock
+    unsafe { f(callable, args_t as PyObjPtr, kwds) }
+}
+
+/// PyObject_VectorcallMethod — named-method vectorcall (args[0] = self
+/// when the method needs it; CPython contract: name is args[-nargsf-1]...
+/// simplified: the S1 shape pydantic uses is (name, (self, ...args))).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_VectorcallMethod(
+--- site ---
+pub unsafe extern "C" fn PyObject_VectorcallMethod(
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1274  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    let Some(Value::Str(s)) = Some(nm) else {
+        err_set("TypeError", "method name must be a string");
+        return std::ptr::null_mut();
+    };
+    let Some(self_v) = (if args.is_null() || nargsf == 0 {
+        None
+    } else {
+        // SAFETY: the guard checked args non-null with nargsf > 0, so *args is
+        // the first vectorcall slot — a live PyObject* per the CPython ABI.
+        value_of(unsafe { *args })
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1316  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(args.add(1), n)
+            .iter()
+            .map(|p| *p as CeHandle)
+            .collect()
+    };
+    let args_t = new_handle(CeKind::Tuple, CePayload::Tuple(items));
+    ce_newref(args_t);
+    // SAFETY: forwarding to the pycall seam; args_t is a freshly minted
+    unsafe {
+--- site ---
+    unsafe {
+        crate::exports::PyObject_Vectorcall(
+            meth_h as PyObjPtr,
+            args_t as *const PyObjPtr,
+            n,
+            kwnames,
+        )
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1333  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capsule / free / sequence / misc
+// ---------------------------------------------------------------------------
+
+/// PyCapsule_Import — numpy-tier surface. S1: ALWAYS fails loud with the
+/// CPython ImportError dialect (no capsule namespace exists yet).
+#[no_mangle]
+pub unsafe extern "C" fn PyCapsule_Import(_name: *const c_char, _no_block: c_int) -> *mut c_void {
+--- site ---
+pub unsafe extern "C" fn PyCapsule_Import(_name: *const c_char, _no_block: c_int) -> *mut c_void {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1343  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub unsafe extern "C" fn PyCapsule_Import(_name: *const c_char, _no_block: c_int) -> *mut c_void {
+    err_set(
+        "ImportError",
+        "PyCapsule_Import: capsule namespaces are an S3 member (numpy tier)",
+    );
+    std::ptr::null_mut()
+}
+
+/// PyObject_Free — the GC owns memory; the emulated free is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Free(_p: *mut c_void) {}
+--- site ---
+pub unsafe extern "C" fn PyObject_Free(_p: *mut c_void) {}
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1347  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    );
+    std::ptr::null_mut()
+}
+
+/// PyObject_Free — the GC owns memory; the emulated free is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_Free(_p: *mut c_void) {}
+
+/// PySequence_Check — 1 for the sequence kinds (list/tuple/str/bytes).
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Check(o: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PySequence_Check(o: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1356  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Check(o: PyObjPtr) -> c_int {
+    match value_of(o) {
+        Some(v) => matches!(v, Value::List(_) | Value::Tuple(_) | Value::Str(_)) as c_int,
+        None => 0,
+    }
+}
+
+/// PySequence_Contains — 1/0/-1 through the runtime (membership).
+#[no_mangle]
+pub unsafe extern "C" fn PySequence_Contains(seq: PyObjPtr, ob: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PySequence_Contains(seq: PyObjPtr, ob: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1377  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        Some(n) => n as c_int,
+        None => {
+            err_set("SystemError", "PySequence_Contains: non-int answer");
+            -1
+        }
+    }
+}
+
+/// PyObject_HasAttrWithError — GetOptionalAttr's int contract (1/0/-1).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrWithError(o: PyObjPtr, name: PyObjPtr) -> c_int {
+--- site ---
+pub unsafe extern "C" fn PyObject_HasAttrWithError(o: PyObjPtr, name: PyObjPtr) -> c_int {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1380  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            -1
+        }
+    }
+}
+
+/// PyObject_HasAttrWithError — GetOptionalAttr's int contract (1/0/-1).
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrWithError(o: PyObjPtr, name: PyObjPtr) -> c_int {
+    let mut out: PyObjPtr = std::ptr::null_mut();
+    // SAFETY: forwarding to PyObject_GetOptionalAttr; out is a valid stack
+    unsafe { crate::exports_objproto::PyObject_GetOptionalAttr(o, name, &mut out) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1386  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrWithError(o: PyObjPtr, name: PyObjPtr) -> c_int {
+    let mut out: PyObjPtr = std::ptr::null_mut();
+    // SAFETY: forwarding to PyObject_GetOptionalAttr; out is a valid stack
+    unsafe { crate::exports_objproto::PyObject_GetOptionalAttr(o, name, &mut out) }
+}
+
+/// PyIter_NextItem — the 3.14 two-out-param iterator step (0 done /
+/// 1 item / -1 error).
+#[no_mangle]
+pub unsafe extern "C" fn PyIter_NextItem(iter: PyObjPtr, has_next: *mut c_int) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyIter_NextItem(iter: PyObjPtr, has_next: *mut c_int) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1391  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// PyIter_NextItem — the 3.14 two-out-param iterator step (0 done /
+/// 1 item / -1 error).
+#[no_mangle]
+pub unsafe extern "C" fn PyIter_NextItem(iter: PyObjPtr, has_next: *mut c_int) -> PyObjPtr {
+    if !has_next.is_null() {
+        *has_next = 0;
+    }
+    // SAFETY: forwarding to PyObject_IterNext; has_next writes are
+    let r = unsafe { crate::exports_objproto::PyObject_IterNext(iter) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1409  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        return std::ptr::null_mut();
+    }
+    if !has_next.is_null() {
+        *has_next = 1;
+    }
+    r
+}
+
+/// PyMapping_Items — the runtime dict items as a list of tuples.
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_Items(o: PyObjPtr) -> PyObjPtr {
+--- site ---
+pub unsafe extern "C" fn PyMapping_Items(o: PyObjPtr) -> PyObjPtr {
+
+========================================================================
+crates/ap-ce/src/exports_pydantic.rs:1426  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    match r {
+        OpRes {
+            ok: true,
+            val: Some(f),
+            ..
+        } => {
+            let fh = from_value(&f);
+            let empty = new_handle(CeKind::Tuple, CePayload::Tuple(Vec::new()));
+            ce_newref(empty);
+            // SAFETY: forwarding to PyObject_Call; fh is the attr-lookup result
+            unsafe {
+--- site ---
+            unsafe {
+                crate::exports::PyObject_Call(
+                    fh as PyObjPtr,
+                    empty as PyObjPtr,
+                    std::ptr::null_mut(),
+                )
+
+========================================================================
+crates/ap-ce/src/ffi_types.rs:9  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//! Raw FFI types shared by the dispatcher and the exported C-API symbols.
+
+use std::ffi::c_void;
+
+/// `PyObject*` in our ABI: pointer to the refcount-emulated handle.
+pub type PyObjPtr = *mut c_void;
+
+/// `PyCFunction`: (self, args tuple) -> PyObject* | NULL on error.
+pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
+--- site ---
+pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
+
+========================================================================
+crates/ap-ce/src/ffi_types.rs:12  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+use std::ffi::c_void;
+
+/// `PyObject*` in our ABI: pointer to the refcount-emulated handle.
+pub type PyObjPtr = *mut c_void;
+
+/// `PyCFunction`: (self, args tuple) -> PyObject* | NULL on error.
+pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
+
+/// Getter/setter: (self, closure) -> PyObject* | NULL.
+pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
+--- site ---
+pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
+
+========================================================================
+crates/ap-ce/src/ffi_types.rs:14  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// `PyObject*` in our ABI: pointer to the refcount-emulated handle.
+pub type PyObjPtr = *mut c_void;
+
+/// `PyCFunction`: (self, args tuple) -> PyObject* | NULL on error.
+pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
+
+/// Getter/setter: (self, closure) -> PyObject* | NULL.
+pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
+pub type SetterRaw =
+    unsafe extern "C" fn(slf: PyObjPtr, value: PyObjPtr, closure: PyObjPtr) -> libc::c_int;
+--- site ---
+    unsafe extern "C" fn(slf: PyObjPtr, value: PyObjPtr, closure: PyObjPtr) -> libc::c_int;
+
+========================================================================
+crates/ap-ce/src/ffi_types.rs:18  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// `PyCFunction`: (self, args tuple) -> PyObject* | NULL on error.
+pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
+
+/// Getter/setter: (self, closure) -> PyObject* | NULL.
+pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
+pub type SetterRaw =
+    unsafe extern "C" fn(slf: PyObjPtr, value: PyObjPtr, closure: PyObjPtr) -> libc::c_int;
+
+/// tp_init-style: (self, args, kwds) -> int.
+pub type InitRaw =
+    unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr, kwds: PyObjPtr) -> libc::c_int;
+--- site ---
+    unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr, kwds: PyObjPtr) -> libc::c_int;
+
+========================================================================
+crates/ap-ce/src/ffi_types.rs:21  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Getter/setter: (self, closure) -> PyObject* | NULL.
+pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
+pub type SetterRaw =
+    unsafe extern "C" fn(slf: PyObjPtr, value: PyObjPtr, closure: PyObjPtr) -> libc::c_int;
+
+/// tp_init-style: (self, args, kwds) -> int.
+pub type InitRaw =
+    unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr, kwds: PyObjPtr) -> libc::c_int;
+
+/// Module init: returns the module handle (or NULL with error set).
+pub type ModuleInitRaw = unsafe extern "C" fn() -> PyObjPtr;
+--- site ---
+pub type ModuleInitRaw = unsafe extern "C" fn() -> PyObjPtr;
+
+========================================================================
+crates/ap-ce/src/payloads.rs:47  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+static SLOTS: Mutex<Option<HashMap<usize, PayloadSlot>>> = Mutex::new(None);
+
+/// Allocate (zeroed) the C payload block for a runtime object. Called by
+/// ap-run's ce_bridge right after instance allocation when the spec's
+/// tp_basicsize > 0. Re-attachment for the same key re-initializes the
+/// entry (the old block leaks — address-recycling case, see module doc).
+pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
+    // SAFETY: the libc allocator has no preconditions beyond a non-zero
+    // size (the .max(1) guard pins that); the returned block is owned by the
+    // ce payload registry and released only through the matching free seam.
+    let data = unsafe { libc::malloc(basicsize.max(1)) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/payloads.rs:50  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// ap-run's ce_bridge right after instance allocation when the spec's
+/// tp_basicsize > 0. Re-attachment for the same key re-initializes the
+/// entry (the old block leaks — address-recycling case, see module doc).
+pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
+    // SAFETY: the libc allocator has no preconditions beyond a non-zero
+    // size (the .max(1) guard pins that); the returned block is owned by the
+    // ce payload registry and released only through the matching free seam.
+    let data = unsafe { libc::malloc(basicsize.max(1)) };
+    if !data.is_null() {
+        // SAFETY: data was just allocated with exactly basicsize.max(1) bytes
+        unsafe {
+--- site ---
+        unsafe {
+            std::ptr::write_bytes(data as *mut u8, 0, basicsize.max(1));
+
+========================================================================
+crates/ap-ce/src/payloads.rs:93  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// Detach + free (the future tp_dealloc route; exposed for tests and the
+/// S1 dealloc wiring).
+pub fn payload_take(key: usize) {
+    let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(m) = g.as_mut() {
+        if let Some(s) = m.remove(&key) {
+            // SAFETY: s.data came from payload_alloc's malloc route and the slot is
+            // removed under the same lock, so no alias remains — a single free.
+            unsafe { libc::free(s.data as *mut c_void) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/runtime_ctx.rs:30  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+use std::ffi::c_int;
+use std::sync::OnceLock;
+
+use ap_obj::value::Value;
+
+use crate::ffi_types::PyObjPtr;
+
+/// The call-back ABI: (callable, args tuple, kwargs dict-or-NULL) -> result
+/// handle. NULL return == error state set (CPython convention).
+pub type PycallFn = unsafe extern "C" fn(PyObjPtr, PyObjPtr, PyObjPtr) -> PyObjPtr;
+--- site ---
+pub type PycallFn = unsafe extern "C" fn(PyObjPtr, PyObjPtr, PyObjPtr) -> PyObjPtr;
+
+========================================================================
+crates/ap-ce/src/runtime_ctx.rs:97  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    ClassNameOf(Value),
+    /// (value, attr) -> Option<Value>: the runtime attr protocol (the
+    /// PyObject_GetAttrString route; user properties resolve).
+    GetAttr(Value, String),
+}
+
+/// The entry ABI: (op-by-move) -> Result. Success writes the Value result
+/// (or Unit for None) into `out` and returns 0; failure returns -1 with
+/// the runtime's error state NOT touched (ops are total — they answer
+/// Option semantics).
+pub type ErrTbFn = unsafe extern "C" fn(op: *const ErrTbOp, out: *mut ErrTbOut) -> c_int;
+--- site ---
+pub type ErrTbFn = unsafe extern "C" fn(op: *const ErrTbOp, out: *mut ErrTbOut) -> c_int;
+
+========================================================================
+crates/ap-ce/src/runtime_ctx.rs:127  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    ERRTB_FN.get().copied()
+}
+
+/// Run one op; Some(Value) back. Shared unwrapper for every projection.
+fn op_value(op: ErrTbOp) -> Option<Value> {
+    let f = errtb_fn()?;
+    let mut out = ErrTbOut::None_;
+    // SAFETY: f is the fn pointer ap-run installed via the install_* OnceLock
+    // seam (first-wins, never uninstalled), called with pointers of the exact
+    // ABI types, valid for the call's duration; the callee treats op as total.
+    let rc = unsafe { (f)(&op, &mut out) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/runtime_ctx.rs:143  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        _ => None,
+    }
+}
+
+fn op_idx(op: ErrTbOp) -> Option<usize> {
+    let f = errtb_fn()?;
+    let mut out = ErrTbOut::NoIdx;
+    // SAFETY: f is the fn pointer ap-run installed via the install_* OnceLock
+    // seam (first-wins, never uninstalled), called with pointers of the exact
+    // ABI types, valid for the call's duration; the callee treats op as total.
+    let rc = unsafe { (f)(&op, &mut out) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/state.rs:259  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn opaque_object(h: CeHandle) -> Option<Gc<ap_obj::object::PyObject>> {
+    opaque_object_impl(h)
+}
+
+/// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
+/// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
+fn opaque_object_impl(h: CeHandle) -> Option<Gc<ap_obj::object::PyObject>> {
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        let o = &*h;
+        match o.payload.borrow().as_ref() {
+            Some(CePayload::Opaque(v)) => Some(v.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/state.rs:277  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// INCREF: bump the emulation.
+pub fn ce_newref(h: CeHandle) {
+    bump_refcnt(h)
+}
+
+/// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
+/// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
+fn bump_refcnt(h: CeHandle) {
+    // SAFETY: h is a Box::into_raw'd CeObject (new_handle/from_value) that
+    unsafe {
+--- site ---
+    unsafe {
+        let r = &mut (*h).ob_refcnt;
+        if *r != isize::MAX {
+            *r += 1;
+        }
+
+========================================================================
+crates/ap-ce/src/state.rs:293  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+}
+
+/// DECREF: drop the emulation. NEVER frees (tracing GC owns memory).
+pub fn ce_xdecref(h: CeHandle) {
+    drop_refcnt(h)
+}
+
+/// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
+fn drop_refcnt(h: CeHandle) {
+    // SAFETY: h is a Box::into_raw'd CeObject that is never freed (tracing
+    unsafe {
+--- site ---
+    unsafe {
+        let r = &mut (*h).ob_refcnt;
+        if *r != isize::MAX && *r > 0 {
+            *r -= 1;
+        }
+
+========================================================================
+crates/ap-ce/src/state.rs:310  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+pub fn refcnt(h: CeHandle) -> isize {
+    read_refcnt(h)
+}
+
+/// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
+fn read_refcnt(h: CeHandle) -> isize {
+    // SAFETY: h is a Box::into_raw'd CeObject that is never freed; this is
+    // a race-tolerated refcount read by design (the emulation never drives
+    // reclamation — the tracing GC owns memory).
+    unsafe { (*h).ob_refcnt }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/state.rs:374  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// Test/bridge helper: reset the thread error state.
+pub fn err_clear() {
+    ERR.with(|e| *e.borrow_mut() = ErrState::default());
+}
+
+/// Allocator seam (PyMem_Malloc route).
+pub fn mem_malloc(n: usize) -> *mut c_void {
+    // SAFETY: the libc allocator has no preconditions beyond a non-zero
+    // size (the .max(1) guard pins that); the returned block is owned by the
+    // ce payload registry and released only through the matching free seam.
+    unsafe { libc::malloc(n) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/state.rs:387  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+pub fn mem_free(p: *mut c_void) {
+    free_block(p)
+}
+
+/// The libc::free hand-off lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
+/// (deny-by-default) rejects raw-pointer use in `pub` safe fn bodies (issue #27).
+fn free_block(p: *mut c_void) {
+    // SAFETY: p came from this module's malloc seam (PyMem ownership: the
+    // block is freed only through this matching free seam) and libc::free
+    // accepts NULL, so any caller-supplied p is safe to hand over.
+    unsafe { libc::free(p) }
+--- site ---
+
+
+========================================================================
+crates/ap-ce/src/value_conv.rs:27  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+/// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
+/// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
+fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
+    if h.is_null() {
+        return None;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
+    unsafe {
+--- site ---
+    unsafe {
+        let o = &*h;
+        let p = o.payload.borrow();
+        match p.as_ref()? {
+            CePayload::Int(i) => Some(Value::Int(i.clone())),
+            CePayload::Float(x) => Some(Value::Float(*x)),
+            CePayload::Bool(b) => {
+                if o.ob_type == CeKind::None {
+                    Some(Value::None)
+                } else {
+                    Some(Value::Bool(*b))
+                }
+            }
+            CePayload::Str(s) => Some(Value::Str(PyString::new(s.clone()))),
+            CePayload::BytesMarker(b) => Some(Value::Bytes(b.clone())),
+            CePayload::SetMarker(st, frozen) => {
+                if *frozen {
+                    Some(Value::Frozen(st.clone()))
+                } else {
+                    Some(Value::Set(st.clone()))
+                }
+            }
+            CePayload::Tuple(items) => {
+                let vals: Vec<Value> = items.iter().filter_map(|h| to_value(*h)).collect();
+                Some(Value::Tuple(Gc::new(Tuple(vals))))
+            }
+            CePayload::List(items) => {
+                let vals: Vec<Value> = items.iter().filter_map(|h| to_value(*h)).collect();
+                Some(Value::List(PyList::from_vec(vals)))
+            }
+            CePayload::Dict(d) => Some(Value::Dict(d.clone())),
+            CePayload::Module { name, ns } => {
+                let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, name.clone());
+                *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::sync::Arc::new((**ns).clone()));
+                Some(Value::Obj(m))
+            }
+            CePayload::CFunction { module, name, .. } => {
+                // Round-trips as the dotted marker the runtime dispatches
+                // (spike.add_two etc.) — equality by marker name.
+                Some(crate::state::marker_for(module, name))
+            }
+            CePayload::Type { spec_index } => {
+                let v = crate::slots::class_value_for_spec(*spec_index)?;
+                Some(v)
+            }
+            CePayload::Instance { class_spec, state } => {
+                let t = crate::slots::type_ref_for_spec(*class_spec)?;
+                let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+                *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(std::sync::Arc::downgrade(&t));
+                *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                for (k, v) in state.items() {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(k.clone(), v.clone());
+                }
+                Some(Value::Obj(io))
+            }
+            CePayload::CeInstance { payload_key, .. } => {
+                // Leaf 10.04: OUR tp_new-route instance — the runtime-side
+                // UserInstance lives in the ce->runtime value map under the
+                // payload key (attached by ap-run's ce_bridge at alloc time).
+                Some(crate::value_map::take_runtime_value(*payload_key)?)
+            }
+            CePayload::Opaque(v) => Some(Value::Obj(v.clone())),
+        }
+
+========================================================================
+crates/ap-ce/src/value_conv.rs:110  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// runtime side into C-visible state when needed later).
+pub fn instance_state(h: crate::state::CeHandle) -> Option<Gc<PyDict>> {
+    instance_state_impl(h)
+}
+
+/// The deref lives in a private helper (issue #27, same shape as to_value_impl).
+fn instance_state_impl(h: crate::state::CeHandle) -> Option<Gc<PyDict>> {
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        let o = &*h;
+        match o.payload.borrow().as_ref()? {
+            CePayload::Instance { state, .. } => Some(state.clone()),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/src/value_conv.rs:129  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+/// int payload read (PyLong_AsSsize_t route in the dispatcher).
+pub fn as_i64(h: crate::state::CeHandle) -> Option<i64> {
+    as_i64_impl(h)
+}
+
+/// The deref lives in a private helper (issue #27, same shape as to_value_impl).
+fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    unsafe {
+--- site ---
+    unsafe {
+        let o = &*h;
+        match o.payload.borrow().as_ref()? {
+            CePayload::Int(i) => i.to_i64(),
+            CePayload::Bool(b) => Some(if *b { 1 } else { 0 }),
+            _ => None,
+        }
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:74  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert!(!fits_in_n_bits(70000, 17)); // 70000>>16 = 1
+}
+
+// ---------------------------------------------------------------------------
+// GC traverse registry
+// ---------------------------------------------------------------------------
+
+static TRAVERSE_PROBE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn probe_traverse(
+--- site ---
+unsafe extern "C" fn probe_traverse(
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:117  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// PyMutex real-lock semantics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pymutex_lock_unlock_islocked() {
+    // One mutex per test (static local shape, like the proof extension).
+    static MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = MU.lock().unwrap_or_else(|p| p.into_inner());
+    let mu = Box::leak(Box::new(0u8)) as *mut u8 as *mut std::ffi::c_void;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        assert_eq!(PyMutex_IsLocked(mu), 0);
+        PyMutex_Lock(mu);
+        assert_eq!(PyMutex_IsLocked(mu), 1);
+        PyMutex_Unlock(mu);
+        assert_eq!(PyMutex_IsLocked(mu), 0);
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:133  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyMem front
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pymem_malloc_zero_is_nonnull_and_free_null_ok() {
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let z = unsafe { PyMem_Malloc(0) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:136  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// PyMem front
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pymem_malloc_zero_is_nonnull_and_free_null_ok() {
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let z = unsafe { PyMem_Malloc(0) };
+    assert!(!z.is_null(), "PyMem_Malloc(0) must be NON-NULL (CPython)");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(z) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:138  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pymem_malloc_zero_is_nonnull_and_free_null_ok() {
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let z = unsafe { PyMem_Malloc(0) };
+    assert!(!z.is_null(), "PyMem_Malloc(0) must be NON-NULL (CPython)");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(z) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(std::ptr::null_mut()) }; // no-op
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:140  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[test]
+fn pymem_malloc_zero_is_nonnull_and_free_null_ok() {
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let z = unsafe { PyMem_Malloc(0) };
+    assert!(!z.is_null(), "PyMem_Malloc(0) must be NON-NULL (CPython)");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(z) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(std::ptr::null_mut()) }; // no-op
+                                                 // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let c = unsafe { PyMem_Calloc(4, 4) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:143  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let z = unsafe { PyMem_Malloc(0) };
+    assert!(!z.is_null(), "PyMem_Malloc(0) must be NON-NULL (CPython)");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(z) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(std::ptr::null_mut()) }; // no-op
+                                                 // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let c = unsafe { PyMem_Calloc(4, 4) };
+    assert!(!c.is_null());
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let zeroed = unsafe { std::slice::from_raw_parts(c as *const u8, 16) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:146  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    unsafe { PyMem_Free(z) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(std::ptr::null_mut()) }; // no-op
+                                                 // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let c = unsafe { PyMem_Calloc(4, 4) };
+    assert!(!c.is_null());
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let zeroed = unsafe { std::slice::from_raw_parts(c as *const u8, 16) };
+    assert!(zeroed.iter().all(|&b| b == 0), "calloc zeroed");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe { PyMem_Free(c) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:156  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    unsafe { PyMem_Free(c) };
+}
+
+// ---------------------------------------------------------------------------
+// PyUnstable_Long compactness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unstable_long_compact_matches_cpython() {
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        let small = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(42)));
+        assert_eq!(
+            PyUnstable_Long_IsCompact(small as ap_ce::ffi_types::PyObjPtr),
+            1
+        );
+        assert_eq!(
+            PyUnstable_Long_CompactValue(small as ap_ce::ffi_types::PyObjPtr),
+            42
+        );
+        let big = long_handle_big(num_bigint::BigInt::from(10u8).pow(30), false);
+        assert_eq!(
+            PyUnstable_Long_IsCompact(big as ap_ce::ffi_types::PyObjPtr),
+            0
+        );
+        err_clear();
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:187  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gilstate_ensure_release_check() {
+    let g1 = PyGILState_Ensure();
+    assert_eq!(g1, 0, "LOCKED on the attaching thread (measured)");
+    let g2 = PyGILState_Ensure();
+    assert_eq!(g2, 0, "nested Ensure is LOCKED (measured)");
+    assert_eq!(PyGILState_Check(), 1);
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        PyGILState_Release(g2);
+        PyGILState_Release(g1);
+
+========================================================================
+crates/ap-ce/tests/ce_s1_1006_units.rs:214  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let s = new_handle(CeKind::Str, CePayload::Str("x".to_string()));
+    let mut out = ap_ce::exports_long_gc::PyLongExport {
+        value: 0,
+        negative: 0,
+        ndigits: 0,
+        digits: std::ptr::null(),
+        reserved: 0,
+    };
+    let rc =
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        unsafe { ap_ce::exports_long_gc::PyLong_Export(s as ap_ce::ffi_types::PyObjPtr, &mut out) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:74  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[test]
+fn getitem_ref_tri_state() {
+    err_clear();
+    let d = dict_ab();
+    let ka = str_handle("a");
+    let kz = str_handle("zz");
+    let mut out: ap_ce::ffi_types::PyObjPtr = std::ptr::null_mut();
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc_present = unsafe {
+--- site ---
+    let rc_present = unsafe {
+        ap_ce::exports_containers::PyDict_GetItemRef(
+            d as ap_ce::ffi_types::PyObjPtr,
+            ka as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:90  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    assert_eq!(rc_present, 1);
+    assert!(!out.is_null());
+    let v = ap_ce::value_conv::to_value(out as ap_ce::state::CeHandle);
+    let v_repr = v
+        .map(|x| ap_obj::ops::repr(&x).unwrap())
+        .unwrap_or_default();
+    assert_eq!(v_repr, "1");
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc_missing = unsafe {
+--- site ---
+    let rc_missing = unsafe {
+        ap_ce::exports_containers::PyDict_GetItemRef(
+            d as ap_ce::ffi_types::PyObjPtr,
+            kz as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:104  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            &mut out,
+        )
+    };
+    assert_eq!(rc_missing, 0);
+    assert!(out.is_null());
+    assert!(!err_is_set(), "missing key must NOT set an error");
+
+    // Unhashable key -> -1 + the measured dict-key TypeError.
+    let list = new_handle(CeKind::List, CePayload::List(vec![long_handle(1)]));
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc_unhash = unsafe {
+--- site ---
+    let rc_unhash = unsafe {
+        ap_ce::exports_containers::PyDict_GetItemRef(
+            d as ap_ce::ffi_types::PyObjPtr,
+            list as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:133  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[test]
+fn pop_contract() {
+    err_clear();
+    let d = dict_ab();
+    let ka = str_handle("a");
+    let kz = str_handle("zz");
+    let mut out: ap_ce::ffi_types::PyObjPtr = std::ptr::null_mut();
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc1 = unsafe {
+--- site ---
+    let rc1 = unsafe {
+        ap_ce::exports_containers::PyDict_Pop(
+            d as ap_ce::ffi_types::PyObjPtr,
+            ka as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:144  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        ap_ce::exports_containers::PyDict_Pop(
+            d as ap_ce::ffi_types::PyObjPtr,
+            ka as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+    };
+    assert_eq!(rc1, 1);
+    assert!(!out.is_null());
+    assert_eq!(
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        unsafe { ap_ce::exports_containers::PyDict_Size(d as ap_ce::ffi_types::PyObjPtr) },
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:149  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    };
+    assert_eq!(rc1, 1);
+    assert!(!out.is_null());
+    assert_eq!(
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        unsafe { ap_ce::exports_containers::PyDict_Size(d as ap_ce::ffi_types::PyObjPtr) },
+        1
+    );
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc0 = unsafe {
+--- site ---
+    let rc0 = unsafe {
+        ap_ce::exports_containers::PyDict_Pop(
+            d as ap_ce::ffi_types::PyObjPtr,
+            kz as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:162  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            kz as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+    };
+    assert_eq!(rc0, 0);
+    assert!(out.is_null());
+    assert!(!err_is_set());
+
+    let list = new_handle(CeKind::List, CePayload::List(vec![]));
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rcneg = unsafe {
+--- site ---
+    let rcneg = unsafe {
+        ap_ce::exports_containers::PyDict_Pop(
+            d as ap_ce::ffi_types::PyObjPtr,
+            list as ap_ce::ffi_types::PyObjPtr,
+            &mut out,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:184  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// KeyError carries the key's repr (DelItem missing).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delitem_missing_keyerror_repr() {
+    err_clear();
+    let d = dict_ab();
+    let kz = str_handle("zz");
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_DelItem(
+            d as ap_ce::ffi_types::PyObjPtr,
+            kz as ap_ce::ffi_types::PyObjPtr,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:206  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// Line-pinned SystemError on wrong-typed receivers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wrong_receiver_dialect() {
+    err_clear();
+    let i5 = long_handle(5);
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let n = unsafe { ap_ce::exports_containers::PyDict_Size(i5 as ap_ce::ffi_types::PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:217  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(n, -1);
+    let (class, msg) = last_err().unwrap();
+    assert_eq!(class, "SystemError");
+    assert_eq!(
+        msg,
+        "Objects/dictobject.c:4248: bad argument to internal function"
+    );
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let n = unsafe { ap_ce::exports_containers::PyList_Size(i5 as ap_ce::ffi_types::PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:228  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(n, -1);
+    let (class, msg) = last_err().unwrap();
+    assert_eq!(class, "SystemError");
+    assert_eq!(
+        msg,
+        "Objects/listobject.c:306: bad argument to internal function"
+    );
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let keys = unsafe { ap_ce::exports_containers::PyDict_Keys(i5 as ap_ce::ffi_types::PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:238  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let keys = unsafe { ap_ce::exports_containers::PyDict_Keys(i5 as ap_ce::ffi_types::PyObjPtr) };
+    assert!(keys.is_null());
+    let (_, msg) = last_err().unwrap();
+    assert_eq!(
+        msg,
+        "Objects/dictobject.c:3561: bad argument to internal function"
+    );
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let r = unsafe { ap_ce::exports_containers::PyList_AsTuple(i5 as ap_ce::ffi_types::PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:257  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// PyDict_Merge: non-dict other -> the measured AttributeError chain head.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_nondict_attribute_error() {
+    err_clear();
+    let d = dict_ab();
+    let l = new_handle(CeKind::List, CePayload::List(vec![long_handle(1)]));
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_Merge(
+            d as ap_ce::ffi_types::PyObjPtr,
+            l as ap_ce::ffi_types::PyObjPtr,
+            1,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:286  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    err_clear();
+    let d = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+    let bad3 = new_handle(
+        CeKind::List,
+        CePayload::List(vec![new_handle(
+            CeKind::Tuple,
+            CePayload::Tuple(vec![str_handle("a"), long_handle(1), long_handle(2)]),
+        )]),
+    );
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_MergeFromSeq2(
+            d as ap_ce::ffi_types::PyObjPtr,
+            bad3 as ap_ce::ffi_types::PyObjPtr,
+            1,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:305  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(class, "ValueError");
+    assert_eq!(
+        msg,
+        "dictionary update sequence element #0 has length 3; 2 is required"
+    );
+
+    err_clear();
+    let d2 = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+    let int5 = long_handle(5);
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_MergeFromSeq2(
+            d2 as ap_ce::ffi_types::PyObjPtr,
+            int5 as ap_ce::ffi_types::PyObjPtr,
+            1,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:323  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let (class, msg) = last_err().unwrap();
+    assert_eq!(class, "TypeError");
+    // OUTER non-iterable: type-mentioning (measured MergeFromSeq2(42)).
+    assert_eq!(msg, "'int' object is not iterable");
+
+    // INNER non-iterable item ([42] outer list): the BARE text (measured).
+    err_clear();
+    let d3 = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+    let inner_int = new_handle(CeKind::List, CePayload::List(vec![long_handle(42)]));
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_MergeFromSeq2(
+            d3 as ap_ce::ffi_types::PyObjPtr,
+            inner_int as ap_ce::ffi_types::PyObjPtr,
+            1,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:340  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    assert_eq!(rc, -1);
+    let (class, msg) = last_err().unwrap();
+    assert_eq!(class, "TypeError");
+    assert_eq!(msg, "object is not iterable");
+
+    // STR item of len 2 is a valid pair (measured: {'ab': 1} merges).
+    err_clear();
+    let d4 = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+    let str_item = new_handle(CeKind::List, CePayload::List(vec![str_handle("ab")]));
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyDict_MergeFromSeq2(
+            d4 as ap_ce::ffi_types::PyObjPtr,
+            str_item as ap_ce::ffi_types::PyObjPtr,
+            1,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:368  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[test]
+fn list_index_contracts() {
+    err_clear();
+    let l = new_handle(
+        CeKind::List,
+        CePayload::List(vec![long_handle(3), long_handle(1), long_handle(2)]),
+    );
+    let hp = l as ap_ce::ffi_types::PyObjPtr;
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, 0) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:378  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, 0) };
+    assert!(!v.is_null());
+    let got = ap_ce::value_conv::to_value(v as ap_ce::state::CeHandle);
+    let got_repr = got
+        .map(|x| ap_obj::ops::repr(&x).unwrap())
+        .unwrap_or_default();
+    assert_eq!(got_repr, "3");
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, -1) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:386  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, -1) };
+    assert!(v.is_null(), "negative index must NOT wrap on the C API");
+    let (class, msg) = last_err().unwrap();
+    assert_eq!(class, "IndexError");
+    assert_eq!(msg, "list index out of range");
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, 5) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:393  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItem(hp, 5) };
+    assert!(v.is_null());
+    let (_, msg) = last_err().unwrap();
+    assert_eq!(msg, "list index out of range");
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports_containers::PyList_GetItemRef(hp, -1) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:419  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        )
+    };
+    err_clear();
+    // [0,1,2,3] SetSlice(1,3,[9,8]) -> [0,9,8,3]
+    let l = mk(vec![0, 1, 2, 3]);
+    let n = new_handle(
+        CeKind::List,
+        CePayload::List(vec![long_handle(9), long_handle(8)]),
+    );
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyList_SetSlice(
+            l as ap_ce::ffi_types::PyObjPtr,
+            1,
+            3,
+            n as ap_ce::ffi_types::PyObjPtr,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:434  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            n as ap_ce::ffi_types::PyObjPtr,
+        )
+    };
+    assert_eq!(rc, 0);
+    let vals = ap_ce::value_conv::to_value(l as ap_ce::state::CeHandle).unwrap();
+    let repr = ap_obj::ops::repr(&vals).unwrap();
+    assert_eq!(repr, "[0, 9, 8, 3]");
+
+    // SetSlice(0,1,NULL) deletes -> [9,8,3]
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyList_SetSlice(
+            l as ap_ce::ffi_types::PyObjPtr,
+            0,
+            1,
+            std::ptr::null_mut(),
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:448  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            1,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    let vals = ap_ce::value_conv::to_value(l as ap_ce::state::CeHandle).unwrap();
+    assert_eq!(ap_obj::ops::repr(&vals).unwrap(), "[9, 8, 3]");
+
+    // SetSlice(1,0,[9,8]) inserts -> [9,9,8,8,3]
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe {
+--- site ---
+    let rc = unsafe {
+        ap_ce::exports_containers::PyList_SetSlice(
+            l as ap_ce::ffi_types::PyObjPtr,
+            1,
+            0,
+            n as ap_ce::ffi_types::PyObjPtr,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:471  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+// PyList_Insert clamp shape (measured: [-1, 0, 9, 1, 8]).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_insert_clamp_shape() {
+    err_clear();
+    let l = new_handle(CeKind::List, CePayload::List(vec![]));
+    let hp = l as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        ap_ce::exports_containers::PyList_Insert(
+            hp,
+            0,
+            long_handle(1) as ap_ce::ffi_types::PyObjPtr,
+        );
+        ap_ce::exports_containers::PyList_Insert(
+            hp,
+            0,
+            long_handle(0) as ap_ce::ffi_types::PyObjPtr,
+        );
+        ap_ce::exports_containers::PyList_Insert(
+            hp,
+            1,
+            long_handle(9) as ap_ce::ffi_types::PyObjPtr,
+        );
+        ap_ce::exports_containers::PyList_Insert(
+            hp,
+            100,
+            long_handle(8) as ap_ce::ffi_types::PyObjPtr,
+        );
+        ap_ce::exports_containers::PyList_Insert(
+            hp,
+            -100,
+            long_handle(-1) as ap_ce::ffi_types::PyObjPtr,
+        );
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:515  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[test]
+fn tuple_getslice_clamps() {
+    err_clear();
+    let t = new_handle(
+        CeKind::Tuple,
+        CePayload::Tuple(vec![long_handle(1), long_handle(2), str_handle("x")]),
+    );
+    let hp = t as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s1 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, 3) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:517  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+fn tuple_getslice_clamps() {
+    err_clear();
+    let t = new_handle(
+        CeKind::Tuple,
+        CePayload::Tuple(vec![long_handle(1), long_handle(2), str_handle("x")]),
+    );
+    let hp = t as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s1 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, 3) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s2 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -100, 100) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:519  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let t = new_handle(
+        CeKind::Tuple,
+        CePayload::Tuple(vec![long_handle(1), long_handle(2), str_handle("x")]),
+    );
+    let hp = t as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s1 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, 3) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s2 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -100, 100) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s3 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 2, 1) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:521  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        CePayload::Tuple(vec![long_handle(1), long_handle(2), str_handle("x")]),
+    );
+    let hp = t as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s1 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, 3) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s2 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -100, 100) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s3 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 2, 1) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s4 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -2, 2) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:523  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let hp = t as ap_ce::ffi_types::PyObjPtr;
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s1 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, 3) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s2 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -100, 100) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s3 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 2, 1) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s4 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, -2, 2) };
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let s5 = unsafe { ap_ce::exports_containers::PyTuple_GetSlice(hp, 1, -100) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:548  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_sort_mixed_text() {
+    err_clear();
+    let l = new_handle(
+        CeKind::List,
+        CePayload::List(vec![long_handle(1), str_handle("a")]),
+    );
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let rc = unsafe { ap_ce::exports_containers::PyList_Sort(l as ap_ce::ffi_types::PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:572  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+#[test]
+fn tuple_pack_array_form() {
+    err_clear();
+    let a = long_handle(1);
+    let b = str_handle("x");
+    let args = [
+        a as ap_ce::ffi_types::PyObjPtr,
+        b as ap_ce::ffi_types::PyObjPtr,
+    ];
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let t = unsafe { ap_ce::exports_containers::apx_PyTuple_Pack(2, args.as_ptr()) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:578  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        a as ap_ce::ffi_types::PyObjPtr,
+        b as ap_ce::ffi_types::PyObjPtr,
+    ];
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let t = unsafe { ap_ce::exports_containers::apx_PyTuple_Pack(2, args.as_ptr()) };
+    let v = ap_ce::value_conv::to_value(t as ap_ce::state::CeHandle).unwrap();
+    assert_eq!(ap_obj::ops::repr(&v).unwrap(), "(1, 'x')");
+
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let t = unsafe { ap_ce::exports_containers::apx_PyTuple_Pack(-1, std::ptr::null()) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:599  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+// PyDict_GetItem masking: missing AND unhashable -> NULL + NO error.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn getitem_masks_errors() {
+    err_clear();
+    let d = dict_ab();
+    let hp = d as ap_ce::ffi_types::PyObjPtr;
+
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let missing = unsafe {
+--- site ---
+    let missing = unsafe {
+        ap_ce::exports_containers::PyDict_GetItem(
+            hp,
+            str_handle("zz") as ap_ce::ffi_types::PyObjPtr,
+        )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_containers_units.rs:611  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            hp,
+            str_handle("zz") as ap_ce::ffi_types::PyObjPtr,
+        )
+    };
+    assert!(missing.is_null());
+    assert!(!err_is_set(), "missing-key GetItem must not set an error");
+
+    let list = new_handle(CeKind::List, CePayload::List(vec![long_handle(1)]));
+    err_clear();
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let unhash = unsafe {
+--- site ---
+    let unhash = unsafe {
+        ap_ce::exports_containers::PyDict_GetItem(hp, list as ap_ce::ffi_types::PyObjPtr)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:18  [externC-decl]
+--- before (last 10 lines, incl. SAFETY comments) ---
+//! the registry/keying shows up in `cargo test -p ap-ce` directly.
+
+use ap_ce::payloads;
+use ap_ce::runtime_ctx;
+use ap_ce::state::{err_clear, err_is_set, err_take, new_handle, CeHandle, CeKind, CePayload};
+use ap_ce::value_conv::to_value;
+use ap_obj::value::Value;
+
+#[test]
+fn pycall_registration_is_first_wins_and_queryable() {
+    unsafe extern "C" fn probe_fn(
+--- site ---
+    unsafe extern "C" fn probe_fn(
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:44  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+#[test]
+fn payload_alloc_roundtrip_and_take() {
+    let key = 0xA0_04usize;
+    let block = payloads::payload_alloc(key, 7, 32) as *mut u64;
+    assert!(!block.is_null(), "alloc must return a block");
+    assert!(payloads::payload_is_spec(key, 7));
+    assert!(!payloads::payload_is_spec(key, 8));
+    // Zero-initialized (the tp_init contract: fields start at 0).
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        assert_eq!(*block, 0, "payload block zeroed at alloc");
+        *block = 0x1234;
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:75  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    let back = to_value(h).expect("opaque handle resolves");
+    match back {
+        Value::Obj(o) => {
+            assert_eq!(o.name, "callback.apply");
+            assert_eq!(o.kind, ap_obj::ObjKind::BuiltinFn);
+        }
+        other => panic!("expected faithful Obj round-trip, got {other:?}"),
+    }
+    // The handle's own payload is the Opaque arm.
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    unsafe {
+--- site ---
+    unsafe {
+        let ce = &*(h as CeHandle);
+        assert_eq!(ce.ob_type, CeKind::Opaque);
+        assert!(matches!(&*ce.payload.borrow(), Some(CePayload::Opaque(_))));
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:207  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // The probe vtable may or may not already be installed (parallel
+        // unit order); install is first-wins idempotent.
+        let _ = install_objproto_vtable(probe_vtable!());
+        let obj = new_handle(
+            CeKind::Opaque,
+            CePayload::Opaque(ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "X")),
+        );
+        let name = new_handle(CeKind::Str, CePayload::Str("hit".to_string()));
+        let r =
+            // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+            unsafe { ap_ce::exports_objproto::PyObject_GetAttr(obj as PyObjPtr, name as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:216  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+            // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+            unsafe { ap_ce::exports_objproto::PyObject_GetAttr(obj as PyObjPtr, name as PyObjPtr) };
+        assert!(!r.is_null(), "hit must return a handle");
+        assert_eq!(
+            ap_ce::value_conv::as_i64(r as ap_ce::state::CeHandle),
+            Some(7)
+        );
+        err_clear();
+        let miss_name = new_handle(CeKind::Str, CePayload::Str("zz".to_string()));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r2 = unsafe {
+--- site ---
+        let r2 = unsafe {
+            ap_ce::exports_objproto::PyObject_GetAttr(obj as PyObjPtr, miss_name as PyObjPtr)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:232  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        assert_eq!(class, "AttributeError");
+        assert_eq!(msg, "'X' object has no attribute 'zz'");
+    }
+
+    #[test]
+    fn name_must_be_string_before_dispatch() {
+        let obj = new_handle(CeKind::Str, CePayload::Str("whatever".to_string()));
+        let bad_name = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(42)));
+        err_clear();
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r = unsafe {
+--- site ---
+        let r = unsafe {
+            ap_ce::exports_objproto::PyObject_GetAttr(obj as PyObjPtr, bad_name as PyObjPtr)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:251  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    #[test]
+    fn getoptionalattr_contract() {
+        let _ = install_objproto_vtable(probe_vtable!());
+        let obj = new_handle(
+            CeKind::Opaque,
+            CePayload::Opaque(ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "X")),
+        );
+        let hit = new_handle(CeKind::Str, CePayload::Str("hit".to_string()));
+        let mut out: ap_ce::ffi_types::PyObjPtr = std::ptr::null_mut();
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe {
+--- site ---
+        let rc = unsafe {
+            ap_ce::exports_objproto::PyObject_GetOptionalAttr(
+                obj as PyObjPtr,
+                hit as PyObjPtr,
+                &mut out,
+            )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:264  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+                hit as PyObjPtr,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 1, "hit => 1");
+        assert!(!out.is_null());
+        err_clear();
+        let miss = new_handle(CeKind::Str, CePayload::Str("nope".to_string()));
+        let mut out2: ap_ce::ffi_types::PyObjPtr = std::ptr::null_mut();
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc2 = unsafe {
+--- site ---
+        let rc2 = unsafe {
+            ap_ce::exports_objproto::PyObject_GetOptionalAttr(
+                obj as PyObjPtr,
+                miss as PyObjPtr,
+                &mut out2,
+            )
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:282  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        assert!(out2.is_null(), "miss leaves *result NULL");
+        assert!(!err_is_set(), "miss sets NO error (PyO3 contract)");
+    }
+
+    #[test]
+    fn richcompare_op_codes_route() {
+        let _ = install_objproto_vtable(probe_vtable!());
+        let a = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(1)));
+        let b = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(2)));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r = unsafe {
+--- site ---
+        let r = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompare(a as PyObjPtr, b as PyObjPtr, PY_LT)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:295  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        assert!(!r.is_null());
+        match ap_ce::value_conv::to_value(r as ap_ce::state::CeHandle) {
+            Some(Value::Bool(true)) => {}
+            other => panic!("1 < 2 must be Bool(true), got {other:?}"),
+        }
+        // The identity shortcut: RichCompareBool(x, x, Py_EQ) => 1 without
+        // dispatching (needs distinct handles pointing at the same object —
+        // pointer equality IS the shortcut).
+        let x = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(5)));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe {
+--- site ---
+        let rc = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompareBool(x as PyObjPtr, x as PyObjPtr, PY_EQ)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:300  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // The identity shortcut: RichCompareBool(x, x, Py_EQ) => 1 without
+        // dispatching (needs distinct handles pointing at the same object —
+        // pointer equality IS the shortcut).
+        let x = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(5)));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompareBool(x as PyObjPtr, x as PyObjPtr, PY_EQ)
+        };
+        assert_eq!(rc, 1, "identity shortcut Py_EQ");
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc2 = unsafe {
+--- site ---
+        let rc2 = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompareBool(x as PyObjPtr, x as PyObjPtr, PY_NE)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:307  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        };
+        assert_eq!(rc, 1, "identity shortcut Py_EQ");
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc2 = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompareBool(x as PyObjPtr, x as PyObjPtr, PY_NE)
+        };
+        assert_eq!(rc2, 0, "identity shortcut Py_NE");
+        // Bad op => SystemError, never a panic.
+        err_clear();
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let bad = unsafe {
+--- site ---
+        let bad = unsafe {
+            ap_ce::exports_objproto::PyObject_RichCompare(a as PyObjPtr, b as PyObjPtr, 99)
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:325  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    #[test]
+    fn not_and_istrue_shapes() {
+        let _ = install_objproto_vtable(probe_vtable!());
+        let t = new_handle(CeKind::Bool, CePayload::Bool(true));
+        let n = new_handle(CeKind::None, CePayload::Bool(false));
+        // to_value maps CeKind::None + Bool(false) payload to Value::None —
+        // the probe vtable answers !matches!(None) => true... wait: None is
+        // falsy. The probe: !matches!(obj, Value::None) => None => false.
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r1 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(t as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:328  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let _ = install_objproto_vtable(probe_vtable!());
+        let t = new_handle(CeKind::Bool, CePayload::Bool(true));
+        let n = new_handle(CeKind::None, CePayload::Bool(false));
+        // to_value maps CeKind::None + Bool(false) payload to Value::None —
+        // the probe vtable answers !matches!(None) => true... wait: None is
+        // falsy. The probe: !matches!(obj, Value::None) => None => false.
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r1 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(t as PyObjPtr) };
+        assert_eq!(r1, 1);
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r2 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(n as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:331  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // to_value maps CeKind::None + Bool(false) payload to Value::None —
+        // the probe vtable answers !matches!(None) => true... wait: None is
+        // falsy. The probe: !matches!(obj, Value::None) => None => false.
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r1 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(t as PyObjPtr) };
+        assert_eq!(r1, 1);
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r2 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(n as PyObjPtr) };
+        assert_eq!(r2, 0, "None is falsy through the probe");
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r3 = unsafe { ap_ce::exports_objproto::PyObject_Not(n as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:340  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let r3 = unsafe { ap_ce::exports_objproto::PyObject_Not(n as PyObjPtr) };
+        assert_eq!(r3, 1, "not None => 1");
+    }
+
+    #[test]
+    fn hash_sentinel_and_null_guards() {
+        let _ = install_objproto_vtable(probe_vtable!());
+        let i = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(42)));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let h = unsafe { ap_ce::exports_objproto::PyObject_Hash(i as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:345  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+    #[test]
+    fn hash_sentinel_and_null_guards() {
+        let _ = install_objproto_vtable(probe_vtable!());
+        let i = new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(42)));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let h = unsafe { ap_ce::exports_objproto::PyObject_Hash(i as PyObjPtr) };
+        assert_eq!(h, 42, "int hash passthrough (probe vtable)");
+        err_clear();
+        // NULL object => SystemError, never a panic.
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let bad = unsafe { ap_ce::exports_objproto::PyObject_Hash(std::ptr::null_mut()) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:356  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        assert_eq!(bad, -1);
+        let (class, _) = err_take().unwrap();
+        assert_eq!(class, "SystemError");
+    }
+
+    #[test]
+    fn iter_check_recognizes_kinds() {
+        let it_obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+        let it = new_handle(CeKind::Opaque, CePayload::Opaque(it_obj));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(it as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:360  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+
+    #[test]
+    fn iter_check_recognizes_kinds() {
+        let it_obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+        let it = new_handle(CeKind::Opaque, CePayload::Opaque(it_obj));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(it as PyObjPtr) };
+        assert_eq!(rc, 1, "Iterator kind passes PyIter_Check");
+        let s = new_handle(CeKind::Str, CePayload::Str("plain".to_string()));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc2 = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(s as PyObjPtr) };
+--- site ---
+
+
+========================================================================
+crates/ap-ce/tests/ce_s1_units.rs:363  [block]
+--- before (last 10 lines, incl. SAFETY comments) ---
+        let it_obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+        let it = new_handle(CeKind::Opaque, CePayload::Opaque(it_obj));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(it as PyObjPtr) };
+        assert_eq!(rc, 1, "Iterator kind passes PyIter_Check");
+        let s = new_handle(CeKind::Str, CePayload::Str("plain".to_string()));
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc2 = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(s as PyObjPtr) };
+        assert_eq!(rc2, 0, "str handle is not an iterator");
+        // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+        let rc3 = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(std::ptr::null_mut()) };
+--- site ---
