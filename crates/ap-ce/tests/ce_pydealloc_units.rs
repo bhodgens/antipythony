@@ -129,3 +129,98 @@ fn lease_table_is_process_scoped_and_independent_per_handle() {
     ce_xdecref(b);
     assert_eq!(FIRES.load(Ordering::SeqCst), 2);
 }
+
+// ---------------------------------------------------------------------------
+// Phase-2 export-face gates (DESIGN-PyDealloc.md §4 phase 2): the EXPORTED
+// `_Py_Dealloc` symbol is the C face of the same lease machinery — the
+// tests below drive it through `exports_t5small::_Py_Dealloc` (the
+// no_mangle symbol itself, exercised in-process) rather than through
+// state::ce_dealloc, so the export face is what is gated.
+// ---------------------------------------------------------------------------
+
+use ap_ce::exports_t5small::_Py_Dealloc as export_py_dealloc;
+use ap_ce::ffi_types::PyObjPtr;
+
+#[test]
+fn export_face_leased_zero_crossing_fires_via_the_exported_symbol() {
+    static FIRES: AtomicUsize = zero();
+    static LAST_CTX: AtomicUsize = zero();
+    fn dtor(ctx: usize) {
+        FIRES.fetch_add(1, Ordering::SeqCst);
+        LAST_CTX.store(ctx, Ordering::SeqCst);
+    }
+    let h = new_leased_handle(
+        CeKind::Opaque,
+        CePayload::Str("export-face".into()),
+        Some(dtor as CeDtor),
+    );
+    // INCREF extends the lease; the EXPORTED face at a nonzero count is
+    // CPython's contract violation shape — but our posture is inert-until-
+    // zero: the direct call IS the dealloc statement, so a mid-lease
+    // _Py_Dealloc runs the chain exactly like CPython's would (CPython
+    // code calling _Py_Dealloc(o) with live refs is UB there; here it is
+    // the defined one-shot teardown, recorded divergence).
+    ce_newref(h);
+    assert_eq!(refcnt(h), 2);
+    // SAFETY (test): h is a live leased handle minted above.
+    unsafe { export_py_dealloc(h as PyObjPtr) };
+    assert!(handle_is_dead(h), "export face tombstones the lease");
+    assert_eq!(FIRES.load(Ordering::SeqCst), 1, "dtor fired via the export");
+    assert_eq!(LAST_CTX.load(Ordering::SeqCst), h as usize);
+    assert_eq!(
+        refcnt(h),
+        2,
+        "the emulation count is NOT touched by the export (the lease died, not the count — the INCREF'd lease at 2 was deallocated directly, the CPython UB shape made defined here)"
+    );
+    // C-21: a second export-face call is the fired-bit no-op.
+    // SAFETY (test): never-freed Box.
+    unsafe { export_py_dealloc(h as PyObjPtr) };
+    assert_eq!(FIRES.load(Ordering::SeqCst), 1, "no double-fire via export");
+}
+
+#[test]
+fn export_face_plain_handles_stay_inert() {
+    // THE REGRESSION GUARD: a plain (non-leased) mint passed through the
+    // EXPORTED face must not tombstone, must not fire, must not change any
+    // observable state (the landed bands' transient-handle contract).
+    let h = new_handle(CeKind::Opaque, CePayload::Str("plain-export".into()));
+    let rc_before = refcnt(h);
+    // SAFETY (test): live plain handle.
+    unsafe { export_py_dealloc(h as PyObjPtr) };
+    assert!(!handle_is_dead(h), "plain handle untouched by the export");
+    assert_eq!(refcnt(h), rc_before, "no refcount side effect");
+    // The payload survives: the handle still projects (never-free identity).
+    // SAFETY (test): live plain handle, short borrow.
+    let still = unsafe { (*h).payload.borrow().is_some() };
+    assert!(still, "plain payload not taken");
+}
+
+#[test]
+fn export_face_tombstone_exactly_once() {
+    // dtor=None lease: the export face tombstones once; repeats are the
+    // C-21 no-op, and a NULL pass is a no-op (the defensive arm).
+    let h = new_leased_handle(CeKind::Opaque, CePayload::Str("once".into()), None);
+    // SAFETY (test): live leased handle.
+    unsafe {
+        export_py_dealloc(h as PyObjPtr);
+        assert!(handle_is_dead(h));
+        export_py_dealloc(h as PyObjPtr);
+        export_py_dealloc(std::ptr::null_mut::<ap_ce::state::CeObject>() as PyObjPtr);
+    }
+    assert!(handle_is_dead(h), "single tombstone, still dead");
+    assert!(!ce_dead_row_missing(h), "lease row retained (never-free)");
+    // A plain handle crossed with a NULL pass: NULL never tombstones
+    // anything, and the plain handle stays alive.
+    let plain = new_handle(CeKind::Opaque, CePayload::Str("plain2".into()));
+    // SAFETY (test): NULL is the documented no-op arm.
+    unsafe { export_py_dealloc(std::ptr::null_mut::<ap_ce::state::CeObject>() as PyObjPtr) };
+    assert!(!handle_is_dead(plain));
+    assert_eq!(refcnt(plain), 1);
+}
+
+/// The lease row of a dead handle must stay in the table (tombstoned
+/// addresses are never recycled — DESIGN §3.3): handle_is_dead answers
+/// true, which is only possible if the row exists.
+fn ce_dead_row_missing(h: ap_ce::state::CeHandle) -> bool {
+    !handle_is_dead(h)
+}
