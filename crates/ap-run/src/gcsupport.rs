@@ -278,11 +278,22 @@ fn drain_worker_regs_if_main() {
 }
 
 /// `ref()` — return the target while alive, None when dead (C-22).
+///
+/// C1 (bughunt 2026-11-28, leaf 01-weakref-liveness): a token records only
+/// its target ADDRESS. Once the target is collected the allocator can hand
+/// that address to an unrelated object, so an address-only liveness read
+/// answered for the successor (`r()` returned a stranger). The first observed
+/// death is therefore latched on the token (`<dead>`), which makes it final:
+/// CPython refs never revive.
 pub fn weakref_call(token: &Gc<PyObject>) -> Value {
     drain_worker_regs_if_main();
     let addr = target_addr_of_token(token);
+    if addr == 0 || token_latched_dead(token) {
+        return Value::None;
+    }
     let pinned = INTERNED_TYPE_PINS.with(|p| p.borrow().iter().any(|v| target_addr_of(v) == addr));
-    if addr == 0 || (!ap_gc::weakref_alive(addr) && !pinned) {
+    if !pinned && !ap_gc::weakref_alive(addr) {
+        latch_token_dead(token);
         return Value::None;
     }
     target_value_by_addr(addr).unwrap_or_else(|| {
@@ -295,6 +306,24 @@ pub fn weakref_call(token: &Gc<PyObject>) -> Value {
                 .unwrap_or(Value::None)
         })
     })
+}
+
+/// Is this token's permanent death latch set? (C1 — see weakref_call.)
+fn token_latched_dead(token: &Gc<PyObject>) -> bool {
+    token
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("<dead>")
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
+}
+
+/// Latch a token dead for the rest of its life (C1). Idempotent; the flag
+/// rides the token's own attrs, so it dies with the token and cannot leak
+/// into a recycled TOKEN address (a fresh token has no attrs yet).
+fn latch_token_dead(token: &Gc<PyObject>) {
+    let attrs = token.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = attrs.set(interned_key("<dead>"), Value::Bool(true));
 }
 
 /// The `<target_addr>` recorded on a token object (0 when absent).
@@ -332,6 +361,17 @@ pub fn fire_dead_weakrefs() {
     let dead = ap_gc::weakref_take_dead();
     if dead.is_empty() {
         return;
+    }
+    // C1: latch every token watching a target that just died, BEFORE the
+    // entries are pruned — after the prune the only surviving link between a
+    // token and its target is the (recyclable) address. Covers every token
+    // kind: ref/proxy/WeakMethod/finalize (all registered in ap-gc's entry).
+    for (target_addr, _) in dead.iter() {
+        for tok in ap_gc::weakref_tokens_for(*target_addr) {
+            if let Value::Obj(o) = &tok {
+                latch_token_dead(o);
+            }
+        }
     }
     // target -> [(seq, token)] so a multi-ref target fires every callback
     // without rescanning the Vec.
@@ -1224,12 +1264,25 @@ fn token_target(token: &Value) -> Option<usize> {
 
 fn token_alive(token: &Value) -> bool {
     drain_worker_regs_if_main();
-    token_target(token)
-        .map(|a| {
-            ap_gc::weakref_alive(a)
-                || INTERNED_TYPE_PINS.with(|p| p.borrow().iter().any(|v| target_addr_of(v) == a))
-        })
-        .unwrap_or(false)
+    let Value::Obj(tok) = token else {
+        return false;
+    };
+    // C1: a latched token stays dead even if the allocator recycles its
+    // target's address for a live successor object.
+    if token_latched_dead(tok) {
+        return false;
+    }
+    let Some(a) = token_target(token) else {
+        return false;
+    };
+    if INTERNED_TYPE_PINS.with(|p| p.borrow().iter().any(|v| target_addr_of(v) == a)) {
+        return true;
+    }
+    if ap_gc::weakref_alive(a) {
+        return true;
+    }
+    latch_token_dead(tok);
+    false
 }
 
 /// The live target object behind a token Value (Some for Obj tokens).
@@ -1766,7 +1819,13 @@ pub fn weakmethod_call(token: &Gc<PyObject>) -> Value {
         .and_then(|iv| iv.to_i64())
         .map(|n| n.max(0) as usize)
         .unwrap_or(0);
-    if addr == 0 || !ap_gc::weakref_alive(addr) {
+    if addr == 0 || token_latched_dead(token) {
+        return Value::None;
+    }
+    if !ap_gc::weakref_alive(addr) {
+        // C1: the receiver is gone — latch so a later object minted at the
+        // same address cannot resurrect this WeakMethod.
+        latch_token_dead(token);
         return Value::None;
     }
     let Some(recv) = target_value_by_addr(addr) else {
