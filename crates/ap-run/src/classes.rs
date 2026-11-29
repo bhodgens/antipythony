@@ -762,6 +762,16 @@ pub fn exec_class_def(
             }
         }
         if !replaced {
+            // Plan 10 S2 slice 2: PyCapsule is not subclassable (probed
+            // CPython 3.14.7: `type 'PyCapsule' is not an acceptable base
+            // type` — the layout-locked extension type).
+            if matches!(&v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type && o.name == "PyCapsule")
+            {
+                return Err(raise(
+                    "TypeError",
+                    "type 'PyCapsule' is not an acceptable base type",
+                ));
+            }
             bases_v.push(v);
         }
     }
@@ -4064,6 +4074,8 @@ fn class_attr_get(
                 // Plan 10 S2: the memoryview interned type reports __module__
                 // == "builtins" (reprlib's _lookup gate, same row as deque).
                 "memoryview",
+                // Plan 10 S2 slice 2: PyCapsule ditto.
+                "PyCapsule",
             ];
             if t.dict
                 .get(&Value::Str(PyString::new("__module__")))
@@ -5846,6 +5858,12 @@ pub fn display_type_name(v: &Value) -> String {
             if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception =>
         {
             o.name.clone()
+        }
+        // Plan 10 S2 slice 2: capsule instances report "PyCapsule" (the
+        // Opaque name IS the CPython type name; the generic fallback says
+        // "object").
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+            "PyCapsule".to_string()
         }
         other => other.type_name().to_string(),
     }

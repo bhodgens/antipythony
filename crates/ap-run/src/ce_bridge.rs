@@ -93,6 +93,8 @@ fn ensure_pycall_installed() {
         // Plan 10 S2: the buffer-protocol seam (PyObject_GetBuffer /
         // PyMemoryView_* / PyStructSequence_* route through it).
         let _ = ap_ce::runtime_ctx::install_buffer(crate::buffers::runtime_buffer_dispatch);
+        // Plan 10 S2 slice 2: the capsule seam (PyCapsule_* route through it).
+        let _ = ap_ce::capsule_ctx::install_capsule(crate::capsules::runtime_capsule_dispatch);
     });
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).
