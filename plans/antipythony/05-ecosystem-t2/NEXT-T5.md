@@ -200,3 +200,99 @@ are S2/S4 thread-state/frame surface.**
 - Verdict class: **BLOCKED — reach requires S2-core landed + S3 numpy tier
   priced + 3 pure-Python wedge fixes, of which the typing hang is the
   cheapest and most broadly valuable (fix T4-blocking first).**
+
+
+---
+
+# PRICING REFRESH 2026-11-29 — after S2 slices 1–3 landed (main e95174e)
+
+Re-derived against the CURRENT surface by leaf `fix-t5-pricing`. The numbers
+above are the S1-era record and are kept for provenance; THIS section is the
+live pricing. Artifact: `tests/t5-probe/torch_symbol_delta_20261129.json`
+(fresh release build of main e95174e, target-0304c; every number below is a
+first-hand `nm` measurement on that binary against the same
+`libtorch_python.dylib` 2.13.0 cp314 demand list — 320 undefined `Py*`).
+
+## New denominators
+
+| metric | NEXT-T5 (S1 era) | NOW (e95174e) |
+|---|---|---|
+| torch demand (libtorch_python undef Py*) | 320 | 320 (unchanged) |
+| antipythony exported Py* surface | 233 | **265** |
+| covered | 134 | **159** |
+| delta | 186 | **161** |
+
+The delta drop is exactly the 25 landed S2-core members (buffer 7 +
+structseq 3 + capsule 8 + weakref 3 + dict-watchers 3 + arena 1 — all
+verified present as unprefixed `T` exports on the fresh binary; GOTCHA: the
+trunk `target-0304c/release/antipythony` was stale (built 22:03 Nov 28,
+*before* the 22:06 capsule merge) and still showed delta 186 — a fresh
+build is REQUIRED for this measurement, matching the documented
+stale-fingerprint gotcha).
+
+## Remaining delta 161, fully bucketed (zero unclassified members)
+
+| bucket | n | class | est. effort |
+|---|---|---|---|
+| S1-wrapper (call/long/unicode/seq/map/iter/slice/number/module/bytes) | 85 | mechanical, 10–15 min/fn per the 1003 band | ~20–25 h |
+| S1-token (25 `_Type` + 22 `PyExc_*`) | 47 | identity tokens per the 1006 pattern | ~4–6 h |
+| S1-era manageddict/unstable | 7 | `PyObject_{Clear,Visit}ManagedDict` + `PyUnstable_{Code_GetExtra,Code_SetExtra,EnableTryIncRef,TryIncRef,Eval_RequestCodeExtraIndex}` (PyO3/3.14 dialect emissions) | ~4–6 h |
+| S2/S4 threadstate/tss/interp | 17 | bookkeeping posture per survey §4/§5 commitment 4 (no real threads needed: Get/GetUnchecked answer the single mutator state; tss_* map to a keyed table; interp walk answers head-only) | ~8–12 h |
+| S2/S4 frame-eval introspection | 5 | `PyCode_Addr2Line`, `PyEval_{GetBuiltins,GetFrame,GetFrameLocals}`, `PyEval_SetProfileAllThreads` — needs the frame walk exposed (we HAVE frames; the surface is unlanded) | ~6–10 h |
+
+Note: 38 of the 161 have `apx_*`-prefixed implementations + header macros
+already (25 `_Type` tokens, 12 `PyExc_*`, `PyIter_Check`,
+`PyModule_AddFunctions`, `PyTuple_Pack`, `PyType_FromSpec` — verified
+`apx_` `T` exports on the fresh binary), but torch is a BINARY wheel: it
+demands UNPREFIXED symbols, so the remaining work is
+re-export/alias-shaped for that 38 (cheap), not reimplementation.
+
+## Wall re-verification against main e95174e (all first-hand, fresh binary)
+
+| wall | NEXT-T5 record | NOW |
+|---|---|---|
+| Wall 1 typing `ContextManager` hang | HANGS | **FIXED (landed)** — `from typing import ContextManager, AsyncContextManager` + getattr route all rc=0 (pin: `/tmp` probe, typing vendored chain answers <2s) |
+| F1 splitlines keepends + bytes.splitlines | DROPS terminators / missing | **FIXED (landed)** — byte-exact vs CPython (`['import abc\n', 'import builtins\n']`; `b"a\nb\n".splitlines()` OK) |
+| F2 importlib SourceFileLoader opaque stub | exec_module AttributeError | **FIXED (landed)** — real loader class, `exec_module` present |
+| F3 find_spec dir-packages (torch None) | None | **FIXED (landed)** — `find_spec('torch')`/'numpy'/'yaml' all FOUND from site-packages |
+| pre-torch comfyui leaves | comfy.options RC=0, folder_paths RC=0 | **STILL GREEN** — re-run staged probe stages 1+2 rc=0 |
+| torch import (wall 3 stage) | hang at Wall 1, never reached dlopen | **ADVANCED: the chain now enters `torch/__init__.py` and dies at `import ctypes` → `ModuleNotFoundError: No module named '_ctypes'`** (torch/__init__.py:14). The typing wedge is gone; the FIRST wall is now a pure-stdlib coverage gap (vendored_stdlib lacks `timeit` too — first failure without the CPython-stdlib fallback path), and behind it `_ctypes` (native dlopen module, unlanded). Only after `_ctypes` + `timeit` (+ other stdlib gaps) does the 161-symbol dlopen wall become the live failure. |
+
+### Staging needed to capture the symbol wall byte-for-byte (NOT built this leaf)
+
+1. native `_ctypes` module (dlopen surface; ctypes/__init__.py is vendored,
+   `_ctypes` is not — the build-ext dlopen mechanism EXISTS, the module is
+   missing);
+2. vendored `timeit` (trivial pure-Python copy);
+3. any further stdlib gaps revealed after 1–2 (iterate: the chain was
+   probed with the real CPython 3.14 stdlib dir appended as a fallback and
+   got past timeit to the `_ctypes` wall deterministically — 3/3 runs);
+4. then `import torch` reaches `torch._C` dlopen and the 161-symbol
+   undefined-symbol abort fires naming the first missing `Py*` (predicted
+   failure mode unchanged from NEXT-T5).
+
+`dict.fromkeys` classmethod-on-dict-subclass divergence was observed
+en-route (`dict.fromkeys` OK; `D.fromkeys` on a dict SUBCLASS →
+AttributeError) — filed as an observation, NOT a T5 wall (CPython: dict
+subclass inherits fromkeys).
+
+## Revised remaining-leaf list (T5 path to reach)
+
+| # | leaf | class | est. |
+|---|---|---|---|
+| R1 | vendored `timeit` + stdlib-gap sweep for the torch chain (iterate against the import probe) | pure-Py stdlib coverage | 2–4 h |
+| R2 | native `_ctypes`/dlopen module (CDLL/dlsym over the host loader; torch only needs CDLL + get_last_error paths on mac arm) | native module, S1-class | 6–12 h |
+| R3 | the 38 alias/re-export members (apx_* already exist; add unprefixed `#[no_mangle]` shims) | mechanical | 2–4 h |
+| R4 | S1-wrapper 85 + S1-token 47 (the 1003/1006 mechanical bands) | mechanical | ~24–31 h |
+| R5 | S1-era manageddict/unstable 7 | 3.14 dialect | 4–6 h |
+| R6 | threadstate/tss/interp 17 (bookkeeping model) | S2/S4 | 8–12 h |
+| R7 | frame-eval introspection 5 (frame-walk surface) | S2/S4 | 6–10 h |
+| R8 | byte-capture the dlopen abort (rerun staged probe, pin expected failure line) + re-price numpy (S3) demand | verification | 2–4 h |
+
+Verdict class: STILL BLOCKED, but the block moved: pure-Python walls 1–2
+are CLOSED (all four sub-walls landed on main); the live stop is stdlib
+coverage (`timeit`) + a native module (`_ctypes`), then the C-API symbol
+wall (161, of which ~52 S1-token-class are alias-shaped and ~85 are
+mechanical wrappers). The S2-core floor is COMPLETE (24→0 across slices
+1–3; the "24 S2-core members" of NEXT-T5 are all landed and verified
+exported).
