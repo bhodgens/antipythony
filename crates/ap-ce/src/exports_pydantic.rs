@@ -589,6 +589,12 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetName(t: PyObjPtr) -> PyObjPtr {
     let h = t as CeHandle;
+    // G11 (2026-11-28): NULL type -> SystemError + NULL (CPython 3.14 aborts;
+    // recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyType_GetName: NULL argument");
+        return std::ptr::null_mut();
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -1314,18 +1320,25 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
 
 /// PyObject_VectorcallMethod — named-method vectorcall (args[0] = self
 /// when the method needs it; CPython contract: name is args[-nargsf-1]...
-/// simplified: the S1 shape pydantic uses is (name, (self, ...args))).
+/// simplified: the S1 shape pydantic uses is (name, (self, ...args)).
+/// Keyword names are still not forwarded (`_kwnames`): the S1 shape the
+/// pydantic band emits is positional-only.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_VectorcallMethod(
     name: PyObjPtr,
     args: *const PyObjPtr,
     nargsf: usize,
-    kwnames: PyObjPtr,
+    _kwnames: PyObjPtr,
 ) -> PyObjPtr {
     if name.is_null() {
         err_set("SystemError", "PyObject_VectorcallMethod: NULL name");
         return std::ptr::null_mut();
     }
+    // CPython ABI: nargsf's top bit is PY_VECTORCALL_ARGUMENTS_OFFSET (a
+    // promise that args[-1] is writable), never a count — mask it before it is
+    // read anywhere, or a flag-bearing caller reads as a 2^63-element vector.
+    const VECTORCALL_ARGUMENTS_OFFSET: usize = 1 << (usize::BITS - 1);
+    let nargsf = nargsf & !VECTORCALL_ARGUMENTS_OFFSET;
     // Fetch the method off self (args[0]) then dispatch the rest.
     let Some(nm) = value_of(name) else {
         err_set("SystemError", "PyObject_VectorcallMethod: NULL name");
@@ -1381,14 +1394,20 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     };
     let args_t = new_handle(CeKind::Tuple, CePayload::Tuple(items));
     ce_newref(args_t);
-    // SAFETY: forwarding to the pycall seam; args_t is a freshly minted
+    // G1 (2026-11-28): call the bound method with the TUPLE HANDLE we just
+    // minted — `PyObject_Call`, the seam that takes a tuple object.
+    //
+    // This used to forward to `crate::exports::PyObject_Vectorcall(meth_h,
+    // args_t as *const PyObjPtr, n, kwnames)`: a vectorcall entry point reads
+    // `args` as an ARRAY of PyObject*, so it took args_t's first 8 header
+    // bytes (ob_refcnt == 2) as the argument object and dereferenced `0x2` —
+    // "misaligned pointer dereference: address must be a multiple of 0x8 but
+    // is 0x2", SIGABRT. A tuple handle is not an argument vector; the seam
+    // for "call this callable with this tuple" is PyObject_Call.
+    // SAFETY: forwarding to PyObject_Call with the fresh args tuple handle and
+    // a NULL kwargs (the seam's ABI: PyObjPtr, PyObjPtr, PyObjPtr).
     unsafe {
-        crate::exports::PyObject_Vectorcall(
-            meth_h as PyObjPtr,
-            args_t as *const PyObjPtr,
-            n,
-            kwnames,
-        )
+        crate::exports::PyObject_Call(meth_h as PyObjPtr, args_t as PyObjPtr, std::ptr::null_mut())
     }
 }
 

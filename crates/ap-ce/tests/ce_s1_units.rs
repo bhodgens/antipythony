@@ -82,8 +82,9 @@ fn opaque_handles_round_trip_faithfully() {
 #[test]
 fn ce_instance_handle_resolves_through_value_map() {
     // alloc_ce_instance's contract: bridge attaches the runtime Value under
-    // the payload key; the CeInstance handle's to_value finds it (the map
-    // entry is take-once).
+    // the payload key; the CeInstance handle's to_value finds it. G3
+    // (2026-11-28): the mapping is NOT a one-shot handoff — see the second-resolve
+    // assertion below (the take-once model this test used to pin was the bug).
     let key = 0xBEEFusize;
     let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "payload.Box");
     ap_ce::value_map::set_runtime_value(key, Value::Obj(inst.clone()));
@@ -99,10 +100,15 @@ fn ce_instance_handle_resolves_through_value_map() {
         Value::Obj(o) => assert_eq!(o.name, "payload.Box"),
         other => panic!("expected the attached instance, got {other:?}"),
     }
-    // Take-once: second resolve falls to None (documented handoff model).
+    // G3 (2026-11-28): a second resolve must SUCCEED. take_runtime_value removed
+    // the entry on the first conversion, so the second conversion of the same C
+    // handle answered None: the runtime raised
+    // "SystemError: PyObject_GetAttr: NULL object" and any call that carried the
+    // instance as an argument reached the callee with nargs=0. The entry is the
+    // instance's identity for the handle's lifetime, so it is read, never taken.
     assert!(
-        to_value(h).is_none(),
-        "CeInstance map entries are take-once"
+        to_value(h).is_some(),
+        "CeInstance map entries resolve on every conversion"
     );
 }
 

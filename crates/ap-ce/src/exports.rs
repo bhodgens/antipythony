@@ -180,6 +180,14 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL must be a Python exception, not a deref abort.
+    // CPython 3.14 dereferences PyFloat_AsDouble(NULL) and dies; we answer the
+    // API's own error return (-1.0) with the error state set. Recorded
+    // divergence (tests/ce-s1/expected/g11_nullargs_*.txt).
+    if h.is_null() {
+        err_set("SystemError", "PyFloat_AsDouble: NULL argument");
+        return -1.0;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -242,6 +250,12 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     size_out: *mut isize,
 ) -> *const c_char {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL argument -> SystemError + NULL return, not the
+    // deref abort CPython 3.14 takes (recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyUnicode_AsUTF8AndSize: NULL argument");
+        return std::ptr::null();
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -325,6 +339,12 @@ pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL -> SystemError + -1 (CPython aborts; recorded
+    // divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyTuple_Size: NULL argument");
+        return -1;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -423,6 +443,12 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
     }
     let key = std::ffi::CStr::from_ptr(k).to_string_lossy().into_owned();
     let h = o as CeHandle;
+    // G11 (2026-11-28): NULL dict -> SystemError + -1 instead of the deref
+    // abort (CPython 3.14 aborts; recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyDict_SetItemString: NULL argument");
+        return -1;
+    }
     // SAFETY: k was null-checked and is NUL-terminated (PyDict_SetItemString
     // contract), so from_ptr is in-bounds; h is a live minted handle, the
     // deref valid, the borrow_mut short (worker-serialization protocol).
@@ -458,12 +484,21 @@ pub unsafe extern "C" fn PyModule_AddObject(
     v: PyObjPtr,
 ) -> c_int {
     if name.is_null() {
+        // G11 (2026-11-28): a failure return must carry the exception; a bare
+        // -1 leaves the caller with "error without exception".
+        err_set("SystemError", "PyModule_AddObject: NULL name");
         return -1;
     }
     let key = std::ffi::CStr::from_ptr(name)
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
+    // G11 (2026-11-28): NULL module -> SystemError + -1 (CPython aborts;
+    // recorded divergence).
+    if h.is_null() {
+        err_set("SystemError", "PyModule_AddObject: NULL argument");
+        return -1;
+    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).

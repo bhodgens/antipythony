@@ -1,0 +1,10 @@
+A weight 5
+B weight again 5
+C me is b True
+D call_fn after me ('nargs', 1, 'Box')
+E selfattr after me 5
+F weight after 5
+G selfattr 5
+H two instances (5, 6)
+I call_fn twice (('nargs', 1, 'Box'), ('nargs', 1, 'Box'))
+J types ('Box', 'Box')
