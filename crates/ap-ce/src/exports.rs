@@ -570,25 +570,35 @@ pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
 /// each returns a Str handle carrying the class name (interned per call —
 /// cheap and identity-stable for the S0 raise path).
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($class.to_string())) as PyObjPtr
+            // bughunt G9: STABLE singleton — CPython's PyExc_* are cached
+            // class objects; identity across calls must hold.
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_ValueError, "ValueError");
-apx_exc!(apx_PyExc_TypeError, "TypeError");
-apx_exc!(apx_PyExc_RuntimeError, "RuntimeError");
-apx_exc!(apx_PyExc_IndexError, "IndexError");
-apx_exc!(apx_PyExc_KeyError, "KeyError");
-apx_exc!(apx_PyExc_AttributeError, "AttributeError");
-apx_exc!(apx_PyExc_NotImplementedError, "NotImplementedError");
-apx_exc!(apx_PyExc_OverflowError, "OverflowError");
-apx_exc!(apx_PyExc_ZeroDivisionError, "ZeroDivisionError");
-apx_exc!(apx_PyExc_MemoryError, "MemoryError");
-apx_exc!(apx_PyExc_SystemError, "SystemError");
+apx_exc!(apx_PyExc_ValueError, "ValueError", py_exc_value_error);
+apx_exc!(apx_PyExc_TypeError, "TypeError", py_exc_type_error);
+apx_exc!(apx_PyExc_RuntimeError, "RuntimeError", py_exc_runtime_error);
+apx_exc!(apx_PyExc_IndexError, "IndexError", py_exc_index_error);
+apx_exc!(apx_PyExc_KeyError, "KeyError", py_exc_key_error);
+apx_exc!(apx_PyExc_AttributeError, "AttributeError", py_exc_attribute_error);
+apx_exc!(
+    apx_PyExc_NotImplementedError,
+    "NotImplementedError",
+    py_exc_not_implemented_error
+);
+apx_exc!(apx_PyExc_OverflowError, "OverflowError", py_exc_overflow_error);
+apx_exc!(
+    apx_PyExc_ZeroDivisionError,
+    "ZeroDivisionError",
+    py_exc_zero_division_error
+);
+apx_exc!(apx_PyExc_MemoryError, "MemoryError", py_exc_memory_error);
+apx_exc!(apx_PyExc_SystemError, "SystemError", py_exc_system_error);
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
 /// registered runtime pycall (runtime_ctx). NULL callable => TypeError;

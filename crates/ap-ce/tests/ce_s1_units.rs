@@ -364,3 +364,53 @@ mod objproto_units {
         assert_eq!(rc3, 0, "NULL is not an iterator");
     }
 }
+
+// ---------------------------------------------------------------------------
+// bughunt G9 (fixwave-unsafe-soundness): PyExc_* stable-singleton contract.
+// CPython: PyExc_ValueError &co are THE SAME object on every access; identity
+// compare == 1. The old apx_exc! macro minted a fresh handle per call.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g9_pyexc_singletons_are_identity_stable() {
+    let v1 = unsafe { ap_ce::exports::apx_PyExc_ValueError() };
+    let v2 = unsafe { ap_ce::exports::apx_PyExc_ValueError() };
+    assert_eq!(v1, v2, "apx_PyExc_ValueError must return the same object every call");
+    let t1 = unsafe { ap_ce::exports::apx_PyExc_TypeError() };
+    let t2 = unsafe { ap_ce::exports::apx_PyExc_TypeError() };
+    assert_eq!(t1, t2, "apx_PyExc_TypeError must return the same object every call");
+    // Different classes must NOT alias each other.
+    assert_ne!(v1, t1, "ValueError and TypeError handles must be distinct");
+    // The full exported family is stable.
+    for stable in [
+        unsafe { ap_ce::exports::apx_PyExc_RuntimeError() } == unsafe { ap_ce::exports::apx_PyExc_RuntimeError() },
+        unsafe { ap_ce::exports::apx_PyExc_IndexError() } == unsafe { ap_ce::exports::apx_PyExc_IndexError() },
+        unsafe { ap_ce::exports::apx_PyExc_KeyError() } == unsafe { ap_ce::exports::apx_PyExc_KeyError() },
+        unsafe { ap_ce::exports::apx_PyExc_AttributeError() } == unsafe { ap_ce::exports::apx_PyExc_AttributeError() },
+        unsafe { ap_ce::exports::apx_PyExc_NotImplementedError() } == unsafe { ap_ce::exports::apx_PyExc_NotImplementedError() },
+        unsafe { ap_ce::exports::apx_PyExc_OverflowError() } == unsafe { ap_ce::exports::apx_PyExc_OverflowError() },
+        unsafe { ap_ce::exports::apx_PyExc_ZeroDivisionError() } == unsafe { ap_ce::exports::apx_PyExc_ZeroDivisionError() },
+        unsafe { ap_ce::exports::apx_PyExc_MemoryError() } == unsafe { ap_ce::exports::apx_PyExc_MemoryError() },
+        unsafe { ap_ce::exports::apx_PyExc_SystemError() } == unsafe { ap_ce::exports::apx_PyExc_SystemError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseException() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseException() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_Exception() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_Exception() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_AssertionError() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_AssertionError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_ImportError() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_ImportError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_LookupError() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_LookupError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_DeprecationWarning() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_DeprecationWarning() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseExceptionGroup() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseExceptionGroup() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_UnicodeDecodeError() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_UnicodeDecodeError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_UserWarning() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_UserWarning() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_RecursionError() } == unsafe { ap_ce::exports_pydantic::apx_PyExc_RecursionError() },
+    ] {
+        assert!(stable, "every PyExc_* accessor must be identity-stable");
+    }
+    // The cached handle carries the Python class NAME (the raise path reads
+    // the payload string).
+    let h = v1 as ap_ce::state::CeHandle;
+    let payload = unsafe { (*h).payload.borrow() };
+    match payload.as_ref() {
+        Some(ap_ce::state::CePayload::Str(s)) => assert_eq!(s, "ValueError"),
+        other => panic!("PyExc_ValueError payload must be Str(ValueError), got {other:?}"),
+    }
+}

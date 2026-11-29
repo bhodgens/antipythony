@@ -88,24 +88,37 @@ fn new_ref(v: &Value) -> PyObjPtr {
 // ---------------------------------------------------------------------------
 
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($class.to_string())) as PyObjPtr
+            // bughunt G9: STABLE singleton (see state.rs py_exc_class).
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_BaseException, "BaseException");
-apx_exc!(apx_PyExc_Exception, "Exception");
-apx_exc!(apx_PyExc_AssertionError, "AssertionError");
-apx_exc!(apx_PyExc_ImportError, "ImportError");
-apx_exc!(apx_PyExc_LookupError, "LookupError");
-apx_exc!(apx_PyExc_DeprecationWarning, "DeprecationWarning");
-apx_exc!(apx_PyExc_BaseExceptionGroup, "BaseExceptionGroup");
-apx_exc!(apx_PyExc_UnicodeDecodeError, "UnicodeDecodeError");
-apx_exc!(apx_PyExc_UserWarning, "UserWarning");
-apx_exc!(apx_PyExc_RecursionError, "RecursionError");
+apx_exc!(apx_PyExc_BaseException, "BaseException", py_exc_base_exception);
+apx_exc!(apx_PyExc_Exception, "Exception", py_exc_exception);
+apx_exc!(apx_PyExc_AssertionError, "AssertionError", py_exc_assertion_error);
+apx_exc!(apx_PyExc_ImportError, "ImportError", py_exc_import_error);
+apx_exc!(apx_PyExc_LookupError, "LookupError", py_exc_lookup_error);
+apx_exc!(
+    apx_PyExc_DeprecationWarning,
+    "DeprecationWarning",
+    py_exc_deprecation_warning
+);
+apx_exc!(
+    apx_PyExc_BaseExceptionGroup,
+    "BaseExceptionGroup",
+    py_exc_base_exception_group
+);
+apx_exc!(
+    apx_PyExc_UnicodeDecodeError,
+    "UnicodeDecodeError",
+    py_exc_unicode_decode_error
+);
+apx_exc!(apx_PyExc_UserWarning, "UserWarning", py_exc_user_warning);
+apx_exc!(apx_PyExc_RecursionError, "RecursionError", py_exc_recursion_error);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
