@@ -219,7 +219,10 @@ pub fn resolve_all() {
     );
     // ---- T5 R8 down-payment wiring (NEXT-T5-R8 capture; the apx_ token
     // mint in exports_pydantic/exports is the ONE OWNER per symbol) ----
-    pub_cell!(PyCFunction_Type, crate::exports_pydantic::apx_PyCFunction_Type);
+    pub_cell!(
+        PyCFunction_Type,
+        crate::exports_pydantic::apx_PyCFunction_Type
+    );
     pub_cell!(PyCell_Type, crate::exports_pydantic::apx_PyCell_Type);
     pub_cell!(PyCode_Type, crate::exports_pydantic::apx_PyCode_Type);
     pub_cell!(PyFrame_Type, crate::exports_pydantic::apx_PyFrame_Type);
@@ -230,23 +233,18 @@ pub fn resolve_all() {
     );
     pub_cell!(PySlice_Type, crate::exports_pydantic::apx_PySlice_Type);
     pub_cell!(PyCapsule_Type, crate::exports_pydantic::apx_PyCapsule_Type);
-    pub_cell!(
-        PyExc_BufferError,
-        crate::exports::apx_PyExc_BufferError
-    );
-    pub_cell!(
-        PyExc_FutureWarning,
-        crate::exports::apx_PyExc_FutureWarning
-    );
+    pub_cell!(PyExc_BufferError, crate::exports::apx_PyExc_BufferError);
+    pub_cell!(PyExc_FutureWarning, crate::exports::apx_PyExc_FutureWarning);
     pub_cell!(
         PyExc_ModuleNotFoundError,
         crate::exports::apx_PyExc_ModuleNotFoundError
     );
-    pub_cell!(
-        PyExc_StopIteration,
-        crate::exports::apx_PyExc_StopIteration
-    );
+    pub_cell!(PyExc_StopIteration, crate::exports::apx_PyExc_StopIteration);
     pub_cell!(PyExc_SyntaxError, crate::exports::apx_PyExc_SyntaxError);
+    // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
+    //      private singletons/weakref-type cells (owner accessors in
+    //      exports_t5small) ----
+    crate::exports_t5small::resolve_all();
 }
 
 // ---------------------------------------------------------------------------
