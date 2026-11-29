@@ -302,10 +302,31 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
         }
         let _ = ce_newref(r as CeHandle);
         if is_new {
-            // S1 (leaf 10.04): the C fn VALIDATES the ctor args; the runtime
-            // allocates the instance AND its tp_basicsize C payload block,
-            // keyed so every later C handle for this object round-trips
-            // faithfully (payload + identity, not a repr pin).
+            // S1 (leaf 10.04): a tp_new that echoes back the CLASS object
+            // delegates allocation to the runtime — the C fn VALIDATES the
+            // ctor args and the runtime allocates the instance AND its
+            // tp_basicsize C payload block, keyed so every later C handle for
+            // this object round-trips faithfully (payload + identity, not a
+            // repr pin). spike.Point / payload.Box / geom.Seg / pydantic
+            // Model all return `cls`, so this arm is unchanged for them.
+            //
+            // G10 (bughunt fixwave): CPython's type_call uses ANY OTHER
+            // tp_new return as the call result (running tp_init only when the
+            // result is an instance of the type). The bridge used to DISCARD
+            // the return unconditionally, so a tp_new returning Py_None or a
+            // substitute/cached object produced a fresh instance instead of
+            // the returned object. Honor the non-class return.
+            let rv = ap_ce::value_conv::to_value(r as CeHandle);
+            let is_cls_echo = matches!(
+                &rv,
+                Some(Value::Obj(o))
+                    if o.kind == ap_obj::ObjKind::UserClass || o.kind == ap_obj::ObjKind::Type
+            );
+            if !is_cls_echo {
+                if let Some(v) = rv {
+                    return Ok(v);
+                }
+            }
             return alloc_ce_instance(spec_index);
         }
         handle_to_result(r as CeHandle)
