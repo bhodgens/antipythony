@@ -374,3 +374,108 @@ pub fn register_structseq_type(
         _ => Err("structseq register failed".to_string()),
     }
 }
+
+// ===========================================================================
+// T5 frame-eval introspection seam (fix-t5-frameval). Same registered-
+// fn-pointer discipline: ap-run's ce_bridge installs one FrameEvalFn at
+// import; the PyEval_*/PyCode_Addr2Line exports in exports_t5small.rs
+// dispatch through it. Every op is total (Option semantics); a missing
+// runtime (pure unit-test context) degrades to the None arms.
+// ===========================================================================
+
+/// One frame-eval domain op.
+#[derive(Debug, Clone)]
+pub enum FrameEvalOp {
+    /// () -> Option<usize>: the INNERMOST py_frames index (the executing
+    /// frame CPython's PyEval_GetFrame answers); None when no frame.
+    CurrentFrameIdx,
+    /// (py_frames index) -> Option<i64>: the frame's Arc<FnDef> registry
+    /// key (0 for module frames; None out of range). PyCode_Addr2Line's
+    /// code-object -> line-table resolution rides this.
+    FrameFnKey(usize),
+    /// () -> Value: the ROOT builtins dict (interp.builtins). CPython's
+    /// PyEval_GetBuiltins answers the calling frame's f_builtins, which
+    /// for module/function frames IS builtins.__dict__ == the root dict.
+    RootBuiltins,
+    /// () -> Value: a FRESH snapshot dict of the innermost frame's locals
+    /// (CPython 3.14 PyEval_GetFrameLocals: new dict per call; module
+    /// frames snapshot globals). None when no frame.
+    CurrentFrameLocals,
+    /// (fn_key, byte_offset) -> Option<i64>: the line for a bytecode
+    /// offset over the fn's lowered CodeObject line table (CPython 3.14
+    /// dialect: offsets past the code -> -1; before the first entry ->
+    /// the first line). None when the fn_key has no lowered body.
+    Addr2Line(usize, i64),
+}
+
+/// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+pub type FrameEvalFn = unsafe extern "C" fn(op: *const FrameEvalOp, out: *mut ErrTbOut) -> c_int;
+
+static FRAME_EVAL_FN: OnceLock<FrameEvalFn> = OnceLock::new();
+
+/// Install the frame-eval entry (idempotent, first wins).
+pub fn install_frame_eval(f: FrameEvalFn) -> bool {
+    FRAME_EVAL_FN.set(f).is_ok()
+}
+
+fn frame_eval_fn() -> Option<FrameEvalFn> {
+    FRAME_EVAL_FN.get().copied()
+}
+
+fn op_frame_eval(op: FrameEvalOp) -> Option<ErrTbOut> {
+    let f = frame_eval_fn()?;
+    let mut out = ErrTbOut::None_;
+    // SAFETY: f is the fn pointer ap-run installed via the install_* OnceLock
+    // seam (first-wins, never uninstalled), called with pointers of the exact
+    // ABI types, valid for the call's duration; the callee treats op as total.
+    let rc = unsafe { (f)(&op, &mut out) };
+    if rc != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The innermost executing frame's py_frames index (None when no frame).
+pub fn current_frame_idx() -> Option<usize> {
+    match op_frame_eval(FrameEvalOp::CurrentFrameIdx) {
+        Some(ErrTbOut::Idx(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// A frame's Arc<FnDef> registry key (None when out of range / no runtime).
+pub fn frame_fn_key(idx: usize) -> Option<usize> {
+    match op_frame_eval(FrameEvalOp::FrameFnKey(idx)) {
+        Some(ErrTbOut::Idx(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// The root builtins dict Value (None when no runtime attached).
+pub fn root_builtins() -> Option<Value> {
+    match op_frame_eval(FrameEvalOp::RootBuiltins) {
+        Some(ErrTbOut::Value(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// A fresh snapshot dict of the innermost frame's locals (None when no
+/// frame; CPython 3.14 PyEval_GetFrameLocals mints a new dict per call).
+pub fn current_frame_locals() -> Option<Value> {
+    match op_frame_eval(FrameEvalOp::CurrentFrameLocals) {
+        Some(ErrTbOut::Value(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// The line for `byte_offset` over fn_key's lowered code (None when the
+/// fn has no lowered body / no runtime). CPython dialect applied here:
+/// offsets past the instruction stream answer -1; offsets before the
+/// first line-table entry answer the first recorded line.
+pub fn code_addr2line(fn_key: usize, byte_offset: i64) -> Option<i64> {
+    match op_frame_eval(FrameEvalOp::Addr2Line(fn_key, byte_offset)) {
+        Some(ErrTbOut::Idx(i)) => Some(i as i64),
+        Some(ErrTbOut::Value(Value::Int(n))) => n.to_i64(),
+        _ => None,
+    }
+}

@@ -2688,8 +2688,7 @@ fn exc_matches(tv: &Value, exc: &ExceptionValue) -> Result<bool, Flow> {
                 || crate::classes::exc_class(&interp, &exc.class)
                     .is_some_and(|ec| ec.is_subclass(&t))
                 || legacy_exc_is_subclass(&exc.class, &t)
-                || (exc.class.contains('.')
-                    && crate::exc_hier::is_subclass(&exc.class, &t.name)))
+                || (exc.class.contains('.') && crate::exc_hier::is_subclass(&exc.class, &t.name)))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             // s005: native surface exception types (io.UnsupportedOperation —
@@ -10372,6 +10371,11 @@ fn call_function(
         free_cells,
         locals,
     ));
+    // Frame-eval seam: stamp the def's registry key so the ce bridge's
+    // PyCode_Addr2Line resolves this frame's code to its line table.
+    frame
+        .fn_key
+        .set(std::sync::Arc::as_ptr(&entry.def) as usize);
     // B5: nested-def scope classification resolves against THIS function's
     // defining-module table (exact lookup; no cross-module richest-wins).
     frame.scope_table.set(entry.scope_table);
@@ -17207,6 +17211,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         Value::Str(PyString::new("co_name")),
                         Value::Str(PyString::new(o.name.clone())),
                     );
+                    // Frame-eval seam (fix-t5-frameval): the def's registry
+                    // key rides the code stub so PyCode_Addr2Line resolves
+                    // this code object to its lowered line table.
+                    if let Some(def) = &sig {
+                        let _ = code
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(
+                                Value::Str(PyString::new("__ap_fn_key__")),
+                                Value::Int(ap_obj::Int::from_i64(
+                                    std::sync::Arc::as_ptr(def) as i64,
+                                )),
+                            );
+                    }
                     // T1 (logging stack-walk): co_filename for findsource.
                     // W110: the DEFINING module's file (fn_entry_file),
                     // not the driver script — pytest cuts tracebacks by
