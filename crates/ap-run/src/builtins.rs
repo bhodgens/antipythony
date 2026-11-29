@@ -6437,6 +6437,28 @@ pub fn builtin_exec(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
                     if let ap_ir::Item::FnDef(f) = it {
                         if let Some(id) = reg2.by_path_lookup(&f.name) {
                             let df = crate::frame::Frame::new_module(globals.clone());
+                            // T5-R1 (timeit callable stmt): default exprs may
+                            // reference names living in the exec LOCALS dict
+                            // (timeit seeds local_ns['_stmt'] before exec).
+                            // CPython evaluates defaults in the exec'd
+                            // (globals, locals) namespace pair — seed the
+                            // defining frame's locals map so eval_default's
+                            // frame.lookup finds them.
+                            if let Some(loc) = &locals {
+                                {
+                                    let mut lm = df.locals.borrow_mut();
+                                    for (k, v) in loc.items() {
+                                        if let Value::Str(s) = &k {
+                                            lm.insert(
+                                                s.as_str().to_string(),
+                                                crate::frame::Loc::Slot(std::sync::Arc::new(
+                                                    std::cell::RefCell::new(Some(v.clone())),
+                                                )),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             rc_interp
                                 .defining_frames
                                 .lock()

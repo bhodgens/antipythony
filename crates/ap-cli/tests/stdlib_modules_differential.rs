@@ -1474,6 +1474,115 @@ print(len(v.__args__))
     );
 }
 
+// ---------------------------------------------------------------------------
+// timeit (T5-R1: the torch chain's first pure-Python stdlib gap — vendored
+// CPython 3.14.7 Lib/timeit.py; core surfaces pinned byte-exact here)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timeit_core_surfaces_differential() {
+    common::interpreter_gate();
+    // Timer/timeit/repeat call shapes: statement + setup, callable stmt,
+    // globals kw, custom timer, repeat vector length, autorange shape,
+    // default_timer identity, exception propagation, number=0.
+    // Timing VALUES are nondeterministic — every pin is structural (types,
+    // lengths, boolean outcomes), which is exactly what both engines agree on.
+    assert_differential(
+        r#"
+import json
+import timeit
+import time
+out = {}
+out["all"] = sorted(timeit.__all__)
+v = timeit.timeit("str(1)", number=1)
+out["kw_number"] = isinstance(v, float) and v >= 0
+v2 = timeit.timeit("str(1)", "import math", number=1)
+out["setup_arg"] = isinstance(v2, float) and v2 >= 0
+v3 = timeit.timeit(lambda: str(1), number=1)
+out["callable_stmt"] = isinstance(v3, float) and v3 >= 0
+v4 = timeit.timeit("str(1)", globals={"str": str}, number=1)
+out["globals_kw"] = isinstance(v4, float) and v4 >= 0
+v6 = timeit.timeit("a+b", "a=1;b=2", number=1)
+out["positional_setup"] = isinstance(v6, float) and v6 >= 0
+t = timeit.Timer("str(1)")
+out["timer_attrs"] = sorted(k for k in ("timeit", "repeat", "autorange") if hasattr(t, k))
+rep = t.repeat(repeat=2, number=1)
+out["repeat_len"] = len(rep)
+out["repeat_type"] = type(rep).__name__
+ar = t.autorange()
+out["autorange_shape"] = (isinstance(ar, tuple) and len(ar) == 2 and ar[0] >= 1 and ar[1] >= 0)
+out["default_timer_is_perf_counter"] = timeit.default_timer is time.perf_counter
+t2 = timeit.Timer("f()", setup="from time import perf_counter as pc\nf = pc", timer=time.perf_counter)
+out["custom_timer"] = t2.timeit(number=1) >= 0
+try:
+    timeit.timeit("1/0", number=1)
+    out["zero_div_propagates"] = False
+except ZeroDivisionError:
+    out["zero_div_propagates"] = True
+out["number_zero_positive"] = timeit.timeit("str(1)", number=0) >= 0
+t3 = timeit.Timer("x", setup="x=1")
+out["simple_template"] = t3.timeit(1) >= 0
+r5 = timeit.repeat("str(1)", repeat=2, number=1)
+out["module_repeat_len"] = len(r5)
+print(json.dumps(out, sort_keys=True))
+"#,
+    );
+}
+
+#[test]
+fn timeit_main_cli_shape_differential() {
+    common::interpreter_gate();
+    // timeit.main([...]) CLI surface: getopt-driven arg parse + the
+    // "N loop, best of M" / "per loop" output grammar (timeit.format_time's
+    // "%.*g %s" %-format exercises the * precision star).
+    assert_differential(
+        r#"
+import io, sys, contextlib
+import timeit
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    timeit.main(["-n", "1", "-s", "pass", "str(1)"])
+out = buf.getvalue()
+print("loop" in out, "best of" in out, "per loop" in out)
+print(out.strip().splitlines()[-1].split(":")[0])
+"#,
+    );
+}
+
+#[test]
+fn timeit_pct_star_precision_differential() {
+    common::interpreter_gate();
+    // The engine surface timeit.format_time leans on: %-formatting with a
+    // dynamic `*` precision (incl. the negative-star-as-0 CPython rule).
+    assert_differential(
+        r#"
+print("%.*g" % (3, 1.23456))
+print("%.*g %s" % (2, 1.23456, "ns"))
+print("%.*f" % (-1, 1.23456))
+print("%.*s" % (-2, "abcdef"))
+"#,
+    );
+}
+
+#[test]
+fn timeit_exec_default_dual_namespace_differential() {
+    common::interpreter_gate();
+    // The engine surface Timer.__init__ leans on: exec(code, globals,
+    // locals) where the def'd function's DEFAULT EXPR references a name
+    // living in the LOCALS dict (timeit seeds local_ns['_stmt'] for callable
+    // stmts). CPython evaluates defaults against the (globals, locals) pair.
+    assert_differential(
+        r#"
+g = {"x": 5}
+l = {"y": 7}
+exec("def f(a=y):
+    return a
+", g, l)
+print(l["f"]())
+"#,
+    );
+}
+
 #[test]
 fn t2_traceback_frame_file_differential() {
     common::interpreter_gate();
