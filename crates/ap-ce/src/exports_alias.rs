@@ -91,6 +91,20 @@ alias_data! {
     PyExc_DeprecationWarning;
     PyExc_UserWarning;
     PyExc_RecursionError;
+    // ---- T5 R8 down-payment (captured torch-delta tokens) ----
+    PyCFunction_Type;
+    PyCell_Type;
+    PyCode_Type;
+    PyFrame_Type;
+    PyGen_Type;
+    PyProperty_Type;
+    PySlice_Type;
+    PyCapsule_Type;
+    PyExc_BufferError;
+    PyExc_FutureWarning;
+    PyExc_ModuleNotFoundError;
+    PyExc_StopIteration;
+    PyExc_SyntaxError;
 }
 
 /// Mint every data cell through its apx_ accessor (the ONE OWNER of the
@@ -203,6 +217,36 @@ pub fn resolve_all() {
         PyExc_RecursionError,
         crate::exports_pydantic::apx_PyExc_RecursionError
     );
+    // ---- T5 R8 down-payment wiring (NEXT-T5-R8 capture; the apx_ token
+    // mint in exports_pydantic/exports is the ONE OWNER per symbol) ----
+    pub_cell!(PyCFunction_Type, crate::exports_pydantic::apx_PyCFunction_Type);
+    pub_cell!(PyCell_Type, crate::exports_pydantic::apx_PyCell_Type);
+    pub_cell!(PyCode_Type, crate::exports_pydantic::apx_PyCode_Type);
+    pub_cell!(PyFrame_Type, crate::exports_pydantic::apx_PyFrame_Type);
+    pub_cell!(PyGen_Type, crate::exports_pydantic::apx_PyGen_Type);
+    pub_cell!(
+        PyProperty_Type,
+        crate::exports_pydantic::apx_PyProperty_Type
+    );
+    pub_cell!(PySlice_Type, crate::exports_pydantic::apx_PySlice_Type);
+    pub_cell!(PyCapsule_Type, crate::exports_pydantic::apx_PyCapsule_Type);
+    pub_cell!(
+        PyExc_BufferError,
+        crate::exports::apx_PyExc_BufferError
+    );
+    pub_cell!(
+        PyExc_FutureWarning,
+        crate::exports::apx_PyExc_FutureWarning
+    );
+    pub_cell!(
+        PyExc_ModuleNotFoundError,
+        crate::exports::apx_PyExc_ModuleNotFoundError
+    );
+    pub_cell!(
+        PyExc_StopIteration,
+        crate::exports::apx_PyExc_StopIteration
+    );
+    pub_cell!(PyExc_SyntaxError, crate::exports::apx_PyExc_SyntaxError);
 }
 
 // ---------------------------------------------------------------------------

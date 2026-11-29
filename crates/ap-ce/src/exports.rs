@@ -563,6 +563,13 @@ apx_exc!(apx_PyExc_OverflowError, "OverflowError");
 apx_exc!(apx_PyExc_ZeroDivisionError, "ZeroDivisionError");
 apx_exc!(apx_PyExc_MemoryError, "MemoryError");
 apx_exc!(apx_PyExc_SystemError, "SystemError");
+// T5 R8 down-payment: captured torch-delta PyExc_ tokens (R8 capture;
+// identity-stable Str mint per the R3 dialect).
+apx_exc!(apx_PyExc_BufferError, "BufferError");
+apx_exc!(apx_PyExc_FutureWarning, "FutureWarning");
+apx_exc!(apx_PyExc_ModuleNotFoundError, "ModuleNotFoundError");
+apx_exc!(apx_PyExc_StopIteration, "StopIteration");
+apx_exc!(apx_PyExc_SyntaxError, "SyntaxError");
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
 /// registered runtime pycall (runtime_ctx). NULL callable => TypeError;

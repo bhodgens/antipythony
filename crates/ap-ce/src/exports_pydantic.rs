@@ -147,6 +147,17 @@ apx_type!(apx_PyModule_Type, "module");
 apx_type!(apx_PySet_Type, "set");
 apx_type!(apx_PyTuple_Type, "tuple");
 apx_type!(apx_PyUnicode_Type, "str");
+// T5 R8 down-payment: the captured torch-delta _Type tokens that have no
+// richer owner yet (NEXT-T5-R8 capture; the R3 identity-stable token mint
+// is the owner pattern — pure alias face, CPython data-symbol dialect).
+apx_type!(apx_PyCFunction_Type, "builtin_function_or_method");
+apx_type!(apx_PyCell_Type, "cell");
+apx_type!(apx_PyCode_Type, "code");
+apx_type!(apx_PyFrame_Type, "frame");
+apx_type!(apx_PyGen_Type, "generator");
+apx_type!(apx_PyProperty_Type, "property");
+apx_type!(apx_PySlice_Type, "slice");
+apx_type!(apx_PyCapsule_Type, "Capsule");
 
 // ---------------------------------------------------------------------------
 // bytes / bytearray / complex / set / frozenset
