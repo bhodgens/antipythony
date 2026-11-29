@@ -55,6 +55,32 @@ fn payload_alloc_roundtrip_and_take() {
 }
 
 #[test]
+fn g12_payload_reattach_frees_the_stale_block() {
+    // G12 (bughunt fixwave): re-attaching a key (the address-recycling path)
+    // must FREE the previous malloc block, not leak it. Proof: free the stale
+    // block then a same-size malloc reuses it (LIFO free list), so the two
+    // addresses match. The old plain-`insert` code dropped only the
+    // PayloadSlot struct (a usize, no Drop) and returned a fresh address.
+    let key = 0xC0FFEE_12usize;
+    let p1 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p1.is_null(), "first alloc returns a block");
+    let p2 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p2.is_null(), "re-attach alloc returns a block");
+    assert_eq!(
+        p1 as usize, p2 as usize,
+        "re-attach must free the stale block so the same-size malloc reuses it (G12)"
+    );
+    assert_eq!(
+        payloads::payload_of(key) as usize,
+        p2 as usize,
+        "the registry keys on exactly one live block per key"
+    );
+    // The free seam detaches + frees (and releases the value_map entry).
+    payloads::payload_take(key);
+    assert!(payloads::payload_of(key).is_null(), "take detaches the block");
+}
+
+#[test]
 fn opaque_handles_round_trip_faithfully() {
     // A runtime callable (BuiltinFn marker) must survive handle -> to_value
     // with the EXACT object (identity), not a repr pin — the PyObject_Call
