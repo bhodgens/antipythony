@@ -656,11 +656,12 @@ fn ensure_loaded(name: &str) -> bool {
 // ===========================================================================
 
 /// The live Python frame chain as (qualname, filename, lineno, f_lasti)
-/// rows, OUTERMOST FIRST (interp.py_frames order). C ABI: fills the
-/// caller's FrameBuf; each row is written by value into the buffer.
-unsafe extern "C" fn runtime_frame_query(
-    buf: *mut ap_ce::exports_errtb::FrameBuf,
-) -> std::ffi::c_int {
+/// rows, OUTERMOST FIRST (interp.py_frames order). Appends into the caller's
+/// SPARE-CAPACITY Vec via ap-ce's fill_frame_buf — which writes WITHOUT
+/// dropping the uninitialized destination slots (G8: FrameRow carries String
+/// drop glue, so a raw `*p = r` into uninit slots is UB). No raw-pointer
+/// frame buffer crosses this seam anymore.
+fn runtime_frame_query(rows_out: &mut Vec<ap_ce::exports_errtb::FrameRow>) -> std::ffi::c_int {
     let interp = crate::interp::current_interp_handle();
     let rows: Vec<ap_ce::exports_errtb::FrameRow> = {
         let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
@@ -683,12 +684,7 @@ unsafe extern "C" fn runtime_frame_query(
             })
             .collect()
     };
-    let out = &mut *buf;
-    let n = rows.len().min(out.cap);
-    for (i, r) in rows.into_iter().take(n).enumerate() {
-        *out.rows.add(i) = r;
-    }
-    out.len = n;
+    ap_ce::exports_errtb::fill_frame_buf(rows_out, rows);
     0
 }
 
