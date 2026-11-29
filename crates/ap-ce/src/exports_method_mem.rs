@@ -312,7 +312,9 @@ struct PyMutexState {
     cv: std::sync::Condvar,
 }
 
-static PYMUTEX: std::sync::Mutex<Option<std::collections::HashMap<usize, PyMutexState>>> =
+static PYMUTEX: std::sync::Mutex<
+    Option<std::collections::HashMap<usize, std::sync::Arc<PyMutexState>>>,
+> =
     std::sync::Mutex::new(None);
 
 fn mutex_state(addr: usize) -> bool {
@@ -330,38 +332,39 @@ pub unsafe extern "C" fn PyMutex_Lock(m: *mut c_void) {
         return;
     }
     let addr = m as usize;
-    // Install the state on first use (CPython: static PyMutex m = {0}).
-    {
+    // Install on first use (CPython: static PyMutex m = {0}) and take a
+    // handle to the state. Entries are never removed for the process
+    // lifetime, so the Arc keeps the state alive regardless of later
+    // registry inserts/resizes.
+    //
+    // Audit 2026-11-28 finding 6: the previous shape held the outer PYMUTEX
+    // guard `g` (to borrow `st`) ACROSS the parking loop, then re-locked the
+    // same non-reentrant mutex inside the loop body — a guaranteed
+    // self-deadlock on the first contended lock. Fix: one registry
+    // acquisition installs + clones the Arc<PyMutexState> handle, the guard
+    // drops, and the parking loop touches ONLY the Arc'd state (atomics +
+    // its own condvar). wait_timeout releases the registry mutex while
+    // parked, so PyMutex_Unlock's lock()+notify_one cannot deadlock against
+    // us. No unsafety, no raw pointers, no re-lock.
+    let st: std::sync::Arc<PyMutexState> = {
         let mut g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
         let map = g.get_or_insert_with(std::collections::HashMap::new);
-        map.entry(addr).or_insert_with(|| PyMutexState {
-            locked: std::sync::atomic::AtomicBool::new(false),
-            cv: std::sync::Condvar::new(),
-        });
-    }
-    // The registry guard is the parking lock. The per-mutex locked flag is
-    // an atomic; parking rides a timed wait on the registry's condvar so
-    // the guard types stay simple across the FFI.
-    let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-    let map = g.as_ref().expect("just installed");
-    let st = map.get(&addr).expect("installed above");
+        map.entry(addr)
+            .or_insert_with(|| {
+                std::sync::Arc::new(PyMutexState {
+                    locked: std::sync::atomic::AtomicBool::new(false),
+                    cv: std::sync::Condvar::new(),
+                })
+            })
+            .clone()
+    };
     while st.locked.swap(true, std::sync::atomic::Ordering::Acquire) {
-        // Park on the registry condvar (borrow scope ends before wait).
-        let cv = {
-            let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-            let st2 = g2
-                .as_ref()
-                .expect("installed above")
-                .get(&addr)
-                .expect("installed above");
-            &st2.cv as *const std::sync::Condvar
-        };
-        // SAFETY: the state lives in the process-global registry (never
-        // removed), so the condvar pointer stays valid; re-lock for wait.
-        let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: cv points at the registry entry's Condvar; entries are never
-        let cv = unsafe { &*cv };
-        let _ = cv.wait_timeout(g2, std::time::Duration::from_millis(1));
+        // Park on THIS mutex's condvar (not a shared registry condvar):
+        // timed wait so the swap retry below also fires without a notify.
+        let _ = st.cv.wait_timeout(
+            PYMUTEX.lock().unwrap_or_else(|p| p.into_inner()),
+            std::time::Duration::from_millis(1),
+        );
         // loop retries the swap; Unlock's notify wakes us early
     }
 }

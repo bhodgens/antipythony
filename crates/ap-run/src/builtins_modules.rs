@@ -13937,6 +13937,18 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let mut fds = Vec::new();
                     for it in items {
                         let fd = as_int_i64(it)?;
+                        // CPython parity (_selectmodule.c): a negative fd is
+                        // out of range too, with its OWN message. Without
+                        // this, FD_SET(fd, ...) on glibc computes a NEGATIVE
+                        // word index and writes up to 16*8 bytes below the
+                        // stack fd_set (audit 2026-11-28 findings 1+2: stack
+                        // corruption + OOB FD_ISSET read on the retain loop).
+                        if fd < 0 {
+                            return Err(raise(
+                                "ValueError",
+                                &format!("file descriptor cannot be a negative integer ({fd})"),
+                            ));
+                        }
                         if fd >= 1024 {
                             return Err(raise(
                                 "ValueError",
@@ -13953,7 +13965,7 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
                 // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
                 let mut write_set: libc::fd_set = unsafe { std::mem::zeroed() };
-                // SAFETY: FD_ZERO/FD_SET macros on the zeroed fd_sets above with i32 fds from to_fdlist (validated ints, checked < 1024 before this point).
+                // SAFETY: FD_ZERO/FD_SET macros on the zeroed fd_sets with i32 fds from to_fdlist (validated ints, checked 0 <= fd < 1024 before this point — the negative-fd arm is what makes the FD_SET word index in-range).
                 unsafe {
                     libc::FD_ZERO(&mut read_set);
                     libc::FD_ZERO(&mut write_set);

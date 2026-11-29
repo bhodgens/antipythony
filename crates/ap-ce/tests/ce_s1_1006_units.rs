@@ -124,6 +124,89 @@ fn pymutex_lock_unlock_islocked() {
 }
 
 // ---------------------------------------------------------------------------
+// NULL/negative guards (audit 2026-11-28 findings 3/4/5): the C API accepts
+// NULL (and negative n for FromStringAndSize) without dereferencing — the
+// old code UB'd on the same inputs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pyfloat_as_double_null_is_nan_not_crash() {
+    // SAFETY: test FFI call — NULL is the case under test (issue #27 SAFETY wave).
+    let v = unsafe { ap_ce::exports::PyFloat_AsDouble(std::ptr::null_mut()) };
+    assert!(v.is_nan(), "PyFloat_AsDouble(NULL) must be NaN (CPython ABI)");
+}
+
+#[test]
+fn pyunicode_as_utf8_and_size_null_is_null_not_crash() {
+    let mut size: isize = 1234;
+    // SAFETY: test FFI call — NULL is the case under test (issue #27 SAFETY wave).
+    let p = unsafe {
+        ap_ce::exports::PyUnicode_AsUTF8AndSize(
+            std::ptr::null_mut(),
+            &mut size as *mut isize,
+        )
+    };
+    assert!(p.is_null(), "PyUnicode_AsUTF8AndSize(NULL) must return NULL");
+    assert_eq!(size, -1, "size_out must be -1 on the NULL path (CPython ABI)");
+}
+
+#[test]
+fn pyunicode_from_string_and_size_negative_n_uses_strlen() {
+    let cstr = c"hello".as_ptr();
+    // SAFETY: test FFI call — cstr is a live NUL-terminated literal (issue #27 SAFETY wave).
+    let h = unsafe { ap_ce::exports::PyUnicode_FromStringAndSize(cstr, -1) };
+    assert!(!h.is_null(), "n<0 must take the strlen path, not NULL");
+    // h is a minted handle; read its Str payload back through the public
+    // AsUTF8AndSize surface (also exercises finding 4's non-null path).
+    let mut size: isize = 0;
+    // SAFETY: test FFI call — h is live (never freed; issue #27 SAFETY wave).
+    let p = unsafe { ap_ce::exports::PyUnicode_AsUTF8AndSize(h, &mut size as *mut isize) };
+    assert_eq!(size, 5, "n=-1 must use strlen (old code wrapped to a giant len -> OOB read)");
+    assert!(!p.is_null());
+    // SAFETY: p points at size readable bytes + NUL (AsUTF8AndSize contract).
+    let got = unsafe { std::ffi::CStr::from_ptr(p).to_str().unwrap() };
+    assert_eq!(got, "hello");
+}
+
+// ---------------------------------------------------------------------------
+// PyMutex contention: N threads racing one mutex (audit 2026-11-28 finding 6:
+// the old parking shape self-deadlocked the FIRST time two threads contended,
+// because the outer registry guard was held across the parking loop's
+// re-lock). This test times out (not just fails) on the old code.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pymutex_contended_lock_across_threads_completes() {
+    static MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = MU.lock().unwrap_or_else(|p| p.into_inner());
+    let mu = Box::leak(Box::new(0u8)) as *mut u8 as *mut std::ffi::c_void;
+    // Raw pointer can't cross thread::spawn; the usize address can.
+    let mu_addr = mu as usize;
+    let n_threads = 8;
+    let rounds = 25;
+    let handles: Vec<_> = (0..n_threads)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mu = mu_addr as *mut std::ffi::c_void;
+                for _ in 0..rounds {
+                    // SAFETY: test FFI call — mu is the leaked allocation's address, never freed (issue #27 SAFETY wave).
+                    unsafe {
+                        PyMutex_Lock(mu);
+                        assert_eq!(PyMutex_IsLocked(mu), 1);
+                        PyMutex_Unlock(mu);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        assert!(h.join().is_ok(), "worker panicked");
+    }
+    // SAFETY: test FFI call — mu is leaked above and never freed (issue #27 SAFETY wave).
+    assert_eq!(unsafe { PyMutex_IsLocked(mu) }, 0, "mutex released at end");
+}
+
+// ---------------------------------------------------------------------------
 // PyMem front
 // ---------------------------------------------------------------------------
 

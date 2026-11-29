@@ -209,37 +209,43 @@ fn aot_run() -> i32 {
 /// drift would misalign the FIRST row — guarded by the static assert
 /// above (the assembler's MANIFEST_ROW_SIZE is the same 64).
 fn register_manifest() {
-    // Manifest symbol address (relocated by the static linker).
+    // Audit 2026-11-28: ALIGNMENT-PROOF walk (ported from ap-aot-crt-hybrid).
+    // The previous shape cast the whole row array via
+    // slice::from_raw_parts(base.add(1) as *const ManifestRow, count), which
+    // requires 8-byte alignment that cranelift-object's align-1 data symbols
+    // do not guarantee; the hybrid sibling measured a ...f (non-8-aligned)
+    // manifest address and got a misaligned-slice UB abort. Reading every u64
+    // through read_unaligned never is.
     let base = std::ptr::addr_of!(ap_aot_manifest) as *const u64;
-    // SAFETY: ap_aot_manifest is the u64 row count link.rs emits as the
-    // first word of the manifest blob (read_unaligned: linker placement
-    // makes no alignment promise).
-    let count = unsafe { base.read_unaligned() } as usize;
-    // SAFETY: link.rs emits count 64-byte rows (MANIFEST_ROW_SIZE, pinned
-    // by the const assert below) immediately after the count word, in the
-    // binary's read-only data for the process lifetime.
-    let rows = unsafe { std::slice::from_raw_parts(base.add(1) as *const ManifestRow, count) };
+    let word = |k: usize| -> u64 {
+        // SAFETY: k indexes u64 words inside the manifest blob (count word +
+        // count 64-byte rows), laid out by the link contract in the binary's
+        // read-only image for the process lifetime; read_unaligned is
+        // deliberate — the symbol can land non-8-aligned.
+        unsafe { base.add(k).read_unaligned() }
+    };
+    let count = word(0) as usize;
     let mut entries = Vec::with_capacity(count);
-    for row in rows {
-        // SAFETY: qualname_ptr/len come from a row inside the link.rs
-        // manifest blob; the pair names bytes of that same read-only image
-        // (null/zero rows are handled inline).
+    for i in 0..count {
+        let w = |k: usize| word(1 + i * (MANIFEST_ROW_SIZE / 8) + k);
+        // SAFETY: w(0)/w(1) are the qualname (ptr, len) words of row i
+        // inside the link.rs manifest blob; the pair names bytes of that
+        // same read-only image (null/zero rows are handled inline).
         let qualname = unsafe {
-            let p = row.qualname_ptr as *const u8;
-            let n = row.qualname_len as usize;
+            let p = w(0) as *const u8;
+            let n = w(1) as usize;
             if p.is_null() || n == 0 {
                 String::new()
             } else {
                 String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
             }
         };
-        // SAFETY: names_ptr/len come from a row inside the link.rs manifest
-        // blob and name an array of n 16-byte (ptr, len) pairs, each pair's
-        // ptr living in the same read-only image (null/zero entries handled
-        // inline).
+        // SAFETY: w(4)/w(5) name an array of n 16-byte (ptr, len) pairs
+        // inside the link.rs manifest blob, each pair's ptr living in the
+        // same read-only image (null/zero entries handled inline).
         let names: Vec<String> = unsafe {
-            let p = row.names_ptr as *const u8;
-            let n = row.names_len as usize;
+            let p = w(4) as *const u8;
+            let n = w(5) as usize;
             let mut out = Vec::with_capacity(n);
             for cursor in 0..n {
                 let ptr = p.add(cursor * 16).cast::<u64>().read_unaligned() as *const u8;
@@ -256,11 +262,11 @@ fn register_manifest() {
         };
         entries.push(ap_run::AotFnEntry {
             qualname,
-            code_ptr: row.entry_ptr as *const u8,
-            num_slots: row.num_slots as u32,
+            code_ptr: w(2) as *const u8,
+            num_slots: w(3) as u32,
             name_table: names,
-            ic_ptr: row.ic_ptr as *mut u8,
-            ic_len: row.ic_len as u32,
+            ic_ptr: w(6) as *mut u8,
+            ic_len: w(7) as u32,
         });
     }
     if std::env::var_os("APX_AOT_DEBUG").is_some() {

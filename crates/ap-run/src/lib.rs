@@ -37,6 +37,8 @@ pub mod generators;
 pub mod importer;
 pub mod interp;
 pub mod iter;
+/// Unwind guard for the 02.05g GC capture point (audit 2026-11-28 finding 7).
+pub mod capture_guard;
 /// Leaf 02.05a: the JIT entry hook + tier-dispatch seam (tier mode
 /// resolution, HostCallbacks impl, compile cache, jit_call_body).
 pub mod jit_hook;

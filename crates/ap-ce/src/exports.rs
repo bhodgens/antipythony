@@ -136,10 +136,16 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+    // CPython ABI: NULL is accepted and yields NaN with an SystemError set;
+    // dereferencing it here would be UB (audit finding 3).
+    if o.is_null() {
+        err_set("SystemError", "PyFloat_AsDouble: NULL input");
+        return f64::NAN;
+    }
     let h = o as CeHandle;
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Float(x)) => *x,
@@ -181,10 +187,25 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize) -> PyObjPtr {
+    // CPython ABI: n < 0 means "strlen(s)" and requires a NUL-terminated s;
+    // passing it through `as usize` would wrap to a ~2^63 len and read the
+    // whole heap (audit finding 5).
+    if n < 0 {
+        if s.is_null() {
+            err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
+            return std::ptr::null_mut();
+        }
+        let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+        return new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr;
+    }
     if s.is_null() {
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
         return std::ptr::null_mut();
     }
+    // SAFETY: s is non-null (checked above) and names at least n readable
+    // bytes (n >= 0 here — the negative arm above handled the strlen case),
+    // per the C API contract. (No inner block needed: this fn is already an
+    // unsafeness context, so the raw-parts call needs no extra marker.)
     let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
     let owned = String::from_utf8_lossy(bytes).into_owned();
     new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
@@ -198,10 +219,19 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     o: PyObjPtr,
     size_out: *mut isize,
 ) -> *const c_char {
+    // CPython ABI: NULL is accepted and yields NULL + SystemError;
+    // dereferencing it here would be UB (audit finding 4).
+    if o.is_null() {
+        err_set("SystemError", "PyUnicode_AsUTF8AndSize: NULL input");
+        if !size_out.is_null() {
+            *size_out = -1;
+        }
+        return std::ptr::null();
+    }
     let h = o as CeHandle;
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Str(s)) => {

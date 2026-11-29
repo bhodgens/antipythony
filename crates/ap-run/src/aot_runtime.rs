@@ -149,6 +149,11 @@ pub fn call_body(
     // own frame) and the frame outlives the code() call below; clear_capture_point()
     // runs on every exit path immediately after, per rootscan's capture-point contract.
     unsafe { ap_gc::set_capture_point(ap_gc::caller_frame_pointer()) };
+    // Audit 2026-11-28 finding 7: a panic in code() (host callback unwind)
+    // must not leave a stale capture point for the next GC fp-chain walk.
+    // The guard clears it during unwind; the explicit clear below stays for
+    // the linear path (the clear is idempotent).
+    let _capture_guard = crate::capture_guard::CapturePointGuard;
     let call_r = code(&mut ctx as *mut ExecCtx);
     ap_gc::clear_capture_point();
 
