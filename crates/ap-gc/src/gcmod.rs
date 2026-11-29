@@ -1719,6 +1719,23 @@ fn run_callbacks_gen(phase: &'static str, collected: usize, generation: usize) {
     }
 }
 
+/// (c) of the C1 weakref-liveness rule: the registry row for `addr` holds the
+/// ONLY strong clone (`strong_count == 1` is the registry's own), so no
+/// external holder remains — the target was released by plain refcount.
+///
+/// This is the case the sweep could not see before: an object released by
+/// refcount is already unreachable (the subtract-refs seeding skips it, so it
+/// dies in this same pass when in scope) — but a SCOPED (gen-0/gen-1) pass
+/// never looks at out-of-scope rows, so its weakref entries stayed "live"
+/// while the registry clone kept the address unrecycled. The moment a later
+/// pass drops the row, the address is free for the next allocation and those
+/// entries name the SUCCESSOR.
+fn registry_row_only(reg: &RegState, addr: usize) -> bool {
+    reg.registry
+        .get(&addr)
+        .is_some_and(|t| strong_count_of(&t.value) <= 1)
+}
+
 /// 02.09b: post-pass weakref sweep (was `sweep_weakrefs(registry, ...)` —
 /// the caller held the registry borrow under the thread_local model; the
 /// process-global model takes a short registry lock here instead). The
@@ -1737,7 +1754,15 @@ fn sweep_weakrefs_post_pass(truly_resurrected: &HashSet<usize>) {
     let mut w = weak_state().lock().unwrap_or_else(|p| p.into_inner());
     for e in w.entries.iter_mut() {
         if !e.dead
-            && (died.contains(&e.target) || !reg.registry.contains_key(&e.target))
+            && (died.contains(&e.target)
+                || !reg.registry.contains_key(&e.target)
+                // C1: released by refcount — the registry row is the only
+                // clone left. (`gc.freeze` does not exempt this: freeze
+                // stops the COLLECTOR from sweeping the row, while CPython's
+                // refcount deallocates the target and kills its refs
+                // regardless — probed 3.14.7: freeze + del + collect => the
+                // ref reads None.)
+                || registry_row_only(&reg, e.target))
             // C-22/gc008: a __del__ that resurrected its object put it
             // back in the reachable set — the weakref must NOT fire.
             && !truly_resurrected.contains(&e.target)
@@ -1867,18 +1892,45 @@ pub fn is_tracked(v: &Value) -> bool {
 }
 
 /// Weakref liveness for the ap-run weakref surface.
-/// hp-nursery: ledger-resident targets are alive (a fresh container holding
-/// a weakref must not report dead before its flush).
+///
+/// C1 (bughunt 2026-11-28, leaf 01-weakref-liveness): registry MEMBERSHIP
+/// alone was the defect — the registry's own clone keeps a target that
+/// Python already released registered until the next pass, and once the
+/// address is recycled the row (and any read keyed on it) names the
+/// SUCCESSOR object. The rule is now:
+///   (b) no tracked row (registry entry, or a pre-flush ledger row) for the
+///       address -> dead;
+///   (c) the row holds the ONLY strong clone (`strong_count == 1` is the
+///       row's own) -> no external holder, i.e. the target was released by
+///       plain refcount -> dead.
+/// A target that still has an external holder (frame slot, root dict,
+/// container edge) reads >= 2 and stays alive.
+///
+/// hp-nursery: ledger-resident targets answer from their row the same way
+/// (the row also owns one clone; a fresh container held by a frame or dict
+/// reads >= 2).
 pub fn weakref_alive(target_addr: usize) -> bool {
     if target_addr == 0 {
         return false;
     }
-    pending_contains(target_addr)
-        || reg_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .registry
-            .contains_key(&target_addr)
+    // Count UNDER the row's own borrow: taking a Value clone first would add
+    // an external-looking +1 and make every row-only object read alive —
+    // exactly the shape of the bug (c) removes.
+    let pending_live = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .find(|r| r.addr == target_addr)
+            .is_some_and(|r| strong_count_of(&r.value) > 1)
+    });
+    if pending_live {
+        return true;
+    }
+    reg_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .registry
+        .get(&target_addr)
+        .is_some_and(|t| strong_count_of(&t.value) > 1)
 }
 
 // C8 (memperf audit 2026-11-06): side index target-addr -> positions in

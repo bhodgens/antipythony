@@ -92,7 +92,6 @@ fn check(name: &str, src: &str) {
 // an unrelated live object instead of None.
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "C1 OPEN: weakref dead-flip misses refcount-freed targets (the registry clone keeps the object 'alive' so sweep never marks dead); needs a registry-count-vs-external-refs liveness rule in ap-gc; see .hermes/audits/2026-11-27-fixwave-incident.md continuation"]
 fn c1_weakref_dead_stays_none_after_addr_reuse() {
     common::interpreter_gate();
     check(
