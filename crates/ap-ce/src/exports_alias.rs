@@ -104,6 +104,16 @@ alias_type_layout! {
     PyInstanceMethod_Type;
 }
 
+/// The populated layout-cell address for a _Type symbol name (the T5-mint
+/// foreign-type face: foreign static type objects default their tp_base/
+/// ob_type to these cells). Resolves AFTER resolve_all() — the words are
+/// populated by the one-time install; the ADDRESS is stable from static
+/// init. None for a non-layout name.
+pub fn cell_address(name: &str) -> Option<usize> {
+    let idx = crate::exports_typelayout::name_index_pub(name)?;
+    Some(layout_cell_addrs()[idx] as usize)
+}
+
 /// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
 /// (the populate_all contract). SAFETY: addr_of_mut! on the exported
 /// statics — Rust marks non-mut statics immutable in ITS type system, but

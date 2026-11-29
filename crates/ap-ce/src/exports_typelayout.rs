@@ -176,6 +176,11 @@ fn name_index(name: &str) -> Option<usize> {
     LAYOUT_NAMES.iter().position(|n| *n == name)
 }
 
+/// Pub face of `name_index` (the alias-cell lookup route).
+pub fn name_index_pub(name: &str) -> Option<usize> {
+    name_index(name)
+}
+
 /// CPython 3.14 arm64 instance sizeof values (allocation math consumers).
 fn basicsize(name: &str) -> u64 {
     match name {
