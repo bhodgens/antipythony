@@ -1,0 +1,10 @@
+A val_with_err -> SystemError: <built-in function val_with_err> returned a result with an exception set
+B occurred_on_entry after -> 0
+C dict_lookup fresh miss -> None
+D val_with_err again -> SystemError: <built-in function val_with_err> returned a result with an exception set
+E dict_lookup after stale -> None
+F null_with_err -> ValueError: boom
+G null_no_err -> SystemError: <built-in function null_no_err> returned NULL without setting an exception
+H raise_then_clear -> 7
+I occurred_on_entry final -> 0
+J hit -> 1

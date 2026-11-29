@@ -1,0 +1,2 @@
+import: SystemError: initialization of g7_init_stale raised unreported exception
+sanity: 2

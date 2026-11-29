@@ -3,6 +3,8 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::RwLock;
 use std::sync::{Mutex, OnceLock};
 
 use ap_obj::dict::PyDict;
@@ -107,14 +109,81 @@ impl std::fmt::Debug for CePayload {
     }
 }
 
+/// G5 (bughunt 2026-11-28): the handle payload used to be a `RefCell`, which
+/// panics ("already borrowed") the instant two C threads touch one shared
+/// handle — a shape the no-GIL runtime legitimately allows (a C extension
+/// hands one PyObject* to several threads). It is now an `RwLock`:
+/// concurrent readers block instead of panicking and a writer gets
+/// exclusive access; the guard types below keep the S0 call-site spelling
+/// (`payload.borrow()` / `payload.borrow_mut()` / `.take()`) so every arm
+/// that reaches the payload compiles unchanged.
+///
+/// Lock discipline (why this cannot self-deadlock, unlike RefCell it does
+/// not panic — it blocks):
+///   * a read guard must not outlive the expression that inspects the
+///     payload, and no arm may take a WRITE guard on the same handle while
+///     it holds a read guard. Where an arm converts handles it holds only a
+///     CLONED copy of the payload (exports_containers `list_of`,
+///     ce_bridge `runtime_pycall` args), never the guard itself;
+///   * a write guard must not call a helper that re-borrows the SAME handle
+///     — compute the value BEFORE taking the guard. PyDict_SetItemString /
+///     PyModule_AddObject hoist `to_value` out for exactly this reason
+///     (`d[k] = d` is legal C).
+pub struct PayloadSlot(RwLock<Option<CePayload>>);
+
+impl PayloadSlot {
+    pub fn new(payload: Option<CePayload>) -> Self {
+        PayloadSlot(RwLock::new(payload))
+    }
+
+    /// Shared access (the old `RefCell::borrow`).
+    pub fn borrow(&self) -> PayloadRead<'_> {
+        PayloadRead(self.0.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Exclusive access (the old `RefCell::borrow_mut`).
+    pub fn borrow_mut(&self) -> PayloadWrite<'_> {
+        PayloadWrite(self.0.write().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+/// Read guard returned by [`PayloadSlot::borrow`].
+pub struct PayloadRead<'a>(std::sync::RwLockReadGuard<'a, Option<CePayload>>);
+
+impl std::ops::Deref for PayloadRead<'_> {
+    type Target = Option<CePayload>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Write guard returned by [`PayloadSlot::borrow_mut`].
+pub struct PayloadWrite<'a>(std::sync::RwLockWriteGuard<'a, Option<CePayload>>);
+
+impl std::ops::Deref for PayloadWrite<'_> {
+    type Target = Option<CePayload>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PayloadWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// The opaque struct C pointers point at. Layout is OURS: ob_refcnt first
-/// (so header macros resolve against it), payload in a RefCell.
+/// (so header macros resolve against it), payload behind an RwLock.
 #[repr(C)]
 pub struct CeObject {
     /// Emulated refcount (survey commitment 1). Never drives reclamation.
-    pub ob_refcnt: isize,
+    /// G5 (bughunt 2026-11-28): atomic — a C extension may INCREF/DECREF a
+    /// shared handle from several threads (a plain isize there is a data
+    /// race the C side is entitled to perform).
+    pub ob_refcnt: AtomicIsize,
     pub ob_type: CeKind,
-    pub payload: RefCell<Option<CePayload>>,
+    pub payload: PayloadSlot,
 }
 
 pub type CeHandle = *mut CeObject;
@@ -141,9 +210,9 @@ pub fn py_false() -> CeHandle {
 
 fn immortal(kind: CeKind, payload: CePayload) -> usize {
     let o = Box::new(CeObject {
-        ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
+        ob_refcnt: AtomicIsize::new(isize::MAX), // immortal: INCREF/DECREF never reach 0
         ob_type: kind,
-        payload: RefCell::new(Some(payload)),
+        payload: PayloadSlot::new(Some(payload)),
     });
     Box::into_raw(o) as usize
 }
@@ -154,9 +223,9 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     Box::into_raw(Box::new(CeObject {
-        ob_refcnt: 1,
+        ob_refcnt: AtomicIsize::new(1),
         ob_type: kind,
-        payload: RefCell::new(Some(payload)),
+        payload: PayloadSlot::new(Some(payload)),
     }))
 }
 
@@ -287,11 +356,19 @@ pub fn note_transient_payload(handle_addr: usize, target_addr: usize) {
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {
     // SAFETY: h is a Box::into_raw'd CeObject (new_handle/from_value) that
+    // is never freed; the atomic add is the G5 thread-safety fix.
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX {
-            *r += 1;
-        }
+        let r = &(*h).ob_refcnt;
+        // Saturated add: the immortal sentinel (isize::MAX) must never be
+        // reached by ordinary traffic — an overflowing refcount would
+        // silently turn a real object immortal.
+        let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            if c == isize::MAX {
+                None
+            } else {
+                Some(c.saturating_add(1))
+            }
+        });
     }
 }
 
@@ -415,11 +492,18 @@ pub fn ce_dealloc(h: CeHandle) {
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
 fn drop_refcnt(h: CeHandle) {
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed (tracing
+    // GC owns memory); the atomic subtract is the G5 thread-safety fix.
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX && *r > 0 {
-            *r -= 1;
-        }
+        let r = &(*h).ob_refcnt;
+        // No decrement below zero and none for immortals — the same guards
+        // the previous plain-isize code had, now without the data race.
+        let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            if c == isize::MAX || c <= 0 {
+                None
+            } else {
+                Some(c - 1)
+            }
+        });
     }
 }
 
@@ -432,7 +516,7 @@ fn read_refcnt(h: CeHandle) -> isize {
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed; this is
     // a race-tolerated refcount read by design (the emulation never drives
     // reclamation — the tracing GC owns memory).
-    unsafe { (*h).ob_refcnt }
+    unsafe { (*h).ob_refcnt.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 // ---------------------------------------------------------------------------

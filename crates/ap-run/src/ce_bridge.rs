@@ -16,7 +16,7 @@
 use crate::exc_hier::ExceptionValue;
 use crate::Flow;
 use ap_ce::ffi_types::PyObjPtr;
-use ap_ce::state::{ce_newref, err_is_set, err_take, from_value, CeHandle, CeKind, CePayload};
+use ap_ce::state::{ce_newref, err_take, from_value, CeHandle, CeKind, CePayload};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 
@@ -41,13 +41,17 @@ unsafe extern "C" fn runtime_pycall(
         ap_ce::state::err_set("SystemError", "PyObject_Call: bad callable handle");
         return std::ptr::null_mut();
     };
-    let arg_vals: Vec<Value> = match (&*(args as CeHandle)).payload.borrow().as_ref() {
-        Some(CePayload::Tuple(items)) => items
-            .iter()
-            .filter_map(|h| ap_ce::value_conv::to_value(*h))
-            .collect(),
+    // G5: clone the arg-handle vec under a SHORT payload read guard, then
+    // convert outside it (the conversions must not run under this handle's
+    // payload lock).
+    let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref() {
+        Some(CePayload::Tuple(items)) => items.clone(),
         _ => Vec::new(),
     };
+    let arg_vals: Vec<Value> = arg_handles
+        .iter()
+        .filter_map(|h| ap_ce::value_conv::to_value(*h))
+        .collect();
     // kwargs dict-or-NULL (CPython PyObject_Call shape).
     let kw_pairs: Vec<(String, Value)> = if kwds.is_null() {
         Vec::new()
@@ -201,18 +205,42 @@ fn args_to_handle(args: &[Value]) -> CeHandle {
     t
 }
 
-/// Handle -> Result<Value, Flow>: NULL => take the error state => raise.
-fn handle_to_result(h: *mut ap_ce::state::CeObject) -> Result<Value, Flow> {
+/// `SystemError: <label> returned a result with an exception set`, with the
+/// C function's own error chained as `__cause__` — CPython's
+/// `_Py_CheckFunctionResult` shape.
+fn result_with_error(label: &str, class: &str, msg: String) -> Flow {
+    let mut ev = ExceptionValue::msg(
+        "SystemError",
+        format!("{label} returned a result with an exception set"),
+    );
+    ev.cause = Some(Box::new(ExceptionValue::msg(class, msg)));
+    Flow::Raise(ev)
+}
+
+/// Handle -> Result<Value, Flow>: the CPython call-boundary contract
+/// (`_Py_CheckFunctionResult`).
+///
+/// G7 (bughunt 2026-11-28): the error indicator is consulted FIRST, before
+/// the returned value is even looked at. An exception set on return means
+/// the value is NOT meaningful (CPython ignores it), so the boundary raises
+/// `SystemError: <label> returned a result with an exception set` and
+/// CONSUMES the indicator. The old code read-and-discarded it
+/// (`let _ = err_is_set();`), returned the value, and left a stale flag that
+/// the next unrelated C call observed (probe p3/run3c: `after stale: miss ->
+/// RAISED SystemError lookup failed`).
+fn handle_to_result(h: *mut ap_ce::state::CeObject, label: &str) -> Result<Value, Flow> {
     if h.is_null() {
         if let Some((class, msg)) = err_take() {
             return Err(raise(&class, msg));
         }
         return Err(raise(
             "SystemError",
-            "C extension returned NULL without an error",
+            format!("{label} returned NULL without setting an exception"),
         ));
     }
-    let _ = err_is_set(); // read to keep the fn total
+    if let Some((class, msg)) = err_take() {
+        return Err(result_with_error(label, &class, msg));
+    }
     Ok(ap_ce::value_conv::to_value(h).unwrap_or(Value::None))
 }
 
@@ -281,6 +309,26 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             }
             _ => return Err(raise("SystemError", format!("unknown ce slot '{entry}'"))),
         };
+        // G7: the CPython-visible label for this callable, so the
+        // call-boundary SystemError reads like CPython's
+        // "<built-in function NAME> returned ...".
+        let label = match entry.as_str() {
+            "__new__" => "<built-in function __new__>".to_string(),
+            "__init__" => "<built-in function __init__>".to_string(),
+            e if e.starts_with('m') => e[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|mi| snap.methods.get(mi))
+                .map(|(n, _, _)| format!("<built-in function {n}>"))
+                .unwrap_or_else(|| format!("<built-in function spec{spec_index}>")),
+            e if e.starts_with('g') => e[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|gi| snap.getsets.get(gi))
+                .map(|(n, _, _)| format!("<built-in function {n}>"))
+                .unwrap_or_else(|| format!("<built-in function spec{spec_index}>")),
+            _ => format!("<built-in function spec{spec_index}>"),
+        };
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[ap-ce] marker {full} entry={entry} nargs={}", args.len());
         }
@@ -318,8 +366,15 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             }
             return Err(raise(
                 "SystemError",
-                "C function returned NULL without setting an error",
+                format!("{label} returned NULL without setting an exception"),
             ));
+        }
+        // G7: an exception set on a NON-NULL return makes the value
+        // meaningless (CPython `_Py_CheckFunctionResult`); consume the
+        // indicator HERE so it cannot go stale into the next C call — this
+        // also covers the tp_new route below, which ignores `r`.
+        if let Some((class, msg)) = err_take() {
+            return Err(result_with_error(&label, &class, msg));
         }
         let _ = ce_newref(r as CeHandle);
         if is_new {
@@ -329,7 +384,7 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             // faithfully (payload + identity, not a repr pin).
             return alloc_ce_instance(spec_index);
         }
-        handle_to_result(r as CeHandle)
+        handle_to_result(r as CeHandle, &label)
     })())
 }
 
@@ -400,17 +455,37 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
         // METH_FASTCALL-shaped (self, args) handle ABI; both handle args were just minted
         // by from_value/args_to_handle and outlive the call; the NULL return is handled.
         let r = unsafe { (f)(self_h as PyObjPtr, args_h as PyObjPtr) };
+        let label = format!(
+            "<built-in function {}>",
+            fname.rsplit('.').next().unwrap_or(fname)
+        );
         if r.is_null() {
             if let Some((class, msg)) = err_take() {
                 return Err(raise(&class, msg));
             }
             return Err(raise(
                 "SystemError",
-                "C function returned NULL without setting an error",
+                format!("{label} returned NULL without setting an exception"),
             ));
         }
-        handle_to_result(r as CeHandle)
+        handle_to_result(r as CeHandle, &label)
     })())
+}
+
+/// G7: the import seam's call-boundary rule (CPython
+/// `_PyImport_LoadDynamicModuleWithSpec`). A PyInit that hands back a module
+/// object with the exception indicator still set is
+/// `SystemError: initialization of <mod> raised unreported exception`, and
+/// the indicator is CONSUMED — leaving it set let the next unrelated C call
+/// observe a stale error (probe g7_init_stale).
+fn take_init_error(name: &str) -> Option<Flow> {
+    let (class, msg) = err_take()?;
+    let mut ev = ExceptionValue::msg(
+        "SystemError",
+        format!("initialization of {name} raised unreported exception"),
+    );
+    ev.cause = Some(Box::new(ExceptionValue::msg(&class, msg)));
+    Some(Flow::Raise(ev))
 }
 
 /// Route 3: the import seam. Returns the module Value for a registered
@@ -430,6 +505,11 @@ pub fn native_ce_module(
         // binary exports them via -export_dynamic — the source-shim model).
         if !ensure_loaded(name) {
             return None;
+        }
+        // G7: the dlopen route calls PyInit directly, so the import-seam
+        // error check lands here.
+        if let Some(flow) = take_init_error(name) {
+            return Some(Err(flow));
         }
     }
     if ap_ce::api::module_registered(name) {
@@ -455,6 +535,11 @@ pub fn native_ce_module(
             "ImportError",
             format!("extension module '{name}' init failed"),
         )));
+    }
+    // G7: the same import-seam rule when the init ran through the
+    // registered-init shim instead of the dlopen fast path.
+    if let Some(flow) = take_init_error(name) {
+        return Some(Err(flow));
     }
     let _ = h;
     match ap_ce::api::module_ns(name) {

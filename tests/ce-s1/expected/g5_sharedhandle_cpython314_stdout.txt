@@ -1,0 +1,6 @@
+dict type: dict
+workers done: 6 of 6
+errors: []
+dict size: 1
+dict k is int: True
+refcnt positive: True

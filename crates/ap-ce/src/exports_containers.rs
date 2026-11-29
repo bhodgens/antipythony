@@ -60,19 +60,20 @@ fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
-    unsafe {
-        let p = (&*h).payload.borrow();
-        match p.as_ref() {
-            Some(CePayload::List(items)) => {
-                let vals: Vec<Value> = items
-                    .iter()
-                    .filter_map(|hh| crate::value_conv::to_value(*hh))
-                    .collect();
-                Some(PyList::from_vec(vals))
-            }
+    // G5: clone the item-handle vec under a SHORT read guard and convert
+    // AFTER it drops — the conversions must not run under this handle's
+    // payload lock (a writer queueing behind them would stall the thread).
+    let items = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::List(items)) => Some(items.clone()),
             _ => None,
         }
-    }
+    }?;
+    let vals: Vec<Value> = items
+        .iter()
+        .filter_map(|hh| crate::value_conv::to_value(*hh))
+        .collect();
+    Some(PyList::from_vec(vals))
 }
 
 fn tuple_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {

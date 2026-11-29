@@ -39,9 +39,14 @@ pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
         0
     } else {
         // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
-        // CeObject the ce layer never frees; this is a plain isize read of the
-        // emulated refcount field.
-        unsafe { (*(o as CeHandle)).ob_refcnt }
+        // CeObject the ce layer never frees; this is a plain atomic read of the
+        // emulated refcount field (G5: atomic, so shared-handle traffic is
+        // race-free).
+        unsafe {
+            (*(o as CeHandle))
+                .ob_refcnt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
@@ -449,6 +454,10 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         err_set("SystemError", "PyDict_SetItemString: NULL argument");
         return -1;
     }
+    // G5: convert the value BEFORE taking the write guard. `d[k] = d` is
+    // legal C, and to_value on the SAME handle would need this lock's read
+    // side — write-then-read on one thread blocks forever.
+    let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // SAFETY: k was null-checked and is NUL-terminated (PyDict_SetItemString
     // contract), so from_ptr is in-bounds; h is a live minted handle, the
     // deref valid, the borrow_mut short (worker-serialization protocol).
@@ -456,7 +465,7 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
         if let Some(CePayload::Dict(d)) = &mut *(&*h).payload.borrow_mut() {
             let _ = d.set(
                 ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
-                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+                val,
             );
             0
         } else {
@@ -499,6 +508,9 @@ pub unsafe extern "C" fn PyModule_AddObject(
         err_set("SystemError", "PyModule_AddObject: NULL argument");
         return -1;
     }
+    // G5: hoist the value conversion out of the write guard (same-handle
+    // self-add would re-enter the payload lock's read side).
+    let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -506,7 +518,7 @@ pub unsafe extern "C" fn PyModule_AddObject(
         if let Some(CePayload::Module { ns, .. }) = &mut *(&*h).payload.borrow_mut() {
             let _ = ns.set(
                 ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
-                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+                val,
             );
             0
         } else {

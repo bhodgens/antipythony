@@ -1,0 +1,7 @@
+locked: True
+after unlock: False
+contended handoff: ACQUIRED
+stress errors: []
+stress finished: True
+stress under 5s: True
+final is_locked: False

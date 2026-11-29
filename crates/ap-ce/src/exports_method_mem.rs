@@ -315,22 +315,51 @@ static METHOD_PARTS: std::sync::Mutex<Option<std::collections::HashMap<usize, (u
 // ---------------------------------------------------------------------------
 
 /// PyMutex state per caller-allocated struct. `locked` mirrors CPython's
-/// bit 0 (IsLocked reads it); the Condvar parks contending Lock calls
-/// (genuine blocking, matching CPython's ParkMutex semantics).
+/// bit 0 (IsLocked reads it); `park` + `cv` implement the blocking handshake
+/// (CPython's ParkMutex semantics) WITHOUT ever holding the registry mutex.
+///
+/// G2 (bughunt 2026-11-28): entries are `Arc`s so a Lock/Unlock call can
+/// clone the state and DROP the registry guard before parking. The previous
+/// shape held the registry `MutexGuard` across the wait loop and then called
+/// `PYMUTEX.lock()` again inside it — a re-lock of a non-reentrant
+/// `std::sync::Mutex` on the same thread, i.e. a guaranteed self-deadlock as
+/// soon as one thread contended. It also wedged the registry for every later
+/// PyMutex call in the process.
 struct PyMutexState {
     locked: std::sync::atomic::AtomicBool,
+    /// Serializes the parked-waiter handshake: a waiter holds it across the
+    /// predicate check and releases it inside `wait`; Unlock takes it to
+    /// store `false` + notify, so no wakeup can be lost between the two.
+    /// It is NOT the C mutex itself — the C mutex is `locked`.
+    park: std::sync::Mutex<()>,
     cv: std::sync::Condvar,
 }
 
-static PYMUTEX: std::sync::Mutex<Option<std::collections::HashMap<usize, PyMutexState>>> =
-    std::sync::Mutex::new(None);
+static PYMUTEX: std::sync::Mutex<
+    Option<std::collections::HashMap<usize, std::sync::Arc<PyMutexState>>>,
+> = std::sync::Mutex::new(None);
 
-fn mutex_state(addr: usize) -> bool {
+/// Look up an EXISTING entry (no install): IsLocked/Unlock never register.
+fn mutex_state(addr: usize) -> Option<std::sync::Arc<PyMutexState>> {
     let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref()
-        .and_then(|m| m.get(&addr))
-        .map(|s| s.locked.load(std::sync::atomic::Ordering::Acquire))
-        .unwrap_or(false)
+    g.as_ref().and_then(|m| m.get(&addr)).cloned()
+}
+
+/// Look up or install the entry, returning a strong handle to it. The
+/// registry guard is released on return (the G2 fix: no guard outlives this
+/// call).
+fn mutex_state_or_install(addr: usize) -> std::sync::Arc<PyMutexState> {
+    let mut g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    map.entry(addr)
+        .or_insert_with(|| {
+            std::sync::Arc::new(PyMutexState {
+                locked: std::sync::atomic::AtomicBool::new(false),
+                park: std::sync::Mutex::new(()),
+                cv: std::sync::Condvar::new(),
+            })
+        })
+        .clone()
 }
 
 /// PyMutex_Lock — blocks until the lock is held by this caller.
@@ -339,40 +368,14 @@ pub unsafe extern "C" fn PyMutex_Lock(m: *mut c_void) {
     if m.is_null() {
         return;
     }
-    let addr = m as usize;
-    // Install the state on first use (CPython: static PyMutex m = {0}).
-    {
-        let mut g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-        let map = g.get_or_insert_with(std::collections::HashMap::new);
-        map.entry(addr).or_insert_with(|| PyMutexState {
-            locked: std::sync::atomic::AtomicBool::new(false),
-            cv: std::sync::Condvar::new(),
-        });
-    }
-    // The registry guard is the parking lock. The per-mutex locked flag is
-    // an atomic; parking rides a timed wait on the registry's condvar so
-    // the guard types stay simple across the FFI.
-    let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-    let map = g.as_ref().expect("just installed");
-    let st = map.get(&addr).expect("installed above");
+    // Install the state on first use (CPython: static PyMutex m = {0}) and
+    // immediately release the registry lock — the Arc keeps the state alive.
+    let st = mutex_state_or_install(m as usize);
+    let mut guard = st.park.lock().unwrap_or_else(|p| p.into_inner());
     while st.locked.swap(true, std::sync::atomic::Ordering::Acquire) {
-        // Park on the registry condvar (borrow scope ends before wait).
-        let cv = {
-            let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-            let st2 = g2
-                .as_ref()
-                .expect("installed above")
-                .get(&addr)
-                .expect("installed above");
-            &st2.cv as *const std::sync::Condvar
-        };
-        // SAFETY: the state lives in the process-global registry (never
-        // removed), so the condvar pointer stays valid; re-lock for wait.
-        let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: cv points at the registry entry's Condvar; entries are never
-        let cv = unsafe { &*cv };
-        let _ = cv.wait_timeout(g2, std::time::Duration::from_millis(1));
-        // loop retries the swap; Unlock's notify wakes us early
+        // Park on THIS mutex's condvar; `wait` releases `guard` and the
+        // Unlock side cannot slip between the swap above and this wait.
+        guard = st.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
     }
 }
 
@@ -382,14 +385,14 @@ pub unsafe extern "C" fn PyMutex_Unlock(m: *mut c_void) {
     if m.is_null() {
         return;
     }
-    let addr = m as usize;
-    let mut g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(map) = g.as_mut() {
-        if let Some(st) = map.get_mut(&addr) {
-            st.locked.store(false, std::sync::atomic::Ordering::Release);
-            st.cv.notify_one();
-        }
-    }
+    // Never install on unlock: an unlock of an untouched mutex is a no-op
+    // (the registry only grows from Lock, matching the pre-fix behaviour).
+    let Some(st) = mutex_state(m as usize) else {
+        return;
+    };
+    let _g = st.park.lock().unwrap_or_else(|p| p.into_inner());
+    st.locked.store(false, std::sync::atomic::Ordering::Release);
+    st.cv.notify_one();
 }
 
 /// PyMutex_IsLocked (CPython cpython/lock.h — the probe surface the
@@ -399,7 +402,10 @@ pub unsafe extern "C" fn PyMutex_IsLocked(m: *mut c_void) -> c_int {
     if m.is_null() {
         return 0;
     }
-    if mutex_state(m as usize) {
+    let Some(st) = mutex_state(m as usize) else {
+        return 0; // never locked: no registry entry, so it cannot be held
+    };
+    if st.locked.load(std::sync::atomic::Ordering::Acquire) {
         1
     } else {
         0
