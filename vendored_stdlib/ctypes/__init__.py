@@ -1,29 +1,43 @@
-"""antipythony deviation shim — ctypes (v0: the file:// gate's
-scrapy.utils.display only probes libc for terminal width; everything else
-is inert)."""
+"""antipythony deviation shim — ctypes (v2: REAL dlopen via native _ctypes).
+
+v0 was the inert scrapy-era probing shim (CDLL attribute calls returned 0).
+v2 (T5 chain R2): the torch chain's `ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)`
+at torch/__init__.py:380 needs the real native dlopen face — RTLD_* constants
+and a CDLL that actually dlopens, with dlerror-text OSErrors and dlsym-backed
+attribute access — all provided by the native `_ctypes` module
+(crates/ap-run/src/ctypes_mod.rs), mirroring CPython's thin-ctypes-over-_ctypes
+split.
+
+DEVIATION from CPython ctypes.py: Structure/Union/Array/_Pointer/CFuncPtr stay
+the shim's own inert Python classes instead of `from _ctypes import ...` —
+the native face does not implement the C data-type machinery, and the existing
+shim consumers (scrapy display probe, webbrowser, platform chains) only need
+the names to exist.
+"""
+
+from _ctypes import RTLD_LOCAL, RTLD_GLOBAL, dlopen as _dlopen, CDLL as _CDLL_native
+
+RTLD_LAZY = 0x1  # POSIX; not provided by our native face (unused by the chain)
+DEFAULT_MODE = RTLD_LOCAL
 
 
-class _CDLL:
-    def __init__(self, name=None, *a, **k):
-        self._name = name
+class _CDLL_shim:
+    pass  # replaced by the native constructor below
 
-    def __getattr__(self, item):
-        def _call(*a, **k):
-            return 0
 
-        return _call
+CDLL = _CDLL_native
+PyDLL = _CDLL_native
 
 
 class _LibraryLoader:
     def LoadLibrary(self, name):
-        return _CDLL(name)
+        return CDLL(name)
 
     def find_library(self, name):
         return None
 
 
 cdll = _LibraryLoader()
-CDLL = _CDLL
 windll = _LibraryLoader()
 oledll = _LibraryLoader()
 pydll = _LibraryLoader()
