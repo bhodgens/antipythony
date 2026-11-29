@@ -3457,9 +3457,16 @@ pub fn attr_get_opt(
         // under the GC heap, not the GB-scale permanent-pin class.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             let obj_t = object_class(interp);
+            // Plan 10 S2 slice 3: the weakref ref type's __name__ is
+            // "ReferenceType" (the marker name is the registry key "ref").
+            let display = if o.name == "ref" {
+                "ReferenceType".to_string()
+            } else {
+                o.name.clone()
+            };
             let t = match TypeObject::create(
-                o.name.clone(),
-                o.name.clone(),
+                display.clone(),
+                display,
                 vec![obj_t.clone()],
                 PyDict::new(),
                 TypeFlags::default(),
@@ -3570,6 +3577,15 @@ pub fn attr_get_opt(
                     }
                 }
                 return Ok(Some(Value::Str(PyString::new("typing"))));
+            }
+            // Plan 10 S2 slice 3: weakref tokens answer __class__ with the
+            // interned weakref.ref Type (its __name__ reads ReferenceType;
+            // CPython: type(weakref.ref(x)).__name__ == "ReferenceType").
+            if o.kind == ap_obj::ObjKind::Opaque
+                && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                && name == "__class__"
+            {
+                return Ok(Some(crate::builtins::interned_type(interp, "ref")));
             }
             if let Some(v) = o
                 .attrs
@@ -5865,6 +5881,18 @@ pub fn display_type_name(v: &Value) -> String {
         // "object").
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
             "PyCapsule".to_string()
+        }
+        // Plan 10 S2 slice 3: weakref tokens report their CPython class
+        // name — `weakref.RefType` in the type() surface renders as
+        // "ReferenceType" (CPython: type(weakref.ref(x)).__name__ ==
+        // "ReferenceType"; proxies report "ReferenceType" too — the
+        // driver's W4 gate only needs the token class distinct from
+        // plain objects, and both spellings ride ONE arm).
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Opaque
+                && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+        {
+            "ReferenceType".to_string()
         }
         other => other.type_name().to_string(),
     }

@@ -84,6 +84,8 @@ apx_PyObject *apx_Py_False(void);
 #define Py_True   apx_Py_True()
 #define Py_False  apx_Py_False()
 #define Py_RETURN_NONE return Py_None
+#define Py_RETURN_TRUE return Py_True
+#define Py_RETURN_FALSE return Py_False
 
 void Py_IncRef(PyObject *);
 void Py_DecRef(PyObject *);
@@ -314,6 +316,15 @@ int PyDict_Update(PyObject *mp, PyObject *other);
 int PyDict_MergeFromSeq2(PyObject *d, PyObject *seq2, int override_);
 int PyDict_Next(PyObject *mp, Py_ssize_t *ppos, PyObject **pkey,
                 PyObject **pvalue);
+/* Plan 10 S2 slice 3: the dict-watcher tier (crates/ap-ce/src/
+   exports_weakdict.rs). The CPython 3.14 cpython/dictobject.h surface:
+   the callback returns int, events ADDED=0 MODIFIED=1 DELETED=2 CLONED=3
+   CLEARED=4 DEALLOCATED=5. */
+typedef int (*apx_PyDict_WatchCallback)(int event, PyObject *dict,
+                                        PyObject *key, PyObject *new_value);
+int PyDict_AddWatcher(apx_PyDict_WatchCallback callback);
+int PyDict_Watch(int watcher_id, PyObject *dict);
+int PyDict_Unwatch(int watcher_id, PyObject *dict);
 
 /* PyList residual */
 Py_ssize_t PyList_Size(PyObject *);
@@ -361,6 +372,25 @@ void PyErr_Restore(PyObject *exc, PyObject *val, PyObject *tb);
 void PyErr_SetObject(PyObject *exc, PyObject *val);
 PyObject *PyErr_GetRaisedException(void);
 void PyErr_SetRaisedException(PyObject *exc);
+/* Plan 10 S2 slice 3: the weakref tier (crates/ap-ce/src/
+   exports_weakdict.rs) — the stable-abi3 weakref C-API surface.
+   PyWeakref_GetRef: 1 live (strong ref out) / 0 dead (*out = NULL) /
+   -1 error. PyObject_ClearWeakRefs: void (the dealloc-path helper). */
+PyObject *PyWeakref_NewRef(PyObject *ob, PyObject *callback);
+int PyWeakref_GetRef(PyObject *reference, PyObject **object);
+void PyObject_ClearWeakRefs(PyObject *object);
+
+/* Plan 10 S2 slice 3: the arena tier (cpython/objimpl.h face — ctx +
+   alloc + free, NO realloc member on 3.14). Get/Set are void. */
+typedef struct {
+    void *ctx;
+    void *(*alloc)(void *ctx, size_t size);
+    void (*free)(void *ctx, void *ptr, size_t size);
+} apx_PyObjectArenaAllocator;
+#define PyObjectArenaAllocator apx_PyObjectArenaAllocator
+void PyObject_GetArenaAllocator(PyObjectArenaAllocator *allocator);
+void PyObject_SetArenaAllocator(PyObjectArenaAllocator *allocator);
+
 PyObject *PyErr_NewException(const char *name, PyObject *base, PyObject *dict);
 PyObject *PyErr_NewExceptionWithDoc(const char *name, const char *doc,
                                     PyObject *base, PyObject *dict);

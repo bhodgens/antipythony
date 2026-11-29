@@ -110,6 +110,10 @@ pub enum ErrTbOut {
     /// readonly, format-or-empty, itemsize, window_start, window_len,
     /// released).
     BufferExportFlat(Value, bool, String, i64, i64, i64, bool),
+    /// Weakref seam: the runtime refused an op — the exception CLASS +
+    /// message text to set ce-side (the CPython-exact dialect crossed
+    /// verbatim; a distinct variant so Value arms never shadow it).
+    ErrText(String, String),
 }
 
 static ERRTB_FN: OnceLock<ErrTbFn> = OnceLock::new();
