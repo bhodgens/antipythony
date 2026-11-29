@@ -154,6 +154,51 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// The exception-class singletons (bughunt G9, fixwave-unsafe-soundness).
+// CPython: PyExc_ValueError &co are STABLE singletons — every call returns
+// the same object (identity compare == 1). The old apx_exc! macro minted a
+// FRESH Str handle per call. Same OnceLock-immortal pattern as py_none above.
+// ---------------------------------------------------------------------------
+
+/// Cached immortal exception-class handle for `name` (ValueError, ...).
+pub fn py_exc_class(name: &'static str) -> CeHandle {
+    static CELLS: OnceLock<Mutex<std::collections::HashMap<&'static str, usize>>> = OnceLock::new();
+    let map = CELLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
+    *m.entry(name).or_insert_with(|| immortal(CeKind::Str, CePayload::Str(name.to_string()))) as CeHandle
+}
+
+macro_rules! cached_exc {
+    ($fn_name:ident, $pyname:literal) => {
+        pub fn $fn_name() -> CeHandle {
+            py_exc_class($pyname)
+        }
+    };
+}
+
+cached_exc!(py_exc_value_error, "ValueError");
+cached_exc!(py_exc_type_error, "TypeError");
+cached_exc!(py_exc_runtime_error, "RuntimeError");
+cached_exc!(py_exc_index_error, "IndexError");
+cached_exc!(py_exc_key_error, "KeyError");
+cached_exc!(py_exc_attribute_error, "AttributeError");
+cached_exc!(py_exc_not_implemented_error, "NotImplementedError");
+cached_exc!(py_exc_overflow_error, "OverflowError");
+cached_exc!(py_exc_zero_division_error, "ZeroDivisionError");
+cached_exc!(py_exc_memory_error, "MemoryError");
+cached_exc!(py_exc_system_error, "SystemError");
+cached_exc!(py_exc_base_exception, "BaseException");
+cached_exc!(py_exc_exception, "Exception");
+cached_exc!(py_exc_assertion_error, "AssertionError");
+cached_exc!(py_exc_import_error, "ImportError");
+cached_exc!(py_exc_lookup_error, "LookupError");
+cached_exc!(py_exc_deprecation_warning, "DeprecationWarning");
+cached_exc!(py_exc_base_exception_group, "BaseExceptionGroup");
+cached_exc!(py_exc_unicode_decode_error, "UnicodeDecodeError");
+cached_exc!(py_exc_user_warning, "UserWarning");
+cached_exc!(py_exc_recursion_error, "RecursionError");
+
+// ---------------------------------------------------------------------------
 // Handle construction
 // ---------------------------------------------------------------------------
 
