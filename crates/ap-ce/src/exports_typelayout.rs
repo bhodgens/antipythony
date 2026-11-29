@@ -139,7 +139,7 @@ const fn w(off: usize) -> usize {
     off / 8
 }
 
-pub const LAYOUT_NAMES: [&str; 15] = [
+pub const LAYOUT_NAMES: [&str; 28] = [
     "PyTuple_Type",
     "PyType_Type",
     "PyBaseObject_Type",
@@ -155,6 +155,21 @@ pub const LAYOUT_NAMES: [&str; 15] = [
     "PyComplex_Type",
     "PyByteArray_Type",
     "PyModule_Type",
+    // ---- issue #42 secondary (the 13 remaining torch-demand _Type
+    // cells; CPython 3.14.7 arm64 tp_basicsize probed live via ctypes) --
+    "PyCFunction_Type",
+    "PyCell_Type",
+    "PyCode_Type",
+    "PyFrame_Type",
+    "PyGen_Type",
+    "PyProperty_Type",
+    "PySlice_Type",
+    "PyCapsule_Type",
+    "PyMethod_Type",
+    "PyFunction_Type",
+    "PyClassMethod_Type",
+    "PyStaticMethod_Type",
+    "PyInstanceMethod_Type",
 ];
 
 fn name_index(name: &str) -> Option<usize> {
@@ -164,7 +179,9 @@ fn name_index(name: &str) -> Option<usize> {
 /// CPython 3.14 arm64 instance sizeof values (allocation math consumers).
 fn basicsize(name: &str) -> u64 {
     match name {
-        "PyTuple_Type" | "PyList_Type" | "PyBytes_Type" => 40,
+        "PyTuple_Type" => 32, // probed live (ctypes, 3.14.7 arm64)
+        "PyList_Type" => 40,
+        "PyBytes_Type" => 33, // probed live (3.14.7 arm64)
         "PyUnicode_Type" => 80,
         "PyLong_Type" | "PyComplex_Type" => 32,
         "PyFloat_Type" | "PyBool_Type" => 24,
@@ -172,6 +189,20 @@ fn basicsize(name: &str) -> u64 {
         "PyBaseObject_Type" => 16,
         "PyDict_Type" | "PyModule_Type" => 48,
         "PySet_Type" | "PyFrozenSet_Type" | "PyByteArray_Type" => 56,
+        // ---- issue #42 secondary additions (probed live 2026-11-29) ----
+        "PyCFunction_Type" => 56,
+        "PyCell_Type" => 24,
+        "PyCode_Type" => 208,
+        "PyFrame_Type" => 152,
+        "PyGen_Type" => 152,
+        "PyProperty_Type" => 64,
+        "PySlice_Type" => 40,
+        "PyCapsule_Type" => 64,
+        "PyMethod_Type" => 48,
+        "PyFunction_Type" => 152,
+        "PyClassMethod_Type" => 32,
+        "PyStaticMethod_Type" => 32,
+        "PyInstanceMethod_Type" => 24,
         _ => 16,
     }
 }
@@ -194,14 +225,27 @@ fn python_name(name: &str) -> &'static str {
         "PySet_Type" => "set",
         "PyTuple_Type" => "tuple",
         "PyUnicode_Type" => "str",
+        // ---- issue #42 secondary additions (CPython tp_name values) ----
+        "PyCFunction_Type" => "builtin_function_or_method",
+        "PyCell_Type" => "cell",
+        "PyCode_Type" => "code",
+        "PyFrame_Type" => "frame",
+        "PyGen_Type" => "generator",
+        "PyProperty_Type" => "property",
+        "PySlice_Type" => "slice",
+        "PyCapsule_Type" => "PyCapsule",
+        "PyMethod_Type" => "method",
+        "PyFunction_Type" => "function",
+        "PyClassMethod_Type" => "classmethod",
+        "PyStaticMethod_Type" => "staticmethod",
+        "PyInstanceMethod_Type" => "instancemethod",
         _ => "object",
     }
 }
 
 fn tp_name_cstr(name: &str) -> *const std::ffi::c_char {
     // leaked: process-lifetime (static dialect).
-    let s: &'static str =
-        Box::leak(format!("{}\0", python_name(name)).into_boxed_str());
+    let s: &'static str = Box::leak(format!("{}\0", python_name(name)).into_boxed_str());
     s.as_ptr() as *const std::ffi::c_char
 }
 
@@ -222,8 +266,11 @@ pub unsafe fn populate(
     words[w(OFF_OB_REFCNT)] = AtomicU64::new(u32::MAX as u64); // immortal
     words[w(OFF_TP_NAME)] = AtomicU64::new(tp_name_cstr(name) as u64);
     words[w(OFF_TP_BASICSIZE)] = AtomicU64::new(basicsize(name));
-    words[w(OFF_TP_ITEMSIZE)] =
-        AtomicU64::new(if matches!(name, "PyTuple_Type" | "PyList_Type") { 8 } else { 0 });
+    words[w(OFF_TP_ITEMSIZE)] = AtomicU64::new(if matches!(name, "PyTuple_Type" | "PyList_Type") {
+        8
+    } else {
+        0
+    });
     words[w(OFF_TP_VECTORCALL_OFFSET)] = AtomicU64::new((-1isize) as u64);
     words[w(OFF_TP_FLAGS)] = AtomicU64::new(PY_TPFLAGS_DEFAULT);
     let sb = suite_block as usize;
@@ -240,8 +287,8 @@ pub unsafe fn populate(
 /// exported TypeLayoutCells in LAYOUT_NAMES order (callers pass
 /// `&mut [cells]` assembled from the exported statics). Idempotent-guarded
 /// by the caller (resolve_all runs once).
-pub unsafe fn populate_all(cells: &mut [TypeLayoutCell; 15]) {
-    let suites: Vec<SuiteBlock> = (0..15).map(|_| SuiteBlock::new()).collect();
+pub unsafe fn populate_all(cells: &mut [TypeLayoutCell]) {
+    let suites: Vec<SuiteBlock> = (0..cells.len()).map(|_| SuiteBlock::new()).collect();
     let base = suites.as_ptr() as usize;
     let stride = std::mem::size_of::<SuiteBlock>();
     std::mem::forget(suites); // process-lifetime (static dialect)
@@ -278,8 +325,7 @@ mod tests {
 
     #[test]
     fn round2_cell_is_the_type_object() {
-        let mut cells: [TypeLayoutCell; 15] =
-            std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         let cell_addr = cells.as_ptr() as usize;
         // THE round-1 crash shape, verbatim: ldp x9,x10,[x8,#0x68] where
@@ -291,24 +337,30 @@ mod tests {
         assert_ne!(map, 0, "tp_as_mapping must be non-null AT THE SYMBOL");
         let sub_read = unsafe { *((seq + 0x10) as *const u64) };
         let _ = sub_read; // must not fault (defined memory)
-        // header fields readable at the symbol:
-        assert_eq!(unsafe { *((x8 + OFF_TP_BASICSIZE) as *const u64) }, 40);
+                          // header fields readable at the symbol:
+        assert_eq!(unsafe { *((x8 + OFF_TP_BASICSIZE) as *const u64) }, 32);
         let tp_name = unsafe { *((x8 + OFF_TP_NAME) as *const u64) };
         let name = unsafe { std::ffi::CStr::from_ptr(tp_name as *const std::ffi::c_char) };
         assert_eq!(name.to_str().unwrap(), "tuple");
         // ob_type -> the type cell
         let ob_type = unsafe { *((x8 + OFF_OB_TYPE) as *const u64) } as usize;
-        assert_eq!(ob_type, cell_addr + name_index("PyType_Type").unwrap() * std::mem::size_of::<TypeLayoutCell>());
+        assert_eq!(
+            ob_type,
+            cell_addr + name_index("PyType_Type").unwrap() * std::mem::size_of::<TypeLayoutCell>()
+        );
     }
 
     #[test]
     fn every_layout_populated() {
-        let mut cells: [TypeLayoutCell; 15] =
-            std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
-        for i in 0..15 {
+        for i in 0..cells.len() {
             let a = cells.as_ptr() as usize + i * std::mem::size_of::<TypeLayoutCell>();
-            assert!(is_layout_populated(a), "cell {} unpopulated", LAYOUT_NAMES[i]);
+            assert!(
+                is_layout_populated(a),
+                "cell {} unpopulated",
+                LAYOUT_NAMES[i]
+            );
         }
     }
 }

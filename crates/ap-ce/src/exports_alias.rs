@@ -69,7 +69,6 @@ macro_rules! alias_type_layout {
     };
 }
 
-
 alias_type_layout! {
     PyType_Type;
     PyBaseObject_Type;
@@ -86,6 +85,23 @@ alias_type_layout! {
     PySet_Type;
     PyTuple_Type;
     PyUnicode_Type;
+    // ---- T5-R8 down-payment + issue #42 secondary: the remaining _Type
+    // tokens converted to layout-backed statics (same one-file pattern;
+    // any static ctor that layout-derefs one of these faults exactly like
+    // the R13 crash otherwise) ----
+    PyCFunction_Type;
+    PyCell_Type;
+    PyCode_Type;
+    PyFrame_Type;
+    PyGen_Type;
+    PyProperty_Type;
+    PySlice_Type;
+    PyCapsule_Type;
+    PyMethod_Type;
+    PyFunction_Type;
+    PyClassMethod_Type;
+    PyStaticMethod_Type;
+    PyInstanceMethod_Type;
 }
 
 /// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
@@ -94,7 +110,7 @@ alias_type_layout! {
 /// the CPython ABI these symbols implement has always been a mutable C
 /// global (external consumers mutate type objects); the populate write is
 /// the documented one-time install, same posture as the pub_cell stores.
-fn layout_cell_addrs() -> [*mut crate::exports_typelayout::TypeLayoutCell; 15] {
+fn layout_cell_addrs() -> Vec<*mut crate::exports_typelayout::TypeLayoutCell> {
     // Bind through addr_of_mut! which permits mutation of the pointed-to
     // memory (interior-mutable AtomicU64 words); the static itself is only
     // read for its address.
@@ -129,18 +145,39 @@ fn layout_cell_addrs() -> [*mut crate::exports_typelayout::TypeLayoutCell; 15] {
             as *mut crate::exports_typelayout::TypeLayoutCell,
         &PyModule_Type as *const crate::exports_typelayout::TypeLayoutCell
             as *mut crate::exports_typelayout::TypeLayoutCell,
+        // ---- issue #42 secondary additions (LAYOUT_NAMES order) ----
+        &PyCFunction_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCell_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCode_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFrame_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyGen_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyProperty_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PySlice_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCapsule_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFunction_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyClassMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyStaticMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyInstanceMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
     ]
+    .into_iter()
+    .collect()
 }
 
-
 alias_data! {
-    // ---- _Type identity tokens (9 REMAINING of the torch demand; the 15
-    // layout-backed ones moved to alias_type_layout! above) ----
-    PyMethod_Type;
-    PyFunction_Type;
-    PyClassMethod_Type;
-    PyStaticMethod_Type;
-    PyInstanceMethod_Type;
     // ---- PyExc_* exception-object tokens (14 of the torch demand) ----
     PyExc_ValueError;
     PyExc_TypeError;
@@ -161,15 +198,8 @@ alias_data! {
     PyExc_DeprecationWarning;
     PyExc_UserWarning;
     PyExc_RecursionError;
-    // ---- T5 R8 down-payment (captured torch-delta tokens) ----
-    PyCFunction_Type;
-    PyCell_Type;
-    PyCode_Type;
-    PyFrame_Type;
-    PyGen_Type;
-    PyProperty_Type;
-    PySlice_Type;
-    PyCapsule_Type;
+    // ---- T5 R8 down-payment residual (the non-_Type tokens; the _Type
+    // members moved to alias_type_layout! above) ----
     PyExc_BufferError;
     PyExc_FutureWarning;
     PyExc_ModuleNotFoundError;
@@ -186,8 +216,9 @@ pub fn resolve_all() {
     // R14 round-2 FIRST: populate the layout-backed _Type symbols IN PLACE
     // (the symbol address IS the type object — see alias_type_layout!).
     let mut addrs = layout_cell_addrs();
-    let mut cells: [crate::exports_typelayout::TypeLayoutCell; 15] =
-        std::array::from_fn(|_| crate::exports_typelayout::TypeLayoutCell::new());
+    let mut cells: Vec<crate::exports_typelayout::TypeLayoutCell> = (0..addrs.len())
+        .map(|_| crate::exports_typelayout::TypeLayoutCell::new())
+        .collect();
     // SAFETY: the one-time install write; consumers cannot read before
     // ce-bridge install completes (the dlopen contract).
     unsafe {
@@ -214,28 +245,27 @@ pub fn resolve_all() {
             }
         }};
     }
-    pub_cell!(PyMethod_Type, crate::exports_method_mem::apx_PyMethod_Type() as usize);
+
     pub_cell!(
-        PyFunction_Type,
-        crate::exports_method_mem::apx_PyFunction_Type() as usize
+        PyExc_ValueError,
+        crate::exports::apx_PyExc_ValueError() as usize
     );
     pub_cell!(
-        PyClassMethod_Type,
-        crate::exports_method_mem::apx_PyClassMethod_Type() as usize
+        PyExc_TypeError,
+        crate::exports::apx_PyExc_TypeError() as usize
     );
     pub_cell!(
-        PyStaticMethod_Type,
-        crate::exports_method_mem::apx_PyStaticMethod_Type() as usize
+        PyExc_RuntimeError,
+        crate::exports::apx_PyExc_RuntimeError() as usize
     );
     pub_cell!(
-        PyInstanceMethod_Type,
-        crate::exports_method_mem::apx_PyInstanceMethod_Type() as usize
+        PyExc_IndexError,
+        crate::exports::apx_PyExc_IndexError() as usize
     );
-    pub_cell!(PyExc_ValueError, crate::exports::apx_PyExc_ValueError() as usize);
-    pub_cell!(PyExc_TypeError, crate::exports::apx_PyExc_TypeError() as usize);
-    pub_cell!(PyExc_RuntimeError, crate::exports::apx_PyExc_RuntimeError() as usize);
-    pub_cell!(PyExc_IndexError, crate::exports::apx_PyExc_IndexError() as usize);
-    pub_cell!(PyExc_KeyError, crate::exports::apx_PyExc_KeyError() as usize);
+    pub_cell!(
+        PyExc_KeyError,
+        crate::exports::apx_PyExc_KeyError() as usize
+    );
     pub_cell!(
         PyExc_AttributeError,
         crate::exports::apx_PyExc_AttributeError() as usize
@@ -244,13 +274,22 @@ pub fn resolve_all() {
         PyExc_NotImplementedError,
         crate::exports::apx_PyExc_NotImplementedError() as usize
     );
-    pub_cell!(PyExc_OverflowError, crate::exports::apx_PyExc_OverflowError() as usize);
+    pub_cell!(
+        PyExc_OverflowError,
+        crate::exports::apx_PyExc_OverflowError() as usize
+    );
     pub_cell!(
         PyExc_ZeroDivisionError,
         crate::exports::apx_PyExc_ZeroDivisionError() as usize
     );
-    pub_cell!(PyExc_MemoryError, crate::exports::apx_PyExc_MemoryError() as usize);
-    pub_cell!(PyExc_SystemError, crate::exports::apx_PyExc_SystemError() as usize);
+    pub_cell!(
+        PyExc_MemoryError,
+        crate::exports::apx_PyExc_MemoryError() as usize
+    );
+    pub_cell!(
+        PyExc_SystemError,
+        crate::exports::apx_PyExc_SystemError() as usize
+    );
     pub_cell!(
         PyExc_BaseException,
         crate::exports_pydantic::apx_PyExc_BaseException() as usize
@@ -285,28 +324,27 @@ pub fn resolve_all() {
     );
     // ---- T5 R8 down-payment wiring (NEXT-T5-R8 capture; the apx_ token
     // mint in exports_pydantic/exports is the ONE OWNER per symbol) ----
+
     pub_cell!(
-        PyCFunction_Type,
-        crate::exports_pydantic::apx_PyCFunction_Type() as usize
+        PyExc_BufferError,
+        crate::exports::apx_PyExc_BufferError() as usize
     );
-    pub_cell!(PyCell_Type, crate::exports_pydantic::apx_PyCell_Type() as usize);
-    pub_cell!(PyCode_Type, crate::exports_pydantic::apx_PyCode_Type() as usize);
-    pub_cell!(PyFrame_Type, crate::exports_pydantic::apx_PyFrame_Type() as usize);
-    pub_cell!(PyGen_Type, crate::exports_pydantic::apx_PyGen_Type() as usize);
     pub_cell!(
-        PyProperty_Type,
-        crate::exports_pydantic::apx_PyProperty_Type() as usize
+        PyExc_FutureWarning,
+        crate::exports::apx_PyExc_FutureWarning() as usize
     );
-    pub_cell!(PySlice_Type, crate::exports_pydantic::apx_PySlice_Type() as usize);
-    pub_cell!(PyCapsule_Type, crate::exports_pydantic::apx_PyCapsule_Type() as usize);
-    pub_cell!(PyExc_BufferError, crate::exports::apx_PyExc_BufferError() as usize);
-    pub_cell!(PyExc_FutureWarning, crate::exports::apx_PyExc_FutureWarning() as usize);
     pub_cell!(
         PyExc_ModuleNotFoundError,
         crate::exports::apx_PyExc_ModuleNotFoundError() as usize
     );
-    pub_cell!(PyExc_StopIteration, crate::exports::apx_PyExc_StopIteration() as usize);
-    pub_cell!(PyExc_SyntaxError, crate::exports::apx_PyExc_SyntaxError() as usize);
+    pub_cell!(
+        PyExc_StopIteration,
+        crate::exports::apx_PyExc_StopIteration() as usize
+    );
+    pub_cell!(
+        PyExc_SyntaxError,
+        crate::exports::apx_PyExc_SyntaxError() as usize
+    );
     // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
     //      private singletons/weakref-type cells (owner accessors in
     //      exports_t5small) ----
