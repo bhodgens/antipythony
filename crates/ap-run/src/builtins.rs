@@ -6304,13 +6304,28 @@ pub fn call_builtin(
                 Some(Value::Str(x)) => x.as_str().to_string(),
                 _ => return Err(raise("TypeError", "__import__() argument must be str")),
             };
-            // I5: CPython __import__('json.decoder') returns the TOP package
-            // (json); import_module already returns the top package for
-            // dotted names, so the identity pin holds.
+            // I5: CPython __import__ level-0 contract. An absent/None or EMPTY
+            // fromlist returns the TOP package
+            // (`__import__('json.decoder') is json`); a NON-EMPTY fromlist
+            // returns the resolved LEAF (`from json.decoder import
+            // JSONDecoder` needs json.decoder itself), which is why
+            // importer::import_module keeps the leaf contract and
+            // import_module_top is a separate entry point.
+            let has_fromlist = match args.get(3) {
+                None | Some(Value::None) => false,
+                Some(Value::List(l)) => l.len() != 0,
+                Some(Value::Tuple(t)) => t.len() != 0,
+                Some(_) => true,
+            };
             let interp = crate::builtins_modules::current_interp()
                 .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
             let interp = std::sync::Arc::new(interp);
-            match crate::importer::import_module(&interp, &mod_name) {
+            let resolved = if has_fromlist {
+                crate::importer::import_module(&interp, &mod_name)
+            } else {
+                crate::importer::import_module_top(&interp, &mod_name)
+            };
+            match resolved {
                 Ok(v) => Ok(v),
                 Err(Flow::Raise(e)) => Err(Flow::Raise(e)),
                 Err(other) => Err(other),
