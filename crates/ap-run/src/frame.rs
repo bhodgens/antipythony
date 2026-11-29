@@ -43,6 +43,13 @@ pub fn next_frame_id() -> u64 {
     })
 }
 
+/// CPython co_name/co_qualname split (issue #2): `__qualname__` carries the
+/// dotted scope chain ('outer.<locals>.inner', 'C.m'); `co_name` is the BARE
+/// last dotted component ('inner', 'm'); the module frame is '<module>'.
+pub fn co_name_of(qualname: &str) -> &str {
+    qualname.rsplit('.').next().unwrap_or(qualname)
+}
+
 /// A single execution frame.
 pub struct Frame {
     /// Locals (module frames keep this empty and use `globals` directly).

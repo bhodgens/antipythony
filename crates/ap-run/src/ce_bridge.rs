@@ -655,11 +655,13 @@ unsafe extern "C" fn runtime_frame_query(
                         _ => None,
                     })
                     .unwrap_or_else(|| interp.script_path.clone());
+                // Issue #2: co_name is the BARE last component (the C-side
+                // make_code_value sets co_name from this row).
                 (
-                    f.qualname.clone(),
+                    crate::frame::co_name_of(&f.qualname).to_string(),
                     file,
                     f.last_line.get().max(1) as i64,
-                    -1i64, // f_lasti: statement granularity (documented)
+                    -1i64,
                 )
             })
             .collect()

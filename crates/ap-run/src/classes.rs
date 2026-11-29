@@ -72,9 +72,10 @@ fn tb_node(
             Value::Str(PyString::new("co_filename")),
             Value::Str(PyString::new(script.to_string())),
         );
+        // Issue #2 (byte-exact): co_name BARE, co_qualname the full chain.
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
-            Value::Str(PyString::new(qualname.to_string())),
+            Value::Str(PyString::new(crate::frame::co_name_of(qualname))),
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_qualname")),

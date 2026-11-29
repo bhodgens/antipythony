@@ -10044,15 +10044,23 @@ fn io_flow_path(e: std::io::Error, path: &str) -> Flow {
 }
 
 fn os_error(path: &str, e: &std::io::Error) -> Flow {
-    let kind = match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        std::io::ErrorKind::AlreadyExists => "FileExistsError",
-        std::io::ErrorKind::InvalidInput => "ValueError",
+    // Issue #4 (umbrella): CPython-exact OSError — raw errno ->
+    // subclass taxonomy + errno_text strerror + the offending path as
+    // args[2] (str() renders "[Errno N] msg: 'path'"). The old kind-map
+    // built args from io::Error's Display ("... (os error 2)"), which
+    // left errno/strerror None and a non-CPython message.
+    let eno = e.raw_os_error().unwrap_or(0) as i64;
+    let class = match e.raw_os_error() {
+        Some(2) => "FileNotFoundError",
+        Some(1) | Some(13) => "PermissionError",
+        Some(17) => "FileExistsError",
+        Some(20) => "NotADirectoryError",
+        Some(21) => "IsADirectoryError",
         _ => "OSError",
     };
-    let _ = path;
-    Flow::Raise(ExceptionValue::new(kind, vec![s(e.to_string())]))
+    let mut ev = ExceptionValue::new(class, vec![i(eno), s(errno_text(eno))]);
+    ev.args.push(s(path.to_string()));
+    Flow::Raise(ev)
 }
 
 /// strerror(3) texts for darwin errnos 1..=107 (host libc strings,
