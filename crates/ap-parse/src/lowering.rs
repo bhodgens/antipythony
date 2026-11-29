@@ -140,7 +140,7 @@ pub struct ScopeInfoModule {
 /// invariant violation (unreachable on accepted programs) is
 /// [`LowerError::Bug`].
 pub fn lower(ast: &ModuleAst) -> Result<(ap_ir::Module, ScopeInfoModule), LowerError> {
-    let mut l = Lowerer::new(ast.source());
+    let mut l = Lowerer::new(ast.source(), ast.surrogates());
     let items = l.lower_stmt_list(&ast.module().body)?;
     let module = l.b.module(items);
     let scopes = l.finish_scopes();
@@ -258,10 +258,13 @@ struct Lowerer<'s> {
     /// per module (profiled: dominated the unittest-import probe's samples
     /// at 3M+ newline-count iterations).
     line_starts: Vec<usize>,
+    /// B2/F1: the parser's lone-surrogate side table (literal range -> true
+    /// code points). Empty for nearly every module.
+    surrogates: &'s crate::surrogates::SurrogateTable,
 }
 
 impl<'s> Lowerer<'s> {
-    fn new(src: &'s str) -> Self {
+    fn new(src: &'s str, surrogates: &'s crate::surrogates::SurrogateTable) -> Self {
         let mut line_starts = Vec::with_capacity(64);
         line_starts.push(0usize);
         for (i, byte) in src.bytes().enumerate() {
@@ -277,6 +280,7 @@ impl<'s> Lowerer<'s> {
             deferred_frees: Vec::new(),
             finished_bounds: BTreeMap::new(),
             line_starts,
+            surrogates,
         }
     }
 
@@ -1036,6 +1040,17 @@ impl<'s> Lowerer<'s> {
                 // Implicit concatenation is resolved by ruff into one value;
                 // lowering joins the parts. Unobservable: concatenated
                 // literals are a single object at runtime (C-18).
+                //
+                // B2/F1: a literal whose decoded content carries a lone
+                // surrogate is emitted through the WTF-8 byte carrier — it
+                // must never become a Rust `str` (U+D800..U+DFFF are not
+                // scalar values). The side table is keyed by literal range.
+                let r = s.range;
+                let key = (u32::from(r.start()), u32::from(r.end()));
+                if let Some(cps) = self.surrogates.get(&key).cloned() {
+                    let bytes = crate::surrogates::from_code_points(cps);
+                    return Ok(self.b.wtf8_lit(bytes));
+                }
                 Ok(self.b.str_lit(s.value.to_str().to_string()))
             }
             ast::Expr::BytesLiteral(bs) => {
@@ -1434,6 +1449,22 @@ impl<'s> Lowerer<'s> {
         }
     }
 
+    /// B2/F1 (design step 11): one f-string literal chunk. A chunk whose
+    /// decoded content carries a lone surrogate is emitted as the WTF-8 byte
+    /// carrier (`FStrPart::LitWtf8`) — the side table is keyed by the chunk's
+    /// own source range (see `surrogates::patch_fstring_elements`). Every
+    /// other chunk keeps the exact `Lit(String)` shape it had.
+    fn fstr_lit_part(&self, text: &str, range: ruff_text_size::TextRange) -> FStrPart {
+        let key = (u32::from(range.start()), u32::from(range.end()));
+        match self.surrogates.get(&key) {
+            Some(cps) => {
+                let bytes = crate::surrogates::from_code_points(cps.iter().copied());
+                self.b.fstr_wtf8_lit(bytes)
+            }
+            None => self.b.fstr_lit(text),
+        }
+    }
+
     fn lower_fstring_value(&mut self, v: &ast::FStringValue) -> Result<Expr, LowerError> {
         // S-01-16/C-18: literal chunks (post-escape) + interpolations with
         // optional conversion and (possibly nested) format spec. Implicitly
@@ -1445,9 +1476,8 @@ impl<'s> Lowerer<'s> {
         for part in v.iter() {
             match part {
                 ast::FStringPart::Literal(s) => {
-                    let text = s.as_str();
-                    if !text.is_empty() {
-                        parts.push(FStrPart::Lit(text.to_string()));
+                    if !s.value.is_empty() {
+                        parts.push(self.fstr_lit_part(&s.value, s.range));
                     }
                 }
                 ast::FStringPart::FString(f) => {
@@ -1467,9 +1497,8 @@ impl<'s> Lowerer<'s> {
     ) -> Result<(), LowerError> {
         match el {
             ast::InterpolatedStringElement::Literal(lit) => {
-                let text = lit.value.as_ref();
-                if !text.is_empty() {
-                    parts.push(FStrPart::Lit(text.to_string()));
+                if !lit.value.is_empty() {
+                    parts.push(self.fstr_lit_part(lit.value.as_ref(), lit.range));
                 }
             }
             ast::InterpolatedStringElement::Interpolation(interp) => {

@@ -95,6 +95,7 @@ pub fn expr_yields(e: &Expr) -> bool {
         | Expr::LitFloat(_)
         | Expr::LitComplex(..)
         | Expr::LitStr(_)
+        | Expr::LitWtf8(_)
         | Expr::LitBytes(_)
         | Expr::LitBool(_)
         | Expr::LitNone
@@ -120,7 +121,7 @@ impl DictItem {
 impl FStrPart {
     fn yields(&self) -> bool {
         match self {
-            FStrPart::Lit(_) => false,
+            FStrPart::Lit(_) | FStrPart::LitWtf8(_) => false,
             FStrPart::Interp { expr, spec, .. } => {
                 expr_yields(expr)
                     || spec

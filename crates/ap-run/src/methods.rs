@@ -273,18 +273,18 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             // D3 (memperf audit 2026-11-06): ASCII fast path — byte index,
             // no Vec<char> materialization per access. `for i in
             // range(len(s)): s[i]` was O(n) per access (O(n^2) per loop);
-            // non-ASCII strings fall back to the char walk.
-            let text = s.as_str();
-            if text.is_ascii() {
+            // non-ASCII strings fall back to the code-point walk.
+            if s.is_ascii() {
+                let text = s.as_str(); // Ascii repr: a `str` by construction
                 let idx = normalize_index(*i, text.len() as i64)
                     .ok_or_else(|| raise("IndexError", "string index out of range"))?;
                 let byte = text.as_bytes()[idx as usize] as char;
                 return Ok(Value::Str(PyString::new(byte.to_string())));
             }
-            // V016: code-point indexing (WTF-8 safe) — chars() on a
+            // V016/B2/F1: code-point indexing (WTF-8 safe) — chars() on a
             // surrogate sequence is UB (invalid char). from_code_points
             // stores the single surrogate back as WTF-8.
-            let cps = ap_obj::wtf8::code_points(text);
+            let cps = s.code_points();
             let idx = normalize_index(*i, cps.len() as i64)
                 .ok_or_else(|| raise("IndexError", "string index out of range"))?;
             Ok(Value::Str(PyString::from_code_points([cps[idx as usize]])))
@@ -293,11 +293,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             if *step == 0 {
                 return Err(raise("ValueError", "slice step cannot be zero"));
             }
-            let text = s.as_str();
             // D3: ASCII fast path — slice over bytes (same chars), and the
             // common step==1 case borrows the byte range with no per-char
             // collect at all.
-            if text.is_ascii() {
+            if s.is_ascii() {
+                let text = s.as_str(); // Ascii repr: a `str` by construction
                 let bytes = text.as_bytes();
                 if *step == 1 {
                     let (start, stop, _) = slice_indices(bytes.len() as i64, *lo, *hi, *step)
@@ -310,13 +310,12 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     return Ok(Value::Str(PyString::new(text[start..stop].to_string())));
                 }
                 let out: Vec<u8> = slice_seq(bytes, *lo, *hi, *step);
-                return Ok(Value::Str(PyString::new(
-                    String::from_utf8_lossy(&out).into_owned(),
-                )));
+                return Ok(Value::Str(PyString::from_wtf8(out)));
             }
-            let chars: Vec<char> = text.chars().collect();
-            let out: String = slice_seq(&chars, *lo, *hi, *step).into_iter().collect();
-            Ok(Value::Str(PyString::new(out)))
+            // B2/F1 step 11: slice by CODE POINT (a lone surrogate is one).
+            let cps = s.code_points();
+            let out: Vec<u32> = slice_seq(&cps, *lo, *hi, *step);
+            Ok(Value::Str(PyString::from_code_points(out)))
         }
         (Value::Str(_), Key::Float) => Err(raise(
             "TypeError",
@@ -1824,8 +1823,18 @@ pub fn call_method(
                 }
             })
         }
-        (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::new(s.as_str().to_uppercase())))),
-        (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::new(s.as_str().to_lowercase())))),
+        (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
+            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
+                Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                None => vec![cp],
+            }),
+        )))),
+        (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
+            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
+                Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                None => vec![cp],
+            }),
+        )))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
             // join input and needs none of the iterable protocol — read
@@ -1844,13 +1853,13 @@ pub fn call_method(
                 // the mutable-alias hazard of a joined str subclass cannot
                 // materialize (join never calls back into Python).
                 let items = l.items();
-                let mut strs: Vec<&str> = Vec::with_capacity(items.len());
+                let mut refs: Vec<&Value> = Vec::with_capacity(items.len());
                 let mut total = 0usize;
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
-                            total += x.as_str().len();
-                            strs.push(x.as_str());
+                            total += x.as_bytes().len();
+                            refs.push(p);
                         }
                         other => {
                             return Some(Err(raise(
@@ -1864,7 +1873,7 @@ pub fn call_method(
                         }
                     }
                 }
-                return Some(Ok(str_join_writer(s, &strs, total)));
+                return Some(Ok(str_join_writer(s, &refs, total)));
             }
             // Generic iterable path (unchanged): accepts generators, tuples,
             // dicts, and any user iterable via the public protocol.
@@ -1877,13 +1886,13 @@ pub fn call_method(
             // D9 (memperf audit 2026-11-06): collect borrowed pieces + one
             // pre-sized String (was: Vec<String> full copies, then strs.join
             // which materialized a THIRD buffer internally).
-            let mut strs: Vec<&str> = Vec::with_capacity(parts.len());
+            let mut refs: Vec<&Value> = Vec::with_capacity(parts.len());
             let mut total = 0usize;
             for (n, p) in parts.iter().enumerate() {
                 match p {
                     Value::Str(x) => {
-                        total += x.as_str().len();
-                        strs.push(x.as_str());
+                        total += x.as_bytes().len();
+                        refs.push(p);
                     }
                     other => {
                         return Some(Err(raise(
@@ -1897,7 +1906,7 @@ pub fn call_method(
                     }
                 }
             }
-            Some(Ok(str_join_writer(s, &strs, total)))
+            Some(Ok(str_join_writer(s, &refs, total)))
         }
         // 02.03b-fix: str.format(*args, **kwargs) — literal {}/`{name}`/
         // `{field!r}`/`{field!s}` template expansion (the pathlib __repr__
@@ -1915,15 +1924,17 @@ pub fn call_method(
             // carries positional; keyword format args come through kwargs in
             // call_value (BoundMethod arm forwards kwargs separately) — for
             // v0, handle positional + {name} via attrs-less miss.
-            let mut out = String::new();
-            let chars: Vec<char> = s.as_str().chars().collect();
+            let mut out: Vec<u8> = Vec::new();
+            // B2/F1 step 11: CODE POINTS (a lone surrogate in the template is
+            // one code point) rendered back out as WTF-8 bytes.
+            let chars: Vec<u32> = s.code_points();
             let mut i = 0usize;
             let mut auto_idx = 0usize;
             while i < chars.len() {
                 let c = chars[i];
-                if c == '}' {
-                    if i + 1 < chars.len() && chars[i + 1] == '}' {
-                        out.push('}');
+                if c == b'}' as u32 {
+                    if i + 1 < chars.len() && chars[i + 1] == b'}' as u32 {
+                        out.push(b'}');
                         i += 2;
                         continue;
                     }
@@ -1932,24 +1943,24 @@ pub fn call_method(
                         "Single '}' encountered in format string",
                     )));
                 }
-                if c != '{' {
-                    out.push(c);
+                if c != b'{' as u32 {
+                    ap_obj::wtf8::push_cp(&mut out, c);
                     i += 1;
                     continue;
                 }
-                if i + 1 < chars.len() && chars[i + 1] == '{' {
-                    out.push('{');
+                if i + 1 < chars.len() && chars[i + 1] == b'{' as u32 {
+                    out.push(b'{');
                     i += 2;
                     continue;
                 }
                 // Scan to the matching '}'.
                 let mut j = i + 1;
                 let mut depth = 0usize;
-                while j < chars.len() && (chars[j] != '}' || depth > 0) {
-                    if chars[j] == '{' {
+                while j < chars.len() && (chars[j] != b'}' as u32 || depth > 0) {
+                    if chars[j] == b'{' as u32 {
                         depth += 1;
                     }
-                    if chars[j] == '}' && depth > 0 {
+                    if chars[j] == b'}' as u32 && depth > 0 {
                         depth -= 1;
                     }
                     j += 1;
@@ -1960,7 +1971,15 @@ pub fn call_method(
                         "Single '{' encountered in format string",
                     )));
                 }
-                let field: String = chars[i + 1..j].iter().collect();
+                // B2/F1: the field as WTF-8 text (a surrogate field name can
+                // never match a parameter; it must not panic the walk).
+                let field: String = {
+                    let mut fb = Vec::new();
+                    for &cp in &chars[i + 1..j] {
+                        ap_obj::wtf8::push_cp(&mut fb, cp);
+                    }
+                    String::from_utf8_lossy(&fb).into_owned()
+                };
                 let (name_part, rest) = match field.split_once('!') {
                     Some((n, r)) => (n.to_string(), Some(r.to_string())),
                     None => (field.clone(), None),
@@ -1980,17 +1999,21 @@ pub fn call_method(
                 let rendered = match conv {
                     "r" => crate::builtins::builtin_repr(std::slice::from_ref(&value))
                         .map(|v| match v {
-                            Value::Str(x) => x.as_str().to_string(),
-                            _ => String::new(),
+                            Value::Str(x) => x.as_bytes().to_vec(),
+                            _ => Vec::new(),
                         })
                         .unwrap_or_default(),
-                    "s" => crate::builtins::py_str_of(&value).unwrap_or_default(),
-                    _ => crate::builtins::py_str_of(&value).unwrap_or_default(),
+                    "s" => crate::builtins::py_str_of(&value)
+                        .unwrap_or_default()
+                        .into_bytes(),
+                    _ => crate::builtins::py_str_of(&value)
+                        .unwrap_or_default()
+                        .into_bytes(),
                 };
-                out.push_str(&rendered);
+                out.extend_from_slice(&rendered);
                 i = j + 1;
             }
-            Some(Ok(Value::Str(PyString::new(out))))
+            Some(Ok(Value::Str(PyString::from_wtf8(out))))
         }
         // 02.03b-fix: int method surface (importlib pyc paths: .to_bytes).
         (Value::Int(n), "to_bytes") => {
@@ -2049,14 +2072,14 @@ pub fn call_method(
                 // native _codecs.utf_7_* primitives the vendored wrapper
                 // binds; CPython str.encode('utf_7') resolves the same way).
                 return Some(
-                    match crate::mbc::mbc_utf7::utf_7_encode(s.as_str(), &errors) {
+                    match crate::mbc::mbc_utf7::utf_7_encode(s.as_bytes(), &errors) {
                         Ok(bs) => Ok(Value::Bytes(Gc::new(bs))),
                         Err(f) => Err(f),
                     },
                 );
             }
             if crate::mbc::tables_for_pub(&name).is_some() {
-                return Some(match crate::mbc::encode(&name, s.as_str(), &errors) {
+                return Some(match crate::mbc::encode(&name, s.as_bytes(), &errors) {
                     Ok(bs) => Ok(Value::Bytes(Gc::new(bs))),
                     Err(f) => Err(f),
                 });
@@ -2066,26 +2089,26 @@ pub fn call_method(
             match name.as_str() {
                 "utf_8" | "utf8" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "utf-8", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "utf-8", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "ascii" | "us_ascii" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "ascii", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "ascii", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "latin_1" | "latin1" | "iso8859_1" | "iso_8859_1" => {
                     return Some(
-                        crate::surr_codec::encode_bytes(s.as_str(), "latin-1", &errors)
+                        crate::surr_codec::encode_bytes(s.as_bytes(), "latin-1", &errors)
                             .map(|bs| Value::Bytes(Gc::new(bs))),
                     );
                 }
                 "utf_16" | "utf16" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16",
                             &errors,
                             16,
@@ -2098,7 +2121,7 @@ pub fn call_method(
                 "utf_16_le" | "utf16le" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16-le",
                             &errors,
                             16,
@@ -2111,7 +2134,7 @@ pub fn call_method(
                 "utf_16_be" | "utf16be" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-16-be",
                             &errors,
                             16,
@@ -2124,7 +2147,7 @@ pub fn call_method(
                 "utf_32" | "utf32" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32",
                             &errors,
                             32,
@@ -2137,7 +2160,7 @@ pub fn call_method(
                 "utf_32_le" | "utf32le" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32-le",
                             &errors,
                             32,
@@ -2150,7 +2173,7 @@ pub fn call_method(
                 "utf_32_be" | "utf32be" => {
                     return Some(
                         crate::surr_codec::encode_utfn(
-                            s.as_str(),
+                            s.as_bytes(),
                             "utf-32-be",
                             &errors,
                             32,
@@ -2162,28 +2185,28 @@ pub fn call_method(
                 }
                 _ => {}
             }
-            Some(encode_str(s.as_str(), &codec))
+            Some(encode_str(s.as_bytes(), &codec))
         }
         (Value::Str(s), "partition") => {
             let sep = match one_arg(args)? {
                 Value::Str(x) => x,
                 _ => return Some(Err(raise("TypeError", "must be str"))),
             };
-            if sep.as_str().is_empty() {
+            // B2/F1 step 11: byte-level partition (a lone surrogate in
+            // either operand is preserved as its WTF-8 self).
+            let sep_b = sep.as_bytes();
+            if sep_b.is_empty() {
                 return Some(Err(raise("ValueError", "empty separator")));
             }
-            // D9 (memperf audit 2026-11-06): single split_once pass. The old
-            // code ran split_once, discarded it, then contains() + a SECOND
-            // split_once + unwrap, plus dead head/tail String copies.
-            let src = s.as_str();
-            let triple: (&str, &str, &str) = match src.split_once(sep.as_str()) {
-                Some((h, t)) => (h, sep.as_str(), t),
-                None => (src, "", ""),
+            let src = s.as_bytes();
+            let triple: (&[u8], &[u8], &[u8]) = match find_first_bytes(src, sep_b) {
+                Some(p) => (&src[..p], sep_b, &src[p + sep_b.len()..]),
+                None => (src, &[], &[]),
             };
             Some(Ok(Value::Tuple(Gc::new(Tuple(vec![
-                Value::Str(PyString::new(triple.0)),
-                Value::Str(PyString::new(triple.1)),
-                Value::Str(PyString::new(triple.2)),
+                Value::Str(PyString::from_wtf8(triple.0.to_vec())),
+                Value::Str(PyString::from_wtf8(triple.1.to_vec())),
+                Value::Str(PyString::from_wtf8(triple.2.to_vec())),
             ])))))
         }
         (Value::Bytes(b), "translate") => {
@@ -2380,8 +2403,9 @@ pub fn call_method(
                         }
                     }
                     Value::Str(st) => {
-                        for ch in st.as_str().chars() {
-                            l.append(Value::Str(ap_obj::PyString::new(ch.to_string())));
+                        // B2/F1 step 11: one code point per element.
+                        for cp in st.code_points() {
+                            l.append(Value::Str(ap_obj::PyString::from_code_points([cp])));
                         }
                     }
                     _ => {}
@@ -2627,16 +2651,33 @@ pub fn call_method(
 /// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
 /// homogeneous-list fast path and the generic iterable path hand it the
 /// same borrowed pieces, so output bytes cannot diverge between them.
-fn str_join_writer(sep: &Gc<PyString>, strs: &[&str], total: usize) -> Value {
-    let sep = sep.as_str();
-    let mut out = String::with_capacity(total + sep.len() * strs.len().saturating_sub(1));
-    for (n, piece) in strs.iter().enumerate() {
+fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+    // B2/F1 step 11: pieces are WTF-8 BYTES (a piece may carry a lone
+    // surrogate; a `&str` cannot). Every non-surrogate piece lands
+    // byte-identical to the old writer.
+    let sep = sep.as_bytes();
+    let mut out = Vec::with_capacity(total + sep.len() * parts.len().saturating_sub(1));
+    for (n, piece) in parts.iter().enumerate() {
         if n > 0 {
-            out.push_str(sep);
+            out.extend_from_slice(sep);
         }
-        out.push_str(piece);
+        if let Value::Str(x) = piece {
+            out.extend_from_slice(x.as_bytes());
+        }
     }
-    Value::Str(PyString::new(out))
+    Value::Str(PyString::from_wtf8(out))
+}
+
+/// B2/F1 step 11: first byte offset of `needle` in `hay` (WTF-8 safe — the
+/// needle is a valid sequence, so a match never starts mid-code-point).
+fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
 fn one_arg(args: &[Value]) -> Option<&Value> {
@@ -2694,7 +2735,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // _codecs.utf_7_decode primitives; CPython bytes.decode('utf_7')).
     if matches!(codec_l.as_str(), "utf-7" | "utf_7" | "utf7" | "u7") {
         return match crate::mbc::mbc_utf7::utf_7_decode(b, errors) {
-            Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+            Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
             Err(f) => Err(f),
         };
     }
@@ -2702,7 +2743,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // engine — strict rejects surrogate sequences, surrogatepass keeps
     // them, surrogateescape maps bad bytes to U+DCnn, exact CPython texts.
     if matches!(codec_l.as_str(), "utf-8" | "utf8" | "utf_8") {
-        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::new(t)));
+        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::from_wtf8(t)));
     }
     // V016: utf-16/32 (+le/be) decode with surrogate handling.
     match codec_l.as_str() {
@@ -2719,15 +2760,15 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 (b, true, "utf-16-le", 0)
             };
             return crate::surr_codec::decode_utf16_off(body, sel, errors, le, base)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-16-le" | "utf16-le" | "utf_16_le" => {
             return crate::surr_codec::decode_utf16(b, "utf-16-le", errors, true)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-16-be" | "utf16-be" | "utf_16_be" => {
             return crate::surr_codec::decode_utf16(b, "utf-16-be", errors, false)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32" | "utf32" | "utf_32" => {
             let (body, le) = if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
@@ -2738,15 +2779,15 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 (b, true)
             };
             return crate::surr_codec::decode_utf32(body, "utf-32", errors, le)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32-le" | "utf32-le" | "utf_32_le" => {
             return crate::surr_codec::decode_utf32(b, "utf-32-le", errors, true)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32-be" | "utf32-be" | "utf_32_be" => {
             return crate::surr_codec::decode_utf32(b, "utf-32-be", errors, false)
-                .map(|t| Value::Str(PyString::new(t)));
+                .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         _ => {}
     }
@@ -2809,7 +2850,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
         let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
         if crate::mbc::tables_for_pub(&name).is_some() {
             return match crate::mbc::decode(&name, b, errors) {
-                Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+                Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
                 Err(f) => Err(f),
             };
         }
@@ -2824,7 +2865,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
         let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
         if crate::mbc::tables_for_pub(&name).is_some() {
             return match crate::mbc::decode(&name, b, "strict") {
-                Ok(txt) => Ok(Value::Str(PyString::new(txt))),
+                Ok(txt) => Ok(Value::Str(PyString::from_wtf8(txt))),
                 Err(f) => Err(f),
             };
         }
@@ -2914,59 +2955,41 @@ fn fallback_decode(b: &[u8], codec: &str, errors: &str) -> Result<Value, Excepti
     }
 }
 /// str.encode(codec) — lives here (method surface) not in builtins.
-pub fn encode_str(s: &str, codec: &str) -> MResult {
+///
+/// B2/F1 step 11: `s` is WTF-8 BYTES (a lone surrogate is one code point),
+/// and every arm is CPython-exact on it.
+pub fn encode_str(s: &[u8], codec: &str) -> MResult {
     let codec_l = codec.to_ascii_lowercase();
     match codec_l.as_str() {
+        // V016: registered codecs route through the surrogate-aware engine
+        // (strict + exact CPython texts). B2/F1: the code-POINT engine, so a
+        // lone surrogate raises instead of leaking WTF-8 bytes out.
         "utf-8" | "utf8" => {
-            // Surrogates are rejected (V016: '\ud800'.encode('utf-8')).
-            if s.chars().any(|c| (0xD800..0xE000).contains(&(c as u32))) {
-                let pos = s
-                    .chars()
-                    .position(|c| (0xD800..0xE000).contains(&(c as u32)))
-                    .unwrap_or(0);
-                let ch = s.chars().nth(pos).unwrap();
-                return Err(raise(
-                    "UnicodeEncodeError",
-                    format!(
-                        "'utf-8' codec can't encode character '\\u{:04x}' in position {pos}: surrogates not allowed",
-                        ch as u32
-                    ),
-                ));
-            }
-            Ok(Value::Bytes(Gc::new(s.as_bytes().to_vec())))
+            return crate::surr_codec::encode_bytes(s, "utf-8", "strict")
+                .map(|bs| Value::Bytes(Gc::new(bs)));
         }
         "ascii" => {
-            if s.is_ascii() {
-                Ok(Value::Bytes(Gc::new(s.as_bytes().to_vec())))
-            } else {
-                let pos = s.chars().take_while(|c| c.is_ascii()).count();
-                let ch = s.chars().nth(pos).unwrap_or('\0');
-                Err(raise(
-                    "UnicodeEncodeError",
-                    format!(
-                        "'ascii' codec can't encode character '\\u{:04x}' in position {pos}: ordinal not in range(128)",
-                        ch as u32
-                    ),
-                ))
-            }
+            return crate::surr_codec::encode_bytes(s, "ascii", "strict")
+                .map(|bs| Value::Bytes(Gc::new(bs)));
         }
         "unicode_escape" | "raw_unicode_escape" => {
+            let cps = ap_obj::wtf8::code_points(s);
             let mut out = String::with_capacity(s.len());
-            for c in s.chars() {
-                match c {
-                    '\u{000a}' => out.push_str("\\n"),
-                    '\u{0009}' => out.push_str("\\t"),
-                    '\u{000d}' => out.push_str("\\r"),
-                    '\u{005c}' => out.push_str("\\\\"),
-                    c if (c as u32) < 0x80 => out.push(c),
-                    c if (c as u32) <= 0xFF => {
-                        out.push_str(&format!("\\x{:02x}", c as u32));
+            for cp in cps {
+                match cp {
+                    0x0a => out.push_str("\\n"),
+                    0x09 => out.push_str("\\t"),
+                    0x0d => out.push_str("\\r"),
+                    0x5c => out.push_str("\\\\"),
+                    c if c < 0x80 => out.push(c as u8 as char),
+                    c if c <= 0xFF => {
+                        out.push_str(&format!("\\x{:02x}", c));
                     }
-                    c if (c as u32) <= 0xFFFF => {
-                        out.push_str(&format!("\\u{:04x}", c as u32));
+                    c if c <= 0xFFFF => {
+                        out.push_str(&format!("\\u{:04x}", c));
                     }
                     c => {
-                        out.push_str(&format!("\\U{:08x}", c as u32));
+                        out.push_str(&format!("\\U{:08x}", c));
                     }
                 }
             }
@@ -2974,22 +2997,24 @@ pub fn encode_str(s: &str, codec: &str) -> MResult {
         }
         "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => {
             // 04.01 (six.b: s.encode("latin-1")): latin-1 maps U+0000..U+00FF
-            // to the identical byte values.
+            // to the identical byte values. B2/F1: code points, so a lone
+            // surrogate reports CPython's ordinal-not-in-range(256) error.
+            let cps = ap_obj::wtf8::code_points(s);
             let mut out = Vec::with_capacity(s.len());
-            let mut bad: Option<(usize, char)> = None;
-            for (i, c) in s.chars().enumerate() {
-                if (c as u32) > 0xFF {
-                    bad = Some((i, c));
+            let mut bad: Option<(usize, u32)> = None;
+            for (i, cp) in cps.iter().copied().enumerate() {
+                if cp > 0xFF {
+                    bad = Some((i, cp));
                     break;
                 }
-                out.push(c as u32 as u8);
+                out.push(cp as u8);
             }
-            if let Some((pos, ch)) = bad {
+            if let Some((pos, cp)) = bad {
                 return Err(raise(
                     "UnicodeEncodeError",
                     format!(
                         "'latin-1' codec can't encode character '\\u{:04x}' in position {pos}: ordinal not in range(256)",
-                        ch as u32
+                        cp
                     ),
                 ));
             }

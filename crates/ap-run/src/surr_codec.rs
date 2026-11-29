@@ -24,6 +24,7 @@ use crate::Flow;
 use ap_obj::int::Gc;
 use ap_obj::value::Value;
 use ap_obj::wtf8;
+use ap_obj::wtf8::Wtf8Bytes;
 
 /// CPython's escape of an offending code point in error messages:
 /// 0x80..0xFF -> \xNN, BMP -> \uNNNN, astral -> \UNNNNNNNN.
@@ -96,9 +97,9 @@ fn replace_bytes(cp: u32, errors: &str, codec: &str) -> Result<Vec<u8>, Flow> {
         "namereplace" => Ok(name_escape(cp).into_bytes()),
         "surrogatepass" => {
             if codec == "utf-8" {
-                let mut t = String::new();
+                let mut t: Vec<u8> = Vec::new();
                 wtf8::push_cp(&mut t, cp);
-                Ok(t.into_bytes())
+                Ok(t)
             } else {
                 // ascii/latin-1: surrogatepass does not rescue surrogates.
                 Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed"))
@@ -144,7 +145,7 @@ fn strict_msg(codec: &str, cps: &[u32], start: usize, end: usize, reason: &str) 
 
 /// Encode a WTF-8 str under utf-8/ascii/latin-1 with an error handler.
 /// Returns the bytes. `codec` is the canonical lowercase name.
-pub fn encode_bytes(s: &str, codec: &str, errors: &str) -> Result<Vec<u8>, Flow> {
+pub fn encode_bytes(s: &[u8], codec: &str, errors: &str) -> Result<Vec<u8>, Flow> {
     let cps = wtf8::code_points(s);
     let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -159,9 +160,7 @@ pub fn encode_bytes(s: &str, codec: &str, errors: &str) -> Result<Vec<u8>, Flow>
         if ok {
             match codec {
                 "utf-8" => {
-                    let mut t = String::new();
-                    wtf8::push_cp(&mut t, cp);
-                    out.extend_from_slice(t.as_bytes());
+                    wtf8::push_cp(&mut out, cp);
                 }
                 _ => out.push(cp as u8),
             }
@@ -208,7 +207,7 @@ pub fn encode_bytes(s: &str, codec: &str, errors: &str) -> Result<Vec<u8>, Flow>
 /// `le` = byte order, `bom` = prepend the native-endian BOM.
 /// Strict rejects ALL surrogates; surrogatepass emits raw units.
 pub fn encode_utfn(
-    s: &str,
+    s: &[u8],
     codec: &str,
     errors: &str,
     bits: u32,
@@ -302,8 +301,8 @@ pub fn encode_utfn(
 /// Strict rejects surrogate sequences AND invalid bytes with CPython's
 /// exact texts. surrogatepass decodes ED A0.. sequences to surrogates;
 /// surrogateescape maps each bad byte to U+DC00+byte.
-pub fn decode_utf8(b: &[u8], errors: &str) -> Result<String, Flow> {
-    let mut out = String::new();
+pub fn decode_utf8(b: &[u8], errors: &str) -> Result<Wtf8Bytes, Flow> {
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         // Try to decode one scalar (or surrogate under surrogatepass).
@@ -428,8 +427,8 @@ pub fn decode_utf8(b: &[u8], errors: &str) -> Result<String, Flow> {
         }
         match errors {
             "ignore" => {}
-            "replace" => out.push('\u{FFFD}'),
-            "backslashreplace" => out.push_str(&format!("\\x{:02x}", x)),
+            "replace" => wtf8::push_cp(&mut out, 0xFFFD),
+            "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}", x).as_bytes()),
             "surrogateescape" => wtf8::push_cp(&mut out, 0xDC00 + x as u32),
             "surrogatepass" if x == 0xED => {
                 // V016 probed: surrogatepass on a TRUNCATED surrogate
@@ -447,7 +446,7 @@ pub fn decode_utf8(b: &[u8], errors: &str) -> Result<String, Flow> {
                 // Not a well-formed surrogate sequence: behave like the
                 // invalid-byte path (CPython raises strict-style here;
                 // for non-strict it replaces the byte).
-                out.push('\u{FFFD}');
+                wtf8::push_cp(&mut out, 0xFFFD);
             }
             "xmlcharrefreplace" | "namereplace" => {
                 // Decode-side: CPython raises TypeError for these on
@@ -461,13 +460,13 @@ pub fn decode_utf8(b: &[u8], errors: &str) -> Result<String, Flow> {
         }
         i += 1;
     }
-    Ok(out)
+    Ok(Wtf8Bytes::from(out))
 }
 
 /// Decode UTF-16 bytes (le/be) with surrogate handling. Strict combines
 /// valid pairs, rejects lone surrogates ("unexpected end of data" when
 /// a high surrogate lacks its low half); surrogatepass keeps lone units.
-pub fn decode_utf16(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<String, Flow> {
+pub fn decode_utf16(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Wtf8Bytes, Flow> {
     decode_utf16_off(b, codec, errors, le, 0)
 }
 
@@ -480,8 +479,8 @@ pub fn decode_utf16_off(
     errors: &str,
     le: bool,
     pos_base: usize,
-) -> Result<String, Flow> {
-    let mut out = String::new();
+) -> Result<Wtf8Bytes, Flow> {
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     let unit = |i: usize| -> u16 {
         if le {
@@ -509,10 +508,10 @@ pub fn decode_utf16_off(
             }
             match errors {
                 "ignore" => {}
-                "replace" => out.push('\u{FFFD}'),
-                "backslashreplace" => out.push_str(&format!("\\x{:02x}", b[i])),
+                "replace" => wtf8::push_cp(&mut out, 0xFFFD),
+                "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}", b[i]).as_bytes()),
                 "surrogateescape" => wtf8::push_cp(&mut out, 0xDC00 + b[i] as u32),
-                _ => out.push('\u{FFFD}'),
+                _ => wtf8::push_cp(&mut out, 0xFFFD),
             }
             i += 1;
             continue;
@@ -552,13 +551,13 @@ pub fn decode_utf16_off(
             }
             match errors {
                 "ignore" => {}
-                "replace" => out.push('\u{FFFD}'),
-                "backslashreplace" => out.push_str(&format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1])),
+                "replace" => wtf8::push_cp(&mut out, 0xFFFD),
+                "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes()),
                 "surrogateescape" => {
                     wtf8::push_cp(&mut out, 0xDC00 + b[i] as u32);
                     wtf8::push_cp(&mut out, 0xDC00 + b[i + 1] as u32);
                 }
-                _ => out.push('\u{FFFD}'),
+                _ => wtf8::push_cp(&mut out, 0xFFFD),
             }
             i += 2;
             continue;
@@ -586,13 +585,13 @@ pub fn decode_utf16_off(
             }
             match errors {
                 "ignore" => {}
-                "replace" => out.push('\u{FFFD}'),
-                "backslashreplace" => out.push_str(&format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1])),
+                "replace" => wtf8::push_cp(&mut out, 0xFFFD),
+                "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes()),
                 "surrogateescape" => {
                     wtf8::push_cp(&mut out, 0xDC00 + b[i] as u32);
                     wtf8::push_cp(&mut out, 0xDC00 + b[i + 1] as u32);
                 }
-                _ => out.push('\u{FFFD}'),
+                _ => wtf8::push_cp(&mut out, 0xFFFD),
             }
             i += 2;
             continue;
@@ -600,14 +599,14 @@ pub fn decode_utf16_off(
         wtf8::push_cp(&mut out, u as u32);
         i += 2;
     }
-    Ok(out)
+    Ok(Wtf8Bytes::from(out))
 }
 
 /// Decode UTF-32 bytes (le/be). Strict rejects surrogate code points
 /// ("code point in surrogate code point range(0xd800, 0xe000)");
 /// surrogatepass keeps them.
-pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<String, Flow> {
-    let mut out = String::new();
+pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Wtf8Bytes, Flow> {
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if i + 4 > b.len() {
@@ -627,10 +626,10 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Str
             }
             match errors {
                 "ignore" => {}
-                "replace" => out.push('\u{FFFD}'),
+                "replace" => wtf8::push_cp(&mut out, 0xFFFD),
                 "backslashreplace" => {
                     for &x in &b[i..] {
-                        out.push_str(&format!("\\x{:02x}", x));
+                        out.extend_from_slice(format!("\\x{:02x}", x).as_bytes());
                     }
                 }
                 "surrogateescape" => {
@@ -638,7 +637,7 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Str
                         wtf8::push_cp(&mut out, 0xDC00 + x as u32);
                     }
                 }
-                _ => out.push('\u{FFFD}'),
+                _ => wtf8::push_cp(&mut out, 0xFFFD),
             }
             break;
         }
@@ -680,10 +679,10 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Str
         }
         match errors {
             "ignore" => {}
-            "replace" => out.push('\u{FFFD}'),
+            "replace" => wtf8::push_cp(&mut out, 0xFFFD),
             "backslashreplace" => {
                 for &x in &b[i..i + 4] {
-                    out.push_str(&format!("\\x{:02x}", x));
+                    out.extend_from_slice(format!("\\x{:02x}", x).as_bytes());
                 }
             }
             "surrogateescape" => {
@@ -691,11 +690,11 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Str
                     wtf8::push_cp(&mut out, 0xDC00 + x as u32);
                 }
             }
-            _ => out.push('\u{FFFD}'),
+            _ => wtf8::push_cp(&mut out, 0xFFFD),
         }
         i += 4;
     }
-    Ok(out)
+    Ok(Wtf8Bytes::from(out))
 }
 
 /// _codecs marker tuple shape: (bytes, consumed_code_points).
@@ -704,13 +703,18 @@ pub fn enc_tuple(bytes: Vec<u8>, n: usize) -> Value {
 }
 
 /// _codecs marker tuple shape: (str, consumed_bytes).
-pub fn dec_tuple(text: String, n: usize) -> Value {
-    tuple(vec![s(text), i(n as i64)])
+pub fn dec_tuple(text: Wtf8Bytes, n: usize) -> Value {
+    tuple(vec![Value::Str(ap_obj::value::PyString::from_wtf8(text.into_boxed())), i(n as i64)])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B2/F1: expected WTF-8 payload from valid UTF-8 text.
+    fn w(s: &str) -> Wtf8Bytes {
+        Wtf8Bytes::from(s.as_bytes().to_vec())
+    }
 
     fn fmsg(f: Flow) -> String {
         match f {
@@ -798,7 +802,7 @@ mod tests {
 
     #[test]
     fn unknown_handler_only_on_error() {
-        assert!(encode_bytes("abc", "utf-8", "bogus").is_ok());
+        assert!(encode_bytes("abc".as_bytes(), "utf-8", "bogus").is_ok());
         let s = wtf8::from_code_points([0xD800]);
         let e = encode_bytes(&s, "utf-8", "bogus")
             .err()
@@ -808,21 +812,21 @@ mod tests {
 
     #[test]
     fn ascii_latin1_messages() {
-        let e = encode_bytes("\u{e9}", "ascii", "strict")
+        let e = encode_bytes("\u{e9}".as_bytes(), "ascii", "strict")
             .err()
             .expect("expected error");
         assert_eq!(
             fmsg(e),
             "'ascii' codec can't encode character '\\xe9' in position 0: ordinal not in range(128)"
         );
-        let e = encode_bytes("a\u{e9}\u{ea}", "ascii", "strict")
+        let e = encode_bytes("a\u{e9}\u{ea}".as_bytes(), "ascii", "strict")
             .err()
             .expect("expected error");
         assert_eq!(
             fmsg(e),
             "'ascii' codec can't encode characters in position 1-2: ordinal not in range(128)"
         );
-        let e = encode_bytes("\u{1F600}", "latin-1", "strict")
+        let e = encode_bytes("\u{1F600}".as_bytes(), "latin-1", "strict")
             .err()
             .expect("expected error");
         assert_eq!(
@@ -837,7 +841,7 @@ mod tests {
             decode_utf8(b"\xc3\xa9", "strict")
                 .ok()
                 .expect("expected ok"),
-            "\u{e9}"
+            w("\u{e9}")
         );
         let e = decode_utf8(b"\xed\xa0\x80", "strict")
             .err()
@@ -869,19 +873,19 @@ mod tests {
             decode_utf8(b"\xff\xfe\xfd", "replace")
                 .ok()
                 .expect("expected ok"),
-            "\u{FFFD}\u{FFFD}\u{FFFD}"
+            w("\u{FFFD}\u{FFFD}\u{FFFD}")
         );
         assert_eq!(
             decode_utf8(b"\xff\xfe\xfd", "backslashreplace")
                 .ok()
                 .expect("expected ok"),
-            "\\xff\\xfe\\xfd"
+            w("\\xff\\xfe\\xfd")
         );
         assert_eq!(
             decode_utf8(b"\xed\xa0\x80", "ignore")
                 .ok()
                 .expect("expected ok"),
-            ""
+            w("")
         );
     }
 
@@ -911,7 +915,7 @@ mod tests {
         // Astral -> surrogate pair units.
         let a = "\u{1F600}";
         assert_eq!(
-            encode_utfn(a, "utf-16", "surrogatepass", 16, true, true)
+            encode_utfn(a.as_bytes(), "utf-16", "surrogatepass", 16, true, true)
                 .ok()
                 .expect("expected ok"),
             b"\xff\xfe\x3d\xd8\x00\xde"
@@ -924,7 +928,7 @@ mod tests {
             decode_utf16(b"\x00\xd8\x00\xdc", "utf-16-le", "strict", true)
                 .ok()
                 .expect("expected ok"),
-            "\u{10000}"
+            w("\u{10000}")
         );
         assert_eq!(
             decode_utf16(b"\x00\xd8", "utf-16-le", "surrogatepass", true)

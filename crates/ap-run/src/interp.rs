@@ -3908,6 +3908,8 @@ pub(crate) fn eval_expr(
             Ok(crate::builtins_modules::make_complex_value(*r, *i))
         }
         Expr::LitStr(s) => Ok(Value::Str(PyString::new(s.clone()))),
+        // B2/F1: WTF-8 literal — materialized without ever forming a `str`.
+        Expr::LitWtf8(b) => Ok(Value::Str(PyString::from_wtf8(b.clone()))),
         Expr::LitBytes(b) => Ok(Value::Bytes(Gc::new(b.clone()))),
         Expr::LitBool(b) => Ok(Value::Bool(*b)),
         Expr::LitNone => Ok(Value::None),
@@ -7511,7 +7513,7 @@ fn call_value_inner_impl(
                         let spec = args
                             .first()
                             .and_then(|v| match v {
-                                Value::Str(x) => Some(x.as_str().to_string()),
+                                Value::Str(x) => Some(x.as_bytes().to_vec()),
                                 _ => None,
                             })
                             .unwrap_or_default();
@@ -7519,13 +7521,14 @@ fn call_value_inner_impl(
                             Ok(x) => x,
                             Err(e) => return Err(Flow::from_py(e)),
                         };
-                        let out =
-                            match crate::format::format_value(&Value::Str(PyString::new(s)), &spec)
-                            {
-                                Ok(x) => x,
-                                Err(e) => return Err(Flow::from_py(e)),
-                            };
-                        return Ok(Value::Str(PyString::new(out)));
+                        let out = match crate::format::format_value(
+                            &Value::Str(PyString::new(s)),
+                            &spec,
+                        ) {
+                            Ok(x) => x,
+                            Err(e) => return Err(Flow::from_py(e)),
+                        };
+                        return Ok(Value::Str(out));
                     }
                     if o.name == "__subclasses__" {
                         let cls = o
@@ -12860,10 +12863,13 @@ fn render_fstring(
     parts: &[FStrPart],
     reg: &Arc<FnRegistry>,
 ) -> EResult {
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     for part in parts {
         match part {
-            FStrPart::Lit(s) => out.push_str(s),
+            FStrPart::Lit(s) => out.extend_from_slice(s.as_bytes()),
+            // B2/F1 step 11: a chunk carrying a lone surrogate contributes
+            // its WTF-8 bytes (the result stays a str value).
+            FStrPart::LitWtf8(b) => out.extend_from_slice(b),
             FStrPart::Interp {
                 expr,
                 conv,
@@ -12871,10 +12877,10 @@ fn render_fstring(
                 debug_text,
             } => {
                 if let Some(dt) = debug_text {
-                    out.push_str(dt);
+                    out.extend_from_slice(dt.as_bytes());
                 }
                 let v = eval_expr(interp, frame, expr, reg)?;
-                out.push_str(&render_interp_value(
+                out.extend_from_slice(&render_interp_value(
                     interp,
                     frame,
                     &v,
@@ -12885,7 +12891,7 @@ fn render_fstring(
             }
         }
     }
-    Ok(Value::Str(PyString::new(out)))
+    Ok(Value::Str(PyString::from_wtf8(out)))
 }
 
 fn render_interp_value(
@@ -12895,9 +12901,15 @@ fn render_interp_value(
     conv: Option<Conversion>,
     spec: Option<&[FStrPart]>,
     reg: &Arc<FnRegistry>,
-) -> Result<String, Flow> {
-    let base: String = match conv {
-        Some(Conversion::S) => str_of_value(interp, frame, v)?,
+) -> Result<Vec<u8>, Flow> {
+    // B2/F1 step 11: `base` is WTF-8 BYTES. A str value is its own text
+    // (surrogate preserved) — the String-returning helpers below cannot
+    // represent one and would hit the as_str() fence.
+    let base: Vec<u8> = match conv {
+        Some(Conversion::S) | None => match v {
+            Value::Str(s) => s.as_bytes().to_vec(),
+            _ => str_of_value(interp, frame, v)?.into_bytes(),
+        },
         Some(Conversion::R) => {
             // 02.03: user __repr__ through the type first (f12).
             // s013 (rr24): an f-string `!r` over a CONTAINER must render
@@ -12912,14 +12924,16 @@ fn render_interp_value(
                     | Value::Set(_)
                     | Value::Frozen(_)
             ) {
-                return repr_with_classes(interp, v).map(|rv| match rv {
-                    Value::Str(sv) => sv.as_str().to_string(),
-                    other => crate::builtins::py_str_of(&other).unwrap_or_default(),
-                });
+                return repr_with_classes(interp, v)
+                    .map(|rv| match rv {
+                        Value::Str(sv) => sv.as_str().to_string(),
+                        other => crate::builtins::py_str_of(&other).unwrap_or_default(),
+                    })
+                    .map(|s| s.into_bytes());
             }
             match user_repr(interp, v, "__repr__")? {
-                Some(s) => s,
-                None => ap_obj::ops::repr(v).map_err(Flow::from_py)?,
+                Some(s) => s.into_bytes(),
+                None => ap_obj::ops::repr(v).map_err(Flow::from_py)?.into_bytes(),
             }
         }
         Some(Conversion::A) => {
@@ -12933,24 +12947,34 @@ fn render_interp_value(
                     _ => out.push_str(&format!("\\U{:08x}", c as u32)),
                 }
             }
-            out
+            out.into_bytes()
         }
-        None => str_of_value(interp, frame, v)?,
     };
     match spec {
         None => Ok(base),
         Some(spec_parts) => {
-            let mut spec_str = String::new();
+            // B2/F1 step 11: the spec is WTF-8 bytes (a fill may be a lone
+            // surrogate); format_value returns the str VALUE.
+            let mut spec_bytes: Vec<u8> = Vec::new();
             for p in spec_parts {
                 match p {
-                    FStrPart::Lit(s) => spec_str.push_str(s),
+                    FStrPart::Lit(s) => spec_bytes.extend_from_slice(s.as_bytes()),
+                    FStrPart::LitWtf8(b) => spec_bytes.extend_from_slice(b),
                     FStrPart::Interp { expr, .. } => {
                         let sv = eval_expr(interp, frame, expr, reg)?;
-                        spec_str.push_str(&ap_obj::ops::to_str(&sv).map_err(Flow::from_py)?);
+                        // B2/F1: a str spec fragment contributes its bytes.
+                        match &sv {
+                            Value::Str(s) => spec_bytes.extend_from_slice(s.as_bytes()),
+                            other => spec_bytes.extend_from_slice(
+                                ap_obj::ops::to_str(other).map_err(Flow::from_py)?.as_bytes(),
+                            ),
+                        }
                     }
                 }
             }
-            crate::format::format_value(v, &spec_str).map_err(Flow::from_py)
+            crate::format::format_value(v, &spec_bytes)
+                .map(|ps: ap_obj::Gc<ap_obj::PyString>| ps.as_bytes().to_vec())
+                .map_err(Flow::from_py)
         }
     }
 }
@@ -13470,9 +13494,9 @@ pub(crate) fn truthy(interp: &Arc<Interpreter>, v: &Value) -> Result<bool, Flow>
 /// User-protocol len(): __len__ via the type (S-03-22), exact error text.
 fn user_len(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<i64>, Flow> {
     // Issue #9: str-SUBCLASS instances park their string under __ap_str__ —
-    // len(s) is the payload length (CPython: s IS a str).
-    if let Some(s) = crate::classes::str_derived_payload(v) {
-        return Ok(Some(s.chars().count() as i64));
+    // len(s) is the payload length in CODE POINTS (CPython: s IS a str).
+    if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+        return Ok(Some(p.len() as i64));
     }
     // T1 (scrapy fix pass): list-derived instances (traceback.StackSummary)
     // size via their backing list (synthesized `list` base has no __len__).

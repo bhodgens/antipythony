@@ -8,20 +8,32 @@
 //! output assumption — `ascii()` escapes them, and is 02.08 surface).
 
 /// `repr(str)`, byte-exact (S-01-42).
-pub fn str_repr(s: &str) -> String {
-    let (quote, needs_escape_apostrophe) = if s.contains('\'') && !s.contains('"') {
+///
+/// B2/F1: takes the string's BYTES (not `&str`) so a WTF-8 lone-surrogate
+/// payload renders as `\ud800` — a lone surrogate can never be a `str`.
+/// Surrogate-free input produces byte-identical output to the old
+/// `&str`-taking version (`from_utf8` is checked; the char loop is the
+/// same one).
+pub fn str_repr(s: impl AsRef<[u8]>) -> String {
+    let b = s.as_ref();
+    let len = b.len();
+    let (quote, needs_escape_apostrophe) = if b.contains(&b'\'') && !b.contains(&b'"') {
         ('"', false)
     } else {
         ('\'', true)
     };
-    let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::with_capacity(len + 2);
     out.push(quote);
     // V016: iterate CODE POINTS — a WTF-8 surrogate must render as
     // \ud800 (CPython escapes the Cs category), not as raw bytes.
-    let cps: Vec<u32> = if crate::wtf8::has_surrogates(s) {
-        crate::wtf8::code_points(s)
+    let cps: Vec<u32> = if crate::wtf8::has_surrogates_bytes(b) {
+        crate::wtf8::code_points(b)
     } else {
-        s.chars().map(|c| c as u32).collect()
+        // Checked: no surrogate bytes => well-formed UTF-8.
+        match std::str::from_utf8(b) {
+            Ok(s) => s.chars().map(|c| c as u32).collect(),
+            Err(_) => crate::wtf8::code_points(b),
+        }
     };
     for cp in cps {
         let c = char::from_u32(cp);

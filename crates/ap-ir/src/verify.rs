@@ -418,12 +418,14 @@ fn iter_definitely_binds(it: &Expr) -> bool {
                 match f.as_ref() {
                     Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) => !xs.is_empty(),
                     Expr::LitStr(s) => !s.is_empty(),
+                    Expr::LitWtf8(b) => !b.is_empty(),
                     _ => false,
                 }
             }
         }
         Expr::List(xs) | Expr::Tuple(xs) | Expr::Set(xs) => !xs.is_empty(),
         Expr::LitStr(s) => !s.is_empty(),
+        Expr::LitWtf8(b) => !b.is_empty(),
         _ => false,
     }
 }
@@ -1686,6 +1688,7 @@ fn collect_expr_loads(e: &Expr, scope: &mut ScopeData) {
         | Expr::LitFloat(_)
         | Expr::LitComplex(..)
         | Expr::LitStr(_)
+        | Expr::LitWtf8(_)
         | Expr::LitBytes(_)
         | Expr::LitBool(_)
         | Expr::LitNone
@@ -1758,7 +1761,7 @@ fn bind_comp_target_definite(t: &Expr, scope: &mut ScopeData) {
 
 fn collect_fstr_part_loads(p: &FStrPart, scope: &mut ScopeData) {
     match p {
-        FStrPart::Lit(_) => {}
+        FStrPart::Lit(_) | FStrPart::LitWtf8(_) => {}
         FStrPart::Interp { expr, spec, .. } => {
             collect_expr_loads(expr, scope);
             if let Some(s) = spec {
@@ -2241,6 +2244,7 @@ fn fold_child_exprs(e: &mut Expr) {
         | Expr::LitFloat(_)
         | Expr::LitComplex(..)
         | Expr::LitStr(_)
+        | Expr::LitWtf8(_)
         | Expr::LitBytes(_)
         | Expr::LitBool(_)
         | Expr::LitNone
@@ -2261,7 +2265,7 @@ fn fold_comp_clauses(clauses: &mut [CompClause]) {
 
 fn fold_fstr_part(p: &mut FStrPart) {
     match p {
-        FStrPart::Lit(_) => {}
+        FStrPart::Lit(_) | FStrPart::LitWtf8(_) => {}
         FStrPart::Interp { expr, spec, .. } => {
             fold_expr(expr);
             if let Some(s) = spec {
@@ -2478,6 +2482,8 @@ fn truth_of(e: &Expr) -> Option<bool> {
         }
         Expr::LitFloat(f) => *f != 0.0,
         Expr::LitStr(s) => !s.is_empty(),
+        // B2/F1: a WTF-8 literal is a non-empty 1+ code-point str.
+        Expr::LitWtf8(b) => !b.is_empty(),
         Expr::LitBytes(b) => !b.is_empty(),
         Expr::LitBool(b) => *b,
         Expr::LitNone => false,

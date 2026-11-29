@@ -104,6 +104,11 @@ pub(crate) fn s(x: impl Into<String>) -> Value {
     Value::Str(PyString::new(x.into()))
 }
 
+/// B2/F1: build a str value from WTF-8 bytes (may carry a lone surrogate).
+pub(crate) fn s_wtf8(b: impl Into<Vec<u8>>) -> Value {
+    Value::Str(PyString::from_wtf8(b.into()))
+}
+
 pub(crate) fn tuple(v: Vec<Value>) -> Value {
     Value::Tuple(Gc::new(Tuple(v)))
 }
@@ -1329,22 +1334,30 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
         // decode(bytes, errors?, final=1) -> (str, n) — the _codecs tuple
         // shapes the vendored codecs.py helper layer expects.
         "utf_7_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let arg = match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
-            }, "encode") {
-                Ok(x) => x,
-                Err(e) => return Some(Err(e)),
+            };
+            // B2/F1 step 11: a str argument goes in as WTF-8 bytes (a lone
+            // surrogate is one code point); only non-str values need the
+            // coercing helper.
+            let (bytes, cp_count): (Vec<u8>, i64) = match arg {
+                Value::Str(sv) => (sv.as_bytes().to_vec(), sv.len() as i64),
+                other => {
+                    let s = match str_arg(other, "encode") {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let n = s.chars().count() as i64;
+                    (s.into_bytes(), n)
+                }
             };
             let errors = match args.get(1) {
                 Some(Value::Str(es)) => es.as_str(),
                 _ => "strict",
             };
-            match crate::mbc::mbc_utf7::utf_7_encode(&v, errors) {
-                Ok(bs) => Some(Ok(tuple(vec![
-                    Value::Bytes(Gc::new(bs)),
-                    i(v.chars().count() as i64),
-                ]))),
+            match crate::mbc::mbc_utf7::utf_7_encode(&bytes, errors) {
+                Ok(bs) => Some(Ok(tuple(vec![Value::Bytes(Gc::new(bs)), i(cp_count)]))),
                 Err(flow) => Some(Err(flow)),
             }
         }
@@ -1359,7 +1372,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 _ => Vec::new(),
             };
             match crate::mbc::mbc_utf7::utf_7_decode(&raw, "strict") {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)]))),
                 Err(flow) => Some(Err(flow)),
             }
         }
@@ -1385,7 +1398,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
         "utf_8_encode" => {
             // Native utf-8 encode (s037): strict = byte copy; surrogate
             // rejection mirrors CPython (V016).
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1428,10 +1441,10 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             if !final_flag {
                 match std::str::from_utf8(&raw) {
-                    Ok(sv) => return Some(Ok(crate::surr_codec::dec_tuple(sv.to_string(), raw.len()))),
+                    Ok(sv) => return Some(Ok(crate::surr_codec::dec_tuple(ap_obj::wtf8::Wtf8Bytes::from(sv.as_bytes().to_vec()), raw.len()))),
                     Err(e) if e.error_len().is_none() => {
                         let txt = String::from_utf8_lossy(&raw[..e.valid_up_to()]).to_string();
-                        return Some(Ok(crate::surr_codec::dec_tuple(txt, e.valid_up_to())));
+                        return Some(Ok(crate::surr_codec::dec_tuple(ap_obj::wtf8::Wtf8Bytes::from(txt.into_bytes()), e.valid_up_to())));
                     }
                     Err(_) => {}
                 }
@@ -1476,7 +1489,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             if raw.iter().all(|&x| x < 0x80) {
                 let txt: String = raw.iter().map(|&x| x as char).collect();
-                return Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)])));
+                return Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)])));
             }
             let pos = raw.iter().take_while(|&&x| x < 0x80).count();
             Some(Err(raise(
@@ -1525,7 +1538,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 _ => Vec::new(),
             };
             let txt: String = raw.iter().map(|&x| x as char).collect();
-            Some(Ok(tuple(vec![s(txt), i(raw.len() as i64)])))
+            Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64)])))
         }
         "utf_16_encode" => {
             // codecs.utf_16_* (encodings/utf_16.py wrapper): native BE-BOM form.
@@ -1535,7 +1548,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             call_codecs("decode_utf16", args, _kwargs)
         }
         "utf_16_le_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1571,7 +1584,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             }
         }
         "utf_16_be_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1630,7 +1643,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf16(body, "utf-16-ex", &errors, le) {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64), i(bom)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
                 Err(f) => Some(Err(f)),
             }
         }
@@ -1642,7 +1655,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             call_codecs("decode_utf32", args, _kwargs)
         }
         "utf_32_le_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1677,7 +1690,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             }
         }
         "utf_32_be_encode" => {
-            let v = match str_arg(match required(args, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             }, "encode") {
@@ -1733,12 +1746,12 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf32(body, "utf-32-ex", &errors, le) {
-                Ok(txt) => Some(Ok(tuple(vec![s(txt), i(raw.len() as i64), i(bom)]))),
+                Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
                 Err(f) => Some(Err(f)),
             }
         }
         "encode_utf16" | "encode_utf32" => {
-            let v = match str_arg(match required(args, "encode") { Ok(v) => v, Err(e) => return Some(Err(e)) }, "encode") {
+            let v = match str_bytes_arg(match required(args, "encode") { Ok(v) => v, Err(e) => return Some(Err(e)) }, "encode") {
                 Ok(x) => x, Err(e) => return Some(Err(e)),
             };
             let errors = match args.get(1) {
@@ -6542,6 +6555,91 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
     }
 }
 
+/// B2/F1: the BYTES of a str argument (codec arms).
+///
+/// Same acceptance as [`str_arg`], but a lone-surrogate payload passes
+/// through as WTF-8 bytes instead of panicking in `as_str()`.
+pub(crate) fn str_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
+    match v {
+        Value::Str(x) => Ok(x.as_bytes().to_vec()),
+        _ => Ok(str_arg(v, fname)?.into_bytes()),
+    }
+}
+
+/// B2/F1 step 11: byte offset of CODE-POINT index `i` in a WTF-8 payload.
+/// (ASCII payloads map 1:1; a lone-surrogate sequence is 3 bytes.)
+fn cp_byte_offset(b: &[u8], i: usize) -> usize {
+    if b.is_ascii() {
+        return i.min(b.len());
+    }
+    let mut off = 0usize;
+    let mut k = 0usize;
+    while k < i && off < b.len() {
+        let (_, n) = ap_obj::wtf8::decode_at(b, off).unwrap_or((0xFFFD, b.len() - off));
+        off += n;
+        k += 1;
+    }
+    off
+}
+
+/// First (or last) byte offset of `needle` in `hay`; `None` when absent.
+/// `needle` is a valid WTF-8 sequence, so a match can never start inside
+/// another code point.
+fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(if from_end { hay.len() } else { 0 });
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    if from_end {
+        (0..=last)
+            .rev()
+            .find(|&i| &hay[i..i + needle.len()] == needle)
+    } else {
+        (0..=last).find(|&i| &hay[i..i + needle.len()] == needle)
+    }
+}
+
+/// B2/F1 step 11: CPython-exact `str.replace` over WTF-8 bytes. `count` < 0
+/// means "all". An empty `old` inserts `new` before every code point and at
+/// the end (CPython's boundary rule).
+fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0usize;
+    let mut done = 0i64;
+    if old.is_empty() {
+        while i < hay.len() {
+            if count < 0 || done < count {
+                out.extend_from_slice(new);
+                done += 1;
+            }
+            let (_, n) = ap_obj::wtf8::decode_at(hay, i).unwrap_or((0xFFFD, hay.len() - i));
+            out.extend_from_slice(&hay[i..i + n]);
+            i += n;
+        }
+        if count < 0 || done < count {
+            out.extend_from_slice(new);
+        }
+        return out;
+    }
+    while i < hay.len() {
+        if (count < 0 || done < count)
+            && i + old.len() <= hay.len()
+            && &hay[i..i + old.len()] == old
+        {
+            out.extend_from_slice(new);
+            i += old.len();
+            done += 1;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
     match v {
         Value::Str(x) => Ok(x.as_str().to_string()),
@@ -7696,7 +7794,7 @@ struct JsonParser<'a> {
     /// per record); re-serving the SAME PyString handle keeps its
     /// cached_hash warm and dict probes hit the identical-Arc eq fast
     /// path instead of siphash-per-key.
-    key_memo: std::collections::HashMap<String, Value>,
+    key_memo: std::collections::HashMap<Vec<u8>, Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -7755,7 +7853,9 @@ impl<'a> JsonParser<'a> {
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(s),
+            Some(b'"') => self
+                .parse_string()
+                .map(|b| Value::Str(ap_obj::PyString::from_wtf8(b))),
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
             Some(b'n') => self.parse_lit("null", Value::None),
@@ -7936,7 +8036,9 @@ impl<'a> JsonParser<'a> {
     ///   can only fail on a truncated multi-byte char at EOF -> falls to
     ///   the Unterminated error, matching the old per-char loop (which
     ///   would hit chars().next() == None -> panic-free error return).
-    fn parse_string(&mut self) -> Result<String, Flow> {
+    /// B2/F1 step 11: returns WTF-8 bytes (a lone surrogate is one code
+    /// point, never U+FFFD); the caller mints the PyString.
+    fn parse_string(&mut self) -> Result<Vec<u8>, Flow> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
@@ -7949,7 +8051,7 @@ impl<'a> JsonParser<'a> {
                 // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
                 let b = unsafe { *bytes.get_unchecked(p) };
                 if b == b'"' {
-                    let text = self.doc[self.pos..p].to_string();
+                    let text = bytes[self.pos..p].to_vec();
                     self.pos = p + 1;
                     return Ok(text);
                 }
@@ -7960,7 +8062,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         // slow path: escapes / control chars / unterminated
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
         loop {
             // --- bulk scan for the next significant byte
             let span_start = self.pos;
@@ -7995,7 +8097,7 @@ impl<'a> JsonParser<'a> {
             if p > span_start {
                 // bulk-copy the escape-free span (UTF-8 safe: see above)
                 if let Some(chunk) = self.doc.get(span_start..p) {
-                    out.push_str(chunk);
+                    out.extend_from_slice(chunk.as_bytes());
                 } else {
                     // truncated multi-byte char at the span end (EOF cut):
                     // walk char-wise up to the boundary then raise
@@ -8005,7 +8107,7 @@ impl<'a> JsonParser<'a> {
                         let rest = &self.doc[q..];
                         match rest.chars().next() {
                             Some(ch) if q + ch.len_utf8() <= p => {
-                                out.push(ch);
+                                ap_obj::wtf8::push_cp(&mut out, ch as u32);
                                 q += ch.len_utf8();
                             }
                             _ => break,
@@ -8039,14 +8141,14 @@ impl<'a> JsonParser<'a> {
             };
             self.pos += 1;
             match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{8}'),
-                b'f' => out.push('\u{c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
                 b'u' => {
                     // CPython errors AT the backslash before scanning hex
                     if self.pos + 4 > bytes.len()
@@ -8084,7 +8186,7 @@ impl<'a> JsonParser<'a> {
                             if (0xDC00..0xE000).contains(&lo) {
                                 self.pos += 6;
                                 let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                ap_obj::wtf8::push_cp(&mut out, c);
                                 continue;
                             }
                         }
@@ -8095,9 +8197,12 @@ impl<'a> JsonParser<'a> {
                                 self.pos + 1,
                             ));
                         }
-                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        // B2/F1 step 11: a lone surrogate survives as one
+                        // code point (CPython round-trips it); the old
+                        // char::from_u32(..).unwrap_or(U+FFFD) folded it.
+                        ap_obj::wtf8::push_cp(&mut out, cp);
                     } else {
-                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        ap_obj::wtf8::push_cp(&mut out, cp);
                     }
                 }
                 // B6: any unrecognized escape must raise (the old catch-all
@@ -8172,7 +8277,7 @@ impl<'a> JsonParser<'a> {
             let key_v = match self.key_memo.get(&key) {
                 Some(kv) => kv.clone(),
                 None => {
-                    let kv = s(key.clone());
+                    let kv = Value::Str(ap_obj::PyString::from_wtf8(key.clone()));
                     self.key_memo.insert(key.clone(), kv.clone());
                     kv
                 }
@@ -8309,7 +8414,7 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
 
 thread_local! {
     /// Custom (item, key) separators from `separators=` (None = CPython defaults).
-    static JSON_SEPS: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    static JSON_SEPS: RefCell<Option<(Vec<u8>, Vec<u8>)>> = const { RefCell::new(None) };
 }
 
 fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
@@ -8364,12 +8469,12 @@ fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let seps = match kw(kwargs, "separators") {
         Some(Value::Tuple(t)) if t.0.len() == 2 => {
             let si = match &t.0[0] {
-                Value::Str(x) => x.as_str().to_string(),
-                _ => ", ".to_string(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                _ => b", ".to_vec(),
             };
             let sk = match &t.0[1] {
-                Value::Str(x) => x.as_str().to_string(),
-                _ => ": ".to_string(),
+                Value::Str(x) => x.as_bytes().to_vec(),
+                _ => b": ".to_vec(),
             };
             Some((si, sk))
         }
@@ -8378,49 +8483,53 @@ fn json_dumps(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     JSON_SEPS.with(|c| *c.borrow_mut() = seps);
     let ensure_ascii = kw(kwargs, "ensure_ascii").map(truthy).unwrap_or(true);
     let sort_keys = kw(kwargs, "sort_keys").map(truthy).unwrap_or(false);
-    let indent = match kw(kwargs, "indent") {
+    let indent: Option<Vec<u8>> = match kw(kwargs, "indent") {
         None | Some(Value::None) => None,
         // B12 (bughunt 2026-11-27): CPython accepts indent as int OR str
         // (the str is used verbatim); the old as_int_i64 raised TypeError
         // on the str form.
-        Some(Value::Str(s)) => Some(s.as_str().to_string()),
+        Some(Value::Str(s)) => Some(s.as_bytes().to_vec()),
         Some(iv) => {
             let n = as_int_i64(iv)?;
-            Some(" ".repeat(n.max(0) as usize))
+            Some(vec![b' '; n.max(0) as usize])
         }
     };
     // ppfix-json: pre-size the output buffer from the input-tree size
     // heuristic (doc bytes pushed back through dumps are the common
     // shape — serialized size ≈ input size; floor 64 bytes). Kills the
     // ~20 growth reallocs on a 1MiB tree.
-    let mut out = String::with_capacity(json_out_hint(v).max(64));
+    let mut out: Vec<u8> = Vec::with_capacity(json_out_hint(v).max(64));
     dump_value(v, ensure_ascii, sort_keys, indent.as_deref(), 0, &mut out)?;
-    Ok(s(out))
+    Ok(Value::Str(ap_obj::PyString::from_wtf8(out)))
 }
 
 fn dump_value(
     v: &Value,
     ensure_ascii: bool,
     sort_keys: bool,
-    indent: Option<&str>,
+    indent: Option<&[u8]>,
     depth: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<(), Flow> {
     match v {
-        Value::None => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(n) => out.push_str(&n.to_string_raw()),
+        Value::None => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Int(n) => out.extend_from_slice(n.to_string_raw().as_bytes()),
         Value::Float(x) => {
             if x.is_nan() {
-                out.push_str("NaN");
+                out.extend_from_slice(b"NaN");
             } else if x.is_infinite() {
-                out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
+                if *x > 0.0 {
+                    out.extend_from_slice(b"Infinity");
+                } else {
+                    out.extend_from_slice(b"-Infinity");
+                }
             } else {
-                out.push_str(&fmt_f64(*x));
+                out.extend_from_slice(fmt_f64(*x).as_bytes());
             }
         }
-        Value::Str(st) => dump_string(st.as_str(), ensure_ascii, out),
+        Value::Str(st) => dump_string(st.as_bytes(), ensure_ascii, out),
         Value::List(l) => {
             dump_seq(
                 &l.items(),
@@ -8429,11 +8538,20 @@ fn dump_value(
                 indent,
                 depth,
                 out,
-                '[',
-                ']',
+                b'[',
+                b']',
             )?;
         }
-        Value::Tuple(t) => dump_seq(&t.0, ensure_ascii, sort_keys, indent, depth, out, '[', ']')?,
+        Value::Tuple(t) => dump_seq(
+            &t.0,
+            ensure_ascii,
+            sort_keys,
+            indent,
+            depth,
+            out,
+            b'[',
+            b']',
+        )?,
         Value::Dict(d) => {
             let items = d.items();
             let mut items: Vec<(Value, Value)> = items.into_iter().collect();
@@ -8442,14 +8560,9 @@ fn dump_value(
                     // B12: CPython sort_keys with mixed key types raises
                     // TypeError ('<' not supported between instances of
                     // 'str' and 'int'); the old code fell back to type names.
-                    let ka = match &a.0 {
-                        Value::Str(x) => x.as_str().to_string(),
-                        other => other.type_name().to_string(),
-                    };
-                    let kb = match &b.0 {
-                        Value::Str(x) => x.as_str().to_string(),
-                        other => other.type_name().to_string(),
-                    };
+                    // B2/F1 step 11: str keys compare by their WTF-8 BYTES
+                    // (byte order == code-point order over the whole range,
+                    // and a surrogate-bearing key is not a `str`).
                     let a_str = matches!(a.0, Value::Str(_));
                     let b_str = matches!(b.0, Value::Str(_));
                     if a_str != b_str {
@@ -8458,7 +8571,10 @@ fn dump_value(
                         // mismatch in the ordering and check afterwards.
                         return std::cmp::Ordering::Equal;
                     }
-                    ka.cmp(&kb)
+                    match (&a.0, &b.0) {
+                        (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+                        (x, y) => x.type_name().cmp(y.type_name()),
+                    }
                 });
                 // B12: detect mixed key types post-sort (sort_by cannot
                 // return a Result).
@@ -8480,68 +8596,72 @@ fn dump_value(
                 }
             }
             if items.is_empty() {
-                out.push_str("{}");
+                out.extend_from_slice(b"{}");
                 return Ok(());
             }
-            let item_sep: String = match indent {
-                Some(_) => ",".to_string(),
+            let item_sep: Vec<u8> = match indent {
+                Some(_) => b",".to_vec(),
                 None => JSON_SEPS
                     .with(|c| c.borrow().as_ref().map(|(i, _)| i.clone()))
-                    .unwrap_or_else(|| ", ".to_string()),
+                    .unwrap_or_else(|| b", ".to_vec()),
             };
-            out.push('{');
+            out.push(b'{');
             for (i2, (k, val)) in items.iter().enumerate() {
                 if i2 > 0 {
-                    out.push_str(&item_sep);
+                    out.extend_from_slice(&item_sep);
                 }
                 if let Some(ind) = indent {
-                    out.push('\n');
+                    out.push(b'\n');
                     for _ in 0..depth + 1 {
-                        out.push_str(ind);
+                        out.extend_from_slice(ind);
                     }
                 }
-                let ks = match k {
-                    Value::Str(x) => x.as_str().to_string(),
-                    Value::Int(n) => n.to_string_raw(),
-                    Value::Float(x) => fmt_f64(*x),
-                    Value::Bool(b) => {
-                        if *b {
-                            "true".into()
-                        } else {
-                            "false".into()
-                        }
-                    }
-                    Value::None => "null".into(),
+                match k {
+                    Value::Str(x) => dump_string(x.as_bytes(), ensure_ascii, out),
                     other => {
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "keys must be str, int, float, bool or None, not {}",
-                                other.type_name()
-                            ),
-                        ));
+                        let ks: String = match other {
+                            Value::Int(n) => n.to_string_raw(),
+                            Value::Float(x) => fmt_f64(*x),
+                            Value::Bool(b) => {
+                                if *b {
+                                    "true".into()
+                                } else {
+                                    "false".into()
+                                }
+                            }
+                            Value::None => "null".into(),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "keys must be str, int, float, bool or None, not {}",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        };
+                        dump_string(ks.as_bytes(), ensure_ascii, out);
                     }
-                };
-                dump_string(&ks, ensure_ascii, out);
-                let kv_sep = match indent {
-                    Some(_) => ": ".to_string(),
+                }
+                let kv_sep: Vec<u8> = match indent {
+                    Some(_) => b": ".to_vec(),
                     None => JSON_SEPS
                         .with(|c| c.borrow().as_ref().map(|(_, k)| k.clone()))
-                        .unwrap_or_else(|| ": ".to_string()),
+                        .unwrap_or_else(|| b": ".to_vec()),
                 };
-                out.push_str(&kv_sep);
+                out.extend_from_slice(&kv_sep);
                 if indent.is_some() {
                     // CPython uses ": " with indent too
                 }
                 dump_value(val, ensure_ascii, sort_keys, indent, depth + 1, out)?;
             }
             if let Some(ind) = indent {
-                out.push('\n');
+                out.push(b'\n');
                 for _ in 0..depth {
-                    out.push_str(ind);
+                    out.extend_from_slice(ind);
                 }
             }
-            out.push('}');
+            out.push(b'}');
         }
         other => {
             // 02.08-full part 1: cls= encoders with default() support
@@ -8567,40 +8687,40 @@ fn dump_seq(
     items: &[Value],
     ensure_ascii: bool,
     sort_keys: bool,
-    indent: Option<&str>,
+    indent: Option<&[u8]>,
     depth: usize,
-    out: &mut String,
-    open: char,
-    close: char,
+    out: &mut Vec<u8>,
+    open: u8,
+    close: u8,
 ) -> Result<(), Flow> {
     if items.is_empty() {
         out.push(open);
         out.push(close);
         return Ok(());
     }
-    let item_sep: String = match indent {
-        Some(_) => ",".to_string(),
+    let item_sep: Vec<u8> = match indent {
+        Some(_) => b",".to_vec(),
         None => JSON_SEPS
             .with(|c| c.borrow().as_ref().map(|(i, _)| i.clone()))
-            .unwrap_or_else(|| ", ".to_string()),
+            .unwrap_or_else(|| b", ".to_vec()),
     };
     out.push(open);
     for (i2, item) in items.iter().enumerate() {
         if i2 > 0 {
-            out.push_str(&item_sep);
+            out.extend_from_slice(&item_sep);
         }
         if let Some(ind) = indent {
-            out.push('\n');
+            out.push(b'\n');
             for _ in 0..depth + 1 {
-                out.push_str(ind);
+                out.extend_from_slice(ind);
             }
         }
         dump_value(item, ensure_ascii, sort_keys, indent, depth + 1, out)?;
     }
     if let Some(ind) = indent {
-        out.push('\n');
+        out.push(b'\n');
         for _ in 0..depth {
-            out.push_str(ind);
+            out.extend_from_slice(ind);
         }
     }
     out.push(close);
@@ -8634,10 +8754,10 @@ static DUMP_CLASS: [u8; 256] = {
 };
 
 /// Escape-free bulk-span length for a str (bytes all class 0 = verbatim
-/// AND, when ensure_ascii, ASCII).
+/// AND, when ensure_ascii, ASCII). `text` is WTF-8 bytes.
 #[inline]
-fn esc_span_len(text: &str, ensure_ascii: bool) -> usize {
-    let b = text.as_bytes();
+fn esc_span_len(text: &[u8], ensure_ascii: bool) -> usize {
+    let b = text;
     let mut p = 0;
     while p < b.len() {
         let cls = DUMP_CLASS[b[p] as usize];
@@ -8654,7 +8774,7 @@ fn esc_span_len(text: &str, ensure_ascii: bool) -> usize {
 /// recursive walk. Cheap relative to the encode itself.
 fn json_out_hint(v: &Value) -> usize {
     match v {
-        Value::Str(st) => st.as_str().len() + 2,
+        Value::Str(st) => st.as_bytes().len() + 2,
         Value::List(l) => {
             let items = l.items();
             let mut n = 2;
@@ -8683,17 +8803,17 @@ fn json_out_hint(v: &Value) -> usize {
     }
 }
 
-fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
-    out.push('"');
-    let b = text.as_bytes();
+fn dump_string(text: &[u8], ensure_ascii: bool, out: &mut Vec<u8>) {
+    out.push(b'"');
+    let b = text;
     let mut i = 0;
     while i < b.len() {
         // ppfix-json: bulk-copy the verbatim span (whole ASCII run or
         // non-ASCII UTF-8 run when !ensure_ascii), then decode one
         // significant byte via the table.
-        let span = esc_span_len(&text[i..], ensure_ascii);
+        let span = esc_span_len(&b[i..], ensure_ascii);
         if span > 0 {
-            out.push_str(&text[i..i + span]);
+            out.extend_from_slice(&b[i..i + span]);
             i += span;
             continue;
         }
@@ -8701,56 +8821,58 @@ fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
         match cls {
             0 => {
                 // non-ASCII byte with ensure_ascii off: copy the whole
-                // UTF-8 char verbatim (bytes were class 0xFF only when
+                // code point verbatim (bytes were class 0xFF only when
                 // ensure_ascii... so here cls==0 means it cannot happen;
                 // kept for safety)
-                let ch = text[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+                let (_, n) = ap_obj::wtf8::decode_at(b, i).unwrap_or((0xFFFD, b.len() - i));
+                out.extend_from_slice(&b[i..i + n]);
+                i += n;
             }
             1 => {
-                out.push_str("\\\"");
+                out.extend_from_slice(b"\\\"");
                 i += 1;
             }
             2 => {
-                out.push_str("\\\\");
+                out.extend_from_slice(b"\\\\");
                 i += 1;
             }
             3 => {
-                out.push_str("\\b");
+                out.extend_from_slice(b"\\b");
                 i += 1;
             }
             4 => {
-                out.push_str("\\f");
+                out.extend_from_slice(b"\\f");
                 i += 1;
             }
             5 => {
-                out.push_str("\\n");
+                out.extend_from_slice(b"\\n");
                 i += 1;
             }
             6 => {
-                out.push_str("\\r");
+                out.extend_from_slice(b"\\r");
                 i += 1;
             }
             7 => {
-                out.push_str("\\t");
+                out.extend_from_slice(b"\\t");
                 i += 1;
             }
             10 => {
                 // other C0 control: \\u00xx
                 static HEXDIG: [u8; 16] = *b"0123456789abcdef";
-                out.push_str("\\u00");
-                out.push(HEXDIG[(b[i] >> 4) as usize] as char);
-                out.push(HEXDIG[(b[i] & 0xF) as usize] as char);
+                out.extend_from_slice(b"\\u00");
+                out.push(HEXDIG[(b[i] >> 4) as usize]);
+                out.push(HEXDIG[(b[i] & 0xF) as usize]);
                 i += 1;
             }
             _ => {
-                // non-ASCII: \\uXXXX (or surrogate pair for astral)
-                let ch = text[i..].chars().next().unwrap();
-                let cp = ch as u32;
+                // non-ASCII: \uXXXX (or surrogate pair for astral). B2/F1
+                // step 11: a LONE SURROGATE is one code point here (never a
+                // Rust char), so it emits its own \udXXX escape — CPython
+                // 3.14.7's json.dumps('\ud800') == '"\ud800"'.
+                let (cp, n) = ap_obj::wtf8::decode_at(b, i).unwrap_or((0xFFFD, b.len() - i));
                 if !ensure_ascii {
-                    // ensure_ascii off: raw UTF-8 (pre-ppfix shape)
-                    out.push(ch);
+                    // ensure_ascii off: raw WTF-8 payload (pre-ppfix shape)
+                    out.extend_from_slice(&b[i..i + n]);
                 } else if cp > 0xFFFF {
                     let s = cp - 0x10000;
                     let hi = 0xD800 + (s >> 10);
@@ -8760,22 +8882,22 @@ fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
                 } else {
                     write_u16_escape(out, cp);
                 }
-                i += ch.len_utf8();
+                i += n;
             }
         }
     }
-    out.push('"');
+    out.push(b'"');
 }
 
 /// ppfix-json: direct \\uXXXX writer (no format! machinery).
 #[inline]
-fn write_u16_escape(out: &mut String, cp: u32) {
+fn write_u16_escape(out: &mut Vec<u8>, cp: u32) {
     static HEXDIG: [u8; 16] = *b"0123456789abcdef";
-    out.push_str("\\u");
-    out.push(HEXDIG[((cp >> 12) & 0xF) as usize] as char);
-    out.push(HEXDIG[((cp >> 8) & 0xF) as usize] as char);
-    out.push(HEXDIG[((cp >> 4) & 0xF) as usize] as char);
-    out.push(HEXDIG[(cp & 0xF) as usize] as char);
+    out.extend_from_slice(b"\\u");
+    out.push(HEXDIG[((cp >> 12) & 0xF) as usize]);
+    out.push(HEXDIG[((cp >> 8) & 0xF) as usize]);
+    out.push(HEXDIG[((cp >> 4) & 0xF) as usize]);
+    out.push(HEXDIG[(cp & 0xF) as usize]);
 }
 
 // ===========================================================================
@@ -19491,8 +19613,10 @@ pub fn call_builtin_values(
             | ("pystr", "isspace")
             | ("pystr", "istitle") => {
                 // D9 (memperf audit 2026-11-06): borrow the receiver.
-                let v: &str = match &recv {
-                    Value::Str(x) => x.as_str(),
+                // B2/F1 step 11: classify CODE POINTS — a lone surrogate is
+                // none of upper/lower/alpha/digit/alnum/space/title.
+                let cps: Vec<u32> = match &recv {
+                    Value::Str(x) => x.code_points(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -19504,33 +19628,49 @@ pub fn call_builtin_values(
                         ));
                     }
                 };
-                // D9 (memperf audit 2026-11-06): iterator passes over the
-                // borrowed &str (was: Vec<char> materialization per call).
+                let ch = |cp: u32| char::from_u32(cp);
+                let is_upper = |cp: u32| ch(cp).map(|c| c.is_uppercase()).unwrap_or(false);
+                let is_lower = |cp: u32| ch(cp).map(|c| c.is_lowercase()).unwrap_or(false);
                 let r = match fname {
                     "isupper" => {
-                        v.chars().any(|c| c.is_uppercase()) && !v.chars().any(|c| c.is_lowercase())
+                        cps.iter().any(|&c| is_upper(c)) && !cps.iter().any(|&c| is_lower(c))
                     }
                     "islower" => {
-                        v.chars().any(|c| c.is_lowercase()) && !v.chars().any(|c| c.is_uppercase())
+                        cps.iter().any(|&c| is_lower(c)) && !cps.iter().any(|&c| is_upper(c))
                     }
-                    "isalpha" => !v.is_empty() && v.chars().all(|c| c.is_alphabetic()),
-                    "isdigit" => !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()),
-                    "isalnum" => !v.is_empty() && v.chars().all(|c| c.is_alphanumeric()),
-                    "isspace" => !v.is_empty() && v.chars().all(|c| c.is_whitespace()),
+                    "isalpha" => {
+                        !cps.is_empty()
+                            && cps
+                                .iter()
+                                .all(|&c| ch(c).map(|x| x.is_alphabetic()).unwrap_or(false))
+                    }
+                    "isdigit" => !cps.is_empty() && cps.iter().all(|&c| (0x30..=0x39).contains(&c)),
+                    "isalnum" => {
+                        !cps.is_empty()
+                            && cps
+                                .iter()
+                                .all(|&c| ch(c).map(|x| x.is_alphanumeric()).unwrap_or(false))
+                    }
+                    "isspace" => {
+                        !cps.is_empty()
+                            && cps
+                                .iter()
+                                .all(|&c| ch(c).map(|x| x.is_whitespace()).unwrap_or(false))
+                    }
                     _ => {
                         // istitle: each word starts uppercase, rest lowercase
                         let mut prev_alpha_upper = false;
                         let mut has_cased = false;
                         let mut ok = true;
-                        for c in v.chars() {
-                            if c.is_uppercase() {
+                        for &cp in &cps {
+                            if is_upper(cp) {
                                 if prev_alpha_upper {
                                     ok = false;
                                     break;
                                 }
                                 prev_alpha_upper = true;
                                 has_cased = true;
-                            } else if c.is_lowercase() {
+                            } else if is_lower(cp) {
                                 if !prev_alpha_upper {
                                     ok = false;
                                     break;
@@ -19627,8 +19767,10 @@ pub fn call_builtin_values(
             }
             ("pystr", "startswith") | ("pystr", "endswith") => {
                 // D9 (memperf audit 2026-11-06): borrow the receiver.
-                let v: &str = match &recv {
-                    Value::Str(x) => x.as_str(),
+                // B2/F1 step 11: compare WTF-8 BYTES; the [start[, end]]
+                // bounds are CODE-POINT indices, converted to byte offsets.
+                let (src, ncp) = match &recv {
+                    Value::Str(x) => (x.as_bytes(), x.len()),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -19647,32 +19789,34 @@ pub fn call_builtin_values(
                         let st = as_int_i64(&sv)?;
                         let en = match a(3) {
                             Some(ev) => as_int_i64(&ev)?,
-                            None => v.len() as i64,
+                            None => ncp as i64,
                         };
-                        let n = v.len() as i64;
+                        let n = ncp as i64;
                         let st = if st < 0 { (st + n).max(0) } else { st.min(n) };
                         let en = if en < 0 { (en + n).max(0) } else { en.min(n) };
                         (st as usize, en as usize)
                     }
-                    None => (0, v.len()),
+                    None => (0, ncp),
                 };
-                let sub = &v[start.min(end)..end.max(start)];
+                let lo = cp_byte_offset(src, start.min(end));
+                let hi = cp_byte_offset(src, end.max(start)).max(lo);
+                let sub = &src[lo..hi];
                 let hit = match &pv {
                     Value::Tuple(t) => t.0.iter().any(|p| match p {
                         Value::Str(x) => {
                             if fname == "startswith" {
-                                sub.starts_with(x.as_str())
+                                sub.starts_with(x.as_bytes())
                             } else {
-                                sub.ends_with(x.as_str())
+                                sub.ends_with(x.as_bytes())
                             }
                         }
                         _ => false,
                     }),
                     Value::Str(x) => {
                         if fname == "startswith" {
-                            sub.starts_with(x.as_str())
+                            sub.starts_with(x.as_bytes())
                         } else {
-                            sub.ends_with(x.as_str())
+                            sub.ends_with(x.as_bytes())
                         }
                     }
                     _ => {
@@ -19687,8 +19831,10 @@ pub fn call_builtin_values(
             ("pystr", "strip") | ("pystr", "lstrip") | ("pystr", "rstrip") => {
                 // D9 (memperf audit 2026-11-06): borrow the receiver — the
                 // old path copied the whole String before trimming.
-                let v = match &recv {
-                    Value::Str(x) => x.as_str(),
+                // B2/F1 step 11: CODE POINTS (a lone surrogate is one
+                // character and is never whitespace).
+                let cps: Vec<u32> = match &recv {
+                    Value::Str(x) => x.code_points(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -19702,13 +19848,13 @@ pub fn call_builtin_values(
                 };
                 // D6 (memperf audit 2026-11-06): 256-entry bitmap membership
                 // (was: `cs.contains(&c)` linear scan per char — O(n·m)).
-                // Non-ASCII chars stay a small fallback Vec (rare).
-                let strip_set: Option<([bool; 256], Vec<char>)> = match a(1) {
+                // Non-ASCII code points stay a small fallback Vec (rare).
+                let strip_set: Option<([bool; 256], Vec<u32>)> = match a(1) {
                     Some(Value::Str(x)) => {
                         let mut bitmap = [false; 256];
-                        let mut rest: Vec<char> = Vec::new();
-                        for c in x.as_str().chars() {
-                            if c.is_ascii() {
+                        let mut rest: Vec<u32> = Vec::new();
+                        for c in x.code_points() {
+                            if c < 128 {
                                 bitmap[c as usize] = true;
                             } else {
                                 rest.push(c);
@@ -19719,30 +19865,41 @@ pub fn call_builtin_values(
                     Some(Value::None) | None => None,
                     _ => None,
                 };
-                let in_set = |c: char| -> bool {
+                let in_set = |c: u32| -> bool {
                     match &strip_set {
                         Some((bitmap, rest)) => {
-                            if c.is_ascii() {
+                            if c < 128 {
                                 bitmap[c as usize]
                             } else {
                                 rest.contains(&c)
                             }
                         }
-                        None => c.is_whitespace(),
+                        None => char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false),
                     }
                 };
-                let out = match fname {
-                    "strip" => v.trim_matches(in_set).to_string(),
-                    "lstrip" => v.trim_start_matches(in_set).to_string(),
-                    _ => v.trim_end_matches(in_set).to_string(),
-                };
-                Ok(s(out))
+                let mut lo = 0usize;
+                let mut hi = cps.len();
+                if fname != "rstrip" {
+                    while lo < hi && in_set(cps[lo]) {
+                        lo += 1;
+                    }
+                }
+                if fname != "lstrip" {
+                    while hi > lo && in_set(cps[hi - 1]) {
+                        hi -= 1;
+                    }
+                }
+                Ok(Value::Str(PyString::from_code_points(
+                    cps[lo..hi].iter().copied(),
+                )))
             }
             ("pystr", "split") | ("pystr", "rsplit") => {
                 // D9 (memperf audit 2026-11-06): borrow receiver + separator
                 // (was: both copied in full before splitting).
-                let v: &str = match &recv {
-                    Value::Str(x) => x.as_str(),
+                // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
+                // one character (and never whitespace).
+                let cps: Vec<u32> = match &recv {
+                    Value::Str(x) => x.code_points(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -19755,114 +19912,138 @@ pub fn call_builtin_values(
                     }
                 };
                 let sep_v = a(1);
-                let sep: Option<&str> = match &sep_v {
-                    Some(Value::Str(x)) => Some(x.as_str()),
+                let sep: Option<Vec<u32>> = match &sep_v {
+                    Some(Value::Str(x)) => Some(x.code_points()),
                     _ => None,
                 };
                 let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
-                let parts: Vec<String> = match (sep, fname) {
-                    (None, "split") => {
-                        // CPython: whitespace split with maxsplit keeps the
-                        // remainder as the last element (leading ws skipped).
-                        let mut out: Vec<String> = Vec::new();
-                        let mut rest = v;
+                let is_ws =
+                    |c: u32| char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false);
+                let n = cps.len();
+                let mut parts: Vec<Vec<u32>> = Vec::new();
+                match sep {
+                    None => {
                         let mut left = maxsplit;
-                        loop {
-                            rest = rest.trim_start();
-                            if rest.is_empty() {
-                                break;
-                            }
-                            if left == 0 {
-                                out.push(rest.to_string());
-                                break;
-                            }
-                            match rest.find(char::is_whitespace) {
-                                Some(p) => {
-                                    out.push(rest[..p].to_string());
-                                    rest = &rest[p..];
-                                    left -= 1;
+                        if fname == "split" {
+                            let mut i = 0usize;
+                            while i < n {
+                                while i < n && is_ws(cps[i]) {
+                                    i += 1;
                                 }
-                                None => {
-                                    out.push(rest.to_string());
+                                if i >= n {
                                     break;
                                 }
-                            }
-                        }
-                        out
-                    }
-                    (None, "rsplit") => {
-                        // Right-side whitespace split with maxsplit: the
-                        // remainder (unsplit head) comes first.
-                        let mut out: Vec<String> = Vec::new();
-                        let mut rest = v;
-                        let mut left = maxsplit;
-                        loop {
-                            rest = rest.trim_end();
-                            if rest.is_empty() {
-                                break;
-                            }
-                            if left == 0 {
-                                out.push(rest.to_string());
-                                break;
-                            }
-                            match rest.rfind(char::is_whitespace) {
-                                Some(p) => {
-                                    out.push(rest[p + 1..].to_string());
-                                    rest = &rest[..=p];
-                                    left -= 1;
-                                }
-                                None => {
-                                    out.push(rest.to_string());
+                                if left == 0 {
+                                    parts.push(cps[i..].to_vec());
                                     break;
                                 }
+                                let start = i;
+                                while i < n && !is_ws(cps[i]) {
+                                    i += 1;
+                                }
+                                parts.push(cps[start..i].to_vec());
+                                left -= 1;
                             }
+                        } else {
+                            let mut end = n;
+                            while end > 0 {
+                                while end > 0 && is_ws(cps[end - 1]) {
+                                    end -= 1;
+                                }
+                                if end == 0 {
+                                    break;
+                                }
+                                if left == 0 {
+                                    parts.push(cps[..end].to_vec());
+                                    break;
+                                }
+                                let stop = end;
+                                while end > 0 && !is_ws(cps[end - 1]) {
+                                    end -= 1;
+                                }
+                                parts.push(cps[end..stop].to_vec());
+                                left -= 1;
+                            }
+                            parts.reverse();
                         }
-                        out.reverse();
-                        out
                     }
-                    (Some(sp), "split") => {
+                    Some(sp) => {
                         if sp.is_empty() {
                             return Err(raise("ValueError", "empty separator"));
                         }
-                        if maxsplit < 0 {
-                            v.split(sp).map(String::from).collect()
+                        if fname == "split" {
+                            let mut i = 0usize;
+                            let mut start = 0usize;
+                            let mut left = maxsplit;
+                            while i + sp.len() <= n {
+                                if cps[i..i + sp.len()] == sp[..] {
+                                    if left == 0 {
+                                        break;
+                                    }
+                                    parts.push(cps[start..i].to_vec());
+                                    i += sp.len();
+                                    start = i;
+                                    left -= 1;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            parts.push(cps[start..].to_vec());
                         } else {
-                            v.splitn(maxsplit as usize + 1, sp)
-                                .map(String::from)
-                                .collect()
+                            let mut end = n;
+                            let mut i = n;
+                            let mut left = maxsplit;
+                            loop {
+                                if i < sp.len() {
+                                    break;
+                                }
+                                let j = i - sp.len();
+                                if cps[j..i] == sp[..] {
+                                    if left == 0 {
+                                        break;
+                                    }
+                                    parts.push(cps[i..end].to_vec());
+                                    end = j;
+                                    i = j;
+                                    left -= 1;
+                                } else {
+                                    i -= 1;
+                                }
+                            }
+                            parts.push(cps[..end].to_vec());
+                            parts.reverse();
                         }
                     }
-                    (Some(sp), "rsplit") => {
-                        if sp.is_empty() {
-                            return Err(raise("ValueError", "empty separator"));
-                        }
-                        // Rust rsplitn yields right-to-left; CPython keeps
-                        // left-to-right order, so reverse.
-                        let mut parts: Vec<String> = if maxsplit < 0 {
-                            v.rsplit(sp).map(String::from).collect()
-                        } else {
-                            v.rsplitn(maxsplit as usize + 1, sp)
-                                .map(String::from)
-                                .collect()
-                        };
-                        parts.reverse();
-                        parts
-                    }
-                    _ => return Err(raise("ValueError", "empty separator")),
-                };
-                Ok(list(parts.into_iter().map(s).collect()))
+                }
+                Ok(list(
+                    parts
+                        .into_iter()
+                        .map(|p| Value::Str(PyString::from_code_points(p)))
+                        .collect(),
+                ))
             }
             ("pystr", "replace") => {
-                let old_s = str_arg(
-                    &a(1).ok_or_else(|| raise("TypeError", "replace expected 2 arguments"))?,
-                    "replace",
-                )?;
-                let new_s = str_arg(
-                    &a(2).ok_or_else(|| raise("TypeError", "replace expected 2 arguments"))?,
-                    "replace",
-                )?;
+                // B2/F1 step 11: byte-level replace (old/new may carry a
+                // lone surrogate); CPython's optional count is honored.
+                let old_b = match a(1) {
+                    Some(v) => str_bytes_arg(&v, "replace")?,
+                    None => return Err(raise("TypeError", "replace expected 2 arguments")),
+                };
+                let new_b = match a(2) {
+                    Some(v) => str_bytes_arg(&v, "replace")?,
+                    None => return Err(raise("TypeError", "replace expected 2 arguments")),
+                };
+                let count = match a(3) {
+                    Some(v) => as_int_i64(&v)?,
+                    None => -1,
+                };
                 if let Value::Str(x) = &recv {
-                    return Ok(s(x.as_str().replace(&old_s, &new_s)));
+                    return Ok(Value::Str(PyString::from_wtf8(replace_bytes(
+                        x.as_bytes(),
+                        &old_b,
+                        &new_b,
+                        count,
+                    ))));
                 }
                 Err(raise(
                     "SystemError",
@@ -19874,12 +20055,26 @@ pub fn call_builtin_values(
                 ))
             }
             ("pystr", "find") | ("pystr", "rfind") | ("pystr", "index") => {
-                let sub = sa(1, fname)?;
+                // B2/F1 step 11: the needle arrives as WTF-8 BYTES (str_arg
+                // cannot represent a lone surrogate), and the scan runs over
+                // the receiver's bytes. WTF-8 is self-synchronizing, so a
+                // byte match can never start mid-sequence; only the returned
+                // POSITION needs a byte -> code-point conversion.
+                let sub: Vec<u8> = match a(1) {
+                    Some(v) => str_bytes_arg(&v, fname)?,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("{fname}() missing required argument"),
+                        ))
+                    }
+                };
                 if let Value::Str(x) = &recv {
                     // CPython slice semantics for the optional [start[, end]]
-                    // bounds (negative -> from the end, clamped).
-                    let src = x.as_str();
-                    let n = src.len() as i64;
+                    // bounds (negative -> from the end, clamped). The bounds
+                    // and the answer are CODE-POINT indices.
+                    let src = x.as_bytes();
+                    let n = x.len() as i64;
                     let bound = |v: Option<i64>, dflt: i64| -> usize {
                         let raw = v.unwrap_or(dflt);
                         let adj = if raw < 0 {
@@ -19889,22 +20084,20 @@ pub fn call_builtin_values(
                         };
                         adj as usize
                     };
-                    let (lo, hi) = match (a(2), a(3)) {
-                        (None, _) => (0usize, src.len()),
+                    let (lo_cp, hi_cp) = match (a(2), a(3)) {
+                        (None, _) => (0usize, x.len()),
                         (Some(sv), maybe_end) => {
                             let st = bound(Some(as_int_i64(&sv)?), 0);
                             let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
                             (st.min(en), en.max(st))
                         }
                     };
+                    let lo = cp_byte_offset(src, lo_cp);
+                    let hi = cp_byte_offset(src, hi_cp).max(lo);
                     let window = &src[lo..hi];
-                    let pos = if fname == "rfind" || fname == "rindex" {
-                        window.rfind(&sub)
-                    } else {
-                        window.find(&sub)
-                    };
+                    let pos = find_bytes(window, &sub, fname == "rfind" || fname == "rindex");
                     return Ok(match pos {
-                        Some(p) => i((lo + p) as i64),
+                        Some(p) => i((lo_cp + ap_obj::wtf8::cp_len(&window[..p])) as i64),
                         None => {
                             if fname == "index" || fname == "rindex" {
                                 return Err(raise("ValueError", "substring not found"));
@@ -19923,11 +20116,21 @@ pub fn call_builtin_values(
                 ))
             }
             ("pystr", "count") => {
-                let sub = sa(1, fname)?;
+                // B2/F1 step 11: byte scan (positions are code points only
+                // for the slab bounds, which are converted here).
+                let sub: Vec<u8> = match a(1) {
+                    Some(v) => str_bytes_arg(&v, fname)?,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("{fname}() missing required argument"),
+                        ))
+                    }
+                };
                 if let Value::Str(x) = &recv {
                     // Optional [start[, end]] slice bounds, same shape as find.
-                    let src = x.as_str();
-                    let n = src.len() as i64;
+                    let src = x.as_bytes();
+                    let n = x.len() as i64;
                     let bound = |v: Option<i64>, dflt: i64| -> usize {
                         let raw = v.unwrap_or(dflt);
                         let adj = if raw < 0 {
@@ -19937,15 +20140,33 @@ pub fn call_builtin_values(
                         };
                         adj as usize
                     };
-                    let (lo, hi) = match (a(2), a(3)) {
-                        (None, _) => (0usize, src.len()),
+                    let (lo_cp, hi_cp) = match (a(2), a(3)) {
+                        (None, _) => (0usize, x.len()),
                         (Some(sv), maybe_end) => {
                             let st = bound(Some(as_int_i64(&sv)?), 0);
                             let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
                             (st.min(en), en.max(st))
                         }
                     };
-                    let cnt = src[lo..hi].matches(&sub).count();
+                    let lo = cp_byte_offset(src, lo_cp);
+                    let hi = cp_byte_offset(src, hi_cp).max(lo);
+                    let slab = &src[lo..hi];
+                    let cnt = if sub.is_empty() {
+                        // CPython: "abc".count("") == 4 (code points + 1).
+                        ap_obj::wtf8::cp_len(slab) + 1
+                    } else {
+                        let mut cnt = 0usize;
+                        let mut p = 0usize;
+                        while p + sub.len() <= slab.len() {
+                            if &slab[p..p + sub.len()] == sub.as_slice() {
+                                cnt += 1;
+                                p += sub.len();
+                            } else {
+                                p += 1;
+                            }
+                        }
+                        cnt
+                    };
                     return Ok(i(cnt as i64));
                 }
                 Err(raise(
@@ -19961,28 +20182,30 @@ pub fn call_builtin_values(
                 if let Value::Str(x) = &recv {
                     // CPython universal newlines: \n \r \r\n \v \f \x1c \x1d
                     // \x1e \x85 \u2028 \u2029.
-                    const NL: &[char] = &[
-                        '\n', '\r', '\u{0b}', '\u{0c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}',
-                        '\u{2028}', '\u{2029}',
+                    // B2/F1 step 11: scan WTF-8 bytes by CODE POINT.
+                    const NL: &[u32] = &[
+                        0x0A, 0x0D, 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029,
                     ];
                     let keepends = a(1)
                         .or_else(|| kw(kwargs, "keepends").cloned())
                         .map(|v| truthy(&v))
                         .unwrap_or(false);
-                    let src = x.as_str();
+                    let src = x.as_bytes();
                     let mut out: Vec<Value> = Vec::new();
                     let mut line_start = 0usize; // byte offset of the current line
-                    let mut chars = src.char_indices().peekable();
-                    while let Some((i, c)) = chars.next() {
+                    let mut i = 0usize;
+                    while let Some((cp, n)) = ap_obj::wtf8::decode_at(src, i) {
                         // (byte_offset_of_terminator, terminator_len_in_bytes)
-                        let term: Option<(usize, usize)> =
-                            if c == '\r' && chars.peek().map(|(_, n)| *n) == Some('\n') {
-                                Some((i, 2))
-                            } else if NL.contains(&c) {
-                                Some((i, c.len_utf8()))
-                            } else {
-                                None
-                            };
+                        let term: Option<(usize, usize)> = if cp == 0x0D {
+                            match ap_obj::wtf8::decode_at(src, i + n) {
+                                Some((0x0A, n2)) => Some((i, n + n2)),
+                                _ => Some((i, n)),
+                            }
+                        } else if NL.contains(&cp) {
+                            Some((i, n))
+                        } else {
+                            None
+                        };
                         if let Some((ti, tlen)) = term {
                             let line_end = ti + tlen;
                             let piece = if keepends {
@@ -19990,20 +20213,20 @@ pub fn call_builtin_values(
                             } else {
                                 &src[line_start..ti]
                             };
-                            out.push(s(piece.to_string()));
+                            out.push(Value::Str(PyString::from_wtf8(piece.to_vec())));
                             line_start = line_end;
-                            // consume the '\n' of a \r\n pair so it is not
-                            // re-treated as a second terminator.
-                            if tlen == 2 {
-                                chars.next();
-                            }
+                            i = line_end;
+                        } else {
+                            i += n;
                         }
                     }
                     // Trailing chunk without a terminator is still a line;
                     // a string ending ON a terminator leaves nothing here
                     // ("" -> [], "a\n" -> ['a'] / ['a\n']).
                     if line_start < src.len() {
-                        out.push(s(src[line_start..].to_string()));
+                        out.push(Value::Str(PyString::from_wtf8(
+                            src[line_start..].to_vec(),
+                        )));
                     }
                     return Ok(list(out));
                 }
@@ -20066,31 +20289,45 @@ pub fn call_builtin_values(
             }
             ("pystr", "title") | ("pystr", "capitalize") => {
                 if let Value::Str(x) = &recv {
-                    let out = if fname == "capitalize" {
-                        let mut cs = x.as_str().chars();
-                        match cs.next() {
-                            Some(f) => {
-                                f.to_uppercase().collect::<String>() + &cs.as_str().to_lowercase()
+                    // B2/F1 step 11: per CODE POINT; a lone surrogate maps to
+                    // itself and is never alphabetic.
+                    let cps = x.code_points();
+                    let mut out: Vec<u32> = Vec::new();
+                    if fname == "capitalize" {
+                        if let Some(&first) = cps.first() {
+                            match char::from_u32(first) {
+                                Some(c) => out.extend(c.to_uppercase().map(|c| c as u32)),
+                                None => out.push(first),
                             }
-                            None => String::new(),
+                            for &cp in &cps[1..] {
+                                match char::from_u32(cp) {
+                                    Some(c) => out.extend(c.to_lowercase().map(|c| c as u32)),
+                                    None => out.push(cp),
+                                }
+                            }
                         }
                     } else {
-                        let mut out = String::new();
                         let mut prev_alpha = false;
-                        for c in x.as_str().chars() {
-                            if c.is_alphabetic() && !prev_alpha {
-                                out.extend(c.to_uppercase());
+                        for &cp in &cps {
+                            let ch = char::from_u32(cp);
+                            let alpha = ch.map(|c| c.is_alphabetic()).unwrap_or(false);
+                            if alpha && !prev_alpha {
+                                if let Some(c) = ch {
+                                    out.extend(c.to_uppercase().map(|c| c as u32));
+                                }
                                 prev_alpha = true;
                             } else {
-                                if !c.is_alphabetic() {
+                                if !alpha {
                                     prev_alpha = false;
                                 }
-                                out.push(c.to_ascii_lowercase());
+                                match ch {
+                                    Some(c) => out.push(c.to_ascii_lowercase() as u32),
+                                    None => out.push(cp),
+                                }
                             }
                         }
-                        out
-                    };
-                    return Ok(s(out));
+                    }
+                    return Ok(Value::Str(PyString::from_code_points(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20102,14 +20339,24 @@ pub fn call_builtin_values(
                 ))
             }
             ("pystr", "removeprefix") | ("pystr", "removesuffix") => {
-                let p = sa(1, fname)?;
+                // B2/F1 step 11: prefix/suffix compare WTF-8 BYTES.
+                let p: Vec<u8> = match a(1) {
+                    Some(v) => str_bytes_arg(&v, fname)?,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("{fname}() missing required argument"),
+                        ))
+                    }
+                };
                 if let Value::Str(x) = &recv {
-                    let out = if fname == "removeprefix" {
-                        x.as_str().strip_prefix(&p).unwrap_or(x.as_str())
+                    let b = x.as_bytes();
+                    let out: &[u8] = if fname == "removeprefix" {
+                        b.strip_prefix(p.as_slice()).unwrap_or(b)
                     } else {
-                        x.as_str().strip_suffix(&p).unwrap_or(x.as_str())
+                        b.strip_suffix(p.as_slice()).unwrap_or(b)
                     };
-                    return Ok(s(out));
+                    return Ok(Value::Str(PyString::from_wtf8(out.to_vec())));
                 }
                 Err(raise(
                     "SystemError",
@@ -20585,21 +20832,18 @@ pub fn call_builtin_values(
             ("pystr", "casefold") => {
                 if let Value::Str(x) = &recv {
                     // CPython casefold = full case folding; lowercase covers
-                    // the v1 corpus (ß -> ss via to_lowercase? No: Rust
-                    // to_lowercase leaves ß. Use the ß special case + fold).
-                    // D9 (memperf audit 2026-11-06): extend a pre-sized
-                    // String (was: a Vec<char> alloc per char via
-                    // flat_map(...collect())).
-                    let src = x.as_str();
-                    let mut folded = String::with_capacity(src.len());
-                    for c in src.chars() {
-                        if c == 'ß' {
-                            folded.push_str("ss");
-                        } else {
-                            folded.extend(c.to_lowercase());
+                    // the v1 corpus (ß -> ss special case).
+                    // B2/F1 step 11: per CODE POINT (a surrogate folds to
+                    // itself).
+                    let mut folded: Vec<u32> = Vec::new();
+                    for cp in x.code_points() {
+                        match char::from_u32(cp) {
+                            Some('ß') => folded.extend("ss".chars().map(|c| c as u32)),
+                            Some(c) => folded.extend(c.to_lowercase().map(|c| c as u32)),
+                            None => folded.push(cp),
                         }
                     }
-                    return Ok(s(folded));
+                    return Ok(Value::Str(PyString::from_code_points(folded)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20612,18 +20856,18 @@ pub fn call_builtin_values(
             }
             ("pystr", "swapcase") => {
                 if let Value::Str(x) = &recv {
-                    // D9 (memperf audit 2026-11-06): extend a pre-sized
-                    // String (was: Vec<char> alloc per char).
-                    let src = x.as_str();
-                    let mut out = String::with_capacity(src.len());
-                    for c in src.chars() {
-                        if c.is_uppercase() {
-                            out.extend(c.to_lowercase());
-                        } else {
-                            out.extend(c.to_uppercase());
+                    // B2/F1 step 11: per CODE POINT.
+                    let mut out: Vec<u32> = Vec::new();
+                    for cp in x.code_points() {
+                        match char::from_u32(cp) {
+                            Some(c) if c.is_uppercase() => {
+                                out.extend(c.to_lowercase().map(|c| c as u32))
+                            }
+                            Some(c) => out.extend(c.to_uppercase().map(|c| c as u32)),
+                            None => out.push(cp),
                         }
                     }
-                    return Ok(s(out));
+                    return Ok(Value::Str(PyString::from_code_points(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20639,29 +20883,30 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; a width it cannot
                     // allocate raises MemoryError, it never aborts.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    let fill = match a(2) {
-                        Some(Value::Str(f)) if !f.as_str().is_empty() => {
-                            f.as_str().chars().next().unwrap()
-                        }
-                        _ => ' ',
+                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    let fill: u32 = match a(2) {
+                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        _ => b' ' as u32,
                     };
-                    // D9 (memperf audit 2026-11-06): cached code-point count
-                    // + push into a pre-sized String (was: Vec<char> copy of
-                    // the receiver, then a second Vec<char>, then collect).
                     let len = x.len();
-                    let src = x.as_str();
+                    let src = x.as_bytes();
                     if width <= len as i64 {
-                        return Ok(s(src.to_string()));
+                        return Ok(Value::Str(PyString::from_wtf8(src.to_vec())));
                     }
                     let total = (width - len as i64) as usize;
-                    let mut out =
-                        String::with_capacity(pad_capacity(src.len(), total, fill.len_utf8())?);
                     let left = total / 2;
                     let right = total - left;
-                    out.extend(std::iter::repeat_n(fill, left));
-                    out.push_str(src);
-                    out.extend(std::iter::repeat_n(fill, right));
-                    return Ok(s(out));
+                    // A2 + B2/F1: every fill is at most 4 bytes, so the pad
+                    // bound is checked before any allocation.
+                    let mut out: Vec<u8> = Vec::with_capacity(pad_capacity(src.len(), total, 4)?);
+                    for _ in 0..left {
+                        ap_obj::wtf8::push_cp(&mut out, fill);
+                    }
+                    out.extend_from_slice(src);
+                    for _ in 0..right {
+                        ap_obj::wtf8::push_cp(&mut out, fill);
+                    }
+                    return Ok(Value::Str(PyString::from_wtf8(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20677,26 +20922,27 @@ pub fn call_builtin_values(
                     // A2: same width guard as center/ljust/rjust.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // D9 (memperf audit 2026-11-06): cached len + borrowed
-                    // str slices (was: Vec<char> copy of the receiver plus
-                    // sign/rest Vec copies plus collect-to-String rebuilds).
-                    let src = x.as_str();
+                    // D9 (memperf audit 2026-11-06): cached len + byte slices.
+                    // B2/F1: sign detection is ASCII, content is WTF-8 bytes
+                    // (a surrogate is 3 bytes, 1 code point).
+                    let src = x.as_bytes();
                     if width <= x.len() as i64 {
-                        return Ok(s(src.to_string()));
+                        return Ok(Value::Str(PyString::from_wtf8(src.to_vec())));
                     }
                     // Sign stays at position 0: "-5".zfill(3) = "-05".
-                    let (sign, rest): (&str, &str) = match src.as_bytes().first() {
+                    let (sign, rest): (&[u8], &[u8]) = match src.first() {
                         Some(b'+') | Some(b'-') => src.split_at(1),
-                        _ => ("", src),
+                        _ => (&[], src),
                     };
-                    // sign.chars().count() + rest.chars().count() == x.len().
+                    // A2: the pad count is bounded before any allocation.
                     let pad = (width - x.len() as i64) as usize;
-                    let mut out = String::with_capacity(pad_capacity(src.len(), pad, 1)?);
-                    out.push_str(sign);
+                    let mut out: Vec<u8> = Vec::with_capacity(pad_capacity(src.len(), pad, 1)?);
+                    out.extend_from_slice(sign);
                     for _ in 0..pad {
-                        out.push('0');
+                        out.push(b'0');
                     }
-                    out.push_str(rest);
-                    return Ok(s(out));
+                    out.extend_from_slice(rest);
+                    return Ok(Value::Str(PyString::from_wtf8(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20712,31 +20958,30 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; an unallocatable
                     // width raises MemoryError instead of aborting.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    let fill = match a(2) {
-                        Some(Value::Str(f)) if !f.as_str().is_empty() => {
-                            f.as_str().chars().next().unwrap()
-                        }
-                        _ => ' ',
+                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    let fill: u32 = match a(2) {
+                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        _ => b' ' as u32,
                     };
-                    // D9 (memperf audit 2026-11-06): cached count + one
-                    // pre-sized String (was: chars().count() walk, then a
-                    // separate pad_s alloc + format! concat buffer).
                     let len = x.len();
-                    let src = x.as_str();
+                    let src = x.as_bytes();
                     if width <= len as i64 {
-                        return Ok(s(src.to_string()));
+                        return Ok(Value::Str(PyString::from_wtf8(src.to_vec())));
                     }
                     let pad = (width - len as i64) as usize;
-                    let mut out =
-                        String::with_capacity(pad_capacity(src.len(), pad, fill.len_utf8())?);
+                    let mut out: Vec<u8> = Vec::with_capacity(pad_capacity(src.len(), pad, 4)?);
                     if fname != "ljust" {
-                        out.extend(std::iter::repeat_n(fill, pad));
+                        for _ in 0..pad {
+                            ap_obj::wtf8::push_cp(&mut out, fill);
+                        }
                     }
-                    out.push_str(src);
+                    out.extend_from_slice(src);
                     if fname == "ljust" {
-                        out.extend(std::iter::repeat_n(fill, pad));
+                        for _ in 0..pad {
+                            ap_obj::wtf8::push_cp(&mut out, fill);
+                        }
                     }
-                    return Ok(s(out));
+                    return Ok(Value::Str(PyString::from_wtf8(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20748,23 +20993,31 @@ pub fn call_builtin_values(
                 ))
             }
             ("pystr", "rpartition") => {
-                let sep = sa(1, fname)?;
+                // B2/F1 step 11: byte-level partition (separator may carry a
+                // lone surrogate).
+                let sep: Vec<u8> = match a(1) {
+                    Some(v) => str_bytes_arg(&v, fname)?,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("{fname}() missing required argument"),
+                        ))
+                    }
+                };
                 if sep.is_empty() {
                     return Err(raise("ValueError", "empty separator"));
                 }
                 if let Value::Str(x) = &recv {
-                    // D9 (memperf audit 2026-11-06): no-match case reuses
-                    // one receiver copy (was: full copy inside the triple).
-                    let src = x.as_str();
-                    let sep_len = sep.len();
-                    let triple = match src.rfind(&sep) {
-                        Some(p) => {
-                            let (h, t) = src.split_at(p);
-                            (h.to_string(), sep, t[sep_len..].to_string())
-                        }
-                        None => (String::new(), String::new(), src.to_string()),
+                    let src = x.as_bytes();
+                    let triple: (&[u8], &[u8], &[u8]) = match find_bytes(src, &sep, true) {
+                        Some(p) => (&src[..p], &sep, &src[p + sep.len()..]),
+                        None => (&[], &[][..], src),
                     };
-                    return Ok(tuple(vec![s(triple.0), s(triple.1), s(triple.2)]));
+                    return Ok(tuple(vec![
+                        Value::Str(PyString::from_wtf8(triple.0.to_vec())),
+                        Value::Str(PyString::from_wtf8(triple.1.to_vec())),
+                        Value::Str(PyString::from_wtf8(triple.2.to_vec())),
+                    ]));
                 }
                 Err(raise(
                     "SystemError",
@@ -20779,26 +21032,30 @@ pub fn call_builtin_values(
                 if let Value::Str(x) = &recv {
                     let tabsize = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(8);
                     let ts = if tabsize < 1 { 1 } else { tabsize } as usize;
-                    let mut out = String::new();
+                    // B2/F1 step 11: column counting over CODE POINTS (a
+                    // lone surrogate occupies one column).
+                    let mut out: Vec<u8> = Vec::new();
                     let mut col = 0usize;
-                    for c in x.as_str().chars() {
-                        match c {
-                            '\t' => {
+                    for cp in x.code_points() {
+                        match cp {
+                            0x09 => {
                                 let spaces = ts - (col % ts);
-                                out.push_str(&" ".repeat(spaces));
+                                for _ in 0..spaces {
+                                    out.push(b' ');
+                                }
                                 col += spaces;
                             }
-                            '\n' | '\r' => {
-                                out.push(c);
+                            0x0A | 0x0D => {
+                                ap_obj::wtf8::push_cp(&mut out, cp);
                                 col = 0;
                             }
                             _ => {
-                                out.push(c);
+                                ap_obj::wtf8::push_cp(&mut out, cp);
                                 col += 1;
                             }
                         }
                     }
-                    return Ok(s(out));
+                    return Ok(Value::Str(PyString::from_wtf8(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20815,16 +21072,17 @@ pub fn call_builtin_values(
                         raise("TypeError", "translate() missing required argument")
                     })?;
                     // D6 (memperf audit 2026-11-06): delete-set membership
-                    // via 256-entry bitmap (was Vec<char> + contains per char).
-                    let (del_bitmap, del_rest): ([bool; 256], Vec<char>) = match a(2) {
+                    // via 256-entry bitmap. B2/F1: code points (a surrogate
+                    // is deletable/mappable like any other character).
+                    let (del_bitmap, del_rest): ([bool; 256], Vec<u32>) = match a(2) {
                         Some(Value::Str(d)) => {
                             let mut bm = [false; 256];
-                            let mut rest: Vec<char> = Vec::new();
-                            for c in d.as_str().chars() {
-                                if c.is_ascii() {
-                                    bm[c as usize] = true;
+                            let mut rest: Vec<u32> = Vec::new();
+                            for cp in d.code_points() {
+                                if cp < 128 {
+                                    bm[cp as usize] = true;
                                 } else {
-                                    rest.push(c);
+                                    rest.push(cp);
                                 }
                             }
                             (bm, rest)
@@ -20836,29 +21094,29 @@ pub fn call_builtin_values(
                         Value::Dict(d) => d,
                         _ => &empty,
                     };
-                    let mut out = String::with_capacity(x.as_str().len());
-                    for c in x.as_str().chars() {
-                        let deleted = if c.is_ascii() {
-                            del_bitmap[c as usize]
+                    let cps = x.code_points();
+                    let mut out: Vec<u32> = Vec::with_capacity(cps.len());
+                    for cp in cps {
+                        let deleted = if cp < 128 {
+                            del_bitmap[cp as usize]
                         } else {
-                            del_rest.contains(&c)
+                            del_rest.contains(&cp)
                         };
                         if deleted {
                             continue;
                         }
-                        match tbl.get(&Value::Int(Int::from_i64(c as i64))) {
+                        match tbl.get(&Value::Int(Int::from_i64(cp as i64))) {
                             Some(Value::Int(n)) => {
-                                if let Some(cp) = n.to_i64() {
-                                    if let Some(rc) = char::from_u32(cp as u32) {
-                                        out.push(rc);
-                                    }
+                                if let Some(v) = n.to_i64() {
+                                    out.push(v as u32);
                                 }
                             }
+                            Some(Value::Str(sv)) => out.extend(sv.code_points()),
                             Some(Value::None) => {}
-                            _ => out.push(c),
+                            _ => out.push(cp),
                         }
                     }
-                    return Ok(s(out));
+                    return Ok(Value::Str(PyString::from_code_points(out)));
                 }
                 Err(raise(
                     "SystemError",
@@ -20871,7 +21129,7 @@ pub fn call_builtin_values(
             }
             ("pystr", "isascii") => {
                 if let Value::Str(x) = &recv {
-                    return Ok(Value::Bool(x.as_str().is_ascii()));
+                    return Ok(Value::Bool(x.as_bytes().is_ascii()));
                 }
                 Err(raise(
                     "SystemError",
@@ -20884,15 +21142,23 @@ pub fn call_builtin_values(
             }
             ("pystr", "isidentifier") => {
                 if let Value::Str(x) = &recv {
-                    // D9 (memperf audit 2026-11-06): iterator pass (was:
-                    // Vec<char> materialization per call).
-                    let src = x.as_str();
-                    let ok = !src.is_empty()
-                        && src
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_alphabetic() || c == '_')
-                        && src.chars().all(|c| c.is_alphanumeric() || c == '_');
+                    // B2/F1 step 11: CODE POINTS (a lone surrogate is not a
+                    // valid identifier character).
+                    let cps = x.code_points();
+                    let ok = !cps.is_empty()
+                        && cps
+                            .first()
+                            .map(|&cp| {
+                                char::from_u32(cp)
+                                    .map(|c| c.is_alphabetic() || c == '_')
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                        && cps.iter().all(|&cp| {
+                            char::from_u32(cp)
+                                .map(|c| c.is_alphanumeric() || c == '_')
+                                .unwrap_or(false)
+                        });
                     return Ok(Value::Bool(ok));
                 }
                 Err(raise(
@@ -20908,8 +21174,12 @@ pub fn call_builtin_values(
                 if let Value::Str(x) = &recv {
                     // CPython: printable = not other-category; simplified to
                     // the standard grapheme-printable set (space allowed,
-                    // control chars not).
-                    let ok = x.as_str().chars().all(|c| !c.is_control() || c == ' ');
+                    // control chars not). B2/F1: CODE POINTS — a lone
+                    // surrogate IS printable (category Cs).
+                    let ok = x.code_points().iter().all(|&cp| match char::from_u32(cp) {
+                        Some(c) => !c.is_control() || c == ' ',
+                        None => true,
+                    });
                     return Ok(Value::Bool(ok));
                 }
                 Err(raise(
@@ -20923,14 +21193,18 @@ pub fn call_builtin_values(
             }
             ("pystr", "isnumeric") | ("pystr", "isdecimal") => {
                 if let Value::Str(x) = &recv {
-                    // D9 (memperf audit 2026-11-06): iterator pass.
-                    let src = x.as_str();
-                    let ok = !src.is_empty()
-                        && src.chars().all(|c| match fname {
-                            "isdecimal" => {
-                                c.is_numeric() && c.is_alphanumeric() && c.is_ascii_digit()
-                            }
-                            _ => c.is_numeric(),
+                    // B2/F1 step 11: CODE POINTS (a lone surrogate is not
+                    // numeric).
+                    let cps = x.code_points();
+                    let ok = !cps.is_empty()
+                        && cps.iter().all(|&cp| match char::from_u32(cp) {
+                            Some(c) => match fname {
+                                "isdecimal" => {
+                                    c.is_numeric() && c.is_alphanumeric() && c.is_ascii_digit()
+                                }
+                                _ => c.is_numeric(),
+                            },
+                            None => false,
                         });
                     return Ok(Value::Bool(ok));
                 }
@@ -20944,10 +21218,19 @@ pub fn call_builtin_values(
                 ))
             }
             ("pystr", "rindex") => {
-                let sub = sa(1, fname)?;
+                // B2/F1 step 11: byte-level rightmost match, code-point index.
+                let sub: Vec<u8> = match a(1) {
+                    Some(v) => str_bytes_arg(&v, fname)?,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("{fname}() missing required argument"),
+                        ))
+                    }
+                };
                 if let Value::Str(x) = &recv {
-                    return match x.as_str().rfind(&sub) {
-                        Some(p) => Ok(i(p as i64)),
+                    return match find_bytes(x.as_bytes(), &sub, true) {
+                        Some(p) => Ok(i(ap_obj::wtf8::cp_len(&x.as_bytes()[..p]) as i64)),
                         None => Err(raise("ValueError", "substring not found")),
                     };
                 }
@@ -21737,29 +22020,29 @@ pub fn call_builtin_values(
                     Value::Dict(src_d) => {
                         for (k, v) in src_d.items() {
                             let key = match &k {
-                                Value::Str(sv) if sv.as_str().chars().count() == 1 => Value::Int(
-                                    Int::from_i64(sv.as_str().chars().next().unwrap() as i64),
-                                ),
+                                Value::Str(sv) if sv.len() == 1 => {
+                                    Value::Int(Int::from_i64(sv.code_points()[0] as i64))
+                                }
                                 other => other.clone(),
                             };
                             let val = match &v {
-                                Value::Str(sv) if sv.as_str().chars().count() == 1 => Value::Int(
-                                    Int::from_i64(sv.as_str().chars().next().unwrap() as i64),
-                                ),
+                                Value::Str(sv) if sv.len() == 1 => {
+                                    Value::Int(Int::from_i64(sv.code_points()[0] as i64))
+                                }
                                 other => other.clone(),
                             };
                             let _ = d.set(key, val);
                         }
                     }
                     Value::Str(xs) => {
-                        let ys = match &y_v {
-                            Some(Value::Str(ys)) => ys.as_str().to_string(),
-                            _ => String::new(),
+                        let ys_cps: Vec<u32> = match &y_v {
+                            Some(Value::Str(ys)) => ys.code_points(),
+                            _ => Vec::new(),
                         };
-                        let xc: Vec<char> = xs.as_str().chars().collect();
-                        let yc: Vec<char> = ys.chars().collect();
+                        // B2/F1 step 11: table keys are CODE POINTS.
+                        let xc = xs.code_points();
                         for (n, c) in xc.iter().enumerate() {
-                            let val = match yc.get(n) {
+                            let val = match ys_cps.get(n) {
                                 Some(r) => Value::Int(Int::from_i64(*r as i64)),
                                 None => Value::Int(Int::from_i64(*c as i64)),
                             };
@@ -21774,7 +22057,7 @@ pub fn call_builtin_values(
                     }
                 }
                 if let Some(Value::Str(z)) = &z_v {
-                    for c in z.as_str().chars() {
+                    for c in z.code_points() {
                         let _ = d.set(Value::Int(Int::from_i64(c as i64)), Value::None);
                     }
                 }
@@ -22319,8 +22602,10 @@ pub fn call_builtin_values(
                     if args.len() > 1 {
                         pos_args.extend_from_slice(&args[1..]);
                     }
-                    let mut out = String::new();
-                    let chars: Vec<char> = tmpl.as_str().chars().collect();
+                    let mut out: Vec<u8> = Vec::new();
+                    // B2/F1 step 11: walk CODE POINTS (a lone surrogate in
+                    // the template is one) and emit WTF-8 bytes.
+                    let chars: Vec<u32> = tmpl.code_points();
                     let n = chars.len();
                     let mut i = 0usize;
                     let mut auto_idx = 0usize;
@@ -22328,9 +22613,9 @@ pub fn call_builtin_values(
                     let mut saw_manual = false;
                     while i < n {
                         let c = chars[i];
-                        if c == '}' {
-                            if i + 1 < n && chars[i + 1] == '}' {
-                                out.push('}');
+                        if c == b'}' as u32 {
+                            if i + 1 < n && chars[i + 1] == b'}' as u32 {
+                                out.push(b'}');
                                 i += 2;
                                 continue;
                             }
@@ -22339,13 +22624,13 @@ pub fn call_builtin_values(
                                 "Single '}' encountered in format string",
                             ));
                         }
-                        if c != '{' {
-                            out.push(c);
+                        if c != b'{' as u32 {
+                            ap_obj::wtf8::push_cp(&mut out, c);
                             i += 1;
                             continue;
                         }
-                        if i + 1 < n && chars[i + 1] == '{' {
-                            out.push('{');
+                        if i + 1 < n && chars[i + 1] == b'{' as u32 {
+                            out.push(b'{');
                             i += 2;
                             continue;
                         }
@@ -22353,9 +22638,9 @@ pub fn call_builtin_values(
                         let mut depth = 0usize;
                         let mut j = i + 1;
                         while j < n {
-                            if chars[j] == '{' {
+                            if chars[j] == b'{' as u32 {
                                 depth += 1;
-                            } else if chars[j] == '}' {
+                            } else if chars[j] == b'}' as u32 {
                                 if depth == 0 {
                                     break;
                                 }
@@ -22369,18 +22654,29 @@ pub fn call_builtin_values(
                                 "Single '{' encountered in format string",
                             ));
                         }
-                        let field: String = chars[i + 1..j].iter().collect();
-                        // field = name[!conv][:spec]
-                        let (name_str, conv, spec) = match field.split_once('!') {
-                            Some((nm, r)) => match r.split_once(':') {
-                                Some((cv, sp)) => (nm.to_string(), cv.to_string(), sp.to_string()),
-                                None => (nm.to_string(), r.to_string(), String::new()),
-                            },
-                            None => match field.split_once(':') {
-                                Some((nm, sp)) => (nm.to_string(), String::new(), sp.to_string()),
-                                None => (field.clone(), String::new(), String::new()),
-                            },
+                        // B2/F1: the field (name/spec) as WTF-8 bytes so a
+                        // surrogate-bearing spec survives to format_value.
+                        let field: Vec<u8> = {
+                            let mut fb = Vec::new();
+                            for &cp in &chars[i + 1..j] {
+                                ap_obj::wtf8::push_cp(&mut fb, cp);
+                            }
+                            fb
                         };
+                        // field = name[!conv][:spec]
+                        let bang = field.iter().position(|&b| b == b'!');
+                        let colon = field.iter().position(|&b| b == b':');
+                        let (name_bytes, conv, spec): (&[u8], Vec<u8>, Vec<u8>) = match (bang, colon)
+                        {
+                            (Some(p), Some(q)) if q > p => {
+                                (&field[..p], field[p + 1..q].to_vec(), field[q + 1..].to_vec())
+                            }
+                            (Some(p), _) => (&field[..p], field[p + 1..].to_vec(), Vec::new()),
+                            (None, Some(q)) => (&field[..q], Vec::new(), field[q + 1..].to_vec()),
+                            (None, None) => (&field[..], Vec::new(), Vec::new()),
+                        };
+                        let name_str = String::from_utf8_lossy(name_bytes).into_owned();
+                        let conv = String::from_utf8_lossy(&conv).into_owned();
                         let value: Value = if name_str.is_empty() {
                             saw_auto = true;
                             let v = pos_args.get(auto_idx).cloned().unwrap_or(Value::None);
@@ -22431,12 +22727,12 @@ pub fn call_builtin_values(
                         let rendered = if conv.is_empty() || conv == "s" {
                             crate::format::format_value(&value, &spec).map_err(Flow::from_py)?
                         } else {
-                            rendered0
+                            ap_obj::PyString::new(rendered0)
                         };
-                        out.push_str(&rendered);
+                        out.extend_from_slice(rendered.as_bytes());
                         i = j + 1;
                     }
-                    return Ok(s(out));
+                    return Ok(Value::Str(ap_obj::PyString::from_wtf8(out)));
                 }
                 Err(raise(
                     "SystemError",

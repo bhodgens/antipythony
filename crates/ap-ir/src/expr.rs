@@ -26,6 +26,14 @@ pub enum Expr {
     /// String literal, already unescaped/joined (implicit concatenation done
     /// in lowering). Clauses: S-01-14 (str semantics), C-18 (rendering).
     LitStr(String),
+    /// B2/F1: string literal carrying a lone surrogate, as WTF-8 bytes.
+    ///
+    /// A lone surrogate (U+D800..U+DFFF) is not a Unicode scalar value, so
+    /// it can never live in [`Expr::LitStr`]'s `String`. This is the only
+    /// IR carrier for such a literal: it is materialized as
+    /// `PyString::from_wtf8` at runtime and never becomes a Rust `str`.
+    /// Reached only from a `ap_parse::surrogates` side-table hit.
+    LitWtf8(Box<[u8]>),
     /// Bytes literal, already unescaped/joined.
     /// Clauses: S-01-17, S-01-18 (str/bytes separation, encode/decode).
     LitBytes(Vec<u8>),
@@ -200,6 +208,9 @@ pub struct CompClause {
 pub enum FStrPart {
     /// Literal text (post-escape-processing).
     Lit(String),
+    /// B2/F1: literal text that carries a lone surrogate — WTF-8 bytes,
+    /// never a `str` (an f-string chunk `f"\ud800"` is a 1-code-point str).
+    LitWtf8(Box<[u8]>),
     /// `{expr}` / `{expr!r}` / `{expr:spec}` / `{expr=}` (debug form).
     /// Clause: S-01-16 (conversion, format-spec semantics, C-18 rendering).
     /// Debug-form dump convention: an Interp with `debug_text: Some(t)` is

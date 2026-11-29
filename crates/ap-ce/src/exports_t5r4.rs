@@ -1479,7 +1479,7 @@ fn seq_items(o: PyObjPtr) -> Option<Vec<Value>> {
         Value::List(l) => Some(l.items().iter().cloned().collect()),
         Value::Tuple(t) => Some(t.0.to_vec()),
         Value::Str(s) => Some(
-            ap_obj::wtf8::code_points(s.as_str())
+            ap_obj::wtf8::code_points(s.as_bytes())
                 .into_iter()
                 .map(|cp| Value::Str(ap_obj::value::PyString::from_code_points([cp])))
                 .collect(),

@@ -656,6 +656,23 @@ pub extern "C" fn h_const_str(ctx: &mut ExecCtx, dst: u32, ptr: i64, len: i64) -
     }
 }
 
+/// B2/F1: a string constant that may carry a lone surrogate, as WTF-8
+/// bytes. Same operand shape as `apjit_h_const_str`; the difference is
+/// that the payload is materialized with `PyString::from_wtf8` — it never
+/// becomes a Rust `str`, so a `"\ud800"` literal compiles instead of
+/// parking `SystemError: non-UTF8 string constant`.
+#[export_name = "apjit_h_const_wtf8"]
+pub extern "C" fn h_const_wtf8(ctx: &mut ExecCtx, dst: u32, ptr: i64, len: i64) -> HelperStatus {
+    // SAFETY: identical contract to h_const_str — ptr/len are the
+    // JIT-emitted const-wtf8 operand pair, ptr targets a static byte
+    // payload in the JIT data section owned by the JitFunc (alive for the
+    // module's lifetime) and len is that constant's emitter-recorded byte
+    // length, so [ptr, ptr+len) is valid, initialized, and never mutated.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    ctx.slots[dst as usize] = Value::Str(ap_obj::PyString::from_wtf8(bytes));
+    0
+}
+
 // ---------------------------------------------------------------------------
 // 02.05c — tier-1 typed-region helpers + stats.
 //

@@ -627,6 +627,8 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_const_none" => &[0],
         "apjit_h_const_bool" | "apjit_h_const_int" | "apjit_h_const_float" => &[0, 0],
         "apjit_h_const_str" => &[0, 0, 0],
+        // B2/F1: same operand shape as const_str (ptr, len).
+        "apjit_h_const_wtf8" => &[0, 0, 0],
         "apjit_h_subscript" => &[0, 0, 0],
         "apjit_h_set_subscript" => &[0, 0, 0],
         "apjit_h_stage_arg" => &[0, 0],
@@ -689,6 +691,7 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_const_int", h_const_int as *const u8),
         ("apjit_h_const_float", h_const_float as *const u8),
         ("apjit_h_const_str", h_const_str as *const u8),
+        ("apjit_h_const_wtf8", h_const_wtf8 as *const u8),
         ("apjit_h_subscript", h_subscript as *const u8),
         (
             "apjit_h_set_subscript",
@@ -1030,6 +1033,26 @@ fn emit_cfg_with_osr<M: Module>(
                             let f = helpers["apjit_h_const_str"];
                             let a1 = iconst!(fb, dst_i);
                             let a3 = iconst!(fb, s.len() as i64);
+                            let r = fb.ins().call(f, &[ctx_ptr, a1, addr, a3]);
+                            check_status(fb, r, raise_target);
+                        }
+                        ConstValue::Wtf8(b) => {
+                            // B2/F1: WTF-8 const payload — same static-data
+                            // path, but materialized with from_wtf8 (no
+                            // `str`, no SystemError).
+                            let mut desc = cranelift_module::DataDescription::new();
+                            desc.define(b.to_vec().into_boxed_slice());
+                            let did = module
+                                .declare_anonymous_data(true, false)
+                                .map_err(|e| CodegenError::Verify(format!("data: {e}")))?;
+                            module
+                                .define_data(did, &desc)
+                                .map_err(|e| CodegenError::Verify(format!("data def: {e}")))?;
+                            let ptr = module.declare_data_in_func(did, fb.func);
+                            let addr = fb.ins().symbol_value(i64_t, ptr);
+                            let f = helpers["apjit_h_const_wtf8"];
+                            let a1 = iconst!(fb, dst_i);
+                            let a3 = iconst!(fb, b.len() as i64);
                             let r = fb.ins().call(f, &[ctx_ptr, a1, addr, a3]);
                             check_status(fb, r, raise_target);
                         }

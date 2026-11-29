@@ -241,3 +241,35 @@ fn feedback_slots_never_exist_on_cfg() {
     });
     assert!(!has_slot);
 }
+
+/// B2/F1 pin (step 8): a lone-surrogate literal lowers to
+/// `ConstValue::Wtf8`, never `ConstValue::Str` — the pre-fix path parked
+/// `SystemError: non-UTF8 string constant` at apjit_h_const_str because the
+/// WTF-8 bytes are not valid UTF-8.
+#[test]
+fn lit_wtf8_literal_lowers_to_wtf8_const() {
+    let lit = Expr::LitWtf8(Box::new([0xED, 0xA0, 0x80]));
+    let f = fn_def(vec![ap_ir::item::Stmt::ExprStmt(Expr::Call(
+        Box::new(Expr::Name("print".to_string())),
+        vec![ap_ir::expr::Arg::Pos(lit)],
+        0,
+    ))]);
+    let cfg = lower_fn(&f).expect("lowering must succeed");
+    let insts = &cfg.blocks[0].insts;
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            ap_codegen_native::cfg::Inst::Const(
+                ap_codegen_native::cfg::ConstValue::Wtf8(b), _
+            ) if b.as_ref() == [0xED, 0xA0, 0x80]
+        )),
+        "expected a ConstValue::Wtf8 instruction, got {insts:?}"
+    );
+    assert!(
+        !insts.iter().any(|i| matches!(
+            i,
+            ap_codegen_native::cfg::Inst::Const(ap_codegen_native::cfg::ConstValue::Str(_), _)
+        )),
+        "a surrogate literal must never lower to a Str const"
+    );
+}
