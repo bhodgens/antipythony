@@ -1404,3 +1404,194 @@ pub extern "C" fn apx_tryincref_enabled(op: PyObjPtr) -> c_int {
         0
     }
 }
+
+// ---------------------------------------------------------------------------
+// Section 8: S2S4-eval-frame-hooks (6 members, the torch R10 chain gate;
+// fix-t5-efh). CPython 3.14.7 semantics probed first-hand (v3.14.7 source:
+// pystate.c Get/SetEvalFrameFunc, ceval.c/pycore_pystate.h TheWorld,
+// ceval.c _PyEval_SliceIndex; live C-driver probes /tmp/r8ef*.c):
+//
+// - _PyInterpreterState_GetEvalFrameFunc(interp): answers
+//   interp->eval_frame; when it is NULL answers _PyEval_EvalFrameDefault
+//   (the DEFAULT IS ALWAYS NON-NULL — pystate.c measured reading).
+// - _PyInterpreterState_SetEvalFrameFunc(interp, fn): NORMALIZES
+//   fn == _PyEval_EvalFrameDefault -> NULL (installing the default means
+//   "remove the hook"); no-op when the stored hook already equals fn;
+//   then a stop-the-world/start-the-world bracket around the store.
+//   The hook type _PyFrameEvalFunction = PyObject *(*)(PyThreadState *,
+//   _PyInterpreterFrame *, int); a hook returning non-NULL short-circuits
+//   the default walk (PEP 523). FULL INTERCEPTION is S4 embedder
+//   territory: our tree-walk runtime has no per-frame C eval seam to
+//   hijack — the BOOKKEEPING DIALECT (the task brief): Set records the
+//   hook (normalization + no-op-if-unchanged exactly), Get answers it
+//   (default when unset), EvalFrameDefault is the identity default the
+//   runtime itself uses conceptually. The record is probe-able; no
+//   dispatch path exists to drive a recorded hook (recorded gap).
+// - void _PyEval_StopTheWorld(interp) / _PyEval_StartTheWorld(interp):
+//   the free-threaded barrier; NO-OP OUTSIDE Py_GIL_DISABLED builds
+//   (pycore_pystate.h "NOTE: This is a no-op outside of Py_GIL_DISABLED
+//   builds") — our no-GIL runtime answers the same no-op posture.
+// - int _PyEval_SliceIndex(PyObject *v, Py_ssize_t *pi): 1 ok / 0 error.
+//   None passes through UNTOUCHED (*pi not written); index objects
+//   (nb_index: int/bool) convert via PyNumber_AsSsize_t(v, NULL) — the
+//   NULL-exc form CLAMPS SILENTLY to [PY_SSIZE_T_MIN, MAX] on overflow;
+//   non-index -> TypeError "slice indices must be integers or None or
+//   have an __index__ method" + rv 0.
+// ---------------------------------------------------------------------------
+
+/// CPython's _PyFrameEvalFunction: PyObject *(*)(PyThreadState *,
+/// _PyInterpreterFrame *, int). The frame token is opaque (identity only —
+/// no C consumer can deref our frame stubs).
+pub type PyFrameEvalFunction = Option<unsafe extern "C" fn(usize, usize, c_int) -> PyObjPtr>;
+
+/// The recorded eval-frame hook (process cell; 0 == unset == the default
+/// walk). Worker-serialization protocol makes the plain cell sound.
+static EVAL_FRAME_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// The DEFAULT walker's identity: the exported _PyEval_EvalFrameDefault
+/// itself (what CPython's GetEvalFrameFunc answers when eval_frame is
+/// NULL, and what SetEvalFrameFunc normalizes back to NULL).
+fn eval_frame_default_ptr() -> usize {
+    _PyEval_EvalFrameDefault as usize
+}
+
+/// PyObject *_PyEval_EvalFrameDefault(PyThreadState *tstate,
+///                                    _PyInterpreterFrame *frame,
+///                                    int throwflag)
+///
+/// The identity default: what the runtime itself evaluates frames with
+/// conceptually (the GetEvalFrameFunc NULL face and the SetEvalFrameFunc
+/// normalization token). No C-callable frame interception exists (S4
+/// embedder territory — recorded): answering NULL with no error state is
+/// the honest face for the direct-call dialect no torch import path
+/// exercises (torch references the symbol for identity + installation).
+#[no_mangle]
+pub extern "C" fn _PyEval_EvalFrameDefault(
+    _tstate: usize,
+    _frame: usize,
+    _throwflag: c_int,
+) -> PyObjPtr {
+    std::ptr::null_mut()
+}
+
+/// _PyFrameEvalFunction
+/// _PyInterpreterState_GetEvalFrameFunc(PyInterpreterState *interp)
+///
+/// The stored hook, or the default when unset (CPython pystate.c exact:
+/// `if (interp->eval_frame == NULL) return _PyEval_EvalFrameDefault;`).
+#[no_mangle]
+pub extern "C" fn _PyInterpreterState_GetEvalFrameFunc(
+    _interp: PyInterpreterStatePtr,
+) -> PyFrameEvalFunction {
+    let h = EVAL_FRAME_HOOK.load(Ordering::SeqCst);
+    if h == 0 {
+        // SAFETY: transmute of the exported fn pointer back into the
+        // hook fn type (the identity CPython answers on the NULL face;
+        // same signature).
+        unsafe { std::mem::transmute::<usize, PyFrameEvalFunction>(eval_frame_default_ptr()) }
+    } else {
+        // SAFETY: h is the fn pointer a prior SetEvalFrameFunc stored.
+        unsafe { std::mem::transmute::<usize, PyFrameEvalFunction>(h) }
+    }
+}
+
+/// void _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState *interp,
+///                                           _PyFrameEvalFunction eval_frame)
+///
+/// CPython pystate.c exact: normalize default -> NULL; no-op when
+/// unchanged; store (the stop/start-world bracket around it is covered by
+/// the band's TheWorld no-ops below — our store needs no barrier).
+#[no_mangle]
+pub extern "C" fn _PyInterpreterState_SetEvalFrameFunc(
+    _interp: PyInterpreterStatePtr,
+    eval_frame: PyFrameEvalFunction,
+) {
+    let mut raw = eval_frame.map(|f| f as usize).unwrap_or(0);
+    if raw == eval_frame_default_ptr() {
+        raw = 0;
+    }
+    if raw == EVAL_FRAME_HOOK.load(Ordering::SeqCst) {
+        return;
+    }
+    EVAL_FRAME_HOOK.store(raw, Ordering::SeqCst);
+}
+
+/// void _PyEval_StopTheWorld(PyInterpreterState *interp)
+///
+/// The free-threaded barrier; CPython's own header notes it is a NO-OP
+/// outside Py_GIL_DISABLED builds — our no-GIL runtime answers the same
+/// no-op (nothing to stop; there is no per-interp thread-suspension
+/// machinery to drive).
+#[no_mangle]
+pub extern "C" fn _PyEval_StopTheWorld(_interp: PyInterpreterStatePtr) {}
+
+/// void _PyEval_StartTheWorld(PyInterpreterState *interp)
+///
+/// The barrier release; same no-op posture as StopTheWorld.
+#[no_mangle]
+pub extern "C" fn _PyEval_StartTheWorld(_interp: PyInterpreterStatePtr) {}
+
+/// int _PyEval_SliceIndex(PyObject *v, Py_ssize_t *pi)
+///
+/// 1 ok / 0 error. None: *pi untouched, rv 1. Index object (nb_index —
+/// int/bool on our model, the PyIndex_Check face): PyNumber_AsSsize_t(v,
+/// NULL) — CLAMPS SILENTLY on overflow (the exc==NULL form). Non-index:
+/// TypeError "slice indices must be integers or None or have an
+/// __index__ method", rv 0.
+#[no_mangle]
+/// Safety: caller preconditions per the apx FFI contract; pi is the
+/// caller's Py_ssize_t* out-slot per the signature (may dangle ONLY when
+/// v is None — the untouched contract).
+pub unsafe extern "C" fn _PyEval_SliceIndex(v: PyObjPtr, pi: *mut isize) -> c_int {
+    let Some(val) = crate::value_conv::to_value(v as CeHandle) else {
+        // NULL v is outside CPython's contract (callers deref); defensive
+        // TypeError, rv 0.
+        err_set(
+            "TypeError",
+            "slice indices must be integers or None or have an __index__ method",
+        );
+        return 0;
+    };
+    match &val {
+        ap_obj::value::Value::None => 1, // *pi untouched (measured)
+        ap_obj::value::Value::Int(_) | ap_obj::value::Value::Bool(_) => {
+            // The AsSsize_t(v, NULL) clamp form: in-range exact; beyond
+            // range clamped to the extreme, NO error.
+            let x = match &val {
+                ap_obj::value::Value::Int(i) => i.to_i64().map(|n| n as isize),
+                _ => Some(if matches!(val, ap_obj::value::Value::Bool(true)) {
+                    1
+                } else {
+                    0
+                }),
+            };
+            // SAFETY: pi is the caller's out-slot per the signature.
+            unsafe {
+                *pi = x.unwrap_or_else(|| {
+                    // Beyond i64: compare against the extremes via the
+                    // sign (a positive huge int clamps to MAX, negative
+                    // to MIN — the AsSsize_t(exc=NULL) dialect).
+                    if val.as_int().map(|i| i.is_negative()).unwrap_or(false) {
+                        isize::MIN
+                    } else {
+                        isize::MAX
+                    }
+                });
+            }
+            1
+        }
+        _ => {
+            err_set(
+                "TypeError",
+                "slice indices must be integers or None or have an __index__ method",
+            );
+            0
+        }
+    }
+}
+
+/// apx probe: the raw recorded hook cell (0 == unset/default).
+#[no_mangle]
+pub extern "C" fn apx_eval_frame_hook_cell() -> usize {
+    EVAL_FRAME_HOOK.load(Ordering::SeqCst)
+}
