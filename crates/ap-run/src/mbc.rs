@@ -343,7 +343,7 @@ fn enc_handler_of(errors: &str) -> EncHandler {
 
 /// Encode `text` under `t`. Returns the bytes, or raises via `raise()`
 /// with CPython's exact message for strict-mode failures.
-pub fn mbc_encode(t: &CodecTables, text: &str, errors: &str) -> Result<Vec<u8>, crate::Flow> {
+pub fn mbc_encode(t: &CodecTables, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::Flow> {
     let handler = enc_handler_of(errors);
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let mut known_handler = true;
@@ -651,7 +651,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
 }
 
 /// HZ encode: ASCII stays; CJK -> ~{ gb2 ~}; literal ~ -> ~~.
-fn hz_encode(t: &CodecTables, text: &str, _errors: &str) -> Result<Vec<u8>, crate::Flow> {
+fn hz_encode(t: &CodecTables, text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> {
     let mut out = Vec::new();
     let mut gb = false;
     // V016: code points (WTF-8 safe); surrogates are unmapped -> error path.
@@ -1152,7 +1152,7 @@ fn is_lead_byte(t: &CodecTables, b: u8) -> bool {
 
 /// ISO-2022 encode: switch to the target charset, emit 2 payload bytes,
 /// return to ASCII. Charsets chosen by the char's availability.
-fn iso_encode(t: &CodecTables, text: &str, errors: &str) -> Result<Vec<u8>, crate::Flow> {
+fn iso_encode(t: &CodecTables, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::Flow> {
     let spec = t.iso.expect("iso tables");
     let handler = enc_handler_of(errors);
     let mut out = Vec::new();
@@ -1369,7 +1369,7 @@ fn iso_encode(t: &CodecTables, text: &str, errors: &str) -> Result<Vec<u8>, crat
 }
 
 /// Full engine entry: encode `text` under codec `name`.
-pub fn encode(name: &str, text: &str, errors: &str) -> Result<Vec<u8>, crate::Flow> {
+pub fn encode(name: &str, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::Flow> {
     let t = tables_for(name)
         .ok_or_else(|| raise("LookupError", format!("unknown encoding: {}", name)))?;
     if t.hz {
@@ -1445,32 +1445,33 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
     };
     let r: BResult = (|| match fname {
         "encode_bridge" => {
-            let text = match args.get(1) {
-                Some(Value::Str(x)) => x.as_str().to_string(),
-                _ => String::new(),
+            // B2/F1 step 11: WTF-8 bytes straight from the PyString.
+            let text: Vec<u8> = match args.get(1) {
+                Some(Value::Str(x)) => x.as_bytes().to_vec(),
+                _ => Vec::new(),
             };
             Ok(Value::Bytes(Gc::new(encode(&codec_name, &text, &errors)?)))
         }
         "encode_bridge_prefix" => {
             // Encode the longest clean prefix; return (bytes, pending_str).
-            let text = match args.get(1) {
-                Some(Value::Str(x)) => x.as_str().to_string(),
-                _ => String::new(),
+            let cps: Vec<u32> = match args.get(1) {
+                Some(Value::Str(x)) => x.code_points(),
+                _ => Vec::new(),
             };
             let mut out = Vec::new();
-            let mut consumed = 0usize; // CHAR count
-            let mut chars = text.chars();
-            let mut pending = String::new();
+            let mut consumed = 0usize; // CODE POINT count
+            let mut it = cps.iter().copied();
+            let mut pending: Vec<u32> = Vec::new();
             loop {
                 pending.clear();
-                let ch = match chars.next() {
+                let ch = match it.next() {
                     Some(c) => c,
                     None => break,
                 };
                 pending.push(ch);
-                // try to encode the tail starting at this char
-                let tail: String = pending.clone();
-                match encode(&codec_name, &tail, &errors) {
+                // try to encode the tail starting at this code point
+                let tail = ap_obj::wtf8::from_code_points(pending.iter().copied());
+                match encode(&codec_name, tail.as_bytes(), &errors) {
                     Ok(bs) => {
                         out.extend_from_slice(&bs);
                         consumed += 1;
@@ -1478,20 +1479,20 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                     Err(_) => {
                         // keep this char + everything after as pending
                         consumed += 1; // the failing char itself was not emitted
-                        pending = tail;
-                        for c in chars.by_ref() {
-                            pending.push(c);
-                        }
+                        pending.extend(it.by_ref());
                         break;
                     }
                 }
             }
-            let remaining: String = text.chars().skip(consumed.saturating_sub(0)).collect();
-            let _ = remaining;
-            // pending holds chars from the first failing char onward (may be "")
+            let _ = &pending;
+            // pending holds chars from the first failing char onward; the
+            // reported remainder starts AFTER it (pre-B2/F1 shape).
+            let rest_start = consumed.min(cps.len());
             Ok(tuple(vec![
                 Value::Bytes(Gc::new(out)),
-                s(pending_str_of(&text, consumed)),
+                Value::Str(ap_obj::PyString::from_code_points(
+                    cps[rest_start..].iter().copied(),
+                )),
             ]))
         }
         "decode_bridge" => {
@@ -1730,8 +1731,10 @@ pub fn call_mbc(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
     };
     let r: BResult = (|| {
         if op == "encode" {
-            let text = match payload {
-                Value::Str(sv) => sv.as_str().to_string(),
+            // B2/F1 step 11: WTF-8 bytes + code-point count (a lone
+            // surrogate is one code point, never a U+FFFD fold).
+            let (text, cp_count): (Vec<u8>, i64) = match payload {
+                Value::Str(sv) => (sv.as_bytes().to_vec(), sv.len() as i64),
                 other => {
                     return Err(raise(
                         "TypeError",
@@ -1743,10 +1746,7 @@ pub fn call_mbc(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 }
             };
             let bs = encode(codec, &text, &errors)?;
-            Ok(tuple(vec![
-                Value::Bytes(Gc::new(bs)),
-                i(text.chars().count() as i64),
-            ]))
+            Ok(tuple(vec![Value::Bytes(Gc::new(bs)), i(cp_count)]))
         } else {
             let b: Vec<u8> = match payload {
                 Value::Bytes(bb) => bb.iter().cloned().collect(),
@@ -1813,7 +1813,7 @@ fn mbc_incremental_method(recv: &Value, method: &str, args: &[Value]) -> Option<
             incr_push_str(recv, &text)?;
             if final_flag {
                 let acc = incr_take_str(recv);
-                let bs = encode(&codec_name, &acc, incr_errors(recv))?;
+                let bs = encode(&codec_name, acc.as_bytes(), incr_errors(recv))?;
                 Ok(Value::Bytes(Gc::new(bs)))
             } else {
                 Ok(Value::Bytes(Gc::new(Vec::new())))

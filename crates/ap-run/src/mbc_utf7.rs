@@ -4,50 +4,49 @@ use crate::builtins_modules::raise;
 /// UTF-16BE run terminated by '-'. Direct set: alphanumerics plus
 /// '(),./:?'. Optional direct (default NOT direct): space, \\t, \\r, \\n
 /// (space is emitted literally, matching CPython's default set here).
-pub fn utf_7_encode(text: &str, _errors: &str) -> Result<Vec<u8>, crate::Flow> {
+pub fn utf_7_encode(text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> {
+    // B2/F1 step 11: drive the engine from CODE POINTS (a lone surrogate is
+    // one code point; utf-7 strict rejects it with CPython's text).
+    let cps = ap_obj::wtf8::code_points(text);
+    let direct = |c: u32| -> bool {
+        c < 0x80
+            && ((c as u8).is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    0x28 | 0x29 | 0x2C | 0x2E | 0x2F | 0x3A | 0x3F | 0x20 | 0x09 | 0x0D | 0x0A | 0x27
+                ))
+    };
     let mut out = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let c = ch as u32;
+    let mut i = 0usize;
+    while i < cps.len() {
+        let c = cps[i];
+        i += 1;
         if c == 0x2B {
             // '+' literal -> '+-'
             out.extend_from_slice(b"+-");
-        } else if c < 0x80
-            && (ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '(' | ')' | ',' | '.' | '/' | ':' | '?' | ' ' | '\t' | '\r' | '\n' | '\''
-                ))
-        {
+        } else if direct(c) {
             out.push(c as u8);
         } else {
+            if ap_obj::wtf8::is_surrogate(c) {
+                return Err(raise(
+                    "UnicodeEncodeError",
+                    format!(
+                        "'utf-7' codec can't encode character '\\u{:04x}' in position {}: surrogates not allowed",
+                        c,
+                        i - 1
+                    ),
+                ));
+            }
             // modified-base64 run: accumulate consecutive non-direct chars
             let mut units: Vec<u16> = vec![u16::try_from(c)
                 .map_err(|_| raise("UnicodeEncodeError", "surrogates not allowed in utf-7"))?];
-            while let Some(&nc) = chars.peek() {
-                let nc_u = nc as u32;
-                if nc_u == 0x2B
-                    || (nc_u < 0x80
-                        && (nc.is_ascii_alphanumeric()
-                            || matches!(
-                                nc,
-                                '(' | ')'
-                                    | ','
-                                    | '.'
-                                    | '/'
-                                    | ':'
-                                    | '?'
-                                    | ' '
-                                    | '\t'
-                                    | '\r'
-                                    | '\n'
-                                    | '\''
-                            )))
-                {
+            while i < cps.len() {
+                let nc = cps[i];
+                if nc == 0x2B || direct(nc) {
                     break;
                 }
-                chars.next();
-                if let Ok(u) = u16::try_from(nc_u) {
+                i += 1;
+                if let Ok(u) = u16::try_from(nc) {
                     units.push(u);
                 }
             }
@@ -77,8 +76,9 @@ pub fn utf_7_encode(text: &str, _errors: &str) -> Result<Vec<u8>, crate::Flow> {
             }
             // a '-' terminator is needed when the next char would otherwise
             // continue the base64 run (alphanumeric)
-            if let Some(&nc) = chars.peek() {
-                if nc.is_ascii_alphanumeric() || nc == '+' || nc == '-' {
+            if i < cps.len() {
+                let nc = cps[i];
+                if (nc < 0x80 && (nc as u8).is_ascii_alphanumeric()) || nc == 0x2B || nc == 0x2D {
                     out.push(b'-');
                 }
             }

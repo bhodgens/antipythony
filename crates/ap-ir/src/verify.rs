@@ -1761,7 +1761,7 @@ fn bind_comp_target_definite(t: &Expr, scope: &mut ScopeData) {
 
 fn collect_fstr_part_loads(p: &FStrPart, scope: &mut ScopeData) {
     match p {
-        FStrPart::Lit(_) => {}
+        FStrPart::Lit(_) | FStrPart::LitWtf8(_) => {}
         FStrPart::Interp { expr, spec, .. } => {
             collect_expr_loads(expr, scope);
             if let Some(s) = spec {
@@ -2265,7 +2265,7 @@ fn fold_comp_clauses(clauses: &mut [CompClause]) {
 
 fn fold_fstr_part(p: &mut FStrPart) {
     match p {
-        FStrPart::Lit(_) => {}
+        FStrPart::Lit(_) | FStrPart::LitWtf8(_) => {}
         FStrPart::Interp { expr, spec, .. } => {
             fold_expr(expr);
             if let Some(s) = spec {

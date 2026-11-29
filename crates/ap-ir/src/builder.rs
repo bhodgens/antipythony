@@ -271,6 +271,11 @@ impl Builder {
         FStrPart::Lit(s.into())
     }
 
+    /// Literal f-string chunk carrying a lone surrogate (B2/F1): WTF-8 bytes.
+    pub fn fstr_wtf8_lit(&self, b: impl Into<Box<[u8]>>) -> FStrPart {
+        FStrPart::LitWtf8(b.into())
+    }
+
     /// `{expr}` chunk with optional conversion and spec (non-debug form).
     pub fn fstr_interp(
         &self,

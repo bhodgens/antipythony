@@ -208,6 +208,9 @@ pub struct CompClause {
 pub enum FStrPart {
     /// Literal text (post-escape-processing).
     Lit(String),
+    /// B2/F1: literal text that carries a lone surrogate — WTF-8 bytes,
+    /// never a `str` (an f-string chunk `f"\ud800"` is a 1-code-point str).
+    LitWtf8(Box<[u8]>),
     /// `{expr}` / `{expr!r}` / `{expr:spec}` / `{expr=}` (debug form).
     /// Clause: S-01-16 (conversion, format-spec semantics, C-18 rendering).
     /// Debug-form dump convention: an Interp with `debug_text: Some(t)` is

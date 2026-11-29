@@ -1449,6 +1449,22 @@ impl<'s> Lowerer<'s> {
         }
     }
 
+    /// B2/F1 (design step 11): one f-string literal chunk. A chunk whose
+    /// decoded content carries a lone surrogate is emitted as the WTF-8 byte
+    /// carrier (`FStrPart::LitWtf8`) — the side table is keyed by the chunk's
+    /// own source range (see `surrogates::patch_fstring_elements`). Every
+    /// other chunk keeps the exact `Lit(String)` shape it had.
+    fn fstr_lit_part(&self, text: &str, range: ruff_text_size::TextRange) -> FStrPart {
+        let key = (u32::from(range.start()), u32::from(range.end()));
+        match self.surrogates.get(&key) {
+            Some(cps) => {
+                let bytes = crate::surrogates::from_code_points(cps.iter().copied());
+                self.b.fstr_wtf8_lit(bytes)
+            }
+            None => self.b.fstr_lit(text),
+        }
+    }
+
     fn lower_fstring_value(&mut self, v: &ast::FStringValue) -> Result<Expr, LowerError> {
         // S-01-16/C-18: literal chunks (post-escape) + interpolations with
         // optional conversion and (possibly nested) format spec. Implicitly
@@ -1460,9 +1476,8 @@ impl<'s> Lowerer<'s> {
         for part in v.iter() {
             match part {
                 ast::FStringPart::Literal(s) => {
-                    let text = s.as_str();
-                    if !text.is_empty() {
-                        parts.push(FStrPart::Lit(text.to_string()));
+                    if !s.value.is_empty() {
+                        parts.push(self.fstr_lit_part(&s.value, s.range));
                     }
                 }
                 ast::FStringPart::FString(f) => {
@@ -1482,9 +1497,8 @@ impl<'s> Lowerer<'s> {
     ) -> Result<(), LowerError> {
         match el {
             ast::InterpolatedStringElement::Literal(lit) => {
-                let text = lit.value.as_ref();
-                if !text.is_empty() {
-                    parts.push(FStrPart::Lit(text.to_string()));
+                if !lit.value.is_empty() {
+                    parts.push(self.fstr_lit_part(lit.value.as_ref(), lit.range));
                 }
             }
             ast::InterpolatedStringElement::Interpolation(interp) => {

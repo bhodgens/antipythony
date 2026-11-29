@@ -147,6 +147,46 @@ pub fn from_code_points(cps: impl IntoIterator<Item = u32>) -> Wtf8Bytes {
     Wtf8Bytes(out.into_boxed_slice())
 }
 
+/// Decode the code point starting at byte offset `i` (WTF-8 aware: a
+/// surrogate sequence decodes to its D800..DFFF value, never U+FFFD).
+///
+/// Returns `None` for a truncated tail (no encoder here emits one; byte
+/// input in tests can). Callers that must advance use `b.len() - i`.
+pub fn decode_at(b: &[u8], i: usize) -> Option<(u32, usize)> {
+    if i >= b.len() {
+        return None;
+    }
+    let x = b[i];
+    let n = if x < 0x80 {
+        1
+    } else if x < 0xE0 {
+        2
+    } else if x < 0xF0 {
+        3
+    } else {
+        4
+    };
+    if i + n > b.len() {
+        return None;
+    }
+    let cp = match n {
+        1 => x as u32,
+        2 => ((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F),
+        3 => {
+            ((x as u32 & 0x0F) << 12)
+                | ((b[i + 1] as u32 & 0x3F) << 6)
+                | (b[i + 2] as u32 & 0x3F)
+        }
+        _ => {
+            ((x as u32 & 0x07) << 18)
+                | ((b[i + 1] as u32 & 0x3F) << 12)
+                | ((b[i + 2] as u32 & 0x3F) << 6)
+                | (b[i + 3] as u32 & 0x3F)
+        }
+    };
+    Some((cp, n))
+}
+
 /// Iterate the code points of a WTF-8 byte payload.
 ///
 /// Fast path: valid UTF-8 decodes via `str::from_utf8` (CHECKED — a
@@ -158,34 +198,7 @@ pub fn code_points(b: impl AsRef<[u8]>) -> Vec<u32> {
     }
     let mut out = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        let x = b[i];
-        let (cp, n) = if x < 0x80 {
-            (x as u32, 1)
-        } else if x < 0xE0 {
-            (((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F), 2)
-        } else if x < 0xF0 {
-            (
-                ((x as u32 & 0x0F) << 12)
-                    | ((b[i + 1] as u32 & 0x3F) << 6)
-                    | (b[i + 2] as u32 & 0x3F),
-                3,
-            )
-        } else {
-            (
-                ((x as u32 & 0x07) << 18)
-                    | ((b[i + 1] as u32 & 0x3F) << 12)
-                    | ((b[i + 2] as u32 & 0x3F) << 6)
-                    | (b[i + 3] as u32 & 0x3F),
-                4,
-            )
-        };
-        // Defensive: a truncated/ill-formed tail cannot panic here (the
-        // encoders never emit one, but this decoder is reachable from
-        // byte input in tests).
-        if i + n > b.len() {
-            break;
-        }
+    while let Some((cp, n)) = decode_at(b, i) {
         out.push(cp);
         i += n;
     }

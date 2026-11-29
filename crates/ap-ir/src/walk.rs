@@ -121,7 +121,7 @@ impl DictItem {
 impl FStrPart {
     fn yields(&self) -> bool {
         match self {
-            FStrPart::Lit(_) => false,
+            FStrPart::Lit(_) | FStrPart::LitWtf8(_) => false,
             FStrPart::Interp { expr, spec, .. } => {
                 expr_yields(expr)
                     || spec

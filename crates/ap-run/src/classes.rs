@@ -5745,6 +5745,16 @@ pub fn is_list_derived_instance(v: &Value) -> bool {
 /// CPython: the instance IS the string; eq/hash/len/str/repr all answer from
 /// the payload. None for non-str-derived instances.
 pub fn str_derived_payload(v: &Value) -> Option<String> {
+    // B2/F1: `None` for a payload carrying a lone surrogate (a `str` cannot
+    // hold it) — callers that must be exact use the PyString accessor below.
+    str_derived_payload_pystr(v).and_then(|p| p.as_str_opt().map(|s| s.to_string()))
+}
+
+/// Issue #9 (B2/F1 step 11): the raw `__ap_str__` payload of a str-derived
+/// instance — WTF-8 carrier intact, so `len`/`repr` are code-point correct
+/// even when the payload holds a lone surrogate (CPython: the instance IS
+/// that str).
+pub fn str_derived_payload_pystr(v: &Value) -> Option<ap_obj::Gc<PyString>> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
             let is_str_derived = o
@@ -5764,7 +5774,7 @@ pub fn str_derived_payload(v: &Value) -> Option<String> {
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&Value::Str(PyString::new("__ap_str__")))
             {
-                Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,
             }
         }

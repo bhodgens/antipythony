@@ -1160,6 +1160,11 @@ fn dump_clauses(clauses: &[crate::expr::CompClause]) -> String {
 fn dump_fstr_part(p: &FStrPart) -> String {
     match p {
         FStrPart::Lit(s) => s.replace('{', "{{").replace('}', "}}"),
+        // B2/F1: a surrogate-bearing chunk cannot be a `str`; the dump is
+        // debug output only, so render the payload lossily (design §4.6.3).
+        FStrPart::LitWtf8(b) => String::from_utf8_lossy(b)
+            .replace('{', "{{")
+            .replace('}', "}}"),
         FStrPart::Interp {
             expr,
             conv,

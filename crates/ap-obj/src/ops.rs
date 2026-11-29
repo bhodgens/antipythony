@@ -60,11 +60,14 @@ pub fn binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
     }
     match op {
         BinOp::Add => match (a, b) {
-            (Value::Str(x), Value::Str(y)) => Ok(Value::Str(PyString::new(format!(
-                "{}{}",
-                x.as_str(),
-                y.as_str()
-            )))),
+            // B2/F1 step 11: concatenate the WTF-8 BYTES (a lone surrogate
+            // is preserved; a `str` cannot hold it).
+            (Value::Str(x), Value::Str(y)) => {
+                let mut v = Vec::with_capacity(x.as_bytes().len() + y.as_bytes().len());
+                v.extend_from_slice(x.as_bytes());
+                v.extend_from_slice(y.as_bytes());
+                Ok(Value::Str(PyString::from_wtf8(v)))
+            }
             (Value::Bytes(x), Value::Bytes(y)) => {
                 let mut v = (**x).clone();
                 v.extend_from_slice(y);
@@ -131,10 +134,10 @@ pub fn binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
             // sequence repeat: str * int / int * str etc. (S-01-17: int
             // multiplier; negative multiplier → empty)
             (Value::Str(x), Value::Int(_) | Value::Bool(_)) => {
-                repeat_str(x.as_str(), b.as_int().unwrap())
+                repeat_str(x.as_bytes(), b.as_int().unwrap())
             }
             (Value::Int(_) | Value::Bool(_), Value::Str(y)) => {
-                repeat_str(y.as_str(), a.as_int().unwrap())
+                repeat_str(y.as_bytes(), a.as_int().unwrap())
             }
             (Value::Bytes(x), Value::Int(_) | Value::Bool(_)) => {
                 let n = to_repeat_count(b.as_int().unwrap())?;
@@ -209,9 +212,14 @@ fn memory_error() -> PyException {
     PyException::new("MemoryError", "")
 }
 
-fn repeat_str(s: &str, mult: Int) -> Result<Value, PyException> {
+fn repeat_str(s: &[u8], mult: Int) -> Result<Value, PyException> {
     let n = to_repeat_count(mult)?;
-    Ok(Value::Str(PyString::new(s.repeat(n))))
+    // B2/F1: repeat the WTF-8 BYTES (surrogate payloads allowed).
+    let mut out = Vec::with_capacity(s.len().saturating_mul(n));
+    for _ in 0..n {
+        out.extend_from_slice(s);
+    }
+    Ok(Value::Str(PyString::from_wtf8(out)))
 }
 
 /// Numeric fast paths + promotion. Sequence/str types were handled above.

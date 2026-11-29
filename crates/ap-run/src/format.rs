@@ -14,9 +14,17 @@
 use ap_obj::int::Int;
 use ap_obj::value::{PyString, Value};
 
-/// Format `value` per `spec`. Raises the exact TypeError for spec-on-type
-/// mismatches. `n` (locale) treats the C locale = `,` grouping + `.` point.
-pub fn format_value(value: &Value, spec: &str) -> Result<String, ap_obj::exc::PyException> {
+/// Format `value` per `spec` (WTF-8 bytes: a spec's fill may be a lone
+/// surrogate, e.g. `format(5, '\ud800>5')`).
+///
+/// B2/F1 step 11: returns a real `str` VALUE (WTF-8 carrier), because
+/// padding with a surrogate fill produces a surrogate-bearing result.
+/// Raises the exact TypeError for spec-on-type mismatches. `n` (locale)
+/// treats the C locale = `,` grouping + `.` point.
+pub fn format_value(
+    value: &Value,
+    spec: &[u8],
+) -> Result<ap_obj::Gc<PyString>, ap_obj::exc::PyException> {
     // Empty spec: str(v) for str, repr(v) otherwise.
     // Issue #3 (enum format edges): the empty-spec form must use the FULL
     // str() semantics (user/int-derived instance __str__ dispatch), not the
@@ -25,17 +33,21 @@ pub fn format_value(value: &Value, spec: &str) -> Result<String, ap_obj::exc::Py
     if spec.is_empty() {
         if let Some(interp) = crate::builtins_modules::current_interp() {
             if matches!(value, Value::Obj(_)) {
-                return crate::builtins::py_str_of(value);
+                return crate::builtins::py_str_of(value).map(PyString::new);
             }
         }
-        return ap_obj::ops::to_str(value);
+        // A str formats to ITSELF (surrogates preserved).
+        if let Value::Str(s) = value {
+            return Ok(s.clone());
+        }
+        return ap_obj::ops::to_str(value).map(PyString::new);
     }
     // Common spec grammar (PEP 3101):
     //   [[fill]align][sign][z][#][0][width][grouping][.precision][type]
     let p = parse_spec(spec)?;
 
-    match value {
-        Value::Str(s) => format_str(s.as_str(), &p),
+    let out: Vec<u8> = match value {
+        Value::Str(s) => format_str(s.as_bytes(), &p)?,
         Value::Int(_) | Value::Bool(_) => {
             let i = value.as_int().unwrap();
             // CPython (3.12+): int accepts the float presentation codes
@@ -51,12 +63,12 @@ pub fn format_value(value: &Value, spec: &str) -> Result<String, ap_obj::exc::Py
                         "int too large to convert to float",
                     )
                 })?;
-                format_float(x, &p)
+                format_float(x, &p)?
             } else {
-                format_int(&i, &p)
+                format_int(&i, &p)?
             }
         }
-        Value::Float(f) => format_float(*f, &p),
+        Value::Float(f) => format_float(*f, &p)?,
         other => {
             // Containers/objects: only the default spec is allowed.
             if p.type_char.is_some() || p.precision.is_some() {
@@ -68,14 +80,18 @@ pub fn format_value(value: &Value, spec: &str) -> Result<String, ap_obj::exc::Py
                     ),
                 ));
             }
-            ap_obj::ops::to_str(other).map(|s| pad_str(&s, &p))
+            let s = ap_obj::ops::to_str(other)?;
+            pad_str(s.as_bytes(), &p)
         }
-    }
+    };
+    Ok(PyString::from_wtf8(out))
 }
 
 #[derive(Debug, Default)]
 pub struct Spec {
-    pub fill: Option<char>,
+    /// Fill code point — `u32`, not `char`: a lone surrogate is a legal
+    /// fill in CPython (`format(5, '\ud800>5')` pads with 4 surrogates).
+    pub fill: Option<u32>,
     pub align: Option<char>,
     pub sign: Option<char>, // '+', '-', ' '
     pub alt: bool,          // '#'
@@ -86,61 +102,67 @@ pub struct Spec {
     pub type_char: Option<char>,
 }
 
-fn parse_spec(spec: &str) -> Result<Spec, ap_obj::exc::PyException> {
+fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
     // D9 (memperf audit 2026-11-06): byte-cursor walk over the &str
     // (was: Vec<char> materialization + a String rebuild per numeric run).
     // Semantics identical: same acceptance/error behaviour per char index.
+    // B2/F1 step 11: the walk is over WTF-8 BYTES with code-point-aware
+    // decoding for the two positions that can hold a non-ASCII code point
+    // (the fill and the type char). A surrogate fill is one code point.
     let mut p = Spec::default();
-    let mut ci = spec.char_indices();
-    let c0 = ci.next();
-    let c1 = ci.next();
-    let mut rest = match (c0, c1) {
-        (Some((_i0, ca)), Some((i1, cb))) if matches!(cb, '<' | '^' | '>' | '=') => {
-            p.fill = Some(ca);
-            p.align = Some(cb);
-            &spec[i1 + cb.len_utf8()..]
-        }
-        (Some((i0, ca)), _) if matches!(ca, '<' | '^' | '>' | '=') => {
-            p.align = Some(ca);
-            &spec[i0 + ca.len_utf8()..]
-        }
-        (Some((i0, _)), _) => &spec[i0..],
-        (None, _) => &spec[spec.len()..],
+    let (cp0, n0) = match ap_obj::wtf8::decode_at(spec, 0) {
+        Some(x) => x,
+        None => return Ok(p), // empty spec
     };
+    let is_align = |c: u32| matches!(c, 0x3C | 0x5E | 0x3E | 0x3D); // < ^ > =
+    let second = ap_obj::wtf8::decode_at(spec, n0);
+    let mut rest: &[u8] = match second {
+        Some((cp1, n1)) if is_align(cp1) => {
+            p.fill = Some(cp0);
+            p.align = Some(cp1 as u8 as char);
+            &spec[n0 + n1..]
+        }
+        _ if is_align(cp0) => {
+            p.align = Some(cp0 as u8 as char);
+            &spec[n0..]
+        }
+        _ => spec,
+    };
+    let spec_str = || String::from_utf8_lossy(spec).into_owned();
     // sign
-    if let Some(c) = rest.chars().next() {
-        if matches!(c, '+' | '-' | ' ') {
-            p.sign = Some(c);
-            rest = &rest[c.len_utf8()..];
+    if let Some(&c) = rest.first() {
+        if matches!(c, b'+' | b'-' | b' ') {
+            p.sign = Some(c as char);
+            rest = &rest[1..];
         }
     }
     // z (3.11+ float nan/inf coercion) — tolerated, no-op for our corpus.
-    if rest.starts_with('z') {
+    if rest.starts_with(b"z") {
         rest = &rest[1..];
     }
     // alternate form
-    if rest.starts_with('#') {
+    if rest.starts_with(b"#") {
         p.alt = true;
         rest = &rest[1..];
     }
     // zero-pad
-    if rest.starts_with('0') {
+    if rest.starts_with(b"0") {
         p.zero = true;
         rest = &rest[1..];
     }
     // width (digits only)
     let wend = digit_run_len(rest);
     if wend > 0 {
-        p.width = Some(rest[..wend].parse().unwrap_or(0));
+        p.width = Some(std::str::from_utf8(&rest[..wend]).unwrap_or("0").parse().unwrap_or(0));
         rest = &rest[wend..];
     }
     // grouping (',' or '_')
-    if rest.starts_with(',') || rest.starts_with('_') {
-        p.grouping = Some(rest.as_bytes()[0] as char);
+    if rest.starts_with(b",") || rest.starts_with(b"_") {
+        p.grouping = Some(rest[0] as char);
         rest = &rest[1..];
     }
     // precision
-    if rest.starts_with('.') {
+    if rest.starts_with(b".") {
         rest = &rest[1..];
         let dlen = digit_run_len(rest);
         if dlen == 0 {
@@ -149,36 +171,44 @@ fn parse_spec(spec: &str) -> Result<Spec, ap_obj::exc::PyException> {
                 "Format specifier missing precision",
             ));
         }
-        p.precision = Some(rest[..dlen].parse().unwrap_or(0));
+        p.precision = Some(std::str::from_utf8(&rest[..dlen]).unwrap_or("0").parse().unwrap_or(0));
         rest = &rest[dlen..];
     }
-    // type
-    if let Some(c) = rest.chars().next() {
-        p.type_char = Some(c);
-        rest = &rest[c.len_utf8()..];
+    // type: one code point (may be non-ASCII; a surrogate is legal here
+    // syntactically and is rejected by the per-type arms with CPython's
+    // "Unknown format code" text).
+    if let Some((cp, n)) = ap_obj::wtf8::decode_at(rest, 0) {
+        p.type_char = char::from_u32(cp);
+        if p.type_char.is_none() {
+            // A lone surrogate as the type char: CPython reports it as an
+            // invalid specifier; surfacing the raw value keeps the message
+            // shape (format(5, '>\ud800')).
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                format!("Invalid format specifier: '{}'", spec_str()),
+            ));
+        }
+        rest = &rest[n..];
     }
     if !rest.is_empty() {
         return Err(ap_obj::exc::PyException::new(
             "ValueError",
-            format!("Invalid format specifier: '{spec}'"),
+            format!("Invalid format specifier: '{}'", spec_str()),
         ));
     }
     Ok(p)
 }
 
 /// Byte length of the leading ASCII-digit run in `s`.
-fn digit_run_len(s: &str) -> usize {
-    s.as_bytes()
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(s.len())
+fn digit_run_len(s: &[u8]) -> usize {
+    s.iter().position(|b| !b.is_ascii_digit()).unwrap_or(s.len())
 }
 
 // ---------------------------------------------------------------------------
 // str formatting
 // ---------------------------------------------------------------------------
 
-fn format_str(s: &str, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
+fn format_str(s: &[u8], p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     if let Some(t) = p.type_char {
         if t != 's' {
             return Err(ap_obj::exc::PyException::new(
@@ -193,57 +223,71 @@ fn format_str(s: &str, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
             "Sign not allowed in string format specifier",
         ));
     }
-    // precision truncates
-    let body = match p.precision {
-        Some(n) => s.chars().take(n).collect::<String>(),
-        None => s.to_string(),
+    // precision truncates BY CODE POINT (a lone surrogate is one).
+    let body: &[u8] = match p.precision {
+        Some(n) => {
+            let mut i = 0usize;
+            let mut k = 0usize;
+            while i < s.len() && k < n {
+                let (_, len) =
+                    ap_obj::wtf8::decode_at(s, i).unwrap_or((0xFFFD, s.len().saturating_sub(i)));
+                i += len;
+                k += 1;
+            }
+            &s[..i]
+        }
+        None => s,
     };
-    Ok(pad_str(&body, p))
+    Ok(pad_str(body, p))
 }
 
-fn pad_str(body: &str, p: &Spec) -> String {
+fn pad_str(body: &[u8], p: &Spec) -> Vec<u8> {
     let width = p.width.unwrap_or(0);
-    let len = body.chars().count();
+    let len = ap_obj::wtf8::cp_len(body);
     if width <= len {
-        return body.to_string();
+        return body.to_vec();
     }
-    let fill = p.fill.unwrap_or(' ');
+    let fill = p.fill.unwrap_or(b' ' as u32);
     let align = p.align.unwrap_or('<');
     let pad = width - len;
-    // D9 (memperf audit 2026-11-06): write into ONE pre-sized String (was:
+    // D9 (memperf audit 2026-11-06): write into ONE pre-sized buffer (was:
     // fill_str alloc + format! chain per branch — 2-3 buffers per pad).
-    let mut out = String::with_capacity(body.len() + fill.len_utf8() * pad);
+    // B2/F1 step 11: bytes, so a surrogate fill pads by code point.
+    let mut out = Vec::with_capacity(body.len() + 4 * pad);
     match align {
         '>' => {
             push_fill(&mut out, fill, pad);
-            out.push_str(body);
+            out.extend_from_slice(body);
         }
         '^' => {
             let left = pad / 2;
             push_fill(&mut out, fill, left);
-            out.push_str(body);
+            out.extend_from_slice(body);
             push_fill(&mut out, fill, pad - left);
         }
         // '<', '=' (treated as '<' for str), and any other align: right pad
         // — exactly the old match's '<' arm + '_' fallback.
         _ => {
-            out.push_str(body);
+            out.extend_from_slice(body);
             push_fill(&mut out, fill, pad);
         }
     }
     out
 }
 
-/// Append `n` copies of `fill` to `out` (no intermediate String).
-fn push_fill(out: &mut String, fill: char, n: usize) {
-    out.extend(std::iter::repeat_n(fill, n));
+/// Append `n` copies of `fill` (a code point, possibly a lone surrogate)
+/// to `out` as WTF-8 (no intermediate String).
+fn push_fill(out: &mut Vec<u8>, fill: u32, n: usize) {
+    for _ in 0..n {
+        ap_obj::wtf8::push_cp(out, fill);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // int formatting
 // ---------------------------------------------------------------------------
 
-fn format_int(i: &Int, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
+fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let neg = i.is_negative();
     let mag = i.abs();
     let t = p.type_char;
@@ -360,16 +404,16 @@ fn format_int(i: &Int, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
     let sign_len = sign_str.chars().count();
     let body_len = sign_len + prefix.len() + digits.chars().count();
     let width = p.width.unwrap_or(0);
-    let fill = p.fill.unwrap_or(' ');
+    let fill = p.fill.unwrap_or(b' ' as u32);
 
     // zero-padding: '0' flag or align '=' pads AFTER sign/alt prefix.
     if p.zero && width > body_len && p.align != Some('<') && p.align != Some('^') {
         let pad = width - body_len;
-        let mut out = String::with_capacity(digits.len() + prefix.len() + sign_len + pad);
-        out.push_str(&sign_str);
-        out.push_str(prefix);
-        push_fill(&mut out, '0', pad);
-        out.push_str(&digits);
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + pad);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        push_fill(&mut out, b'0' as u32, pad);
+        out.extend_from_slice(digits.as_bytes());
         // CPython: with ',' grouping the WIDTH counts commas. Compute how
         // many commas the final string needs (width must hold sign+prefix+
         // zero-filled digits+commas), then regroup so the raw digit count
@@ -391,48 +435,47 @@ fn format_int(i: &Int, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
             if d > raw_len {
                 let zeros = "0".repeat(d - raw_len);
                 let all = zeros + &mag_clean;
-                let mut regrouped: String = out.chars().take(head_len).collect();
-                regrouped.push_str(&apply_grouping(&all, Some(','), 3));
+                let mut regrouped: Vec<u8> = out[..head_len].to_vec();
+                regrouped.extend_from_slice(apply_grouping(&all, Some(','), 3).as_bytes());
                 return Ok(regrouped);
             }
-            let mut regrouped: String = out.chars().take(head_len).collect();
-            regrouped.push_str(&digits);
+            let mut regrouped: Vec<u8> = out[..head_len].to_vec();
+            regrouped.extend_from_slice(digits.as_bytes());
             return Ok(regrouped);
         }
         return Ok(out);
     }
 
     if width <= body_len {
-        let mut out = String::with_capacity(digits.len() + prefix.len() + sign_len);
-        out.push_str(&sign_str);
-        out.push_str(prefix);
-        out.push_str(&digits);
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(digits.as_bytes());
         return Ok(out);
     }
     let pad = width - body_len;
     let align = p.align.unwrap_or('>');
-    let mut out =
-        String::with_capacity(digits.len() + prefix.len() + sign_len + fill.len_utf8() * pad);
+    let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + 4 * pad);
     match align {
         '<' => {
-            out.push_str(&sign_str);
-            out.push_str(prefix);
-            out.push_str(&digits);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
             push_fill(&mut out, fill, pad);
         }
         '^' => {
             let left = pad / 2;
             push_fill(&mut out, fill, left);
-            out.push_str(&sign_str);
-            out.push_str(prefix);
-            out.push_str(&digits);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
             push_fill(&mut out, fill, pad - left);
         }
         _ => {
             push_fill(&mut out, fill, pad);
-            out.push_str(&sign_str);
-            out.push_str(prefix);
-            out.push_str(&digits);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
         }
     }
     Ok(out)
@@ -489,7 +532,7 @@ pub fn apply_grouping(digits: &str, sep: Option<char>, group: usize) -> String {
 // float formatting
 // ---------------------------------------------------------------------------
 
-fn format_float(f: f64, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
+fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let neg = f.is_sign_negative() && (f != 0.0 || p.sign.is_some());
     let sign_str = match p.sign {
         Some('+') => {
@@ -582,35 +625,35 @@ fn format_float(f: f64, p: &Spec) -> Result<String, ap_obj::exc::PyException> {
         } else {
             0
         });
-        let mut out = String::with_capacity(full.len() + (width - body_len));
-        out.push_str(sign);
-        push_fill(&mut out, '0', width - body_len);
-        out.push_str(rest);
+        let mut out = Vec::with_capacity(full.len() + (width - body_len));
+        out.extend_from_slice(sign.as_bytes());
+        push_fill(&mut out, b'0' as u32, width - body_len);
+        out.extend_from_slice(rest.as_bytes());
         return Ok(out);
     }
     if width <= body_len {
-        return Ok(full);
+        return Ok(full.into_bytes());
     }
     let pad = width - body_len;
-    let fill = p.fill.unwrap_or(' ');
+    let fill = p.fill.unwrap_or(b' ' as u32);
     let align = p.align.unwrap_or('>');
-    // D9 (memperf audit 2026-11-06): one pre-sized String (was: fill_str
+    // D9 (memperf audit 2026-11-06): one pre-sized buffer (was: fill_str
     // alloc + format! chain per branch).
-    let mut out = String::with_capacity(full.len() + fill.len_utf8() * pad);
+    let mut out = Vec::with_capacity(full.len() + 4 * pad);
     match align {
         '<' => {
-            out.push_str(&full);
+            out.extend_from_slice(full.as_bytes());
             push_fill(&mut out, fill, pad);
         }
         '^' => {
             let left = pad / 2;
             push_fill(&mut out, fill, left);
-            out.push_str(&full);
+            out.extend_from_slice(full.as_bytes());
             push_fill(&mut out, fill, pad - left);
         }
         _ => {
             push_fill(&mut out, fill, pad);
-            out.push_str(&full);
+            out.extend_from_slice(full.as_bytes());
         }
     }
     Ok(out)
@@ -726,7 +769,7 @@ fn format_g_digits(_af: f64, _prec: usize, _exp10: i32) -> GDigits {
 
 /// int formatting entry used by `format(int, spec)` with huge values
 /// (beyond u128): fall back to decimal string manipulation.
-pub fn format_int_big(i: &Int, spec: &str) -> Result<String, ap_obj::exc::PyException> {
+pub fn format_int_big(i: &Int, spec: &[u8]) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let p = parse_spec(spec)?;
     format_int(i, &p)
 }

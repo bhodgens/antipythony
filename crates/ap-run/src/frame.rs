@@ -889,9 +889,17 @@ impl Interpreter {
     }
 
     pub fn write_out(&self, s: &str) {
+        self.write_out_bytes(s.as_bytes());
+    }
+
+    /// B2/F1 step 11: the byte-level console sink. `print` hands over the
+    /// already-encoded payload (it refuses surrogate bytes with CPython's
+    /// UnicodeEncodeError before reaching here), so this stays a plain
+    /// buffered append — no unchecked UTF-8 anywhere.
+    pub fn write_out_bytes(&self, s: &[u8]) {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
         let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
-        buf.extend_from_slice(s.as_bytes());
+        buf.extend_from_slice(s);
         // G6 (oom-bughunt-2026-11-06 static audit): the buffer used to grow
         // for the WHOLE run (1GB of print output = 1GB RSS before the single
         // end-of-run flush). Past a threshold, drain the buffer to the REAL

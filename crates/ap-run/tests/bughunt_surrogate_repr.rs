@@ -1,14 +1,13 @@
-//! bughunt_surrogate_repr — B2/F1 lone-surrogate byte-carrier pins (leaf A).
+//! bughunt_surrogate_repr — B2/F1 lone-surrogate byte-carrier pins.
 //!
-//! Design: `.hermes/audits/2026-11-29-surrogate-repr-design.md` §4.4, pins
-//! 5, 6, 7, 13, 14, 15, 16, 18, 19 (+ a non-surrogate byte-identity batch).
+//! Design: `.hermes/audits/2026-11-29-surrogate-repr-design.md` §4.4.
+//! Leaf A pinned 5, 6, 7, 13, 14, 15, 16, 18, 19 (+ a non-surrogate
+//! byte-identity batch); leaf B adds 1, 2, 3, 4, 8, 9, 10, 11, 12, 17 and
+//! the f-string / iteration / str-method consumers routed in step 11.
 //!
 //! A lone surrogate (U+D800..U+DFFF) is not a Unicode scalar value, so it
 //! can never live in a Rust `str`; the runtime carries it as WTF-8 bytes in
-//! `PyString::StrRepr::Wtf8`. These probes only exercise the leaf-A
-//! surfaces (encode/decode, len/ord/chr, repr/ascii, hash/sort/dict,
-//! literals) — the `chars()`-based consumers (json/format/print/str
-//! methods) are leaf B and deliberately NOT pinned here.
+//! `PyString::StrRepr::Wtf8`.
 //!
 //! Differential probes vs live `python3.14` (reference resolved by
 //! tests/common: env AP_CONFORM_REFERENCE_PYTHON -> PATH python3.14; skips
@@ -246,3 +245,189 @@ print(hash('') == hash(''), {'k': 1}['k'])
 "#,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Leaf B (design step 11): json / format / print / str-method consumers
+// ---------------------------------------------------------------------------
+
+/// Pins 1, 2, 3, 4: json.dumps escapes lone surrogates (ensure_ascii on),
+/// emits the raw payload (off), keeps dict keys and sort_keys code-point
+/// ordered, and json.loads round-trips the surrogate.
+#[test]
+fn pin1_4_json_surrogates() {
+    common::interpreter_gate();
+    check(
+        "pin1-4-json",
+        r#"
+import json
+print(repr(json.dumps('\ud800')))
+print(repr(json.dumps('a\ud800b')))
+print(repr(json.dumps('\ud800\udfff')))
+print(repr(json.dumps('\U0001f600')))
+print(repr(json.dumps('\ud800', ensure_ascii=False)))
+print(len(json.dumps('\ud800', ensure_ascii=False)))
+print(repr(json.loads('"\\ud800"')), len(json.loads('"\\ud800"')))
+print(json.loads(json.dumps('\ud800')) == '\ud800')
+print(repr(json.loads('"\\ud83d\\ude00"')), len(json.loads('"\\ud83d\\ude00"')))
+print(repr(json.dumps({'\ud800': 1})))
+print(repr(json.dumps({'b': 1, '\ud800': 2}, sort_keys=True)))
+print(repr(json.dumps({'\ud800': 1}, ensure_ascii=False)))
+print(repr(json.dumps({'k': '\ud800'}, indent=2)))
+"#,
+    );
+}
+
+/// Pin 8: `'\udcff'.encode('utf-8','surrogateescape')` -> b'\xff' (the
+/// handler rescues only U+DC80..U+DCFF; anything else still raises).
+#[test]
+fn pin8_encode_surrogateescape() {
+    common::interpreter_gate();
+    check(
+        "pin8-encode-surrogateescape",
+        r#"
+print(repr('\udcff'.encode('utf-8', 'surrogateescape')))
+print(repr('a\udc80b'.encode('utf-8', 'surrogateescape')))
+try:
+    '\ud800'.encode('utf-8', 'surrogateescape')
+except UnicodeEncodeError as e:
+    print("E:", e)
+"#,
+    );
+}
+
+/// Pins 9, 10: the strict utf-8 / ascii arms raise CPython's exact
+/// UnicodeEncodeError (single + run positions, ordinal-not-in-range).
+#[test]
+fn pin9_10_encode_strict_errors() {
+    common::interpreter_gate();
+    check(
+        "pin9-10-encode-strict",
+        r#"
+for codec in ['utf-8', 'ascii', 'latin-1']:
+    try:
+        '\ud800'.encode(codec)
+    except UnicodeEncodeError as e:
+        print("E:", e, e.start, e.end)
+try:
+    'a\ud800\ud801b'.encode('utf-8')
+except UnicodeEncodeError as e:
+    print("E:", e, e.start, e.end)
+print(repr('\ud800'.encode('utf-8', 'surrogatepass')))
+print(repr('\ud800'.encode('unicode_escape')))
+print(repr('a\ud800b'.encode('unicode_escape')))
+"#,
+    );
+}
+
+/// Pin 11: a surrogate FILL in a format spec pads by CODE POINT.
+#[test]
+fn pin11_format_surrogate_fill() {
+    common::interpreter_gate();
+    check(
+        "pin11-format-fill",
+        r#"
+v = format(5, '\ud800>5')
+print(repr(v), len(v))
+print(repr(format('\ud800', '>3')), len(format('\ud800', '>3')))
+print(repr(format('ab', '\ud800>4')))
+print(repr(format('\ud800', '^5')))
+print(repr(format('\ud800', '<4')))
+print(repr(format(1234, '\ud800^8')))
+print(repr('{:\ud800>5}'.format(5)))
+print(repr('{}\ud800'.format(1)))
+print(repr(f"{5:\ud800>5}"), len(f"{5:\ud800>5}"))
+print(repr(f"\ud800"), len(f"\ud800"))
+print(repr(f"a\ud800b"))
+"#,
+    );
+}
+
+/// Pin 12: `print` of a surrogate-bearing str raises CPython's exact
+/// UnicodeEncodeError at the console boundary — after the pieces already
+/// written — instead of emitting raw WTF-8 bytes. Fenced subprocess, so it
+/// also pins the uncaught rc.
+#[test]
+fn pin12_print_unicode_encode_error() {
+    common::interpreter_gate();
+    check(
+        "pin12-print",
+        r#"
+print('start')
+try:
+    print('\ud800')
+except UnicodeEncodeError as e:
+    print('E:', e, e.start, e.end)
+try:
+    print('ok', '\ud800')
+except UnicodeEncodeError as e:
+    print('E:', e, e.start, e.end)
+try:
+    print('ab', '\ud800\ud801cd')
+except UnicodeEncodeError as e:
+    print('E:', e, e.start, e.end)
+v = format(5, '\ud800>5')
+try:
+    print(v)
+except UnicodeEncodeError as e:
+    print('E:', e, e.start, e.end)
+"#,
+    );
+    // Uncaught: rc 1 and the partial stdout bytes.
+    check(
+        "pin12-print-uncaught",
+        r#"
+print('before')
+print('\ud800')
+"#,
+    );
+}
+
+/// Pin 17: subscript / slice by CODE POINT over a surrogate string.
+#[test]
+fn pin17_subscript_slice() {
+    common::interpreter_gate();
+    check(
+        "pin17-subscript-slice",
+        r#"
+s = 'ab\ud800cd'
+print(repr(s[2]), repr(s[2:4]), repr(s[-3]))
+print(repr(s[::-1]), len(s[::-1]))
+print(repr(s[:2]), repr(s[3:]), repr(s[::2]))
+print(repr(s[-1]), repr(s[1:-1]))
+print('a\ud800b'.index('\ud800'), 'a\ud800b'.find('\ud800'))
+print('a\ud800b\ud800c'.count('\ud800'))
+print('a\ud800b'.rfind('\ud800'), 'x'.find('\ud800'))
+"#,
+    );
+}
+
+/// Step 11 consumers that are not a numbered pin but are reachable from the
+/// same corpus shapes: iteration, comprehension, join, sorting a surrogate
+/// string.
+///
+/// NOT pinned here: a str-SUBCLASS instance whose parked `__ap_str__`
+/// payload is a lone surrogate — `str()`/`repr()`/`print()` fall back to
+/// the default object form there (the str-subclass model renders its payload
+/// through `String`-returning helpers). It does not panic and is out of the
+/// design's pin set; filed as a follow-up.
+#[test]
+fn step11_iteration_and_str_methods() {
+    common::interpreter_gate();
+    check(
+        "step11-iteration",
+        r#"
+print([repr(c) for c in 'a\ud800b'])
+print([ord(c) for c in 'a\ud800b'])
+print(list('x\ud800'))
+print(len([c for c in '\ud800']))
+print([repr(c) for c in sorted('\ud800a')])
+print(repr(''.join(reversed('a\ud800b'))))
+print(repr('-'.join(['a', '\ud800', 'b'])))
+print(repr('\ud800'.join(['x', 'y'])))
+xs = list('a\ud800')
+xs.extend('\ud800')
+print(len(xs), repr(xs[2]))
+"#,
+    );
+}
+

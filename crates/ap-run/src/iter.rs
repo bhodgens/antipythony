@@ -310,20 +310,23 @@ impl PyIterator {
             // and Rust's char_indices-style decode matches the old
             // `s.as_str().chars()` snapshot exactly in order and content).
             IterState::StrChars(s, cur) => {
-                let txt = s.as_str();
-                if *cur >= txt.len() {
+                // B2/F1 step 11: decode one CODE POINT per pull over the
+                // WTF-8 bytes (a lone surrogate sequence is 3 bytes and
+                // yields one D800..DFFF element, never U+FFFD).
+                let b = s.as_bytes();
+                if *cur >= b.len() {
                     None
                 } else {
-                    // One char: clone the slice for the single code point.
-                    let rest = &txt[*cur..];
-                    let c = rest.chars().next().unwrap_or_else(|| {
-                        // A non-char boundary can only come from external
-                        // cursor corruption; fall back to a replacement char
-                        // rather than panicking inside a for-loop.
-                        '\u{fffd}'
-                    });
-                    *cur += c.len_utf8();
-                    Some(Value::Str(PyString::new(c.to_string())))
+                    let (cp, n) =
+                        ap_obj::wtf8::decode_at(b, *cur).unwrap_or((0xFFFD, b.len() - *cur));
+                    *cur += n;
+                    Some(Value::Str(match char::from_u32(cp) {
+                        // Ordinary code point: the pre-B2/F1 construction
+                        // (byte-identical repr for every non-surrogate str).
+                        Some(c) => PyString::new(c.to_string()),
+                        // Lone surrogate: store it back as WTF-8.
+                        None => PyString::from_code_points([cp]),
+                    }))
                 }
             }
             // M05: lazy bytes iteration — one Smi per byte per pull.

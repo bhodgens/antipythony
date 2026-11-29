@@ -268,8 +268,10 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
 /// print(*args, sep=' ', end='\n', file=None) — v0: file must be sys.stdout
 /// or absent; str() conversion; None args print 'None'.
 pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
-    let mut sep = " ".to_string();
-    let mut end = "\n".to_string();
+    // B2/F1 step 11: sep/end are WTF-8 BYTES — a surrogate separator is a
+    // UnicodeEncodeError at ITS OWN write (CPython writes it separately).
+    let mut sep: Vec<u8> = b" ".to_vec();
+    let mut end: Vec<u8> = b"\n".to_vec();
     // redirect_stdout support: print writes to sys.stdout's .write() when the
     // attribute holds a non-default stream (io.StringIO in tests/corpus s018).
     let sys_stdout: Option<Value> =
@@ -306,8 +308,18 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
     let mut file_kw: Option<Value> = None;
     for (k, v) in kwargs {
         match k.as_str() {
-            "sep" => sep = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
-            "end" => end = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
+            "sep" => {
+                sep = match v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    other => ap_obj::ops::to_str(other).map_err(Flow::from_py)?.into_bytes(),
+                }
+            }
+            "end" => {
+                end = match v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    other => ap_obj::ops::to_str(other).map_err(Flow::from_py)?.into_bytes(),
+                }
+            }
             "file" => file_kw = Some(v.clone()),
             "flush" => {}
             other => {
@@ -322,10 +334,28 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
         // explicit file= wins over the redirect probe
         return print_to_file(interp, &v, args, &sep, &end);
     }
-    let mut out = String::new();
+    // B2/F1 step 11: build WTF-8 bytes (a str arg may carry a lone
+    // surrogate). The CONSOLE is utf-8/strict in CPython, so a surrogate is a
+    // UnicodeEncodeError AFTER the pieces already written; a redirected
+    // stream object (StringIO) accepts it.
+    let mut out: Vec<u8> = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            out.push_str(&sep);
+            // The separator is its OWN write in CPython: a surrogate sep
+            // fails with position 0 after the preceding text is out.
+            if ap_obj::wtf8::has_surrogates_bytes(&sep) && redirected.is_none() {
+                interp.write_out_bytes(&out);
+                return Err(print_encode_error(&sep));
+            }
+            out.extend_from_slice(&sep);
+        }
+        if let Value::Str(sv) = a {
+            if sv.has_surrogates() && redirected.is_none() {
+                // CPython writes the separator + earlier args before the
+                // failing write: flush that prefix, then raise.
+                interp.write_out_bytes(&out);
+                return Err(print_encode_error(sv.as_bytes()));
+            }
         }
         // 02.03b: containers with user __repr__ instances (enum members in
         // list(Color)) render member reprs — same rule as repr().
@@ -334,64 +364,151 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
             Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::Frozen(_)
         );
         let interp_rc = crate::builtins_modules::current_interp();
-        let s = if is_container {
+        // B2/F1: a str contributes its BYTES directly — py_str_of cannot
+        // represent a lone surrogate (a redirected stream accepts it).
+        let s: Vec<u8> = if let Value::Str(sv) = a {
+            sv.as_bytes().to_vec()
+        } else if is_container {
             match interp_rc.as_ref() {
                 Some(ic) => match crate::interp::repr_with_classes_public(ic, a) {
-                    Ok(Value::Str(s)) => s.as_str().to_string(),
-                    _ => py_str_of(a).map_err(Flow::from_py)?,
+                    Ok(Value::Str(s)) => s.as_bytes().to_vec(),
+                    _ => py_str_of(a).map_err(Flow::from_py)?.into_bytes(),
                 },
-                None => py_str_of(a).map_err(Flow::from_py)?,
+                None => py_str_of(a).map_err(Flow::from_py)?.into_bytes(),
             }
         } else {
-            py_str_of(a).map_err(Flow::from_py)?
+            py_str_of(a).map_err(Flow::from_py)?.into_bytes()
         };
-        out.push_str(&s);
+        out.extend_from_slice(&s);
     }
-    out.push_str(&end);
+    if ap_obj::wtf8::has_surrogates_bytes(&end) && redirected.is_none() {
+        interp.write_out_bytes(&out);
+        return Err(print_encode_error(&end));
+    }
+    out.extend_from_slice(&end);
     if let Some(stream) = redirected {
-        // D9 (memperf audit 2026-11-06): move the built String into the
+        // D9 (memperf audit 2026-11-06): move the built payload into the
         // PyString handle the stream receives (was: clone the whole output
         // into the write arg on every redirected print). The fallback
-        // console write recovers the same text from the handle.
-        let handle = Value::Str(PyString::new(std::mem::take(&mut out)));
+        // console write recovers the same bytes from the handle.
+        let handle = Value::Str(PyString::from_wtf8(out));
         let r = call_method_pub(&stream, "write", std::slice::from_ref(&handle));
         if r.is_ok() {
             return Ok(Value::None);
         }
         if let Value::Str(x) = &handle {
-            interp.write_out(x.as_str());
+            interp.write_out_bytes(x.as_bytes());
         }
         return Ok(Value::None);
     }
-    interp.write_out(&out);
+    interp.write_out_bytes(&out);
     Ok(Value::None)
+}
+
+/// B2/F1 step 11: CPython's strict-utf-8 refusal at the console boundary.
+/// Positions are code-point indices within the FAILING print piece; a
+/// consecutive run of surrogates reports "characters in position N-M".
+fn print_encode_error(bytes: &[u8]) -> Flow {
+    let cps = ap_obj::wtf8::code_points(bytes);
+    let mut start = 0usize;
+    while start < cps.len() && !ap_obj::wtf8::is_surrogate(cps[start]) {
+        start += 1;
+    }
+    let mut end = start + 1;
+    while end < cps.len() && ap_obj::wtf8::is_surrogate(cps[end]) {
+        end += 1;
+    }
+    let msg = if end == start + 1 {
+        format!(
+            "'utf-8' codec can't encode character '\\u{:04x}' in position {}: surrogates not allowed",
+            cps.get(start).copied().unwrap_or(0),
+            start
+        )
+    } else {
+        format!(
+            "'utf-8' codec can't encode characters in position {}-{}: surrogates not allowed",
+            start,
+            end - 1
+        )
+    };
+    raise("UnicodeEncodeError", msg)
 }
 
 /// print(file=...): write through any object with .write() (wave-107).
 /// sys.stdout/ns-stdout goes to the interpreter console; other writers get
 /// write() calls via method dispatch (scrapy logging does print(file=sys.stderr)).
-fn print_to_file(interp: &Interpreter, v: &Value, args: &[Value], sep: &str, end: &str) -> BResult {
+fn print_to_file(
+    interp: &Interpreter,
+    v: &Value,
+    args: &[Value],
+    sep: &[u8],
+    end: &[u8],
+) -> BResult {
     let is_stdout = matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace
         && o.name == "stdout");
-    let mut out = String::new();
+    let is_stderr = matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace
+        && o.name == "stderr");
+    let mut out: Vec<u8> = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            out.push_str(sep);
+            if ap_obj::wtf8::has_surrogates_bytes(sep) {
+                if is_stdout {
+                    interp.write_out_bytes(&out);
+                } else if is_stderr {
+                    use std::io::Write as _;
+                    let _ = std::io::stderr().write_all(&out);
+                }
+                return Err(print_encode_error(sep));
+            }
+            out.extend_from_slice(sep);
         }
-        out.push_str(&py_str_of(a).map_err(Flow::from_py)?);
+        if let Value::Str(sv) = a {
+            if sv.has_surrogates() && (is_stdout || is_stderr) {
+                // B2/F1 step 11: the console/stderr text streams are
+                // utf-8/strict, so a lone surrogate is a UnicodeEncodeError
+                // — after the pieces already written. (A generic .write()
+                // target — io.StringIO in tests — receives the WTF-8 payload,
+                // exactly like a real file object in CPython text mode would
+                // reject it at ITS boundary.)
+                if is_stdout {
+                    interp.write_out_bytes(&out);
+                } else {
+                    use std::io::Write as _;
+                    let _ = std::io::stderr().write_all(&out);
+                }
+                return Err(print_encode_error(sv.as_bytes()));
+            }
+        }
+        match a {
+            // B2/F1 step 11: a str contributes its WTF-8 bytes; the
+            // stdout/stderr strict check above already refused surrogates
+            // for the console, so a generic writer (StringIO) accepts them.
+            Value::Str(sv) => out.extend_from_slice(sv.as_bytes()),
+            other => out.extend_from_slice(py_str_of(other).map_err(Flow::from_py)?.as_bytes()),
+        }
     }
-    out.push_str(end);
+    if ap_obj::wtf8::has_surrogates_bytes(end) {
+        if is_stdout {
+            interp.write_out_bytes(&out);
+        } else if is_stderr {
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(&out);
+        }
+        return Err(print_encode_error(end));
+    }
+    out.extend_from_slice(end);
     if is_stdout {
-        interp.write_out(&out);
+        interp.write_out_bytes(&out);
         return Ok(Value::None);
     }
     // Namespace stderr (sys.stderr): write to the process stderr, matching
     // the native sys.stderr.write surface.
-    if matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "stderr") {
-        eprint!("{}", out);
+    if is_stderr {
+        use std::io::Write as _;
+        let _ = std::io::stderr().write_all(&out);
         return Ok(Value::None);
     }
-    let r = call_method_pub(v, "write", &[Value::Str(PyString::new(out))]);
+    let r = call_method_pub(v, "write", &[Value::Str(PyString::from_wtf8(out))]);
     match r {
         Ok(_) => Ok(Value::None),
         Err(_) => Err(raise(
@@ -436,9 +553,7 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&Value::Str(PyString::new("__ap_str__")))
             {
-                return Ok(Value::Int(
-                    Int::from_i64(sv.as_str().chars().count() as i64),
-                ));
+                return Ok(Value::Int(Int::from_i64(sv.len() as i64)));
             }
             0usize.max(
                 o.slice_parts
@@ -677,9 +792,12 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
     let v = one(args, "repr")?;
     // Issue #9: str-SUBCLASS instances (pygments `class include(str)`) are
     // str values in CPython — repr(s) is str.__repr__ of the PAYLOAD
-    // (quoted), not the default object form.
-    if let Some(s) = crate::classes::str_derived_payload(v) {
-        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(&s))));
+    // (quoted), not the default object form. B2/F1 step 11: repr renders
+    // the payload's BYTES (surrogate payloads escape as \udXXX).
+    if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(
+            p.as_bytes(),
+        ))));
     }
     // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
     // (typing._GenericAlias interned Type) renders it — CPython reprs
@@ -785,7 +903,14 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
 pub fn builtin_str(args: &[Value]) -> BResult {
     match args.first() {
         None => Ok(Value::Str(PyString::new(""))),
+        // B2/F1 step 11: str(s) on a str is the SAME text — a lone
+        // surrogate survives (py_str_of would have to build a `str`).
+        Some(Value::Str(s)) => Ok(Value::Str(s.clone())),
         Some(v) => {
+            // str-derived instance: the parked payload IS the text.
+            if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+                return Ok(Value::Str(p));
+            }
             let s = py_str_of(v).map_err(Flow::from_py)?;
             Ok(Value::Str(PyString::new(s)))
         }
@@ -3280,9 +3405,9 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
 
 pub fn builtin_format(args: &[Value]) -> BResult {
     let v = one(args, "format")?;
-    let spec = match args.get(1) {
-        None => "",
-        Some(Value::Str(s)) => s.as_str(),
+    let spec: &[u8] = match args.get(1) {
+        None => b"",
+        Some(Value::Str(s)) => s.as_bytes(),
         Some(other) => {
             return Err(raise(
                 "TypeError",
@@ -3291,7 +3416,7 @@ pub fn builtin_format(args: &[Value]) -> BResult {
         }
     };
     let out = crate::format::format_value(v, spec).map_err(Flow::from_py)?;
-    Ok(Value::Str(PyString::new(out)))
+    Ok(Value::Str(out))
 }
 
 // ---------------------------------------------------------------------------
