@@ -3771,6 +3771,60 @@ pub(crate) fn eval_expr(
             if *line > 0 {
                 frame.last_line.set(*line);
             }
+            // Issue #39 (tree tier): fused `d.get(key[, default])` on a
+            // NAME-bound builtin dict. The generic route evaluates `d.get`
+            // through attr_get, whose native_attr mint answers with a
+            // FRESH BoundMethod + a dotted marker BuiltinFn per read — two
+            // GC-registry inserts (the documented ~1.5us mint floor) plus
+            // four dispatch levels (call_value -> BoundMethod arm ->
+            // call_value(marker) -> call_builtin dotted -> pydict arm) —
+            // for what CPython compiles to a LOAD_METHOD/CALL pair that
+            // allocates nothing. The fused arm runs the EXACT same
+            // terminal the composed route did: the `(Value::Dict, "get")`
+            // arm of methods::call_method (and the pydict "get" arm of
+            // builtins_modules::call_builtin_values it shadows) —
+            // `d.get(&k).unwrap_or(default)`, same unhashable-key->None
+            // contract, same default handling. Gated to: no kwargs, 1-2
+            // ALL-positional args, attr name "get", and a Name receiver
+            // expression — a Name re-evaluation (the fall-through when the
+            // value is not a Dict) has no observable side effects, so the
+            // original route stays byte-identical for every other shape.
+            // Eval order matches the generic route: receiver, then args.
+            if matches!(
+                f.as_ref(),
+                Expr::Attribute(_, attr, _) if attr == "get"
+            ) && matches!(args.as_slice(), [Arg::Pos(_)] | [Arg::Pos(_), Arg::Pos(_)])
+            {
+                if let Expr::Attribute(obj_e, _, attr_line) = f.as_ref() {
+                    if matches!(obj_e.as_ref(), Expr::Name(_)) {
+                        if let Value::Dict(d) = eval_expr(interp, frame, obj_e, reg)? {
+                            // s016c parity: the generic route publishes the
+                            // ATTRIBUTE line after receiver eval, before args.
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let mut it = args.iter();
+                            let Arg::Pos(ke) = it.next().expect("gated >=1 pos arg") else {
+                                unreachable!()
+                            };
+                            let k = eval_expr(interp, frame, ke, reg)?;
+                            let dv = match it.next() {
+                                Some(Arg::Pos(de)) => eval_expr(interp, frame, de, reg)?,
+                                _ => Value::None,
+                            };
+                            // Recursion-accounting parity: the generic route
+                            // paid one call_value (enter/exit_call) for the
+                            // composed BoundMethod call, so a key whose user
+                            // __hash__ recurses sees one more guard frame
+                            // there. Mirror it exactly.
+                            interp.enter_call()?;
+                            let r = d.get(&k).unwrap_or(dv);
+                            interp.exit_call();
+                            return Ok(r);
+                        }
+                    }
+                }
+            }
             // T1 (typing_extensions): `abc.ABCMeta.__new__(mcls, ...)` — an
             // UNBOUND user function fetched off a class. Zero-arg super()
             // inside it needs the defining class staged; bound-method
