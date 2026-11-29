@@ -1,0 +1,31 @@
+{
+  "measured_against": "leaf-t5-p2 release binary, _Py_Dealloc exported (nm __Py_Dealloc T), built 2026-11-29 10:50 MST",
+  "previous_stop_R12": "__Py_Dealloc symbol-not-found at dlopen(torch/_C.cpython-314-darwin.so) 3/3 (main f8a42da)",
+  "new_stop": "dlopen of torch/_C.cpython-314-darwin.so SUCCEEDS (all 345 demand names bind incl. _Py_Dealloc); chain advances into torch/_C init and SEGVs in libtorch_python.dylib`_GLOBAL__sub_I_Size.cpp+12 (EXC_BAD_ACCESS code=1 address=0x10, a null C++ global read in the static-constructor init of torch::detail THPSize constants) \u2014 3/3 deterministic under lldb (symbol+offset constant across ASLR slides)",
+  "runs": [
+    {
+      "rc": -11,
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "rc": -11,
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "rc": -11,
+      "stderr_tail": "",
+      "stdout_tail": ""
+    }
+  ],
+  "run_rcs": [
+    -11,
+    -11,
+    -11
+  ],
+  "lldb_frames": [
+    "libtorch_python.dylib`_GLOBAL__sub_I_Size.cpp + 12 (3/3, addresses 0x10e045ef0/0x10e0b9ef0/0x10e0d1ef0 = ASLR slides of the same +12)"
+  ],
+  "note": "The new stop is torch/_C C++ static-initializer territory (a torch-side global-init crash), NOT a missing C-API symbol: the _Py_Dealloc wall is CLEARED."
+}

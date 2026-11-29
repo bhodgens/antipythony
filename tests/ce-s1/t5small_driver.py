@@ -32,6 +32,7 @@ class Sub(Base):
 print(w.probe_classify(), end="")
 print(w.probe_tokens())
 print(w.probe_objcore())
+print(w.probe_dealloc())
 # _PyType_Lookup over a live class hierarchy: direct hit + MRO walk.
 print("lookup direct:", w.typelookup(Base))
 print("lookup mro:", w.typelookup(Sub))

@@ -20,6 +20,17 @@ int _PyUnicode_IsAlpha(Py_UCS4 ch);
 int _PyUnicode_IsDecimalDigit(Py_UCS4 ch);
 int _PyUnicode_IsDigit(Py_UCS4 ch);
 int _PyUnicode_IsNumeric(Py_UCS4 ch);
+/* The dealloc-order band (P4): _Py_Dealloc is libpython-exported
+   (refcount.h:237, the Py_DECREF zero branch body). Py_Refcnt maps to
+   the real REFCNT (the apx_cpython_compat.h face). apx_Lease_New maps
+   to a dtor-carrying capsule — the CPython object whose registered C
+   destructor fires synchronously at DECREF-zero (capsule_dealloc). */
+void _Py_Dealloc(PyObject *);
+static long Py_Refcnt(PyObject *o) { return Py_REFCNT(o); }
+static PyObject *apx_Lease_New(void *dtor) {
+    static char apx_lease_payload[16];
+    return PyCapsule_New((void *)apx_lease_payload, "leased", dtor);
+}
 #else
 /* The antipythony build: declare the unprefixed faces we probe. Data
  * cells are extern (flat-namespace resolution against the exporter). */
@@ -40,6 +51,11 @@ apx_PyObject *_PyObject_New(apx_PyObject *type);
 apx_PyObject *_PyObject_GC_New(apx_PyObject *type);
 apx_PyObject **_PyObject_GetDictPtr(apx_PyObject *obj);
 apx_PyObject *_PyType_Lookup(apx_PyObject *o, apx_PyObject *name);
+/* The dealloc-order band (P4): the phase-2 export + the lease mint +
+   the diagnostic refcount read (all antipythony exports). */
+void _Py_Dealloc(apx_PyObject *o);
+apx_PyObject *apx_Lease_New(void *dtor);
+long Py_Refcnt(apx_PyObject *o);
 #endif
 
 #endif /* T5SMALL_CPYTHON_COMPAT_H */

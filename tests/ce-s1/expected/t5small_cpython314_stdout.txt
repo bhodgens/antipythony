@@ -18,6 +18,13 @@ U+0000 a0 d0 D0 n0
 U+10FFFF a0 d0 D0 n0
 tokens nonnull=1 stable=1 none-is-macro=1
 objcore new=1 gcnew=1 getdict-null=1 lookup-null=1 lookup-init-nonnull=1
+dealloc mint_nonnull=1
+dealloc after_pair fires=0
+dealloc at_zero fires=1 alive=0
+dealloc direct_call fires=1
+dealloc double_kill fires=1
+dealloc plain_inert rc_unchanged=1
+
 lookup direct: found
 lookup mro: found
 DONE

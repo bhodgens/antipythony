@@ -145,6 +145,110 @@ const char *probe_objcore(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* P4: the _Py_Dealloc dealloc-order band (DESIGN-PyDealloc.md         */
+/* phase-2 gate). A LEASED object with a COUNTING destructor: INCREF/ */
+/* DECREF pairs; the destructor must fire EXACTLY at the zero         */
+/* crossing — not at the intermediate decref, not on the second       */
+/* kill.                                                              */
+/*                                                                    */
+/* Cross-runtime face: on CPython 3.14.7 the leased object IS a       */
+/* destructor-carrying PyCapsule (the CPython type whose registered C */
+/* destructor fires synchronously at DECREF-zero — capsule_dealloc);  */
+/* on antipythony it is apx_Lease_New's HandleLife-backed handle      */
+/* (the phase-1 lease machinery; the t5small_cpython_compat.h maps    */
+/* the face). The observable contract both runtimes answer: the count */
+/* goes 0 -> 0 -> 1 -> 1, i.e. fire EXACTLY ONCE at the crossing.     */
+/* ------------------------------------------------------------------ */
+
+/* The destructor log (module static; read back in-probe). */
+static int dealloc_dtor_fires = 0;
+static int dealloc_alive_marker = 0; /* the dtor signals the teardown ran */
+
+static void dealloc_counting_dtor(PyObject *o) {
+    (void)o;
+    dealloc_dtor_fires++;
+    dealloc_alive_marker = 0; /* dead: the teardown ran */
+}
+
+const char *probe_dealloc(void) {
+    static char out[2048];
+    size_t off = 0;
+#ifdef T5SMALL_CPYTHON
+    /* CPython arm: a dtor-carrying capsule = the leased object. */
+    PyObject *lo = PyCapsule_New((void *)&dealloc_alive_marker, "leased",
+                                 (void *)&dealloc_counting_dtor);
+#else
+    /* antipythony arm: the HandleLife lease mint (dtor = the same
+       counting ABI: void (*)(PyObject *) over the handle). */
+    PyObject *lo = apx_Lease_New((void *)&dealloc_counting_dtor);
+#endif
+    dealloc_dtor_fires = 0;
+    dealloc_alive_marker = 1; /* live */
+    off += (size_t)snprintf(out + off, sizeof(out) - off, "dealloc mint_nonnull=%d\n",
+                            lo != NULL);
+
+    /* INCREF extends the lease (proof-of-life): the intermediate DECREF
+       must NOT fire (refcount 2 -> 1, still alive). */
+    Py_INCREF(lo);
+    Py_DECREF(lo);
+    off += (size_t)snprintf(out + off, sizeof(out) - off,
+                            "dealloc after_pair fires=%d\n", dealloc_dtor_fires);
+
+    /* The zero crossing: the mint baseline (1) dropped -> the destructor
+       fires EXACTLY here, once. */
+    Py_DECREF(lo);
+    off += (size_t)snprintf(out + off, sizeof(out) - off,
+                            "dealloc at_zero fires=%d alive=%d\n",
+                            dealloc_dtor_fires, dealloc_alive_marker);
+
+    /* POST-DEALLOC DECREF: recorded as the cross-runtime UB dialect and
+       deliberately NOT probed (the t5thread fatal-dialect precedent) —
+       on CPython a DECREF of an already-dead capsule decrements below 0
+       and re-enters _Py_Dealloc: UB (SEGV measured first-hand on
+       3.14.7); on antipythony the C-21 fired bit makes the same call the
+       defined no-op. The use-after-dealloc-raises-SystemError posture is
+       pinned by the ce_pydealloc_units gates instead. */
+
+    /* A SECOND leased object killed via the EXPORTED face directly
+       (_Py_Dealloc is CPython's Py_DECREF body): fire-at-call, once. */
+    dealloc_dtor_fires = 0;
+    dealloc_alive_marker = 1;
+#ifdef T5SMALL_CPYTHON
+    PyObject *lo2 = PyCapsule_New((void *)&dealloc_alive_marker, "leased2",
+                                  (void *)&dealloc_counting_dtor);
+#else
+    PyObject *lo2 = apx_Lease_New((void *)&dealloc_counting_dtor);
+#endif
+    Py_INCREF(lo2); /* a live lease: the direct kill IS the dealloc call */
+    _Py_Dealloc(lo2);
+    off += (size_t)snprintf(out + off, sizeof(out) - off,
+                            "dealloc direct_call fires=%d\n", dealloc_dtor_fires);
+    /* Double kill: the fired-bit no-op (fires stays 1). CPython arm
+       records the measured dialect WITHOUT executing it — the second
+       _Py_Dealloc on an already-dead capsule is UB there (SEGV measured
+       10/10 on 3.14.7, bisected against the single-kill row which is
+       clean; the t5thread fatal-dialect precedent: survival dialect
+       only). Our arm executes it: the C-21 fired bit makes the call the
+       defined no-op (this exact shape is unit-gated in
+       ce_pydealloc_units::export_face_tombstone_exactly_once). */
+#ifndef T5SMALL_CPYTHON
+    _Py_Dealloc(lo2);
+#endif
+    off += (size_t)snprintf(out + off, sizeof(out) - off,
+                            "dealloc double_kill fires=%d\n", dealloc_dtor_fires);
+    /* A PLAIN (non-leased) object through the exported face: inert (the
+       never-free regression guard — an int stays fully alive). */
+    PyObject *plain = PyLong_FromLong(7);
+    long prc_before = Py_Refcnt(plain);
+    _Py_Dealloc(plain);
+    off += (size_t)snprintf(out + off, sizeof(out) - off,
+                            "dealloc plain_inert rc_unchanged=%d\n",
+                            Py_Refcnt(plain) == prc_before);
+    Py_DECREF(plain);
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* Module surface                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -166,6 +270,12 @@ static PyObject *p_objcore(PyObject *self, PyObject *args) {
     return PyUnicode_FromString(probe_objcore());
 }
 
+static PyObject *p_dealloc(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyUnicode_FromString(probe_dealloc());
+}
+
 /* p_typelookup(cls) — the REAL _PyType_Lookup face over a live class:
    missing name -> NULL, present name -> the class-dict member (a
    method/attr object, borrowed-posture handle). Byte-exact probe:
@@ -183,6 +293,7 @@ static PyMethodDef t5small_methods[] = {
     {"probe_classify", p_classify, 1, "classifiers"},
     {"probe_tokens", p_tokens, 1, "tokens"},
     {"probe_objcore", p_objcore, 1, "object core"},
+    {"probe_dealloc", p_dealloc, 1, "_Py_Dealloc dealloc-order band"},
     {"typelookup", p_typelookup, 1, "_PyType_Lookup over a live class"},
     {NULL, NULL, 0, NULL}};
 
