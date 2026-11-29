@@ -1313,25 +1313,26 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     };
     let meth_h = from_value(&meth);
     let n = nargsf.saturating_sub(1);
-    let items: Vec<CeHandle> = if args.is_null() || n == 0 {
+    // SAFETY: forwarding to the pycall seam. G1: PyObject_Vectorcall's ABI is
+    // (callable, ARRAY OF PyObject*, nargsf, kwnames) — the old code passed
+    // the TUPLE HANDLE cast to a pointer with n = nargsf-1, so any n-ary
+    // call (find("b")) made Vectorcall read the first bytes of the tuple
+    // handle's payload struct as a "PyObject*" — the misaligned 0x2 handle
+    // deref in value_conv. Forward the tail arg handles directly as the
+    // array (CPython's VectorcallMethod shape: args[1..nargsf] are the
+    // call's positional args; Vectorcall mints the tuple itself).
+    // A kwnames call (kwargs through the method-vectorcall shape) is not an
+    // S1 surface — CPython's contract needs kwnames-derived counts; keep the
+    // tail-only forward (same pre-G1 scope).
+    let tail: Vec<PyObjPtr> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
         std::slice::from_raw_parts(args.add(1), n)
             .iter()
-            .map(|p| *p as CeHandle)
+            .map(|p| *p)
             .collect()
     };
-    let args_t = new_handle(CeKind::Tuple, CePayload::Tuple(items));
-    ce_newref(args_t);
-    // SAFETY: forwarding to the pycall seam; args_t is a freshly minted
-    unsafe {
-        crate::exports::PyObject_Vectorcall(
-            meth_h as PyObjPtr,
-            args_t as *const PyObjPtr,
-            n,
-            kwnames,
-        )
-    }
+    unsafe { crate::exports::PyObject_Vectorcall(meth_h as PyObjPtr, tail.as_ptr(), n, kwnames) }
 }
 
 // ---------------------------------------------------------------------------
