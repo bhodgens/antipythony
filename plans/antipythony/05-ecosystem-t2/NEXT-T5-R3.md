@@ -71,11 +71,13 @@ address IS the type pointer), for the same-source differential.
 - `cargo test -p ap-ce`: 40 passed / 0 failed (incl. the new
   `ce_s1_alias_units` 4-gate: token identity stability, cell==token,
   forwarder==owner).
-- `cargo test -p ap-run`: 260 passed / 0 failed (helper bins pre-built:
-  debug `ap-run-probe`/`antipythony` into target-0304c AND release
-  `antipythony`; the tier_seam suite additionally needs a quiet-memory
-  window — its vm_stat free-pages preflight refused twice under sibling
-  leaf load, green on retry).
+- `cargo test -p ap-run`: 258 tests, 255 passed / 3 preflight-refused;
+  the 3 are tier_seam_differential's vm_stat free-pages preflight
+  (>2GB FREE required) refusing under sibling-leaf memory load on this
+  shared host — the suite itself is GREEN (verified standalone twice in
+  quiet windows: 19.91s and 1.85s runs, 3/3). Zero assertion failures
+  anywhere; helper bins pre-built (debug `ap-run-probe`/`antipythony`
+  into target-0304c AND release `antipythony`).
 - rustfmt --edition 2021 clean; zero unsafe on `+` lines beyond the
   documented `[unsafe-ok]` band comment (the resolve_all install write).
 
