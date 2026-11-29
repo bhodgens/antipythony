@@ -90,27 +90,10 @@ fn ensure_pycall_installed() {
         let _ = ap_ce::exports_errtb::install_matches(runtime_exc_matches);
         let _ = ap_ce::exports_errtb::install_newexc(runtime_new_exception);
         let _ = ap_ce::runtime_ctx::install_errtb(runtime_errtb_dispatch);
-        // Plan 10 S2: the buffer-protocol seam (PyObject_GetBuffer /
-        // PyMemoryView_* / PyStructSequence_* route through it).
-        let _ = ap_ce::runtime_ctx::install_buffer(crate::buffers::runtime_buffer_dispatch);
-        // Plan 10 S2 slice 2: the capsule seam (PyCapsule_* route through it).
-        let _ = ap_ce::capsule_ctx::install_capsule(crate::capsules::runtime_capsule_dispatch);
-        // Plan 10 S2 slice 3: the weakref + dict-watcher seam
-        // (PyWeakref_* / PyObject_ClearWeakRefs / PyDict_Watch* route
-        // through it).
-        let _ = ap_ce::weakref_ctx::install_weakref(crate::weakrefs::runtime_weakref_dispatch);
     });
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).
     crate::ce_objproto::ensure_objproto_installed();
-}
-
-/// The ce-side seam-install entry (weakref_ctx::ensure_installed calls
-/// it through the extern "C" apx_ensure_ce_seams symbol — the runtime
-/// binary exports it via -export_dynamic). Idempotent.
-#[no_mangle]
-pub extern "C" fn apx_ensure_ce_seams() {
-    ensure_pycall_installed();
 }
 
 /// Leaf 10.04: tp_new payload allocation — allocate the C-visible instance
@@ -361,18 +344,7 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     if std::env::var_os("APX_CE_TRACE").is_some() {
         eprintln!("[ap-ce] module_fn {module}.{fname} nargs={}", args.len());
     }
-    // Plan 10.04: nested ce module fns (pydantic_core.core_schema.__getattr__)
-    // arrive with fname = "<submod>.<fn>" after the dotted split; the registry
-    // row keys on the FULL module name. Re-split once when the flat lookup
-    // misses.
-    let (flags, f) = ap_ce::api::find_method(module, fname).or_else(|| {
-        // Nested ce module fns ("a.b.c.fn" after the dotted split leaves
-        // fname="b.c.fn" with module="a"): the registry row keys on the
-        // FULL module name + leaf — reassemble every prefix candidate.
-        fname
-            .rsplit_once('.')
-            .and_then(|(prefix, leaf)| ap_ce::api::find_method(&format!("{module}.{prefix}"), leaf))
-    })?;
+    let (flags, f) = ap_ce::api::find_method(module, fname)?;
     let _ = flags; // METH_* collapse to the tuple form on S0
     Some((|| {
         // pydantic-probe band: pass the REAL module handle as self (the
@@ -542,17 +514,6 @@ unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::
     unsafe { libc::dlopen(libc_name, libc::RTLD_NOW | libc::RTLD_LOCAL) }
 }
 
-/// Is `name` importable through the ce seam: a .so candidate OR a nested
-/// ce module registered by a loaded extension (Plan 10.04: pydantic_core
-/// registers pydantic_core._pydantic_core / .core_schema as nested
-/// modules; the dotted import walk consults this probe).
-fn ext_seam_exists(name: &str) -> bool {
-    if ext_lib_candidates(name).iter().any(|p| p.is_file()) {
-        return true;
-    }
-    ap_ce::api::module_registered(name)
-}
-
 /// Is a loadable extension library visible for `name`?
 fn ext_lib_candidates(name: &str) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
@@ -587,7 +548,7 @@ fn script_dir() -> Option<std::path::PathBuf> {
 /// candidate dirs? (1005c: the dotted-walk import path answers before the
 /// ModuleNotFoundError — import_file_module's finder only knows .py.)
 pub fn ext_lib_exists(name: &str) -> bool {
-    ext_seam_exists(name)
+    ext_lib_candidates(name).into_iter().any(|p| p.is_file())
 }
 
 /// dlopen the extension lib + run PyInit_<name>. Returns true when the
@@ -667,13 +628,11 @@ unsafe extern "C" fn runtime_frame_query(
                         _ => None,
                     })
                     .unwrap_or_else(|| interp.script_path.clone());
-                // Issue #2: co_name is the BARE last component (the C-side
-                // make_code_value sets co_name from this row).
                 (
-                    crate::frame::co_name_of(&f.qualname).to_string(),
+                    f.qualname.clone(),
                     file,
                     f.last_line.get().max(1) as i64,
-                    -1i64,
+                    -1i64, // f_lasti: statement granularity (documented)
                 )
             })
             .collect()

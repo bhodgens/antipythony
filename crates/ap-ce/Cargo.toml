@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 ap-obj = { path = "../ap-obj" }
-ap-gc = { path = "../ap-gc" }
 num-bigint = "0.4"
 num-traits = "0.2"
 libc = "0.2"

@@ -270,19 +270,6 @@ pub fn ce_newref(h: CeHandle) {
     bump_refcnt(h)
 }
 
-/// Plan 10 S2 slice 3 (weakref tier): a CE handle's Opaque payload is a
-/// strong Gc clone of the runtime object it fronts. When that handle was
-/// a TRANSIENT (borrowed) mint — from_value at the ce boundary, its
-/// emulated refcount back at the mint baseline — CPython's borrowed-
-/// handle convention says the object must NOT stay alive just because
-/// the borrow existed. The runtime bridge records such transient
-/// payloads in ap-gc's TRANSIENT_CE_PAYLOADS table so the collector
-/// treats those clones as non-root edges (the capsule destructor seam's
-/// minted handles are exempt: they pin deliberately). Called from
-/// to_value on every handle->Value projection.
-pub fn note_transient_payload(handle_addr: usize, target_addr: usize) {
-    ap_gc::transient_ce_note(handle_addr, target_addr);
-}
 /// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {

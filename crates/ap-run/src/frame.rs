@@ -43,13 +43,6 @@ pub fn next_frame_id() -> u64 {
     })
 }
 
-/// CPython co_name/co_qualname split (issue #2): `__qualname__` carries the
-/// dotted scope chain ('outer.<locals>.inner', 'C.m'); `co_name` is the BARE
-/// last dotted component ('inner', 'm'); the module frame is '<module>'.
-pub fn co_name_of(qualname: &str) -> &str {
-    qualname.rsplit('.').next().unwrap_or(qualname)
-}
-
 /// A single execution frame.
 pub struct Frame {
     /// Locals (module frames keep this empty and use `globals` directly).
@@ -443,21 +436,8 @@ impl Frame {
                     // name classified local (co_varnames) and reads raise
                     // UnboundLocalError. The old locals.remove(name) let the
                     // read fall through to the module global (printed 1).
-                    // MODULE-scope exception (S2 leaf): the module frame has
-                    // no co_varnames classification — locals there are an
-                    // implementation artifact (except-as binds, comprehen-
-                    // sion seeds). An EMPTY slot at module scope must be
-                    // REMOVED, not retained: store_name writes module
-                    // assignments to globals, so a retained empty slot
-                    // shadowed every later rebinding of the name with
-                    // UnboundLocalError forever (repro: `except X as e: ...
-                    // then e = OSError(...)` at module level).
                     Loc::Slot(slot) => {
-                        if self.is_module && self.class_ns.is_none() {
-                            locals.remove(name);
-                        } else {
-                            *slot.borrow_mut() = None;
-                        }
+                        *slot.borrow_mut() = None;
                         return true;
                     }
                     Loc::CellSlot(cell) => {

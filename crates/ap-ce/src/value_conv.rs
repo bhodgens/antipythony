@@ -21,21 +21,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if h.is_null() {
         return None;
     }
-    // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
-    // Value alive for the process lifetime (handles are never freed), and
-    // for Opaque payloads that Value is a strong Gc clone. Holding one
-    // across a C call must NOT pin the runtime object against the
-    // collector: CPython's PyObject* borrowing convention treats a
-    // borrowed handle as a weak observation. The runtime bridge therefore
-    // pins handle payloads in ap-gc's HANDLE_PINS at from_value time and
-    // releases them when the handle's emulated refcount hits 0 — the
-    // weakref machinery never sees a phantom strong edge from a dead
-    // handle. (Handles C keeps for real keep ob_refcnt >= 1 and stay
-    // pinned — the correct semantics.)
-    crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
-    // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
-    // never freed), so the deref is valid; the payload RefCell borrow is
-    // short (worker-serialization protocol, the markers.rs claim).
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();
@@ -104,19 +92,6 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 Some(crate::value_map::take_runtime_value(*payload_key)?)
             }
             CePayload::Opaque(v) => Some(Value::Obj(v.clone())),
-        }
-    }
-}
-
-/// The runtime-object address behind a handle's Opaque payload (0 when
-/// the payload is not an Opaque) — the transient-note key.
-fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
-    // SAFETY: caller precondition — h is a live minted ce handle.
-    unsafe {
-        let o = &*h;
-        match o.payload.borrow().as_ref() {
-            Some(CePayload::Opaque(v)) => std::sync::Arc::as_ptr(v) as *const u8 as usize,
-            _ => 0,
         }
     }
 }

@@ -60,18 +60,7 @@ pub(crate) fn call_struct(name: &str, args: &[Value]) -> Option<crate::builtins_
             Ok(fs) => (fs.to_string(), &args[1..]),
             Err(_) => return None,
         },
-        // Issue #4 (umbrella): a non-format first arg is CPython's
-        // TypeError (the old None fall-through surfaced as a bogus
-        // "struct.calcsize is not defined" NameError).
-        other => {
-            let tn = other
-                .map(|v| v.type_name().to_string())
-                .unwrap_or_else(|| "NoneType".to_string());
-            return Some(Err(raise(
-                "TypeError",
-                format!("Struct() argument 1 must be a str or bytes object, not {tn}"),
-            )));
-        }
+        _ => return None,
     };
     let name = name.rsplit('.').next().unwrap_or(name); // Struct.<op> markers
     if !matches!(
@@ -290,11 +279,10 @@ fn calcsize(fmt: &str) -> crate::builtins_modules::BResult {
             's' | 'p' => 1, // repeat count in `count` handles the size
             'P' => 8,
             _ => {
-                // Issue #4 (umbrella): CPython raises struct.error with the
-                // exact wording (the v0-shim NotImplementedError text was a
-                // Class-X residual).
-                let _ = c;
-                return Err(raise("struct.error", "bad char in struct format"));
+                return Err(raise(
+                    "NotImplementedError",
+                    format!("ap: struct.calcsize format char {c:?} unsupported (v0 shim)"),
+                ))
             }
         };
         total += unit * count;
@@ -342,20 +330,22 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                     let width = match scalar_width(c) {
                         Some(w) => w,
                         None => {
-                            // Issue #4 (umbrella): CPython wording.
-                            return Err(raise("struct.error", "bad char in struct format"))
+                            return Err(raise(
+                                "NotImplementedError",
+                                format!("ap: struct.pack format char {c:?} unsupported (v0 shim)"),
+                            ))
                         }
                     };
                     let n: i128 = match vals.get(vi) {
                         Some(Value::Int(x)) => x.to_i64().map(|v| v as i128).unwrap_or(0),
                         Some(Value::Bool(b)) => *b as i64 as i128,
                         other => {
-                            // Issue #4 (umbrella): CPython wording (struct.error,
-                            // not TypeError).
-                            let _ = other;
                             return Err(raise(
-                                "struct.error",
-                                "required argument is not an integer",
+                                "TypeError",
+                                format!(
+                                    "struct.pack expected an int for {c:?}, got {}",
+                                    other.map(|v| v.type_name().to_string()).unwrap_or_default()
+                                ),
                             ))
                         }
                     };
@@ -414,14 +404,10 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
     let data: Vec<u8> = match vals.first() {
         Some(Value::Bytes(b)) => b.iter().cloned().collect(),
         Some(Value::Str(st)) => st.as_str().bytes().collect(),
-        other => {
-            // Issue #4 (umbrella): CPython wording.
-            let tn = other
-                .map(|v| v.type_name().to_string())
-                .unwrap_or_else(|| "NoneType".to_string());
+        _ => {
             return Err(raise(
                 "TypeError",
-                format!("a bytes-like object is required, not '{tn}'"),
+                "struct.unpack expected a bytes-like object",
             ))
         }
     };
@@ -460,8 +446,10 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
             let width = match scalar_width(c) {
                 Some(w) => w,
                 None => {
-                    // Issue #4 (umbrella): CPython wording.
-                    return Err(raise("struct.error", "bad char in struct format"))
+                    return Err(raise(
+                        "NotImplementedError",
+                        format!("ap: struct.unpack format char {c:?} unsupported (v0 shim)"),
+                    ))
                 }
             };
             if off + width > data.len() {

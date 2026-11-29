@@ -121,7 +121,6 @@ dependencies = [
 name = "ap-ce"
 version = "0.1.0"
 dependencies = [
- "ap-gc",
  "ap-obj",
  "cc",
  "libc",

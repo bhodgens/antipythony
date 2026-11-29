@@ -263,8 +263,8 @@ pub fn compare_case(
             case: case.to_string(),
             outcome: CaseOutcome::Error,
             reference_interpreter: reference_interpreter.to_string(),
-            expected: Some(exp.clone()),
-            actual: Some(act.clone()),
+            expected: Some(exp),
+            actual: Some(act),
             diff_summary: Some(format!(
                 "signal-kill/timeout: expected rc={:?}, actual rc={:?} \
                  (a run without an exit code is never a Pass)",
