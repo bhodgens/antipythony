@@ -89,7 +89,18 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 // Leaf 10.04: OUR tp_new-route instance — the runtime-side
                 // UserInstance lives in the ce->runtime value map under the
                 // payload key (attached by ap-run's ce_bridge at alloc time).
-                Some(crate::value_map::take_runtime_value(*payload_key)?)
+                // G3 (bughunt fixwave): PEEK, don't take. The old
+                // take_runtime_value consumed the entry on the FIRST
+                // conversion, so a SECOND C-API call converting the same
+                // instance (two PyObject_GetAttr's, an arg re-conversion, a
+                // re-minted receiver handle) found nothing and raised
+                // SystemError "PyObject_GetAttr: NULL object". Nothing
+                // re-attached the entry between calls (the value_map doc's
+                // "re-attach on every bridge call" claim was never true), so
+                // the take was unconditional data loss. get_runtime_value
+                // clones the Arc out, preserving identity (the same C handle
+                // converted twice yields the SAME runtime object).
+                Some(crate::value_map::get_runtime_value(*payload_key)?)
             }
             CePayload::Opaque(v) => Some(Value::Obj(v.clone())),
         }

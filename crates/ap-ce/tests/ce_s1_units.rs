@@ -55,6 +55,32 @@ fn payload_alloc_roundtrip_and_take() {
 }
 
 #[test]
+fn g12_payload_reattach_frees_the_stale_block() {
+    // G12 (bughunt fixwave): re-attaching a key (the address-recycling path)
+    // must FREE the previous malloc block, not leak it. Proof: free the stale
+    // block then a same-size malloc reuses it (LIFO free list), so the two
+    // addresses match. The old plain-`insert` code dropped only the
+    // PayloadSlot struct (a usize, no Drop) and returned a fresh address.
+    let key = 0xC0FFEE_12usize;
+    let p1 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p1.is_null(), "first alloc returns a block");
+    let p2 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p2.is_null(), "re-attach alloc returns a block");
+    assert_eq!(
+        p1 as usize, p2 as usize,
+        "re-attach must free the stale block so the same-size malloc reuses it (G12)"
+    );
+    assert_eq!(
+        payloads::payload_of(key) as usize,
+        p2 as usize,
+        "the registry keys on exactly one live block per key"
+    );
+    // The free seam detaches + frees (and releases the value_map entry).
+    payloads::payload_take(key);
+    assert!(payloads::payload_of(key).is_null(), "take detaches the block");
+}
+
+#[test]
 fn opaque_handles_round_trip_faithfully() {
     // A runtime callable (BuiltinFn marker) must survive handle -> to_value
     // with the EXACT object (identity), not a repr pin — the PyObject_Call
@@ -82,8 +108,11 @@ fn opaque_handles_round_trip_faithfully() {
 #[test]
 fn ce_instance_handle_resolves_through_value_map() {
     // alloc_ce_instance's contract: bridge attaches the runtime Value under
-    // the payload key; the CeInstance handle's to_value finds it (the map
-    // entry is take-once).
+    // the payload key; the CeInstance handle's to_value finds it. G3
+    // (bughunt fixwave): the map is a STORE keyed by the instance's stable
+    // address — NOT take-once. The old take-once behavior made a SECOND
+    // conversion of the same instance NULL (SystemError "PyObject_GetAttr:
+    // NULL object"), because nothing re-attached the entry between calls.
     let key = 0xBEEFusize;
     let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "payload.Box");
     ap_ce::value_map::set_runtime_value(key, Value::Obj(inst.clone()));
@@ -95,15 +124,37 @@ fn ce_instance_handle_resolves_through_value_map() {
         },
     );
     let back = to_value(h).expect("CeInstance resolves via the map");
-    match back {
+    match &back {
         Value::Obj(o) => assert_eq!(o.name, "payload.Box"),
         other => panic!("expected the attached instance, got {other:?}"),
     }
-    // Take-once: second resolve falls to None (documented handoff model).
-    assert!(
-        to_value(h).is_none(),
-        "CeInstance map entries are take-once"
+    // Repeatable: a second resolve of the SAME handle yields the SAME
+    // runtime object (Arc identity) — the two-C-calls-one-instance contract.
+    let again = to_value(h).expect("second conversion must not be NULL (G3)");
+    match (&back, &again) {
+        (Value::Obj(a), Value::Obj(b)) => assert!(
+            std::sync::Arc::ptr_eq(a, b),
+            "the same C handle must convert to the SAME runtime object"
+        ),
+        other => panic!("expected two Obj resolutions, got {other:?}"),
+    }
+    // A freshly-minted handle for the same key (the bridge re-mints per
+    // call) resolves to the same object too.
+    let h2 = new_handle(
+        CeKind::Instance,
+        CePayload::CeInstance {
+            class_spec: 0,
+            payload_key: key,
+        },
     );
+    let third = to_value(h2).expect("re-minted handle resolves");
+    match (&back, &third) {
+        (Value::Obj(a), Value::Obj(b)) => assert!(
+            std::sync::Arc::ptr_eq(a, b),
+            "a re-minted handle for the same key must resolve to the same object"
+        ),
+        other => panic!("expected Obj, got {other:?}"),
+    }
 }
 
 #[test]

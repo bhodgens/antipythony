@@ -349,3 +349,50 @@ fn g7_null_return_propagates_until_cleared() {
     assert_eq!(msg, "real failure");
     assert!(!err_is_set());
 }
+
+// ---------------------------------------------------------------------------
+// G8 (bughunt fixwave): the frame-buffer fill must NOT drop uninitialized /
+// stale FrameRow slots. FrameRow = (String, String, i64, i64) carries String
+// drop glue, so dropping garbage bytes (a raw `*p = r` into uninit slots) is
+// UB → invalid free. ap-ce's fill_frame_buf appends into spare capacity via
+// Vec::extend, which writes WITHOUT dropping the destination bytes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g8_frame_fill_does_not_drop_stale_slots() {
+    use ap_ce::exports_errtb::{fill_frame_buf, FrameRow};
+    // A Vec whose spare capacity holds STALE String headers: push real rows
+    // then clear() — clear drops the rows (freeing their heap buffers) but
+    // leaves the header bytes in the capacity memory. A raw `*p = r` fill
+    // would drop_in_place those dangling headers → invalid/double free →
+    // abort. Vec::extend overwrites them without dropping → no abort.
+    let mut buf: Vec<FrameRow> = Vec::with_capacity(8);
+    for i in 0..2i64 {
+        buf.push((format!("stale{i}"), format!("stale{i}.py"), i, -1));
+    }
+    buf.clear();
+    assert_eq!(buf.len(), 0);
+    assert!(buf.capacity() >= 8);
+
+    let rows: Vec<FrameRow> = vec![
+        ("q0".to_string(), "f0.py".to_string(), 1, -1),
+        ("q1".to_string(), "f1.py".to_string(), 2, -1),
+        ("q2".to_string(), "f2.py".to_string(), 3, -1),
+    ];
+    let n = fill_frame_buf(&mut buf, rows);
+    assert_eq!(n, 3, "three rows appended");
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf[0].0, "q0");
+    assert_eq!(buf[1].1, "f1.py");
+    assert_eq!(buf[2].2, 3);
+
+    // Bounded by the spare capacity: over-appending is clamped, no realloc.
+    let cap = buf.capacity();
+    let more: Vec<FrameRow> = (0..64i64)
+        .map(|i| (format!("x{i}"), "x".to_string(), i, -1))
+        .collect();
+    let room = cap - buf.len();
+    let n2 = fill_frame_buf(&mut buf, more);
+    assert_eq!(n2, room, "fill is clamped to the spare capacity");
+    assert_eq!(buf.len(), cap, "buffer filled exactly to capacity");
+}
