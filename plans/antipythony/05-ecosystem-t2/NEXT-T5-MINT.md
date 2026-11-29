@@ -82,10 +82,13 @@ tp_name word (+0x18, set statically) is a plausible C string.
 ## GATES (first-hand)
 
 - `cargo test -p ap-ce`: 106 passed / 0 failed (incl. the RED→GREEN pin).
-- `cargo test -p ap-run`: running at record time — see the leaf tracker
-  for the final count (no FAIL expected; ce_t5thread_units re-verified
-  green standalone after the Delete-layout fix).
+- `cargo test -p ap-run`: 261 passed / 0 failed across 22 suites — EXCEPT
+  `tier_seam_differential`: 3 tests REFUSED at the memory-pressure preflight
+  (machine under critical memory pressure from co-tenant sessions; 0 tests
+  executed; retried 3× including after the co-tenant probe exited — same
+  documented refusal class as R14, not a code failure; re-verify in a
+  quiet window).
 - geom source-shim regression: byte-identical vs CPython 3.14.7 (fresh
   diff of tests/ce-examples/cpy.out vs a fresh ap-run-eval run).
 - Torch chain: rc=139 3/3 at the new named stop (final release binary,
-  mtime verified).
+  mtime verified post-commit).
