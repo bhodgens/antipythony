@@ -2719,6 +2719,14 @@ deviated_sha256 = "cdac5a68dd738051e0d66fc81d5947d6a1776248fc6fe862253477608d870
 note = ""
 
 [[file]]
+path = "getopt.py"
+upstream_path = "getopt.py"
+status = "pristine"
+upstream_sha256 = "f42eecb0e854a89b0c08d4c8c10930b49fbde0baea2bfcce9b23e797b7d10a38"
+deviated_sha256 = "f42eecb0e854a89b0c08d4c8c10930b49fbde0baea2bfcce9b23e797b7d10a38"
+note = ""
+
+[[file]]
 path = "gettext.py"
 upstream_path = "gettext.py"
 status = "deviated"
@@ -3501,6 +3509,14 @@ status = "deviated"
 upstream_sha256 = "5323909624ec2165e70b6d31333e4191b63d383d2dc5a7d7d516a3475ea2b7e3"
 deviated_sha256 = "5cae847d52cd192322c02072278c3be3f9df391c7bf5f47b19915e4a5f055f5c"
 note = "antipythony shim replacing CPython's C _thread-backed threading (96 lines vs 849): inert lock/RLock/Event/Thread primitives since twisted's synchronize and logging paths only need LOCK TYPES to exist (4b228b8)."
+
+[[file]]
+path = "timeit.py"
+upstream_path = "timeit.py"
+status = "pristine"
+upstream_sha256 = "9e7f2be44e4ec7e0b0388a8daaab646632a71df79eb5fa1aea95d8dd0a574436"
+deviated_sha256 = "9e7f2be44e4ec7e0b0388a8daaab646632a71df79eb5fa1aea95d8dd0a574436"
+note = ""
 
 [[file]]
 path = "tldextract.py"
