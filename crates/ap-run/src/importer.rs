@@ -320,6 +320,12 @@ enum Found {
     Namespace { dir: String },
     /// Single-file module.
     Module { file: String },
+    /// T5-R2: a native CPython extension (suffix .cpython-314-darwin.so /
+    /// .abi3.so / .so). Loading dlopens the binary (undefined symbols
+    /// resolve against the exporting process — the source-shim model);
+    /// a dlopen failure raises ImportError with the dlerror text (the
+    /// torch symbol wall — R8's capture scope).
+    Extension { file: String },
     /// Leaf tier1-linecache: a module served from the EMBEDDED
     /// vendored_stdlib store (embedded_stdlib.rs). The name is the import
     /// path the store keys (e.g. "enum", "encodings.aliases"); the file
@@ -494,6 +500,13 @@ fn find_on_path(name: &str) -> Option<Found> {
                 file: file.to_string_lossy().into_owned(),
             });
         }
+        // T5-R2: CPython FileFinder order — extension suffixes BEFORE the
+        // namespace-dir fallback (torch/_C is a .so beside a .pyi-only dir).
+        if let Some(f) = extension_candidate(bp, name) {
+            return Some(Found::Extension {
+                file: f.to_string_lossy().into_owned(),
+            });
+        }
     }
     // Leaf tier1-linecache: standalone-binary arm — no sys.path entry served
     // the face and the vendored tree is absent, so the embedded store answers
@@ -501,6 +514,19 @@ fn find_on_path(name: &str) -> Option<Found> {
     // machine; __file__ keeps the CPython-shaped vendored path label).
     if embedded_store_active() {
         return find_embedded(name);
+    }
+    None
+}
+
+/// T5-R2: the CPython EXTENSION_SUFFIXES probe (`.cpython-314-darwin.so`,
+/// `.abi3.so`, `.so`) for `name` under `bp` — first existing file wins
+/// (FileFinder checks the suffix list in order).
+fn extension_candidate(bp: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for suffix in [".cpython-314-darwin.so", ".abi3.so", ".so"] {
+        let f = bp.join(format!("{name}{suffix}"));
+        if f.is_file() {
+            return Some(f);
+        }
     }
     None
 }
@@ -520,6 +546,13 @@ fn find_submodule(parent_dir: &str, name: &str) -> Option<Found> {
                 init: init.to_string_lossy().into_owned(),
             });
         }
+        // T5-R2: extension suffixes beat the namespace fallback (CPython
+        // FileFinder: package-with-__init__ > suffix files > namespace).
+        if let Some(f) = extension_candidate(bp, name) {
+            return Some(Found::Extension {
+                file: f.to_string_lossy().into_owned(),
+            });
+        }
         return Some(Found::Namespace {
             dir: dir.to_string_lossy().into_owned(),
         });
@@ -528,6 +561,11 @@ fn find_submodule(parent_dir: &str, name: &str) -> Option<Found> {
     if file.is_file() {
         return Some(Found::Module {
             file: file.to_string_lossy().into_owned(),
+        });
+    }
+    if let Some(f) = extension_candidate(bp, name) {
+        return Some(Found::Extension {
+            file: f.to_string_lossy().into_owned(),
         });
     }
     // Leaf tier1-linecache: the parent resolved through the embedded store
@@ -1586,6 +1624,40 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             // A module inside a package gets the parent name as __package__.
             let package = name.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
             exec_compiled(interp, name, file, package, &compiled)
+        }
+        Found::Extension { file } => {
+            // T5-R2: the extension-module load — dlopen NOW|LOCAL (CPython
+            // sys.getdlopenflags default), surface dlerror as ImportError
+            // (the torch symbol wall: undefined Py* symbols against the
+            // exporting process — R8's capture scope). A successful dlopen
+            // runs PyInit_<last-segment> through the ap-ce bridge; real
+            // C-API extensions that register objects our runtime cannot
+            // back fail LOUD at init, never silently.
+            let mode = libc::RTLD_NOW | libc::RTLD_LOCAL;
+            let dl = crate::ctypes_mod::dlopen_slot_pub(Some(file), mode as i64);
+            match dl {
+                Err(msg) => Err(raise(
+                    "ImportError",
+                    format!("dlopen({file}, {:#06x}): {msg}", mode),
+                )),
+                Ok(_handle) => {
+                    // dlopen succeeded: try PyInit through the ce bridge.
+                    let base = name.rsplit('.').next().unwrap_or(name);
+                    match crate::ce_bridge::native_ce_module(interp, base) {
+                        Some(Ok(m)) => {
+                            sys_modules_insert(name, &m);
+                            Ok(())
+                        }
+                        Some(Err(f)) => Err(f),
+                        None => Err(raise(
+                            "ImportError",
+                            format!(
+                                "extension module '{name}' loaded but has no registered PyInit surface"
+                            ),
+                        )),
+                    }
+                }
+            }
         }
         Found::Package { dir, init } => {
             let compiled = compile_file(init, true, dir.clone())?;
