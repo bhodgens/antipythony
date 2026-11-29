@@ -1,0 +1,2 @@
+kind Big N 20000 before 206 after-loop 8107 after-collect 187
+retained-per-1000 -1

@@ -2,30 +2,93 @@
 //! attaches the RUNTIME-side instance Value for a CePayload::CeInstance
 //! (keyed by the payload address). C handles stay in ap-ce; the runtime
 //! Value pointer crosses only here.
+//!
+//! G12 (bughunt 2026-11-28): the map parks `Value::Obj` entries as WEAK
+//! references. Until cluster 03 the entry was consumed by `take_runtime_value`
+//! on every handle->Value conversion, which is why a strong park was harmless;
+//! after G3 made `value_conv` READ the entry (the identity of a C handle across
+//! repeated conversions), a strong entry kept every extension instance alive
+//! forever — RSS grew with the instance count even after the GC swept the
+//! object (measured: ~6.3 KB/instance on a tp_basicsize-0 type, 355 MB at
+//! N=20000 with tp_basicsize 4096). A weak park keeps the conversion working
+//! for the object's whole life and releases the retention the moment it dies
+//! (ap-obj's PyObject drop hook calls [`forget`]).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
-static MAP: Mutex<Option<HashMap<usize, ap_obj::value::Value>>> = Mutex::new(None);
+use ap_obj::object::PyObject;
+use ap_obj::value::Value;
 
-/// Attach the runtime Value for a ce instance payload key (called by
-/// ap-run's ce_bridge right after alloc).
-pub fn set_runtime_value(key: usize, v: ap_obj::value::Value) {
-    let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
-    g.get_or_insert_with(HashMap::new).insert(key, v);
+/// One parked entry. Runtime objects are parked weakly (see module doc); every
+/// other Value shape (ints, strings, ...) is a plain, small, bounded park and
+/// stays strong.
+enum Parked {
+    Weak(Weak<PyObject>),
+    Strong(Value),
+}
+
+static MAP: Mutex<Option<HashMap<usize, Parked>>> = Mutex::new(None);
+
+/// Attach the runtime Value for a ce instance payload key (called by ap-run's
+/// ce_bridge right after alloc).
+pub fn set_runtime_value(key: usize, v: Value) {
+    // The free hook must be live BEFORE the first instance can die, or its
+    // payload block and this entry outlive it (G12).
+    crate::payloads::install_free_hook();
+    let parked = match v {
+        Value::Obj(o) => Parked::Weak(Arc::downgrade(&o)),
+        other => Parked::Strong(other),
+    };
+    // The replaced entry is dropped OUTSIDE the lock: dropping a Value can run
+    // ap-obj's free hook, which re-enters this module via forget().
+    let replaced = {
+        let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
+        g.get_or_insert_with(HashMap::new).insert(key, parked)
+    };
+    drop(replaced);
 }
 
 /// Resolve the runtime Value for a ce instance payload key (None when the
-/// bridge never attached one — e.g. a handle minted by C alone).
-pub fn get_runtime_value(key: usize) -> Option<ap_obj::value::Value> {
+/// bridge never attached one — e.g. a handle minted by C alone — or when the
+/// object has already died).
+pub fn get_runtime_value(key: usize) -> Option<Value> {
     let g = MAP.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref().and_then(|m| m.get(&key)).cloned()
+    match g.as_ref().and_then(|m| m.get(&key)) {
+        Some(Parked::Weak(w)) => w.upgrade().map(Value::Obj),
+        Some(Parked::Strong(v)) => Some(v.clone()),
+        None => None,
+    }
 }
 
-/// to_value arm: resolve + REMOVE the entry (the map is a handoff, not a
-/// store — one Value::Obj per CeInstance handle consumption; entries
-/// re-attach on every bridge call that re-mints the handle).
-pub fn take_runtime_value(key: usize) -> Option<ap_obj::value::Value> {
-    let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_mut().and_then(|m| m.remove(&key))
+/// Drop the entry for a payload key without resolving it (the instance
+/// teardown path; also the overwrite path in set_runtime_value).
+pub fn forget(key: usize) {
+    let removed = {
+        let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_mut().and_then(|m| m.remove(&key))
+    };
+    drop(removed);
+}
+
+/// to_value arm: resolve + REMOVE the entry. Kept for the one-shot hand-off
+/// shape (PyErr_NewException's class value); instance identity reads go
+/// through [`get_runtime_value`].
+pub fn take_runtime_value(key: usize) -> Option<Value> {
+    let removed = {
+        let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_mut().and_then(|m| m.remove(&key))
+    };
+    match removed {
+        Some(Parked::Weak(w)) => w.upgrade().map(Value::Obj),
+        Some(Parked::Strong(v)) => Some(v),
+        None => None,
+    }
+}
+
+/// How many entries are parked (test/diagnostic surface: proves teardown
+/// releases them).
+pub fn parked_len() -> usize {
+    let g = MAP.lock().unwrap_or_else(|p| p.into_inner());
+    g.as_ref().map(|m| m.len()).unwrap_or(0)
 }

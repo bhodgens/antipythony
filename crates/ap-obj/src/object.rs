@@ -120,6 +120,19 @@ pub struct PyObject {
     pub method_owner: Mutex<Option<std::sync::Weak<crate::classes::TypeObject>>>,
 }
 
+impl Drop for PyObject {
+    /// G12 (bughunt 2026-11-28): announce the object's death to the C-API layer
+    /// so its side tables (a FromSpec instance's C payload block and parked
+    /// runtime Value, both keyed by this address) are released. Without this
+    /// every extension instance leaked tp_basicsize bytes plus one parked Value
+    /// forever. `self as *const _` IS the address Gc::as_ptr reports (the Arc
+    /// payload), i.e. exactly the key the side tables use. With no hook
+    /// installed (pure value-layer tests) this is one atomic load.
+    fn drop(&mut self) {
+        crate::gc_gate::notify_free(self as *const PyObject as usize);
+    }
+}
+
 impl PyObject {
     pub fn new(kind: ObjKind, name: impl Into<String>) -> Gc<PyObject> {
         let o = Gc::new(PyObject {

@@ -33,6 +33,28 @@ pub fn set_hook(f: fn(&Value)) {
     let _ = HOOK.set(f);
 }
 
+/// G12 (bughunt 2026-11-28): the object-FREE seam. ap-ce keeps two side tables
+/// keyed by a PyObject's Arc address (its C payload block and the parked
+/// runtime Value of a FromSpec instance). Neither can see the object die, and
+/// ap-obj cannot depend on ap-ce, so the notification arrives here as a plain
+/// function pointer — installed by ap-ce (payloads::install_free_hook) before
+/// the first instance payload exists. Same first-install-wins OnceLock
+/// discipline as HOOK: with no hook installed this is a single atomic load.
+static FREE_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Install the object-free hook (ap-ce's payload/instance teardown).
+pub fn set_free_hook(f: fn(usize)) {
+    let _ = FREE_HOOK.set(f);
+}
+
+/// Notify that the PyObject at `addr` (its Arc payload address — the key every
+/// side table uses) is being dropped. Called from PyObject::drop.
+pub fn notify_free(addr: usize) {
+    if let Some(f) = FREE_HOOK.get() {
+        f(addr);
+    }
+}
+
 /// True when a collector is installed (tests can assert inertness).
 pub fn hook_installed() -> bool {
     HOOK.get().is_some()

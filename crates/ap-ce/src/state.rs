@@ -271,9 +271,32 @@ pub fn from_value(v: &Value) -> CeHandle {
             // the custom-exception raise/catch round-trip: the driver saw
             // 'str' where CPython has the class).
             let name = o.name.clone();
+            // G6 (bughunt 2026-11-29): a class created by PyErr_NewException is
+            // NOT a PyType_FromSpec type, even when it SHARES its bare name
+            // with one. Reverse-resolving it by name handed C the colliding
+            // spec type, so `isinstance`/`except` saw the wrong class. Key the
+            // faithful opaque arm on exception-ness instead of on the spec
+            // table: an exception class is never a FromSpec type, and every
+            // non-exception class keeps its spec handle (G10's
+            // PyType_GenericAlloc path needs that).
+            let is_exception_class = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|t| {
+                    t.mro
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .any(|m| m.name == "BaseException")
+                })
+                .unwrap_or(false);
             match crate::slots::spec_index_for_class_name(&name) {
-                Some(idx) => new_handle(CeKind::Type, CePayload::Type { spec_index: idx }),
-                None => new_handle(CeKind::Opaque, CePayload::Opaque(o.clone())),
+                Some(idx) if !is_exception_class => {
+                    new_handle(CeKind::Type, CePayload::Type { spec_index: idx })
+                }
+                _ => new_handle(CeKind::Opaque, CePayload::Opaque(o.clone())),
             }
         }
         other => {

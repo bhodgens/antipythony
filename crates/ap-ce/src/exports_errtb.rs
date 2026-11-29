@@ -223,6 +223,10 @@ fn newexc_fn() -> Option<NewExcFn> {
 pub fn frame_rows() -> Option<Vec<FrameRow>> {
     let f = frame_query_fn()?;
     const CAP: usize = 256;
+    // G8 (bughunt 2026-11-28): WARNING to the callee — this is spare capacity,
+    // i.e. UNINITIALISED FrameRow slots (len 0). The query MUST move rows in
+    // with std::ptr::write (ap-run's runtime_frame_query does); a plain
+    // assignment would drop the garbage slot and free an unallocated pointer.
     let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
     let mut buf = FrameBuf {
         rows: storage.as_mut_ptr(),
@@ -726,6 +730,17 @@ unsafe fn new_exception_impl(name: *const c_char, base: PyObjPtr, doc: *const c_
                 return std::ptr::null_mut();
             }
             match crate::value_map::take_runtime_value(key) {
+                // G6 (bughunt 2026-11-28): hand the class back as a FAITHFUL
+                // Opaque handle. `from_value` reverse-resolves a UserClass by
+                // NAME through slots::spec_index_for_class_name, so a dynamic
+                // class whose bare name collided with a PyType_FromSpec type
+                // came back as THAT type — a class with is_exception=false,
+                // which made `except <returned class>` raise "catching classes
+                // that do not inherit from BaseException is not allowed"
+                // (shape A). The handle now carries the exception class itself.
+                Some(ap_obj::value::Value::Obj(o)) => {
+                    crate::state::new_handle(CeKind::Opaque, CePayload::Opaque(o)) as PyObjPtr
+                }
                 Some(v) => crate::state::from_value(&v) as PyObjPtr,
                 None => {
                     errtb_set("SystemError", "PyErr_NewException: class value lost");

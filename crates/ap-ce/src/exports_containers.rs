@@ -1249,10 +1249,20 @@ pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> Py
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
-        std::slice::from_raw_parts(args, n as usize)
-            .iter()
-            .map(|p| *p as CeHandle)
-            .collect()
+        // G4 (bughunt 2026-11-28): n is extension-controlled. Reserve the
+        // destination FALLIBLY before forming a slice over the caller's argv —
+        // an impossible n must be MemoryError, not the from_raw_parts UB abort
+        // (rc 134) the unchecked slice produced, and not an over-read.
+        let mut v: Vec<CeHandle> = Vec::new();
+        if v.try_reserve_exact(n as usize).is_err() {
+            err_set("MemoryError", "");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the varargs shim guarantees args points at n live handle
+        // slots for the duration of the call, and n > 0 here.
+        let argv = std::slice::from_raw_parts(args, n as usize);
+        v.extend(argv.iter().map(|p| *p as CeHandle));
+        v
     };
     new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
 }

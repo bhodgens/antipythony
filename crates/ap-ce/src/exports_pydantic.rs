@@ -177,7 +177,26 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: isize) -
         err_set("SystemError", "PyBytes_FromStringAndSize: NULL buffer");
         return std::ptr::null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s as *const u8, n.max(0) as usize);
+    // G4 (bughunt 2026-11-29): `n` comes straight from the extension. A
+    // negative size is CPython's SystemError (verified 3.14.7), never a
+    // silent clamp to an empty bytes, and a huge size must fail as
+    // MemoryError instead of aborting the process on allocation.
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Negative size passed to PyBytes_FromStringAndSize",
+        );
+        return std::ptr::null_mut();
+    }
+    let n = n as usize;
+    // Reserve first: a huge size must fail as MemoryError, not abort.
+    let mut probe: Vec<u8> = Vec::new();
+    if probe.try_reserve_exact(n).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    drop(probe);
+    let bytes = std::slice::from_raw_parts(s as *const u8, n);
     new_ref(&Value::Bytes(std::sync::Arc::new(bytes.to_vec())))
 }
 

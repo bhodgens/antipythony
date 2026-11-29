@@ -1,0 +1,2 @@
+A is None: True | type: NoneType | inits: 0
+B identity: True | type: B | inits: 2

@@ -665,7 +665,29 @@ pub unsafe extern "C" fn PyLongWriter_Create(
         }
         return 0;
     }
-    let digs: Vec<u32> = vec![0; ndigits as usize];
+    // G4 (bughunt 2026-11-28): ndigits is extension-controlled. CPython
+    // 3.14.7's digit-count ceiling is PY_SSIZE_T_MAX / PyLong_SHIFT (30) ->
+    // OverflowError "too many digits in integer" (measured: 307445734561825860
+    // is MemoryError, 307445734561825861 is OverflowError); an allocatable but
+    // impossible request is MemoryError. `vec![0; ndigits]` aborted with
+    // "capacity overflow" (rc 134) for the whole huge half.
+    if (ndigits as usize) > (isize::MAX as usize) / 30 {
+        err_set("OverflowError", "too many digits in integer");
+        if !digits_out.is_null() {
+            *digits_out = std::ptr::null_mut();
+        }
+        return 0;
+    }
+    let mut digs: Vec<u32> = Vec::new();
+    if digs.try_reserve_exact(ndigits as usize).is_err() {
+        err_set("MemoryError", "");
+        if !digits_out.is_null() {
+            *digits_out = std::ptr::null_mut();
+        }
+        return 0;
+    }
+    // Capacity reserved above: resize cannot reallocate (no OOM panic path).
+    digs.resize(ndigits as usize, 0);
     let idx = WRITERS.lock().unwrap_or_else(|p| p.into_inner()).len() + 1;
     WRITERS
         .lock()

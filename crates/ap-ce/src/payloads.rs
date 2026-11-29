@@ -16,11 +16,12 @@
 //! handle minting: any handle for the same runtime object resolves to the
 //! same block (via the payload_key carried in CePayload::Instance).
 //!
-//! Known limitation (honest gap): blocks are freed only at process exit —
-//! the GC cycle collector does not know about them, and a freed runtime
-//! object whose address gets recycled re-allocates (the stale block
-//! leaks, bounded by construction sites). tp_dealloc wiring to
-//! `payload_take` is the S1 follow-up.
+//! Lifetime (G12, bughunt 2026-11-28): blocks are released when the runtime
+//! object dies. ap-obj's PyObject drop calls the injected free hook
+//! ([`install_free_hook`] -> ap_obj::gc_gate), which frees the address-keyed
+//! block AND drops the parked runtime Value in value_map — the two halves of
+//! the old unbounded leak. A re-alloc for a key that still has a block frees
+//! the replaced one (address recycling).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -36,11 +37,32 @@ struct PayloadSlot {
 
 static SLOTS: Mutex<Option<HashMap<usize, PayloadSlot>>> = Mutex::new(None);
 
+/// G12 (bughunt 2026-11-28): the teardown hook ap-obj calls when a PyObject's
+/// last reference dies. Address-keyed exactly like this table (both use the
+/// object's Arc payload address), so the block is freed and the parked runtime
+/// Value released at the same moment the object dies.
+///
+/// ap-obj cannot depend on ap-ce, so the hook is injected there as a function
+/// pointer (ap_obj::gc_gate::set_free_hook) — the same inverted-dependency
+/// seam the GC registration hook uses. Installed from payload_alloc /
+/// set_runtime_value, i.e. before any block can be orphaned.
+fn ce_object_freed(addr: usize) {
+    payload_take(addr);
+    crate::value_map::forget(addr);
+}
+
+/// Install the object-free hook (idempotent; first install wins).
+pub fn install_free_hook() {
+    ap_obj::gc_gate::set_free_hook(ce_object_freed);
+}
+
 /// Allocate (zeroed) the C payload block for a runtime object. Called by
 /// ap-run's ce_bridge right after instance allocation when the spec's
-/// tp_basicsize > 0. Re-attachment for the same key re-initializes the
-/// entry (the old block leaks — address-recycling case, see module doc).
+/// tp_basicsize > 0. Re-attachment for the same key re-initialises the entry;
+/// the block it replaces is freed here (the old object is gone — addresses are
+/// recycled — so the block has no live owner; leaking it was the G12 leak).
 pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
+    install_free_hook();
     // SAFETY: the libc allocator has no preconditions beyond a non-zero
     // size (the .max(1) guard pins that); the returned block is owned by the
     // ce payload registry and released only through the matching free seam.
@@ -51,16 +73,50 @@ pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
             std::ptr::write_bytes(data as *mut u8, 0, basicsize.max(1));
         }
     }
-    let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
-    g.get_or_insert_with(HashMap::new).insert(
-        key,
-        PayloadSlot {
-            spec,
-            data: data as usize,
-            basicsize,
-        },
-    );
+    // The replaced entry (if any) is returned and freed OUTSIDE the lock: a
+    // free can run nothing user-visible, but keeping the critical section small
+    // is the module's standing discipline.
+    let replaced = {
+        let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        g.get_or_insert_with(HashMap::new).insert(
+            key,
+            PayloadSlot {
+                spec,
+                data: data as usize,
+                basicsize,
+            },
+        )
+    };
+    if let Some(old) = replaced {
+        if old.data != 0 && old.data != data as usize {
+            // SAFETY: old.data came from payload_alloc's malloc route, the slot
+            // is already gone from the table, so no alias remains.
+            // [unsafe-ok: G12 frees the replaced payload block]
+            unsafe { libc::free(old.data as *mut c_void) };
+        }
+    }
     data
+}
+
+/// Move a block from one key to another (G10: a handle minted by
+/// PyType_GenericAlloc carries a counter key until the bridge adopts it under
+/// the runtime instance's address — the key the teardown path frees by).
+pub fn payload_rekey(from: usize, to: usize) -> bool {
+    if from == to {
+        let g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        return g.as_ref().map(|m| m.contains_key(&from)).unwrap_or(false);
+    }
+    let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(m) = g.as_mut() else {
+        return false;
+    };
+    match m.remove(&from) {
+        Some(slot) => {
+            m.insert(to, slot);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The payload block for a runtime object (NULL when none was attached —
@@ -82,8 +138,8 @@ pub fn payload_is_spec(key: usize, spec: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Detach + free (the future tp_dealloc route; exposed for tests and the
-/// S1 dealloc wiring).
+/// Detach + free the block for `key` (the instance-teardown route: called from
+/// the ap-obj PyObject drop hook via `ce_object_freed`, and exposed for tests).
 pub fn payload_take(key: usize) {
     let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(m) = g.as_mut() {

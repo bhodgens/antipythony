@@ -241,8 +241,32 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize)
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
         return std::ptr::null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
-    let owned = String::from_utf8_lossy(bytes).into_owned();
+    // G4 (bughunt 2026-11-28): the LENGTH is extension-controlled. CPython
+    // 3.14.7 raises SystemError for a negative size and MemoryError for a size
+    // the allocator cannot serve. The old code cast n straight to usize, so
+    // n = -1 became a ~2^64-byte slice (the from_raw_parts UB check aborted
+    // the process, rc 134) and a huge n died inside the allocator. Reject the
+    // negative half with CPython's own message, then reserve FALLIBLY before
+    // touching the caller's buffer: an impossible size is an exception, never
+    // an abort.
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Negative size passed to PyUnicode_FromStringAndSize",
+        );
+        return std::ptr::null_mut();
+    }
+    let n = n as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    if bytes.try_reserve_exact(n).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: PyUnicode_FromStringAndSize's contract is that s points at n
+    // readable bytes for the duration of the call; n is non-negative and the
+    // destination allocation has already succeeded.
+    bytes.extend_from_slice(std::slice::from_raw_parts(s as *const u8, n));
+    let owned = String::from_utf8_lossy(&bytes).into_owned();
     new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
 }
 
@@ -335,10 +359,24 @@ pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
-    new_handle(
-        CeKind::Tuple,
-        CePayload::Tuple(Vec::with_capacity(n.max(0) as usize)),
-    ) as PyObjPtr
+    // G4 (bughunt 2026-11-28): extension-controlled length. CPython 3.14.7:
+    // negative -> SystemError (Objects/tupleobject.c:40), unreservable ->
+    // MemoryError. The old `n.max(0)` clamped the negative half to an empty
+    // tuple with NO error set, and with_capacity(huge) panicked
+    // ("capacity overflow", rc 134).
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Objects/tupleobject.c:40: bad argument to internal function",
+        );
+        return std::ptr::null_mut();
+    }
+    let mut items: Vec<CeHandle> = Vec::new();
+    if items.try_reserve_exact(n as usize).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
 }
 
 #[no_mangle]
@@ -411,10 +449,29 @@ pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
-    new_handle(
-        CeKind::List,
-        CePayload::List(vec![py_none(); n.max(0) as usize]),
-    ) as PyObjPtr
+    // G4 (bughunt 2026-11-28): extension-controlled length. CPython 3.14.7:
+    // negative -> SystemError (Objects/listobject.c:238), unreservable ->
+    // MemoryError. The old `n.max(0)` clamp returned an empty list with no
+    // error for the negative half, and `vec![py_none(); huge]` aborted with
+    // "capacity overflow" (rc 134) for the huge half.
+    if n < 0 {
+        err_set(
+            "SystemError",
+            "Objects/listobject.c:238: bad argument to internal function",
+        );
+        return std::ptr::null_mut();
+    }
+    let n = n as usize;
+    let mut items: Vec<CeHandle> = Vec::new();
+    if items.try_reserve_exact(n).is_err() {
+        err_set("MemoryError", "");
+        return std::ptr::null_mut();
+    }
+    // Capacity is already reserved, so resize cannot reallocate (and cannot
+    // panic on the OOM path); every slot is a real None handle like CPython's
+    // PyList_New, which fills the array with NULL and lets the caller overwrite.
+    items.resize(n, py_none());
+    new_handle(CeKind::List, CePayload::List(items)) as PyObjPtr
 }
 
 #[no_mangle]
