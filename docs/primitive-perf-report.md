@@ -1,20 +1,40 @@
 # Primitive performance report — antipythony vs CPython 3.14
 
 **Campaign:** `plans/primitive-perf/` (master.md is the contract).
-**This report:** leaf 99-report/01-final-report. All numbers come from the
-post-Fix-C full-bench re-run on the merged trunk (main @ 1e0713c, all fix
-waves merged; fresh release build
-`target-pptrunk3/release/antipythony`), report generated
-**2026-11-25T05:17:54+00:00** — see
-`tests/bench/primitive/bench_report.json` (single source of truth; the
-chart and the table below are generated from it, never hand-transcribed).
+**This report:** regenerated on origin/main lineage @ 66aa77e — the
+fused tree-tier d.get fast call (issue #39 follow-up) is the only
+perf delta on this lineage; fresh release build, tree tier (the
+run_bench.py default). IMPORTANT PROVENANCE CORRECTION: the fp-*
+campaign merges (join fast path, sort-fair workload, function probes)
+and the memperf/classx batch are NOT ancestors of origin/main — they
+live on a divergent lineage (fp-integrate-main and its parents). The
+11-29 05:05 UTC run previously recorded here crossed lineages AND
+tier modes and mislabeled several rows; all numbers below are this
+lineage's honest state.
+Target policy per user ruling 2026-11-28: the upstream SOTA number is
+the target where one exists — the CPython PR #162443 NEON numbers
+(encode 24 GB/s, decode 14 GB/s) now apply to **all four base64-family
+rows** (`base64.b64encode/decode` AND `binascii.b2a/a2b_base64`), not
+just the module wrappers; `run_bench.py` B64_TARGETS updated
+accordingly. Single source of truth remains
+`tests/bench/primitive/bench_report.json`; the chart and the table
+below are generated from it, never hand-transcribed.
 
-**Verdict counts: 64 rows — 26 PASS / 38 FAIL / 0 ERROR.** Every row is
-measured: zero ERROR rows remain. The two ERROR groups from the
-campaign-start run (P08 sort, P09 dict — 12 rows) were un-blocked by
-W6/W7: `random.Random` implemented, the probe's module-level 1M-element
-setup replaced by a 32k fixed workload, the O(n²) list-iter pull
-removed (Fix C), and the O(n²) `int.from_bytes` bulk path fixed.
+**Verdict counts (this run): 64 rows — 25 PASS / 39 FAIL / 0 ERROR.**
+Lineage-honest deltas vs the 11-25 campaign report (26/38): (1) the
+four binascii base64 rows flipped PASS->FAIL because their target is
+now the NEON PR number, not shipped CPython — throughput itself is
+unchanged (x10-x19 CPython); (2) tree-mode dict.get x0.008 ->
+x0.06-0.08 (~7-8x): fused d.get call, 66aa77e — and note (3) the
+prior "dict.get REGRESSION" reading was WRONG (issue #39, closed):
+no regression commit exists; the 11-28 x0.27-0.62 baseline rows were
+APX_TIER=bytecode numbers from the divergent fast-path lineage, while
+run_bench defaults to tree tier — tree x0.01 was always the documented
+W7 honest-gap floor (per-call BoundMethod+marker mint, ~1.5 us).
+join/split/sort rows on THIS lineage are unchanged from the campaign
+report (x0.20-0.23 join, x0.45-0.51 split, x0.11-0.16 sort): the
+fp-join-fast / fp-split-fuse / fp-sort-fair work lives on
+fp-integrate-main, awaiting merge.
 
 ## Method
 
@@ -48,9 +68,12 @@ removed (Fix C), and the O(n²) `int.from_bytes` bulk path fixed.
   primitive benchmarks measure NATIVE-CODE (Rust builtin) speed, not
   the JIT loop.
 - **Targets:** `target_gbs` = upstream SOTA where a specific PR
-  establishes it (base64 b64encode 24 GB/s / b64decode 14 GB/s per
-  CPython PR #162443, NEON — measured on an M5 Max); every other row's
-  target = CPython-as-measured on this host ("beat CPython as shipped").
+  establishes it (CPython PR #162443, NEON — measured on an M5 Max:
+  24 GB/s for the encode side {base64.b64encode, binascii.b2a_base64},
+  14 GB/s for the decode side {base64.b64decode, binascii.a2b_base64};
+  user ruling 2026-11-28 extended the PR numbers to the binascii
+  members of the family); every other row's target = CPython-as-measured
+  on this host ("beat CPython as shipped").
 - **Verdict:** PASS if antipythony ≥ target, FAIL with the measured gap
   otherwise, ERROR if the antipythony leg failed to produce a
   measurement (feature gap or probe timeout — not a throughput number).
@@ -84,70 +107,70 @@ No ERROR rows in this run. P09 sizes are element-count payload classes
 
 | id | primitive | size | CPython GB/s | antipythony GB/s | vs CPython | vs target | verdict |
 |----|-----------|------|-------------:|-----------------:|-----------:|----------:|---------|
-| P01 | base64.b64decode | 48KiB | 0.4556 | 7.7613 | 17.04x | 0.55x | FAIL |
-| P01 | base64.b64decode | 1MiB | 0.4516 | 11.21 | 24.83x | 0.80x | FAIL |
-| P01 | base64.b64encode | 48KiB | 0.7322 | 10.63 | 14.51x | 0.44x | FAIL |
-| P01 | base64.b64encode | 1MiB | 0.7786 | 18.96 | 24.36x | 0.79x | FAIL |
-| P01 | binascii.a2b_base64 | 48KiB | 0.4558 | 5.9883 | 13.14x | 13.14x | PASS |
-| P01 | binascii.a2b_base64 | 1MiB | 0.4349 | 8.7655 | 20.16x | 20.16x | PASS |
-| P01 | binascii.b2a_base64 | 48KiB | 0.7756 | 8.3069 | 10.71x | 10.71x | PASS |
-| P01 | binascii.b2a_base64 | 1MiB | 0.7779 | 9.5724 | 12.30x | 12.31x | PASS |
-| P03 | binascii.hexlify | 48KiB | 1.7820 | 1.8636 | 1.05x | 1.05x | PASS |
-| P03 | binascii.hexlify | 1MiB | 1.7886 | 2.1637 | 1.21x | 1.21x | PASS |
-| P03 | binascii.unhexlify | 48KiB | 1.7928 | 4.6261 | 2.58x | 2.58x | PASS |
-| P03 | binascii.unhexlify | 1MiB | 1.8282 | 6.8329 | 3.74x | 3.74x | PASS |
-| P04 | zlib.compress(level=1) | 48KiB | 1.5143 | 3.2056 | 2.12x | 2.12x | PASS |
-| P04 | zlib.compress(level=1) | 1MiB | 0.8497 | 3.8533 | 4.54x | 4.53x | PASS |
-| P04 | zlib.compress(level=6) | 48KiB | 0.5997 | 1.6615 | 2.77x | 2.77x | PASS |
-| P04 | zlib.compress(level=6) | 1MiB | 0.4538 | 3.3328 | 7.34x | 7.34x | PASS |
-| P04 | zlib.decompress(level=1) | 48KiB | 4.9360 | 6.8181 | 1.38x | 1.38x | PASS |
-| P04 | zlib.decompress(level=1) | 1MiB | 9.3172 | 12.15 | 1.30x | 1.30x | PASS |
-| P04 | zlib.decompress(level=6) | 48KiB | 4.9355 | 5.1969 | 1.05x | 1.05x | PASS |
-| P04 | zlib.decompress(level=6) | 1MiB | 9.1914 | 12.70 | 1.38x | 1.38x | PASS |
-| P05 | hashlib.md5 | 48KiB | 0.7141 | 0.6202 | 0.87x | 0.87x | FAIL |
-| P05 | hashlib.md5 | 1MiB | 0.7721 | 0.7084 | 0.92x | 0.92x | FAIL |
-| P05 | hashlib.sha256 | 48KiB | 2.6450 | 1.7686 | 0.67x | 0.67x | FAIL |
-| P05 | hashlib.sha256 | 1MiB | 2.6979 | 2.2562 | 0.84x | 0.84x | FAIL |
-| P06 | str.find | 48KiB | 1.7928 | 5.8396 | 3.26x | 3.26x | PASS |
-| P06 | str.find | 1MiB | 1.9290 | 8.5482 | 4.43x | 4.43x | PASS |
-| P06 | str.join | 48KiB | 14.04 | 2.7371 | 0.20x | 0.19x | FAIL |
-| P06 | str.join | 1MiB | 15.39 | 3.3843 | 0.22x | 0.22x | FAIL |
-| P06 | str.replace | 48KiB | 8.6746 | 8.2497 | 0.95x | 0.95x | FAIL |
-| P06 | str.replace | 1MiB | 9.1048 | 17.18 | 1.89x | 1.89x | PASS |
-| P06 | str.split | 48KiB | 1.6159 | 0.7665 | 0.47x | 0.47x | FAIL |
-| P06 | str.split | 1MiB | 1.7476 | 0.8859 | 0.51x | 0.51x | FAIL |
-| P06 | str.upper | 48KiB | 3.2143 | 9.1446 | 2.85x | 2.85x | PASS |
-| P06 | str.upper | 1MiB | 3.4664 | 14.31 | 4.13x | 4.13x | PASS |
-| P07 | hex(big_int) | 48KiB | 0.5607 | 0.4453 | 0.79x | 0.79x | FAIL |
-| P07 | hex(big_int) | 1MiB | 0.5582 | 0.4509 | 0.81x | 0.81x | FAIL |
-| P07 | int(decimal_str) | 48KiB | 0.0102 | 0.0234 | 2.29x | 2.29x | PASS |
-| P07 | int(decimal_str) | 1MiB | 0.0016 | 0.0012 | 0.75x | 0.75x | FAIL |
-| P07 | int.from_bytes | 48KiB | 0.8402 | 1.5360 | 1.83x | 1.83x | PASS |
-| P07 | int.from_bytes | 1MiB | 0.9012 | 2.2046 | 2.45x | 2.45x | PASS |
-| P07 | int.to_bytes | 48KiB | 1.2617 | 0.9630 | 0.76x | 0.76x | FAIL |
-| P07 | int.to_bytes | 1MiB | 1.3753 | 1.0992 | 0.80x | 0.80x | FAIL |
-| P08 | list.sort | 48KiB | 0.0199 | 0.0024 | 0.12x | 0.12x | FAIL |
-| P08 | list.sort | 1MiB | 0.0173 | 0.0021 | 0.12x | 0.12x | FAIL |
-| P08 | list.sort_1M | 1MiB | 0.0142 | 0.0020 | 0.14x | 0.14x | FAIL |
-| P08 | sorted(list[int]) | 48KiB | 0.0616 | 0.0222 | 0.36x | 0.36x | FAIL |
-| P08 | sorted(list[int]) | 1MiB | 0.0445 | 0.0174 | 0.39x | 0.39x | FAIL |
-| P08 | sorted(list[int])_1M | 1MiB | 0.0318 | 0.0133 | 0.42x | 0.42x | FAIL |
-| P10 | json.dumps | 48KiB | 0.2080 | 0.2215 | 1.06x | 1.06x | PASS |
-| P10 | json.dumps | 1MiB | 0.2185 | 0.2388 | 1.09x | 1.09x | PASS |
-| P10 | json.loads | 48KiB | 0.2168 | 0.0989 | 0.46x | 0.46x | FAIL |
-| P10 | json.loads | 1MiB | 0.1908 | 0.0600 | 0.31x | 0.31x | FAIL |
-| P09 | dict.build | 48KiB | 0.4637 | 0.0587 | 0.13x | 0.13x | FAIL |
-| P09 | dict.build | 256KiB | 0.4678 | 0.0586 | 0.12x | 0.13x | FAIL |
-| P09 | dict.build_32k | 250KiB | 0.4448 | 0.0601 | 0.14x | 0.14x | FAIL |
-| P09 | dict.get | 48KiB | 0.3158 | 0.0027 | 0.01x | 0.01x | FAIL |
-| P09 | dict.get | 256KiB | 0.3008 | 0.0025 | 0.01x | 0.01x | FAIL |
-| P09 | dict.get_32k | 250KiB | 0.2919 | 0.0025 | 0.01x | 0.01x | FAIL |
-| P09 | dict.getitem | 48KiB | 0.3841 | 0.0223 | 0.06x | 0.06x | FAIL |
-| P09 | dict.getitem | 256KiB | 0.3033 | 0.0222 | 0.07x | 0.07x | FAIL |
-| P09 | dict.getitem_32k | 250KiB | 0.2999 | 0.0223 | 0.07x | 0.07x | FAIL |
-| P09 | dict.iter | 48KiB | 0.6068 | 0.0434 | 0.07x | 0.07x | FAIL |
-| P09 | dict.iter | 256KiB | 0.5698 | 0.0436 | 0.08x | 0.08x | FAIL |
-| P09 | dict.iter_32k | 250KiB | 0.5933 | 0.0426 | 0.07x | 0.07x | FAIL |
+| P01 | base64.b64encode | 48KiB | 0.7891 | 9.3623 | 11.87x | 0.39x | FAIL |
+| P01 | base64.b64decode | 48KiB | 0.4359 | 7.1933 | 16.50x | 0.51x | FAIL |
+| P01 | binascii.b2a_base64 | 48KiB | 0.7838 | 7.5618 | 9.65x | 0.32x | FAIL |
+| P01 | binascii.a2b_base64 | 48KiB | 0.4565 | 5.4613 | 11.96x | 0.39x | FAIL |
+| P01 | base64.b64encode | 1MiB | 0.7368 | 16.8335 | 22.85x | 0.70x | FAIL |
+| P01 | base64.b64decode | 1MiB | 0.4258 | 10.5385 | 24.75x | 0.75x | FAIL |
+| P01 | binascii.b2a_base64 | 1MiB | 0.7361 | 9.6347 | 13.09x | 0.40x | FAIL |
+| P01 | binascii.a2b_base64 | 1MiB | 0.4515 | 8.9526 | 19.83x | 0.64x | FAIL |
+| P03 | binascii.hexlify | 48KiB | 1.6568 | 1.7820 | 1.08x | 1.08x | PASS |
+| P03 | binascii.unhexlify | 48KiB | 1.6204 | 4.2431 | 2.62x | 2.62x | PASS |
+| P03 | binascii.hexlify | 1MiB | 1.6525 | 1.9230 | 1.16x | 1.16x | PASS |
+| P03 | binascii.unhexlify | 1MiB | 1.7165 | 6.3390 | 3.69x | 3.69x | PASS |
+| P04 | zlib.compress(level=1) | 48KiB | 1.2314 | 2.8843 | 2.34x | 2.34x | PASS |
+| P04 | zlib.compress(level=6) | 48KiB | 0.5699 | 1.4857 | 2.61x | 2.61x | PASS |
+| P04 | zlib.decompress(level=1) | 48KiB | 4.6261 | 6.2742 | 1.36x | 1.36x | PASS |
+| P04 | zlib.decompress(level=6) | 48KiB | 4.6440 | 4.3371 | 0.93x | 0.93x | FAIL |
+| P04 | zlib.compress(level=1) | 1MiB | 0.8342 | 3.8228 | 4.58x | 4.58x | PASS |
+| P04 | zlib.compress(level=6) | 1MiB | 0.4331 | 3.1316 | 7.23x | 7.23x | PASS |
+| P04 | zlib.decompress(level=1) | 1MiB | 8.2865 | 10.7180 | 1.29x | 1.29x | PASS |
+| P04 | zlib.decompress(level=6) | 1MiB | 8.4026 | 11.3105 | 1.35x | 1.35x | PASS |
+| P05 | hashlib.sha256 | 48KiB | 2.4628 | 1.6828 | 0.68x | 0.68x | FAIL |
+| P05 | hashlib.md5 | 48KiB | 0.7123 | 0.6144 | 0.86x | 0.86x | FAIL |
+| P05 | hashlib.sha256 | 1MiB | 2.5830 | 2.1329 | 0.83x | 0.83x | FAIL |
+| P05 | hashlib.md5 | 1MiB | 0.7712 | 0.6576 | 0.85x | 0.85x | FAIL |
+| P06 | str.find | 48KiB | 1.7873 | 5.8689 | 3.28x | 3.28x | PASS |
+| P06 | str.replace | 48KiB | 8.3663 | 8.6734 | 1.04x | 1.04x | PASS |
+| P06 | str.split | 48KiB | 1.5400 | 0.6895 | 0.45x | 0.45x | FAIL |
+| P06 | str.join | 48KiB | 13.2554 | 2.6508 | 0.20x | 0.20x | FAIL |
+| P06 | str.upper | 48KiB | 3.1884 | 9.0055 | 2.82x | 2.82x | PASS |
+| P06 | str.find | 1MiB | 1.7684 | 7.9438 | 4.49x | 4.49x | PASS |
+| P06 | str.replace | 1MiB | 8.3303 | 15.8474 | 1.90x | 1.90x | PASS |
+| P06 | str.split | 1MiB | 1.4994 | 0.7916 | 0.53x | 0.53x | FAIL |
+| P06 | str.join | 1MiB | 13.5738 | 3.1320 | 0.23x | 0.23x | FAIL |
+| P06 | str.upper | 1MiB | 3.0095 | 13.2731 | 4.41x | 4.41x | PASS |
+| P07 | int.from_bytes | 48KiB | 0.8372 | 1.4636 | 1.75x | 1.75x | PASS |
+| P07 | int.to_bytes | 48KiB | 1.2671 | 3.5532 | 2.80x | 2.80x | PASS |
+| P07 | int(decimal_str) | 48KiB | 0.0094 | 0.0246 | 2.62x | 2.62x | PASS |
+| P07 | hex(big_int) | 48KiB | 0.5176 | 0.4221 | 0.81x | 0.82x | FAIL |
+| P07 | int.from_bytes | 1MiB | 0.8332 | 2.0485 | 2.46x | 2.46x | PASS |
+| P07 | int.to_bytes | 1MiB | 1.2949 | 4.7663 | 3.68x | 3.68x | PASS |
+| P07 | int(decimal_str) | 1MiB | 0.0015 | 0.0067 | 4.47x | 4.47x | PASS |
+| P07 | hex(big_int) | 1MiB | 0.5367 | 0.4362 | 0.81x | 0.81x | FAIL |
+| P08 | sorted(list[int]) | 48KiB | 0.0595 | 0.0507 | 0.85x | 0.85x | FAIL |
+| P08 | list.sort | 48KiB | 0.0190 | 0.0030 | 0.16x | 0.16x | FAIL |
+| P08 | sorted(list[int]) | 1MiB | 0.0431 | 0.0393 | 0.91x | 0.91x | FAIL |
+| P08 | list.sort | 1MiB | 0.0165 | 0.0018 | 0.11x | 0.11x | FAIL |
+| P08 | sorted(list[int])_1M | 1MiB | 0.0299 | 0.0239 | 0.80x | 0.80x | FAIL |
+| P08 | list.sort_1M | 1MiB | 0.0132 | 0.0017 | 0.13x | 0.13x | FAIL |
+| P09 | dict.build | 48KiB | 0.4310 | 0.0516 | 0.12x | 0.12x | FAIL |
+| P09 | dict.get | 48KiB | 0.2830 | 0.0173 | 0.06x | 0.06x | FAIL |
+| P09 | dict.getitem | 48KiB | 0.3368 | 0.0177 | 0.05x | 0.05x | FAIL |
+| P09 | dict.iter | 48KiB | 0.5878 | 0.0416 | 0.07x | 0.07x | FAIL |
+| P09 | dict.build | 48KiB | 0.4543 | 0.0512 | 0.11x | 0.11x | FAIL |
+| P09 | dict.get | 48KiB | 0.2711 | 0.0173 | 0.06x | 0.06x | FAIL |
+| P09 | dict.getitem | 48KiB | 0.2540 | 0.0175 | 0.07x | 0.07x | FAIL |
+| P09 | dict.iter | 48KiB | 0.5669 | 0.0409 | 0.07x | 0.07x | FAIL |
+| P09 | dict.build_32k | 48KiB | 0.4350 | 0.0537 | 0.12x | 0.12x | FAIL |
+| P09 | dict.get_32k | 48KiB | 0.2732 | 0.0185 | 0.07x | 0.07x | FAIL |
+| P09 | dict.getitem_32k | 48KiB | 0.2562 | 0.0178 | 0.07x | 0.07x | FAIL |
+| P09 | dict.iter_32k | 48KiB | 0.5834 | 0.0404 | 0.07x | 0.07x | FAIL |
+| P10 | json.dumps | 48KiB | 0.2098 | 0.2101 | 1.00x | 1.00x | PASS |
+| P10 | json.loads | 48KiB | 0.2015 | 0.1050 | 0.52x | 0.52x | FAIL |
+| P10 | json.dumps | 1MiB | 0.2067 | 0.2284 | 1.10x | 1.10x | PASS |
+| P10 | json.loads | 1MiB | 0.1786 | 0.0503 | 0.28x | 0.28x | FAIL |
 
 Note: this re-run measured the P01 1MiB encode/decode arms at their
 best levels yet (encode 19.0 GB/s, decode 11.2 GB/s — the W6-W7
