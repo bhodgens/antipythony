@@ -296,8 +296,120 @@ fn bump_refcnt(h: CeHandle) {
 }
 
 /// DECREF: drop the emulation. NEVER frees (tracing GC owns memory).
+///
+/// Zero-crossing (DESIGN-PyDealloc.md §3.2, phase 1): handles registered
+/// through [`new_leased_handle`] run the dealloc path (tombstone +
+/// payload take + one-shot registered destructor) when their emulated
+/// count hits 0. All other handles keep the historical never-acts
+/// behavior — the lease is opt-in, so no landed band's transient
+/// handles change semantics.
 pub fn ce_xdecref(h: CeHandle) {
-    drop_refcnt(h)
+    if is_immortal(h) {
+        return;
+    }
+    drop_refcnt(h);
+    if is_leased(h) && refcnt(h) == 0 {
+        ce_dealloc(h);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lease table (DESIGN-PyDealloc.md phase 1): per-handle lifetime record
+// for OPT-IN refcount-tracked handles. Handles minted by `new_handle` /
+// `from_value` are NOT leased (the emulation stays inert for them); a
+// leased handle is one whose C-side ownership contract is real (the
+// capsule band first: the destructor fn pointer already exists there).
+// ---------------------------------------------------------------------------
+
+/// The registered tp_dealloc-equivalent: (payload Value snapshot) -> ()
+/// — dispatched on the interpreter thread through the same call discipline
+/// as the capsule destructor seam.
+pub type CeDtor = fn(usize);
+
+#[derive(Debug, Default)]
+pub struct HandleLife {
+    /// Tombstone: every accessor of a LEASED handle checks this; use of a
+    /// dead handle raises SystemError instead of silently reading None.
+    pub dead: bool,
+    /// C-21 discipline: the destructor chain ran exactly once.
+    pub fired: bool,
+    /// The registered destructor (0 = none). A plain fn pointer over the
+    /// payload's opaque fields, per the capsule-seam model.
+    pub dtor: Option<CeDtor>,
+    /// Opaque fields the destructor chain needs after the payload is
+    /// taken (the capsule's pointer/name/dtor-fn triple lands here).
+    pub dtor_ctx: usize,
+}
+
+fn life_table() -> &'static Mutex<std::collections::HashMap<usize, HandleLife>> {
+    static T: OnceLock<Mutex<std::collections::HashMap<usize, HandleLife>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Mint a LEASED handle: same shape as `new_handle`, but registered in the
+/// HandleLife table so DECREF-to-zero runs `ce_dealloc` (tombstone +
+/// destructor). This is the DESIGN-PyDealloc phase-1 entry point.
+pub fn new_leased_handle(kind: CeKind, payload: CePayload, dtor: Option<CeDtor>) -> CeHandle {
+    let h = new_handle(kind, payload);
+    let mut t = life_table().lock().unwrap_or_else(|p| p.into_inner());
+    t.insert(
+        h as usize,
+        HandleLife {
+            dead: false,
+            fired: false,
+            dtor,
+            dtor_ctx: h as usize,
+        },
+    );
+    h
+}
+
+fn is_immortal(h: CeHandle) -> bool {
+    refcnt(h) == isize::MAX
+}
+
+fn is_leased(h: CeHandle) -> bool {
+    life_table()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// Tombstone/destructor state read (the accessor check).
+pub fn handle_is_dead(h: CeHandle) -> bool {
+    life_table()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .map(|l| l.dead)
+        .unwrap_or(false)
+}
+
+/// The dealloc path (DESIGN-PyDealloc.md §3.2): tombstone FIRST
+/// (re-entrancy: a destructor may touch the handle — accessors then see
+/// dead), take the payload (drops the Gc<T> strong clones — the runtime
+/// edge hand-back), run the registered destructor ONCE. The Box is NEVER
+/// freed (tracing GC owns memory; §0 verdict).
+pub fn ce_dealloc(h: CeHandle) {
+    let life = {
+        let mut t = life_table().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(l) = t.get_mut(&(h as usize)) else {
+            return; // not leased: the emulation never acts (unchanged posture)
+        };
+        if l.fired {
+            return; // C-21: once only
+        }
+        l.dead = true;
+        l.fired = true;
+        (l.dtor, l.dtor_ctx)
+    };
+    // SAFETY: h is a live leased handle (its Box is never freed), so the
+    // payload take is valid; the RefCell borrow is short.
+    let _taken = unsafe { (*h).payload.borrow_mut().take() };
+    let (dtor, dtor_ctx) = life;
+    if let Some(dtor) = dtor {
+        dtor(dtor_ctx);
+    }
 }
 
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
