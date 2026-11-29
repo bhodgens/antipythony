@@ -4656,7 +4656,19 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             .insert(name.to_string(), v.clone());
         return v;
     }
-    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, name));
+    // Issue #38: interned BUILTIN types whose stored name carries a module
+    // path ('_hashlib.HASH') mint with the BARE last component as the
+    // object name — type(h).__name__/__qualname__ are the post-final-dot
+    // component (CPython: 'HASH'), while the class repr keeps the full
+    // path via repr_text ('<class '_hashlib.HASH'>').
+    let obj_name = name.rsplit('.').next().unwrap_or(name).to_string();
+    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, &obj_name));
+    if obj_name != name {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class '{name}'>"));
+        }
+    }
     // 02.08 gap re-verify (issue #19): the typing._GenericAlias interned
     // type reprs `<class 'typing._GenericAlias'>` (CPython: the class lives
     // in typing; the bare-name default would render <class '_GenericAlias'>).
