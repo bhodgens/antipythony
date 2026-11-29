@@ -1812,16 +1812,46 @@ pub fn is_tracked(v: &Value) -> bool {
 /// Weakref liveness for the ap-run weakref surface.
 /// hp-nursery: ledger-resident targets are alive (a fresh container holding
 /// a weakref must not report dead before its flush).
+///
+/// C1 (bughunt 2026-11-28, the audit's registry-count-vs-external-refs
+/// liveness rule): the registry holds ONE strong clone per tracked object,
+/// so a target whose Arc strong count is 1 is held by NOTHING but this
+/// bookkeeping — the mutator's last reference is already gone. In CPython
+/// the object's refcount hit zero right there: its weakrefs must answer
+/// dead IMMEDIATELY, not at the next sweep (the sweep only judges cycles;
+/// waiting for it left 47/50 false-alives in the address-reuse oracle).
+/// sc >= 2 means a real reference exists somewhere (stack/registry-plus-
+/// holder/cycle partner) -> alive, exactly as before; cycles keep their
+/// sc >= 2 from the intra-graph partners and correctly stay alive until
+/// the sweep judges them garbage (weakref dies at collect, standard
+/// semantics). Race note: reading the count after the registry lookup can
+/// only UNDERSTATES liveness momentarily during a concurrent clone (a
+/// ref mutator holds counts >= 2 while alive; a drop to 1 mid-read means
+/// the last external ref dropped) — no false-dead window for a live,
+/// Python-visible object.
 pub fn weakref_alive(target_addr: usize) -> bool {
     if target_addr == 0 {
         return false;
     }
-    pending_contains(target_addr)
-        || reg_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .registry
-            .contains_key(&target_addr)
+    if pending_contains(target_addr) {
+        // hp-nursery ledger-resident row: same external-refs rule as the
+        // registry below — the ledger row holds ONE strong clone; sc > 1
+        // means a real reference exists. A del'd target whose only holder
+        // is its ledger row answers dead immediately (C1: refcount-death
+        // must flip weakrefs without waiting for the registry flush).
+        return PENDING.with(|p| {
+            p.borrow()
+                .iter()
+                .find(|r| r.addr == target_addr)
+                .map(|r| strong_count_of(&r.value) > 1)
+                .unwrap_or(true)
+        });
+    }
+    let st = reg_state().lock().unwrap_or_else(|p| p.into_inner());
+    match st.registry.get(&target_addr) {
+        None => false,
+        Some(t) => strong_count_of(&t.value) > 1,
+    }
 }
 
 // C8 (memperf audit 2026-11-06): side index target-addr -> positions in
@@ -1954,6 +1984,19 @@ pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
         .and_then(|positions| positions.get(nth))
         .and_then(|&p| st.entries.get(p))
         .map(|e| e.dead)
+}
+
+/// C1 (bughunt 2026-11-28): the dead flag of the entry registered under
+/// `seq` (the seq ap-run stamped on the token at mint). `None` = the entry
+/// was already pruned (fired/drained) — for liveness purposes a pruned
+/// no-callback entry WAS dead, and CPython drops a no-callback dead ref
+/// immediately, so callers treat None as dead-unless-revivable-by-addr.
+/// This is the only sound signal once the target address is RECYCLED by a
+/// new object: address liveness alone would wrongly revive the dead ref
+/// (the C1c 48/50 false-alive oracle).
+pub fn weakref_seq_dead(seq: u64) -> Option<bool> {
+    let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+    st.entries.iter().find(|e| e.seq == seq).map(|e| e.dead)
 }
 
 /// Append a gc.callbacks observer.
