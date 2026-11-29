@@ -76,6 +76,25 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
             {
                 return Err(PyException::unhashable("bytearray"));
             }
+            // Plan 10 S2: memoryview hashes BY CONTENT when read-only
+            // (hash(mv) == hash(bytes) per CPython buffer semantics);
+            // writable views raise ValueError "cannot hash writable
+            // memoryview object" (CPython dialect).
+            if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" {
+                let writable = {
+                    let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    !matches!(ab.get_str("<readonly>"), Some(Value::Bool(true)))
+                };
+                if writable {
+                    return Err(crate::exc::PyException {
+                        class: "ValueError",
+                        message: "cannot hash writable memoryview object".to_string(),
+                    });
+                }
+                if let Some(d) = crate::dict::memoryview_bytes(o) {
+                    return Ok(hash_bytes(&d));
+                }
+            }
             if let Some(t) = crate::value::weakref_target_addr(o) {
                 return Ok(hash_i64(t as i64));
             }

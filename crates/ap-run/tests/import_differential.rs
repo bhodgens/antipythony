@@ -247,6 +247,41 @@ fn vendored_types_and_abc_import() {
 }
 
 #[test]
+fn except_as_module_scope_rebinding() {
+    common::interpreter_gate();
+    // S2 leaf (plan 05, issue #20 chain): a module-scope `except X as e` must
+    // bind the GLOBAL namespace — the implicit post-handler `del e` pops the
+    // module dict, and a LATER module-level `e = ...` rebinding must be
+    // visible. The pre-fix engine bound the handler name into the frame's
+    // locals map; the unbind left an EMPTY locals slot which then shadowed
+    // every later store_name (module assignments write globals) with
+    // UnboundLocalError forever. Root cause of the stdlib a3_oserror
+    // differential failure and the pydantic ImportError secondary surface.
+    let root = fixture_root("exceptas");
+    assert_differential_with_path(
+        r#"
+try:
+    raise ValueError(1)
+except ValueError as e:
+    print("caught", e)
+
+e = 42
+print("rebound:", e)
+
+try:
+    os_does_not_exist
+except NameError as err:
+    pass
+
+err = OSError(1, "Operation not permitted")
+print(str(err))
+print("DONE")
+"#,
+        &root,
+    );
+}
+
+#[test]
 fn script_dir_on_sys_path() {
     common::interpreter_gate();
     // A script imports a module sitting NEXT TO it (script_dir bootstrap).

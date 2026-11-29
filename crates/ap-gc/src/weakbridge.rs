@@ -60,6 +60,11 @@ type FrameValsFn = fn() -> Vec<Value>;
 type DelFn = fn(&Value);
 type CallbackFn = fn(&Value, &[Value]) -> Result<Value, String>;
 type WeakFiredFn = fn();
+/// Plan 10 S2 slice 2: the capsule destructor seam — ap-run answers
+/// "does this Value carry a capsule destructor" and "fire it". The
+/// collector probes it in has_del's Obj walk (Opaques included).
+type CapsuleHasDtorFn = fn(&Value) -> bool;
+type CapsuleFireFn = fn(&Value);
 
 #[derive(Default)]
 struct Bridge {
@@ -68,6 +73,8 @@ struct Bridge {
     call_del: Option<DelFn>,
     call_callback: Option<CallbackFn>,
     fire_weakrefs: Option<WeakFiredFn>,
+    capsule_has_dtor: Option<CapsuleHasDtorFn>,
+    capsule_fire: Option<CapsuleFireFn>,
 }
 
 thread_local! {
@@ -92,6 +99,17 @@ pub fn set_bridge(
     });
 }
 
+/// Plan 10 S2 slice 2: install the capsule-destructor seam (separate
+/// setter — additive; the five-slot set_bridge keeps its shape and its
+/// unit-test contract).
+pub fn set_capsule_bridge(has_dtor: CapsuleHasDtorFn, fire: CapsuleFireFn) {
+    BRIDGE.with(|b| {
+        let mut b = b.borrow_mut();
+        b.capsule_has_dtor = Some(has_dtor);
+        b.capsule_fire = Some(fire);
+    });
+}
+
 pub(crate) fn sys_modules_values() -> Option<Vec<Value>> {
     BRIDGE.with(|b| b.borrow().sys_modules).map(|f| f())
 }
@@ -104,6 +122,32 @@ pub(crate) fn call_del_finalizer(v: &Value) {
     if let Some(f) = BRIDGE.with(|b| b.borrow().call_del) {
         f(v);
     }
+}
+
+pub(crate) fn capsule_has_dtor(v: &Value) -> bool {
+    match BRIDGE.with(|b| b.borrow().capsule_has_dtor) {
+        Some(f) => f(v),
+        None => false,
+    }
+}
+
+pub(crate) fn capsule_fire_dtor(v: &Value) {
+    if let Some(f) = BRIDGE.with(|b| b.borrow().capsule_fire) {
+        f(v);
+    }
+}
+
+/// Test probe: the has_del seam answer (doc-hidden; the capsule_seam unit
+/// gate asserts the seam wiring without the interpreter).
+#[doc(hidden)]
+pub fn capsule_has_dtor_probe(v: &Value) -> bool {
+    capsule_has_dtor(v)
+}
+
+/// Test probe: fire the seam (doc-hidden).
+#[doc(hidden)]
+pub fn capsule_fire_probe(v: &Value) {
+    capsule_fire_dtor(v)
 }
 
 pub(crate) fn call_callback(cb: &Value, args: &[Value]) -> Result<Value, String> {

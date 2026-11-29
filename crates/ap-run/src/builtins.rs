@@ -87,6 +87,13 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             v,
             Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
         ) {
+            // Issue #9: str-SUBCLASS instances (pygments `class include(str)`)
+            // are str values in CPython — str(s) is the PAYLOAD, repr(s) is
+            // str.__repr__ of the payload (quoted), regardless of the class
+            // dict (no user __str__/__repr__ overrides here).
+            if let Some(s) = crate::classes::str_derived_payload(v) {
+                return Ok(s);
+            }
             if let Some((f, owner)) = crate::classes::special_lookup(&interp, v, "__str__") {
                 // The object-root default renders the default repr — skip it
                 // so Exception instances keep their args-text str().
@@ -292,14 +299,16 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
         }
         _ => None,
     };
+    // Parse ALL kwargs first: file= must NOT short-circuit sep/end parsing
+    // (issue #2: print(x, file=buf, end="") wrote the default end because the
+    // file arm returned before the end kwarg was parsed — print_exc/te.print
+    // emit exactly this shape and every '\n' doubled into a blank line).
+    let mut file_kw: Option<Value> = None;
     for (k, v) in kwargs {
         match k.as_str() {
             "sep" => sep = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
             "end" => end = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
-            "file" => {
-                // explicit file= wins over the redirect probe
-                return print_to_file(interp, v, args, &sep, &end);
-            }
+            "file" => file_kw = Some(v.clone()),
             "flush" => {}
             other => {
                 return Err(raise(
@@ -308,6 +317,10 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
                 ));
             }
         }
+    }
+    if let Some(v) = file_kw {
+        // explicit file= wins over the redirect probe
+        return print_to_file(interp, &v, args, &sep, &end);
     }
     let mut out = String::new();
     for (i, a) in args.iter().enumerate() {
@@ -414,6 +427,26 @@ pub fn builtin_len(args: &[Value]) -> BResult {
         // T2: user instances of builtin-derived classes (class T(list))
         // - len reads the backing slice_parts filled via
         // __ap_base_<base>__init__.
+        // Issue #9: str-SUBCLASS instances park their string under
+        // __ap_str__ — len(s) is the payload length (CPython: s IS a str).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            if let Some(Value::Str(sv)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_str__")))
+            {
+                return Ok(Value::Int(
+                    Int::from_i64(sv.as_str().chars().count() as i64),
+                ));
+            }
+            0usize.max(
+                o.slice_parts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len(),
+            )
+        }
         Value::Obj(o)
             if o.kind == ap_obj::ObjKind::UserInstance
                 && !o
@@ -537,6 +570,20 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                     }
                 }
             }
+            ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
+                // Plan 10 S2: len(view) = the window length; released views
+                // raise the CPython ValueError.
+                match crate::buffers::mv_state(v) {
+                    Ok(st) if st.released => {
+                        return Err(raise(
+                            "ValueError",
+                            "operation forbidden on released memoryview object",
+                        ))
+                    }
+                    Ok(st) => st.len.max(0) as usize,
+                    Err(f) => return Err(f),
+                }
+            }
             ap_obj::ObjKind::Opaque => {
                 // 02.08-lite native types (struct_time, uname_result) expose
                 // their field tuple under the <values> key.
@@ -628,6 +675,12 @@ pub fn builtin_len(args: &[Value]) -> BResult {
 /// repr(v) with the C-14 int-limit sweep (ops::repr handles it).
 pub fn builtin_repr(args: &[Value]) -> BResult {
     let v = one(args, "repr")?;
+    // Issue #9: str-SUBCLASS instances (pygments `class include(str)`) are
+    // str values in CPython — repr(s) is str.__repr__ of the PAYLOAD
+    // (quoted), not the default object form.
+    if let Some(s) = crate::classes::str_derived_payload(v) {
+        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(&s))));
+    }
     // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
     // (typing._GenericAlias interned Type) renders it — CPython reprs
     // `<class 'typing._GenericAlias'>`; the bare-name Type default would
@@ -1954,6 +2007,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
                 }
+                // Plan 10 S2 slice 3: weakref tokens report the interned
+                // "ref" Type (its __name__ reads ReferenceType — CPython
+                // type(weakref.ref(x))).
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
+                {
+                    return Ok(interned_type(interp, "ref"));
+                }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                 if let Value::Obj(o) = v {
@@ -2051,6 +2112,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // Issue #5: hash objects are _hashlib.HASH instances —
+                    // __name__ is the bare "HASH" (the qualified form is only
+                    // the repr: <class '_hashlib.HASH'>).
+                    n if n.ends_with("_HASH") => {
+                        let t = interned_type(interp, "_hashlib.HASH");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_hashlib.HASH'>".to_string());
+                            }
+                        }
+                        return Ok(t);
+                    }
                     "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
                     | "bytearray"
                     // ppfix-random: Random instances report "Random".
@@ -2068,6 +2142,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // Plan 10 S2 slice 3: weakref tokens report
+                    // ReferenceType (CPython: type(weakref.ref(x)) is
+                    // weakref.ReferenceType; __name__ == "ReferenceType").
+                    "_weakref_token" | "_weakref_proxy" => "ReferenceType".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -2093,6 +2171,23 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<itemgetter:") =>
                 {
                     "itemgetter".to_string()
+                }
+                // Issue #5: hashlib hasher bound markers report CPython's
+                // builtin_function_or_method (bound C method), not "method".
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BoundMethod
+                        && o.name.starts_with("<hashlib.") =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // Plan 10 S2 slice 3: weakref tokens report ReferenceType
+                // (the interned "ref" Type; CPython type(weakref.ref(x)).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
+                {
+                    "ReferenceType".to_string()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -3771,6 +3866,10 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
+            Value::Str(PyString::new(crate::frame::co_name_of(&fr.qualname))),
+        );
+        let _ = cattrs.set(
+            Value::Str(PyString::new("co_qualname")),
             Value::Str(PyString::new(fr.qualname.as_str())),
         );
         // T1 (inspect.signature on marker fns): minimal signature surface.
@@ -4420,6 +4519,12 @@ pub fn install_builtins(interp: &Interpreter) {
         // 02.04a fix pass: pathlib imports Sequence.register(memoryview)
         // (_collections_abc:1066) — the NAME must resolve as a type.
         "memoryview",
+        // Plan 10 S2 slice 2: type(c).__name__ / isinstance gates.
+        "PyCapsule",
+        // Plan 10 S2 slice 3: the weakref ref type (type(weakref.ref(x))
+        // identity; __name__ reads ReferenceType via the interned "ref"
+        // Type display override).
+        "ref",
         // 02.04a fix pass: typing.py (Protocol machinery) reads `complex`.
         "complex",
         // 02.03b-fix: pathlib/itertools read `slice` as a type (islice
@@ -4597,7 +4702,26 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             .insert(name.to_string(), v.clone());
         return v;
     }
-    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, name));
+    // Issue #38: interned BUILTIN types whose stored name carries a module
+    // path ('_hashlib.HASH') mint with the BARE last component as the
+    // object name — type(h).__name__/__qualname__ are the post-final-dot
+    // component (CPython: 'HASH'), while the class repr keeps the full
+    // path via repr_text ('<class '_hashlib.HASH'>').
+    // typing._GenericAlias stays DOTTED: io19 pins type(C[int]).__module__
+    // == "typing" off this object's name, and its repr override below
+    // already carries the full path (issue #19).
+    let obj_name = if name == "typing._GenericAlias" {
+        name.to_string()
+    } else {
+        name.rsplit('.').next().unwrap_or(name).to_string()
+    };
+    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, &obj_name));
+    if obj_name != name {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class '{name}'>"));
+        }
+    }
     // 02.08 gap re-verify (issue #19): the typing._GenericAlias interned
     // type reprs `<class 'typing._GenericAlias'>` (CPython: the class lives
     // in typing; the bare-name default would render <class '_GenericAlias'>).
@@ -4605,6 +4729,15 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         if let Value::Obj(to) = &t {
             *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some("<class 'typing._GenericAlias'>".to_string());
+        }
+    }
+    // Plan 10 S2 slice 3: the weakref ref type is the interned "ref"
+    // Type whose __name__ reads "ReferenceType" (CPython: the class
+    // object IS weakref.RefType with __name__ "ReferenceType").
+    if name == "ref" {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 'ReferenceType'>".to_string());
         }
     }
     interp
@@ -5538,8 +5671,23 @@ pub fn call_builtin(
                 }
                 _ => None,
             });
+            // Plan 10.04 (pydantic shim): ce fns see Python kwargs as a
+            // TRAILING dict positional (the bridge contract; C reads it via
+            // the kwd_dict helper). Only the ce route forwards — native
+            // module surfaces keep their kw handling downstream.
+            let mut forwarded: Vec<Value> = args.to_vec();
+            let call_args: &[Value] = if name.starts_with("__ap_ce__.") && !kwargs.is_empty() {
+                let d = PyDict::new();
+                for (k, v) in kwargs {
+                    let _ = d.set(Value::Str(PyString::new(k.clone())), v.clone());
+                }
+                forwarded.push(Value::Dict(d));
+                &forwarded
+            } else {
+                args
+            };
             if let Some(r) =
-                crate::builtins_modules::call_native_marker_impl(name, marker_obj, args)
+                crate::builtins_modules::call_native_marker_impl(name, marker_obj, call_args)
             {
                 return r;
             }
@@ -5759,13 +5907,51 @@ pub fn call_builtin(
                 None => Ok(bytearray_value(Vec::new())),
             }
         }
-        // 02.04a fix pass: memoryview(data) — inert bytes-backed stub; only
-        // .tobytes()-free surfaces the import gates touch.
-        "memoryview" => match args.first() {
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
-            Some(Value::Str(sv)) => Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec()))),
-            _ => Ok(Value::Bytes(Gc::new(Vec::new()))),
-        },
+        // 02.04a fix pass: memoryview — REPLACED by the Plan 10 S2 real
+        // surface (crates/ap-run/src/buffers.rs): the inert bytes-copy stub
+        // answered only .tobytes()-free import gates; the S2 band needs
+        // slice/release/cast/tolist/obj semantics byte-exact vs CPython.
+        "memoryview" => crate::buffers::memoryview_ctor(args),
+        // Plan 10 S2 slice 2: the capsule ctor — PyCapsule(pointer, name=None)
+        // (the pure-Python shim surface; pointer rides as an int).
+        "PyCapsule" => {
+            let ptr = match args.first() {
+                Some(v) => v
+                    .as_int()
+                    .and_then(|x| x.to_i64())
+                    .ok_or_else(|| {
+                        raise(
+                            "TypeError",
+                            format!(
+                                "PyCapsuleNew argument must be an int, not '{}'",
+                                v.type_name()
+                            ),
+                        )
+                    })?
+                    .max(0) as usize,
+                None => {
+                    return Err(raise(
+                        "TypeError",
+                        "PyCapsule() missing required argument 'pointer' (pos 1)",
+                    ))
+                }
+            };
+            let name = match args.get(1) {
+                None => None,
+                Some(Value::None) => None,
+                Some(Value::Str(n)) => Some(n.as_str().to_string()),
+                Some(other) => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "PyCapsule name must be a string, not '{}'",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            Ok(crate::capsules::make_capsule_obj(ptr, name, 0))
+        }
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {

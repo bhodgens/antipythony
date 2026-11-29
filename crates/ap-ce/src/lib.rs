@@ -20,8 +20,11 @@
 //!   `Flow::Raise`.
 
 pub mod api;
+pub mod capsule_ctx;
 pub mod exports;
 pub mod exports_alias;
+pub mod exports_buffer;
+pub mod exports_capsule;
 pub mod exports_containers;
 pub mod exports_errtb;
 pub mod exports_long_gc;
@@ -29,6 +32,7 @@ pub mod exports_method_mem;
 pub mod exports_objproto;
 pub mod exports_pydantic;
 pub mod exports_t5r4;
+pub mod exports_weakdict;
 pub mod ffi_types;
 pub mod payloads;
 pub mod runtime_ctx;
@@ -36,6 +40,7 @@ pub mod slots;
 pub mod state;
 pub mod value_conv;
 pub mod value_map;
+pub mod weakref_ctx;
 
 pub use api::{method_registry, module_registry};
 pub use state::slot_registry;

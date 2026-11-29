@@ -623,9 +623,30 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
 pub unsafe extern "C" fn PyErr_NewException(
     name: *const c_char,
     base: PyObjPtr,
-    _dict: PyObjPtr,
+    dict: PyObjPtr,
 ) -> PyObjPtr {
-    new_exception_impl(name, base, std::ptr::null())
+    let h = new_exception_impl(name, base, std::ptr::null());
+    // Plan 10.04: honor the class-dict param (CPython semantics — the
+    // pydantic shim's PydanticCustomError.type/.message methods ride it).
+    if !h.is_null() && !dict.is_null() {
+        if let Some(ap_obj::value::Value::Dict(d)) = crate::value_conv::to_value(dict as CeHandle) {
+            if let Some(ap_obj::value::Value::Obj(o)) = crate::value_conv::to_value(h as CeHandle) {
+                if o.kind == ap_obj::ObjKind::UserClass {
+                    if let Some(t) = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                    {
+                        for (k, v) in d.items() {
+                            let _ = t.dict.set(k, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h
 }
 
 /// PyErr_NewExceptionWithDoc(name, doc, base, dict): doc lands in the

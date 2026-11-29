@@ -569,7 +569,23 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
             match bytearray_data(o) {
                 Some(d) => **x == *d,
-                None => false,
+                // Plan 10 S2: memoryview == bytes compares buffer CONTENT
+                // (CPython buffer equality; read-only views only — writable
+                // views fall to the identity default like unhashable).
+                None => memoryview_bytes(o).map(|d| **x == *d).unwrap_or(false),
+            }
+        }
+        // Plan 10 S2: memoryview == memoryview (content; released -> False
+        // is unreachable from values_eq's total contract — identity default).
+        (Value::Obj(a), Value::Obj(b))
+            if a.kind == crate::object::ObjKind::Opaque
+                && a.name == "memoryview"
+                && b.kind == crate::object::ObjKind::Opaque
+                && b.name == "memoryview" =>
+        {
+            match (memoryview_bytes(a), memoryview_bytes(b)) {
+                (Some(x), Some(y)) => *x == *y,
+                _ => false,
             }
         }
         (Value::List(x), Value::List(y)) => {
@@ -615,6 +631,10 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
             match (str_payload(a), str_payload(b), a, b) {
                 (Some(p), _, Value::Str(i), _) => p == i.as_str(),
                 (_, Some(p), Value::Str(i), _) => p == i.as_str(),
+                // Issue #9: Obj-first order (dict stored a str-subclass key,
+                // query is the plain str) — compare the payload either way.
+                (Some(p), _, _, Value::Str(i)) => p == i.as_str(),
+                (_, Some(p), _, Value::Str(i)) => p == i.as_str(),
                 _ => false,
             }
         }
@@ -632,6 +652,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // Issue #9: str-SUBCLASS instances are str values — payload-payload
+            // eq (dict lookups by str-subclass keys, S('k') == S('k')).
+            {
+                let xs = str_payload_of_obj(x);
+                let ys = str_payload_of_obj(y);
+                if let (Some(a), Some(b)) = (xs, ys) {
+                    return a == b;
+                }
+            }
             // 02.08f (s026): union markers compare structurally by ARMS —
             // CPython: Union[int, str] == Union[int, str] is True (same
             // arms, order-sensitive), regardless of marker identity.
@@ -715,14 +744,16 @@ pub(crate) fn int_payload(v: &Value) -> Option<Int> {
 /// 02.08 (s024 StrEnum): the string payload of a str-derived member
 /// (parked under _value_; CPython: the member IS the string). None for
 /// plain objects.
+/// Issue #9: str-SUBCLASS instances (pygments `class include(str)`) park
+/// their string under __ap_str__ (the builtin-base ctor path) — the same
+/// payload rules apply: eq/hash/join key by the string.
 pub(crate) fn str_payload(v: &Value) -> Option<String> {
     match v {
         Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
-            match o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            match attrs
                 .get_str("_value_")
+                .or_else(|| attrs.get_str("__ap_str__"))
             {
                 Some(Value::Str(s)) => Some(s.as_str().to_string()),
                 _ => None,
@@ -732,11 +763,66 @@ pub(crate) fn str_payload(v: &Value) -> Option<String> {
     }
 }
 
+/// Issue #9: __ap_str__ payload of a UserInstance (str-subclass instances).
+/// Presence-gated: only the builtin-base str ctor parks this key.
+pub(crate) fn str_payload_of_obj(o: &crate::object::PyObject) -> Option<String> {
+    if o.kind != crate::object::ObjKind::UserInstance {
+        return None;
+    }
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_str__")
+    {
+        Some(Value::Str(s)) => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) fn bytearray_data(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>> {
     if o.kind == crate::object::ObjKind::Opaque && o.name == "bytearray" {
         let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
         match ab.get_str("<data>") {
             Some(Value::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Plan 10 S2: the memoryview Opaque object's window bytes (None for
+/// non-views, released views, or views without a buffer).
+pub(crate) fn memoryview_bytes(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>> {
+    if o.kind == crate::object::ObjKind::Opaque && o.name == "memoryview" {
+        let ab = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(ab.get_str("<released>"), Some(Value::Bool(true))) {
+            return None;
+        }
+        let start = ab
+            .get_str("<start>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(0);
+        let len = ab
+            .get_str("<len>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(0);
+        let isz = ab
+            .get_str("<itemsize>")
+            .and_then(|v| v.as_int())
+            .and_then(|v| v.to_i64())
+            .unwrap_or(1);
+        match ab.get_str("<buffer>") {
+            Some(Value::Bytes(b)) => {
+                let nbytes = (len * isz).max(0);
+                let s0 = start.clamp(0, b.len() as i64) as usize;
+                let e0 = (start + nbytes).clamp(0, b.len() as i64) as usize;
+                let win = b.as_ref()[s0..e0.max(s0)].to_vec();
+                Some(Gc::new(win))
+            }
             _ => None,
         }
     } else {

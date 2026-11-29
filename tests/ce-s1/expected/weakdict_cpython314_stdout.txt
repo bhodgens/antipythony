@@ -1,0 +1,19 @@
+TypeError: cannot create weak reference to 'int' object
+SystemError: Objects/weakrefobject.c:1015: bad argument to internal function
+W1 new rc_getref=1 same=1
+W2 False
+W3 nonref rc=-1 errset=1
+W4 True
+W5 0
+W6 False
+W7a True
+W7b stored rc=1 null=0
+W7c stored rc=0 null=1
+P1 1 True
+D1 setup wid_ok=1 watch_rc=0
+D2 0,1,2,4
+D3 unwatch before=4 quiet=1
+D4 badid rc=-1 errset=1
+D5 silent err=0 bad rc=-1 err=1
+A1 arena alloc=1 free=1 same=1
+DONE
