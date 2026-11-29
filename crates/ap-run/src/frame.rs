@@ -413,8 +413,21 @@ impl Frame {
                     // name classified local (co_varnames) and reads raise
                     // UnboundLocalError. The old locals.remove(name) let the
                     // read fall through to the module global (printed 1).
+                    // MODULE-scope exception (S2 leaf): the module frame has
+                    // no co_varnames classification — locals there are an
+                    // implementation artifact (except-as binds, comprehen-
+                    // sion seeds). An EMPTY slot at module scope must be
+                    // REMOVED, not retained: store_name writes module
+                    // assignments to globals, so a retained empty slot
+                    // shadowed every later rebinding of the name with
+                    // UnboundLocalError forever (repro: `except X as e: ...
+                    // then e = OSError(...)` at module level).
                     Loc::Slot(slot) => {
-                        *slot.borrow_mut() = None;
+                        if self.is_module && self.class_ns.is_none() {
+                            locals.remove(name);
+                        } else {
+                            *slot.borrow_mut() = None;
+                        }
                         return true;
                     }
                     Loc::CellSlot(cell) => {

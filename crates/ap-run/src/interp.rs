@@ -2366,7 +2366,21 @@ fn exec_try(
                     }
                     if let Some(name) = &h.name {
                         let exc_obj = exception_instance(&exc);
-                        frame.store_local(name, exc_obj);
+                        // CPython scope rule: at MODULE scope the except-as
+                        // name is a GLOBAL binding (the implicit post-handler
+                        // `del e` pops the module dict; a later module-level
+                        // `e = ...` rebinding must be visible). Binding it
+                        // into the frame's locals map left an EMPTY slot
+                        // after the handler's unbind, which then shadowed
+                        // every later store_name (module assignments write
+                        // globals; lookup saw the dead local slot first ->
+                        // UnboundLocalError). Function scopes keep the
+                        // locals binding (co_varnames semantics).
+                        if frame.is_module && frame.class_ns.is_none() {
+                            frame.store_global(name, exc_obj);
+                        } else {
+                            frame.store_local(name, exc_obj);
+                        }
                     }
                     let prev = interp
                         .current_exception
@@ -3508,13 +3522,7 @@ fn unpack_into(
                 // print `new`, not the stale local). store_local fabricated a
                 // module-frame local that later global lookups never read.
                 if let Expr::Name(n) = &**inner {
-                    store_name(
-                        interp,
-                        frame,
-                        n,
-                        Value::List(PyList::from_vec(mid)),
-                        reg,
-                    )?;
+                    store_name(interp, frame, n, Value::List(PyList::from_vec(mid)), reg)?;
                 }
             }
             for (i, t) in parts[sp + 1..].iter().enumerate() {
@@ -4406,13 +4414,14 @@ pub(crate) fn eval_expr(
             // its outcome (a value -> relay, exhaustion -> StopIteration,
             // another exception -> propagate) stand. Non-generator subs keep
             // the legacy behavior (the exception propagates to the caller).
-            let sub_throw = |interp: &Arc<Interpreter>, ev: ExceptionValue| -> Result<Option<Value>, Flow> {
-                if sub_is_gen {
-                    gen_throw(interp, sub_id, ev)
-                } else {
-                    Err(Flow::Raise(ev))
-                }
-            };
+            let sub_throw =
+                |interp: &Arc<Interpreter>, ev: ExceptionValue| -> Result<Option<Value>, Flow> {
+                    if sub_is_gen {
+                        gen_throw(interp, sub_id, ev)
+                    } else {
+                        Err(Flow::Raise(ev))
+                    }
+                };
             let result = loop {
                 let pulled = if sub_is_gen {
                     gen_pull(interp, sub_id)
@@ -4447,12 +4456,14 @@ pub(crate) fn eval_expr(
                                         }
                                         s2?
                                     }
-                                    None => break interp
-                                        .si_value
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .take()
-                                        .unwrap_or(Value::None),
+                                    None => {
+                                        break interp
+                                            .si_value
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .take()
+                                            .unwrap_or(Value::None)
+                                    }
                                 }
                             }
                             Err(other) => return Err(other),
@@ -10646,7 +10657,8 @@ fn bind_params(
                             Loc::Slot(s) => s.borrow().clone(),
                             Loc::CellSlot(c) => c.borrow().clone(),
                         });
-                    let cell: CellSlot = CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
+                    let cell: CellSlot =
+                        CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
                     free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
