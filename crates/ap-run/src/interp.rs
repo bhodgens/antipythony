@@ -8405,7 +8405,7 @@ fn call_value_inner_impl(
                         if o.name.ends_with("stderr__") {
                             eprint!("{s}");
                         } else {
-                            interp.write_out(&s);
+                            interp.write_out(&s)?;
                         }
                         return Ok(Value::Int(ap_obj::Int::from_i64(s.len() as i64)));
                     }

@@ -8670,8 +8670,51 @@ fn json_out_hint(v: &Value) -> usize {
     }
 }
 
+/// B2/F1 (bughunt 2026-11-28): decode one WTF-8 sequence at byte offset `i`
+/// into its code point. Lone surrogates live in the payload as the 3-byte
+/// ED A0 80..ED BF BF triplets (ap-obj::wtf8), which is NOT valid UTF-8 —
+/// `chars()` on those bytes is UB (the debug-build UB check aborted
+/// json.dumps(chr(0xd800)) with rc 134). The caller must have verified
+/// `wtf8::has_surrogates` (the no-surrogate fast path keeps `chars()`).
+/// Returns (code_point, byte_len).
+fn wtf8_decode_at(b: &[u8], i: usize) -> (u32, usize) {
+    let x = b[i];
+    if x < 0x80 {
+        return (x as u32, 1);
+    }
+    if x < 0xE0 {
+        return (
+            ((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F),
+            2,
+        );
+    }
+    if x < 0xF0 {
+        return (
+            ((x as u32 & 0x0F) << 12)
+                | ((b[i + 1] as u32 & 0x3F) << 6)
+                | (b[i + 2] as u32 & 0x3F),
+            3,
+        );
+    }
+    (
+        ((x as u32 & 0x07) << 18)
+            | ((b[i + 1] as u32 & 0x3F) << 12)
+            | ((b[i + 2] as u32 & 0x3F) << 6)
+            | (b[i + 3] as u32 & 0x3F),
+        4,
+    )
+}
+
 fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
+    // B2/F1: a payload containing WTF-8 surrogate triplets cannot be walked
+    // with chars() (UB). Route the whole string through the byte-cursor
+    // decoder; surrogate-free strings (the overwhelming case) keep the
+    // original chars()-based path unchanged.
+    if ap_obj::wtf8::has_surrogates(text) {
+        dump_string_wtf8(text, ensure_ascii, out);
+        return;
+    }
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -8732,22 +8775,118 @@ fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
                 i += 1;
             }
             _ => {
-                // non-ASCII: \\uXXXX (or surrogate pair for astral)
-                let ch = text[i..].chars().next().unwrap();
-                let cp = ch as u32;
+                // non-ASCII: \\uXXXX (or surrogate pair for astral).
+                // B2/F1: decode via the WTF-8 byte cursor — chars() on a
+                // surrogate-bearing payload is UB (the panic this fixes).
+                let (cp, w) = wtf8_decode_at(b, i);
                 if !ensure_ascii {
-                    // ensure_ascii off: raw UTF-8 (pre-ppfix shape)
-                    out.push(ch);
+                    // ensure_ascii off: raw (WTF-8 bytes verbatim — CPython
+                    // emits the raw encoded char, surrogates included).
+                    out.push_str(&text[i..i + w]);
                 } else if cp > 0xFFFF {
-                    let s = cp - 0x10000;
-                    let hi = 0xD800 + (s >> 10);
-                    let lo = 0xDC00 + (s & 0x3FF);
+                    let s2 = cp - 0x10000;
+                    let hi = 0xD800 + (s2 >> 10);
+                    let lo = 0xDC00 + (s2 & 0x3FF);
                     write_u16_escape(out, hi);
                     write_u16_escape(out, lo);
                 } else {
                     write_u16_escape(out, cp);
                 }
-                i += ch.len_utf8();
+                i += w;
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// B2/F1 (bughunt 2026-11-28): json string-escape walk for payloads that
+/// contain WTF-8 lone-surrogate triplets. Byte-cursor, code-point-correct:
+/// never forms a Rust char (the ED A0 80..ED BF BF sequences are not valid
+/// UTF-8 and `chars()` on them is UB). Valid-UTF-8 code points render
+/// byte-identically to `dump_string`; each lone surrogate D800..DFFF renders
+/// as the CPython-exact six-char escape \\udXXX (lowercase hex) under
+/// ensure_ascii, or its raw WTF-8 bytes verbatim when !ensure_ascii.
+fn dump_string_wtf8(text: &str, ensure_ascii: bool, out: &mut String) {
+    // NOTE: the caller (dump_string) already pushed the opening quote.
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Bulk-copy the leading ordinary-ASCII run (same shape as the
+        // non-surrogate path — cls 0 bytes never need escaping).
+        let span = esc_span_len(&text[i..], ensure_ascii);
+        if span > 0 {
+            out.push_str(&text[i..i + span]);
+            i += span;
+            continue;
+        }
+        let x = b[i];
+        // WTF-8 lone-surrogate triplet: ED A0 80 .. ED BF BF. Valid UTF-8
+        // never contains these bytes, so this arm is unambiguous.
+        if x == 0xED && i + 2 < b.len() && (0xA0..=0xBF).contains(&b[i + 1]) {
+            let cp = 0xD800 + (((b[i + 1] as u32 & 0x1F) << 6) | (b[i + 2] as u32 & 0x3F));
+            if ensure_ascii {
+                write_u16_escape(out, cp);
+            } else {
+                out.push_str(&text[i..i + 3]);
+            }
+            i += 3;
+            continue;
+        }
+        // Everything else is valid UTF-8: reuse the escape-table walk.
+        // (DUMP_CLASS never yields 0: ASCII specials get 1..10, non-ASCII
+        // bytes get 0xFF -> the `_` arm, which branches on ensure_ascii.)
+        let cls = DUMP_CLASS[x as usize];
+        match cls {
+            1 => {
+                out.push_str("\\\"");
+                i += 1;
+            }
+            2 => {
+                out.push_str("\\\\");
+                i += 1;
+            }
+            3 => {
+                out.push_str("\\b");
+                i += 1;
+            }
+            4 => {
+                out.push_str("\\f");
+                i += 1;
+            }
+            5 => {
+                out.push_str("\\n");
+                i += 1;
+            }
+            6 => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            7 => {
+                out.push_str("\\t");
+                i += 1;
+            }
+            10 => {
+                static HEXDIG: [u8; 16] = *b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEXDIG[(x >> 4) as usize] as char);
+                out.push(HEXDIG[(x & 0xF) as usize] as char);
+                i += 1;
+            }
+            _ => {
+                // non-ASCII: raw WTF-8 bytes verbatim when ensure_ascii is
+                // off (CPython emits the raw encoded char), else \\uXXXX /
+                // surrogate pair via the byte decoder.
+                let (cp, w) = wtf8_decode_at(b, i);
+                if !ensure_ascii {
+                    out.push_str(&text[i..i + w]);
+                } else if cp > 0xFFFF {
+                    let s2 = cp - 0x10000;
+                    write_u16_escape(out, 0xD800 + (s2 >> 10));
+                    write_u16_escape(out, 0xDC00 + (s2 & 0x3FF));
+                } else {
+                    write_u16_escape(out, cp);
+                }
+                i += w;
             }
         }
     }
@@ -20615,6 +20754,10 @@ pub fn call_builtin_values(
                     // center splits pads as left = total/2 + (total & width
                     // & 1) — extra pad on the RIGHT except when total and
                     // width are BOTH odd (unicode_pad in unicodeobject.c).
+                    // MERGE NOTE: fix-bh-B2F1-C1 proposed plain total/2 here;
+                    // probed against CPython 3.14.7 ('ab'.center(5) = '  ab '
+                    // needs left=2; 'a'.center(4) = ' a  ' needs left=1) and
+                    // the (total & width & 1) term is what matches — kept.
                     let left = total / 2 + (total & width & 1);
                     let right = total - left;
                     // bughunt A2: reserve with try_reserve so an unallocatable
@@ -21574,6 +21717,7 @@ pub fn call_builtin_values(
                     } else {
                         let total = width - len;
                         let left = total / 2 + (total & width & 1); // CPython unicode_pad parity
+
                         // bughunt A2: try_reserve — same as pystr arms.
                         let mut out = Vec::new();
                         if out.try_reserve(width).is_err() {
