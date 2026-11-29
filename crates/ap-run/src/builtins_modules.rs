@@ -59,6 +59,18 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
     }
 }
 
+/// bughunt A2: clamp a user-supplied pad width to
+/// usize the way CPython clamps to non-negative. The MemoryError itself is
+/// raised at the allocation site (try_reserve), matching CPython's
+/// malloc-failure -> MemoryError behavior instead of a hard abort.
+pub(crate) fn just_width_to_usize(width: i64) -> usize {
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
+}
+
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
     match v {
         Value::Int(i) => i.to_i64().ok_or_else(|| {
@@ -8653,8 +8665,51 @@ fn json_out_hint(v: &Value) -> usize {
     }
 }
 
+/// B2/F1 (bughunt 2026-11-28): decode one WTF-8 sequence at byte offset `i`
+/// into its code point. Lone surrogates live in the payload as the 3-byte
+/// ED A0 80..ED BF BF triplets (ap-obj::wtf8), which is NOT valid UTF-8 —
+/// `chars()` on those bytes is UB (the debug-build UB check aborted
+/// json.dumps(chr(0xd800)) with rc 134). The caller must have verified
+/// `wtf8::has_surrogates` (the no-surrogate fast path keeps `chars()`).
+/// Returns (code_point, byte_len).
+fn wtf8_decode_at(b: &[u8], i: usize) -> (u32, usize) {
+    let x = b[i];
+    if x < 0x80 {
+        return (x as u32, 1);
+    }
+    if x < 0xE0 {
+        return (
+            ((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F),
+            2,
+        );
+    }
+    if x < 0xF0 {
+        return (
+            ((x as u32 & 0x0F) << 12)
+                | ((b[i + 1] as u32 & 0x3F) << 6)
+                | (b[i + 2] as u32 & 0x3F),
+            3,
+        );
+    }
+    (
+        ((x as u32 & 0x07) << 18)
+            | ((b[i + 1] as u32 & 0x3F) << 12)
+            | ((b[i + 2] as u32 & 0x3F) << 6)
+            | (b[i + 3] as u32 & 0x3F),
+        4,
+    )
+}
+
 fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
+    // B2/F1: a payload containing WTF-8 surrogate triplets cannot be walked
+    // with chars() (UB). Route the whole string through the byte-cursor
+    // decoder; surrogate-free strings (the overwhelming case) keep the
+    // original chars()-based path unchanged.
+    if ap_obj::wtf8::has_surrogates(text) {
+        dump_string_wtf8(text, ensure_ascii, out);
+        return;
+    }
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -8715,22 +8770,118 @@ fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
                 i += 1;
             }
             _ => {
-                // non-ASCII: \\uXXXX (or surrogate pair for astral)
-                let ch = text[i..].chars().next().unwrap();
-                let cp = ch as u32;
+                // non-ASCII: \\uXXXX (or surrogate pair for astral).
+                // B2/F1: decode via the WTF-8 byte cursor — chars() on a
+                // surrogate-bearing payload is UB (the panic this fixes).
+                let (cp, w) = wtf8_decode_at(b, i);
                 if !ensure_ascii {
-                    // ensure_ascii off: raw UTF-8 (pre-ppfix shape)
-                    out.push(ch);
+                    // ensure_ascii off: raw (WTF-8 bytes verbatim — CPython
+                    // emits the raw encoded char, surrogates included).
+                    out.push_str(&text[i..i + w]);
                 } else if cp > 0xFFFF {
-                    let s = cp - 0x10000;
-                    let hi = 0xD800 + (s >> 10);
-                    let lo = 0xDC00 + (s & 0x3FF);
+                    let s2 = cp - 0x10000;
+                    let hi = 0xD800 + (s2 >> 10);
+                    let lo = 0xDC00 + (s2 & 0x3FF);
                     write_u16_escape(out, hi);
                     write_u16_escape(out, lo);
                 } else {
                     write_u16_escape(out, cp);
                 }
-                i += ch.len_utf8();
+                i += w;
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// B2/F1 (bughunt 2026-11-28): json string-escape walk for payloads that
+/// contain WTF-8 lone-surrogate triplets. Byte-cursor, code-point-correct:
+/// never forms a Rust char (the ED A0 80..ED BF BF sequences are not valid
+/// UTF-8 and `chars()` on them is UB). Valid-UTF-8 code points render
+/// byte-identically to `dump_string`; each lone surrogate D800..DFFF renders
+/// as the CPython-exact six-char escape \\udXXX (lowercase hex) under
+/// ensure_ascii, or its raw WTF-8 bytes verbatim when !ensure_ascii.
+fn dump_string_wtf8(text: &str, ensure_ascii: bool, out: &mut String) {
+    // NOTE: the caller (dump_string) already pushed the opening quote.
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Bulk-copy the leading ordinary-ASCII run (same shape as the
+        // non-surrogate path — cls 0 bytes never need escaping).
+        let span = esc_span_len(&text[i..], ensure_ascii);
+        if span > 0 {
+            out.push_str(&text[i..i + span]);
+            i += span;
+            continue;
+        }
+        let x = b[i];
+        // WTF-8 lone-surrogate triplet: ED A0 80 .. ED BF BF. Valid UTF-8
+        // never contains these bytes, so this arm is unambiguous.
+        if x == 0xED && i + 2 < b.len() && (0xA0..=0xBF).contains(&b[i + 1]) {
+            let cp = 0xD800 + (((b[i + 1] as u32 & 0x1F) << 6) | (b[i + 2] as u32 & 0x3F));
+            if ensure_ascii {
+                write_u16_escape(out, cp);
+            } else {
+                out.push_str(&text[i..i + 3]);
+            }
+            i += 3;
+            continue;
+        }
+        // Everything else is valid UTF-8: reuse the escape-table walk.
+        // (DUMP_CLASS never yields 0: ASCII specials get 1..10, non-ASCII
+        // bytes get 0xFF -> the `_` arm, which branches on ensure_ascii.)
+        let cls = DUMP_CLASS[x as usize];
+        match cls {
+            1 => {
+                out.push_str("\\\"");
+                i += 1;
+            }
+            2 => {
+                out.push_str("\\\\");
+                i += 1;
+            }
+            3 => {
+                out.push_str("\\b");
+                i += 1;
+            }
+            4 => {
+                out.push_str("\\f");
+                i += 1;
+            }
+            5 => {
+                out.push_str("\\n");
+                i += 1;
+            }
+            6 => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            7 => {
+                out.push_str("\\t");
+                i += 1;
+            }
+            10 => {
+                static HEXDIG: [u8; 16] = *b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEXDIG[(x >> 4) as usize] as char);
+                out.push(HEXDIG[(x & 0xF) as usize] as char);
+                i += 1;
+            }
+            _ => {
+                // non-ASCII: raw WTF-8 bytes verbatim when ensure_ascii is
+                // off (CPython emits the raw encoded char), else \\uXXXX /
+                // surrogate pair via the byte decoder.
+                let (cp, w) = wtf8_decode_at(b, i);
+                if !ensure_ascii {
+                    out.push_str(&text[i..i + w]);
+                } else if cp > 0xFFFF {
+                    let s2 = cp - 0x10000;
+                    write_u16_escape(out, 0xD800 + (s2 >> 10));
+                    write_u16_escape(out, 0xDC00 + (s2 & 0x3FF));
+                } else {
+                    write_u16_escape(out, cp);
+                }
+                i += w;
             }
         }
     }
@@ -20577,7 +20728,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "center") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20593,9 +20745,23 @@ pub fn call_builtin_values(
                         return Ok(s(src.to_string()));
                     }
                     let total = width - len;
-                    let left = total / 2;
+                    // bughunt A2 side-fix (CPython byte-exactness): CPython's
+                    // center() puts the EXTRA pad char on the LEFT
+                    // (lenin = marg = total/2; marg += total % 2 →
+                    // left = ceil(total/2)). total/2 puts it on the right:
+                    // "ab".center(5) must be '  ab ' not ' ab  '.
+                    let left = total / 2; // CPython 3.14.7: extra pad on the RIGHT (probed)
                     let right = total - left;
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * total);
+                    // bughunt A2: reserve with try_reserve so an unallocatable
+                    // padded length raises MemoryError (CPython behavior)
+                    // instead of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * total)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.extend(std::iter::repeat_n(fill, left));
                     out.push_str(src);
                     out.extend(std::iter::repeat_n(fill, right));
@@ -20612,7 +20778,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "zfill") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     // D9 (memperf audit 2026-11-06): cached len + borrowed
                     // str slices (was: Vec<char> copy of the receiver plus
                     // sign/rest Vec copies plus collect-to-String rebuilds).
@@ -20627,7 +20794,12 @@ pub fn call_builtin_values(
                     };
                     // sign.chars().count() + rest.chars().count() == x.len().
                     let pad = width - x.len();
-                    let mut out = String::with_capacity(src.len() + pad);
+                    // bughunt A2: try_reserve — same abort-vs-MemoryError
+                    // shape as ljust/rjust/center above.
+                    let mut out = String::new();
+                    if out.try_reserve(src.len() + pad).is_err() {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.push_str(sign);
                     for _ in 0..pad {
                         out.push('0');
@@ -20646,7 +20818,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "ljust") | ("pystr", "rjust") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20659,7 +20832,16 @@ pub fn call_builtin_values(
                     let len = x.len();
                     let pad = width.saturating_sub(len);
                     let src = x.as_str();
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * pad);
+                    // bughunt A2: try_reserve so an unallocatable padded
+                    // length raises MemoryError (CPython behavior) instead
+                    // of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * pad)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     if fname != "ljust" {
                         out.extend(std::iter::repeat_n(fill, pad));
                     }
@@ -21500,7 +21682,8 @@ pub fn call_builtin_values(
             }
             ("pybytes", "center") | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Bytes(f)) if !f.is_empty() => f[0],
                         _ => b' ',
@@ -21509,19 +21692,28 @@ pub fn call_builtin_values(
                     let out: Vec<u8> = if width <= len {
                         b.to_vec()
                     } else if fname == "zfill" {
-                        let mut out = Vec::with_capacity(width);
                         let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
                             Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
                             _ => (Vec::new(), b.to_vec()),
                         };
+                        // bughunt A2: try_reserve — unallocatable padded
+                        // length raises MemoryError (CPython) not abort.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend_from_slice(&sign);
                         out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
                         out.extend_from_slice(&body);
                         out
                     } else {
                         let total = width - len;
-                        let left = total / 2;
-                        let mut out = Vec::with_capacity(width);
+                        let left = total / 2; // CPython 3.14.7: extra pad on the RIGHT (probed)
+                        // bughunt A2: try_reserve — same as pystr arms.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend(std::iter::repeat_n(fill, left));
                         out.extend_from_slice(b);
                         out.extend(std::iter::repeat_n(fill, total - left));

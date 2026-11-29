@@ -353,11 +353,36 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
             return Ok(Value::None);
         }
         if let Value::Str(x) = &handle {
-            interp.write_out(x.as_str());
+            interp.write_out(x.as_str())?;
         }
         return Ok(Value::None);
     }
-    interp.write_out(&out);
+    // B2/F1: console print writes PER-ARGUMENT (same granularity as
+    // CPython's TextIOWrapper calls — see print_to_file) so the
+    // UnicodeEncodeError position counts within the offending argument.
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            interp.write_out(&sep)?;
+        }
+        let is_container = matches!(
+            a,
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::Frozen(_)
+        );
+        let interp_rc = crate::builtins_modules::current_interp();
+        let s = if is_container {
+            match interp_rc.as_ref() {
+                Some(ic) => match crate::interp::repr_with_classes_public(ic, a) {
+                    Ok(Value::Str(s)) => s.as_str().to_string(),
+                    _ => py_str_of(a).map_err(Flow::from_py)?,
+                },
+                None => py_str_of(a).map_err(Flow::from_py)?,
+            }
+        } else {
+            py_str_of(a).map_err(Flow::from_py)?
+        };
+        interp.write_out(&s)?;
+    }
+    interp.write_out(&end)?;
     Ok(Value::None)
 }
 
@@ -376,7 +401,19 @@ fn print_to_file(interp: &Interpreter, v: &Value, args: &[Value], sep: &str, end
     }
     out.push_str(end);
     if is_stdout {
-        interp.write_out(&out);
+        // B2/F1: CPython's print() writes PER-ARGUMENT through the stdout
+        // TextIOWrapper (probed: print("mid", chr(0xd800)) makes write()
+        // calls 'mid', ' ', '\ud800', ...) — so the UnicodeEncodeError
+        // position counts within the offending ARGUMENT, not the joined
+        // line. Match that write granularity for console stdout.
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                interp.write_out(sep)?;
+            }
+            let t = py_str_of(a).map_err(Flow::from_py)?;
+            interp.write_out(&t)?;
+        }
+        interp.write_out(end)?;
         return Ok(Value::None);
     }
     // Namespace stderr (sys.stderr): write to the process stderr, matching
@@ -4123,7 +4160,7 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
             let r = (|| {
                 if let Some(p) = args.first() {
                     let text = py_str_of(p).unwrap_or_default();
-                    interp.write_out(&text);
+                    interp.write_out(&text)?;
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 let mut line = String::new();
@@ -5948,7 +5985,7 @@ pub fn call_builtin(
         "input" => {
             if let Some(p) = args.first() {
                 let text = py_str_of(p).unwrap_or_default();
-                interp.write_out(&text);
+                interp.write_out(&text)?;
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             let mut line = String::new();

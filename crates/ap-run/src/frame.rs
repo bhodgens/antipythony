@@ -874,8 +874,68 @@ impl Interpreter {
         }
     }
 
-    pub fn write_out(&self, s: &str) {
+    pub fn write_out(&self, s: &str) -> Result<(), crate::Flow> {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
+        // B2/F1 (bughunt 2026-11-28): a payload carrying WTF-8 surrogate
+        // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
+        // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
+        // with the position counted in code points across the written
+        // string (probed vs 3.14.7: earlier buffered output stays flushed;
+        // the failing write emits nothing). Mirror that here: flush the
+        // buffered prefix first, then surface the exception instead of
+        // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
+        // UTF-8; release would mojibake).
+        if ap_obj::wtf8::has_surrogates(s) {
+            {
+                let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
+                if !buf.is_empty() {
+                    // Flush via the byte-stream write (std, no raw fd write
+                    // here — the G6 raw-fd write below stays the single one.
+                    // fd-1 byte order is preserved either way.
+                    use std::io::Write as _;
+                    let ok = std::io::stdout().write_all(&buf).is_ok();
+                    let _ = std::io::stdout().flush();
+                    if ok {
+                        if self.stdout_capture {
+                            self.stdout_flushed_prefix
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .extend_from_slice(&buf[..]);
+                        }
+                        buf.clear();
+                    }
+                }
+            }
+            let cps = ap_obj::wtf8::code_points(s);
+            // B2/F1: CPython reports the WHOLE consecutive bad run in the
+            // strict message (probed: two surrogates -> "position 0-1").
+            if let Some((start, _)) = cps
+                .iter()
+                .enumerate()
+                .find(|(_, &c)| ap_obj::wtf8::is_surrogate(c))
+            {
+                let mut end = start + 1;
+                while end < cps.len() && ap_obj::wtf8::is_surrogate(cps[end]) {
+                    end += 1;
+                }
+                let msg = if end == start + 1 {
+                    format!(
+                        "'utf-8' codec can't encode character '\\u{:04x}' in position {start}: surrogates not allowed",
+                        cps[start]
+                    )
+                } else {
+                    format!(
+                        "'utf-8' codec can't encode characters in position {start}-{}: surrogates not allowed",
+                        end - 1
+                    )
+                };
+                return Err(crate::Flow::Raise(
+                    crate::exc_hier::ExceptionValue::msg("UnicodeEncodeError", msg),
+                ));
+            }
+            // Unreachable: has_surrogates true implies a surrogate exists.
+            return Ok(());
+        }
         let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
         buf.extend_from_slice(s.as_bytes());
         // G6 (oom-bughunt-2026-11-06 static audit): the buffer used to grow
@@ -906,6 +966,7 @@ impl Interpreter {
             // A short/failed write keeps the bytes buffered; the end-of-run
             // flush still writes them (correctness over peak RSS).
         }
+        Ok(())
     }
 
     /// Function entry lookup (module table or nested table by id offset).
