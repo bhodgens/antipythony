@@ -6519,6 +6519,8 @@ fn call_value_inner_impl(
                                         // Plan 10 S2: memoryview reports the
                                         // builtin type name.
                                         | "memoryview"
+                                        // Plan 10 S2 slice 2: PyCapsule ditto.
+                                        | "PyCapsule"
                                         // ppfix-random: Random instances
                                         // report "Random" (the class value
                                         // is the dotted marker).
@@ -9275,6 +9277,9 @@ fn call_value_inner_impl(
                                                                 // reports the builtin
                                                                 // type name.
                                                                 | "memoryview"
+                                                                // Plan 10 S2 slice 2:
+                                                                // PyCapsule ditto.
+                                                                | "PyCapsule"
                                                                 // ppfix-random: Random
                                                                 // instances report
                                                                 // "Random" (the class
@@ -13249,6 +13254,12 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
     // backing list — `while self._exit_callbacks:` (contextlib) mutates the
     // deque in the loop condition. Value::is_truthy has no per-object state.
     if let Value::Obj(o) = v {
+        // Plan 10 S2 slice 2: capsule truthiness is ALWAYS True (CPython
+        // PyCapsule tp_bool: nonzero whenever the pointer field is
+        // non-NULL, which New enforces; probed bool(capsule) == True).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
+            return Ok(Some(true));
+        }
         // Plan 10 S2: memoryview truthiness = window length != 0
         // (CPython sized-container semantics).
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
@@ -13785,6 +13796,11 @@ fn class_protocol_builtin(
                 _ => 0,
             };
             Some(Ok(Value::Bool(n != 0)))
+        }
+        // Plan 10 S2 slice 2: bool(capsule) is ALWAYS True (the builtin
+        // bool() route; probed CPython 3.14.7).
+        "bool" if matches!(subject, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule") => {
+            Some(Ok(Value::Bool(true)))
         }
         "bool" if is_user_instance => Some(match user_truthiness(interp, subject.unwrap()) {
             Ok(Some(b)) => Ok(Value::Bool(b)),
@@ -15940,6 +15956,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // Plan 10 S2: memoryview instances report
                             // memoryview (the interned builtin type name).
                             | "memoryview"
+                            // Plan 10 S2 slice 2: PyCapsule ditto.
+                            | "PyCapsule"
                             // ppfix-random: Random instances report "Random".
                             | "random.Random"
                             // s016: dict views report dict_keys/values/items —

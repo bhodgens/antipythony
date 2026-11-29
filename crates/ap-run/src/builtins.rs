@@ -4469,6 +4469,8 @@ pub fn install_builtins(interp: &Interpreter) {
         // 02.04a fix pass: pathlib imports Sequence.register(memoryview)
         // (_collections_abc:1066) — the NAME must resolve as a type.
         "memoryview",
+        // Plan 10 S2 slice 2: type(c).__name__ / isinstance gates.
+        "PyCapsule",
         // 02.04a fix pass: typing.py (Protocol machinery) reads `complex`.
         "complex",
         // 02.03b-fix: pathlib/itertools read `slice` as a type (islice
@@ -5817,6 +5819,46 @@ pub fn call_builtin(
         // answered only .tobytes()-free import gates; the S2 band needs
         // slice/release/cast/tolist/obj semantics byte-exact vs CPython.
         "memoryview" => crate::buffers::memoryview_ctor(args),
+        // Plan 10 S2 slice 2: the capsule ctor — PyCapsule(pointer, name=None)
+        // (the pure-Python shim surface; pointer rides as an int).
+        "PyCapsule" => {
+            let ptr = match args.first() {
+                Some(v) => v
+                    .as_int()
+                    .and_then(|x| x.to_i64())
+                    .ok_or_else(|| {
+                        raise(
+                            "TypeError",
+                            format!(
+                                "PyCapsuleNew argument must be an int, not '{}'",
+                                v.type_name()
+                            ),
+                        )
+                    })?
+                    .max(0) as usize,
+                None => {
+                    return Err(raise(
+                        "TypeError",
+                        "PyCapsule() missing required argument 'pointer' (pos 1)",
+                    ))
+                }
+            };
+            let name = match args.get(1) {
+                None => None,
+                Some(Value::None) => None,
+                Some(Value::Str(n)) => Some(n.as_str().to_string()),
+                Some(other) => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "PyCapsule name must be a string, not '{}'",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            };
+            Ok(crate::capsules::make_capsule_obj(ptr, name, 0))
+        }
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {

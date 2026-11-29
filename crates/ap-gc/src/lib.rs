@@ -61,5 +61,8 @@ pub use rootscan::{
     WalkedFrame, FP_CHAIN_MAX_DEPTH,
 };
 
+pub use weakbridge::capsule_fire_probe;
+pub use weakbridge::capsule_has_dtor_probe;
 /// The bridge module path (ap-run installs via weakbridge::set_bridge).
 pub use weakbridge::set_bridge;
+pub use weakbridge::set_capsule_bridge;

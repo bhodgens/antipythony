@@ -1021,9 +1021,27 @@ fn mark_reachable_scoped(
     // referenced iff sc - 1 (registry) > internal (graph edges): something
     // outside the tracked graph (root dict, live frame, native stack
     // temporary) holds a reference. Scoped mode: iterate SCOPE addrs only.
+    // Plan 10 S2 slice 2: capsule objects NEVER seed as
+    // externally-referenced. The ce ownership model leaks one Arc per
+    // C-side handle (never freed), so a capsule's strong count includes
+    // that immortal ref forever — the subtract-refs invariant cannot see
+    // the Python-side del. Capsules cannot participate in cycles (their
+    // attrs reference only the name string + raw ints) and nothing is
+    // kept alive THROUGH a capsule, so skipping the seed is sound: the
+    // capsule is judged garbage exactly when no root-reachable object
+    // points at it (CPython semantics).
+    let is_capsule = |v: &Value| {
+        matches!(
+            v,
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
+        )
+    };
     match scope {
         None => {
             for (addr, t) in registry.iter() {
+                if is_capsule(&t.value) {
+                    continue;
+                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
                 if sc > internal + 1 {
@@ -1036,6 +1054,9 @@ fn mark_reachable_scoped(
                 let Some(t) = registry.get(addr) else {
                     continue;
                 };
+                if is_capsule(&t.value) {
+                    continue;
+                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
                 if sc > internal + 1 {
@@ -1488,7 +1509,17 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
                 .contains(addr)
         {
             let before = strong_count_of(v);
-            weakbridge::call_del_finalizer(v);
+            // Plan 10 S2 slice 2: capsule destructors ride the dedicated
+            // seam (the raw C fn pointer is NOT a Python callable —
+            // call_del_finalizer would no-op it).
+            if matches!(
+                v,
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
+            ) {
+                weakbridge::capsule_fire_dtor(v);
+            } else {
+                weakbridge::call_del_finalizer(v);
+            }
             let after = strong_count_of(v);
             if after > before {
                 truly_resurrected.insert(*addr);
@@ -1630,6 +1661,14 @@ fn has_del(v: &Value) -> bool {
             tr.and_then(|w| w.upgrade())
                 .map(|t| t.lookup("__del__").is_some())
                 .unwrap_or(false)
+        }
+        // Plan 10 S2 slice 2: a capsule carrying a destructor finalizes
+        // like a __del__ object (CPython tp_dealloc contract). Probed
+        // through the ap-run capsule seam; false when no runtime is up
+        // (unit tests / pure ce use — C-side capsules then never fire,
+        // matching the "no runtime owns the object" honesty posture).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+            weakbridge::capsule_has_dtor(v)
         }
         _ => false,
     }
