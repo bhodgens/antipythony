@@ -27,8 +27,8 @@
 //!
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-use ap_obj::PyObject;
 use ap_obj::value::{PyString, Value};
+use ap_obj::PyObject;
 use std::collections::HashMap;
 use std::sync::Mutex;
 

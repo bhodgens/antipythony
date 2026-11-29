@@ -115,6 +115,11 @@ pub struct Frame {
     /// Vec-of-Arc shape untouched for its readers.
     pub line_track: std::sync::Arc<Cell<usize>>,
     pub is_module: bool,
+    /// Frame-eval seam (fix-t5-frameval): the Arc<FnDef> registry key of the
+    /// function this frame executes (Arc::as_ptr of the def; 0 for module /
+    /// class / exec frames). The ce bridge's PyCode_Addr2Line resolves a
+    /// code object back to its lowered line table through this key.
+    pub fn_key: std::cell::Cell<usize>,
     /// Class-body frames: the dotted qualname prefix nested classes extend
     /// (S-03-04 `Outer.Inner`); empty elsewhere.
     pub class_qual_prefix: String,
@@ -172,6 +177,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -210,6 +216,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -239,6 +246,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -280,6 +288,7 @@ impl Frame {
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
+            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             exec_co_filename: std::cell::RefCell::new(None),

@@ -724,7 +724,30 @@ unsafe fn new_exception_impl(name: *const c_char, base: PyObjPtr, doc: *const c_
 fn code_handle_for(row: &FrameRow) -> PyObjPtr {
     let v = crate::runtime_ctx::make_code_value(&row.0, &row.1, row.2);
     match v {
-        Some(v) => crate::state::from_value(&v) as PyObjPtr,
+        Some(v) => {
+            let h = crate::state::from_value(&v);
+            // Frame-eval seam (fix-t5-frameval): stamp the frame row's
+            // Arc<FnDef> registry key onto the code handle so
+            // PyCode_Addr2Line resolves the line table. The runtime_frame_query
+            // fill now carries the fn key in the row's f_lasti slot (row.3,
+            // previously a constant -1); >0 marks a function frame.
+            if row.3 > 0 {
+                let key = ap_obj::Int::from_i64(row.3);
+                if let Some(CePayload::Opaque(o)) = unsafe {
+                    let ptr = h as CeHandle;
+                    // SAFETY: h is a live minted ce handle (Box::into_raw'd,
+                    // never freed); short payload borrow (worker-serialization
+                    // protocol, the markers.rs claim).
+                    (&*ptr).payload.borrow().as_ref()
+                } {
+                    let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__ap_fn_key__")),
+                        ap_obj::value::Value::Int(key),
+                    );
+                }
+            }
+            h as PyObjPtr
+        }
         None => std::ptr::null_mut(),
     }
 }

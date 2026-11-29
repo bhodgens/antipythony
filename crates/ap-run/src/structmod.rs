@@ -343,7 +343,7 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                         Some(w) => w,
                         None => {
                             // Issue #4 (umbrella): CPython wording.
-                            return Err(raise("struct.error", "bad char in struct format"))
+                            return Err(raise("struct.error", "bad char in struct format"));
                         }
                     };
                     let n: i128 = match vals.get(vi) {
@@ -356,7 +356,7 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                             return Err(raise(
                                 "struct.error",
                                 "required argument is not an integer",
-                            ))
+                            ));
                         }
                     };
                     vi += 1;
@@ -422,7 +422,7 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
             return Err(raise(
                 "TypeError",
                 format!("a bytes-like object is required, not '{tn}'"),
-            ))
+            ));
         }
     };
     if data.len() != expect {
@@ -461,7 +461,7 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                 Some(w) => w,
                 None => {
                     // Issue #4 (umbrella): CPython wording.
-                    return Err(raise("struct.error", "bad char in struct format"))
+                    return Err(raise("struct.error", "bad char in struct format"));
                 }
             };
             if off + width > data.len() {

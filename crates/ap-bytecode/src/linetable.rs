@@ -92,3 +92,45 @@ impl LineTable {
         t
     }
 }
+
+#[cfg(test)]
+mod addr2line_dialect_tests {
+    // fix-t5-frameval: the PyCode_Addr2Line byte-offset dialect over THIS
+    // lookup (CPython 3.14.7 measured via /tmp/t5fprobe — see
+    // plans/antipythony/05-ecosystem-t2/NEXT-T5-FRAMEVAL.md): offsets
+    // before/at the first entry -> the FIRST recorded line; interior
+    // offsets -> the line current at that offset; offsets >= the code
+    // length (2 bytes/instr) -> -1, applied by the ap-run dispatch arm.
+
+    use super::LineTable;
+
+    fn probe_table() -> LineTable {
+        // def pf():\n  a = 1\n  b = 2\n  return a + b  (lines 1/2/3/4)
+        let mut t = LineTable::new();
+        t.record(0, 1);
+        t.record(1, 2);
+        t.record(3, 4);
+        t
+    }
+
+    #[test]
+    fn byte_offset_dialect_matches_cpython_addr2line() {
+        let t = probe_table();
+        // CPython: addr2line(-5) = addr2line(0) = addr2line(1) = first line.
+        assert_eq!(t.line_for(0), 1, "offset 0 -> instr 0 -> def line");
+        // addr2line(2) = 2, addr2line(5) = 2 (instr 1..2 are line 2).
+        assert_eq!(t.line_for(1), 2);
+        assert_eq!(t.line_for(2), 2);
+        // addr2line(6) = addr2line(9) = 4 (instr 3..4 are line 4 here).
+        assert_eq!(t.line_for(3), 4);
+        assert_eq!(t.line_for(4), 4);
+        // Monotone non-decreasing over the whole offset space (the
+        // differential pins the sorted-unique line SET byte-exact).
+        let mut prev = 0;
+        for i in 0..5u32 {
+            let l = t.line_for(i);
+            assert!(l >= prev, "line table must be monotone");
+            prev = l;
+        }
+    }
+}

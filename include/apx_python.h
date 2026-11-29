@@ -419,6 +419,18 @@ PyObject *PyCode_NewEmpty(const char *filename, const char *funcname,
 
 PyObject *PyGen_GetCode(PyObject *gen);
 
+/* --- fix-t5-frameval: the frame-eval introspection band (CPython 3.14
+   ceval.h / cpython/code.h exact signatures). PyTracefunc is CPython's
+   (obj, frame, what, arg) -> int callback; SetProfileAllThreads records
+   it (see NEXT-T5-FRAMEVAL.md). --- */
+int PyCode_Addr2Line(PyObject *code, int byte_offset);
+PyObject *PyEval_GetBuiltins(void);
+PyObject *PyEval_GetFrame(void);
+PyObject *PyEval_GetFrameLocals(void);
+typedef int (*PyTracefunc)(PyObject *obj, PyObject *frame, int what,
+                           PyObject *arg);
+void PyEval_SetProfileAllThreads(PyTracefunc func, PyObject *arg);
+
 /* --- leaf 1006 --- */
 /* S1 hard-members band: PyLong import/export (CPython 3.14
    cpython/longintrepr.h shapes), GC bridging (tp_traverse -> collector

@@ -537,3 +537,173 @@ fn class_type_ref_of(
 //    stays in the S2-private-object-core bucket.
 // (No #[no_mangle] fn: the symbol stays UNEXPORTED by design — dyld
 // keeps reporting it as the next abort, which is the honest posture.)
+
+// ---------------------------------------------------------------------------
+// Section 5: S2S4-frame-code-eval-introspection (5 members, the torch R8
+// capture bucket; fix-t5-frameval). CPython 3.14.7 semantics probed
+// first-hand (see NEXT-T5-FRAMEVAL.md for the probe transcripts):
+//
+// - PyCode_Addr2Line(co, byte_offset): byte offsets index a 2-bytes-per-
+//   instruction space. MEASURED CPython dialect: offset -5/0/1 -> the
+//   FIRST line-table line (1); interior offsets -> the line current at
+//   that offset; offsets >= the code length -> -1 (not the last line).
+//   Implemented over ap-bytecode's sparse LineTable lookup.
+// - PyEval_GetBuiltins(): the calling frame's builtins dict; MEASURED:
+//   for module AND function frames f_builtins IS builtins.__dict__; with
+//   no frame (plain C context) the interpreter ROOT builtins dict —
+//   identical content. Ours: interp.builtins (one root dict; the
+//   frame-no-frame distinction is content-identical, recorded).
+// - PyEval_GetFrame(): the executing frame handle; MEASURED: non-NULL
+//   inside module AND function frames; NULL only in a plain-C context
+//   with no Python frame at all. Ours: the innermost py_frames row as a
+//   `<frame>` stub; NULL when py_frames is empty / no runtime.
+// - PyEval_GetFrameLocals(): MEASURED: a plain dict, FRESH each call
+//   (identity differs across calls on both), module frames snapshot
+//   globals. Ours: fresh snapshot dict minted per call.
+// - PyEval_SetProfileAllThreads(Py_tracefunc, PyObject*): the 3.14
+//   addition (void return). torch's libtorch_python references it, but
+//   the import chain never CALLS it (profiler/autograd-init only). We
+//   land the exact-signature RECORD-and-noop: the fn pointer + arg are
+//   stored; no hook dispatch exists to drive (recorded gap).
+// ---------------------------------------------------------------------------
+
+/// int PyCode_Addr2Line(PyCodeObject *co, int byte_offset)
+///
+/// Resolves the line through the fn's lowered CodeObject line table. The
+/// code handle carries its fn_key under the "__ap_fn_key__" attr (set by
+/// PyFrame_GetCode's mint and by the runtime's function __code__ arm);
+/// handles without the attr answer -1 with no error (CPython answers
+/// garbage-free -1 only past the code end; an unattributable code object
+/// is the same honest answer here — recorded dialect note).
+#[no_mangle]
+///
+/// # Safety
+/// Caller preconditions per the apx FFI contract: pointer args are live
+/// minted ce handles or valid C data per the signature; this fn performs
+/// no derefs beyond that contract (see the module [unsafe-ok] note).
+pub unsafe extern "C" fn PyCode_Addr2Line(co: PyObjPtr, byte_offset: c_int) -> c_int {
+    let h = co as CeHandle;
+    if h.is_null() {
+        return -1;
+    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed); the payload RefCell borrow is short
+    // (worker-serialization protocol, the markers.rs claim).
+    let fn_key = unsafe {
+        let o = &*h;
+        let opaque = o.payload.borrow().as_ref().and_then(|p| match p {
+            CePayload::Opaque(v) => Some(v.clone()),
+            _ => None,
+        });
+        let Some(v) = opaque else {
+            return -1;
+        };
+        let attrs = v.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+            "__ap_fn_key__",
+        ))) {
+            Some(av) => av
+                .as_int()
+                .and_then(|i| i.to_i64())
+                .filter(|k| *k > 0)
+                .map(|k| k as usize),
+            None => None,
+        }
+    };
+    let Some(fn_key) = fn_key else {
+        return -1;
+    };
+    match crate::runtime_ctx::code_addr2line(fn_key, byte_offset as i64) {
+        Some(line) => line as c_int,
+        None => -1,
+    }
+}
+
+/// PyObject *PyEval_GetBuiltins(void)
+///
+/// The calling frame's builtins dict (ours: the root builtins dict —
+/// CPython's frame builtins ARE builtins.__dict__ for the module and
+/// function frames the chain reaches; measured probe `gb` returns 1).
+/// No runtime attached: NULL (CPython's plain-C no-frame answer is also
+/// a dict, but we have no interpreter to consult — honest NULL, callers
+/// null-check per the CPython contract).
+#[no_mangle]
+pub extern "C" fn PyEval_GetBuiltins() -> PyObjPtr {
+    match crate::runtime_ctx::root_builtins() {
+        Some(v) => crate::state::from_value(&v) as PyObjPtr,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PyFrameObject *PyEval_GetFrame(void)
+///
+/// The executing frame: the INNERMOST py_frames row as a `<frame>` stub
+/// handle (new reference). Empty frame chain (plain-C context, no
+/// Python frame): NULL — CPython's measured dialect. Raises nothing.
+#[no_mangle]
+pub extern "C" fn PyEval_GetFrame() -> PyObjPtr {
+    match crate::runtime_ctx::current_frame_idx() {
+        Some(idx) => match crate::runtime_ctx::make_frame_value(idx) {
+            Some(v) => crate::state::from_value(&v) as PyObjPtr,
+            None => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// PyObject *PyEval_GetFrameLocals(void)
+///
+/// A FRESH snapshot dict of the executing frame's locals (CPython 3.14:
+/// new dict per call — measured `same_twice=0`). Module frames snapshot
+/// globals. No frame / no runtime: NULL + SystemError set (CPython's
+/// measured no-frame dialect: NULL + SystemError raised).
+#[no_mangle]
+pub extern "C" fn PyEval_GetFrameLocals() -> PyObjPtr {
+    match crate::runtime_ctx::current_frame_locals() {
+        Some(v) => crate::state::from_value(&v) as PyObjPtr,
+        None => {
+            err_set("SystemError", "PyEval_GetFrameLocals: no current frame");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyEval_SetProfileAllThreads — the RECORD-and-noop stub.
+// ---------------------------------------------------------------------------
+
+/// CPython's Py_tracefunc: (PyObject *obj, PyFrameObject *frame, int what,
+/// PyObject *arg) -> int.
+pub type PyTracefunc = Option<unsafe extern "C" fn(usize, usize, c_int, usize) -> c_int>;
+
+/// The recorded profile hook (process cell; no dispatch path exists —
+/// our interpreter carries no per-instruction profile event stream, so
+/// the hook would never fire even if dispatched; recorded in
+/// NEXT-T5-FRAMEVAL.md).
+static RECORDED_PROFILE_FN: AtomicUsize = AtomicUsize::new(0);
+static RECORDED_PROFILE_ARG: AtomicUsize = AtomicUsize::new(0);
+
+/// void PyEval_SetProfileAllThreads(Py_tracefunc func, PyObject *arg)
+///
+/// CPython 3.14 addition (cpython/ceval.h): installs `func` on EVERY
+/// thread. The torch chain imports past this symbol (libtorch_python
+/// references it) but never calls it at import — profiler/autograd
+/// init only. Landed as RECORD-and-noop with the EXACT CPython
+/// signature: the fn pointer + arg are stored (probe-able), no hook
+/// dispatch (no per-instruction event stream exists in this runtime;
+/// recorded gap, not a silent lie — the record is observable via the
+/// apx_ probe below).
+#[no_mangle]
+pub extern "C" fn PyEval_SetProfileAllThreads(func: PyTracefunc, arg: PyObjPtr) {
+    RECORDED_PROFILE_FN.store(func.map(|f| f as usize).unwrap_or(0), Ordering::SeqCst);
+    RECORDED_PROFILE_ARG.store(arg as usize, Ordering::SeqCst);
+}
+
+/// Probe face (apx_, prefixed): whether SetProfileAllThreads recorded a
+/// hook, and the raw arg cell. Used by the differential to pin the
+/// record-and-noop posture without a CPython-side twin (the CPython
+/// face of this probe prints the constant dialect line).
+#[no_mangle]
+pub extern "C" fn apx_profile_record_state() -> usize {
+    RECORDED_PROFILE_FN.load(Ordering::SeqCst)
+}
