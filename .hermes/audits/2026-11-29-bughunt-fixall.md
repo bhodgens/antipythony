@@ -60,4 +60,36 @@ merge, rebuild before probing.
 - wasm dynamic-float repr: loud rc=1 (03.02c gap)
 - wasm 3+-limb PRINT truncation (compute exact): issue #31, priced separately
 - E1: needs original probe
-- G3/G8/G10/G12: not re-probed this pass (no probe modules written)
+- G3/G8/G10/G12: dispositioned in Wave 2 (see the addendum below)
+
+## ADDENDUM 2026-11-29 (Wave 2): G3/G8/G10/G12 dispositioned
+
+Branch fix-bh-G3G8G10G12 (isolated worktree ~/git/anticoagulant-bhG, off
+e9b957b), merged as 361545db. All four now have definite dispositions:
+
+- **G3 FIXED** (108ca0ca): the CeInstance conversion arm called
+  `take_runtime_value` (TAKE) — the FIRST conversion consumed the map
+  entry, so the second found nothing -> SystemError "PyObject_GetAttr:
+  NULL object", exactly the audit symptom. Fix: peek (`get_runtime_value`)
+  + Arc-clone identity. Probe g3conv dual-compiled: was 'CONV-FAIL', now
+  STDOUT-MATCH vs CPython.
+- **G8 FIXED + UNSAFE REMOVED** (a3247fd3): the audit was right — the
+  frame-buffer fill did `*out.rows.add(i) = r` into uninitialized memory,
+  running String drop glue on garbage (reproduced: abort rc=134). Fix
+  DELETED the raw-pointer FrameBuf seam; new safe `fill_frame_buf` appends
+  via `Vec::extend` (no drop of spare capacity). Repro in /tmp/bhG/.
+- **G10 FIXED** (5015ed85): CPython's type_call honors the tp_new return;
+  the bridge's is_new arm discarded it and allocated fresh. Now a non-class
+  return (Py_None / substituted / cached) becomes the call result; the S1
+  `return cls` convention is unchanged. Probe g10new STDOUT-MATCH.
+- **G12 FIXED (re-attach leak) + ACCEPTED-DIVERGENCE (at-GC free)**
+  (3bcb597b): re-attach leaked the previous malloc block (plain
+  HashMap::insert dropped only a usize). Fix: free the stale block under
+  the SLOTS lock before replacement + payload_take releases the value_map
+  entry. At-GC free (tp_dealloc -> payload_take) is NOT wired — a GC cycle
+  collector does not know the registry; measured ~563 B/instance
+  (~= tp_basicsize), bounded, documented S1 follow-up.
+
+Gates: ap-ce 16/14/15 all green (incl. new G3/G8/G12 pins), build_ext_gate
+8/8 (2 new dual-compile rows), regression probes vs the base binary
+byte-identical, final battery 7/7, clippy ratchet 0.
