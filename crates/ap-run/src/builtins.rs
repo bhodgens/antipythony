@@ -299,14 +299,16 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
         }
         _ => None,
     };
+    // Parse ALL kwargs first: file= must NOT short-circuit sep/end parsing
+    // (issue #2: print(x, file=buf, end="") wrote the default end because the
+    // file arm returned before the end kwarg was parsed — print_exc/te.print
+    // emit exactly this shape and every '\n' doubled into a blank line).
+    let mut file_kw: Option<Value> = None;
     for (k, v) in kwargs {
         match k.as_str() {
             "sep" => sep = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
             "end" => end = ap_obj::ops::to_str(v).map_err(Flow::from_py)?,
-            "file" => {
-                // explicit file= wins over the redirect probe
-                return print_to_file(interp, v, args, &sep, &end);
-            }
+            "file" => file_kw = Some(v.clone()),
             "flush" => {}
             other => {
                 return Err(raise(
@@ -315,6 +317,10 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
                 ));
             }
         }
+    }
+    if let Some(v) = file_kw {
+        // explicit file= wins over the redirect probe
+        return print_to_file(interp, &v, args, &sep, &end);
     }
     let mut out = String::new();
     for (i, a) in args.iter().enumerate() {
@@ -3828,6 +3834,10 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
+            Value::Str(PyString::new(crate::frame::co_name_of(&fr.qualname))),
+        );
+        let _ = cattrs.set(
+            Value::Str(PyString::new("co_qualname")),
             Value::Str(PyString::new(fr.qualname.as_str())),
         );
         // T1 (inspect.signature on marker fns): minimal signature surface.

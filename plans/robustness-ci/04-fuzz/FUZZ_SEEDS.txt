@@ -5497,3 +5497,22 @@ search	"(?<![abc])"	"a"	8
 search	"(?<![^ab])"	"kc@-kß1äc\nac@"	8
 findall	"[abc]*?"	".kßc.k中ka\n@"	0
 search	"(?<=\\w)"	"k1b\n\n xx@käb-0ä@@ac.a"	0
+subn1	"(?<!a)"	"k1"	0
+subn1	"(?i)[a-c]|[^abc]"	"0 a.a@0k"	0
+subn1	"b"	"kakx.@0b\nxkk. b中-"	0
+COMPILE_TEXT	"(?<=c+)x**"	"a110ä.a-00@kx\nßk-. 1中0c@-x"	0
+subn1	"(?!x)"	"@xäaäcx-x\n0b"	2
+subn1	"\\s|\\D"	"kßb.kaccb0@@-"	0
+subn1	"b|\\W"	"xaaxßk0ß١b.cccac1x0."	0
+subn1	"([abc][\\w.]*+)*"	"ßä١x"	24
+subn1	"(?P<grp>\\w)"	"a١"	0
+search	"(?<!\\d)"	"١١bk١中0b中axka01"	64
+search	"(?<!\\d)"	"0 abß -@ "	0
+findall	"(?P<b>[abc]|\\b|\\d)"	" \n.ak0 -x-١äc\n@@ 1"	24
+search	"(?<![^ab])"	"-\n--\naac x١1\nßx."	0
+search	"(?<=.)"	"0-k@0@ 1@-\nx0"	0
+COMPILE_TEXT	"\\B+?"	"k0akß-0.\n@\n 0 "	16
+findall	"(?m)c*?"	" b中中k1.\nkc0@\n001.c@@@b١c0"	0
+findall	"([abc])|(?<!\\d)|\\w"	"中ä@b xb1.kk xa中a中kk- .@"	16
+search	"(?<=\\w)"	"1k1c101kß.中0"	2
+search	"(?<=[abc])"	"b\n 1\n1\na1ß\nbccc kbb- b"	2

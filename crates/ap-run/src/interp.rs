@@ -360,9 +360,13 @@ fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
         } else {
             file.as_str()
         };
+        // Issue #2 (byte-exact): CPython renders co_name (BARE), not the
+        // qualname chain.
         out.push_str(&format!(
             "  File \"{}\", line {}, in {}\n",
-            file, line, qualname
+            file,
+            line,
+            crate::frame::co_name_of(qualname)
         ));
         if let Some(src_line) = source_line_for(interp, file, *line) {
             out.push_str("    ");
@@ -2077,10 +2081,29 @@ fn exec_stmt(
             let (qual, scope_path) = if sp.is_empty() || sp == "<module>" {
                 // Module-level def: plain name root.
                 (f.name.clone(), f.name.clone())
-            } else {
-                // Nested def: CPython qualname chain.
+            } else if frame.class_ns.is_some() {
+                // Enclosing frame is a CLASS body: no <locals> segment —
+                // 'C.m', or 'outer.<locals>.C.m' when sp already carries the
+                // function-part chain (CPython rule: <locals> attaches only
+                // after FUNCTION scopes; a class-body frame's scope_path
+                // already embeds them).
                 (
                     format!("{}.{}", sp, f.name),
+                    format!("{}.<locals>.{}", sp, f.name),
+                )
+            } else {
+                // Nested def: CPython qualname chain. Issue #2 (byte-exact):
+                // qual IS the CPython __qualname__ — 'outer.<locals>.inner'
+                // for a def nested in a function. The old two-string split
+                // (qual without <locals>, scope_path with) made traceback
+                // frames render 'in outer.inner' and co_qualname
+                // 'outer.inner' where CPython has 'outer.<locals>.inner'.
+                // Frame.qualname now carries the exact qualname; co_name
+                // surfaces derive the bare last component. (The <locals>
+                // matching risk is scoped to scope_of, which reads
+                // scope_path, not qual.)
+                (
+                    format!("{}.<locals>.{}", sp, f.name),
                     format!("{}.<locals>.{}", sp, f.name),
                 )
             };
@@ -2891,8 +2914,14 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
                 Value::Str(PyString::new("co_filename")),
                 Value::Str(PyString::new(file.as_str())),
             );
+            // Issue #2 (byte-exact): co_name is the BARE last component;
+            // the dotted chain rides co_qualname (CPython semantics).
             let _ = cattrs.set(
                 Value::Str(PyString::new("co_name")),
+                Value::Str(PyString::new(crate::frame::co_name_of(qualname))),
+            );
+            let _ = cattrs.set(
+                Value::Str(PyString::new("co_qualname")),
                 Value::Str(PyString::new(qualname.as_str())),
             );
             let _ = cattrs.set(
@@ -16027,50 +16056,44 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // module placeholder), and _not_given/_auto_null repr plumbing probes
     // None dunders too. Without this the import died with
     // AttributeError: 'NoneType' object has no attribute '__repr__'.
+    // Issue #2 (byte-exact): NoneType dunder reads are now an ALLOWLIST of
+    // CPython's real NoneType surface (dir(None)) instead of a denylist —
+    // the blanket marker served '__notes__' (dunder-shaped!), so
+    // TracebackException's getattr(exc, '__notes__', None) returned a
+    // callable marker instead of the default, and format_exc appended its
+    // repr as a phantom __notes__ line. Names outside CPython's surface now
+    // raise AttributeError exactly like CPython (the getattr-with-default
+    // callers — attrs closure probes, abc __isabstractmethod__, pytest
+    // async probes — all relied on the default anyway; see the historical
+    // exclusions below, now simply absent from the allowlist).
     if matches!(obj, Value::None)
         && name.starts_with("__")
         && name.ends_with("__")
         && name.len() > 4
-        && !matches!(
+        && matches!(
             name,
-            "__class__" | "__dict__" | "__doc__" | "__new__"
-                // A-1 fix (attrs _create_slots_class): getattr(item,
-                // "__closure__", None) over the class dict hits a None value
-                // (an erased cell slot); CPython raises AttributeError so the
-                // default None kicks in. Serving a callable marker made the
-                // closure-rewrite loop iterate a function ->
-                // "'function' object is not iterable" (scrapy gate blocker).
-                | "__closure__" | "__code__" | "__defaults__" | "__kwdefaults__"
-                | "__globals__" | "__module__" | "__qualname__" | "__annotations__"
-                | "__wrapped__" | "__self__" | "__func__" | "__text_signature__"
-                // 02.08 (s031/s016): getattr(x, "__isabstractmethod__",
-                // False) must fall to the DEFAULT for non-abstract values —
-                // Mapping.__reversed__ = None (concrete!) was probed with
-                // getattr and our virtual marker made it truthy-abstract,
-                // keeping __reversed__ in __abstractmethods__ (MyMap
-                // uninstantiable; abc abstract enforcement regression).
-                | "__isabstractmethod__"
-                // T2 fix (pytest 9 python.py:173): pytest probes
-                // hasattr(result, "__await__") or hasattr(result,
-                // "__aiter__") on the test's return value (None for a sync
-                // test) and calls async_fail when either is found. CPython's
-                // NoneType has NO async/iter/context dunder surface. Serving
-                // a virtual marker here made every sync test raise
-                // Failed("async def functions are not natively supported").
-                //
-                // CPython NoneType surface: __bool__, __class__, __delattr__,
-                // __doc__, __eq__, __format__, __ge__, __getattribute__,
-                // __gt__, __hash__, __init__, __le__, __lt__, __ne__,
-                // __new__, __reduce__, __reduce_ex__, __repr__, __setattr__,
-                // __sizeof__, __str__, __subclasshook__. Everything else
-                // raises AttributeError. Keep enum's None-placeholder probes
-                // working: __new__/__class__/__doc__ stay served above.
-                | "__await__" | "__aiter__" | "__anext__" | "__asend__"
-                | "__call__" | "__iter__" | "__next__"
-                | "__enter__" | "__exit__" | "__get__" | "__set__" | "__delete__"
-                | "__index__" | "__int__" | "__float__" | "__bytes__"
-                | "__length_hint__" | "__getitem__" | "__setitem__"
-                | "__delitem__" | "__len__" | "__contains__"
+            "__bool__"
+                | "__class__"
+                | "__delattr__"
+                | "__doc__"
+                | "__eq__"
+                | "__format__"
+                | "__ge__"
+                | "__getattribute__"
+                | "__gt__"
+                | "__hash__"
+                | "__init__"
+                | "__le__"
+                | "__lt__"
+                | "__ne__"
+                | "__new__"
+                | "__reduce__"
+                | "__reduce_ex__"
+                | "__repr__"
+                | "__setattr__"
+                | "__sizeof__"
+                | "__str__"
+                | "__subclasshook__"
         )
     {
         // Same marker shape the object-virtual path answers with (classes.rs
@@ -17963,9 +17986,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // co_positions, ...); missing ones raise AttributeError
                 // mid-format. Answer safe defaults instead.
                 if o.name == "<traceback>" || o.name == "<frame>" || o.name == "<code>" {
+                    // Issue #2 (byte-exact): co_qualname on a synthetic
+                    // <code> reads its STORED attr (build_tb_chain / tb_node
+                    // set it); falling back to the stored co_name keeps
+                    // getattr(code, "co_qualname", None) from answering a
+                    // bare None where CPython has the qualname string.
+                    if name == "co_qualname" {
+                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(v) = attrs.get(&Value::Str(PyString::new("co_qualname"))) {
+                            return Ok(Some(v.clone()));
+                        }
+                        if let Some(v) = attrs.get(&Value::Str(PyString::new("co_name"))) {
+                            return Ok(Some(v.clone()));
+                        }
+                        return Ok(Some(Value::None));
+                    }
                     let default_val = match name {
                         "tb_lasti" | "f_lasti" => Some(Value::Int(ap_obj::Int::from_i64(0))),
-                        "f_trace" | "f_builtins" | "co_positions" | "co_qualname" => None,
+                        "f_trace" | "f_builtins" | "co_positions" => None,
                         "traceback" => None,
                         _ => None,
                     };
