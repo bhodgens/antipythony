@@ -707,3 +707,426 @@ pub extern "C" fn PyEval_SetProfileAllThreads(func: PyTracefunc, arg: PyObjPtr) 
 pub extern "C" fn apx_profile_record_state() -> usize {
     RECORDED_PROFILE_FN.load(Ordering::SeqCst)
 }
+
+// ---------------------------------------------------------------------------
+// Section 6: S2S4-threadstate-tss-interp (17 members, the torch R8 capture
+// bucket; fix-t5-r7). CPython 3.14.7 semantics probed FIRST-HAND (C driver
+// against libpython, /tmp probes recorded in NEXT-T5-R7.md):
+//
+// - PyThreadState_Get/GetUnchecked/GetCurrent: identity answers — the same
+//   non-NULL token on every accessor on the main thread; Get vs GetUnchecked
+//   differ only in the DETACHED dialect (Get raises a fatal error when the
+//   state is released; GetUnchecked answers NULL).
+// - PyEval_SaveThread/RestoreThread: save answers the previous state (non-
+//   NULL); Restore consumes it. Detached: GetUnchecked answers NULL.
+// - PyEval_AcquireThread/ReleaseThread: attach/detach bracketing — acquire
+//   re-attaches a released state (Get == the acquired state after), release
+//   detaches it. CPython ABORTS acquiring an already-attached state
+//   ("_PyThreadState_Attach: non-NULL old thread state") — we answer the
+//   idempotent bookkeeping (recorded divergence: no fatal path; torch's
+//   import chain only ever acquires a detached/suspended state).
+// - PyGILState_GetThisThreadState: == PyThreadState_Get on the main thread
+//   (measured ensure_this_eq=1).
+// - PyThreadState_New/Clear/Delete/DeleteCurrent/Swap/Next: the state LIFECY
+//   CL (measured: New non-NULL; Swap answers the previous state; Clear ok;
+//   Delete frees the token). PyThreadState_Next(NULL) SEGFAULTS on 3.14.7
+//   (measured) — deprecated; our walk answers head + generated ids.
+// - PyInterpreterState_Get/GetDict/ThreadHead: Get non-NULL; GetDict non-
+//   NULL; ThreadHead non-NULL (NOT == the interp pointer — distinct struct).
+// - PyThreadState_GetDict: non-NULL dict per state.
+// - PyThreadState_GetFrame: NULL with no executing Python frame on the
+//   state (measured ts_frame_nonnull=0 in plain C context).
+// - PyThread_tss_create/set/get/delete: keyed table — create 0 on a fresh
+//   key; set 0 + get round-trips the raw pointer value; delete frees the
+//   slot. get on a never-created key is undefined in CPython (crashes);
+//   we answer NULL (recorded divergence, defensive).
+//
+// The BOOKKEEPING MODEL (survey §4/§5 commitment 4; the GILState precedent
+// in exports_method_mem.rs): the runtime is single-interpreter, no-GIL.
+// Thread states are opaque token handles minted in ap-ce (NO ap-run seam
+// needed — none of these members touches runtime values): the "current"
+// state is a process-global cell; Save/Release detach (current = NULL) and
+// Restore/Acquire re-attach (current = the token); GIL-state is a depth
+// counter. Identity is what C consumers actually test, and every accessor
+// answers the measured CPython identity relations exactly.
+//
+// [unsafe-ok: FFI over Box::into_raw'd opaque tokens + the process-global
+// cells below; no payload borrows, no runtime handles — the tokens are
+// never dereferenced, only compared for identity]
+// ---------------------------------------------------------------------------
+
+/// The opaque thread-state token. Never dereferenced (identity only — the
+/// CPython `PyThreadState *` is a black-box pointer to every C consumer of
+/// this surface; torch reads no fields through it at import).
+pub type PyThreadStatePtr = *mut u64;
+/// The opaque interpreter-state token (same identity-only contract).
+pub type PyInterpreterStatePtr = *mut u64;
+
+/// The ONE interpreter state (single-interpreter runtime; minted once).
+static INTERP_STATE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// The current (attached) thread state: NULL == detached (the
+/// SaveThread/ReleaseThread dialect). Worker-serialization protocol makes
+/// the plain cell sound (one mutator at a time — the markers.rs claim).
+static CURRENT_TSTATE: AtomicUsize = AtomicUsize::new(0);
+
+/// TSS keys: monotonically generated ids (create) mapping to per-key
+/// values. A Vec of (key, value) pairs — the no-GIL runtime's keyed table
+/// (tss_* map to a keyed table per the survey posture).
+static TSS_TABLE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static TSS_NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
+
+/// GIL-state Ensure depth (PyGILState_GetThisThreadState bookkeeping).
+static GILSTATE_ENSURE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// The interpreter-state token: the identity PyInterpreterState_Get /
+/// ThreadHead / New's interp parameter all answer. One per process.
+fn interp_state_token() -> PyInterpreterStatePtr {
+    *INTERP_STATE.get_or_init(|| {
+        let b = Box::new(0u64);
+        Box::into_raw(b) as usize
+    }) as PyInterpreterStatePtr
+}
+
+/// Mint a fresh thread-state token (the PyThreadState_New route; also the
+/// initial state at first accessor touch).
+fn mint_thread_state() -> PyThreadStatePtr {
+    let b = Box::new(0u64);
+    Box::into_raw(b)
+}
+
+/// The CURRENT thread state, minting the main state on first touch (the
+/// interpreter's implicit initial state — CPython's PyThreadState_Get
+/// never answers NULL on an attached thread).
+fn current_thread_state() -> PyThreadStatePtr {
+    let cur = CURRENT_TSTATE.load(Ordering::SeqCst);
+    if cur != 0 {
+        return cur as PyThreadStatePtr;
+    }
+    let ts = mint_thread_state();
+    CURRENT_TSTATE.store(ts as usize, Ordering::SeqCst);
+    ts
+}
+
+/// PyThreadState_Get(void) -> PyThreadState*
+///
+/// The attached state's identity. CPython 3.14 measured: == GetUnchecked()
+/// and == the GILState this-thread state on the main thread; FATAL when
+/// detached (we answer the re-minted implicit state — no fatal path, the
+/// recorded divergence; a detached C consumer is outside torch's import
+/// dialect, which is always attached when it calls Get).
+#[no_mangle]
+pub extern "C" fn PyThreadState_Get() -> PyThreadStatePtr {
+    current_thread_state()
+}
+
+/// PyThreadState_GetUnchecked(void) -> PyThreadState*
+///
+/// The no-check read: CPython answers the raw current (NULL when
+/// detached — measured save_detached_unchecked=1).
+#[no_mangle]
+pub extern "C" fn PyThreadState_GetUnchecked() -> PyThreadStatePtr {
+    CURRENT_TSTATE.load(Ordering::SeqCst) as PyThreadStatePtr
+}
+
+/// _PyThreadState_GetCurrent(void) -> PyThreadState*
+///
+/// The 3.14 private alias of the unchecked read (same contract).
+#[no_mangle]
+pub extern "C" fn _PyThreadState_GetCurrent() -> PyThreadStatePtr {
+    CURRENT_TSTATE.load(Ordering::SeqCst) as PyThreadStatePtr
+}
+
+/// PyEval_SaveThread(void) -> PyThreadState*
+///
+/// DETACH: return the previous state (non-NULL — CPython's contract; the
+/// Py_BEGIN_ALLOW_THREADS macro relies on non-nullness) and clear current.
+#[no_mangle]
+pub extern "C" fn PyEval_SaveThread() -> PyThreadStatePtr {
+    let prev = current_thread_state();
+    CURRENT_TSTATE.store(0, Ordering::SeqCst);
+    prev
+}
+
+/// void PyEval_RestoreThread(PyThreadState *tstate)
+///
+/// RE-ATTACH: current = tstate (consume the SaveThread token — identity
+/// round-trips: measured restore_eq=1).
+#[no_mangle]
+pub extern "C" fn PyEval_RestoreThread(tstate: PyThreadStatePtr) {
+    if !tstate.is_null() {
+        CURRENT_TSTATE.store(tstate as usize, Ordering::SeqCst);
+    }
+}
+
+/// void PyEval_AcquireThread(PyThreadState *tstate)
+///
+/// Attach `tstate` (EXACT CPython 3.14 signature — ceval.h:116, VOID
+/// return; measured acquire_get_eq=1 via the follow-up Get). CPython
+/// ABORTS acquiring an already-attached state ("_PyThreadState_Attach:
+/// non-NULL old thread state"); we answer the idempotent attach (recorded
+/// divergence — the fatal path is not part of torch's import dialect).
+#[no_mangle]
+pub extern "C" fn PyEval_AcquireThread(tstate: PyThreadStatePtr) {
+    if tstate.is_null() {
+        // CPython: fatal error on a dead state; the defensive bookkeeping
+        // answer is the no-op attach (recorded divergence).
+        return;
+    }
+    CURRENT_TSTATE.store(tstate as usize, Ordering::SeqCst);
+}
+
+/// void PyEval_ReleaseThread(PyThreadState *tstate)
+///
+/// Detach the given state (current -> NULL; measured
+/// release_detached_unchecked=1 via GetUnchecked after).
+#[no_mangle]
+pub extern "C" fn PyEval_ReleaseThread(tstate: PyThreadStatePtr) {
+    let _ = tstate; // identity contract only; current -> NULL unconditionally
+    CURRENT_TSTATE.store(0, Ordering::SeqCst);
+}
+
+/// PyGILState_GetThisThreadState(void) -> PyThreadState*
+///
+/// == PyThreadState_Get on the attached thread (measured gilstate_this_eq
+/// =1). Under the no-GIL model the Ensure'd state IS the current state.
+#[no_mangle]
+pub extern "C" fn PyGILState_GetThisThreadState() -> PyThreadStatePtr {
+    current_thread_state()
+}
+
+/// PyInterpreterState_Get(void) -> PyInterpreterState*
+///
+/// The single interpreter's identity token (CPython: current->interp;
+/// non-NULL post-init — measured).
+#[no_mangle]
+pub extern "C" fn PyInterpreterState_Get() -> PyInterpreterStatePtr {
+    interp_state_token()
+}
+
+/// PyObject *PyInterpreterState_GetDict(PyInterpreterState*) -> PyObject*
+///
+/// The interpreter's per-interp dict (measured non-NULL). Minted once as
+/// a runtime dict Opaque (identity-stable across calls).
+#[no_mangle]
+pub extern "C" fn PyInterpreterState_GetDict(_interp: PyInterpreterStatePtr) -> PyObjPtr {
+    static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let p = *CELL.get_or_init(|| {
+        let d = ap_obj::dict::PyDict::new();
+        crate::state::from_value(&ap_obj::value::Value::Dict(d)) as usize
+    });
+    p as PyObjPtr
+}
+
+/// PyInterpreterState_ThreadHead(PyInterpreterState*) -> PyThreadState*
+///
+/// The head of the interpreter's thread-state list (measured non-NULL;
+/// NOT identity-equal with the interp pointer — a distinct struct). Ours:
+/// the current state (the single attached state IS the list head).
+#[no_mangle]
+pub extern "C" fn PyInterpreterState_ThreadHead(
+    _interp: PyInterpreterStatePtr,
+) -> PyThreadStatePtr {
+    current_thread_state()
+}
+
+/// PyThreadState_New(PyInterpreterState*) -> PyThreadState*
+///
+/// A fresh state token attached to the one interpreter (measured
+/// non-NULL). NOT made current (CPython's New leaves it detached).
+#[no_mangle]
+pub extern "C" fn PyThreadState_New(_interp: PyInterpreterStatePtr) -> PyThreadStatePtr {
+    mint_thread_state()
+}
+
+/// void PyThreadState_Clear(PyThreadState*)
+///
+/// Bookkeeping clear (the state's frame/thread-local teardown CPython
+/// performs; nothing to clear under the token model — measured ok).
+#[no_mangle]
+pub extern "C" fn PyThreadState_Clear(_tstate: PyThreadStatePtr) {}
+
+/// void PyThreadState_Delete(PyThreadState*)
+///
+/// Free the state token (consumes the New/Clear lifecycle; measured ok).
+#[no_mangle]
+pub extern "C" fn PyThreadState_Delete(tstate: PyThreadStatePtr) {
+    if !tstate.is_null() {
+        // SAFETY: tstate is the token PyThreadState_New returned (a
+        // Box::into_raw'd u64 consumed exactly once per the CPython
+        // lifecycle: New -> Clear -> Delete), so reclaiming it here is
+        // sound; the null case is skipped above.
+        drop(unsafe { Box::from_raw(tstate) });
+    }
+}
+
+/// void PyThreadState_DeleteCurrent(void)
+///
+/// Delete the CURRENT state (the teardown route; CPython detaches + frees).
+#[no_mangle]
+pub extern "C" fn PyThreadState_DeleteCurrent() {
+    let cur = CURRENT_TSTATE.swap(0, Ordering::SeqCst) as PyThreadStatePtr;
+    if !cur.is_null() {
+        // SAFETY: the current token (Box::into_raw'd by New or the implicit
+        // first-touch mint), consumed exactly once (the teardown route).
+        drop(unsafe { Box::from_raw(cur) });
+    }
+}
+
+/// PyThreadState_Swap(PyThreadState*) -> PyThreadState* (helper for the
+/// lifecycle; not in the 17-member demand but the New/Clear/Delete trio's
+/// measured companion — CPython 3.14 keeps it public).
+#[no_mangle]
+pub extern "C" fn PyThreadState_Swap(tstate: PyThreadStatePtr) -> PyThreadStatePtr {
+    let prev = CURRENT_TSTATE.load(Ordering::SeqCst) as PyThreadStatePtr;
+    CURRENT_TSTATE.store(tstate as usize, Ordering::SeqCst);
+    prev
+}
+
+/// PyThreadState_Next(PyThreadState*) -> PyThreadState*
+///
+/// The state-list walk. CPython 3.14.7 measured: Next(NULL) SEGFAULTS
+/// (deprecated + broken upstream). Ours: head on NULL (the walk's entry
+/// contract), then NULL (single state — the walk ends). No crash either
+/// way; a walk that only ever saw one state cannot distinguish the two
+/// models (recorded).
+#[no_mangle]
+pub extern "C" fn PyThreadState_Next(prev: PyThreadStatePtr) -> PyThreadStatePtr {
+    if prev.is_null() {
+        return current_thread_state();
+    }
+    std::ptr::null_mut()
+}
+
+/// PyObject *PyThreadState_GetDict(void) -> PyObject*
+///
+/// The current state's per-state dict (measured non-NULL). Identity-stable
+/// per state: minted once on first query, keyed by the token address.
+#[no_mangle]
+pub extern "C" fn PyThreadState_GetDict() -> PyObjPtr {
+    let ts = current_thread_state() as usize;
+    static CELLS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut g = CELLS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, cell)) = g.iter().find(|(k, _)| *k == ts) {
+        return *cell as PyObjPtr;
+    }
+    let d = ap_obj::dict::PyDict::new();
+    let cell = crate::state::from_value(&ap_obj::value::Value::Dict(d));
+    crate::state::ce_newref(cell);
+    g.push((ts, cell as usize));
+    cell as PyObjPtr
+}
+
+/// PyFrameObject *PyThreadState_GetFrame(PyThreadState*) -> PyFrameObject*
+///
+/// The state's executing frame (new ref). Measured CPython dialect: NULL
+/// with no Python frame executing on the state (plain-C context). Ours:
+/// the innermost py_frames row as a `<frame>` stub via the FrameEval seam
+/// (the PyEval_GetFrame route); NULL when the chain is empty / no runtime
+/// — the same honest answer CPython gives in this context.
+#[no_mangle]
+pub extern "C" fn PyThreadState_GetFrame(_tstate: PyThreadStatePtr) -> PyObjPtr {
+    match crate::runtime_ctx::current_frame_idx() {
+        Some(idx) => match crate::runtime_ctx::make_frame_value(idx) {
+            Some(v) => crate::state::from_value(&v) as PyObjPtr,
+            None => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// int PyThread_tss_create(Py_tss_t *key)
+///
+/// Allocate a TSS key: 0 on success (Py_STATUS_OK), non-zero on allocation
+/// failure. CPython's key is an opaque struct we model as a usize slot.
+#[repr(C)]
+pub struct Py_tss_t {
+    /// The generated key id (0 = uncreated). CPython's
+    /// Py_tss_NEEDS_INIT is {0}.
+    pub _key: usize,
+}
+
+/// Py_tss_NEEDS_INIT — the CPython initializer macro face.
+#[no_mangle]
+pub static Py_tss_NEEDS_INIT: Py_tss_t = Py_tss_t { _key: 0 };
+
+/// int PyThread_tss_create(Py_tss_t *key)
+#[no_mangle]
+pub extern "C" fn PyThread_tss_create(key: *mut Py_tss_t) -> c_int {
+    if key.is_null() {
+        return -1;
+    }
+    // SAFETY: key is a caller-owned Py_tss_t per the CPython signature
+    // (the macro-initialized struct); we only write the id field.
+    let k = unsafe { &mut *key };
+    let id = TSS_NEXT_KEY.fetch_add(1, Ordering::SeqCst);
+    k._key = id;
+    TSS_TABLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((id, 0));
+    0
+}
+
+/// int PyThread_tss_set(Py_tss_t *key, void *value)
+#[no_mangle]
+pub extern "C" fn PyThread_tss_set(key: *mut Py_tss_t, value: *mut std::ffi::c_void) -> c_int {
+    if key.is_null() {
+        return -1;
+    }
+    // SAFETY: key is a caller-owned Py_tss_t (created via tss_create).
+    let k = unsafe { &*key };
+    let mut g = TSS_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    match g.iter_mut().find(|(id, _)| *id == k._key) {
+        Some(slot) => {
+            slot.1 = value as usize;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// void *PyThread_tss_get(Py_tss_t *key)
+#[no_mangle]
+pub extern "C" fn PyThread_tss_get(key: *mut Py_tss_t) -> *mut std::ffi::c_void {
+    if key.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: key is a caller-owned Py_tss_t (created via tss_create).
+    let k = unsafe { &*key };
+    let g = TSS_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    match g.iter().find(|(id, _)| *id == k._key) {
+        Some((_, v)) => *v as *mut std::ffi::c_void,
+        // Never-created key: CPython 3.14.7 crashes here (measured — the
+        // key is an OS-slot lookup on an uninitialized id); we answer NULL
+        // (the defensive recorded divergence).
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// void PyThread_tss_delete(Py_tss_t *key)
+#[no_mangle]
+pub extern "C" fn PyThread_tss_delete(key: *mut Py_tss_t) {
+    if key.is_null() {
+        return;
+    }
+    // SAFETY: key is a caller-owned Py_tss_t.
+    let k = unsafe { &*key };
+    let mut g = TSS_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    g.retain(|(id, _)| *id != k._key);
+}
+
+// --- probe faces (apx_, prefixed): the differential pins the bookkeeping
+// state these expose without needing a CPython twin for the internals. ---
+
+/// apx probe: the current-state identity cell (0 == detached).
+#[no_mangle]
+pub extern "C" fn apx_tstate_current() -> usize {
+    CURRENT_TSTATE.load(Ordering::SeqCst)
+}
+
+/// apx probe: the GIL-state Ensure depth counter.
+#[no_mangle]
+pub extern "C" fn apx_gilstate_depth() -> usize {
+    GILSTATE_ENSURE_DEPTH.load(Ordering::SeqCst)
+}
