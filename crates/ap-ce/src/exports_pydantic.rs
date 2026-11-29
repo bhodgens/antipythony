@@ -1345,6 +1345,10 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
             .map(|p| *p)
             .collect()
     };
+    // SAFETY: tail.as_ptr() is valid for the call duration (the Vec lives
+    // to the end of this statement) and its n elements are minted handles
+    // from from_raw_parts above; the callee reads exactly n entries per
+    // the vectorcall contract.
     unsafe { crate::exports::PyObject_Vectorcall(meth_h as PyObjPtr, tail.as_ptr(), n, kwnames) }
 }
 
