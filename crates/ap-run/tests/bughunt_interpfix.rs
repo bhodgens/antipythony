@@ -187,3 +187,74 @@ fn f9_del_local_then_read_unboundlocal() {
          \x20   print(type(e).__name__)\n",
     );
 }
+
+// A11: slice.indices() is PySlice_Unpack + PySlice_AdjustIndices, where the
+// None bounds are SENTINELS (PY_SSIZE_T_MAX / PY_SSIZE_T_MIN) that
+// AdjustIndices clamps — not indexes fed through the negative-index arm.
+// Pre-fix the default stop for step < 0 was -1 and got `+= len`, so
+// slice(None, None, -1).indices(3) returned (2, 2, -1) instead of
+// (2, -1, -1). 23 pins, all probed on /opt/homebrew/bin/python3.14 (3.14.7):
+// defaults on both signs, explicit start/stop, in/out-of-range clamping,
+// empty ranges, len 0, a non-unit |step|, out-of-ssize_t bounds (they
+// saturate; pre-fix they were treated as absent), and step == 0.
+#[test]
+fn a11_slice_indices_truth_table() {
+    common::interpreter_gate();
+    assert_differential(
+        "slice.indices() truth table",
+        r#"
+print(slice(None, None, -1).indices(3))
+print(slice(None, None, -1).indices(5))
+print(slice(None, None, -1).indices(0))
+print(slice(1, None, -1).indices(5))
+print(slice(-1, None, -1).indices(5))
+print(slice(None, 1, -1).indices(5))
+print(slice(None, 5, -1).indices(5))
+print(slice(None, -1, -1).indices(5))
+print(slice(None, -6, -1).indices(5))
+print(slice(None, 7, -1).indices(5))
+print(slice(2, 10, 1).indices(5))
+print(slice(10, -10, 1).indices(5))
+print(slice(-10, 10, 1).indices(5))
+print(slice(-10, -10, 1).indices(5))
+print(slice(None, None, 1).indices(0))
+print(slice(4, None, -2).indices(5))
+print(slice(None, None, -2).indices(5))
+print(slice(-1, -6, -1).indices(5))
+print(slice(1, 2, -1).indices(5))
+print(slice(-7, None, -1).indices(5))
+print(slice(2**70, None, 1).indices(5))
+print(slice(None, -2**70, 1).indices(5))
+print(slice(-2**70, None, -1).indices(5))
+try:
+    slice(1, 2, 0).indices(5)
+except ValueError as e:
+    print("ValueError", e)
+"#,
+    );
+}
+
+// A11 downstream: extended-slice RETRIEVAL (list/str/tuple/bytes, non-unit
+// negative and positive steps) must stay byte-identical. slice.indices is
+// not on this path (methods::slice_indices serves retrieval), so this is the
+// regression fence for the fix wave — extended-slice ASSIGNMENT (`l[::2] =
+// ...`, `del l[::2]`) is deliberately NOT pinned here (A4 owns that path).
+#[test]
+fn a11_extended_slice_retrieval_differential() {
+    common::interpreter_gate();
+    assert_differential(
+        "extended-slice retrieval after slice.indices fix",
+        r#"
+l = [0, 1, 2, 3, 4, 5]
+print(l, l[::-1], l[::2], l[5:1:-2], l[:0:-1], l[4:0:-2])
+s = "abcdef"
+print(s, s[::-1], s[::2], s[5:1:-2], s[::-2])
+t = (1, 2, 3, 4)
+print(t[::-1], t[3:0:-1])
+b = b"abcdef"
+print(b[::-1], b[5:1:-2])
+print([0, 1, 2, 3, 4, 5][::-1][:2], list("abcdef")[::-1])
+print(l[10:20], l[-20:20], l[::7], l[::-7])
+"#,
+    );
+}
