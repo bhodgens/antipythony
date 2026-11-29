@@ -83,6 +83,19 @@ plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
 families still hitting the fence, #49 module `__repr__`, #50 ast fence
 debug-deadline fallback.
 
+## Landing procedure (main was NOT advanced)
+
+Main stays at a64e995f on purpose. The root checkout holds 259 files staged by
+another session, and that index predates this merge, so a commit from that
+checkout would revert the merged files. Land with:
+
+    git worktree add /tmp/bh-land plan/bughunt-opens-final
+    cd /tmp/bh-land && CARGO_TARGET_DIR=/tmp/bh-land-target cargo test --workspace
+    git -C /Users/caimlas/git/antipythony merge --ff-only plan/bughunt-opens-final
+
+Run the merge only after the root checkout is clean (the other session commits
+or parks its WIP), or merge into a clean clone/worktree and push.
+
 ## Blocked: Dnew3 (wasm function repr)
 
 The only unstarted leaf. CPython prints `<function A.m at 0x...>`; wasm prints
