@@ -7491,27 +7491,32 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // JSONDecoder arm). Subclassing JSONDecoder is not exercised.
     let _ = ns.set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
     let _ = ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
-    let dec = PyObject::new(ap_obj::ObjKind::Namespace, "decoder");
-    let _ = dec
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONDecoder"), marker("json.JSONDecoder"));
-    let _ = dec
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
-    let _ = ns.set(s("decoder"), Value::Obj(dec));
-    let enc = PyObject::new(ap_obj::ObjKind::Namespace, "encoder");
-    let _ = enc
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
-    let _ = ns.set(s("encoder"), Value::Obj(enc));
-    let sc = PyObject::new(ap_obj::ObjKind::Namespace, "scanner");
-    let _ = ns.set(s("scanner"), Value::Obj(sc));
+    // I5 (bughunt fixwave 2026-11-29): decoder/encoder/scanner are REAL
+    // module-kind objects (CPython: json.decoder etc are genuine submodules
+    // in sys.modules). The old Namespace-kind stubs made `import
+    // json.decoder` die in the importer's parent-attr adoption (it only
+    // adopts Module-kind attrs) with ModuleNotFoundError, and `from
+    // json.decoder import JSONDecodeError` with it. Attribute identity holds:
+    // JSONDecodeError is the interned type object on both faces (s008 pin).
+    let (dec, dec_ns) = new_module("json.decoder");
+    let _ = dec_ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
+    let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
+    let dec = finish(dec, dec_ns);
+    let _ = ns.set(s("decoder"), dec.clone());
+    let (enc, enc_ns) = new_module("json.encoder");
+    let _ = enc_ns.set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
+    let enc = finish(enc, enc_ns);
+    let _ = ns.set(s("encoder"), enc.clone());
+    let (sc, sc_ns) = new_module("json.scanner");
+    let sc = finish(sc, sc_ns);
+    let _ = ns.set(s("scanner"), sc.clone());
+    // Submodule registry entries so get_or_make_module("json.decoder")
+    // resolves directly (import_module_inner's native-dotted arm) and the
+    // importer's dotted walk inserts each into sys.modules with the parent
+    // link.
+    module_cache_insert("json.decoder", &dec);
+    module_cache_insert("json.encoder", &enc);
+    module_cache_insert("json.scanner", &sc);
     finish(m, ns)
 }
 

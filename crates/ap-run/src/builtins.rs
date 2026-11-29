@@ -6171,14 +6171,27 @@ pub fn call_builtin(
                 Some(Value::Str(x)) => x.as_str().to_string(),
                 _ => return Err(raise("TypeError", "__import__() argument must be str")),
             };
-            // I5: CPython __import__('json.decoder') returns the TOP package
-            // (json); import_module already returns the top package for
-            // dotted names, so the identity pin holds.
+            // I5: CPython __import__('json.decoder') without a fromlist
+            // returns the TOP package (json), never the leaf submodule.
+            // import_module resolves the full dotted name (so the leaf lands
+            // in sys.modules + the parent link); fetch the top back through
+            // sys.modules for the no-fromlist dotted shape. With a fromlist,
+            // the leaf itself is the result.
+            let fromlist = args.get(3).cloned().unwrap_or(Value::None);
             let interp = crate::builtins_modules::current_interp()
                 .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
             let interp = std::sync::Arc::new(interp);
-            match crate::importer::import_module(&interp, &mod_name) {
-                Ok(v) => Ok(v),
+            let top = mod_name.split('.').next().unwrap_or(&mod_name).to_string();
+            let result = crate::importer::import_module(&interp, &mod_name);
+            match result {
+                Ok(v) => {
+                    if mod_name.contains('.') && matches!(fromlist, Value::None) {
+                        if let Some(tv) = crate::importer::sys_modules_get(&top) {
+                            return Ok(tv);
+                        }
+                    }
+                    Ok(v)
+                }
                 Err(Flow::Raise(e)) => Err(Flow::Raise(e)),
                 Err(other) => Err(other),
             }

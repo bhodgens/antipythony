@@ -246,7 +246,9 @@ except TypeError as e:
 }
 
 #[test]
-#[ignore = "i5 OPEN: dotted submodule of a native module (json.decoder) has no importer surface yet — needs parent-attr fallback in importer.rs; tracked in .hermes/audits/2026-11-27-fixwave-incident.md continuation"]
+// I5 FIXED: decoder/encoder/scanner are real module-kind submodules now;
+// the dotted walk inserts them into sys.modules and __import__ with no
+// fromlist returns the TOP package (CPython semantics).
 fn i5_import_dotted_returns_top() {
     common::interpreter_gate();
     check(
@@ -255,6 +257,37 @@ fn i5_import_dotted_returns_top() {
 import json
 m = __import__("json.decoder")
 print(m is json)
+"#,
+    );
+}
+
+#[test]
+fn i5_from_json_decoder_import_error_class() {
+    common::interpreter_gate();
+    check(
+        "i5-from-import",
+        r#"
+from json.decoder import JSONDecodeError
+print(JSONDecodeError.__name__)
+import json
+print(json.decoder.JSONDecodeError is json.JSONDecodeError)
+"#,
+    );
+}
+
+#[test]
+fn i5_dotted_import_sys_modules_and_catch() {
+    common::interpreter_gate();
+    check(
+        "i5-sysmodules",
+        r#"
+import json.decoder
+import sys
+print(sys.modules["json.decoder"].__name__)
+try:
+    json.loads("{bad")
+except json.decoder.JSONDecodeError:
+    print("caught")
 "#,
     );
 }
