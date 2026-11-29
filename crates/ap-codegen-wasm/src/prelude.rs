@@ -2812,21 +2812,23 @@ fn py_str(
             f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // float (1): v1 goes through int_to_str on the truncated value —
-            // documented gap (float repr = 03.02c); the values slice prints
-            // floats only via `bool()` paths.
+            // float (1): bh-wasm D9 (2026-11-29). CONSTANT floats print
+            // through interned CPython-exact repr strings BEFORE py_str is
+            // ever called (lower.rs's print path folds + renders them at
+            // emit). A float that reaches py_str DYNAMICALLY has no repr
+            // string — the old arm SILENTLY TRUNCATED through int_to_str
+            // (print(1.5) -> 1, print(x) for x = 1.5 -> 1): silent wrong
+            // output. Fail LOUD instead — a non-constant float repr is the
+            // recorded 03.02c gap (runtime digit walk not landed).
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::LocalGet(2));
-
-            f.instruction(&Instruction::RefCastNullable(hc(T_FLOAT)));
-            sget(f, T_FLOAT, F_FLOAT_VAL);
-            f.instruction(&Instruction::I64TruncSatF64S);
-            f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
-            f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
-            f.instruction(&Instruction::Return);
+            abort_bigint_unsupported(
+                f,
+                strings,
+                "wasm float repr unsupported: non-constant float (03.02c gap)",
+            );
             f.instruction(&Instruction::End);
             // str (3): identity (cast $pyobj -> $str)
             f.instruction(&Instruction::LocalGet(3));

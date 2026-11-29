@@ -949,7 +949,14 @@ fn collect_expr(
             scan.intern_bigint(digits);
             Ok(())
         }
-        Expr::LitFloat(_) | Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
+        Expr::LitFloat(v) => {
+            // bh-wasm D9 (2026-11-29): constant floats render through
+            // interned CPython-exact repr strings — intern the repr here so
+            // the print-path emit finds it (push_interned_str lookup).
+            scan.intern_str(&crate::float_repr::py_float_repr(*v));
+            Ok(())
+        }
+        Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
         Expr::LitStr(s) => {
             scan.intern_str(s);
             Ok(())
@@ -969,11 +976,25 @@ fn collect_expr(
             }
             Ok(())
         }
-        Expr::BinOp(_, a, b, _) => {
+        Expr::BinOp(op, a, b, _) => {
+            // bh-wasm D9: a fully-literal float subtree (0.1 + 0.2) renders
+            // through an interned repr string at print emit — the FOLDED
+            // value is not a LitFloat leaf, so intern its repr here.
+            if let Some(v) =
+                const_float_of(&Expr::BinOp(*op, a.clone(), b.clone(), 0))
+            {
+                scan.intern_str(&crate::float_repr::py_float_repr(v));
+            }
             collect_expr(a, refs, bound, nonlocal, scan)?;
             collect_expr(b, refs, bound, nonlocal, scan)
         }
-        Expr::UnaryOp(_, a, _) => collect_expr(a, refs, bound, nonlocal, scan),
+        Expr::UnaryOp(op, a, _) => {
+            if let Some(v) = const_float_of(&Expr::UnaryOp(*op, a.clone(), 0))
+            {
+                scan.intern_str(&crate::float_repr::py_float_repr(v));
+            }
+            collect_expr(a, refs, bound, nonlocal, scan)
+        }
         Expr::BoolOp(_, ops) => {
             for o in ops {
                 collect_expr(o, refs, bound, nonlocal, scan)?;
@@ -5405,6 +5426,49 @@ fn push_resolved_cell(f: &mut Function, name: &str, ctx: &EmitCtx, _slot: usize)
 }
 
 /// Push an interned $str literal (scan-interned: literals + fn/param names).
+/// bh-wasm D9: the literal float under `e`, if any.
+fn lit_float_of(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::LitFloat(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// bh-wasm D9: const-fold a pure-literal float expression tree (literals,
+/// unary minus, + - * /). Returns None for anything dynamic — callers fall
+/// back to the runtime path (host f64 == wasm f64, so folding is
+/// value-identical).
+pub fn const_float_of(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::LitFloat(v) => Some(*v),
+        Expr::UnaryOp(UnaryOp::Minus, inner, _) => const_float_of(inner).map(|v| -v),
+        Expr::UnaryOp(UnaryOp::Plus, inner, _) => const_float_of(inner),
+        Expr::BinOp(op, a, b, _) => {
+            let (x, y) = (const_float_of(a)?, const_float_of(b)?);
+            match op {
+                BinOp::Add => Some(x + y),
+                BinOp::Sub => Some(x - y),
+                BinOp::Mul => Some(x * y),
+                BinOp::Div => Some(x / y),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// bh-wasm D9: fold Float `+`/`-`/`*`/`/` of two literal floats (host f64 ==
+/// wasm f64: IEEE-754 binary64 with identical rounding — value-identical).
+fn fold_float_binop(op: BinOp, x: f64, y: f64) -> Option<f64> {
+    match op {
+        BinOp::Add => Some(x + y),
+        BinOp::Sub => Some(x - y),
+        BinOp::Mul => Some(x * y),
+        BinOp::Div => Some(x / y),
+        _ => None,
+    }
+}
+
 fn push_interned_str(f: &mut Function, s: &str, ctx: &EmitCtx) {
     let idx = ctx
         .strs
@@ -6748,6 +6812,21 @@ fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
         Expr::LitStr(s) => push_interned_str(f, s, ctx),
         Expr::Name(n) => emit_name_load(f, n.as_str(), ctx),
         Expr::BinOp(op, a, b, _) => {
+            // bh-wasm D9 (2026-11-29): const-fold float arithmetic at emit —
+            // host f64 == wasm f64 (IEEE-754 binary64, exact same rounding),
+            // so folding here is value-identical to the runtime computation
+            // and the folded constant renders through the byte-exact repr
+            // path (0.1 + 0.2 -> the LitFloat 0.30000000000000004).
+            if let (Some(x), Some(y), Some(folded)) = (
+                lit_float_of(a),
+                lit_float_of(b),
+                fold_float_binop(*op, lit_float_of(a).unwrap_or(0.0), lit_float_of(b).unwrap_or(0.0)),
+            ) {
+                let _ = (x, y);
+                f.instruction(&Instruction::F64Const(folded.into()));
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+                return;
+            }
             f.instruction(&Instruction::I32Const(binop_op(*op)));
             emit_expr(f, a, ctx);
             emit_expr(f, b, ctx);
@@ -7627,8 +7706,17 @@ fn emit_builtin_call(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitC
                 let Arg::Pos(xe) = a else {
                     unreachable!("scan vetted positional args");
                 };
-                emit_expr(f, xe, ctx);
-                f.instruction(&Instruction::Call(fx::FN_PY_STR));
+                if let Some(v) = const_float_of(xe) {
+                    // bh-wasm D9: constant floats print their CPython-exact
+                    // repr (interned at scan) — the dynamic float repr is
+                    // the recorded 03.02c gap and stays on py_str's loud
+                    // abort until the runtime digit walk lands.
+                    let repr = crate::float_repr::py_float_repr(v);
+                    push_interned_str(f, &repr, ctx);
+                } else {
+                    emit_expr(f, xe, ctx);
+                    f.instruction(&Instruction::Call(fx::FN_PY_STR));
+                }
                 f.instruction(&Instruction::LocalSet(TEMP_LOCAL_S));
                 // EH wrap: PRINT_ONE clobbers TEMP_LOCAL_A — stash the wrap
                 // payload into B (via locals, NOT the operand stack: the
