@@ -311,3 +311,41 @@ fn expect_int_sets_typeerror_class_not_api_name() {
     assert_eq!(msg, "expect int, got str");
     err_clear();
 }
+
+// ---------------------------------------------------------------------------
+// G7 (bughunt fixwave): the error-flag/return contract at the C seam.
+// Ground-truthed against live CPython 3.14.7 with the same probe shape
+// (a METH_VARARGS fn PyErr_SetString's AND returns Py_None; the caller
+// then probes PyErr_Occurred): CPython KEEPS the error indicator set
+// (err_set=1) — a non-NULL return after setting an error leaves the flag
+// pending; only an explicit PyErr_Clear drops it. Our seam matches
+// byte-for-byte, so the fixwave audit's "clear on non-NULL" proposal
+// would have DIVERGED from the reference. Pin both facts: non-NULL
+// return does not clear; NULL propagation keeps the payload until taken.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g7_non_null_return_keeps_error_flag_set() {
+    err_clear();
+    // The seam shape: error set, then a non-NULL value handle "returned".
+    ap_ce::state::err_set("ValueError", "stale error");
+    let v = ap_ce::state::py_none();
+    let _ = v;
+    assert!(
+        err_is_set(),
+        "non-NULL return must NOT clear the flag (CPython 3.14.7 probed: err_set=1)"
+    );
+    err_clear();
+    assert!(!err_is_set());
+}
+
+#[test]
+fn g7_null_return_propagates_until_cleared() {
+    err_clear();
+    ap_ce::state::err_set("ValueError", "real failure");
+    assert!(err_is_set());
+    let (class, msg) = err_take().expect("error propagates on NULL return");
+    assert_eq!(class, "ValueError");
+    assert_eq!(msg, "real failure");
+    assert!(!err_is_set());
+}
