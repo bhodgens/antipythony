@@ -140,12 +140,36 @@ pub fn py_false() -> CeHandle {
 }
 
 fn immortal(kind: CeKind, payload: CePayload) -> usize {
-    let o = Box::new(CeObject {
-        ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
-        ob_type: kind,
-        payload: RefCell::new(Some(payload)),
-    });
-    Box::into_raw(o) as usize
+    // T5-mint: 64 zero bytes AFTER the CeObject. Foreign consumers (pybind11's
+    // initialize_generic walks ob_type(+8)/tp_name(+0x18) on ANY object it
+    // pulls from a scope — including our None) read fixed CPython offsets
+    // speculatively; on an exactly-sized Box the payload RefCell internals
+    // (-1 borrow flag) leak into those offsets and SEGV the read-back.
+    // The tail zeros turn speculative reads into defined "0 = not it".
+    const TAIL_PAD: usize = 64;
+    let total = std::mem::size_of::<CeObject>() + TAIL_PAD;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
+    if raw.is_null() {
+        let o = Box::new(CeObject {
+            ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
+            ob_type: kind,
+            payload: RefCell::new(Some(payload)),
+        });
+        return Box::into_raw(o) as usize;
+    }
+    unsafe {
+        std::ptr::write(
+            raw,
+            CeObject {
+                ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
+                ob_type: kind,
+                payload: RefCell::new(Some(payload)),
+            },
+        );
+    }
+    raw as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -153,11 +177,31 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
 // ---------------------------------------------------------------------------
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
-    Box::into_raw(Box::new(CeObject {
-        ob_refcnt: 1,
-        ob_type: kind,
-        payload: RefCell::new(Some(payload)),
-    }))
+    // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
+    // at CPython offsets must see 0, not RefCell internals).
+    const TAIL_PAD: usize = 64;
+    let total = std::mem::size_of::<CeObject>() + TAIL_PAD;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
+    if raw.is_null() {
+        return Box::into_raw(Box::new(CeObject {
+            ob_refcnt: 1,
+            ob_type: kind,
+            payload: RefCell::new(Some(payload)),
+        }));
+    }
+    unsafe {
+        std::ptr::write(
+            raw,
+            CeObject {
+                ob_refcnt: 1,
+                ob_type: kind,
+                payload: RefCell::new(Some(payload)),
+            },
+        );
+    }
+    raw
 }
 
 /// Value -> handle (new reference, refcount 1; immortals returned shared).
