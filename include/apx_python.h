@@ -126,6 +126,7 @@ apx_PyObject *apx_PyExc_SystemError(void);
 /* ------------------------------------------------------------------ */
 
 PyObject *PyLong_FromLong(long);
+PyObject *PyLong_FromString(const char *, char **, int);
 PyObject *PyLong_FromLongLong(long long);
 PyObject *PyLong_FromUnsignedLong(unsigned long);
 /* leaf 1005a: the container band returns sizes as Python ints. */
@@ -616,6 +617,20 @@ int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra);
 int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra);
 int PyUnstable_TryIncRef(PyObject *op);
 void PyUnstable_EnableTryIncRef(PyObject *op);
+
+/* T5 EFH band (fix-t5-efh): the eval-frame-hook family the torch R10
+   chain gates at (_PyEval_EvalFrameDefault). CPython 3.14.7 signatures
+   (pystate.c / pycore_pystate.h / ceval.c). The hook type:
+   PyObject *(*)(PyThreadState *, _PyInterpreterFrame *, int). */
+typedef PyObject *(*apx_frame_eval_func)(void *, void *, int);
+#define _PyFrameEvalFunction apx_frame_eval_func
+PyObject *_PyEval_EvalFrameDefault(void *tstate, void *frame, int throwflag);
+_PyFrameEvalFunction _PyInterpreterState_GetEvalFrameFunc(void *interp);
+void _PyInterpreterState_SetEvalFrameFunc(void *interp,
+                                          _PyFrameEvalFunction eval_frame);
+void _PyEval_StopTheWorld(void *interp);
+void _PyEval_StartTheWorld(void *interp);
+int _PyEval_SliceIndex(PyObject *v, Py_ssize_t *pi);
 
 #ifdef __cplusplus
 }
