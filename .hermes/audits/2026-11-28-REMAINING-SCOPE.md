@@ -31,8 +31,11 @@ a leaf-sized unit unless noted.
   sort/compare, str.join/split fast paths, json.loads bulk scan. Sibling session
   owns fp-* worktrees (join-fast/split-fuse/sort-fair) — coordinate before dispatch.
 - Plan 10 S2/S4 remainder (pricing REFRESHED 2026-11-29, commit 25a710a):
-  live torch-chain wall = stdlib timeit gap + native _ctypes/dlopen (R2),
-  then a 161-symbol dlopen wall. Leaf list R1-R9 with effort estimates in
+  R1 LANDED (timeit/getopt + exec-locals + %.*g fixes); R2 LANDED
+  (native _ctypes/dlopen: ctypes_mod.rs, RTLD consts, CDLL face,
+  platform.system Darwin, extension-suffix probe). Live torch-chain
+  wall NOW = the dlopen undefined-symbol abort naming _PyBaseObject_Type
+  (173-symbol delta) - R8's capture scope. Leaf list R1-R9 with effort estimates in
   NEXT-T5.md: R1 stdlib sweep 2-4h, R2 _ctypes 6-12h, R3 alias band
   (38 members, impls exist) 2-4h, R4 S1-wrapper 85 ~20-25h, R5 S1-token
   47 ~4-6h, R6 manageddict/unstable 7 ~4-6h, R7 threadstate/tss 17
