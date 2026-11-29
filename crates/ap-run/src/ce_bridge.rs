@@ -347,7 +347,18 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     if std::env::var_os("APX_CE_TRACE").is_some() {
         eprintln!("[ap-ce] module_fn {module}.{fname} nargs={}", args.len());
     }
-    let (flags, f) = ap_ce::api::find_method(module, fname)?;
+    // Plan 10.04: nested ce module fns (pydantic_core.core_schema.__getattr__)
+    // arrive with fname = "<submod>.<fn>" after the dotted split; the registry
+    // row keys on the FULL module name. Re-split once when the flat lookup
+    // misses.
+    let (flags, f) = ap_ce::api::find_method(module, fname).or_else(|| {
+        // Nested ce module fns ("a.b.c.fn" after the dotted split leaves
+        // fname="b.c.fn" with module="a"): the registry row keys on the
+        // FULL module name + leaf — reassemble every prefix candidate.
+        fname
+            .rsplit_once('.')
+            .and_then(|(prefix, leaf)| ap_ce::api::find_method(&format!("{module}.{prefix}"), leaf))
+    })?;
     let _ = flags; // METH_* collapse to the tuple form on S0
     Some((|| {
         // pydantic-probe band: pass the REAL module handle as self (the
@@ -517,6 +528,17 @@ unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::
     unsafe { libc::dlopen(libc_name, libc::RTLD_NOW | libc::RTLD_LOCAL) }
 }
 
+/// Is `name` importable through the ce seam: a .so candidate OR a nested
+/// ce module registered by a loaded extension (Plan 10.04: pydantic_core
+/// registers pydantic_core._pydantic_core / .core_schema as nested
+/// modules; the dotted import walk consults this probe).
+fn ext_seam_exists(name: &str) -> bool {
+    if ext_lib_candidates(name).iter().any(|p| p.is_file()) {
+        return true;
+    }
+    ap_ce::api::module_registered(name)
+}
+
 /// Is a loadable extension library visible for `name`?
 fn ext_lib_candidates(name: &str) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
@@ -551,7 +573,7 @@ fn script_dir() -> Option<std::path::PathBuf> {
 /// candidate dirs? (1005c: the dotted-walk import path answers before the
 /// ModuleNotFoundError — import_file_module's finder only knows .py.)
 pub fn ext_lib_exists(name: &str) -> bool {
-    ext_lib_candidates(name).into_iter().any(|p| p.is_file())
+    ext_seam_exists(name)
 }
 
 /// dlopen the extension lib + run PyInit_<name>. Returns true when the

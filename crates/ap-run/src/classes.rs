@@ -3500,6 +3500,41 @@ pub fn attr_get_opt(
                 Err(other) => Err(other),
             }
         }
+        // Plan 10.04 (pydantic shim): ce objproto attr reads on MODULE
+        // receivers (PyImport_Import returns a module handle; the C side
+        // reads typing.Protocol / builtins.type off it). attr_get_opt had
+        // no Module arm — the generic walk missed the namespace entirely.
+        // Mirror the interp.rs Module arm semantics: ns read, then the
+        // PEP 562 __getattr__ hook, then a CPython-dialect miss.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
+            let (ns_get, has_getattr): (Option<Value>, Option<Value>) = {
+                let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                match &*ns {
+                    Some(ns) => (
+                        ns.get(&Value::Str(PyString::new(name))),
+                        ns.get(&Value::Str(PyString::new("__getattr__"))),
+                    ),
+                    None => (None, None),
+                }
+            };
+            if let Some(v) = ns_get {
+                return Ok(Some(v));
+            }
+            if let Some(f) = has_getattr {
+                return call_value(
+                    interp,
+                    &module_frame(interp),
+                    &f,
+                    &[Value::Str(PyString::new(name.to_string()))],
+                    &[],
+                )
+                .map(Some);
+            }
+            return Err(raise(
+                "AttributeError",
+                format!("module '{}' has no attribute '{}'", o.name, name),
+            ));
+        }
         // W112: dict-backed legacy instances (attrs["__ap_dict__"],
         // kind != UserInstance) answer attr reads from the backing dict
         // before falling through - the 'object'-receiver AttributeError

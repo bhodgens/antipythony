@@ -4803,8 +4803,7 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                             // A1: None = length does not fit ssize_t; CPython's
                             // operator.length_hint returns the saturated
                             // PY_SSIZE_T_MAX in that case (len() itself raises).
-                            crate::iter::range_len(ints[0], ints[1], ints[2])
-                                .unwrap_or(i64::MAX)
+                            crate::iter::range_len(ints[0], ints[1], ints[2]).unwrap_or(i64::MAX)
                         }
                         _ => 0,
                     },
@@ -12626,10 +12625,8 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             let digest = sha2::Sha512::digest(&data);
                             let mut concat = data.clone();
                             concat.extend_from_slice(&digest);
-                            let mag = num_bigint::BigInt::from_bytes_be(
-                                num_bigint::Sign::Plus,
-                                &concat,
-                            );
+                            let mag =
+                                num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &concat);
                             Mt::new_seeded_big(&mag)
                         }
                         Some(_) => {
@@ -17349,8 +17346,22 @@ pub fn call_native(
         "weakref" => crate::gcsupport::call_weakref(fname, args, kwargs),
         "weakref.finalize" => crate::gcsupport::call_weakref_finalize(args, kwargs),
         // 10.02: registered C-extension modules (PyModule_AddFunctions
-        // route) dispatch through the ap-ce bridge.
-        _ => crate::ce_bridge::call_ce_module_fn(mod_name, fname, args),
+        // route) dispatch through the ap-ce bridge. Plan 10.04: Python
+        // kwargs ride a TRAILING dict positional (the bridge contract).
+        _ => {
+            let call_args: Vec<Value> = if mod_name.contains("pydantic") && !kwargs.is_empty() {
+                let mut v2 = args.to_vec();
+                let d = PyDict::new();
+                for (k, val) in kwargs {
+                    let _ = d.set(Value::Str(PyString::new(k.clone())), val.clone());
+                }
+                v2.push(Value::Dict(d));
+                v2
+            } else {
+                args.to_vec()
+            };
+            crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args)
+        }
     }
 }
 
