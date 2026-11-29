@@ -30,8 +30,16 @@ a leaf-sized unit unless noted.
   filed: dict registry-insert floor, BoundMethod mint, homogeneous int-list
   sort/compare, str.join/split fast paths, json.loads bulk scan. Sibling session
   owns fp-* worktrees (join-fast/split-fuse/sort-fair) — coordinate before dispatch.
-- Plan 10 S2/S4 remainder: threadstate/tss (17), frame-eval (5), arena (1) —
-  the T5 comfyui/torch structural chain.
+- Plan 10 S2/S4 remainder (pricing REFRESHED 2026-11-29, commit 25a710a):
+  live torch-chain wall = stdlib timeit gap + native _ctypes/dlopen (R2),
+  then a 161-symbol dlopen wall. Leaf list R1-R9 with effort estimates in
+  NEXT-T5.md: R1 stdlib sweep 2-4h, R2 _ctypes 6-12h, R3 alias band
+  (38 members, impls exist) 2-4h, R4 S1-wrapper 85 ~20-25h, R5 S1-token
+  47 ~4-6h, R6 manageddict/unstable 7 ~4-6h, R7 threadstate/tss 17
+  ~8-12h, R8 frame-eval 5 ~6-10h, R9 byte-capture/numpy re-price 2-4h.
+  Denominators on fresh e95174e build: demand 320, covered 159,
+  delta 161, S2-core 0 COMPLETE. Old walls Wall1/F1/F2/F3 all FIXED
+  (re-verified first-hand); comfyui stages 1-2 still green.
 - Plan 05 deep surfaces: serialization round-trips, model_config deprecation
   walk, real pydantic_core extension face beyond the shim (complements the
   landed shim; T4 fastapi import env = starlette/anyio staging).
