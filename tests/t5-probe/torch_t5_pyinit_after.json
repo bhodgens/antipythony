@@ -1,0 +1,30 @@
+{
+  "measured_against": "leaf-t5-pyinit release binary, built 2026-11-29 ~13:3x MST",
+  "previous_stop_R14": "torch/_C dlopen + ALL C++ static initializers complete; graceful ImportError 'extension module torch._C loaded but has no registered PyInit surface' 3/3 rc=0 (the PRE-fix pin, captured on this branch before the fix: same 3/3)",
+  "new_stop": "PAST PyInit: PyInit__C resolved via dlsym and CALLED; torch's own initModule runs: PyModule_Create2 (dialect-b CPython-layout def) succeeds -> per-module state buffer works (PyModule_GetState) -> THPGenerator_init + THPException_init + THPSize_init complete -> SEGV inside torch's THPDtype_init which calls OUR PyDict_SetItemString(state_dict, key, NULL): torch passes a still-NULL class-object global (libtorch __DATA local at file offset ~0x112fea0, symbol stripped) because an earlier *_init's class mint did not produce the object torch expects against our partial C-API surface. rc=139 (SIGSEGV) 3/3 deterministic.",
+  "runs": [
+    {
+      "rc": 139,
+      "stop": "PyDict_SetItemString+480 <= THPDtype_init+64 <= initModule+480 <= dlopen_and_run_pyinit"
+    },
+    {
+      "rc": 139,
+      "stop": "identical"
+    },
+    {
+      "rc": 139,
+      "stop": "identical"
+    }
+  ],
+  "past_pyinit": true,
+  "wheel_shaped_probe": "tests against /tmp/t5pyinit/t5wheel.cpython-314-darwin.so (compiled against live CPython 3.14 headers, multi-phase PyModuleDef_Init + Py_mod_exec): IMPORT-OK, method table callable, exec slot ran, sys.modules registration True \u2014 plus a CI-portable pin test (ap-ce exports_dlopen::tests::dlopen_and_run_pyinit_wheel_shaped_so) with a header-free hand-rolled PyModuleDef .so",
+  "files": [
+    "crates/ap-ce/src/exports_dlopen.rs (new: the dlopen+dlsym+call face, two-dialect conversion, slots walk, unit pins)",
+    "crates/ap-ce/src/api.rs (module_create dialect discriminator via fault-free C probe; per-module state for PyModule_GetState)",
+    "crates/ap-ce/c/apx_shim.c (apx_cstr_plausible + apx_foreign_cpython_object vm_read_overwrite probes; PyModule_AddStringConstant companion lives in exports.rs)",
+    "crates/ap-ce/src/exports.rs (PyModule_AddStringConstant real symbol)",
+    "crates/ap-ce/src/exports_t5r4.rs (PyModule_GetState reads api::module_states)",
+    "crates/ap-ce/src/exports_objproto.rs (PyObject_SetAttrString foreign-static-type side table)",
+    "crates/ap-run/src/importer.rs (Found::Extension arm calls dlopen_and_run_pyinit then the ce seam)"
+  ]
+}
