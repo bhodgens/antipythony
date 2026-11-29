@@ -29,11 +29,13 @@ pub mod exports_method_mem;
 pub mod exports_objproto;
 pub mod exports_pydantic;
 pub mod exports_t5r4;
+pub mod exports_t5small;
 pub mod ffi_types;
 pub mod payloads;
 pub mod runtime_ctx;
 pub mod slots;
 pub mod state;
+pub mod unicode_classify;
 pub mod value_conv;
 pub mod value_map;
 
