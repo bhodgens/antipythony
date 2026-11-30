@@ -79,11 +79,31 @@ plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
 - AST for a literal whose source had `\ud800` shows U+FFFD (the AST must stay
   ruff-valid); the runtime value is exact.
 
+## Follow-ups landed after the close-out (same day)
+
+- Issue #43 CLOSED by 4cd73e95: the fixed-decimal float arm became a Dragon4
+  shortest-mode driver in exact integer arithmetic (bignum primitives appended
+  as FN_BN_SET64..COPY = 89..94, FN_FIRST_USER 89 -> 95, FTs 118..123). 46-row
+  table plus an 1856-value sweep byte-exact; the orchestrator's independent
+  18-line table is byte-exact, including e-notation, subnormals, signed zero
+  and infinity.
+- Issue #48 CLOSED by f17d3b63: the remaining surrogate consumers (percent
+  formatting, io.StringIO, generic str_arg, json scanner, unicodedata,
+  str-subclass payloads) plus str.format_map and utf-7. A 74-shape catalog
+  moved from 8 SAME / 18 DIFF / 48 PANIC to 61 SAME / 13 DIFF / 0 PANIC; the
+  orchestrator's 10-line table and the values corpus (53/53) agree.
+- Both merged into this line as e3b9baf5 and 7da4d1d7 and re-gated: workspace
+  check clean, wasm lib 7/0, bughunt_wasmfix and corpus_wasm_sweep green, all
+  six ap-run bug-fix suites green, ap-ce 18 suites ok.
+- New follow-ups from that work: #59 sre is still Vec<char> (a surrogate raises
+  NotImplementedError), #60 UnicodeEncodeError args shape plus ascii() astral
+  escape plus str_arg in pure-text consumers, #61 wasm float(str) traps.
+
 ## Open follow-ups filed during the campaign
 
-#43 wasm float shortest round-trip, #44 wasm finally with break/continue,
+#43 (CLOSED 4cd73e95), #44 wasm finally with break/continue,
 #45 JIT bare re-raise, #46 C1 address-only weakref residual in interp.rs,
-#47 Vectorcall/VectorcallDict nargsf masking, #48 seven surrogate consumer
+#47 Vectorcall/VectorcallDict nargsf masking, #48 (CLOSED f17d3b63) seven surrogate consumer
 families still hitting the fence, #49 module `__repr__`, #50 ast fence
 debug-deadline fallback.
 
