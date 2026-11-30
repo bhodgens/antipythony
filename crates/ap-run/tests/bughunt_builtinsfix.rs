@@ -305,3 +305,100 @@ except TypeError as e:
 "#,
     );
 }
+
+/// #49: module `__repr__` must be CPython's module_repr, not the generic
+/// `<NAME object at 0x...>` form. Shape per CPython 3.14.7 on this host:
+///   pure-Python module     <module 'dataclasses' from '/.../dataclasses.py'>
+///   package submodule      <module 'urllib.parse' from '/.../urllib/parse.py'>
+///   module with no file    <module 'sys' (built-in)>
+///                          <module 'builtins' (built-in)>
+///   namespace package      <module 'nspkg' (namespace) from ['/dir/nspkg']>
+///   submodule of one       <module 'nspkg.mod' from '/dir/nspkg/mod.py'>
+/// Every run rewrites its OWN `__file__`/temp dir to `<FILE>`/`<DIR>` (the
+/// two runtimes install different trees, so the literal path can never be
+/// equal) and masks `0x...` runs to `0xADDR` (gc009 posture) — the masked
+/// bytes, the words, the quotes and the `from` join are what is pinned.
+/// NOTE (documented divergence, NOT pinned): modules this runtime builds
+/// natively (json, textwrap, math) print the `(built-in)` shape — they have
+/// no file and no extension .so, while this CPython loads them from a path.
+#[test]
+fn i49_module_repr_shapes() {
+    common::interpreter_gate();
+    check(
+        "i49-module-repr",
+        r#"
+import os, re, sys, tempfile, builtins, dataclasses, enum
+import urllib.parse
+
+
+def norm(m):
+    r = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", repr(m))
+    f = getattr(m, "__file__", None)
+    if isinstance(f, str):
+        r = r.replace(f, "<FILE>")
+    return r
+
+
+print(norm(dataclasses))
+print(norm(enum))
+print(norm(urllib.parse))
+print(norm(sys))
+print(norm(builtins))
+d = tempfile.mkdtemp()
+os.makedirs(d + "/nspkg")
+open(d + "/nspkg/mod.py", "w").write("X = 1\n")
+sys.path.insert(0, d)
+import nspkg
+import nspkg.mod
+print(repr(nspkg).replace(d, "<DIR>"))
+print(repr(nspkg.mod).replace(d, "<DIR>"))
+print(repr(sys) == repr(sys))
+print(str(sys) == repr(sys))
+"#,
+    );
+}
+
+/// #55 residual 2 + 3 (native backend): a plain function reprs
+/// `<function QUALNAME at 0x...>`, class-qualified for a method (`A.m`),
+/// and a bound method reprs CPython's
+/// `<bound method A.m of <__main__.A object at 0x...>>` — the words
+/// `bound method`, the qualname, and the receiver's repr. Addresses are
+/// live pointers on both sides, so the probe masks them (gc009 posture)
+/// and two distinct receivers must still print different raw reprs.
+#[test]
+fn i55_function_and_bound_method_repr() {
+    common::interpreter_gate();
+    check(
+        "i55-fn-repr",
+        r#"
+import re
+
+
+def mask(t):
+    return re.sub(r"0x[0-9a-fA-F]+", "0xADDR", t)
+
+
+def top():
+    pass
+
+
+class A:
+    def m(self):
+        pass
+
+
+g = lambda: 0
+print(mask(repr(top)))
+print(mask(repr(A.m)))
+print(mask(repr(g)))
+a = A()
+b = A()
+print(mask(repr(a)))
+print(mask(repr(a.m)))
+print(repr(a.m) != repr(b.m))
+print(repr(a.m) == repr(a.m))
+print(mask(str([A.m, a.m])))
+print(A.m.__qualname__)
+"#,
+    );
+}

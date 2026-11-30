@@ -218,6 +218,26 @@ impl PyObject {
         }
     }
 
+    /// The CPython `__qualname__` of a callable object when one is known:
+    /// class-body defs carry `<Class>.<name>` in `attrs["__qualname__"]`
+    /// (stamped by the class-creation paths in ap-run — issue #55 wants the
+    /// qualifier derived from existing state, no new field), otherwise the
+    /// bare `name`. A nested def has no qualname attr yet — the remaining
+    /// code-object-qualname gap tracked on #55.
+    fn repr_qualname(&self) -> String {
+        self.attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&crate::value::Value::Str(crate::PyString::new(
+                "__qualname__",
+            )))
+            .and_then(|v| match v {
+                crate::value::Value::Str(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.name.clone())
+    }
+
     /// Default-object-protocol repr: `<module.Class object at 0x…>` for
     /// instances, `<function 'f'>`-style for callables. Addresses are
     /// UNSPECIFIED (C-24) — corpus masks them (V066 splits at ' at 0x').
@@ -357,7 +377,94 @@ impl PyObject {
             // Builtin type objects repr like classes too (CPython repr(int)
             // is <class 'int'>; T2 gate finding 3: union __args__ render).
             ObjKind::Type => format!("<class '{}'>", self.name),
-            ObjKind::Function => format!("<function {0} at 0x{1:x}>", self.name, ptr),
+            // CPython module_repr (issue #49): `<module 'NAME' from 'FILE'>`
+            // for a file-backed module (the dotted name, so a package
+            // submodule shows its own name and file), `(built-in)` when the
+            // live namespace carries no usable `__file__` (native modules
+            // seed it as None — new_module), and the CPython
+            // `(namespace) from [...]` shape for a namespace package (no
+            // file, `__path__` present). Read LIVE from the module ns: the
+            // importer shares it with the execution frame, so it is the
+            // source of truth (a module object never carries a stale copy).
+            ObjKind::Module => {
+                let ns = self
+                    .module_ns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .cloned();
+                let file = ns
+                    .as_ref()
+                    .and_then(|d| d.get_str("__file__"))
+                    .and_then(|v| match v {
+                        crate::value::Value::Str(s) => Some(s.as_str().to_string()),
+                        _ => None,
+                    });
+                match file {
+                    Some(f) => format!("<module '{}' from '{}'>", self.name, f),
+                    None => {
+                        let path = ns.as_ref().and_then(|d| d.get_str("__path__"));
+                        match path {
+                            Some(p) => {
+                                let mut out = String::new();
+                                let mut active = std::collections::HashSet::new();
+                                p.fmt_repr(&mut out, &mut active);
+                                format!("<module '{}' (namespace) from {}>", self.name, out)
+                            }
+                            // CPython: `<module 'sys' (built-in)>`.
+                            None => format!("<module '{}' (built-in)>", self.name),
+                        }
+                    }
+                }
+            }
+            // CPython: `<function QUALNAME at 0x...>` — class-qualified for a
+            // method (`A.m`, issue #55 residual 3). The qualname comes from
+            // the existing `attrs["__qualname__"]` the class-creation paths
+            // stamp on every undotted function in the class namespace
+            // (classes.rs exec_class_def), so no new field is needed; a
+            // nested def (no qualname attr) keeps the bare name — the
+            // remaining code-object-qualname gap reported on #55.
+            ObjKind::Function => {
+                format!("<function {} at 0x{:x}>", self.repr_qualname(), ptr)
+            }
+            // CPython: `<bound method QUALNAME of RECEIVER-REPR>` (issue #55
+            // residual 2). The qualname rides the underlying Function (the
+            // `func` slot bind_function copies — same Gc, same attrs); the
+            // receiver renders through its own repr, recursively. Both the
+            // method address (in the receiver repr) and the receiver address
+            // are live pointers, so pins mask `0x...` and two live receivers
+            // still print differently.
+            ObjKind::BoundMethod => {
+                let qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    Some(crate::value::Value::Obj(f)) => f.repr_qualname(),
+                    _ => self.name.clone(),
+                };
+                // Snapshot the receiver OUT of the lock before recursing:
+                // the receiver's repr may reach back into this object.
+                let recv = self
+                    .self_value
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match recv {
+                    Some(crate::value::Value::Obj(r)) => {
+                        format!(
+                            "<bound method {} of {}>",
+                            qual,
+                            r.default_repr(crate::value::addr_of(&r))
+                        )
+                    }
+                    Some(other) => {
+                        let mut out = String::new();
+                        let mut active = std::collections::HashSet::new();
+                        other.fmt_repr(&mut out, &mut active);
+                        format!("<bound method {} of {}>", qual, out)
+                    }
+                    // Receiver-less (native placeholder with no binding):
+                    // keep the generic shape rather than fabricate one.
+                    None => format!("<{} object at 0x{:x}>", self.name, ptr),
+                }
+            }
             _ => format!("<{} object at 0x{:x}>", self.name, ptr),
         }
     }
