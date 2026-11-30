@@ -6103,6 +6103,23 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     if op == BinOp::Mod {
         if let Value::Str(_) = a {
             let interp = current_interp_for_bindings();
+            // B2/F1 (issue #48): a str-SUBCLASS instance IS its `__ap_str__`
+            // payload for `%` (CPython `'%s' % t` is str(t); `%r` is
+            // repr(t) of the payload). Normalize the arguments BEFORE the
+            // value-layer formatter: ap-obj is a leaf crate and cannot
+            // dispatch class payloads (and the repr stashing below would
+            // otherwise trip the as_str() fence on a surrogate payload).
+            let destr = |v: &Value| -> Value {
+                match crate::classes::str_derived_payload_pystr(v) {
+                    Some(p) => Value::Str(p),
+                    None => v.clone(),
+                }
+            };
+            let b_ds: Value = match b {
+                Value::Tuple(t) => Value::Tuple(Gc::new(Tuple(t.0.iter().map(destr).collect()))),
+                other => destr(other),
+            };
+            let b = &b_ds;
             // s023: %r over user instances must dispatch user __repr__ —
             // ap-obj's percent_format renders through the value layer
             // (fmt_repr/default_repr), which misses class-level __repr__.
@@ -6180,6 +6197,18 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
             let nb = norm(b);
             return ap_obj::ops::binop(a, mapped, &nb).map_err(Flow::from_py);
+        }
+    }
+    // B2/F1 (issue #48): a str-SUBCLASS operand contributes its PAYLOAD to
+    // `+` and the result is a PLAIN str (CPython: str.__add__ returns str, so
+    // t + '!' is 'a\ud800b!' — no subclass re-wrap).
+    if matches!(op, BinOp::Add) {
+        let sa = crate::classes::str_derived_payload_pystr(a);
+        let sb = crate::classes::str_derived_payload_pystr(b);
+        if sa.is_some() || sb.is_some() {
+            let na = sa.map(Value::Str).unwrap_or_else(|| a.clone());
+            let nb = sb.map(Value::Str).unwrap_or_else(|| b.clone());
+            return ap_obj::ops::binop(&na, mapped, &nb).map_err(Flow::from_py);
         }
     }
     // T2 (pygments _TokenType(tuple): `self + (val,)`; traceback
@@ -12908,7 +12937,12 @@ fn render_interp_value(
     let base: Vec<u8> = match conv {
         Some(Conversion::S) | None => match v {
             Value::Str(s) => s.as_bytes().to_vec(),
-            _ => str_of_value(interp, frame, v)?.into_bytes(),
+            // B2/F1 (issue #48): a str-SUBCLASS instance IS its payload —
+            // f"{t}" is the payload text, not the object repr.
+            _ => match crate::classes::str_derived_payload_pystr(v) {
+                Some(p) => p.as_bytes().to_vec(),
+                None => str_of_value(interp, frame, v)?.into_bytes(),
+            },
         },
         Some(Conversion::R) => {
             // 02.03: user __repr__ through the type first (f12).
@@ -12933,7 +12967,11 @@ fn render_interp_value(
             }
             match user_repr(interp, v, "__repr__")? {
                 Some(s) => s.into_bytes(),
-                None => ap_obj::ops::repr(v).map_err(Flow::from_py)?.into_bytes(),
+                // B2/F1 (issue #48): str-SUBCLASS `!r` is repr of the payload.
+                None => match crate::classes::str_derived_payload_pystr(v) {
+                    Some(p) => ap_obj::str_repr::str_repr(p.as_bytes()).into_bytes(),
+                    None => ap_obj::ops::repr(v).map_err(Flow::from_py)?.into_bytes(),
+                },
             }
         }
         Some(Conversion::A) => {
@@ -14056,8 +14094,11 @@ fn class_protocol_builtin(
         "str" if is_user_instance => {
             // Issue #9: str-SUBCLASS instances are str values in CPython —
             // str(s) is the PAYLOAD even with no user __str__.
-            if let Some(s) = crate::classes::str_derived_payload(subject.unwrap()) {
-                Some(Ok(Value::Str(PyString::new(s))))
+            // B2/F1 (issue #48): read the payload HANDLE (a lone surrogate
+            // cannot round-trip through `String`; the old `as_str_opt` path
+            // returned None and str(t) fell back to the object repr).
+            if let Some(p) = crate::classes::str_derived_payload_pystr(subject.unwrap()) {
+                Some(Ok(Value::Str(p)))
             } else {
                 Some(match user_repr(interp, subject.unwrap(), "__str__") {
                     Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
@@ -14710,8 +14751,11 @@ pub fn exception_value_of_instance_pub(v: &Value) -> Result<crate::exc_hier::Exc
 /// address digits are UNSPECIFIED; the prefix is byte-pinned).
 fn default_instance_repr(v: &Value) -> String {
     // Issue #9: str-SUBCLASS instances are str values — repr is the payload.
-    if let Some(s) = crate::classes::str_derived_payload(v) {
-        return ap_obj::str_repr::str_repr(&s);
+    // B2/F1 (issue #48): the payload may carry a lone surrogate, so read its
+    // BYTES (the `String` accessor returns None for WTF-8 and this fell
+    // through to the default `<T object at 0x...>` form).
+    if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+        return ap_obj::str_repr::str_repr(p.as_bytes());
     }
     match v {
         Value::Obj(o) => format!(

@@ -405,11 +405,10 @@ print('a\ud800b'.rfind('\ud800'), 'x'.find('\ud800'))
 /// same corpus shapes: iteration, comprehension, join, sorting a surrogate
 /// string.
 ///
-/// NOT pinned here: a str-SUBCLASS instance whose parked `__ap_str__`
-/// payload is a lone surrogate — `str()`/`repr()`/`print()` fall back to
-/// the default object form there (the str-subclass model renders its payload
-/// through `String`-returning helpers). It does not panic and is out of the
-/// design's pin set; filed as a follow-up.
+/// (Issue #48 closed the one shape this note used to disclaim: a str-SUBCLASS
+/// instance whose parked `__ap_str__` payload is a lone surrogate now renders
+/// the PAYLOAD for `str()`/`repr()`/`print()`/f-string/format/`%s`/`+` — see
+/// `i48_str_subclass_payload`.)
 #[test]
 fn step11_iteration_and_str_methods() {
     common::interpreter_gate();
@@ -431,3 +430,227 @@ print(len(xs), repr(xs[2]))
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue #48 (B2/F1 follow-up): the seven remaining consumer families.
+//
+// Each pin is a differential stdout+rc comparison (see `check`). RED evidence
+// was taken on the pre-change build of the same base commit: every shape below
+// either panicked at `PyString::as_str()` (rc 134) or diverged; GREEN after
+// routing the consumer to code-point/WTF-8 handling.
+// ---------------------------------------------------------------------------
+
+/// Issue #48 family 1 — `%`-formatting. `percent_format` was `String`-based
+/// (`crates/ap-obj/src/str_repr.rs`), so ANY `%s`/`%r`/`%c` over a
+/// surrogate-carrying argument (or a surrogate in the format string) panicked.
+/// Width and precision must count CODE POINTS (a lone surrogate is one).
+/// RED: `'%s' % '\ud800'` -> panic at value.rs as_str (rc 134).
+#[test]
+fn i48_pct_formatting() {
+    common::interpreter_gate();
+    check(
+        "i48-pct",
+        r#"
+s = '\ud800'
+a = 'a\ud800b'
+print(repr('%s' % s), len('%s' % s))
+print(repr('%r' % s))
+print(repr('[%5s]' % s), repr('[%-5s]' % s))
+print(repr('[%.2s]' % a), repr('[%.1s]' % a), repr('[%6.2s]' % a))
+print(repr('[%8r]' % s))
+print(repr('%c' % 0xd800), repr('%c' % s))
+print(repr('%s-%r-%s' % (a, s, 'x')))
+print(repr('%(k)s' % {'k': s}))
+print(repr('[%*s]' % (5, s)))
+print(repr('%s' % '\U0001f600'), len('%s' % '\U0001f600'))
+print(repr('%s\ud800' % 'x'))
+"#,
+    );
+}
+
+/// Issue #48 family 2 — `io.StringIO`. The buffer is WTF-8 now: writing a lone
+/// surrogate is legal in memory, `getvalue()`/`read()` return it unchanged and
+/// `write()` returns the CODE POINT count (CPython: 1, not 3 bytes).
+/// RED: `StringIO().write('\ud800')` -> panic; `getvalue()` -> U+FFFD.
+#[test]
+fn i48_stringio() {
+    common::interpreter_gate();
+    check(
+        "i48-stringio",
+        r#"
+import io
+s = '\ud800'
+a = 'a' + s + 'b'
+f = io.StringIO()
+print(f.write(s), f.getvalue() == s, len(f.getvalue()))
+g = io.StringIO()
+print(g.write(a), repr(g.getvalue()), len(g.getvalue()))
+print(repr(io.StringIO(a).getvalue()))
+h = io.StringIO()
+print('x' + s, file=h)
+print(repr(h.getvalue()))
+k = io.StringIO()
+print(s, file=k, end='')
+print(repr(k.getvalue()))
+w = io.StringIO()
+w.writelines(['a', s])
+print(repr(w.getvalue()))
+r = io.StringIO('x' + s)
+print(repr(r.read()), repr(r.read()))
+"#,
+    );
+}
+
+/// Issue #48 family 3 — generic `str_arg` coercion at the native-module
+/// boundary. CPython's rule: pure-string path ops keep the surrogate
+/// (`os.path.join`, `split`, `basename`, `normpath`, `abspath`), the
+/// existence probes answer False, and a value that crosses to the OS is a
+/// `UnicodeEncodeError` at its CODE POINT position.
+/// RED: every shape panicked (`as_str`) or silently listed the cwd.
+#[test]
+fn i48_str_coercion_paths() {
+    common::interpreter_gate();
+    check(
+        "i48-str-coercion",
+        r#"
+import os
+s = '\ud800'
+a = 'a' + s + 'b'
+print(repr(os.path.join('a' + s, 'b')))
+print(repr(os.path.join(s)))
+print(repr(os.path.basename('a' + s + '/b')))
+print(repr(os.path.split('a' + s + '/b')))
+print(repr(os.path.splitext(a + '.py')))
+print(repr(os.path.normpath(s)), repr(os.path.isabs(s)))
+print(repr(os.path.normcase(a)), repr(os.path.abspath(s)).endswith(s))
+print(os.path.exists(s), os.path.isdir(s), os.path.isfile(s), os.path.islink(s))
+for fn, path in (('stat', s), ('access', s), ('getenv', s), ('listdir', s),
+                 ('mkdir', s), ('remove', s), ('fsencode', s)):
+    try:
+        getattr(os, fn)(path, 0) if fn in ('access', 'mkdir') else getattr(os, fn)(path)
+    except UnicodeEncodeError as e:
+        print(fn, e.encoding, e.start, e.end, e.reason, str(e))
+try:
+    open(s)
+except UnicodeEncodeError as e:
+    print(str(e))
+try:
+    open('/tmp/' + s)
+except UnicodeEncodeError as e:
+    print(str(e))
+try:
+    open('\x00')
+except ValueError as e:
+    print('nul', str(e))
+"#,
+    );
+}
+
+/// Issue #48 family 4 — `json.loads` of a Python str that ALREADY carries a
+/// lone surrogate (the scanner kept `doc: &str`). It must parse; string
+/// payloads keep the WTF-8 form, and error positions are CODE POINT indices.
+/// RED: panic at the doc slice in parse_number / line_col.
+#[test]
+fn i48_json_loads_surrogate_doc() {
+    common::interpreter_gate();
+    check(
+        "i48-json-loads",
+        r#"
+import json
+s = '\ud800'
+a = 'a' + s + 'b'
+print(repr(json.loads('"' + a + '"')))
+print(repr(json.loads('{"k": "' + a + '"}')['k']))
+print(repr(json.loads('["' + s + '", 12]')))
+print(json.loads(json.dumps(s)) == s)
+print(repr(json.loads('"a\ud800b"')))
+try:
+    json.loads('"' + s + '" x')
+except json.JSONDecodeError as e:
+    print(e.msg, e.pos, e.lineno, e.colno, str(e))
+"#,
+    );
+}
+
+/// Issue #48 family 5 — `unicodedata`. A lone surrogate is `Cs` and survives
+/// every normalization form unchanged (it has no decomposition and blocks
+/// composition); a multi-code-point argument is the documented TypeError.
+/// RED: `normalize`/`category` panicked at `as_str`.
+#[test]
+fn i48_unicodedata() {
+    common::interpreter_gate();
+    check(
+        "i48-unicodedata",
+        r#"
+import unicodedata as u
+s = '\ud800'
+a = 'a' + s + 'b'
+for form in ('NFC', 'NFD', 'NFKC', 'NFKD'):
+    print(form, repr(u.normalize(form, s)), repr(u.normalize(form, a)))
+print(repr(u.normalize('NFC', 'e\u0301' + s + 'e\u0301')))
+print(repr(u.normalize('NFD', 'e\u0301' + s)))
+print(u.category(s), u.category('a'), u.category('\udfff'))
+for bad in ('', 'ab'):
+    try:
+        u.category(bad)
+    except TypeError as e:
+        print(str(e))
+"#,
+    );
+}
+
+/// Issue #48 family 6 — a str-SUBCLASS whose `__ap_str__` payload carries a
+/// lone surrogate: `str()`/`repr()`/`print()`/`len()`/f-string/format/`%s`/
+/// `+`/`==` all answer from the payload (CPython: the instance IS that str).
+/// RED: the `String`-returning helpers returned None, so these fell back to
+/// the default `<T object at 0x...>` form.
+#[test]
+fn i48_str_subclass_payload() {
+    common::interpreter_gate();
+    check(
+        "i48-str-subclass",
+        r#"
+import io
+s = '\ud800'
+a = 'a' + s + 'b'
+
+class T(str):
+    def __new__(cls, v):
+        return super().__new__(cls, v)
+
+t = T(a)
+print(repr(str(t)), repr(repr(t)), len(t))
+buf = io.StringIO()
+print(t, file=buf)
+print(repr(buf.getvalue()))
+print(repr(f"{t}"), repr(f"{t!r}"), repr(f"{t:>3}"))
+print(repr("{}".format(t)), repr(format(t)))
+print(repr('%s' % t), repr('%r' % t))
+print(t == a, a == t, t + '!', '!' + t)
+print(repr(t.upper()))
+"#,
+    );
+}
+
+/// Issue #48 behaviour diffs: `str.format_map` was MISSING (AttributeError ->
+/// rc 1 where CPython exits 0), and `'\ud800'.encode('utf-7')` raised where
+/// CPython emits the RFC 2152 UTF-16 form b'+2AA-'.
+#[test]
+fn i48_format_map_and_utf7() {
+    common::interpreter_gate();
+    check(
+        "i48-format-map-utf7",
+        r#"
+print(repr('{a}-{b}'.format_map({'a': 1, 'b': 'x'})))
+print(repr('{a}'.format_map({'a': '\ud800'})))
+try:
+    '{missing}'.format_map({})
+except KeyError as e:
+    print('KeyError', str(e))
+print('\ud800'.encode('utf-7'))
+print('a\ud800b'.encode('utf-7'))
+print('\u20ac'.encode('utf-7'), 'x\u20acy'.encode('utf-7'))
+print('\U0001f600'.encode('utf-7'))
+print(repr('\ud800'.encode('utf-7').decode('utf-7')))
+"#,
+    );
+}
