@@ -141,3 +141,42 @@ reaches this arm), and the native tier-0 repr also printing `<function m at ...>
 without the class qualifier. An enabler bug was fixed on the way:
 `prelude_gen::emit_str_snapshot` clobbered the source-string local, so
 `for c in "ab"` trapped on the second iteration.
+
+## Follow-up wave (issues #43, #44, #45, #46, #47, #48, #49, #50, #53, #55, #59, #60, #61)
+
+Thirteen follow-ups were dispatched as leaves, one per issue (two combined where
+they shared a dispatch surface). All are landed on main and closed:
+
+| issue | fix | commit |
+|---|---|---|
+| #43 | Dragon4 shortest-mode float repr (wasm) | 4cd73e95 |
+| #44 | break/continue out of wasm try/finally run the finalbody once | da21da5b |
+| #45 | JIT bare re-raise propagates; bare except matches (also carries the E1 fix and supersedes #53) | be3a9321 |
+| #46 | proxy attribute path uses token-aware weakref liveness | ab52b169 |
+| #47 | Vectorcall/VectorcallDict mask PY_VECTORCALL_ARGUMENTS_OFFSET | 5725adb6 |
+| #48 | remaining surrogate consumers (json, format, print, encode, methods) | f17d3b63 |
+| #49 | module `__repr__` (file / built-in / namespace forms) | 8c88e936 |
+| #50 | fence suite scales the debug-probe deadline, setup error otherwise | 8c0aaef4 |
+| #53 | closed as superseded by #45 (E1 duplicated) | — |
+| #55 | native function qualname + bound-method repr | 8c88e936 |
+| #59 | sre engine is code-point addressed (surrogates match) | ffc890ce |
+| #60 | UnicodeError five-field args, ascii() astral escapes, text consumers | 005d9990 |
+| #61 | wasm `float` builtin as a prelude driver | 714ef0fc |
+
+Final gate on the merged tree (main c857dc01): workspace check clean; ap-run
+suites 28/10/16/8/5/42/12/34; ap-ce 18 suites plus build_ext_gate 8; ap-obj 37;
+wasm lib 8 plus all five wasm gates; JIT pins 10; fence fast half 6; values
+corpus 53/53; 13 of 13 C-API probes (the new nargsf-offset probe byte-identical
+to CPython).
+
+Two merge defects the gate caught and this record preserves as lessons: a
+"keep both sides" resolution is only safe for hunks that are not
+self-terminated. Two of them (a `const` block and a test `CASES` array) broke
+the build until the duplicate constant and the spliced row were repaired
+(c857dc01).
+
+Still open after this wave, all characterised with repros: #44's nested-`for`
+`TEMP_LOCAL_IT` reuse, a finalbody that raises during a non-local exit running
+twice, `int(str)` trapping on wasm, #69 helper-raised exceptions bypassing the
+JIT dispatch, #70 mbc/CJK `.object` payloads, #71 the test-helper resolution
+class, and the D10/3-limb bigint gap owned by fix-wasm-bigint.
