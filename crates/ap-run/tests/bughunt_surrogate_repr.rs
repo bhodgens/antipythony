@@ -654,3 +654,93 @@ print(repr('\ud800'.encode('utf-7').decode('utf-7')))
 "#,
     );
 }
+
+/// Issue #60 item 1: UnicodeEncodeError/UnicodeDecodeError carry CPython's
+/// five constructor fields — `args` IS (encoding, object, start, end,
+/// reason) and `.object` is the REAL offending value (the old runtime
+/// re-parsed the message text and could only report b''). Covers the three
+/// probe shapes (print boundary, str.encode, decode) plus the run cases,
+/// utf-16/32, and the filesystem boundary that MUST keep refusing.
+#[test]
+fn i60_unicode_error_args_shape() {
+    common::interpreter_gate();
+    check(
+        "i60-unicode-error-args",
+        r#"
+import os
+
+def show(tag, fn):
+    try:
+        fn()
+    except UnicodeError as e:
+        print(tag, type(e).__name__)
+        print('  args:', repr(e.args))
+        print('  fields:', repr(e.encoding), repr(e.object), e.start, e.end, repr(e.reason))
+        print('  str:', str(e))
+        print('  repr:', repr(e))
+
+def p():
+    print('\ud800', flush=True)
+
+show('print-lone', p)
+show('encode-ascii', lambda: '\u00e9'.encode('ascii'))
+show('decode-utf8', lambda: b'\xff'.decode('utf-8'))
+show('encode-pair', lambda: '\ud83d\ude00'.encode('utf-8'))
+show('encode-astral-ascii', lambda: '\U0001f600'.encode('ascii'))
+show('encode-run-ascii', lambda: 'a\u00e9\u00ea'.encode('ascii'))
+show('encode-latin1', lambda: '\u0100'.encode('latin-1'))
+show('encode-utf16', lambda: '\ud800x'.encode('utf-16-le'))
+show('decode-utf16-trunc', lambda: b'\x00'.decode('utf-16-le'))
+show('fs-stat', lambda: os.stat('/tmp/' + '\ud800'))
+try:
+    bytes('\u00e9', 'ascii')
+except UnicodeEncodeError as e:
+    print('bytes-ascii:', repr(e.args), '|', str(e))
+"#,
+    );
+}
+
+/// Issue #60 item 2: ascii() escapes astral code points as \UXXXXXXXX (not a
+/// UTF-16 surrogate pair). Boundary + neighbouring escape cases: U+FFFF,
+/// U+10000, a combining mark, quotes, backslash, and lone surrogates (a
+/// repr carrying WTF-8 must escape, never panic).
+#[test]
+fn i60_ascii_astral_escape() {
+    common::interpreter_gate();
+    check(
+        "i60-ascii-astral",
+        r#"
+cases = ['\U0001f600', '\uffff', '\U00010000', 'e\u0301', '"', "'", '\\',
+         '\u00e9', '\x80', '\x00', '\t\n', '\ud800', 'ab\U0001f600cd']
+for c in cases:
+    print(ascii(c))
+print(ascii(['\U0001f600', '\ud800']))
+print(ascii({'\ud800': 1}))
+print(ascii('\ud83d\ude00'))
+"#,
+    );
+}
+
+/// Issue #60 item 3: pure-text consumers (textwrap.*, time.strftime) take a
+/// lone surrogate as TEXT — no filesystem-encoding refusal. The fs boundary
+/// itself keeps raising (pinned in the item-1 probe via os.stat).
+#[test]
+fn i60_text_consumers_accept_surrogates() {
+    common::interpreter_gate();
+    check(
+        "i60-text-consumers",
+        r#"
+import textwrap, time
+
+t = '\ud800abc def'
+print(repr(textwrap.fill(t, width=10)))
+print(repr(textwrap.wrap(t, width=10)))
+print(repr(textwrap.shorten('\ud800abc def ghi', width=12)))
+print(repr(textwrap.indent('a\ud800\nb', '  ')))
+print(repr(textwrap.dedent('  a\ud800\n  b')))
+print(repr(textwrap.TextWrapper(width=8).wrap(t)))
+print(repr(time.strftime('\ud800%Y-%m', (2024, 1, 2, 0, 0, 0, 1, 2, 0))))
+print(repr(textwrap.fill('plain ascii text', width=8)))
+"#,
+    );
+}

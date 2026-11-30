@@ -6503,7 +6503,7 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             None => return Some(Err(raise("TypeError", "missing receiver argument"))),
         };
         let text = match args.get(1) {
-            Some(v) => match str_arg(v, "wrap") {
+            Some(v) => match str_arg_wtf8(v, "wrap") {
                 Ok(t) => t,
                 Err(e) => return Some(Err(e)),
             },
@@ -6521,86 +6521,112 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             _ => return Some(Err(raise("TypeError", "bad TextWrapper receiver"))),
         };
         return Some(Ok(list(
-            wrap_text(&text, width).into_iter().map(s).collect(),
+            wrap_text_bytes(&text, width)
+                .into_iter()
+                .map(s_wtf8)
+                .collect(),
         )));
     }
     let r: BResult = (|| -> BResult {
         match name {
             "wrap" => {
-                let text = str_arg(required(args, "wrap")?, "wrap")?;
+                let text = str_arg_wtf8(required(args, "wrap")?, "wrap")?;
                 let width = kw(kwargs, "width")
                     .map(as_int_i64)
                     .transpose()?
                     .unwrap_or(70);
                 Ok(list(
-                    wrap_text(&text, width as usize)
+                    wrap_text_bytes(&text, width as usize)
                         .into_iter()
-                        .map(s)
+                        .map(s_wtf8)
                         .collect(),
                 ))
             }
             "fill" => {
-                let text = str_arg(required(args, "fill")?, "fill")?;
+                let text = str_arg_wtf8(required(args, "fill")?, "fill")?;
                 let width = kw(kwargs, "width")
                     .map(as_int_i64)
                     .transpose()?
                     .unwrap_or(70);
-                Ok(s(wrap_text(&text, width as usize).join("\n")))
+                let mut out: Vec<u8> = Vec::new();
+                for (i, ln) in wrap_text_bytes(&text, width as usize).into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(&ln);
+                }
+                Ok(s_wtf8(out))
             }
             "dedent" => {
-                let text = str_arg(required(args, "dedent")?, "dedent")?;
-                Ok(s(dedent_text(&text)))
+                let text = str_arg_wtf8(required(args, "dedent")?, "dedent")?;
+                Ok(s_wtf8(dedent_bytes(&text)))
             }
             "indent" => {
-                let text = str_arg(required(args, "indent")?, "indent")?;
-                let prefix = match args.get(1) {
-                    Some(Value::Str(x)) => x.as_str().to_string(),
-                    _ => String::new(),
+                let text = str_arg_wtf8(required(args, "indent")?, "indent")?;
+                let prefix: Vec<u8> = match args.get(1) {
+                    Some(Value::Str(x)) => x.as_bytes().to_vec(),
+                    _ => Vec::new(),
                 };
                 let pred = match kw(kwargs, "predicate") {
                     Some(v) => Some(callable_name(v)?),
                     None => None,
                 };
-                let out: Vec<String> = text
-                    .split('\n')
-                    .map(|ln| {
-                        let add = match &pred {
-                            None => !ln.trim().is_empty(),
-                            Some(p) => call_named(p, &[s(ln)]).map(|v| truthy(&v)).unwrap_or(false),
-                        };
-                        if add {
-                            format!("{prefix}{ln}")
-                        } else {
-                            ln.to_string()
-                        }
-                    })
-                    .collect();
-                Ok(s(out.join("\n")))
+                let mut out: Vec<u8> = Vec::new();
+                for (i, ln) in text.split(|&b| b == b'\n').enumerate() {
+                    if i > 0 {
+                        out.push(b'\n');
+                    }
+                    let add = match &pred {
+                        None => !wtf8_all_whitespace(ln),
+                        Some(p) => call_named(p, &[s_wtf8(ln.to_vec())])
+                            .map(|v| truthy(&v))
+                            .unwrap_or(false),
+                    };
+                    if add {
+                        out.extend_from_slice(&prefix);
+                    }
+                    out.extend_from_slice(ln);
+                }
+                Ok(s_wtf8(out))
             }
             // s027 (CPython shorten): collapse whitespace; then return the
             // longest prefix of whole words such that prefix+placeholder fits
             // width (CPython wraps with the placeholder glued to the end and
             // drops any truncated remainder).
             "shorten" => {
-                let text = str_arg(required(args, "shorten")?, "shorten")?;
+                let text = str_arg_wtf8(required(args, "shorten")?, "shorten")?;
                 let width = kw(kwargs, "width")
                     .map(as_int_i64)
                     .transpose()?
                     .unwrap_or(70) as usize;
-                let placeholder = match kw(kwargs, "placeholder") {
-                    Some(Value::Str(x)) => x.as_str().to_string(),
-                    _ => "[...]".to_string(),
+                let placeholder: Vec<u8> = match kw(kwargs, "placeholder") {
+                    Some(Value::Str(x)) => x.as_bytes().to_vec(),
+                    _ => b"[...]".to_vec(),
                 };
-                let words: Vec<&str> = text.split_whitespace().collect();
-                let ph_len = placeholder.chars().count();
-                let mut kept: Vec<&str> = Vec::new();
+                let words = wtf8_split_whitespace(&text);
+                let ph_len = ap_obj::wtf8::code_points(&placeholder).len();
+                // CPython collapses whitespace first and returns the text
+                // UNCHANGED when it already fits the width (probed).
+                let collapsed_len: usize = words
+                    .iter()
+                    .map(|w| ap_obj::wtf8::code_points(w).len())
+                    .sum::<usize>()
+                    + words.len().saturating_sub(1);
+                if collapsed_len <= width {
+                    let mut out: Vec<u8> = Vec::new();
+                    for (i, w) in words.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b' ');
+                        }
+                        out.extend_from_slice(w);
+                    }
+                    return Ok(s_wtf8(out));
+                }
+                let mut kept: Vec<&[u8]> = Vec::new();
                 let mut cur = 0usize;
                 for w in &words {
-                    let add = if kept.is_empty() {
-                        w.chars().count()
-                    } else {
-                        w.chars().count() + 1
-                    };
+                    let wlen = ap_obj::wtf8::code_points(w).len();
+                    let add = if kept.is_empty() { wlen } else { wlen + 1 };
                     if cur + add + ph_len <= width {
                         kept.push(w);
                         cur += add;
@@ -6611,12 +6637,18 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                 if kept.is_empty() {
                     // CPython returns just the placeholder when even one word
                     // does not fit.
-                    return Ok(s(placeholder));
+                    return Ok(s_wtf8(placeholder));
                 }
-                let mut out = kept.join(" ");
-                out.push(' ');
-                out.push_str(&placeholder);
-                Ok(s(out))
+                let mut out: Vec<u8> = Vec::new();
+                for (i, w) in kept.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(w);
+                }
+                out.push(b' ');
+                out.extend_from_slice(&placeholder);
+                Ok(s_wtf8(out))
             }
             _ => Err(raise("SystemError", format!("textwrap fn {name} unbound"))),
         }
@@ -6744,7 +6776,17 @@ pub(crate) fn fs_encode_error(bytes: &[u8]) -> Flow {
             end - 1
         )
     };
-    raise("UnicodeEncodeError", msg)
+    // Issue #60: the real offending str rides the exception payload
+    // (.object); the materializer no longer re-parses the message.
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeEncodeError",
+        msg,
+        "utf-8",
+        Value::Str(PyString::from_wtf8(bytes.to_vec())),
+        start as i64,
+        end as i64,
+        "surrogates not allowed",
+    )
 }
 
 /// B2/F1 (issue #48): the raw BYTES of a str-like argument (a lone surrogate
@@ -6815,24 +6857,78 @@ pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
     }
 }
 
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
+/// Issue #60: decode one WTF-8 code point at byte `i` (lone surrogates kept).
+fn wtf8_cp_at(b: &[u8], i: usize) -> (u32, usize) {
+    ap_obj::wtf8::decode_at(b, i).unwrap_or((0xFFFD, 1))
+}
+
+/// Unicode-whitespace test on a code point; a lone surrogate is not space.
+fn cp_is_whitespace(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(|c| c.is_whitespace())
+}
+
+/// Split a WTF-8 payload on Unicode whitespace (byte slices, no re-encoding).
+fn wtf8_split_whitespace(b: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() {
+            let (cp, n) = wtf8_cp_at(b, i);
+            if cp_is_whitespace(cp) {
+                i += n;
+            } else {
+                break;
+            }
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() {
+            let (cp, n) = wtf8_cp_at(b, i);
+            if cp_is_whitespace(cp) {
+                break;
+            }
+            i += n;
+        }
+        out.push(&b[start..i]);
+    }
+    out
+}
+
+/// True when every code point is Unicode whitespace (bytes-level `trim()`).
+fn wtf8_all_whitespace(b: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < b.len() {
+        let (cp, n) = wtf8_cp_at(b, i);
+        if !cp_is_whitespace(cp) {
+            return false;
+        }
+        i += n;
+    }
+    true
+}
+
+/// Issue #60: the pure-text wrap on WTF-8 bytes — a lone surrogate is an
+/// ordinary non-space code point (CPython textwrap accepts it as text).
+fn wrap_text_bytes(text: &[u8], width: usize) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
     // D7 (memperf audit 2026-11-06): running char-count of `cur` instead of
     // `cur.chars().count()` re-count per word (O(chars×words)).
     let mut cur_len = 0usize;
-    for word in text.split_whitespace() {
-        let wlen = word.chars().count();
+    for word in wtf8_split_whitespace(text) {
+        let wlen = ap_obj::wtf8::code_points(word).len();
         if cur.is_empty() {
-            cur = word.to_string();
+            cur.extend_from_slice(word);
             cur_len = wlen;
         } else if cur_len + 1 + wlen <= width {
-            cur.push(' ');
-            cur.push_str(word);
+            cur.push(b' ');
+            cur.extend_from_slice(word);
             cur_len += 1 + wlen;
         } else {
             lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
+            cur.extend_from_slice(word);
             cur_len = wlen;
         }
     }
@@ -6842,35 +6938,34 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn dedent_text(text: &str) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut margin: Option<String> = None;
+/// Issue #60: byte-level dedent (splits on '\n'; margin is the common
+/// leading-space run of non-blank lines — same rule as the old &str arm).
+fn dedent_bytes(text: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+    let mut margin: Option<usize> = None;
     for ln in &lines {
-        if ln.trim().is_empty() {
+        if wtf8_all_whitespace(ln) {
             continue;
         }
-        let indent: String = ln.chars().take_while(|c| *c == ' ').collect();
+        let indent = ln.iter().take_while(|&&b| b == b' ').count();
         margin = Some(match margin {
             None => indent,
-            Some(m) => {
-                let mut common = String::new();
-                for (a, b) in m.chars().zip(indent.chars()) {
-                    if a == b {
-                        common.push(a);
-                    } else {
-                        break;
-                    }
-                }
-                common
-            }
+            Some(m) => m.min(indent),
         });
     }
-    let margin = margin.unwrap_or_default();
-    lines
-        .into_iter()
-        .map(|ln| ln.strip_prefix(margin.as_str()).unwrap_or(ln).to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let margin = margin.unwrap_or(0);
+    let mut out: Vec<u8> = Vec::new();
+    for (i, ln) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        if ln.len() >= margin && ln[..margin].iter().all(|&b| b == b' ') {
+            out.extend_from_slice(&ln[margin..]);
+        } else {
+            out.extend_from_slice(ln);
+        }
+    }
+    out
 }
 
 // ===========================================================================
@@ -12064,12 +12159,14 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 ))
             }
             "strftime" => {
-                let fmt = str_arg(required(args, "strftime")?, "strftime")?;
+                // Issue #60: the format is PURE TEXT — a lone surrogate is a
+                // literal character, not a filesystem encoding failure.
+                let fmt = str_arg_wtf8(required(args, "strftime")?, "strftime")?;
                 let st = args
                     .get(1)
                     .ok_or_else(|| raise("TypeError", "strftime() missing required argument"))?;
                 let f9 = struct_time_fields(st)?;
-                Ok(s(strftime_fmt(&fmt, &f9)))
+                Ok(Value::Str(PyString::from_wtf8(strftime_fmt_b(&fmt, &f9))))
             }
             "strptime" => {
                 let text = str_arg(required(args, "strptime")?, "strptime")?;
@@ -12166,26 +12263,40 @@ fn struct_time_fields(v: &Value) -> Result<[i64; 9], Flow> {
     }
 }
 
-fn strftime_fmt(fmt: &str, f9: &[i64; 9]) -> String {
-    let mut out = String::new();
-    let mut it = fmt.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '%' {
-            out.push(c);
+/// Issue #60: byte-level strftime. Directives are ASCII, so every non-`%`
+/// byte (including a lone surrogate's WTF-8 sequence) is copied verbatim —
+/// the old &str arm could not see a surrogate at all.
+fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let b = fmt[i];
+        i += 1;
+        if b != b'%' {
+            out.push(b);
             continue;
         }
-        match it.next() {
-            Some('Y') => out.push_str(&format!("{:04}", f9[0])),
-            Some('y') => out.push_str(&format!("{:02}", f9[0] % 100)),
-            Some('m') => out.push_str(&format!("{:02}", f9[1])),
-            Some('d') => out.push_str(&format!("{:02}", f9[2])),
-            Some('H') => out.push_str(&format!("{:02}", f9[3])),
-            Some('M') => out.push_str(&format!("{:02}", f9[4])),
-            Some('S') => out.push_str(&format!("{:02}", f9[5])),
-            Some('a') => out.push_str(
-                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(f9[6].rem_euclid(7)) as usize],
+        let spec = if i < fmt.len() {
+            let s = fmt[i];
+            i += 1;
+            Some(s)
+        } else {
+            None
+        };
+        match spec {
+            Some(b'Y') => out.extend_from_slice(format!("{:04}", f9[0]).as_bytes()),
+            Some(b'y') => out.extend_from_slice(format!("{:02}", f9[0] % 100).as_bytes()),
+            Some(b'm') => out.extend_from_slice(format!("{:02}", f9[1]).as_bytes()),
+            Some(b'd') => out.extend_from_slice(format!("{:02}", f9[2]).as_bytes()),
+            Some(b'H') => out.extend_from_slice(format!("{:02}", f9[3]).as_bytes()),
+            Some(b'M') => out.extend_from_slice(format!("{:02}", f9[4]).as_bytes()),
+            Some(b'S') => out.extend_from_slice(format!("{:02}", f9[5]).as_bytes()),
+            Some(b'a') => out.extend_from_slice(
+                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                    [(f9[6].rem_euclid(7)) as usize]
+                    .as_bytes(),
             ),
-            Some('A') => out.push_str(
+            Some(b'A') => out.extend_from_slice(
                 [
                     "Monday",
                     "Tuesday",
@@ -12194,15 +12305,17 @@ fn strftime_fmt(fmt: &str, f9: &[i64; 9]) -> String {
                     "Friday",
                     "Saturday",
                     "Sunday",
-                ][(f9[6].rem_euclid(7)) as usize],
+                ][(f9[6].rem_euclid(7)) as usize]
+                    .as_bytes(),
             ),
-            Some('b') | Some('h') => out.push_str(
+            Some(b'b') | Some(b'h') => out.extend_from_slice(
                 [
                     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
                     "Dec",
-                ][(f9[1].clamp(1, 12) - 1) as usize],
+                ][(f9[1].clamp(1, 12) - 1) as usize]
+                    .as_bytes(),
             ),
-            Some('B') => out.push_str(
+            Some(b'B') => out.extend_from_slice(
                 [
                     "January",
                     "February",
@@ -12216,16 +12329,17 @@ fn strftime_fmt(fmt: &str, f9: &[i64; 9]) -> String {
                     "October",
                     "November",
                     "December",
-                ][(f9[1].clamp(1, 12) - 1) as usize],
+                ][(f9[1].clamp(1, 12) - 1) as usize]
+                    .as_bytes(),
             ),
-            Some('j') => out.push_str(&format!("{:03}", f9[7])),
-            Some('p') => out.push_str(if f9[3] < 12 { "AM" } else { "PM" }),
-            Some('%') => out.push('%'),
+            Some(b'j') => out.extend_from_slice(format!("{:03}", f9[7]).as_bytes()),
+            Some(b'p') => out.extend_from_slice(if f9[3] < 12 { b"AM" } else { b"PM" }),
+            Some(b'%') => out.push(b'%'),
             Some(other) => {
-                out.push('%');
+                out.push(b'%');
                 out.push(other);
             }
-            None => out.push('%'),
+            None => out.push(b'%'),
         }
     }
     out

@@ -200,6 +200,9 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             return Ok(txt.clone());
         }
         if o.kind == ap_obj::ObjKind::Exception {
+            if let Some(msg) = crate::interp::unicode_error_instance_msg(o) {
+                return Ok(msg);
+            }
             let exc = crate::exc_hier::ExceptionValue::new(
                 &o.name,
                 o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
@@ -431,7 +434,17 @@ fn print_encode_error(bytes: &[u8]) -> Flow {
             end - 1
         )
     };
-    raise("UnicodeEncodeError", msg)
+    // Issue #60: carry the offending VALUE (the failing print piece) so the
+    // materialized instance has .object/.args without re-parsing the text.
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeEncodeError",
+        msg,
+        "utf-8",
+        Value::Str(PyString::from_wtf8(bytes.to_vec())),
+        start as i64,
+        end as i64,
+        "surrogates not allowed",
+    )
 }
 
 /// print(file=...): write through any object with .write() (wave-107).
@@ -5357,29 +5370,31 @@ fn issubclass_check(c: &Value, info: &Value) -> Result<Value, Flow> {
 }
 
 /// ascii(obj): repr with non-ASCII escaped.
+///
+/// Issue #60: CPython's `ascii()` is `repr()` with `\xNN` (0x80..0xFF),
+/// `\uNNNN` (BMP) and `\UNNNNNNNN` (astral) escapes — the old arm emitted
+/// an astral code point as a UTF-16 surrogate pair (`\ud83d\ude00`).
+/// The scan runs on CODE POINTS so a repr carrying a lone surrogate
+/// (WTF-8) is escaped instead of tripping the `as_str()` fence.
 pub fn builtin_ascii(args: &[Value]) -> BResult {
     let r = builtin_repr(args)?;
-    let s = match &r {
-        Value::Str(x) => x.as_str().to_string(),
-        _ => String::new(),
+    let bytes = match &r {
+        Value::Str(x) => x.as_bytes(),
+        _ => &[][..],
     };
-    let mut out = String::new();
-    for c in s.chars() {
-        let cp = c as u32;
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    for cp in ap_obj::wtf8::code_points(bytes) {
         if cp < 0x80 {
-            out.push(c);
+            out.push(cp as u8);
         } else if cp <= 0xFF {
-            out.push_str(&format!("\\x{:02x}", cp));
+            out.extend_from_slice(format!("\\x{:02x}", cp).as_bytes());
         } else if cp <= 0xFFFF {
-            out.push_str(&format!("\\u{:04x}", cp));
+            out.extend_from_slice(format!("\\u{:04x}", cp).as_bytes());
         } else {
-            let cp2 = cp - 0x10000;
-            let hi = 0xD800 + (cp2 >> 10);
-            let lo = 0xDC00 + (cp2 & 0x3FF);
-            out.push_str(&format!("\\u{:04x}\\u{:04x}", hi, lo));
+            out.extend_from_slice(format!("\\U{:08x}", cp).as_bytes());
         }
     }
-    Ok(Value::Str(PyString::new(out)))
+    Ok(Value::Str(PyString::from_wtf8(out)))
 }
 
 /// delattr(obj, name) — module namespaces support unbinding.
@@ -5950,16 +5965,16 @@ pub fn call_builtin(
                 {
                     return Err(raise("LookupError", format!("unknown encoding: {codec}")));
                 }
-                if sv.as_str().is_ascii() {
-                    Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec())))
-                } else if codec.eq_ignore_ascii_case("ascii") {
-                    Err(raise(
-                        "UnicodeEncodeError",
-                        "'ascii' codec can't encode characters in position 0-3: ordinal not in range(128)",
-                    ))
+                // Issue #60: the codec engine carries the real object and the
+                // exact CPython message (the old arm hardcoded a "position
+                // 0-3" text and panicked on a lone surrogate's as_str()).
+                let canon = if codec.eq_ignore_ascii_case("ascii") {
+                    "ascii"
                 } else {
-                    Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec())))
-                }
+                    "utf-8"
+                };
+                crate::surr_codec::encode_bytes(sv.as_bytes(), canon, "strict")
+                    .map(|b| Value::Bytes(Gc::new(b)))
             }
             Some(other) => {
                 // bytes(iterable of ints).

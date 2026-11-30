@@ -2885,12 +2885,17 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 )))
             } else {
                 let bad = b.iter().position(|&x| x >= 0x80).unwrap_or(0);
-                Err(raise(
+                Err(crate::exc_hier::unicode_error_flow(
                     "UnicodeDecodeError",
                     format!(
                         "'ascii' codec can't decode byte 0x{:02x} in position {bad}: ordinal not in range(128)",
                         b[bad]
                     ),
+                    "ascii",
+                    Value::Bytes(Gc::new(b.to_vec())),
+                    bad as i64,
+                    bad as i64 + 1,
+                    "ordinal not in range(128)",
                 ))
             }
         }
@@ -3010,12 +3015,17 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
                 out.push(cp as u8);
             }
             if let Some((pos, cp)) = bad {
-                return Err(raise(
+                return Err(crate::exc_hier::unicode_error_flow(
                     "UnicodeEncodeError",
                     format!(
                         "'latin-1' codec can't encode character '\\u{:04x}' in position {pos}: ordinal not in range(256)",
                         cp
                     ),
+                    "latin-1",
+                    Value::Str(PyString::from_wtf8(s.to_vec())),
+                    pos as i64,
+                    pos as i64 + 1,
+                    "ordinal not in range(256)",
                 ));
             }
             Ok(Value::Bytes(Gc::new(out)))

@@ -3030,39 +3030,47 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
     next
 }
 
-/// V016: extract (start, end) from a Unicode{En,De}codeError message:
-/// "... in position N: ..." -> (N, N+1); "... in position N-M: ..." -> (N, M+1).
-/// Defaults (0, 1) when the shape does not match.
-fn parse_unicode_err_positions(msg: &str) -> (i64, i64) {
-    if let Some(p) = msg.find(" in position ") {
-        let rest = &msg[p + " in position ".len()..];
-        let end_idx = rest.find(':').unwrap_or(rest.len());
-        let spec = &rest[..end_idx];
-        if let Some(dash) = spec.find('-') {
-            if let (Ok(a), Ok(b)) = (
-                spec[..dash].trim().parse::<i64>(),
-                spec[dash + 1..].trim().parse::<i64>(),
-            ) {
-                return (a, b + 1);
-            }
-        } else if let Ok(a) = spec.trim().parse::<i64>() {
-            return (a, a + 1);
-        }
+/// Issue #60: `str()` of a Unicode codec-error INSTANCE is the recorded
+/// formatted message (CPython overrides BaseException.__str__ there), not a
+/// join of the five args. The materializer records it as `__ap_msg__`.
+pub(crate) fn unicode_error_instance_msg(o: &ap_obj::PyObject) -> Option<String> {
+    if !matches!(
+        o.name.as_str(),
+        "UnicodeEncodeError" | "UnicodeDecodeError"
+    ) {
+        return None;
     }
-    (0, 1)
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&Value::Str(PyString::new("__ap_msg__")))
+    {
+        Some(Value::Str(sv)) => Some(match sv.as_str_opt() {
+            Some(s) => s.to_string(),
+            None => String::from_utf8_lossy(sv.as_bytes()).into_owned(),
+        }),
+        _ => None,
+    }
 }
 
-/// B7: materialize a UnicodeDecodeError/UnicodeEncodeError instance with
-/// CPython's .encoding/.object/.reason/.start/.end attributes. The message
-/// shape is "'{codec}' codec can't {encode|decode} ... in position N[:M]: {reason}".
-pub(crate) fn unicode_error_instance(class: &str, msg: &str) -> Option<Value> {
+/// B7: the Unicode codec-error fields (encoding, object, start, end,
+/// reason) parsed from a formatted message. Issue #60: this is now only the
+/// LEGACY fallback for raise sites that still pass a bare message — the
+/// primary path carries a structured `ExceptionValue::unicode_error` whose
+/// `.object` is the real offending value. The parse can never recover the
+/// object bytes, so it reports `b''` (CPython always has them).
+pub(crate) fn unicode_error_parts(
+    class: &str,
+    msg: &str,
+) -> Option<(String, Value, i64, i64, String)> {
     if class != "UnicodeDecodeError" && class != "UnicodeEncodeError" {
         return None;
     }
     // Parse "'<codec>' codec can't <verb> ... in position <spec>: <reason>"
     let first = msg.find('\'')?;
     let second = msg[first + 1..].find('\'').map(|i| first + 1 + i)?;
-    let encoding = &msg[first + 1..second];
+    let encoding = msg[first + 1..second].to_string();
     let rest = &msg[second + 1..];
     let pos_kw = rest.find(" in position ")?;
     let after = &rest[pos_kw + " in position ".len()..];
@@ -3077,33 +3085,7 @@ pub(crate) fn unicode_error_instance(class: &str, msg: &str) -> Option<Value> {
         let a: i64 = spec.trim().parse().ok()?;
         (a, a + 1)
     };
-    // The object bytes are not recoverable from the message; CPython always
-    // has them, but b"" is the best available approximation here.
-    let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, class);
-    {
-        let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = a.set(
-            Value::Str(PyString::new("encoding")),
-            Value::Str(PyString::new(encoding)),
-        );
-        let _ = a.set(
-            Value::Str(PyString::new("object")),
-            Value::Bytes(Gc::new(Vec::new())),
-        );
-        let _ = a.set(
-            Value::Str(PyString::new("reason")),
-            Value::Str(PyString::new(reason)),
-        );
-        let _ = a.set(
-            Value::Str(PyString::new("start")),
-            Value::Int(ap_obj::Int::from_i64(start)),
-        );
-        let _ = a.set(
-            Value::Str(PyString::new("end")),
-            Value::Int(ap_obj::Int::from_i64(end)),
-        );
-    }
-    Some(Value::Obj(o))
+    Some((encoding, Value::Bytes(Gc::new(Vec::new())), start, end, reason))
 }
 
 fn exception_instance(exc: &ExceptionValue) -> Value {
@@ -3172,47 +3154,69 @@ fn exception_instance(exc: &ExceptionValue) -> Value {
             Value::Bool(exc.cause.is_some()),
         );
     }
-    // V016: UnicodeEncodeError/UnicodeDecodeError instances carry
-    // start/end code-point (encode) or byte (decode) attributes that
-    // CPython parses from the message shape. Both attribute reads
-    // (probed: e.start == 1 on a position-1 error) gate this derivation;
-    // other exception classes never see the attrs.
+    // V016/B7/#60: UnicodeEncodeError/UnicodeDecodeError carry CPython's
+    // five fields — `.args` IS (encoding, object, start, end, reason) and
+    // the same values materialize as .encoding/.object/.reason/.start/.end.
+    // Structured raise sites hand us the real object; the legacy
+    // message-parse fallback (unconverted sites) keeps object=b"".
     if matches!(
         exc.class.as_str(),
         "UnicodeEncodeError" | "UnicodeDecodeError"
     ) {
-        let text = match exc.args.first() {
-            Some(Value::Str(sv)) => sv.as_str().to_string(),
-            _ => String::new(),
-        };
-        let (s, e) = parse_unicode_err_positions(&text);
-        // B7: .encoding/.reason/.object attrs in addition to start/end.
-        // Collect first, then write once (no nested attrs lock).
-        let extra: Vec<(String, Value)> = match unicode_error_instance(&exc.class, &text) {
-            Some(Value::Obj(io)) => {
-                let ia = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                ["encoding", "object", "reason"]
-                    .iter()
-                    .filter_map(|k| {
-                        ia.get(&Value::Str(PyString::new(*k)))
-                            .map(|v| (k.to_string(), v))
-                    })
-                    .collect()
+        let parts = match &exc.unicode_error {
+            Some(u) => Some((
+                u.encoding.clone(),
+                u.object.clone(),
+                u.start,
+                u.end,
+                u.reason.clone(),
+            )),
+            None => {
+                let text = match exc.args.first() {
+                    Some(Value::Str(sv)) => sv.as_str_opt().unwrap_or_default().to_string(),
+                    _ => String::new(),
+                };
+                unicode_error_parts(&exc.class, &text)
             }
-            _ => Vec::new(),
         };
-        let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        for (k, v) in extra {
-            let _ = a.set(Value::Str(PyString::new(k)), v);
+        if let Some((encoding, object, s, e, reason)) = parts {
+            *o.args.lock().unwrap_or_else(|p| p.into_inner()) = vec![
+                Value::Str(PyString::new(encoding.clone())),
+                object.clone(),
+                Value::Int(ap_obj::Int::from_i64(s)),
+                Value::Int(ap_obj::Int::from_i64(e)),
+                Value::Str(PyString::new(reason.clone())),
+            ];
+            let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            // Issue #60: these classes' str() is the formatted message, not
+            // the args join — carry it for instance-derived renderings.
+            let msg: Vec<u8> = match (&exc.unicode_error, exc.args.first()) {
+                (Some(u), _) => u.message.as_bytes().to_vec(),
+                (None, Some(Value::Str(sv))) => sv.as_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+            let _ = a.set(
+                Value::Str(PyString::new("__ap_msg__")),
+                Value::Str(PyString::from_wtf8(msg)),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("encoding")),
+                Value::Str(PyString::new(encoding)),
+            );
+            let _ = a.set(Value::Str(PyString::new("object")), object);
+            let _ = a.set(
+                Value::Str(PyString::new("reason")),
+                Value::Str(PyString::new(reason)),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("start")),
+                Value::Int(ap_obj::Int::from_i64(s)),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("end")),
+                Value::Int(ap_obj::Int::from_i64(e)),
+            );
         }
-        let _ = a.set(
-            Value::Str(PyString::new("start")),
-            Value::Int(ap_obj::Int::from_i64(s)),
-        );
-        let _ = a.set(
-            Value::Str(PyString::new("end")),
-            Value::Int(ap_obj::Int::from_i64(e)),
-        );
     }
     // Carry the class payload back-ref when the class is a real class.
     let interp = current_interp_for_bindings();
@@ -3493,6 +3497,12 @@ fn exception_value_of_instance(v: &Value) -> Result<ExceptionValue, Flow> {
         None => o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
     };
     let mut ev = ExceptionValue::new(&o.name, args);
+    // Issue #60: a Unicode codec-error instance renders through its recorded
+    // formatted message (CPython overrides BaseException.__str__); the
+    // five-field `.args` tuple stays on the instance itself.
+    if let Some(msg) = unicode_error_instance_msg(o) {
+        ev.args = vec![Value::Str(PyString::new(msg))];
+    }
     // T2 fix: keep the instance so except-clause matching can walk the
     // USER class MRO. Without it, a user exception (e.g. pluggy's
     // OutcomeException(BaseException)) thrown through gen.throw() has
@@ -13024,6 +13034,11 @@ fn str_of_value(interp: &Arc<Interpreter>, _frame: &Arc<Frame>, v: &Value) -> Re
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
             // str(exc): zero args -> '', one arg -> str(arg), KeyError ->
             // repr(key), multi -> ", ".join(str(arg)) (S-06-7).
+            // Issue #60: Unicode codec errors override that with their
+            // recorded formatted message.
+            if let Some(msg) = unicode_error_instance_msg(o) {
+                return Ok(msg);
+            }
             let exc = ExceptionValue::new(
                 &o.name,
                 o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
