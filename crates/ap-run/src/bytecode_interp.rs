@@ -669,7 +669,11 @@ fn raise_op(
             None => {
                 return Err(raise_flow(
                     "RuntimeError",
-                    "No active exception to re-raise",
+                    // CPython 3.14.7: `raise` with no active exception is
+                    // "No active exception to reraise" (no hyphen). The
+                    // JIT helper (ap-codegen-native h_reraise) and the wasm
+                    // backend (EXW011) already use this exact text.
+                    "No active exception to reraise",
                 ))
             }
         };

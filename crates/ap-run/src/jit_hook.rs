@@ -1587,6 +1587,7 @@ fn temp_of_inst(i: &cfg::Inst) -> cfg::TempId {
         }
         Inst::StoreAttr(_, _, v) => *v,
         Inst::MatchExc(_, _, dst) => *dst,
+        Inst::StageExc(dst) => *dst,
         Inst::Print(v) => *v,
         _ => cfg::TempId(0),
     }

@@ -71,8 +71,6 @@ pub struct ExecCtx {
     pub pending_exc: Option<PyException>,
     /// Open exception-region stack (PushExcInfo/PopExcInfo discipline).
     pub exc_stack: Vec<u32>,
-    /// Region id whose handler is currently matching (MatchExc writes).
-    pub match_region: u32,
     /// The exception object bound by MatchExc (host reads for `as n`).
     pub matched_exc: Option<PyException>,
     /// stdout accumulator (h_print writes; the host drains).
@@ -103,7 +101,6 @@ impl ExecCtx {
             ret: Value::None,
             pending_exc: None,
             exc_stack: Vec::new(),
-            match_region: u32::MAX,
             matched_exc: None,
             out: Vec::new(),
             host,
@@ -573,36 +570,89 @@ pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
     }
 }
 
-/// MatchExc: bind the in-flight exception for the region's handler chain.
-/// The typed-handler test is host-owned (ap-run classes.rs); the baseline
-/// accepts bare-except shapes only (typed handlers fail-closed at cfg
-/// lowering).
+/// StageExc: the exception-table dispatch entry — normalize the in-flight
+/// exception into the staged value slot `dst` ONCE, so the handler binding
+/// and every bare `raise` reached from that dispatch re-raise the same
+/// exception (CPython's PUSH_EXC_INFO record analogue).
+///
+/// Two representations exist at a dispatch entry:
+///
+/// * a value raise — `h_raise` parked the exception INSTANCE in `ctx.ret`
+///   (`pending_exc` empty); stage it into `dst` and clear `ret` so a later
+///   bare `raise` outside any handler cannot mistake a stale raise value
+///   for an in-flight exception;
+/// * a helper failure — the exception is host-represented in
+///   `ctx.pending_exc` and has NO `Value` form in this crate (cross-crate
+///   rule 2: `PyException` ⇄ `Value` conversion belongs to ap-run), so the
+///   slot stages `None` and the record stays in `pending_exc`, which is
+///   what a bare `raise` (and the frame boundary) then propagates.
+#[export_name = "apjit_h_stage_exc"]
+pub extern "C" fn h_stage_exc(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
+    let staged = if ctx.pending_exc.is_some() {
+        Value::None
+    } else {
+        std::mem::replace(&mut ctx.ret, Value::None)
+    };
+    ctx.ret = Value::None;
+    ctx.slots[dst as usize] = staged;
+    0
+}
+
+/// ClearExc: a handler completed normally — nothing is in flight any more.
+/// CPython pops the exception state at the end of an `except` body
+/// (POP_EXCEPT); without this the handler's exception would stay parked and
+/// a LATER bare `raise` (or a later try's dispatch) would re-raise it.
+#[export_name = "apjit_h_clear_exc"]
+pub extern "C" fn h_clear_exc(ctx: &mut ExecCtx) -> HelperStatus {
+    ctx.pending_exc = None;
+    ctx.ret = Value::None;
+    ctx.matched_exc = None;
+    0
+}
+
+/// MatchExc: bind the staged in-flight exception for the region's handler
+/// chain. A bare `except:` matches ANY in-flight exception unconditionally
+/// (S-02-31); typed handlers still fail closed at cfg lowering, so the
+/// matcher half of this helper stays host-owned (ap-run classes.rs).
+///
+/// `_region` stays in the ABI because clif.rs's helper signature table
+/// declares the region immediate; `bind` is the `as n` local slot (-1 when
+/// the handler binds no name) and `exc_slot` is the StageExc slot. Binding
+/// copies the staged INSTANCE, never `None`: a re-raised or bound exception
+/// must be the same object the body raised (identity is observable through
+/// `except ValueError as e` + a later `raise e`).
 #[export_name = "apjit_h_match_exc"]
-pub extern "C" fn h_match_exc(ctx: &mut ExecCtx, region: u32, dst: u32) -> HelperStatus {
-    if ctx.match_region != region {
-        return park_exc(
-            ctx,
-            PyException::new("SystemError", format!("MatchExc region mismatch: {region}")),
-        );
+pub extern "C" fn h_match_exc(
+    ctx: &mut ExecCtx,
+    _region: u32,
+    bind: i64,
+    exc_slot: u32,
+) -> HelperStatus {
+    if bind >= 0 {
+        ctx.slots[bind as usize] = ctx.slots[exc_slot as usize].clone();
     }
-    // The exception object itself is host-represented; the baseline binds
-    // None into the name slot (bare except doesn't bind). If a name binds,
-    // the host patches ctx.slots[dst] from its exception record.
-    ctx.slots[dst as usize] = Value::None;
     0
 }
 
 /// Reraise: propagate the in-flight exception outward (host reads
-/// pending_exc at the function boundary).
+/// `pending_exc` / `ret` at the function boundary).
+///
+/// This is the bare `raise` reached with NO handler active in this frame —
+/// the cfg stage lowers that shape to this helper + an unreachable block.
+/// CPython raises `RuntimeError("No active exception to reraise")` there
+/// (verified against CPython 3.14.7); the same branch is reached when a
+/// bare `raise` runs in a `finally` that is not on an exception path.
+/// With something genuinely in flight (an unmatched handler dispatch, a
+/// finally running on the unwind path) the record is forwarded untouched.
 #[export_name = "apjit_h_reraise"]
 pub extern "C" fn h_reraise(ctx: &mut ExecCtx) -> HelperStatus {
-    if ctx.pending_exc.is_none() {
-        return park_exc(
-            ctx,
-            PyException::new("SystemError", "Reraise with no in-flight exception"),
-        );
+    if ctx.pending_exc.is_some() || !matches!(ctx.ret, Value::None) {
+        return 1;
     }
-    1
+    park_exc(
+        ctx,
+        PyException::new("RuntimeError", "No active exception to reraise"),
+    )
 }
 
 // ---------------------------------------------------------------------------

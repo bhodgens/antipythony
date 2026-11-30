@@ -125,7 +125,8 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             | Inst::LoadGlobal(_, d)
             | Inst::Truthy(_, d)
             | Inst::UnaryOp(_, _, d)
-            | Inst::MatchExc(_, _, d) => (vec![], vec![*d]),
+            | Inst::MatchExc(_, _, d)
+            | Inst::StageExc(d) => (vec![], vec![*d]),
             Inst::LoadAttr(o, _, d) | Inst::Subscript(o, _, d) => (vec![*o], vec![*d]),
             Inst::StoreLocal(s, _) => (vec![*s], vec![]),
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
@@ -141,6 +142,7 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             Inst::IterNext(it, d, st) => (vec![*it], vec![*d, *st]),
             Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
+            | Inst::ClearExc
             | Inst::Reraise
             | Inst::SuspendMarker
             | Inst::OsrPoll => (vec![], vec![]),
@@ -396,8 +398,10 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         Inst::IterNext(it, _, _) => vec![*it],
         Inst::MatchExc(_, _, d) => vec![*d],
         Inst::Print(s) => vec![*s],
-        Inst::PushExcInfo(_)
+        Inst::StageExc(_)
+        | Inst::PushExcInfo(_)
         | Inst::PopExcInfo(_)
+        | Inst::ClearExc
         | Inst::Reraise
         | Inst::SuspendMarker
         | Inst::OsrPoll => vec![],
@@ -416,7 +420,8 @@ fn writes_of(i: &Inst) -> Vec<TempId> {
         | Inst::BinOp(_, _, _, d)
         | Inst::Compare(_, _, _, d)
         | Inst::Call(_, _, d)
-        | Inst::MatchExc(_, _, d) => vec![*d],
+        | Inst::MatchExc(_, _, d)
+        | Inst::StageExc(d) => vec![*d],
         // hp-forloop: both results are fresh defs (value + exhausted flag).
         Inst::IterNew(_, d) => vec![*d],
         Inst::IterNext(_, d, st) => vec![*d, *st],
