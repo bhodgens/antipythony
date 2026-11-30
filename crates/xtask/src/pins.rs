@@ -1307,12 +1307,16 @@ mod tests {
             .into(),
         };
         let (findings, _c) = check(&[p], &m, "linux-x86_64");
+        // H10: a recorded hash that matches no pin file reports the drift
+        // against the primary channel with a "no pin file matches" got
+        // field (not the file's own hash — the file can't carry the stale
+        // recorded hash by construction of this case).
         assert_eq!(
             findings,
             vec![Finding::PinDrift {
                 rel: "e/h.out".into(),
                 want: "0".repeat(64),
-                got: sha256_hex(bytes),
+                got: "no pin file matches (suffixes present: .out)".into(),
             }]
         );
     }
