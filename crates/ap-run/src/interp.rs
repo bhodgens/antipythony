@@ -2410,7 +2410,16 @@ fn exec_try(
                     }
                     if let Some(name) = &h.name {
                         let exc_obj = exception_instance(&exc);
-                        frame.store_local(name, exc_obj);
+                        // CPython scope rule (aadc0ae3, restored): at MODULE
+                        // scope the except-as name is a GLOBAL binding; the
+                        // post-handler unbind must not leave a dead locals
+                        // slot that shadows later rebinding. Function scopes
+                        // keep the locals binding (co_varnames semantics).
+                        if frame.is_module && frame.class_ns.is_none() {
+                            frame.store_global(name, exc_obj);
+                        } else {
+                            frame.store_local(name, exc_obj);
+                        }
                     }
                     let prev = interp
                         .current_exception
@@ -3552,13 +3561,7 @@ fn unpack_into(
                 // print `new`, not the stale local). store_local fabricated a
                 // module-frame local that later global lookups never read.
                 if let Expr::Name(n) = &**inner {
-                    store_name(
-                        interp,
-                        frame,
-                        n,
-                        Value::List(PyList::from_vec(mid)),
-                        reg,
-                    )?;
+                    store_name(interp, frame, n, Value::List(PyList::from_vec(mid)), reg)?;
                 }
             }
             for (i, t) in parts[sp + 1..].iter().enumerate() {
@@ -4453,13 +4456,14 @@ pub(crate) fn eval_expr(
             // its outcome (a value -> relay, exhaustion -> StopIteration,
             // another exception -> propagate) stand. Non-generator subs keep
             // the legacy behavior (the exception propagates to the caller).
-            let sub_throw = |interp: &Arc<Interpreter>, ev: ExceptionValue| -> Result<Option<Value>, Flow> {
-                if sub_is_gen {
-                    gen_throw(interp, sub_id, ev)
-                } else {
-                    Err(Flow::Raise(ev))
-                }
-            };
+            let sub_throw =
+                |interp: &Arc<Interpreter>, ev: ExceptionValue| -> Result<Option<Value>, Flow> {
+                    if sub_is_gen {
+                        gen_throw(interp, sub_id, ev)
+                    } else {
+                        Err(Flow::Raise(ev))
+                    }
+                };
             let result = loop {
                 let pulled = if sub_is_gen {
                     gen_pull(interp, sub_id)
@@ -4494,12 +4498,14 @@ pub(crate) fn eval_expr(
                                         }
                                         s2?
                                     }
-                                    None => break interp
-                                        .si_value
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .take()
-                                        .unwrap_or(Value::None),
+                                    None => {
+                                        break interp
+                                            .si_value
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .take()
+                                            .unwrap_or(Value::None)
+                                    }
                                 }
                             }
                             Err(other) => return Err(other),
@@ -6412,7 +6418,8 @@ fn call_value_inner_impl(
                                         | "BufferedRandom"
                                         | "FileIO"
                                 )
-                                && so.attrs
+                                && so
+                                    .attrs
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .get_str("<fdopen>")
@@ -9030,7 +9037,8 @@ fn call_value_inner_impl(
                                                 | "BufferedRandom"
                                                 | "FileIO"
                                         )
-                                        && so.attrs
+                                        && so
+                                            .attrs
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
                                             .get_str("<fdopen>")
@@ -13070,6 +13078,22 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
                 .get(&Value::Str(PyString::new("<items>")))
                 .map(|v| match v {
                     Value::List(l) => l.len(),
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            return Ok(Some(n != 0));
+        }
+        // T5 forkexec (gh #62): bytearray (Opaque "<data>" buffer) — the
+        // subprocess errpipe parse branches on `if errpipe_data:` over a
+        // bytearray; the Opaque default-truthy made the empty pipe parse.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" {
+            let n = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<data>")))
+                .map(|v| match v {
+                    Value::Bytes(b) => b.len(),
                     _ => 0,
                 })
                 .unwrap_or(0);
@@ -17865,6 +17889,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             | "NotADirectoryError"
                             | "IsADirectoryError"
                             | "ProcessLookupError"
+                            // T5 forkexec (gh #62): ChildProcessError is an
+                            // OSError subclass (waitpid ECHILD errno read;
+                            // Popen._try_wait catches it).
+                            | "ChildProcessError"
                     );
                     if !is_os_err {
                         return Ok(None);

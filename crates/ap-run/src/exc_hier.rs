@@ -246,6 +246,9 @@ impl ExceptionValue {
             || self.class == "PermissionError"
             || self.class == "FileNotFoundError"
             || self.class == "ProcessLookupError"
+            // T5 forkexec (gh #62): ChildProcessError str()s "[Errno 10] No
+            // child processes" (waitpid ECHILD print in subprocess paths).
+            || self.class == "ChildProcessError"
         {
             if self.args.len() == 2 {
                 if let Some(errno) = self.args[0].as_int().and_then(|n| n.to_i64()) {

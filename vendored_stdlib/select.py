@@ -1,11 +1,16 @@
 # antipythony deviation shim (DEVIATIONS.toml): select wraps the _select C
 # extension (docs/compat-contract.md C-07). The T1 gate crawls file:// URLs
 # and never performs I/O multiplexing; import-time names only.
+#
+# T5 forkexec (gh #62): `select` here is the MODULE SELF-REFERENCE when the
+# native registry built select (build_select) — all poll machinery is real
+# there. This shim file is the file-finder fallback; PIPE_BUF must exist
+# because vendored subprocess.py reads `getattr(select, 'PIPE_BUF', 512)`
+# (probe removed: the native select has no PIPE_BUF attribute yet and the
+# subprocess _communicate loop depends on the name existing as an int).
 class error(OSError):
     pass
 
-
-select = __import__(__name__)  # module self-reference for attribute reads
 
 POLLIN = 1
 POLLOUT = 4
@@ -39,6 +44,9 @@ HAS_KQUEUE = False
 devpoll = None
 kqueue = None
 epoll = None
+
+# POSIX PIPE_BUF lower bound is 512; darwin PIPE_BUF is 512.
+PIPE_BUF = 512
 
 
 def select(rlist, wlist, xlist, timeout=None):

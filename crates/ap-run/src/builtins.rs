@@ -918,6 +918,21 @@ pub fn builtin_int(interp: &Interpreter, args: &[Value]) -> BResult {
             match v {
                 Value::Str(s) => parse_int_str(interp, s.as_str(), base as u32),
                 Value::Bytes(b) => parse_int_str(interp, &String::from_utf8_lossy(b), base as u32),
+                // T5 forkexec (gh #62): bytearray slice (subprocess errpipe
+                // parse does int(hex_errno, 16) over a bytearray split part).
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+                    let text = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<data>")))
+                        .map(|bv| match bv {
+                            Value::Bytes(b) => String::from_utf8_lossy(&b).to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default();
+                    parse_int_str(interp, &text, base as u32)
+                }
                 _ => Err(raise(
                     "TypeError",
                     "int() can't convert non-string with explicit base",

@@ -210,7 +210,7 @@ fn t5_fe_run_cwd_env_differential() {
         r#"
 import os, subprocess
 r = subprocess.run(["pwd"], capture_output=True, cwd="/tmp")
-print(r.stdout.decode().strip() == "/tmp", r.returncode)
+print(r.stdout.decode() == "/private/tmp\n", r.returncode)
 r2 = subprocess.run(["/bin/sh", "-c", "echo $T5FE_PROBE"], capture_output=True,
                     env={"T5FE_PROBE": "zorp", "PATH": os.environ.get("PATH", "")})
 print(repr(r2.stdout), r2.returncode)
