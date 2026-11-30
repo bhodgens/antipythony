@@ -3,7 +3,7 @@
 Plan tree: plans/bughunt-opens-20261128/. Integration tip: branch
 plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
 
-## Status: 14 of 15 leaves landed, 1 blocked on an owner decision
+## Status: all 15 leaves landed (Dnew3 by owner ruling: option 1)
 
 | Leaf | Finding | State | Commit |
 |---|---|---|---|
@@ -18,7 +18,7 @@ plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
 | 04/01 | D9 wasm float repr | LANDED PARTIAL | 71bd376 |
 | 04/02 | D11 wasm finally on the unhandled path | LANDED | 71bd376 |
 | 04/03 | D10/D2 big-int coordination | CLOSED by verification (D2 fixed; D10 and the 3-limb print gap stay with fix-wasm-bigint) | docs commit |
-| 04/04 | Dnew3 wasm function repr | BLOCKED: owner decision | — |
+| 04/04 | Dnew3 wasm function repr | LANDED (owner ruling: option 1, masked pins) | 4d512483 |
 | 05/01 | C-API survey G1-G12 | LANDED (survey) | — |
 | 05/02 | G2, G5, G7 | LANDED | 63b72c5f |
 | 05/03 | G1, G3, G9, G11 | LANDED | 17ed8ef |
@@ -42,6 +42,10 @@ plan/bughunt-opens-final (merge of four stacks onto main@a64e995f).
   fixed decimal, not the shortest round-trip (issue #43).
 - D11: the finalbody now runs on the normal and handled paths, which had been
   skipping it entirely (the filed report had the polarity inverted).
+- Dnew3: the wasm repr now carries the class qualifier and a minted hex
+  identity, from an i64 field appended last on the function object plus a
+  module-global counter; pins are masked to 0xADDR and a distinctness pin
+  proves two live functions do not collapse.
 - C-API: vectorcall argument marshalling, contended PyMutex, shared-handle
   payloads (RwLock + atomic refcount), error-state discipline at the call and
   import-init boundaries, length validation, catchable dynamic exceptions,
@@ -96,13 +100,22 @@ checkout would revert the merged files. Land with:
 Run the merge only after the root checkout is clean (the other session commits
 or parks its WIP), or merge into a clean clone/worktree and push.
 
-## Blocked: Dnew3 (wasm function repr)
+## Dnew3: owner ruling and residuals
 
-The only unstarted leaf. CPython prints `<function A.m at 0x...>`; wasm prints
-`<function m>`. Because an address differs every run, byte-exact pins are
-impossible if one is printed. The three options (match CPython with a minted id
-and mask the pin to `0xADDR`; keep the deterministic shape and record the
-divergence; print a fixed placeholder) are priced in the plan's master.md. The
-leaf also loses the qualname (`<function m>` where CPython prints
-`<function A.m>`) and bound methods print `<m object at 0x...>` on both
-backends, so the qualname and bound-method shapes are separate defects.
+The owner ruled option 1: match CPython and mask the pins. Landed as 4d512483.
+The `$function` object gained an i64 identity field appended LAST (index 7, so
+no existing index moved), minted from a module-global counter at all four
+`struct.new $function` sites; the qualifier comes from the existing owner
+field, so the code object was not changed. New prelude driver at the true tail
+(`FN_FN_REPR=88`, `FN_FIRST_USER 88->89`, `FT_FN_REPR=117`).
+
+Pins are masked to `0xADDR` because a minted counter can never equal a CPython
+pointer, and a distinctness pin asserts on RAW reprs that two live functions do
+not collapse (proven RED by forcing the mint to a constant).
+
+Residuals, filed as issue #51: nested-function qualnames
+(`outer.<locals>.inner`), bound-method repr (a different object type that never
+reaches this arm), and the native tier-0 repr also printing `<function m at ...>`
+without the class qualifier. An enabler bug was fixed on the way:
+`prelude_gen::emit_str_snapshot` clobbered the source-string local, so
+`for c in "ab"` trapped on the second iteration.
