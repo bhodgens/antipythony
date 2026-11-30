@@ -162,8 +162,9 @@ fn pyunicode_from_string_and_size_negative_n_uses_strlen() {
     // SAFETY: test FFI call — cstr is a live NUL-terminated literal (issue #27 SAFETY wave).
     let h = unsafe { ap_ce::exports::PyUnicode_FromStringAndSize(cstr, -1) };
     assert!(!h.is_null(), "n<0 must take the strlen path, not NULL");
-    // h is a minted handle; read its Str payload back through the public
-    // AsUTF8AndSize surface (also exercises finding 4's non-null path).
+    // h is a minted handle (T5-CPPFN: the layout-backed PyASCIIObject block
+    // — the FOREIGN-FACING str face); read its text back through
+    // AsUTF8AndSize (also exercises finding 4's non-null path).
     let mut size: isize = 0;
     // SAFETY: test FFI call — h is live (never freed; issue #27 SAFETY wave).
     let p = unsafe { ap_ce::exports::PyUnicode_AsUTF8AndSize(h, &mut size as *mut isize) };
