@@ -7005,3 +7005,885 @@ fn big_decstr(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder
         },
     );
 }
+
+// ===========================================================================
+// leaf i61 (issue #61): the `float` BUILTIN constructor — FN_FLOAT_PARSE (95)
+// ===========================================================================
+
+/// float_parse (FT_FLOAT_PARSE): (o) -> o — CPython's `float(x)`.
+///
+/// Shapes (byte-exact against CPython 3.14.7):
+///   * `$float`   -> identity (`float(x) is x`)
+///   * int / bool -> the numeric value as f64. smi path: one F64ConvertI64S.
+///                   `$bigint` path: Horner over the u32-LE limbs,
+///                   `t = t*2^32 + limb`, where the *2^32 step is an exact
+///                   exponent shift and the add is the one correctly-rounded
+///                   op per limb (so |v| < 2^64 is exact and wider values are
+///                   correctly rounded to within a few ulp).
+///   * `$str`     -> the CPython grammar: ASCII whitespace around the token
+///                   (space \t \n \v \f \r = 32/9/10/11/12/13), optional
+///                   '+'/'-', then `inf` / `infinity` / `nan`
+///                   (case-insensitive) or
+///                   `digits [ '.' digits ] [ ('e'|'E') ['+'|'-'] digits ]`
+///                   with at least one mantissa digit and, when an exponent
+///                   marker is present, at least one exponent digit. The
+///                   whole remainder must be whitespace.
+///                   Failure -> ValueError("could not convert string to
+///                   float: '<the original string>'") — the message prefix,
+///                   the quoting and the ValueError type are CPython's
+///                   bytes; the embedded string is quoted WITHOUT escape
+///                   processing (same documented slice bound as the tuple /
+///                   list / dict repr arms: inputs needing \n or quote
+///                   escaping are outside the slice).
+///   * other      -> TypeError("float() argument must be a string or a real
+///                   number, not '<type name>'").
+///
+/// Decimal -> binary: the significand accumulates exactly in an i64 (up to 18
+/// significant digits; leading zeros skipped, further digits folded into one
+/// half-even round via `rdig`/`sticky`), giving value = m * 10^e. For
+/// |e| <= 22 the power of ten is built by exact repeated *10 (every 10^k for
+/// k <= 22 is exactly representable, so each product is exact) and applied
+/// with ONE f64 mul/div — the correctly-rounded decimal value (Clinger's
+/// fast path). Beyond that the scale applies in exact 1e22 chunks
+/// (documented: up to a few ulp off; the pinned surface, and the whole
+/// |e| <= 22 / <= 18-digit window, is exact). Overflow -> +-inf and
+/// underflow -> +-0.0 fall straight out of IEEE arithmetic; `m == 0` is
+/// special-cased so `0e999` is 0.0 rather than 0*inf = nan.
+///
+/// Locals (params: 0 = obj): 1 = data ($byte_arr), 2 sel, 3 n, 4 i, 5 b,
+/// 6 neg, 7 ndig, 8 e, 9 tmp, 10 kind, 11 bad, 12 match, 13 start,
+/// 14 esign, 15 k, 16 saw, 17 sticky, 18 rdig, 19 m (i64), 20 x (f64),
+/// 21 msg ($str), 22 p (f64).
+pub fn float_parse(
+    funcs: &mut wasm_encoder::FunctionSection,
+    code: &mut wasm_encoder::CodeSection,
+    strings: &mut StrTab,
+) {
+    const P_OBJ: u32 = 0;
+    const L_DATA: u32 = 1;
+    const L_SEL: u32 = 2;
+    const L_N: u32 = 3;
+    const L_I: u32 = 4;
+    const L_B: u32 = 5;
+    const L_NEG: u32 = 6;
+    const L_NDIG: u32 = 7;
+    const L_E: u32 = 8;
+    const L_TMP: u32 = 9;
+    const L_KIND: u32 = 10; // 0 numeric, 1 inf, 2 infinity, 3 nan
+    const L_BAD: u32 = 11;
+    const L_MATCH: u32 = 12;
+    const L_START: u32 = 13;
+    const L_ESIGN: u32 = 14;
+    const L_K: u32 = 15;
+    const L_SAW: u32 = 16;
+    const L_STICKY: u32 = 17;
+    const L_RDIG: u32 = 18; // first dropped digit + 1 (0 = none dropped)
+    const L_M: u32 = 19; // i64 significand
+    const L_X: u32 = 20; // f64 value
+    const L_MSG: u32 = 21; // $str message
+    const L_P: u32 = 22; // f64 power of ten
+
+    // message pieces (passive segment 1)
+    let (ve_off, ve_len) = strings.push("could not convert string to float: '");
+    let (te_off, te_len) =
+        strings.push("float() argument must be a string or a real number, not '");
+    let (q_off, q_len) = strings.push("'");
+
+    fn barr_ref() -> ValType {
+        ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: hc(T_BYTE_ARR),
+        })
+    }
+    fn str_ref_v() -> ValType {
+        ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: hc(T_STR),
+        })
+    }
+
+    /// L_B = data[L_I] & 0xff (caller guarantees L_I < L_N).
+    fn load_b(f: &mut Function) {
+        f.instruction(&Instruction::LocalGet(L_DATA));
+        f.instruction(&Instruction::LocalGet(L_I));
+        // $byte_arr's field is PACKED i8: array.get is invalid on packed
+        // storage, array.get_u is the zero-extending read (same idiom as
+        // str_cat / str_eq in prelude_classes).
+        f.instruction(&Instruction::ArrayGetU(T_BYTE_ARR));
+        f.instruction(&Instruction::I32Const(0xff));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(L_B));
+    }
+
+    /// L_TMP = 1 when L_B is CPython's ASCII whitespace, else 0.
+    fn space_flag(f: &mut Function) {
+        for (idx, c) in [32i32, 9, 10, 11, 12, 13].iter().enumerate() {
+            f.instruction(&Instruction::LocalGet(L_B));
+            f.instruction(&Instruction::I32Const(*c));
+            f.instruction(&Instruction::I32Eq);
+            // fold AFTER the next compare is on the stack (Or pops two)
+            if idx > 0 {
+                f.instruction(&Instruction::I32Or);
+            }
+        }
+        f.instruction(&Instruction::LocalSet(L_TMP));
+    }
+
+    /// L_MATCH = 1 when the bytes at L_I match `lit` case-insensitively and
+    /// fit inside the string. `lit` is lowercase.
+    fn ci_word(f: &mut Function, lit: &str) {
+        f.instruction(&Instruction::LocalGet(L_I));
+        f.instruction(&Instruction::I32Const(lit.len() as i32));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(L_N));
+        f.instruction(&Instruction::I32LeU);
+        f.instruction(&Instruction::LocalSet(L_MATCH));
+        for (j, ch) in lit.bytes().enumerate() {
+            f.instruction(&Instruction::LocalGet(L_MATCH));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_DATA));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(j as i32));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::ArrayGetU(T_BYTE_ARR));
+            f.instruction(&Instruction::I32Const(0xff));
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::I32Const(0x20));
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::I32Const(ch as i32));
+            f.instruction(&Instruction::I32Ne);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalSet(L_MATCH));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+        }
+    }
+
+    /// Run `body` only on the numeric branch with no error recorded.
+    fn guard_num(f: &mut Function, body: impl FnOnce(&mut Function)) {
+        f.instruction(&Instruction::LocalGet(L_KIND));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::LocalGet(L_BAD));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        body(f);
+        f.instruction(&Instruction::End);
+    }
+
+    /// Record the (dropped) digit in L_TMP for the single half-even round.
+    /// L_RDIG stores first-dropped-digit + 1 so that "not dropped yet" is 0.
+    fn round_info(f: &mut Function) {
+        f.instruction(&Instruction::LocalGet(L_RDIG));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(L_TMP));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_RDIG));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(L_TMP));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(L_STICKY));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+    }
+
+    /// Push a $str over the passive-segment slice [off, off+len).
+    fn push_seg(f: &mut Function, off: u32, len: u32) {
+        f.instruction(&Instruction::GlobalGet(g_str()));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(len as i32));
+        f.instruction(&Instruction::I32Const(off as i32));
+        f.instruction(&Instruction::I32Const(len as i32));
+        f.instruction(&Instruction::ArrayNewData {
+            array_type_index: T_BYTE_ARR,
+            array_data_index: 1,
+        });
+        f.instruction(&Instruction::StructNew(T_STR));
+    }
+
+    /// Build `exc(L_MSG)` and raise it (FN_EXC_NEW + FN_EXC_RAISE), then
+    /// return the (never reached) value so the body stays type-correct.
+    fn raise_msg(f: &mut Function, exc: &str) {
+        f.instruction(&Instruction::GlobalGet(
+            crate::types::exc_type_global(exc).expect("EXC_TREE carries the type"),
+        ));
+        f.instruction(&Instruction::LocalGet(L_MSG));
+        f.instruction(&Instruction::ArrayNewFixed {
+            array_type_index: T_OBJ_ARR_RO,
+            array_size: 1,
+        });
+        f.instruction(&Instruction::Call(fx::FN_EXC_NEW));
+        f.instruction(&Instruction::Call(fx::FN_EXC_RAISE));
+        f.instruction(&Instruction::Return);
+    }
+
+    /// Append one digit (L_TMP = d, in 0..=9) to the significand. `frac`
+    /// selects the fraction rules: e -= 1 always, and a digit past the
+    /// 18-significant-digit budget is dropped WITHOUT scaling e.
+    fn take_digit(f: &mut Function, frac: bool) {
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(L_SAW));
+        if frac {
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_E));
+        }
+        // leading zero (ndig == 0 && d == 0): no state change
+        f.instruction(&Instruction::LocalGet(L_NDIG));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::LocalGet(L_TMP));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::Else);
+        // inside the 18-digit budget?
+        f.instruction(&Instruction::LocalGet(L_NDIG));
+        f.instruction(&Instruction::I32Const(18));
+        f.instruction(&Instruction::I32LtU);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(L_M));
+        f.instruction(&Instruction::I64Const(10));
+        f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::LocalGet(L_TMP));
+        f.instruction(&Instruction::I64ExtendI32U);
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::LocalSet(L_M));
+        f.instruction(&Instruction::LocalGet(L_NDIG));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_NDIG));
+        f.instruction(&Instruction::Else);
+        // past the budget: an INTEGER digit still scales the magnitude up
+        if !frac {
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_E));
+        }
+        round_info(f);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+    }
+
+    /// Consume the maximal digit run starting at L_I; `frac` selects the
+    /// significand rules. Stops at the first non-digit / end of string.
+    fn digit_run(f: &mut Function, frac: bool) {
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(L_I));
+        f.instruction(&Instruction::LocalGet(L_N));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::BrIf(1));
+        load_b(f);
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(48));
+        f.instruction(&Instruction::I32LtU);
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(57));
+        f.instruction(&Instruction::I32GtU);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(48));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(L_TMP));
+        take_digit(f, frac);
+        f.instruction(&Instruction::LocalGet(L_I));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_I));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+    }
+
+    add(
+        funcs,
+        code,
+        FT_FLOAT_PARSE,
+        &[
+            (1, barr_ref()),
+            (17, ValType::I32),
+            (1, ValType::I64),
+            (1, ValType::F64),
+            (1, str_ref_v()),
+            (1, ValType::F64),
+        ],
+        |f| {
+            type_sel(f, P_OBJ, L_TMP);
+            f.instruction(&Instruction::LocalSet(L_SEL));
+
+            // ---- $float: identity
+            f.instruction(&Instruction::LocalGet(L_SEL));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+
+            // ---- int / bool: numeric coercion
+            f.instruction(&Instruction::LocalGet(L_SEL));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::LocalGet(L_SEL));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // kind != 0 -> $bigint payload
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            sget(f, T_INT, F_INT_KIND);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // j = limb count - 1; t = 0; while j >= 0: t = t*2^32 + limb[j]
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_big(f);
+            sget(f, T_BIGINT, F_BIG_LIMBS);
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::F64Const(0f64.into()));
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::F64Const(4294967296f64.into())); // 2^32
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_big(f);
+            sget(f, T_BIGINT, F_BIG_LIMBS);
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::ArrayGet(T_LIMB_ARRAY));
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::F64ConvertI64U);
+            f.instruction(&Instruction::F64Add);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // sign (F_BIG_SIGN != 0 -> negative)
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_big(f);
+            sget(f, T_BIGINT, F_BIG_SIGN);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::F64Neg);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::Else);
+            // smi (kind 0): the i64 payload
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_INT)));
+            int_smi(f);
+            f.instruction(&Instruction::F64ConvertI64S);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+
+            // ---- $str: parse
+            f.instruction(&Instruction::LocalGet(L_SEL));
+            f.instruction(&Instruction::I32Const(3));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_STR)));
+            sget(f, T_STR, F_STR_LEN);
+            f.instruction(&Instruction::LocalSet(L_N));
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_STR)));
+            sget(f, T_STR, F_STR_DATA);
+            f.instruction(&Instruction::LocalSet(L_DATA));
+            for (l, v) in [
+                (L_I, 0i32),
+                (L_NEG, 0),
+                (L_NDIG, 0),
+                (L_E, 0),
+                (L_KIND, 0),
+                (L_BAD, 0),
+                (L_MATCH, 0),
+                (L_SAW, 0),
+                (L_STICKY, 0),
+                (L_RDIG, 0),
+            ] {
+                f.instruction(&Instruction::I32Const(v));
+                f.instruction(&Instruction::LocalSet(l));
+            }
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::LocalSet(L_M));
+
+            // leading whitespace
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::LocalGet(L_N));
+            f.instruction(&Instruction::I32GeU);
+            f.instruction(&Instruction::BrIf(1));
+            load_b(f);
+            space_flag(f);
+            f.instruction(&Instruction::LocalGet(L_TMP));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_I));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+
+            // optional sign
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::LocalGet(L_N));
+            f.instruction(&Instruction::I32LtU);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            load_b(f);
+            f.instruction(&Instruction::LocalGet(L_B));
+            f.instruction(&Instruction::I32Const(43)); // '+'
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_I));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(L_B));
+            f.instruction(&Instruction::I32Const(45)); // '-'
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalSet(L_NEG));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_I));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+
+            // special words ("infinity" BEFORE "inf": the longer match wins)
+            ci_word(f, "infinity");
+            f.instruction(&Instruction::LocalGet(L_MATCH));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(2));
+            f.instruction(&Instruction::LocalSet(L_KIND));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_I));
+            f.instruction(&Instruction::End);
+            for (lit, kind, len) in [("inf", 1i32, 3i32), ("nan", 3, 3)] {
+                f.instruction(&Instruction::LocalGet(L_KIND));
+                f.instruction(&Instruction::I32Eqz);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                ci_word(f, lit);
+                f.instruction(&Instruction::LocalGet(L_MATCH));
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::I32Const(kind));
+                f.instruction(&Instruction::LocalSet(L_KIND));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(len));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+            }
+
+            // ---- numeric: [digits] [ '.' digits ] [ exp ]
+            guard_num(f, |f| digit_run(f, false));
+            guard_num(f, |f| {
+                // fraction part, only when the next byte is '.'
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalGet(L_N));
+                f.instruction(&Instruction::I32LtU);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                load_b(f);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(46)); // '.'
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                digit_run(f, true);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+            });
+            guard_num(f, |f| {
+                // exponent, only when the next byte is 'e' / 'E'
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalGet(L_N));
+                f.instruction(&Instruction::I32LtU);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                load_b(f);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(101)); // 'e'
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(69)); // 'E'
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::I32Or);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                // exponent sign
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::LocalSet(L_ESIGN));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalGet(L_N));
+                f.instruction(&Instruction::I32LtU);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                load_b(f);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(43));
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                f.instruction(&Instruction::Else);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(45));
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::I32Const(-1));
+                f.instruction(&Instruction::LocalSet(L_ESIGN));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                // exponent digits (magnitude accumulated with a 100_000 clamp)
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalSet(L_START));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::LocalSet(L_K));
+                f.instruction(&Instruction::Block(BlockType::Empty));
+                f.instruction(&Instruction::Loop(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalGet(L_N));
+                f.instruction(&Instruction::I32GeU);
+                f.instruction(&Instruction::BrIf(1));
+                load_b(f);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(48));
+                f.instruction(&Instruction::I32LtU);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(57));
+                f.instruction(&Instruction::I32GtU);
+                f.instruction(&Instruction::I32Or);
+                f.instruction(&Instruction::BrIf(1));
+                f.instruction(&Instruction::LocalGet(L_K));
+                f.instruction(&Instruction::I32Const(100000));
+                f.instruction(&Instruction::I32LtS);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_K));
+                f.instruction(&Instruction::I32Const(10));
+                f.instruction(&Instruction::I32Mul);
+                f.instruction(&Instruction::LocalGet(L_B));
+                f.instruction(&Instruction::I32Const(48));
+                f.instruction(&Instruction::I32Sub);
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_K));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_I));
+                f.instruction(&Instruction::Br(0));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                // at least one exponent digit
+                f.instruction(&Instruction::LocalGet(L_I));
+                f.instruction(&Instruction::LocalGet(L_START));
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::LocalSet(L_BAD));
+                f.instruction(&Instruction::Else);
+                f.instruction(&Instruction::LocalGet(L_E));
+                f.instruction(&Instruction::LocalGet(L_ESIGN));
+                f.instruction(&Instruction::LocalGet(L_K));
+                f.instruction(&Instruction::I32Mul);
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalSet(L_E));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+            });
+
+            // ---- numeric completeness: at least one mantissa digit
+            guard_num(f, |f| {
+                f.instruction(&Instruction::LocalGet(L_SAW));
+                f.instruction(&Instruction::I32Eqz);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::LocalSet(L_BAD));
+                f.instruction(&Instruction::End);
+            });
+            // ---- single half-even round for digits dropped past the budget
+            guard_num(f, |f| {
+                f.instruction(&Instruction::LocalGet(L_RDIG));
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_RDIG));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Sub);
+                f.instruction(&Instruction::LocalSet(L_TMP)); // dropped digit
+                f.instruction(&Instruction::LocalGet(L_TMP));
+                f.instruction(&Instruction::I32Const(5));
+                f.instruction(&Instruction::I32GtU);
+                f.instruction(&Instruction::LocalGet(L_TMP));
+                f.instruction(&Instruction::I32Const(5));
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::LocalGet(L_STICKY));
+                f.instruction(&Instruction::LocalGet(L_M));
+                f.instruction(&Instruction::I64Const(1));
+                f.instruction(&Instruction::I64And);
+                f.instruction(&Instruction::I64Eqz);
+                f.instruction(&Instruction::I32Eqz);
+                f.instruction(&Instruction::I32Or);
+                f.instruction(&Instruction::I32And);
+                f.instruction(&Instruction::I32Or);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(L_M));
+                f.instruction(&Instruction::I64Const(1));
+                f.instruction(&Instruction::I64Add);
+                f.instruction(&Instruction::LocalSet(L_M));
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+            });
+
+            // ---- clamp the decimal exponent (|e| beyond 2000 is inf/0)
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(2000));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(2000));
+            f.instruction(&Instruction::LocalSet(L_E));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(-2000));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(-2000));
+            f.instruction(&Instruction::LocalSet(L_E));
+            f.instruction(&Instruction::End);
+
+            // ---- trailing whitespace; the token must consume the whole string
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::LocalGet(L_N));
+            f.instruction(&Instruction::I32GeU);
+            f.instruction(&Instruction::BrIf(1));
+            load_b(f);
+            space_flag(f);
+            f.instruction(&Instruction::LocalGet(L_TMP));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(L_I));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_I));
+            f.instruction(&Instruction::LocalGet(L_N));
+            f.instruction(&Instruction::I32Ne);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalSet(L_BAD));
+            f.instruction(&Instruction::End);
+
+            // ---- ValueError on any malformed string
+            f.instruction(&Instruction::LocalGet(L_BAD));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            push_seg(f, ve_off, ve_len); // ends with the opening quote
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::RefCastNullable(hc(T_STR)));
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            push_seg(f, q_off, q_len);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            f.instruction(&Instruction::LocalSet(L_MSG));
+            raise_msg(f, "ValueError");
+            f.instruction(&Instruction::End);
+
+            // ---- value from (kind, m, e)
+            f.instruction(&Instruction::LocalGet(L_KIND));
+            f.instruction(&Instruction::I32Const(3));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::F64Const(f64::NAN.into()));
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(L_KIND));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::F64Const(f64::INFINITY.into()));
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(L_M));
+            f.instruction(&Instruction::I64Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // 0 significand: 0.0 regardless of the exponent (0 * inf = nan
+            // would otherwise leak in from 0e999)
+            f.instruction(&Instruction::F64Const(0f64.into()));
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(L_M));
+            f.instruction(&Instruction::F64ConvertI64S);
+            f.instruction(&Instruction::LocalSet(L_X));
+            // e > 0: chunked multiply, then the exact <=1e22 power
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(22));
+            f.instruction(&Instruction::I32LeS);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::F64Const(1e22f64.into()));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(22));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::F64Const(1f64.into()));
+            f.instruction(&Instruction::LocalSet(L_P));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LeS);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_P));
+            f.instruction(&Instruction::F64Const(10f64.into()));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(L_P));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::LocalGet(L_P));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::Else);
+            // e < 0: chunked divide, then the exact <=1e22 power
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(22));
+            f.instruction(&Instruction::I32LeS);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::F64Const(1e22f64.into()));
+            f.instruction(&Instruction::F64Div);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(22));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::F64Const(1f64.into()));
+            f.instruction(&Instruction::LocalSet(L_P));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32LeS);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(L_P));
+            f.instruction(&Instruction::F64Const(10f64.into()));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(L_P));
+            f.instruction(&Instruction::LocalGet(L_K));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_K));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::LocalGet(L_P));
+            f.instruction(&Instruction::F64Div);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+
+            // sign applies to the magnitude (including +-inf / +-0.0 / nan)
+            f.instruction(&Instruction::LocalGet(L_NEG));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::F64Neg);
+            f.instruction(&Instruction::LocalSet(L_X));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(L_X));
+            f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End); // sel == 3
+
+            // ---- any other type: CPython's TypeError
+            push_seg(f, te_off, te_len);
+            f.instruction(&Instruction::LocalGet(P_OBJ));
+            f.instruction(&Instruction::Call(fx::FN_TYPE_NAME));
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            push_seg(f, q_off, q_len);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            f.instruction(&Instruction::LocalSet(L_MSG));
+            raise_msg(f, "TypeError");
+        },
+    );
+}

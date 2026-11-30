@@ -1107,6 +1107,9 @@ pub const FT_BN_MUL10: u32 = 120;
 pub const FT_BN_CMP: u32 = 121;
 pub const FT_BN_SUB: u32 = 122;
 pub const FT_BN_COPY: u32 = 123;
+// leaf i61 (issue #61): the float builtin constructor driver, appended after
+// FT_BN_COPY; ids never move.
+pub const FT_FLOAT_PARSE: u32 = 124;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1255,6 +1258,13 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     types.ty().function([i32v(), i32v()], []);
     // 123 FT_BN_COPY (leaf i43): (dst i32, src i32) -> ()
     types.ty().function([i32v(), i32v()], []);
+    // 124 FT_FLOAT_PARSE (leaf i61, issue #61): (o) -> o — the `float`
+    //     builtin constructor driver (FN_FLOAT_PARSE, appended at the emit
+    //     tail of the prelude after FN_BN_COPY). Accepts a $float (identity),
+    //     an int/bool (numeric coercion), or a $str (CPython decimal /
+    //     inf / infinity / nan grammar); raises ValueError/TypeError with
+    //     CPython's exact messages otherwise.
+    types.ty().function([o()], [o()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).
