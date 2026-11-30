@@ -89,9 +89,11 @@ debug-deadline fallback.
 
 ## Landing procedure (main was NOT advanced)
 
-Main stays at a64e995f on purpose. The root checkout holds 259 files staged by
-another session, and that index predates this merge, so a commit from that
-checkout would revert the merged files. Land with:
+Main stays at 9bb3989d on purpose (it moved from a64e995f when the other session
+committed its T5 work; that commit is merged into this landing line as
+7f3d160c). The root checkout still holds 261 files staged by that session, and
+that index predates this merge, so a commit from that checkout would revert the
+merged files. Land with:
 
     git worktree add /tmp/bh-land plan/bughunt-opens-final
     cd /tmp/bh-land && CARGO_TARGET_DIR=/tmp/bh-land-target cargo test --workspace
