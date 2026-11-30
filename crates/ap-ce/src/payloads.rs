@@ -39,18 +39,6 @@ struct PayloadSlot {
 
 static SLOTS: Mutex<Option<HashMap<usize, PayloadSlot>>> = Mutex::new(None);
 
-/// G12 diagnostic observable: how many stale payload blocks have been freed
-/// by a re-attach. The address-reuse proof (free then same-size malloc
-/// returns the same pointer) depended on allocator LIFO behavior, which the
-/// C standard does not guarantee — it was flaky across build states. This
-/// counter is the deterministic witness that re-attach actually frees.
-static STALE_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Number of stale payload blocks freed on re-attach (G12 witness).
-pub fn payload_stale_free_count() -> u64 {
-    STALE_FREED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Allocate (zeroed) the C payload block for a runtime object. Called by
 /// ap-run's ce_bridge right after instance allocation when the spec's
 /// tp_basicsize > 0. Re-attachment for the same key FREES the stale block
@@ -76,7 +64,6 @@ pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
     let data = unsafe {
         if stale != 0 {
             libc::free(stale as *mut c_void);
-            STALE_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         libc::malloc(basicsize.max(1))
     };
