@@ -1,8 +1,15 @@
 use std::time::{Duration, Instant};
 
+// Probe resolution + profile-aware deadline (issue #50): one copy of the
+// target-dir ladder and the debug calibration for every ap-cli fence suite.
+#[path = "common/probe_bin.rs"]
+mod probe_bin;
+use probe_bin::{ProbeProfile, DEBUG_DEADLINE_MULTIPLIER, RELEASE_BUILD_CMD, RELEASE_DEADLINE_SECS};
+
 // 2026-11-06 harness review: single-tenancy + memory-pressure preflight
 // for this suite (same lock file / metrics as the other suites' common
-// helpers — this target has no `mod common`, so the seam is local).
+// helpers — this target declares no `mod common`, so the gate seam is local;
+// probe resolution comes from common/probe_bin.rs by path above).
 // Robustness leaf 00-ci-core/LEAF-gate-watchdog: bounded wait + holder
 // liveness + stale takeover live in gate_watchdog.rs (include!d verbatim;
 // canonical copy: crates/ap-obj/tests/common/gate_watchdog.rs).
@@ -70,8 +77,16 @@ fn preflight_or_panic() {
 //                 peak is ~51MB (flat across the full 1000-iteration
 //                 run; the pre-fix leak grew unbounded), so 512MB is a
 //                 10x headroom tripwire.
-//   * Deadline  : AP_AST_FENCE_DEADLINE_SECS, default 600s — measured
-//                 HEAD wall time is ~170s on the debug build.
+//   * Deadline  : AP_AST_FENCE_DEADLINE_SECS wins when set. Otherwise the
+//                 deadline follows the selected profile: 600s for the
+//                 release probe, 600s x10 for the debug probe (debug frames
+//                 make the probe ~10x slower — see common/probe_bin.rs;
+//                 measured 1594s wall for a full debug run on a fresh
+//                 worktree, 2026-11-30, and >600s on slower boxes). The
+//                 release probe is preferred; a missing release binary is a
+//                 profile downgrade, not a hang (issue #50), and only a
+//                 completely absent probe is a SETUP error naming the exact
+//                 `cargo build --release -p ap-run --bin ap-run-probe`.
 //   * Sampling  : `ps -o rss=` every 100ms (same seam as the ap-run
 //                 differential harness fence, dea6c03); breach = SIGKILL
 //                 + distinctive assert.
@@ -99,13 +114,33 @@ fn run_fenced(
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(512);
-    let deadline_secs = deadline_override
-        .or_else(|| {
-            std::env::var("AP_AST_FENCE_DEADLINE_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(600);
+    let override_secs = deadline_override.or_else(|| {
+        std::env::var("AP_AST_FENCE_DEADLINE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
+
+    let root = probe_bin::target_root();
+    let (bin, profile) = match probe_bin::resolve_in(&root) {
+        Ok(found) => found,
+        // No probe at all: refuse to run. Naming the build command here is the
+        // whole point — a missing helper must never surface as a probe hang.
+        Err(setup) => panic!("{setup}"),
+    };
+    // Issue #50: the deadline follows the PROFILE. The old code resolved 600s
+    // before the fallback and then ran the ~10x-slower debug probe against it,
+    // so a healthy suite failed the workspace gate with a text that read like a
+    // runtime hang. Overrides still win (effective_deadline_secs, pinned).
+    let deadline_secs = probe_bin::effective_deadline_secs(profile, override_secs);
+    if profile == ProbeProfile::Debug {
+        eprintln!(
+            "ast_getattr_fence: release probe missing under {} — using the DEBUG probe \
+             ({}x debug calibration, effective deadline {deadline_secs}s). \
+             Fast strict path: {RELEASE_BUILD_CMD}",
+            root.display(),
+            DEBUG_DEADLINE_MULTIPLIER,
+        );
+    }
 
     let src = include_str!("../../../plans/robustness-ci/probe_ast_getattr.py");
     let dir = std::env::temp_dir().join(format!(
@@ -119,31 +154,6 @@ fn run_fenced(
     std::fs::create_dir_all(&dir).expect("ast_getattr_fence.rs:121");
     let path = dir.join("probe_ast_getattr.py");
     std::fs::write(&path, src).expect("ast_getattr_fence.rs:123");
-
-    let target_root = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::PathBuf::from(d),
-        // No CARGO_TARGET_DIR: the workspace's .cargo/config.toml redirects
-        // every build into <workspace>/target-0304c — resolve THAT, not the
-        // cargo-default target/ (CI failed here with NotFound: the probe
-        // binary never exists under a target/ dir this workspace never
-        // writes).
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target-0304c"),
-    };
-    let bin = target_root.join("release/ap-run-probe");
-    let bin = if bin.exists() {
-        bin
-    } else {
-        // Release build missing (developer ran only `cargo test`): fall back
-        // to the debug binary but scale the deadline — debug frames make the
-        // probe ~10x slower (measured 2026-11-06: 0.24s/iter release vs
-        // 2.3s/iter debug on the W114 real-AST tree).
-        let dbg = target_root.join("debug/ap-run-probe");
-        eprintln!(
-            "ast_getattr_fence: release probe binary missing; using debug \
-             (deadline x10 internally not applied — set AP_AST_FENCE_DEADLINE_SECS)"
-        );
-        dbg
-    };
 
     let mut child = std::process::Command::new(&bin)
         .arg(&path)
@@ -187,9 +197,24 @@ fn run_fenced(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(format!(
-                        "deadline: probe exceeded {deadline_secs}s (hang or pathological growth)"
-                    ));
+                    // Name the profile: on the debug fallback a timeout is a
+                    // calibration/build-profile question before it is a
+                    // runtime hang (issue #50).
+                    let why = match profile {
+                        ProbeProfile::Release => format!(
+                            "deadline: release probe exceeded {deadline_secs}s \
+                             (strict default {RELEASE_DEADLINE_SECS}s; hang or pathological growth)"
+                        ),
+                        ProbeProfile::Debug => format!(
+                            "deadline: debug probe exceeded {deadline_secs}s \
+                             ({RELEASE_DEADLINE_SECS}s x{DEBUG_DEADLINE_MULTIPLIER} debug \
+                             calibration; a real hang is unlikely before this — build the \
+                             release probe with `{RELEASE_BUILD_CMD}` or raise \
+                             AP_AST_FENCE_DEADLINE_SECS to separate profile slowness \
+                             from a runtime hang)"
+                        ),
+                    };
+                    break Err(why);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -299,10 +324,6 @@ fn ast_getattr_leak_fence() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(512);
-    let _deadline_secs: u64 = std::env::var("AP_AST_FENCE_DEADLINE_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
 
     let (outcome, peak) = run_fenced(None, None);
     match outcome {
@@ -386,4 +407,98 @@ fn rss_kb_of(pid: u32) -> Option<u64> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     text.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Issue #50 pins. Unit level only: nothing below spawns ap-run-probe, so no
+// pin depends on the ~1600s debug probe run. They assert the contract the old
+// code broke — the deadline follows the selected profile, an explicit
+// env/argument override wins, and a missing helper is a SETUP error naming the
+// exact build command rather than a "probe exceeded Ns" hang verdict.
+// ---------------------------------------------------------------------------
+
+/// Scratch dir for resolution pins (unique per process + call).
+fn pin_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "apx_probe_bin_pin_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("pin_dir clock")
+            .as_nanos()
+    ))
+}
+
+#[test]
+fn pin_release_probe_keeps_strict_deadline() {
+    assert_eq!(RELEASE_DEADLINE_SECS, 600, "release calibration moved");
+    assert_eq!(
+        probe_bin::effective_deadline_secs(ProbeProfile::Release, None),
+        600
+    );
+}
+
+#[test]
+fn pin_debug_probe_deadline_is_scaled() {
+    assert_eq!(DEBUG_DEADLINE_MULTIPLIER, 10, "debug calibration moved");
+    assert_eq!(
+        probe_bin::effective_deadline_secs(ProbeProfile::Debug, None),
+        600 * 10,
+        "the debug fallback must not inherit the release deadline (issue #50)"
+    );
+}
+
+#[test]
+fn pin_explicit_deadline_override_wins_for_both_profiles() {
+    for profile in [ProbeProfile::Release, ProbeProfile::Debug] {
+        assert_eq!(
+            probe_bin::effective_deadline_secs(profile, Some(42)),
+            42,
+            "AP_AST_FENCE_DEADLINE_SECS must win over the {} default",
+            profile.as_str()
+        );
+    }
+}
+
+#[test]
+fn pin_resolver_prefers_release_then_debug() {
+    let root = pin_dir("order");
+    std::fs::create_dir_all(root.join("release")).expect("mkdir release");
+    std::fs::create_dir_all(root.join("debug")).expect("mkdir debug");
+    std::fs::write(root.join("release/ap-run-probe"), b"").expect("write release stub");
+    std::fs::write(root.join("debug/ap-run-probe"), b"").expect("write debug stub");
+
+    let (bin, profile) = probe_bin::resolve_with(&root, None).expect("release present");
+    assert_eq!(profile, ProbeProfile::Release);
+    assert_eq!(bin, root.join("release/ap-run-probe"));
+
+    std::fs::remove_file(root.join("release/ap-run-probe")).expect("rm release stub");
+    let (bin, profile) = probe_bin::resolve_with(&root, None).expect("debug present");
+    assert_eq!(profile, ProbeProfile::Debug);
+    assert_eq!(bin, root.join("debug/ap-run-probe"));
+
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn pin_missing_probe_is_setup_error_naming_build_command() {
+    let root = pin_dir("missing");
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    let err = probe_bin::resolve_with(&root, None).expect_err("absent probe must be an error");
+
+    assert!(err.contains("SETUP error"), "not a setup error: {err}");
+    assert!(
+        err.contains("cargo build --release -p ap-run --bin ap-run-probe"),
+        "setup error must name the exact release build command: {err}"
+    );
+    assert!(
+        err.contains("NO probe was run"),
+        "setup error must say no probe ran: {err}"
+    );
+    assert!(
+        !err.contains("hang or pathological growth"),
+        "a missing helper must not read as a product hang: {err}"
+    );
+
+    std::fs::remove_dir_all(&root).expect("cleanup");
 }
