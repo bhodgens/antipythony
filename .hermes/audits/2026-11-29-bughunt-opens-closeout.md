@@ -113,7 +113,7 @@ Pins are masked to `0xADDR` because a minted counter can never equal a CPython
 pointer, and a distinctness pin asserts on RAW reprs that two live functions do
 not collapse (proven RED by forcing the mint to a constant).
 
-Residuals, filed as issue #51: nested-function qualnames
+Residuals, filed as issue #55: nested-function qualnames
 (`outer.<locals>.inner`), bound-method repr (a different object type that never
 reaches this arm), and the native tier-0 repr also printing `<function m at ...>`
 without the class qualifier. An enabler bug was fixed on the way:
