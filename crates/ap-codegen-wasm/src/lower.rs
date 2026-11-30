@@ -1553,6 +1553,17 @@ pub fn lower_module_ex(
         "proc_exit",
         wasm_encoder::EntityType::Function(FT_PROC_EXIT),
     );
+    // bh-wasm2 (D9 residual): aprt.float_repr(f64, i32) -> i32 — import 3.
+    // The runtime-f64 repr route: py_str's float arm calls this host fn,
+    // which writes the CPython-exact repr bytes into linear memory and
+    // returns the length. Adding this 4th import shifts EVERY defined
+    // function index +1, so all emitter_state FN_* consts were bumped +1
+    // (FN_RT_INIT 3->4, FN_FIRST_USER 89->90).
+    imports.import(
+        "aprt",
+        "float_repr",
+        wasm_encoder::EntityType::Function(FT_FLOAT_REPR),
+    );
 
     // leaf wasm-bigint (#31): the big-literal global base is computable
     // BEFORE emission (frame globals + print cursor + 1) — set it here so
@@ -2190,6 +2201,9 @@ pub fn lower_module_ex(
 const PROC_EXIT_FUNC: u32 = 2;
 /// FT for proc_exit(i32) -> () — declared in types.rs.
 const PROC_EXIT_FT: u32 = FT_PROC_EXIT;
+/// Function index of the aprt.float_repr import — see emitter_state
+/// IMPORT_FLOAT_REPR (bh-wasm2 D9 residual).
+const FLOAT_REPR_FUNC: u32 = fx::IMPORT_FLOAT_REPR;
 
 fn mod_global(name: &str, module_names: &[String]) -> u32 {
     let i = module_names

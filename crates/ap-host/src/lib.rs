@@ -329,6 +329,40 @@ fn link_aprt(linker: &mut Linker<WasiP1Ctx>) -> Result<(), HostError> {
         })
         .map_err(|e| HostError::Wasm(e.to_string()))?;
 
+    // ---- aprt.float_repr(f64, i32) -> i32 (bh-wasm2, D9 residual) ----
+    // The runtime-f64 repr route: py_str's float arm calls this to render a
+    // DYNAMIC (non-constant) float's CPython-exact repr. The digits come
+    // from ap-codegen-wasm's float_repr (the SAME compile-time port the
+    // constant path uses), written as ASCII bytes into the module's exported
+    // linear memory at the given pointer; the byte length is returned and
+    // the module builds a $str from (ptr, len) via FN_STR_FROM_BYTES.
+    let fr_ty = FuncType::new(
+        &engine,
+        [wasmtime::ValType::F64, wasmtime::ValType::I32],
+        [wasmtime::ValType::I32],
+    );
+    linker
+        .func_new("aprt", "float_repr", fr_ty, |mut caller, params, results| {
+            let x = match params.first() {
+                Some(Val::F64(bits)) => f64::from_bits(*bits),
+                _ => f64::NAN,
+            };
+            let ptr = match params.get(1) {
+                Some(Val::I32(p)) => *p as usize,
+                _ => 0usize,
+            };
+            let repr = ap_codegen_wasm::float_repr::py_float_repr(x);
+            let bytes = repr.as_bytes();
+            if let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") {
+                mem.write(&mut caller, ptr, bytes).map_err(|e| {
+                    wasmtime::Error::msg(format!("aprt.float_repr: memory write failed: {e}"))
+                })?;
+            }
+            results[0] = Val::I32(bytes.len() as i32);
+            Ok(())
+        })
+        .map_err(|e| HostError::Wasm(e.to_string()))?;
+
     Ok(())
 }
 

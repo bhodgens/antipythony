@@ -2711,23 +2711,29 @@ fn py_str(
             f.instruction(&Instruction::Call(fx::FN_INT_TO_STR));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // float (1): bh-wasm D9 (2026-11-29). CONSTANT floats print
-            // through interned CPython-exact repr strings BEFORE py_str is
-            // ever called (lower.rs's print path folds + renders them at
-            // emit). A float that reaches py_str DYNAMICALLY has no repr
-            // string — the old arm SILENTLY TRUNCATED through int_to_str
-            // (print(1.5) -> 1, print(x) for x = 1.5 -> 1): silent wrong
-            // output. Fail LOUD instead — a non-constant float repr is the
-            // recorded 03.02c gap (runtime digit walk not landed).
+            // float (1): bh-wasm2 (D9 residual, 2026-11-29). A float that
+            // reaches py_str DYNAMICALLY (a runtime-computed value with no
+            // interned repr string) now renders through the aprt.float_repr
+            // host import: the f64 value -> CPython-exact ASCII bytes at
+            // DIGIT_SCRATCH, then FN_STR_FROM_BYTES builds the $str. Both
+            // faces call float_repr::py_float_repr, so the dynamic repr is
+            // byte-identical to the constant path.
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::If(BlockType::Empty));
-            abort_bigint_unsupported(
-                f,
-                strings,
-                "wasm float repr unsupported: non-constant float (03.02c gap)",
-            );
+            // x = the float value
+            lget_cast(f, 2, T_FLOAT);
+            sget(f, T_FLOAT, F_FLOAT_VAL);
+            // buf = DIGIT_SCRATCH
+            f.instruction(&Instruction::I32Const(fx::DIGIT_SCRATCH));
+            // len = aprt.float_repr(x, buf)  (local 5 = scratch i32)
+            f.instruction(&Instruction::Call(fx::IMPORT_FLOAT_REPR));
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::I32Const(fx::DIGIT_SCRATCH));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::Call(fx::FN_STR_FROM_BYTES));
+            f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
             // str (3): identity (cast $pyobj -> $str)
             f.instruction(&Instruction::LocalGet(3));

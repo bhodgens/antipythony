@@ -7,44 +7,44 @@
 //!
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-pub const FN_BIG_NORM: u32 = 4;
-pub const FN_BIG_FROM_I64: u32 = 5;
-pub const FN_INT_FROM_I64: u32 = 6;
-pub const FN_BOOL_OBJ: u32 = 7;
-pub const FN_FLOAT_FROM_I64: u32 = 8;
-pub const FN_HASH_I64: u32 = 9;
-pub const FN_TRUTHY: u32 = 10;
-pub const FN_HASH: u32 = 11;
-pub const FN_FLOAT_HASH: u32 = 12;
-pub const FN_EQ: u32 = 13;
-pub const FN_COMPARE: u32 = 14;
-pub const FN_BUILTIN_DISPATCH: u32 = 15;
-pub const FN_PRINT_ONE: u32 = 16;
-pub const FN_PRINT_FLUSH: u32 = 17;
-pub const FN_LIST_EQ: u32 = 18;
-pub const FN_TUPLE_EQ: u32 = 19;
-pub const FN_DICT_EQ: u32 = 20;
-pub const FN_DICT_HAS: u32 = 21;
-pub const FN_INT_EQ: u32 = 22;
-pub const FN_FLOAT_PY_EQ: u32 = 23;
-pub const FN_STR_EQ: u32 = 24;
-pub const FN_BYTES_EQ: u32 = 25;
-pub const FN_NONE_EQ: u32 = 26;
-pub const FN_TYPE_INDEX: u32 = 27;
-pub const FN_INT_TO_STR: u32 = 28;
-pub const FN_PY_STR: u32 = 29;
-pub const FN_STR_FROM_BYTES: u32 = 30;
-pub const FN_APPEND_I64: u32 = 31;
-pub const FN_BIG_BITS: u32 = 32;
-pub const FN_BIG_CMP: u32 = 33;
-pub const FN_BINOP: u32 = 34;
-pub const FN_UNARY: u32 = 35;
-pub const FN_LEN: u32 = 36;
+pub const FN_BIG_NORM: u32 = 5;
+pub const FN_BIG_FROM_I64: u32 = 6;
+pub const FN_INT_FROM_I64: u32 = 7;
+pub const FN_BOOL_OBJ: u32 = 8;
+pub const FN_FLOAT_FROM_I64: u32 = 9;
+pub const FN_HASH_I64: u32 = 10;
+pub const FN_TRUTHY: u32 = 11;
+pub const FN_HASH: u32 = 12;
+pub const FN_FLOAT_HASH: u32 = 13;
+pub const FN_EQ: u32 = 14;
+pub const FN_COMPARE: u32 = 15;
+pub const FN_BUILTIN_DISPATCH: u32 = 16;
+pub const FN_PRINT_ONE: u32 = 17;
+pub const FN_PRINT_FLUSH: u32 = 18;
+pub const FN_LIST_EQ: u32 = 19;
+pub const FN_TUPLE_EQ: u32 = 20;
+pub const FN_DICT_EQ: u32 = 21;
+pub const FN_DICT_HAS: u32 = 22;
+pub const FN_INT_EQ: u32 = 23;
+pub const FN_FLOAT_PY_EQ: u32 = 24;
+pub const FN_STR_EQ: u32 = 25;
+pub const FN_BYTES_EQ: u32 = 26;
+pub const FN_NONE_EQ: u32 = 27;
+pub const FN_TYPE_INDEX: u32 = 28;
+pub const FN_INT_TO_STR: u32 = 29;
+pub const FN_PY_STR: u32 = 30;
+pub const FN_STR_FROM_BYTES: u32 = 31;
+pub const FN_APPEND_I64: u32 = 32;
+pub const FN_BIG_BITS: u32 = 33;
+pub const FN_BIG_CMP: u32 = 34;
+pub const FN_BINOP: u32 = 35;
+pub const FN_UNARY: u32 = 36;
+pub const FN_LEN: u32 = 37;
 
 /// The generic call dispatcher (`pycall`, S-07-23): (fn, args, kwargs) -> o.
 /// Registered by appending `prelude::dispatch` AFTER `len()` in prelude::emit
 /// (function-table discipline: indices are dense, never renumbered).
-pub const FN_DISPATCH: u32 = 37;
+pub const FN_DISPATCH: u32 = 38;
 // ---------------------------------------------------------------------------
 // Leaf 03.03 prelude functions SHIPPED (exceptions slice): dense append
 // after FN_DISPATCH. The class-creation machinery (class_new C3 merge,
@@ -53,86 +53,86 @@ pub const FN_DISPATCH: u32 = 37;
 // classes continuation — its function indices APPEND after FN_ISINST
 // (46..) so these shipped ids never move.
 // ---------------------------------------------------------------------------
-pub const FN_DGET: u32 = 38; // (dict, str) -> o   (str-keyed linear)
-pub const FN_DSET: u32 = 39; // (dict, str, o) -> ()
-pub const FN_DHAS: u32 = 40; // (dict, str) -> i32
-pub const FN_STR_CAT: u32 = 41; // (str, str) -> str
-pub const FN_TYPE_NAME: u32 = 42; // (o) -> str
-pub const FN_FRAME_PUSH: u32 = 43; // (str fn-name) -> ()
-pub const FN_FRAME_POP: u32 = 44; // () -> ()
-pub const FN_FRAME_LINE: u32 = 45; // (i32 line) -> ()
-pub const FN_ISSUB: u32 = 46; // (ty, ty) -> i32
-pub const FN_ISINST: u32 = 47; // (o, ty) -> i32
+pub const FN_DGET: u32 = 39; // (dict, str) -> o   (str-keyed linear)
+pub const FN_DSET: u32 = 40; // (dict, str, o) -> ()
+pub const FN_DHAS: u32 = 41; // (dict, str) -> i32
+pub const FN_STR_CAT: u32 = 42; // (str, str) -> str
+pub const FN_TYPE_NAME: u32 = 43; // (o) -> str
+pub const FN_FRAME_PUSH: u32 = 44; // (str fn-name) -> ()
+pub const FN_FRAME_POP: u32 = 45; // () -> ()
+pub const FN_FRAME_LINE: u32 = 46; // (i32 line) -> ()
+pub const FN_ISSUB: u32 = 47; // (ty, ty) -> i32
+pub const FN_ISINST: u32 = 48; // (o, ty) -> i32
                                // exceptions slice (03.03 continuation of the append):
-pub const FN_EXC_RAISE: u32 = 48; // (o) -> o  (validate + tb + throw)
-pub const FN_EXC_MATCH: u32 = 49; // (o exc, o target) -> i32
-pub const FN_EXC_MSG: u32 = 50; // (o) -> str  (S-02-29 str(e))
-pub const FN_EXC_REPR: u32 = 51; // (o) -> str  (repr(e))
-pub const FN_EXC_CTX_SET: u32 = 52; // (o new, o ctx, o cause) -> o
+pub const FN_EXC_RAISE: u32 = 49; // (o) -> o  (validate + tb + throw)
+pub const FN_EXC_MATCH: u32 = 50; // (o exc, o target) -> i32
+pub const FN_EXC_MSG: u32 = 51; // (o) -> str  (S-02-29 str(e))
+pub const FN_EXC_REPR: u32 = 52; // (o) -> str  (repr(e))
+pub const FN_EXC_CTX_SET: u32 = 53; // (o new, o ctx, o cause) -> o
                                     // classes slice (03.03 continuation of the append):
-pub const FN_EXC_NEW: u32 = 53; // (ty, roarr) -> o   exc instance w/ args
-pub const FN_CLS_NEW: u32 = 54; // (str, ty|null) -> ty  C3 single-base build
-pub const FN_INSTANCE_NEW: u32 = 55; // (ty) -> o     $instance w/ empty attrs
-pub const FN_CLS_CALL: u32 = 56; // (ty, roarr) -> o  instantiate + __init__
-pub const FN_ATTR_GET: u32 = 57; // (o, str) -> o     S-03-9 lookup chain
-pub const FN_ATTR_SET: u32 = 58; // (o, str, o) -> () S-03-10
-pub const FN_CALL_OF: u32 = 59; // (o, roarr) -> o    $function | __call__ | exc
-pub const FN_MRO_DICT_GET: u32 = 60; // (ty, str) -> o first dict hit along mro
-pub const FN_TB_RENDER: u32 = 61; // () -> i32        stderr traceback, rc 1
+pub const FN_EXC_NEW: u32 = 54; // (ty, roarr) -> o   exc instance w/ args
+pub const FN_CLS_NEW: u32 = 55; // (str, ty|null) -> ty  C3 single-base build
+pub const FN_INSTANCE_NEW: u32 = 56; // (ty) -> o     $instance w/ empty attrs
+pub const FN_CLS_CALL: u32 = 57; // (ty, roarr) -> o  instantiate + __init__
+pub const FN_ATTR_GET: u32 = 58; // (o, str) -> o     S-03-9 lookup chain
+pub const FN_ATTR_SET: u32 = 59; // (o, str, o) -> () S-03-10
+pub const FN_CALL_OF: u32 = 60; // (o, roarr) -> o    $function | __call__ | exc
+pub const FN_MRO_DICT_GET: u32 = 61; // (ty, str) -> o first dict hit along mro
+pub const FN_TB_RENDER: u32 = 62; // () -> i32        stderr traceback, rc 1
                                   // ---------------------------------------------------------------------------
                                   // Leaf 03.04 prelude drivers (generators/iterators), appended after 61 —
                                   // dense, never renumbered. FN_FIRST_USER moves +7 for this block.
                                   // ---------------------------------------------------------------------------
-pub const FN_GEN_SEND: u32 = 62; // (gen o, input o) -> o   PEP-342 resume
-pub const FN_ITER_OF: u32 = 63; // (o iterable) -> o       iter()
-pub const FN_ITER_NEXT: u32 = 64; // (o iterator) -> o     next()
-pub const FN_ITER_CONTAINS: u32 = 65; // (o, o) -> i32     `in`
-pub const FN_STOP_ITER: u32 = 66; // (o value, i32 empty) -> o  StopIteration throw
-pub const FN_GEN_THROW: u32 = 67; // (gen o, exc o) -> o   throw-at-point
-pub const FN_GEN_CLOSE: u32 = 68; // (gen o) -> ()         close/GeneratorExit
+pub const FN_GEN_SEND: u32 = 63; // (gen o, input o) -> o   PEP-342 resume
+pub const FN_ITER_OF: u32 = 64; // (o iterable) -> o       iter()
+pub const FN_ITER_NEXT: u32 = 65; // (o iterator) -> o     next()
+pub const FN_ITER_CONTAINS: u32 = 66; // (o, o) -> i32     `in`
+pub const FN_STOP_ITER: u32 = 67; // (o value, i32 empty) -> o  StopIteration throw
+pub const FN_GEN_THROW: u32 = 68; // (gen o, exc o) -> o   throw-at-point
+pub const FN_GEN_CLOSE: u32 = 69; // (gen o) -> ()         close/GeneratorExit
                                   // leaf 03.04b: exc_value_of — `e.value` for StopIteration instances (GE002:
                                   // `except StopIteration as e: print('SI value', e.value)`). (o, str) -> o,
                                   // same shape as attr_get — call sites use FN_ATTR_GET (no new index; the
                                   // attribute surfaces here are wired through attr_get's special-name arms).
                                   // leaf 03.03d: super() build (S-03-17 slice), appended after the 03.04
                                   // drivers — dense, never renumbered. FN_FIRST_USER moved 69 -> 70 for it.
-pub const FN_SUPER_NEW: u32 = 69; // (S o, obj o, unused o) -> o  marker build
-pub const FN_TYPE_OF: u32 = 70; // (o) -> o                    type(x)
+pub const FN_SUPER_NEW: u32 = 70; // (S o, obj o, unused o) -> o  marker build
+pub const FN_TYPE_OF: u32 = 71; // (o) -> o                    type(x)
                                 // leaf 03.04c: drain drivers, appended after 70 — dense, never renumbered.
                                 // FN_FIRST_USER moved 70 -> 73 for this block.
-pub const FN_LIST_DRAIN: u32 = 71; // (iterator o) -> o ($list)
-pub const FN_SUM_DRAIN: u32 = 72; // (iterator o) -> o ($int)
+pub const FN_LIST_DRAIN: u32 = 72; // (iterator o) -> o ($list)
+pub const FN_SUM_DRAIN: u32 = 73; // (iterator o) -> o ($int)
                                   // leaf 03.04g: dict-from-pairs driver, appended after 72 — dense, never
                                   // renumbered. FN_FIRST_USER moves 73 -> 74 for this block.
-pub const FN_DICT_DRAIN: u32 = 73; // (iterator o) -> o ($dict)
+pub const FN_DICT_DRAIN: u32 = 74; // (iterator o) -> o ($dict)
                                    // leaf wasm-super: the super-object attribute walk, appended
                                    // after 73 — dense, never renumbered. FN_FIRST_USER moves
                                    // 74 -> 75 for it.
-pub const FN_SUPER_MRO_GET: u32 = 74; // (o super-obj, str) -> o  lookup after the start class
+pub const FN_SUPER_MRO_GET: u32 = 75; // (o super-obj, str) -> o  lookup after the start class
                                       // leaf wasm-super: the bound-object rule for an attribute-call
                                       // receiver, appended after 74 — dense, never renumbered.
                                       // FN_FIRST_USER moves 75 -> 76 for it.
-pub const FN_BOUND_OBJ: u32 = 75; // (o receiver) -> o  self for the call (null = use the args as-is)
+pub const FN_BOUND_OBJ: u32 = 76; // (o receiver) -> o  self for the call (null = use the args as-is)
                                   // leaf wasm-strplus: str repetition driver, appended after py_call — dense,
                                   // never renumbered. FN_FIRST_USER moves 75 -> 76 for it.
-pub const FN_STR_REPEAT: u32 = 76; // (i64 count, str) -> str  's' * n
+pub const FN_STR_REPEAT: u32 = 77; // (i64 count, str) -> str  's' * n
                                    // leaf wasm-w2w3 (W3): attr read with the CPython AttributeError raise on
                                    // miss, appended after FN_STR_REPEAT — dense, never renumbered. FN_FIRST_USER
                                    // moves 77 -> 78 for it.
-pub const FN_ATTR_GET_EXC: u32 = 77; // (o obj, str name) -> o  attr_get + raise
+pub const FN_ATTR_GET_EXC: u32 = 78; // (o obj, str name) -> o  attr_get + raise
                                      // ---------------------------------------------------------------------------
                                      // leaf wasm-bigint (issue #31): bigint promotion drivers, appended after
                                      // FN_ATTR_GET_EXC — dense, never renumbered. FN_FIRST_USER moves 78 -> 87.
                                      // ---------------------------------------------------------------------------
-pub const FN_BIG_POW: u32 = 78; // ($bigint base, i64 exp) -> $bigint  magnitude-only pow
-pub const FN_BIG_FROM_DIGITS: u32 = 79; // (ptr, len) -> $bigint  literal materialization
-pub const FN_BIG_FIX: u32 = 80; // (op i32, a i64, b i64) -> o  binop overflow continuation
-pub const FN_BIG_UADD_W: u32 = 81; // ($bigint, $bigint) -> $bigint  |a|+|b|
-pub const FN_BIG_UMUL_W: u32 = 82; // ($bigint, $bigint) -> $bigint  |a|*|b|
-pub const FN_BIG_ADDSIG: u32 = 83; // ($bigint, $bigint) -> $bigint  signed add
-pub const FN_BIG_USUB_W: u32 = 84;
-pub const FN_BIG_NEG: u32 = 85; // ($bigint) -> $bigint  sign-inverted copy
-pub const FN_BIG_DECSTR: u32 = 86; // ($int) -> $str  full decimal print
+pub const FN_BIG_POW: u32 = 79; // ($bigint base, i64 exp) -> $bigint  magnitude-only pow
+pub const FN_BIG_FROM_DIGITS: u32 = 80; // (ptr, len) -> $bigint  literal materialization
+pub const FN_BIG_FIX: u32 = 81; // (op i32, a i64, b i64) -> o  binop overflow continuation
+pub const FN_BIG_UADD_W: u32 = 82; // ($bigint, $bigint) -> $bigint  |a|+|b|
+pub const FN_BIG_UMUL_W: u32 = 83; // ($bigint, $bigint) -> $bigint  |a|*|b|
+pub const FN_BIG_ADDSIG: u32 = 84; // ($bigint, $bigint) -> $bigint  signed add
+pub const FN_BIG_USUB_W: u32 = 85;
+pub const FN_BIG_NEG: u32 = 86; // ($bigint) -> $bigint  sign-inverted copy
+pub const FN_BIG_DECSTR: u32 = 87; // ($int) -> $str  full decimal print
 /// First wasm function index of the EMITTED user functions (Item::FnDef /
 /// Stmt::LocalDef), which follow the prelude densely. `_start` is
 /// computed at emit time as FN_FIRST_USER + n_user_fns.
@@ -152,15 +152,21 @@ pub const FN_BIG_DECSTR: u32 = 86; // ($int) -> $str  full decimal print
 /// emit-order slots in a follow-up leaf.
 /// bh-wasm D10/D2 (2026-11-29): big-operand binop drivers, appended after
 /// FN_BIG_DECSTR(86) — dense append, FN_FIRST_USER moved 87 -> 89.
-pub const FN_BIG_OBJ_ARITH: u32 = 87; // (op i32, a o, b o) -> o  exact big-operand int arith
-pub const FN_BIG_MOD_SMI: u32 = 88; // (a o, m i64) -> i64   Python % by a positive i64
+pub const FN_BIG_OBJ_ARITH: u32 = 88; // (op i32, a o, b o) -> o  exact big-operand int arith
+pub const FN_BIG_MOD_SMI: u32 = 89; // (a o, m i64) -> i64   Python % by a positive i64
 
-pub const FN_FIRST_USER: u32 = 89;
+pub const FN_FIRST_USER: u32 = 90;
+
+/// Function index of the aprt.float_repr import (bh-wasm2, D9 residual):
+/// the 4th import, after fd_write(0) / abort_msg(1) / proc_exit(2). Because
+/// a function import precedes every DEFINED function, this +1 shifted every
+/// FN_* const above (and FN_RT_INIT) by one.
+pub const IMPORT_FLOAT_REPR: u32 = 3;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback
 /// boundary; every later const shifted +1 accordingly).
-pub const FN_RT_INIT: u32 = 3;
+pub const FN_RT_INIT: u32 = 4;
 
 /// Linear-memory scratch layout (S-07-41 print buffer + digit scratch).
 /// 0..64 iovec scratch; 64..1024 reserved; 1024.. print buffer; 4096..
