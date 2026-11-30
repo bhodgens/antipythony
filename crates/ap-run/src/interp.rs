@@ -13727,6 +13727,31 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, &o.name);
                         return Some(Ok(t));
                     }
+                    // T5 openfd (gh #57): io.open(fd) streams report their
+                    // REAL io class — type(open(0)) is _io.TextIOWrapper,
+                    // type(io.open(fd,'rb')) is _io.BufferedReader, etc.
+                    // (fd-open streams are Opaque("TextIOWrapper"|…) with the
+                    // <fdopen> marker; type-name-only routing would answer
+                    // object and break subprocess's isinstance dance.)
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && matches!(
+                            o.name.as_str(),
+                            "TextIOWrapper"
+                                | "BufferedReader"
+                                | "BufferedWriter"
+                                | "BufferedRWPair"
+                                | "BufferedRandom"
+                                | "FileIO"
+                        )
+                        && o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_str("<fdopen>")
+                            .is_some()
+                    {
+                        let t = crate::builtins::interned_type(interp, &o.name);
+                        return Some(Ok(t));
+                    }
                     // T2 gate finding 3: type(int | str) is types.UnionType
                     // — CPython reprs it <class 'typing.Union'> (vendored
                     // types.py derives UnionType = type(int | str)).

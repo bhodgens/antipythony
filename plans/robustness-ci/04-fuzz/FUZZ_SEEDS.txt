@@ -5497,3 +5497,22 @@ search	"(?<![abc])"	"a"	8
 search	"(?<![^ab])"	"kc@-kß1äc\nac@"	8
 findall	"[abc]*?"	".kßc.k中ka\n@"	0
 search	"(?<=\\w)"	"k1b\n\n xx@käb-0ä@@ac.a"	0
+subn1	"(?:\\S)"	"\nkkßcakbb bk١\na"	0
+subn1	"ab|[\\w.]"	"0 1\nc中中\n\nc\n 1."	2
+subn1	"(?<=[abc])"	"@ ß@ß@aä@1cx中中١"	0
+subn1	"(?=1)"	"\n.kk@\nk1x-@1١xbk-ä\n"	16
+subn1	"c|-?"	"kkb0١ ä"	0
+subn1	"(?<![^ab])"	"bßß\nkäx١."	80
+subn1	"(?P<a>[\\w.])"	"ä\n0xxkkbk b k中x0a\n-١1١"	0
+subn1	"\\w|\\B"	"0c١aä中bb"	80
+search	"((\\W))"	"0k1kk-"	0
+findall	"a*?"	"-x k@١-1-k.0cb0\nß١aß"	0
+search	"(?<!\\w)"	"c"	80
+search	"(?<=\\d)"	"١\n0中0@"	16
+findall	"(?<!\\d)|[\\w.]"	".cx-x١a中.c.1.1c ä ß"	64
+search	"(?<!.)"	"١ck1١x1x k"	64
+search	"(?P<a>(?<=[abc]))"	"ba b"	0
+search	"(?<=\\w){1,2}?"	"äkß@1\n@\nc١bb0\n0k@a.ca"	0
+search	"(?x)(?<!\\w)"	"ßkßßß101ä -"	0
+search	"(?<!\\w)"	"10"	2
+findall	"[abc]*?"	"@١-k0١k\nb"	16

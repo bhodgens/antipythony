@@ -15943,6 +15943,155 @@ fn stream_set_pos(v: &Value, pos: usize) {
     }
 }
 
+/// T5 openfd (gh #57): io.open(fd, mode='r', buffering=-1, encoding=None,
+/// closefd=True) per CPython 3.14.7 ground truth (probed first-hand):
+///   - open(pipe_w)            -> TextIOWrapper, .name == fd, mode 'r'
+///   - open(fd, 'rb')          -> BufferedReader (bufsize != 0)
+///   - io.open(fd, 'wb', 0)    -> FileIO (buffering=0 = unbuffered raw)
+///   - open(fd, 'wb')          -> BufferedWriter
+///   - the fd is WRAPPED, not dup'd: fileno() == fd; close() closes the
+///     ORIGINAL fd unless closefd=False
+///   - negative fd -> ValueError("negative file descriptor"); bad fd ->
+///     OSError(9, 'Bad file descriptor')
+/// The stream is fd-backed: read/write/flush run through the real fd via
+/// the existing `<fd>` primitives band (write-through in call_io "write",
+/// close = close(2) here); reads seed <buf> from the fd at open time.
+fn fd_open(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let fd = as_int_i64(required(args, "open")?)?;
+    if fd < 0 {
+        return Err(raise("ValueError", "negative file descriptor"));
+    }
+    let fd = fd as i32;
+    // Validate liveness: fcntl(F_GETFD) is the cheapest EBADF probe.
+    // SAFETY: fcntl(2) F_GETFD with a caller-supplied int fd; no pointers, rc checked for EBADF.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(io_flow(e));
+    }
+    let mode = match args.get(1) {
+        Some(v) => str_arg(v, "open")?,
+        None => "r".to_string(),
+    };
+    // buffering: 3rd positional OR buffering= kwarg (subprocess passes it
+    // positionally: io.open(fd, 'wb', bufsize)).
+    let buffering = match args.get(2) {
+        Some(v) if !matches!(v, Value::None) => as_int_i64(v)?,
+        _ => match kw(kwargs, "buffering") {
+            Some(v) if !matches!(v, Value::None) => as_int_i64(v)?,
+            _ => -1,
+        },
+    };
+    let closefd = match kw(kwargs, "closefd") {
+        Some(v) => truthy(v),
+        None => true,
+    };
+    let is_write = mode.contains('w') || mode.contains('a') || mode.contains('x');
+    let is_bin = mode.contains('b') || mode.contains('+');
+
+    // NO drain-at-open: CPython's io.open(fd) never touches the fd at open
+    // time (open(0) on a live stdin returns immediately; reads block later).
+    // Reads on fd-backed streams pull lazily via fd_stream_fill in the
+    // read/readline arms (marked <fdlazy> below).
+    // Stream kind per the CPython matrix probed on 3.14.7: buffering=0 is
+    // raw FileIO in BOTH directions; buffered binary is BufferedReader/
+    // Writer; everything else is TextIOWrapper. Mode '+' (read-write) reads
+    // as binary (BufferedReader) — subprocess never uses it, differential
+    // pinned on the shapes torch actually exercises.
+    let kind = if buffering == 0 {
+        "FileIO"
+    } else if is_bin || mode.contains('b') {
+        if is_write {
+            "BufferedWriter"
+        } else {
+            "BufferedReader"
+        }
+    } else {
+        "TextIOWrapper"
+    };
+    let enc_str = match kw(kwargs, "encoding") {
+        None | Some(Value::None) => "utf-8".to_string(),
+        Some(v) => str_arg(v, "encoding")?,
+    };
+    let encoding = (kind == "TextIOWrapper").then(|| enc_str.clone());
+    let st = make_stream(kind, Vec::new(), encoding);
+    if let Value::Obj(o) = &st {
+        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(s("name"), i(fd as i64));
+        let _ = attrs.set(s("mode"), s(mode.clone()));
+        let _ = attrs.set(s("<fd>"), i(fd as i64));
+        let _ = attrs.set(s("<fdopen>"), Value::Bool(true));
+        let _ = attrs.set(s("<closefd>"), Value::Bool(closefd));
+        if !is_write {
+            let _ = attrs.set(s("<fdlazy>"), Value::Bool(true));
+        }
+        if kind != "TextIOWrapper" {
+            let _ = attrs.set(s("<binary>"), Value::Bool(true));
+        }
+    }
+    Ok(st)
+}
+
+/// T5 openfd: lazy fd fill for fd-opened streams — one read(2) chunk (8 KiB)
+/// appended to <buf>; returns bytes appended (0 = EOF/error). CPython blocks
+/// in read() exactly like this; the buffer is a cache, the fd is the truth.
+fn fd_stream_fill(o: &ap_obj::PyObject) -> usize {
+    let fd = {
+        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&s("<fd>")) {
+            Some(v) => match as_int_i64(&v) {
+                Ok(n) => n as i32,
+                Err(_) => return 0,
+            },
+            None => return 0,
+        }
+    };
+    let mut chunk = [0u8; 8192];
+    // SAFETY: read(2) on the fd captured at fdopen time into a stack buffer; n <= 0 ends the loop.
+    let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut _, chunk.len()) };
+    if n <= 0 {
+        return 0;
+    }
+    let n = n as usize;
+    let mut attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let popped = attrs.pop(&s("<buf>"));
+    let mut data = match popped {
+        Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
+            Ok(v) => v,
+            Err(b) => b.to_vec(),
+        },
+        _ => vec![],
+    };
+    data.extend_from_slice(&chunk[..n]);
+    let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(data)));
+    n
+}
+
+/// T5 openfd: refill an fd-opened stream until the predicate on the
+/// unconsumed suffix is satisfied or EOF. Returns nothing (mutates <buf>).
+fn fd_stream_fill_until(o: &ap_obj::PyObject, want_more: impl Fn(&[u8], usize) -> bool) {
+    loop {
+        let (data, pos) = {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let data = match attrs.get(&s("<buf>")) {
+                Some(Value::Bytes(b)) => b.to_vec(),
+                _ => vec![],
+            };
+            let pos = attrs
+                .get(&s("<pos>"))
+                .and_then(|v| as_int_i64(&v).ok())
+                .unwrap_or(0) as usize;
+            (data, pos)
+        };
+        if !want_more(&data, pos) {
+            return;
+        }
+        if fd_stream_fill(o) == 0 {
+            return;
+        }
+    }
+}
+
 pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match name {
@@ -16018,6 +16167,15 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 Ok(make_stream("FileIO", data, None))
             }
             "open" => {
+                // T5 openfd (gh #57): io.open accepts an int file descriptor
+                // first argument per CPython 3.14 semantics — the fd is
+                // WRAPPED (not dup'd; CPython's fileno() == the fd and
+                // close() closes the ORIGINAL fd unless closefd=False).
+                // Reached from torch's import chain via
+                // subprocess.Popen.__init__ (io.open(p2cwrite, 'wb', bufsize)).
+                if matches!(args.first(), Some(Value::Int(_)) | Some(Value::Bool(_))) {
+                    return fd_open(args, kwargs);
+                }
                 let path = str_arg(required(args, "open")?, "open")?;
                 let mode = match args.get(1) {
                     Some(v) => str_arg(v, "open")?,
@@ -16165,6 +16323,51 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             "io.UnsupportedOperation",
                             vec![s("not readable")],
                         )));
+                    }
+                }
+                // T5 openfd: fd-opened streams (<fdlazy>) pull lazily from
+                // the real fd before the buffer is consulted — read(n)
+                // wants n bytes past pos, readline() wants a newline or EOF.
+                if let Value::Obj(o) = &v {
+                    let fdlazy = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("<fdlazy>"))
+                        .map(|x| x.is_truthy())
+                        .unwrap_or(false);
+                    if fdlazy {
+                        if name == "read" {
+                            let want = args
+                                .get(1)
+                                .map(as_int_i64)
+                                .transpose()?
+                                .map(|n| n.max(0) as usize);
+                            match want {
+                                None => {
+                                    // read() to EOF: fill until read(2) says 0.
+                                    while fd_stream_fill(o) > 0 {}
+                                }
+                                Some(want) => {
+                                    let target = {
+                                        let attrs =
+                                            o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                        let pos = attrs
+                                            .get(&s("<pos>"))
+                                            .and_then(|x| as_int_i64(&x).ok())
+                                            .unwrap_or(0)
+                                            as usize;
+                                        pos + want
+                                    };
+                                    fd_stream_fill_until(o, |data, pos| data.len() < target);
+                                }
+                            }
+                        } else {
+                            // readline: fill until a newline exists past pos.
+                            fd_stream_fill_until(o, |data, pos| {
+                                !data[pos..].contains(&b'\n')
+                            });
+                        }
                     }
                 }
                 let (data, pos, _) = stream_parts(v)?;
@@ -16412,7 +16615,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "close" => {
                 // Write-mode streams flush their buffer to disk on close.
                 if let Value::Obj(o) = required(args, "close")? {
-                    let (has_path, path, buf) = {
+                    let (has_path, path, buf, fdopen, closefd, fd) = {
                         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let path = match attrs.get(&s("<path>")) {
                             Some(Value::Str(x)) => Some(x.as_str().to_string()),
@@ -16422,13 +16625,41 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             Some(Value::Bytes(b)) => b.to_vec(),
                             _ => vec![],
                         };
-                        (path.is_some(), path, buf)
+                        let fdopen = attrs
+                            .get(&s("<fdopen>"))
+                            .map(|v| v.is_truthy())
+                            .unwrap_or(false);
+                        let closefd = attrs
+                            .get(&s("<closefd>"))
+                            .map(|v| v.is_truthy())
+                            .unwrap_or(true);
+                        let fd = attrs
+                            .get(&s("<fd>"))
+                            .and_then(|x| x.as_int().and_then(|n| n.to_i64()));
+                        (path.is_some(), path, buf, fdopen, closefd, fd)
                     };
                     if has_path {
                         if let Some(p) = path {
                             let _ = std::fs::write(p, &buf);
                         }
                     }
+                    // T5 openfd (gh #57): fd-opened streams close the REAL
+                    // fd on close() when closefd=True (CPython wraps the fd,
+                    // no dup — closing the file closes the fd itself).
+                    if fdopen && closefd {
+                        if let Some(fd) = fd {
+                            // SAFETY: close(2) on the fd captured at fdopen time; rc ignored (double-close races are best-effort like CPython's finalizer).
+                            unsafe {
+                                libc::close(fd as i32);
+                            }
+                        }
+                    }
+                    // Mark closed (stream_parts readers see <closed>).
+                    let _ = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<closed>"), Value::Bool(true));
                 }
                 Ok(Value::None)
             }
