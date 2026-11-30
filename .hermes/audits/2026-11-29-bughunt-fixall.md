@@ -93,3 +93,28 @@ e9b957b), merged as 361545db. All four now have definite dispositions:
 Gates: ap-ce 16/14/15 all green (incl. new G3/G8/G12 pins), build_ext_gate
 8/8 (2 new dual-compile rows), regression probes vs the base binary
 byte-identical, final battery 7/7, clippy ratchet 0.
+
+## ADDENDUM 2026-11-29 (Wave 3): carried-ledger items dispositioned
+
+- **generators.rs fiber-stack MemoryError — CLOSED (already fixed)**: the
+  `.expect("generator fiber stack")` no longer exists. Both generator-fiber
+  construction sites (`generators.rs:952` and `:1076`) now
+  `PooledStack::new(...).map_err(make_fiber_alloc_error)?` → Flow::Raise
+  (MemoryError) with the errno in the message (the RESID-fiber memperf-M1
+  fix, unit-tested directly). The scheduler twin (`scheduler.rs:613`)
+  handles the Err with a loud [SCHED] log + registry-protocol completion.
+  Two remaining `.unwrap()`s (`generators.rs:895/905`) are on
+  alignment-constant StackPointers — infallible by construction, not
+  allocation. No user-triggerable panic path remains.
+- **E1 — filed as issue #53**: not reproducible on this branch (three
+  bare-except shapes byte-exact vs CPython 3.14.7). Root cause + fix live on
+  the sibling branch `plan/bh-e1` (commit `2a77d538`: drop the vestigial
+  `ctx.match_region` check in `h_match_exc` — nothing ever wrote it, so every
+  bare `except:` under JIT rejected). #53 tracks integrating that fix onto
+  the landing branch.
+- **tier_seam_differential — STILL BLOCKED (environment)**: the preflight
+  refuses below 2 GB free pages; a sibling heavy cargo lane dropped the host
+  to ~0.48 GB free during this pass. Needs a quiet window. Not a code defect.
+- **wasm dynamic-float repr (gh #43) + 3+-limb print (gh #31 tail)**:
+  dispatched to a fixer subagent (branch fix-bh-wasm2, isolated worktree).
+
