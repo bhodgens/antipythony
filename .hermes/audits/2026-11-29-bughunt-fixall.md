@@ -112,9 +112,10 @@ byte-identical, final battery 7/7, clippy ratchet 0.
   `ctx.match_region` check in `h_match_exc` — nothing ever wrote it, so every
   bare `except:` under JIT rejected). #53 tracks integrating that fix onto
   the landing branch.
-- **tier_seam_differential — STILL BLOCKED (environment)**: the preflight
-  refuses below 2 GB free pages; a sibling heavy cargo lane dropped the host
-  to ~0.48 GB free during this pass. Needs a quiet window. Not a code defect.
+- **tier_seam_differential — RESOLVED (re-run GREEN)**: the preflight refuses
+  below 2 GB free pages; a sibling heavy cargo lane dropped the host to
+  ~0.48 GB during the wave. Re-run at the end of the wave (2.95 GB free):
+  **3 passed / 0 failed**. Not a code defect — environment-gated only.
 - **wasm dynamic-float repr (gh #43) + 3+-limb print (gh #31 tail)**:
   dispatched to a fixer subagent (branch fix-bh-wasm2, isolated worktree).
 
