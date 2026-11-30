@@ -10093,6 +10093,56 @@ fn call_type_ctor(
         }
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, name);
         *o.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
+        // gh #41: CPython's OSError.__new__ applies the errno->subclass
+        // dispatch table (exceptions.c get_oserror) at CONSTRUCTION: any
+        // direct OSError(errno, ...) call with a mapped errno returns the
+        // subclass instance. Mirror the io_flow table exactly (same
+        // darwin errno numbers; ground-truthed vs CPython 3.14.7).
+        if name == "OSError" {
+            if let Some(eno) = args
+                .first()
+                .and_then(|v| v.as_int())
+                .and_then(|n| n.to_i64())
+            {
+                let mapped = match eno {
+                    1 | 13 | 107 => "PermissionError",
+                    2 => "FileNotFoundError",
+                    3 => "ProcessLookupError",
+                    4 => "InterruptedError",
+                    10 => "ChildProcessError",
+                    17 => "FileExistsError",
+                    20 => "NotADirectoryError",
+                    21 => "IsADirectoryError",
+                    32 | 58 => "BrokenPipeError",
+                    35 | 36 | 37 => "BlockingIOError",
+                    53 => "ConnectionAbortedError",
+                    54 => "ConnectionResetError",
+                    60 => "TimeoutError",
+                    61 => "ConnectionRefusedError",
+                    _ => "",
+                };
+                if !mapped.is_empty() {
+                    let o2 = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, mapped);
+                    *o2.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
+                    {
+                        let attrs = o2.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = attrs.set(
+                            Value::Str(PyString::new("errno")),
+                            args.first().cloned().unwrap_or(Value::None),
+                        );
+                        let _ = attrs.set(
+                            Value::Str(PyString::new("strerror")),
+                            args.get(1).cloned().unwrap_or(Value::None),
+                        );
+                        let _ = attrs.set(
+                            Value::Str(PyString::new("filename")),
+                            args.get(2).cloned().unwrap_or(Value::None),
+                        );
+                    }
+                    return Ok(Value::Obj(o2));
+                }
+            }
+        }
         // T1-d: OSError family instances carry errno/strerror/filename as
         // instance attrs (CPython OSError.__new__ behavior) — twisted's
         // waker reads e.errno in its except-OSError handler.

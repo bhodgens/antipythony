@@ -10390,7 +10390,9 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, and dfd/flags from validated ints; rc checked.
                 let rc = unsafe { libc::fstatat(dfd, c_path.as_ptr(), &mut st, flags) };
                 if rc != 0 {
-                    return Err(io_flow(std::io::Error::last_os_error()));
+                    // gh #41: path forms carry the filename (args[2]) so
+                    // str(exc) renders "[Errno N] msg: 'path'" like CPython.
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
                 }
                 Ok(stat_result_value(&st))
             }
@@ -11021,8 +11023,21 @@ fn io_flow(e: std::io::Error) -> Flow {
         // reaped/unknown pid; Popen._try_wait catches exactly this class).
         Some(10) => "ChildProcessError",
         Some(4) => "InterruptedError",
-        Some(32) | Some(54) | Some(61) | Some(60) | Some(53) => "ConnectionError",
-        Some(11) | Some(35) => "BlockingIOError",
+        // gh #41: complete the table to CPython 3.14.7's exceptions.c
+        // OSError.__new__ mapping (ground-truthed via OSError(N) probes on
+        // the reference; darwin numbers). EPIPE(32)/ESHUTDOWN(58) ->
+        // BrokenPipeError, ECONNABORTED(53)/ECONNRESET(54)/ECONNREFUSED(61)
+        // -> the ConnectionError family, ETIMEDOUT(60) -> TimeoutError,
+        // EAGAIN/EINPROGRESS/EALREADY -> BlockingIOError, ENOTCAPABLE(107)
+        // -> PermissionError. Unlisted errnos (EBADF 9 included) stay
+        // plain OSError exactly like the reference.
+        Some(32) | Some(58) => "BrokenPipeError",
+        Some(53) => "ConnectionAbortedError",
+        Some(54) => "ConnectionResetError",
+        Some(61) => "ConnectionRefusedError",
+        Some(60) => "TimeoutError",
+        Some(35) | Some(36) | Some(37) => "BlockingIOError",
+        Some(107) => "PermissionError",
         _ => "OSError",
     };
     // CPython OSError args: (errno, strerror) — OSError.errno reads args[0]
@@ -11045,15 +11060,16 @@ fn io_flow_path(e: std::io::Error, path: &str) -> Flow {
 }
 
 fn os_error(path: &str, e: &std::io::Error) -> Flow {
-    let kind = match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        std::io::ErrorKind::AlreadyExists => "FileExistsError",
-        std::io::ErrorKind::InvalidInput => "ValueError",
-        _ => "OSError",
-    };
-    let _ = path;
-    Flow::Raise(ExceptionValue::new(kind, vec![s(e.to_string())]))
+    // gh #41: delegate to the ONE shared errno raise site — io_flow_path
+    // applies the same errno-class -> OSError-subclass table as the raw
+    // syscall arms AND carries the offending path as args[2] so str(exc)
+    // renders "[Errno N] msg: 'path'" byte-exactly like CPython (the old
+    // ErrorKind-based body produced rust-io text: 'File exists (os error
+    // 17)') and left FileNotFoundError as the only mapped path arm.
+    io_flow_path(
+        std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0)),
+        path,
+    )
 }
 
 /// strerror(3) texts for darwin errnos 1..=107 (host libc strings,

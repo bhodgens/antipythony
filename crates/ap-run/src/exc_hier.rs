@@ -242,13 +242,33 @@ impl ExceptionValue {
         // A-3 item 3: OSError(errno, strerror) formats as
         // "[Errno <errno>] <strerror>" in CPython (BaseException.__str__
         // special case for OSError with a 2-int-first args tuple).
+        // gh #41: the FULL OSError subclass family gets CPython's
+        // BaseException.__str__ special case (any class whose name ends in
+        // "Error" and inherits OSError formats errno/strerror/filename).
+        // CPython decides by isinstance(OSError); our class-string table
+        // (exc_hier.rs OSError parents) is the same closed set.
         if self.class == "OSError"
-            || self.class == "PermissionError"
-            || self.class == "FileNotFoundError"
-            || self.class == "ProcessLookupError"
-            // T5 forkexec (gh #62): ChildProcessError str()s "[Errno 10] No
-            // child processes" (waitpid ECHILD print in subprocess paths).
-            || self.class == "ChildProcessError"
+            || matches!(
+                self.class.as_str(),
+                "PermissionError"
+                    | "FileNotFoundError"
+                    | "ProcessLookupError"
+                    // T5 forkexec (gh #62): ChildProcessError str()s
+                    // "[Errno 10] No child processes" (waitpid ECHILD print
+                    // in subprocess paths).
+                    | "ChildProcessError"
+                    // gh #41: the rest of the errno-mapped family.
+                    | "NotADirectoryError"
+                    | "IsADirectoryError"
+                    | "FileExistsError"
+                    | "InterruptedError"
+                    | "BlockingIOError"
+                    | "BrokenPipeError"
+                    | "ConnectionAbortedError"
+                    | "ConnectionResetError"
+                    | "ConnectionRefusedError"
+                    | "TimeoutError"
+            )
         {
             if self.args.len() == 2 {
                 if let Some(errno) = self.args[0].as_int().and_then(|n| n.to_i64()) {
