@@ -2715,7 +2715,7 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
                 // engines + registry entries.
                 "compile" => match &pat_v {
                     Value::Str(sv) => Ok(crate::sre::cached_pattern_object(
-                        crate::sre::compile_pattern(sv.as_str(), flags)?,
+                        crate::sre::compile_pattern(sv.as_bytes(), flags)?,
                     )),
                     _ => Ok(crate::sre::pattern_object_patbox(pat)),
                 },
@@ -2723,8 +2723,8 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             }
         }
         "escape" => {
-            let pat = str_arg(required(args, "escape")?, "escape")?;
-            Ok(s(crate::sre::re_escape(&pat)))
+            let pat = re_str_arg(required(args, "escape")?, "escape")?;
+            Ok(s_wtf8(crate::sre::re_escape(&pat)))
         }
         "purge" => Ok(Value::None),
         // --- Pattern methods (self is args[0]) ---
@@ -2775,17 +2775,17 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
 /// Compiled patterns reject a flags arg (CPython ValueError).
 /// re's string-arg expectations raise CPython's "expected string or
 /// bytes-like object" TypeError (not the generic str_arg message).
-fn re_str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
+fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
     match v {
-        // B2/F1 (issue #48): the sre engine cannot hold a lone surrogate yet
-        // — TYPED NotImplementedError instead of the as_str() fence panic.
-        Value::Str(_) => sre_str(v, fname),
+        // Issue #59: the sre engine walks u32 code points over the WTF-8
+        // payload, so a lone surrogate needs no special case here.
+        Value::Str(x) => Ok(x.as_bytes().to_vec()),
         // 02.08 gap (s022): re over BYTES subjects (tokenize
         // detect_encoding's cookie_re on bytes lines). Decode latin-1
-        // (1 byte == 1 char) so the char-based engine matches byte
+        // (1 byte == 1 code point) so the code-point engine matches byte
         // values; group text renders as str — callers that need bytes
         // re-encode (vendored tokenize.py find_cookie handles this).
-        Value::Bytes(b) => Ok(b.iter().map(|&c| c as char).collect()),
+        Value::Bytes(b) => Ok(b.iter().map(|&c| c as char).collect::<String>().into_bytes()),
         other => {
             let _ = fname;
             Err(raise(
@@ -2803,31 +2803,10 @@ fn flag_bits(v: &Value) -> Option<u32> {
     v.as_int().and_then(|i| i.to_i64()).map(|n| n as u32)
 }
 
-/// B2/F1 (issue #48): the sre engine (`crates/ap-run/src/sre.rs`) is
-/// `Vec<char>`-based, so a lone surrogate in the PATTERN or the SUBJECT has
-/// no representation there yet. Until that engine walks `u32` code points this
-/// is a TYPED `NotImplementedError` rather than the `as_str()` fence panic
-/// (issue #48 acceptance: exact, or a typed exception — never a panic).
-fn sre_str(v: &Value, fname: &str) -> Result<String, Flow> {
-    match v {
-        Value::Str(x) => match x.as_str_opt() {
-            Some(s) => Ok(s.to_string()),
-            None => Err(raise(
-                "NotImplementedError",
-                format!(
-                    "{fname}: the sre engine does not support a lone surrogate in the pattern or subject yet (issue #48)"
-                ),
-            )),
-        },
-        other => str_arg(other, fname),
-    }
-}
-
 fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
     match v {
-        Value::Str(_) => {
-            let pat = sre_str(v, fname)?;
-            let compiled = crate::sre::compile_pattern(&pat, flags)?;
+        Value::Str(x) => {
+            let compiled = crate::sre::compile_pattern(x.as_bytes(), flags)?;
             Ok((Arc::new(crate::sre::PatBox { compiled }), flags))
         }
         _ => compile_arg(v, fname),
@@ -2836,9 +2815,8 @@ fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::
 
 fn compile_arg(v: &Value, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
     match v {
-        Value::Str(_) => {
-            let pat = sre_str(v, fname)?;
-            let compiled = crate::sre::compile_pattern(&pat, 0)?;
+        Value::Str(x) => {
+            let compiled = crate::sre::compile_pattern(x.as_bytes(), 0)?;
             Ok((Arc::new(crate::sre::PatBox { compiled }), 0))
         }
         other => {
@@ -2905,7 +2883,7 @@ fn re_op_form(
                 .get(2)
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
-                .unwrap_or(text.chars().count() as i64);
+                .unwrap_or(crate::sre::cp_len(&text) as i64);
             let mv =
                 crate::sre::pat_exec(pat, op, &text, pos.max(0) as usize, endpos.max(0) as usize)?;
             Ok(mv.unwrap_or(Value::None))
@@ -2918,7 +2896,7 @@ fn re_op_form(
         "finditer" => {
             // eager list-backed iterator of Match objects
             let text = re_str_arg(required(rest, op)?, op)?;
-            let chars: Vec<char> = text.chars().collect();
+            let chars: Vec<u32> = crate::sre::code_points(&text);
             let _c = &pat.compiled;
             let mut m = crate::sre::engine_for(pat, &chars);
             let mut out: Vec<Value> = Vec::new();
@@ -2960,13 +2938,13 @@ fn re_op_form(
             let (out, n): (Value, i64) = match repl_v {
                 Value::Str(sv) => {
                     let parts = crate::sre::parse_repl(
-                        sv.as_str(),
+                        sv.as_bytes(),
                         pat.compiled.groups,
                         &pat.compiled.groupindex,
-                        Some(&pat.compiled.pattern),
+                        Some(pat.compiled.pattern.as_slice()),
                     )?;
                     let (sout, n) = crate::sre::pat_sub(pat, Some(parts), None, &text, count)?;
-                    (Value::Str(ap_obj::PyString::new(sout)), n)
+                    (s_wtf8(sout), n)
                 }
                 Value::Bytes(b) => {
                     // B10: bytes repl on a bytes pattern -> bytes result.
@@ -2974,14 +2952,14 @@ fn re_op_form(
                         &b,
                         pat.compiled.groups,
                         &pat.compiled.groupindex,
-                        Some(&pat.compiled.pattern),
+                        Some(pat.compiled.pattern.as_slice()),
                     )?;
                     let (sout, n) = crate::sre::pat_sub(pat, Some(repl), None, &text, count)?;
-                    (Value::Bytes(Gc::new(sout.into_bytes())), n)
+                    (Value::Bytes(Gc::new(sout)), n)
                 }
                 other if callable_value(other) => {
                     let (sout, n) = crate::sre::pat_sub(pat, None, Some(other), &text, count)?;
-                    (Value::Str(ap_obj::PyString::new(sout)), n)
+                    (s_wtf8(sout), n)
                 }
                 other => {
                     return Err(raise(
@@ -3093,14 +3071,14 @@ fn match_op(mb: &Arc<crate::sre::MatchBox>, op: &str, rest: &[Value]) -> BResult
             }
         }
         "expand" => {
-            let repl = str_arg(required(rest, op)?, op)?;
+            let repl = str_arg_wtf8(required(rest, op)?, op)?;
             let parts = crate::sre::parse_repl(
                 &repl,
                 mb.pattern.compiled.groups,
                 &mb.pattern.compiled.groupindex,
-                Some(&mb.pattern.compiled.pattern),
+                Some(mb.pattern.compiled.pattern.as_slice()),
             )?;
-            Ok(s(crate::sre::expand_repl(mb, &parts)?))
+            Ok(s_wtf8(crate::sre::expand_repl(mb, &parts)?))
         }
         _ => Err(raise(
             "AttributeError",
@@ -19523,7 +19501,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                             Some(marker(&format!("re.Match.{}", name)));
                         Some(Value::Obj(bm))
                     }
-                    "string" => crate::sre::match_of(obj).map(|mb| s(mb.text.clone())),
+                    "string" => crate::sre::match_of(obj).map(|mb| s_wtf8(mb.text.clone())),
                     "re" => crate::sre::match_of(obj)
                         .map(|mb| crate::sre::pattern_object_patbox(mb.pattern.clone())),
                     "pos" => crate::sre::match_of(obj).map(|mb| i(mb.pos as i64)),

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use ap_obj::value::Value;
 use ap_obj::PyObject;
 
-use crate::builtins_modules::{i as vi, raise, s as vs, tuple as vtuple};
+use crate::builtins_modules::{i as vi, raise, s as vs, s_wtf8, tuple as vtuple};
 use crate::sre_tables::{in_ranges, DIGIT_RANGES, SPACE_RANGES, WORD_RANGES};
 
 // ===========================================================================
@@ -194,7 +194,8 @@ pub(crate) enum SetItem {
 
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
 pub(crate) struct Compiled {
-    pub pattern: String,
+    /// WTF-8 bytes of the source pattern (a lone surrogate is legal).
+    pub pattern: Vec<u8>,
     pub flags: u32,
     pub root: Node,
     pub groups: usize, // number of capturing groups
@@ -208,14 +209,19 @@ pub(crate) struct Compiled {
     pub min_width: usize,
 }
 
-pub(crate) fn re_error(msg: &str, pattern: &str, pos: usize) -> crate::Flow {
+pub(crate) fn re_error(msg: &str, pattern: &[u8], pos: usize) -> crate::Flow {
     let mut full = format!("{} at position {}", msg, pos);
     // Multi-line patterns get the (line L, column C) suffix (CPython
     // PatternError.__init__).
-    if pattern.contains('\n') {
+    if pattern.contains(&b'\n') {
         let before = &pattern[..pos.min(pattern.len())];
-        let line = before.matches('\n').count() + 1;
-        let col = pos - before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+        let col = pos
+            - before
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
         full = format!("{} (line {}, column {})", full, line, col);
     }
     raise("PatternError", full)
@@ -223,6 +229,103 @@ pub(crate) fn re_error(msg: &str, pattern: &str, pos: usize) -> crate::Flow {
 
 fn bad_pattern(msg: &str) -> crate::Flow {
     raise("PatternError", msg)
+}
+
+// ===========================================================================
+// Code-point plumbing (issue #59)
+//
+// The engine is code-point addressed, not `char` addressed. A lone surrogate
+// (U+D800..U+DFFF) is a legal Python string element but NOT a Rust scalar
+// value, so `char` can never carry it: a `Vec<char>` subject made every
+// surrogate shape raise NotImplementedError. Pattern text and subjects enter
+// as WTF-8 bytes (`PyString::as_bytes`) and are walked as `u32` code points;
+// every string the engine mints goes back out as WTF-8 so surrogates survive.
+// ===========================================================================
+
+/// Code points of a WTF-8 payload — the engine's only text view.
+pub(crate) fn code_points(b: &[u8]) -> Vec<u32> {
+    ap_obj::wtf8::code_points(b)
+}
+
+/// Code-point count of a WTF-8 payload (CPython `len(str)`).
+pub(crate) fn cp_len(b: &[u8]) -> usize {
+    ap_obj::wtf8::cp_len(b)
+}
+
+/// WTF-8 bytes of a code-point slice (lone surrogates preserved).
+fn wtf8_of(cps: &[u32]) -> Vec<u8> {
+    ap_obj::wtf8::from_code_points(cps.iter().copied())
+        .into_boxed()
+        .into_vec()
+}
+
+/// Python str Value from a code-point slice.
+fn vs_cps(cps: &[u32]) -> Value {
+    Value::Str(ap_obj::PyString::from_code_points(cps.iter().copied()))
+}
+
+/// Pattern-dispatch view of a code point. Every regex metacharacter is ASCII,
+/// so mapping a non-scalar code point (a lone surrogate) onto the sentinel
+/// `char::MAX` can only ever fall through to a literal arm — exactly
+/// CPython's treatment of a bare surrogate in a pattern.
+fn pc(c: u32) -> char {
+    char::from_u32(c).unwrap_or(char::MAX)
+}
+
+/// Error-message display form of a code point (`\uXXXX` when non-scalar).
+fn cp_display(c: u32) -> String {
+    match char::from_u32(c) {
+        Some(ch) => ch.to_string(),
+        None => format!("\\u{:04x}", c),
+    }
+}
+
+/// ASCII code point as a `char` (caller guarantees `c < 0x80`).
+fn ascii_ch(c: u32) -> char {
+    (c as u8) as char
+}
+
+/// `c` is an ASCII digit.
+fn is_digit(c: u32) -> bool {
+    (0x30..=0x39).contains(&c)
+}
+
+/// UTF-8 length of one code point (3 for a surrogate, as WTF-8 encodes it).
+fn cp_utf8_len(c: u32) -> usize {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Single-code-point lowercase fold (CPython's IGNORECASE key). A lone
+/// surrogate has no case mapping, so it folds to itself.
+fn lower_cp(c: u32) -> u32 {
+    match char::from_u32(c).and_then(|ch| ch.to_lowercase().next()) {
+        Some(ch) => ch as u32,
+        None => c,
+    }
+}
+
+/// Byte search over WTF-8 payloads (template error offsets).
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Reverse byte search over WTF-8 payloads (template error offsets).
+fn rfind_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
 // ===========================================================================
@@ -408,8 +511,8 @@ fn unicodedata_lookup(name: &str) -> Option<u32> {
 // ===========================================================================
 
 struct Parser {
-    src: Vec<char>,
-    pat: String,
+    src: Vec<u32>,
+    pat: Vec<u8>,
     pos: usize,
     flags: u32,
     ngroups: usize,
@@ -428,20 +531,20 @@ struct Parser {
 }
 
 impl Parser {
-    fn peek(&self) -> Option<char> {
+    fn peek(&self) -> Option<u32> {
         self.src.get(self.pos).copied()
     }
-    fn peek2(&self) -> Option<char> {
+    fn peek2(&self) -> Option<u32> {
         self.src.get(self.pos + 1).copied()
     }
-    fn bump(&mut self) -> Option<char> {
+    fn bump(&mut self) -> Option<u32> {
         let c = self.peek();
         if c.is_some() {
             self.pos += 1;
         }
         c
     }
-    fn eat(&mut self, c: char) -> bool {
+    fn eat(&mut self, c: u32) -> bool {
         if self.peek() == Some(c) {
             self.pos += 1;
             true
@@ -451,14 +554,18 @@ impl Parser {
     }
     fn err(&self, msg: &str, offset: usize) -> crate::Flow {
         if std::env::var_os("AP_SRE_DEBUG").is_some() {
-            eprintln!("SRE-ERR msg={msg} pattern={:?} pos={}", self.pat, self.pos);
+            eprintln!(
+                "SRE-ERR msg={msg} pattern={:?} pos={}",
+                String::from_utf8_lossy(&self.pat),
+                self.pos
+            );
         }
         re_error(msg, &self.pat, self.pos.saturating_sub(offset))
     }
 
     fn parse_alternation(&mut self) -> Result<Node, crate::Flow> {
         let mut branches = vec![self.parse_sequence()?];
-        while self.eat('|') {
+        while self.eat(0x7c) {
             branches.push(self.parse_sequence()?);
         }
         if branches.len() == 1 {
@@ -476,12 +583,12 @@ impl Parser {
             // reached through skipped text is re-examined by the loop-top
             // break (CPython strips whitespace before token dispatch).
             self.skip_verbose();
-            match self.peek() {
+            match self.peek().map(pc) {
                 None | Some('|') | Some(')') => break,
                 _ => {}
             }
             let c = self.bump().unwrap();
-            match c {
+            match pc(c) {
                 '^' => {
                     items.push(Node::At(if self.flags & F_MULTILINE != 0 {
                         Anchor::BeginningLine
@@ -526,7 +633,7 @@ impl Parser {
                     // A lone { that isn't a valid quantifier is a literal.
                     items.push(lit('{' as u32, &self.flags));
                 }
-                _ => items.push(lit(c as u32, &self.flags)),
+                _ => items.push(lit(c, &self.flags)),
             }
             // CPython strips VERBOSE whitespace/comments BEFORE reading the
             // next token, and a quantifier is that next token — so `a + b`
@@ -550,14 +657,14 @@ impl Parser {
             return;
         }
         loop {
-            match self.peek() {
+            match self.peek().map(pc) {
                 Some(ch) if ch.is_whitespace() => {
                     self.pos += 1;
                 }
                 Some('#') => {
                     self.pos += 1;
                     while let Some(nc) = self.bump() {
-                        if nc == '\n' {
+                        if pc(nc) == '\n' {
                             break;
                         }
                     }
@@ -568,7 +675,7 @@ impl Parser {
     }
 
     fn parse_quantifier(&mut self, items: &mut Vec<Node>) -> Result<(), crate::Flow> {
-        let (mut min, mut max) = match self.peek() {
+        let (mut min, mut max) = match self.peek().map(pc) {
             Some('*') => {
                 self.pos += 1;
                 (0u32, u32::MAX)
@@ -587,8 +694,8 @@ impl Parser {
                 self.pos += 1;
                 let mut lo = String::new();
                 while let Some(d) = self.peek() {
-                    if d.is_ascii_digit() {
-                        lo.push(d);
+                    if is_digit(d) {
+                        lo.push(ascii_ch(d));
                         self.pos += 1;
                     } else {
                         break;
@@ -605,11 +712,11 @@ impl Parser {
                 if lo_n >= 4294967295 {
                     return Err(raise("OverflowError", "the repetition number is too large"));
                 }
-                let hi_n = if self.eat(',') {
+                let hi_n = if self.eat(0x2c) {
                     let mut hi = String::new();
                     while let Some(d) = self.peek() {
-                        if d.is_ascii_digit() {
-                            hi.push(d);
+                        if is_digit(d) {
+                            hi.push(ascii_ch(d));
                             self.pos += 1;
                         } else {
                             break;
@@ -633,7 +740,7 @@ impl Parser {
                 } else {
                     lo_n
                 };
-                if !self.eat('}') {
+                if !self.eat(0x7d) {
                     // not a quantifier: literal '{' — restore; the '{' we
                     // consumed was already pushed as a literal below? No:
                     // the caller pushed the literal already; just restore.
@@ -650,9 +757,9 @@ impl Parser {
         let _ = &mut min;
         let mut greedy = true;
         let mut possessive = false;
-        if self.eat('?') {
+        if self.eat(0x3f) {
             greedy = false;
-        } else if self.eat('+') {
+        } else if self.eat(0x2b) {
             possessive = true;
         }
         // item = last item (unpacking non-capturing groups like CPython is
@@ -681,17 +788,17 @@ impl Parser {
     fn parse_group(&mut self) -> Result<Node, crate::Flow> {
         // '(' already consumed.
         let start = self.pos - 1;
-        if self.eat('?') {
+        if self.eat(0x3f) {
             let c = self
                 .bump()
                 .ok_or_else(|| self.err("unexpected end of pattern", 0))?;
-            match c {
+            match pc(c) {
                 'P' => {
-                    if self.eat('<') {
-                        let name = self.read_group_name('>')?;
+                    if self.eat(0x3c) {
+                        let name = self.read_group_name(0x3e)?;
                         let idx = self.open_group(Some(name))?;
                         let body = self.parse_alternation()?;
-                        if !self.eat(')') {
+                        if !self.eat(0x29) {
                             return Err(
                                 self.err("missing ), unterminated subpattern", self.pos - start)
                             );
@@ -701,8 +808,8 @@ impl Parser {
                             index: Some(idx),
                             body: Box::new(body),
                         })
-                    } else if self.eat('=') {
-                        let name = self.read_group_name(')')?;
+                    } else if self.eat(0x3d) {
+                        let name = self.read_group_name(0x29)?;
                         let idx = *self.groupindex.get(&name).ok_or_else(|| {
                             self.err(&format!("unknown group name '{}'", name), name.len() + 1)
                         })?;
@@ -716,7 +823,7 @@ impl Parser {
                         Err(self.err(
                             &format!(
                                 "unknown extension ?P{}",
-                                c2.map(|x| x.to_string()).unwrap_or_default()
+                                c2.map(cp_display).unwrap_or_default()
                             ),
                             3,
                         ))
@@ -724,7 +831,7 @@ impl Parser {
                 }
                 ':' => {
                     let body = self.parse_alternation()?;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -743,7 +850,7 @@ impl Parser {
                                     self.err("missing ), unterminated comment", self.pos - start)
                                 );
                             }
-                            Some(')') => break,
+                            Some(x) if pc(x) == ')' => break,
                             _ => {}
                         }
                     }
@@ -751,7 +858,7 @@ impl Parser {
                 }
                 '=' => {
                     let body = self.parse_alternation()?;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -764,7 +871,7 @@ impl Parser {
                 }
                 '!' => {
                     let body = self.parse_alternation()?;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -779,13 +886,13 @@ impl Parser {
                     let c2 = self
                         .bump()
                         .ok_or_else(|| self.err("unexpected end of pattern", 0))?;
-                    if c2 != '=' && c2 != '!' {
-                        return Err(self.err(&format!("unknown extension ?<{}", c2), 3));
+                    if pc(c2) != '=' && pc(c2) != '!' {
+                        return Err(self.err(&format!("unknown extension ?<{}", cp_display(c2)), 3));
                     }
                     self.lookbehind_depth += 1;
                     let body = self.parse_alternation()?;
                     self.lookbehind_depth -= 1;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -796,7 +903,7 @@ impl Parser {
                     }
                     Ok(Node::Look {
                         ahead: false,
-                        negative: c2 == '!',
+                        negative: pc(c2) == '!',
                         body: Box::new(body),
                     })
                 }
@@ -805,7 +912,7 @@ impl Parser {
                     // Numeric refs are legal here (unlike (?P<name>) group
                     // NAMES), so read the raw name and let the digit branch
                     // below handle numbering.
-                    let name = self.read_name(')', false)?;
+                    let name = self.read_name(0x29, false)?;
                     let group: usize = if name.chars().all(|c| c.is_ascii_digit()) {
                         let n: usize = name
                             .parse()
@@ -839,15 +946,15 @@ impl Parser {
                     };
                     self.validate_lookbehind_ref(group)?;
                     let yes = self.parse_sequence()?;
-                    let no = if self.eat('|') {
+                    let no = if self.eat(0x7c) {
                         Some(self.parse_sequence()?)
                     } else {
                         None
                     };
-                    if self.peek() == Some('|') {
+                    if self.peek().map(pc) == Some('|') {
                         return Err(self.err("conditional backref with more than two branches", 0));
                     }
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -860,7 +967,7 @@ impl Parser {
                 }
                 '>' => {
                     let body = self.parse_alternation()?;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -868,12 +975,12 @@ impl Parser {
                     Ok(Node::AtomicGroup(Box::new(body)))
                 }
                 '-' | 'i' | 'm' | 's' | 'x' | 'a' | 'u' | 'L' => self.parse_inline_flags(c, start),
-                _ => Err(self.err(&format!("unknown extension ?{}", c), 2)),
+                _ => Err(self.err(&format!("unknown extension ?{}", cp_display(c)), 2)),
             }
         } else {
             let idx = self.open_group(None)?;
             let body = self.parse_alternation()?;
-            if !self.eat(')') {
+            if !self.eat(0x29) {
                 return Err(self.err("missing ), unterminated subpattern", self.pos - start));
             }
             self.close_group(idx, &body);
@@ -884,14 +991,14 @@ impl Parser {
         }
     }
 
-    fn parse_inline_flags(&mut self, first: char, start: usize) -> Result<Node, crate::Flow> {
+    fn parse_inline_flags(&mut self, first: u32, start: usize) -> Result<Node, crate::Flow> {
         // (?flags:...) or (?flags)... (global) or (?flags-flags:...)
         let mut add: u32 = 0;
         let mut del: u32 = 0;
         let mut c = first;
         let mut global = false;
         loop {
-            let bit = match c {
+            let bit = match pc(c) {
                 'i' => F_IGNORECASE,
                 'L' => {
                     if self.pat_is_str {
@@ -911,7 +1018,7 @@ impl Parser {
                     // negation part
                     loop {
                         let d = self.bump().ok_or_else(|| self.err("missing flag", 0))?;
-                        match d {
+                        match pc(d) {
                             ':' => break,
                             'i' => del |= F_IGNORECASE,
                             'm' => del |= F_MULTILINE,
@@ -924,7 +1031,7 @@ impl Parser {
                                 ));
                             }
                             _ => {
-                                let m = if d.is_alphabetic() {
+                                let m = if pc(d).is_alphabetic() {
                                     "unknown flag"
                                 } else {
                                     "missing flag"
@@ -935,7 +1042,7 @@ impl Parser {
                     }
                     // after -: expects ':'
                     let body = self.parse_alternation()?;
-                    if !self.eat(')') {
+                    if !self.eat(0x29) {
                         return Err(
                             self.err("missing ), unterminated subpattern", self.pos - start)
                         );
@@ -947,7 +1054,7 @@ impl Parser {
                     return Ok(scoped);
                 }
                 _ => {
-                    let m = if c.is_alphabetic() {
+                    let m = if pc(c).is_alphabetic() {
                         "unknown flag"
                     } else {
                         "missing flag"
@@ -966,13 +1073,13 @@ impl Parser {
             }
             match self.bump() {
                 None => return Err(self.err("missing -, : or )", 0)),
-                Some(')') => {
+                Some(x) if pc(x) == ')' => {
                     global = true;
                     break;
                 }
-                Some(':') => break,
+                Some(x) if pc(x) == ':' => break,
                 Some(ch) => {
-                    if !ch.is_alphabetic() && ch != '-' {
+                    if !pc(ch).is_alphabetic() && pc(ch) != '-' {
                         return Err(self.err("missing -, : or )", 1));
                     }
                     c = ch;
@@ -995,7 +1102,7 @@ impl Parser {
             return self.apply_verbose(body);
         }
         let body = self.parse_alternation()?;
-        if !self.eat(')') {
+        if !self.eat(0x29) {
             return Err(self.err("missing ), unterminated subpattern", self.pos - start));
         }
         let saved = self.flags;
@@ -1011,13 +1118,13 @@ impl Parser {
         Ok(n)
     }
 
-    fn read_group_name(&mut self, term: char) -> Result<String, crate::Flow> {
+    fn read_group_name(&mut self, term: u32) -> Result<String, crate::Flow> {
         self.read_name(term, true)
     }
 
     /// Shared name reader. `ident`: enforce Python-identifier charset
     /// (group names only — \N{...} unicode names may contain spaces).
-    fn read_name(&mut self, term: char, ident: bool) -> Result<String, crate::Flow> {
+    fn read_name(&mut self, term: u32, ident: bool) -> Result<String, crate::Flow> {
         let start = self.pos;
         let mut name = String::new();
         loop {
@@ -1026,9 +1133,10 @@ impl Parser {
                     if name.is_empty() {
                         return Err(self.err("missing group name", 0));
                     }
-                    return Err(
-                        self.err(&format!("missing {}, unterminated name", term), name.len())
-                    );
+                    return Err(self.err(
+                        &format!("missing {}, unterminated name", cp_display(term)),
+                        name.len(),
+                    ));
                 }
                 Some(c) if c == term => {
                     if name.is_empty() {
@@ -1055,7 +1163,17 @@ impl Parser {
                     }
                     return Ok(name);
                 }
-                Some(c) => name.push(c),
+                Some(c) => match char::from_u32(c) {
+                    Some(ch) => name.push(ch),
+                    // A lone surrogate is never a valid group/name character;
+                    // CPython rejects it as a bad character in the name.
+                    None => {
+                        return Err(self.err(
+                            &format!("bad character in group name '{}'", cp_display(c)),
+                            1,
+                        ))
+                    }
+                },
             }
         }
     }
@@ -1072,7 +1190,7 @@ impl Parser {
                         n, idx, old
                     ),
                     &self.pat,
-                    self.pat.rfind(&n).unwrap_or(0),
+                    rfind_sub(&self.pat, n.as_bytes()).unwrap_or(0),
                 ));
             }
             self.groupindex.insert(n, idx);
@@ -1105,9 +1223,9 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_escape(&mut self, e: char) -> Result<Node, crate::Flow> {
+    fn parse_escape(&mut self, e: u32) -> Result<Node, crate::Flow> {
         let pat_is_str = self.pat_is_str;
-        match e {
+        match pc(e) {
             'd' => Ok(Node::In(set_of(SetItem::Digit))),
             'D' => Ok(Node::In(set_of(SetItem::NotDigit))),
             's' => Ok(Node::In(set_of(SetItem::Space))),
@@ -1136,17 +1254,17 @@ impl Parser {
                 let h = self.read_hex(4)?;
                 Ok(lit(h, &self.flags))
             }
-            'u' => Err(self.err(&format!("bad escape \\{}", e), 2)),
+            'u' => Err(self.err(&format!("bad escape \\{}", cp_display(e)), 2)),
             'U' if pat_is_str => {
                 let h = self.read_hex(8)?;
                 Ok(lit(h, &self.flags))
             }
-            'U' => Err(self.err(&format!("bad escape \\{}", e), 2)),
+            'U' => Err(self.err(&format!("bad escape \\{}", cp_display(e)), 2)),
             'N' if pat_is_str => {
-                if !self.eat('{') {
+                if !self.eat(0x7b) {
                     return Err(self.err("missing {", 0));
                 }
-                let name = self.read_name('}', false)?;
+                let name = self.read_name(0x7d, false)?;
                 let c = unicodedata_lookup(&name).ok_or_else(|| {
                     self.err(
                         &format!("undefined character name '{}'", name),
@@ -1155,8 +1273,10 @@ impl Parser {
                 })?;
                 Ok(lit(c, &self.flags))
             }
-            'N' => Err(self.err(&format!("bad escape \\{}", e), 2)),
-            _ if e.is_ascii_alphabetic() => Err(self.err(&format!("bad escape \\{}", e), 2)),
+            'N' => Err(self.err(&format!("bad escape \\{}", cp_display(e)), 2)),
+            _ if pc(e).is_ascii_alphabetic() => {
+                Err(self.err(&format!("bad escape \\{}", cp_display(e)), 2))
+            }
             '0'..='9' => {
                 // octal or backref. CPython (sre_parse): leading '0' means
                 // octal (up to 3 digits); otherwise a group reference takes
@@ -1166,19 +1286,19 @@ impl Parser {
                 // (CPython \\176 == '~'); 2-digit nonzero stays a backref.
                 // T1: 3-octal-digit escapes (e.g. \\176) are octal even with
                 // a nonzero first digit; group refs are at most 2 digits.
-                let max_digits = if matches!(e, '0'..='7') { 3 } else { 2 };
+                let max_digits = if (0x30..=0x37).contains(&e) { 3 } else { 2 };
                 let mut digits = String::new();
-                digits.push(e);
+                digits.push(ascii_ch(e));
                 while let Some(d) = self.peek() {
-                    if d.is_ascii_digit() && digits.len() < max_digits {
-                        digits.push(d);
+                    if is_digit(d) && digits.len() < max_digits {
+                        digits.push(ascii_ch(d));
                         self.pos += 1;
                     } else {
                         break;
                     }
                 }
                 let all_octal = digits.bytes().all(|d| (b'0'..=b'7').contains(&d));
-                if e == '0' || (digits.len() == 3 && all_octal && e != '8' && e != '9') {
+                if e == 0x30 || (digits.len() == 3 && all_octal && e != 0x38 && e != 0x39) {
                     // octal (3-digit all-octal form incl. nonzero first digit)
                     let v = u32::from_str_radix(digits.trim_start_matches('0').max("0"), 8)
                         .map_err(|_| self.err("bad escape", digits.len()))?;
@@ -1209,7 +1329,9 @@ impl Parser {
                     })
                 }
             }
-            other => Ok(Node::Literal(other as u32)),
+            // Anything else (including a lone surrogate) is a literal code
+            // point: CPython compiles a backslash + surrogate as a literal.
+            _ => Ok(Node::Literal(e)),
         }
     }
 
@@ -1217,7 +1339,7 @@ impl Parser {
         let mut h = String::new();
         for _ in 0..n {
             match self.bump() {
-                Some(c) if c.is_ascii_hexdigit() => h.push(c),
+                Some(c) if pc(c).is_ascii_hexdigit() => h.push(ascii_ch(c)),
                 _ => {
                     return Err(self.err(&format!("incomplete escape \\x{}", h), h.len() + 2));
                 }
@@ -1230,7 +1352,7 @@ impl Parser {
         // '[' consumed.
         let here = self.pos - 1;
         let mut set = CharSet::default();
-        if self.eat('^') {
+        if self.eat(0x5e) {
             set.negate = true;
         }
         let mut first = true;
@@ -1238,15 +1360,15 @@ impl Parser {
             let c = self
                 .bump()
                 .ok_or_else(|| self.err("unterminated character set", self.pos - here))?;
-            if c == ']' && !first {
+            if pc(c) == ']' && !first {
                 break;
             }
             first = false;
-            let item: SetItem = if c == '\\' {
+            let item: SetItem = if pc(c) == '\\' {
                 let e = self
                     .bump()
                     .ok_or_else(|| self.err("bad escape (end of pattern)", self.pat.len() - 1))?;
-                match e {
+                match pc(e) {
                     'd' => SetItem::Digit,
                     'D' => SetItem::NotDigit,
                     's' => SetItem::Space,
@@ -1270,19 +1392,28 @@ impl Parser {
                     }
                 }
             } else {
-                mk_lit_item(c as u32, &self.flags)
+                mk_lit_item(c, &self.flags)
             };
             // range?
-            if self.peek() == Some('-') && self.peek2().map(|c| c != ']').unwrap_or(false) {
+            if self.peek().map(pc) == Some('-')
+                && self.peek2().map(|c| pc(c) != ']').unwrap_or(false)
+            {
                 self.pos += 1; // '-'
                 let c2 = self.bump().unwrap();
-                let item2: SetItem = if c2 == '\\' {
+                let item2: SetItem = if pc(c2) == '\\' {
                     let e = self.bump().ok_or_else(|| {
                         self.err("bad escape (end of pattern)", self.pat.len() - 1)
                     })?;
-                    match e {
+                    match pc(e) {
                         'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
-                            return Err(self.err(&format!("bad character range {}-\\{}", c, e), 3));
+                            return Err(self.err(
+                                &format!(
+                                    "bad character range {}-\\{}",
+                                    cp_display(c),
+                                    cp_display(e)
+                                ),
+                                3,
+                            ));
                         }
                         _ => {
                             let n = self.parse_escape(e)?;
@@ -1290,22 +1421,31 @@ impl Parser {
                                 Node::Literal(v) => SetItem::Literal(v),
                                 Node::LiteralIgnore(v) => SetItem::LiteralIgnore(v),
                                 _ => {
-                                    return Err(
-                                        self.err(&format!("bad character range {}-\\{}", c, e), 3)
-                                    );
+                                    return Err(self.err(
+                                        &format!(
+                                            "bad character range {}-\\{}",
+                                            cp_display(c),
+                                            cp_display(e)
+                                        ),
+                                        3,
+                                    ));
                                 }
                             }
                         }
                     }
                 } else {
-                    mk_lit_item(c2 as u32, &self.flags)
+                    mk_lit_item(c2, &self.flags)
                 };
                 match (item, item2) {
                     (SetItem::Literal(a), SetItem::Literal(b)) => {
                         if b < a {
                             return Err(self.err(
-                                &format!("bad character range {}-{}", c, c2),
-                                c.len_utf8() + 1 + c2.len_utf8(),
+                                &format!(
+                                    "bad character range {}-{}",
+                                    cp_display(c),
+                                    cp_display(c2)
+                                ),
+                                cp_utf8_len(c) + 1 + cp_utf8_len(c2),
                             ));
                         }
                         set.items.push(SetItem::Range(a, b));
@@ -1313,8 +1453,12 @@ impl Parser {
                     (SetItem::LiteralIgnore(a), SetItem::LiteralIgnore(b)) => {
                         if b < a {
                             return Err(self.err(
-                                &format!("bad character range {}-{}", c, c2),
-                                c.len_utf8() + 1 + c2.len_utf8(),
+                                &format!(
+                                    "bad character range {}-{}",
+                                    cp_display(c),
+                                    cp_display(c2)
+                                ),
+                                cp_utf8_len(c) + 1 + cp_utf8_len(c2),
                             ));
                         }
                         set.items.push(SetItem::RangeIgnore(a, b));
@@ -1325,14 +1469,14 @@ impl Parser {
                         let _ = a;
                         let _ = other;
                         return Err(self.err(
-                            &format!("bad character range {}-{}", c, c2),
-                            c.len_utf8() + 1 + c2.len_utf8(),
+                            &format!("bad character range {}-{}", cp_display(c), cp_display(c2)),
+                            cp_utf8_len(c) + 1 + cp_utf8_len(c2),
                         ));
                     }
                     _ => {
                         return Err(self.err(
-                            &format!("bad character range {}-{}", c, c2),
-                            c.len_utf8() + 1 + c2.len_utf8(),
+                            &format!("bad character range {}-{}", cp_display(c), cp_display(c2)),
+                            cp_utf8_len(c) + 1 + cp_utf8_len(c2),
                         ));
                     }
                 }
@@ -1348,11 +1492,13 @@ impl Parser {
 // Compile entry + top-level API
 // ===========================================================================
 
-pub(crate) fn compile_pattern(pattern: &str, flags: u32) -> Result<Compiled, crate::Flow> {
-    let is_str = pattern.chars().all(|c| (c as u32) < 0x110000); // always str here
+pub(crate) fn compile_pattern(pattern: &[u8], flags: u32) -> Result<Compiled, crate::Flow> {
+    // Always a str pattern here: bytes patterns are latin-1 decoded by the
+    // re glue before they reach the engine.
+    let is_str = true;
     let mut p = Parser {
-        src: pattern.chars().collect(),
-        pat: pattern.to_string(),
+        src: code_points(pattern),
+        pat: pattern.to_vec(),
         pos: 0,
         flags,
         ngroups: 0,
@@ -1405,7 +1551,7 @@ pub(crate) fn compile_pattern(pattern: &str, flags: u32) -> Result<Compiled, cra
         .collect();
     let (min_w, _) = width_of(&root);
     Ok(Compiled {
-        pattern: pattern.to_string(),
+        pattern: pattern.to_vec(),
         flags,
         root,
         groups: ngroups,
@@ -1432,7 +1578,8 @@ pub(crate) struct MatchResult {
 }
 
 pub(crate) struct Matcher<'a> {
-    pub text: &'a [char],
+    /// Subject as code points (a lone surrogate is a D800..DFFF entry).
+    pub text: &'a [u32],
     flags: u32,
     steps: Cell<u64>,
 }
@@ -1454,15 +1601,15 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn is_word(&self, c: char) -> bool {
+    fn is_word(&self, c: u32) -> bool {
         if self.flags & F_ASCII != 0 {
-            c.is_ascii_alphanumeric() || c == '_'
+            matches!(c, 0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a)
         } else {
-            in_ranges(WORD_RANGES, c as u32)
+            in_ranges(WORD_RANGES, c)
         }
     }
 
-    fn at(&self, i: usize) -> Option<char> {
+    fn at(&self, i: usize) -> Option<u32> {
         self.text.get(i).copied()
     }
 
@@ -1480,7 +1627,7 @@ impl<'a> Matcher<'a> {
         match node {
             Node::Empty => k(self, pos, groups),
             Node::Literal(c) => {
-                if self.at(pos) == Some(char::from_u32(*c).unwrap_or('\0')) {
+                if self.at(pos) == Some(*c) {
                     k(self, pos + 1, groups)
                 } else {
                     Ok(None)
@@ -1491,7 +1638,7 @@ impl<'a> Matcher<'a> {
                     Some(t) => t,
                     None => return Ok(None),
                 };
-                let tl = t.to_lowercase().next().unwrap_or(t) as u32;
+                let tl = lower_cp(t);
                 if tl == *c || self.uni_case_eq(tl, *c) {
                     k(self, pos + 1, groups)
                 } else {
@@ -1500,7 +1647,7 @@ impl<'a> Matcher<'a> {
             }
             Node::NotLiteral(c) => match self.at(pos) {
                 None => Ok(None),
-                Some(t) if t == char::from_u32(*c).unwrap_or('\0') => Ok(None),
+                Some(t) if t == *c => Ok(None),
                 Some(_) => k(self, pos + 1, groups),
             },
             Node::NotLiteralIgnore(c) => {
@@ -1508,7 +1655,7 @@ impl<'a> Matcher<'a> {
                     Some(t) => t,
                     None => return Ok(None),
                 };
-                let tl = t.to_lowercase().next().unwrap_or(t) as u32;
+                let tl = lower_cp(t);
                 if tl == *c || self.uni_case_eq(tl, *c) {
                     Ok(None)
                 } else {
@@ -1516,7 +1663,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             Node::AnyChar => match self.at(pos) {
-                Some(t) if t != '\n' => k(self, pos + 1, groups),
+                Some(t) if t != 0x0a => k(self, pos + 1, groups),
                 _ => Ok(None),
             },
             Node::AnyCharAll => {
@@ -1650,8 +1797,8 @@ impl<'a> Matcher<'a> {
                 for j in 0..len {
                     let a = self.text[s + j];
                     let b = self.text[pos + j];
-                    let al = a.to_lowercase().next().unwrap_or(a) as u32;
-                    let bl = b.to_lowercase().next().unwrap_or(b) as u32;
+                    let al = lower_cp(a);
+                    let bl = lower_cp(b);
                     if al != bl && !self.uni_case_eq(al, bl) {
                         return Ok(None);
                     }
@@ -1848,19 +1995,19 @@ impl<'a> Matcher<'a> {
         extra_cases(a).contains(&b) || extra_cases(b).contains(&a)
     }
 
-    fn set_matches(&self, set: &CharSet, t: char, ic: bool) -> bool {
-        let c = t as u32;
+    fn set_matches(&self, set: &CharSet, t: u32, ic: bool) -> bool {
+        let c = t;
         let mut hit = false;
         for item in &set.items {
             let m = match item {
                 SetItem::Literal(v) => c == *v,
                 SetItem::LiteralIgnore(v) => {
-                    let tl = t.to_lowercase().next().unwrap_or(t) as u32;
+                    let tl = lower_cp(t);
                     tl == *v || (ic && self.uni_case_eq(tl, *v))
                 }
                 SetItem::Range(lo, hi) => c >= *lo && c <= *hi,
                 SetItem::RangeIgnore(lo, hi) => {
-                    let tl = t.to_lowercase().next().unwrap_or(t) as u32;
+                    let tl = lower_cp(t);
                     (tl >= *lo && tl <= *hi)
                         || (ic && extra_cases(tl).iter().any(|x| x >= lo && x <= hi))
                 }
@@ -1908,14 +2055,14 @@ impl<'a> Matcher<'a> {
     fn anchor_holds(&self, a: Anchor, pos: usize) -> bool {
         match a {
             Anchor::Beginning => pos == 0,
-            Anchor::BeginningLine => pos == 0 || self.text[pos - 1] == '\n',
+            Anchor::BeginningLine => pos == 0 || self.text[pos - 1] == 0x0a,
             Anchor::End => {
                 pos == self.text.len()
                     || (self.flags & F_MULTILINE == 0
                         && pos == self.text.len() - 1
-                        && self.text[pos] == '\n')
+                        && self.text[pos] == 0x0a)
             }
-            Anchor::EndLine => pos == self.text.len() || self.text[pos] == '\n',
+            Anchor::EndLine => pos == self.text.len() || self.text[pos] == 0x0a,
             // \Z: absolute end of string only (CPython: unlike $, a trailing
             // newline does NOT satisfy \Z).
             Anchor::AbsoluteEnd => pos == self.text.len(),
@@ -2041,12 +2188,12 @@ pub(crate) struct PatBox {
 /// CPython re._cache cap (libreftest MAXCACHE).
 const RE_CACHE_MAX: usize = 512;
 
-fn re_cache_lookup(key: &(String, u32)) -> Option<GcPyObject> {
+fn re_cache_lookup(key: &(Vec<u8>, u32)) -> Option<GcPyObject> {
     use crate::runtime_state as rs;
     rs::with_active(rs::RE_CACHE_T_acc(), |c| c.0.get(key).cloned())
 }
 
-fn re_cache_insert(key: (String, u32), o: GcPyObject) {
+fn re_cache_insert(key: (Vec<u8>, u32), o: GcPyObject) {
     use crate::runtime_state as rs;
     rs::with_active_mut(rs::RE_CACHE_T_acc(), |c| {
         let m = &mut c.0;
@@ -2091,7 +2238,7 @@ pub(crate) fn pattern_object(compiled: Compiled) -> Value {
     let pat_rc: PatRc = Arc::new(PatBox { compiled });
     {
         let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = a.set(vs("pattern"), vs(pat_rc.compiled.pattern.clone()));
+        let _ = a.set(vs("pattern"), s_wtf8(pat_rc.compiled.pattern.clone()));
         let _ = a.set(vs("flags"), vi(pat_rc.compiled.flags as i64));
         let _ = a.set(vs("groups"), vi(pat_rc.compiled.groups as i64));
         let gd = ap_obj::dict::PyDict::new();
@@ -2206,7 +2353,8 @@ fn compiled_identity(o: &GcPyObject) -> usize {
 
 pub(crate) struct MatchBox {
     pub pattern: PatRc,
-    pub text: String,
+    /// Subject as WTF-8 bytes (a lone surrogate is legal).
+    pub text: Vec<u8>,
     pub pos: usize,
     pub endpos: usize,
     pub result: MatchResult,
@@ -2265,11 +2413,22 @@ fn pattern_repr(c: &Compiled) -> String {
     if f & 128 != 0 {
         parts.push("re.DEBUG");
     }
-    let pat_escaped = py_repr_str(&c.pattern);
+    let pat_escaped = py_repr_wtf8(&c.pattern);
     if parts.is_empty() {
         format!("re.compile({})", pat_escaped)
     } else {
         format!("re.compile({}, {})", pat_escaped, parts.join(" | "))
+    }
+}
+
+/// Python str repr for a WTF-8 payload: surrogate-free payloads keep the
+/// local rule set below (byte-identical to the pre-#59 output); a payload
+/// carrying a lone surrogate uses the canonical ap-obj repr, which escapes
+/// U+D800..U+DFFF as \udXXX.
+fn py_repr_wtf8(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => py_repr_str(s),
+        Err(_) => ap_obj::str_repr::str_repr(b),
     }
 }
 
@@ -2306,21 +2465,19 @@ fn py_repr_str(s: &str) -> String {
 
 /// CPython Match repr: <re.Match object; span=(0, 2), match='ab'>
 fn match_repr(mb: &MatchBox) -> String {
-    // result.start/end are CHARACTER indices (the matcher runs over
-    // &[char]); mb.text is a byte String. Slice via chars, not bytes
-    // (RF-1: byte slicing panicked 'not a char boundary' on multibyte
-    // subjects, e.g. re.search('b', 'ääb')).
-    let matched: String = mb
-        .text
-        .chars()
-        .skip(mb.result.start)
-        .take(mb.result.end - mb.result.start)
-        .collect();
+    // result.start/end are CODE POINT indices (the matcher runs over
+    // &[u32]); mb.text is WTF-8 bytes. Slice by code point, never by byte
+    // (issue #59: a surrogate is 3 WTF-8 bytes; RF-1: byte slicing panicked
+    // on multibyte subjects, e.g. re.search('b', 'ääb')).
+    let cps = code_points(&mb.text);
+    let end = mb.result.end.min(cps.len());
+    let start = mb.result.start.min(end);
+    let matched = wtf8_of(&cps[start..end]);
     format!(
         "<re.Match object; span=({}, {}), match={}>",
         mb.result.start,
         mb.result.end,
-        py_repr_str(&matched)
+        py_repr_wtf8(&matched)
     )
 }
 
@@ -2334,11 +2491,11 @@ pub(crate) struct PatOp;
 pub(crate) fn pat_exec(
     pat: &PatRc,
     method: &str,
-    text: &str,
+    text: &[u8],
     pos: usize,
     endpos: usize,
 ) -> Result<Option<Value>, crate::Flow> {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<u32> = code_points(text);
     let end = endpos.min(chars.len());
     let c = &pat.compiled;
     let mut m = Matcher {
@@ -2374,7 +2531,7 @@ pub(crate) fn pat_exec(
         }
         let mb = Arc::new(MatchBox {
             pattern: pat.clone(),
-            text: text.to_string(),
+            text: text.to_vec(),
             pos,
             endpos: end,
             result: res,
@@ -2426,8 +2583,8 @@ pub(crate) fn group_value(mb: &MatchBox, key: &Value) -> Result<Value, crate::Fl
     if s == usize::MAX {
         return Ok(Value::None);
     }
-    let chars: Vec<char> = mb.text.chars().collect();
-    Ok(vs(chars[s..e].iter().collect::<String>()))
+    let chars: Vec<u32> = code_points(&mb.text);
+    Ok(vs_cps(&chars[s..e]))
 }
 
 /// groups() / group(...) multi-arg.
@@ -2462,42 +2619,43 @@ pub(crate) fn group_span(mb: &MatchBox, idx: usize) -> (i64, i64) {
 /// Parse a sub() repl string into interleaved literals and group refs
 /// (parse_template semantics).
 pub(crate) enum ReplPart {
-    Lit(String),
+    /// WTF-8 bytes (a lone surrogate in the template is legal).
+    Lit(Vec<u8>),
     Group(usize),
 }
 
 pub(crate) fn parse_repl(
-    repl: &str,
+    repl: &[u8],
     groups: usize,
     groupindex: &HashMap<String, usize>,
-    pattern: Option<&str>,
+    pattern: Option<&[u8]>,
 ) -> Result<Vec<ReplPart>, crate::Flow> {
     let mut out: Vec<ReplPart> = Vec::new();
-    let mut lit = String::new();
-    let chars: Vec<char> = repl.chars().collect();
+    let mut lit: Vec<u8> = Vec::new();
+    let chars: Vec<u32> = code_points(repl);
     let mut i = 0;
-    let flush = |lit: &mut String, out: &mut Vec<ReplPart>| {
+    let flush = |lit: &mut Vec<u8>, out: &mut Vec<ReplPart>| {
         if !lit.is_empty() {
             out.push(ReplPart::Lit(std::mem::take(lit)));
         }
     };
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\' {
+        if pc(c) == '\\' {
             if i + 1 >= chars.len() {
                 return Err(bad_pattern("bad escape (end of pattern)"));
             }
             let e = chars[i + 1];
             i += 2;
-            match e {
+            match pc(e) {
                 'g' => {
-                    if i >= chars.len() || chars[i] != '<' {
+                    if i >= chars.len() || pc(chars[i]) != '<' {
                         return Err(bad_pattern("missing <"));
                     }
                     i += 1;
                     let mut name = String::new();
-                    while i < chars.len() && chars[i] != '>' {
-                        name.push(chars[i]);
+                    while i < chars.len() && pc(chars[i]) != '>' {
+                        name.push(pc(chars[i]));
                         i += 1;
                     }
                     if i >= chars.len() {
@@ -2509,8 +2667,8 @@ pub(crate) fn parse_repl(
                         if n >= 100 {
                             return Err(re_error(
                                 &format!("invalid group reference {}", n),
-                                pattern.unwrap_or(""),
-                                repl.find(&format!("\\g<{}", name)).unwrap_or(0),
+                                pattern.unwrap_or(b""),
+                                find_sub(repl, format!("\\g<{}", name).as_bytes()).unwrap_or(0),
                             ));
                         }
                         n
@@ -2526,13 +2684,12 @@ pub(crate) fn parse_repl(
                         // CPython's parse_template error: position IN THE
                         // REPL at the reference; the error's .pattern is the
                         // compiled pattern (message format identical).
-                        let pos = repl
-                            .rfind(&format!("\\g<{}>", name))
+                        let pos = rfind_sub(repl, format!("\\g<{}>", name).as_bytes())
                             .map(|x| x + 1 + name.len())
                             .unwrap_or(0);
                         return Err(re_error(
                             &format!("invalid group reference {}", idx),
-                            pattern.unwrap_or(""),
+                            pattern.unwrap_or(b""),
                             pos,
                         ));
                     }
@@ -2545,28 +2702,27 @@ pub(crate) fn parse_repl(
                     // old code treated every two-digit sequence as a group
                     // reference.
                     let mut digits = String::new();
-                    digits.push(e);
-                    while i < chars.len() && chars[i].is_ascii_digit() && digits.len() < 2 {
-                        digits.push(chars[i]);
+                    digits.push(ascii_ch(e));
+                    while i < chars.len() && is_digit(chars[i]) && digits.len() < 2 {
+                        digits.push(ascii_ch(chars[i]));
                         i += 1;
                     }
                     if digits.len() == 2 && digits.starts_with('0') {
                         // Octal escape: \0NN -> chr(0oNN).
                         let oct = u32::from_str_radix(&digits, 8).unwrap_or(0);
-                        lit.push(char::from_u32(oct).unwrap_or('\0'));
+                        ap_obj::wtf8::push_cp(&mut lit, oct);
                     } else {
                         let n: usize = digits.parse().unwrap();
                         if n == 0 {
-                            lit.push('\0');
+                            ap_obj::wtf8::push_cp(&mut lit, 0);
                         } else if n > groups {
                             // position in the REPL: the backslash of \n
-                            let pos = repl
-                                .rfind(&format!("\\{}", digits))
+                            let pos = rfind_sub(repl, format!("\\{}", digits).as_bytes())
                                 .map(|x| x + 1)
                                 .unwrap_or(0);
                             return Err(re_error(
                                 &format!("invalid group reference {}", n),
-                                pattern.unwrap_or(""),
+                                pattern.unwrap_or(b""),
                                 pos,
                             ));
                         } else {
@@ -2575,33 +2731,33 @@ pub(crate) fn parse_repl(
                         }
                     }
                 }
-                'n' => lit.push('\n'),
-                'r' => lit.push('\r'),
-                't' => lit.push('\t'),
-                'b' => lit.push('\u{8}'),
-                'a' => lit.push('\u{7}'),
-                'f' => lit.push('\u{c}'),
-                'v' => lit.push('\u{b}'),
-                '\\' => lit.push('\\'),
+                'n' => ap_obj::wtf8::push_cp(&mut lit, 0x0a),
+                'r' => ap_obj::wtf8::push_cp(&mut lit, 0x0d),
+                't' => ap_obj::wtf8::push_cp(&mut lit, 0x09),
+                'b' => ap_obj::wtf8::push_cp(&mut lit, 0x08),
+                'a' => ap_obj::wtf8::push_cp(&mut lit, 0x07),
+                'f' => ap_obj::wtf8::push_cp(&mut lit, 0x0c),
+                'v' => ap_obj::wtf8::push_cp(&mut lit, 0x0b),
+                '\\' => ap_obj::wtf8::push_cp(&mut lit, 0x5c),
                 // B10: CPython parse_template keeps a backslash followed by
                 // a non-alphanumeric char literally (e.g. '\\\n' -> backslash
                 // + newline); the old catch-all dropped the backslash.
-                other if !other.is_ascii_alphanumeric() => {
-                    lit.push('\\');
-                    lit.push(other);
+                _ if !pc(e).is_ascii_alphanumeric() => {
+                    ap_obj::wtf8::push_cp(&mut lit, 0x5c);
+                    ap_obj::wtf8::push_cp(&mut lit, e);
                 }
-                _ if e.is_ascii_alphabetic() => {
+                _ if pc(e).is_ascii_alphabetic() => {
                     let pos = i.saturating_sub(2);
                     return Err(re_error(
-                        &format!("bad escape \\{}", e),
-                        pattern.unwrap_or(""),
+                        &format!("bad escape \\{}", cp_display(e)),
+                        pattern.unwrap_or(b""),
                         pos,
                     ));
                 }
-                other => lit.push(other),
+                _ => ap_obj::wtf8::push_cp(&mut lit, e),
             }
         } else {
-            lit.push(c);
+            ap_obj::wtf8::push_cp(&mut lit, c);
             i += 1;
         }
     }
@@ -2610,16 +2766,18 @@ pub(crate) fn parse_repl(
 }
 
 /// Expand a parsed repl against a match.
-pub(crate) fn expand_repl(mb: &MatchBox, parts: &[ReplPart]) -> Result<String, crate::Flow> {
-    let chars: Vec<char> = mb.text.chars().collect();
-    let mut out = String::new();
+pub(crate) fn expand_repl(mb: &MatchBox, parts: &[ReplPart]) -> Result<Vec<u8>, crate::Flow> {
+    let chars: Vec<u32> = code_points(&mb.text);
+    let mut out: Vec<u8> = Vec::new();
     for p in parts {
         match p {
-            ReplPart::Lit(s) => out.push_str(s),
+            ReplPart::Lit(s) => out.extend_from_slice(s),
             ReplPart::Group(gi) => {
                 let (s, e) = mb.result.spans[*gi];
                 if s != usize::MAX {
-                    out.extend(chars[s..e].iter());
+                    for cp in &chars[s..e] {
+                        ap_obj::wtf8::push_cp(&mut out, *cp);
+                    }
                 }
             }
         }
@@ -2634,17 +2792,17 @@ pub(crate) fn parse_repl_bytes(
     repl: &[u8],
     groups: usize,
     groupindex: &HashMap<String, usize>,
-    pattern: Option<&str>,
+    pattern: Option<&[u8]>,
 ) -> Result<Vec<ReplPart>, crate::Flow> {
-    let text: String = repl.iter().map(|&c| c as char).collect();
-    let parts = parse_repl(&text, groups, groupindex, pattern)?;
-    Ok(parts
-        .into_iter()
-        .map(|p| match p {
-            ReplPart::Lit(s) => ReplPart::Lit(s.chars().map(|c| c as u8 as char).collect()),
-            g => g,
-        })
-        .collect())
+    // The bytes template is a latin-1 decode (1 byte == 1 code point); the
+    // template grammar is identical, and the resulting literal chunks keep
+    // that encoding (byte-identical to the pre-#59 String round-trip).
+    let text: Vec<u8> = repl
+        .iter()
+        .map(|&c| c as char)
+        .collect::<String>()
+        .into_bytes();
+    parse_repl(&text, groups, groupindex, pattern)
 }
 
 // ------------------------------------------------------------------ sub ---
@@ -2653,17 +2811,17 @@ pub(crate) fn pat_sub(
     pat: &PatRc,
     repl_parts: Option<Vec<ReplPart>>,
     repl_fn: Option<&Value>,
-    text: &str,
+    text: &[u8],
     count: i64,
-) -> Result<(String, i64), crate::Flow> {
-    let chars: Vec<char> = text.chars().collect();
+) -> Result<(Vec<u8>, i64), crate::Flow> {
+    let chars: Vec<u32> = code_points(text);
     let c = &pat.compiled;
     let mut m = Matcher {
         text: &chars,
         flags: c.flags,
         steps: Cell::new(0),
     };
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut last = 0usize;
     let mut n: i64 = 0;
     let mut pos = 0usize;
@@ -2676,10 +2834,12 @@ pub(crate) fn pat_sub(
             Some(r) => r,
             None => break,
         };
-        out.extend(chars[last..res.start].iter());
+        for cp in &chars[last..res.start] {
+            ap_obj::wtf8::push_cp(&mut out, *cp);
+        }
         let mb = Arc::new(MatchBox {
             pattern: pat.clone(),
-            text: text.to_string(),
+            text: text.to_vec(),
             pos: 0,
             endpos: chars.len(),
             result: res.clone(),
@@ -2687,7 +2847,7 @@ pub(crate) fn pat_sub(
         if let Some(f) = repl_fn {
             let rv = crate::interp::call_value_pub3(f, &[match_object(mb.clone())])?;
             match rv {
-                Value::Str(sv) => out.push_str(sv.as_str()),
+                Value::Str(sv) => out.extend_from_slice(sv.as_bytes()),
                 Value::Bytes(b) => {
                     // bytes repl on str subject is a TypeError in CPython
                     let _ = b;
@@ -2705,14 +2865,14 @@ pub(crate) fn pat_sub(
                 }
             }
         } else {
-            out.push_str(&expand_repl(&mb, repl_parts.as_ref().unwrap())?);
+            out.extend_from_slice(&expand_repl(&mb, repl_parts.as_ref().unwrap())?);
         }
         n += 1;
         // Advance past the match; empty matches advance one char but still
         // emit the char that was skipped (CPython empty-match semantics).
         if res.end == res.start {
             if res.end < chars.len() {
-                out.push(chars[res.end]);
+                ap_obj::wtf8::push_cp(&mut out, chars[res.end]);
             }
             last = res.end + 1;
             pos = res.end + 1;
@@ -2722,15 +2882,21 @@ pub(crate) fn pat_sub(
         }
     }
     if last < chars.len() {
-        out.extend(chars[last..].iter());
+        for cp in &chars[last..] {
+            ap_obj::wtf8::push_cp(&mut out, *cp);
+        }
     }
     Ok((out, n))
 }
 
 // ----------------------------------------------------------------- split ---
 
-pub(crate) fn pat_split(pat: &PatRc, text: &str, maxsplit: i64) -> Result<Vec<Value>, crate::Flow> {
-    let chars: Vec<char> = text.chars().collect();
+pub(crate) fn pat_split(
+    pat: &PatRc,
+    text: &[u8],
+    maxsplit: i64,
+) -> Result<Vec<Value>, crate::Flow> {
+    let chars: Vec<u32> = code_points(text);
     let c = &pat.compiled;
     let mut m = Matcher {
         text: &chars,
@@ -2750,14 +2916,14 @@ pub(crate) fn pat_split(pat: &PatRc, text: &str, maxsplit: i64) -> Result<Vec<Va
             Some(r) => r,
             None => break,
         };
-        out.push(vs(chars[last..res.start].iter().collect::<String>()));
+        out.push(vs_cps(&chars[last..res.start]));
         // captured groups appended
         for gi in 1..=c.groups {
             let (s, e) = res.spans[gi];
             if s == usize::MAX {
                 out.push(Value::None);
             } else {
-                out.push(vs(chars[s..e].iter().collect::<String>()));
+                out.push(vs_cps(&chars[s..e]));
             }
         }
         n += 1;
@@ -2773,17 +2939,15 @@ pub(crate) fn pat_split(pat: &PatRc, text: &str, maxsplit: i64) -> Result<Vec<Va
         }
     }
     if last <= chars.len() {
-        out.push(vs(chars[last.min(chars.len())..]
-            .iter()
-            .collect::<String>()));
+        out.push(vs_cps(&chars[last.min(chars.len())..]));
     }
     Ok(out)
 }
 
 // -------------------------------------------------------------- findall ---
 
-pub(crate) fn pat_findall(pat: &PatRc, text: &str) -> Result<Vec<Value>, crate::Flow> {
-    let chars: Vec<char> = text.chars().collect();
+pub(crate) fn pat_findall(pat: &PatRc, text: &[u8]) -> Result<Vec<Value>, crate::Flow> {
+    let chars: Vec<u32> = code_points(text);
     let c = &pat.compiled;
     let mut m = Matcher {
         text: &chars,
@@ -2800,13 +2964,13 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &str) -> Result<Vec<Value>, crate::
         };
         let mb = Arc::new(MatchBox {
             pattern: pat.clone(),
-            text: text.to_string(),
+            text: text.to_vec(),
             pos: 0,
             endpos: chars.len(),
             result: res.clone(),
         });
         if c.groups == 0 {
-            out.push(vs(chars[res.start..res.end].iter().collect::<String>()));
+            out.push(vs_cps(&chars[res.start..res.end]));
         } else if c.groups == 1 {
             // RF-4: a NON-PARTICIPATING group yields '' in findall, not None
             // (CPython: re.findall('(a)|b', 'b') -> ['']).
@@ -2839,20 +3003,20 @@ pub(crate) fn pat_findall(pat: &PatRc, text: &str) -> Result<Vec<Value>, crate::
 }
 
 /// re.escape (CPython 3.7+: only special chars escaped).
-pub(crate) fn re_escape(pattern: &str) -> String {
-    let special: &str = "()[]{}?*+-|^$\\.&~# \t\n\r\u{b}\u{c}";
-    let mut out = String::with_capacity(pattern.len() * 2);
-    for c in pattern.chars() {
-        if special.contains(c) {
-            out.push('\\');
+pub(crate) fn re_escape(pattern: &[u8]) -> Vec<u8> {
+    const SPECIAL: &[u8] = b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
+    let mut out = Vec::with_capacity(pattern.len() * 2);
+    for cp in code_points(pattern) {
+        if cp < 0x80 && SPECIAL.contains(&(cp as u8)) {
+            ap_obj::wtf8::push_cp(&mut out, 0x5c);
         }
-        out.push(c);
+        ap_obj::wtf8::push_cp(&mut out, cp);
     }
     out
 }
 
 /// Build a fresh matcher over `chars` for `pat`.
-pub(crate) fn engine_for<'a>(pat: &PatRc, chars: &'a [char]) -> Matcher<'a> {
+pub(crate) fn engine_for<'a>(pat: &PatRc, chars: &'a [u32]) -> Matcher<'a> {
     Matcher {
         text: chars,
         flags: pat.compiled.flags,
@@ -2881,7 +3045,7 @@ pub(crate) fn pattern_object_patbox(pat: PatRc) -> Value {
     let key = compiled_identity(&o);
     {
         let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = a.set(vs("pattern"), vs(pat.compiled.pattern.clone()));
+        let _ = a.set(vs("pattern"), s_wtf8(pat.compiled.pattern.clone()));
         let _ = a.set(vs("flags"), vi(pat.compiled.flags as i64));
         let _ = a.set(vs("groups"), vi(pat.compiled.groups as i64));
         let gd = ap_obj::dict::PyDict::new();
