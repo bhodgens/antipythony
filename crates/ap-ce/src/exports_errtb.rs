@@ -296,6 +296,20 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
         return "Exception".to_string();
     }
     let h = exc as CeHandle;
+    // T5-CPPFN round-2: the layout-backed exception-class blocks (the
+    // py_exc_class face) are NOT CeObjects — read the tp_name word directly.
+    if crate::state::is_funcrec_block(h) {
+        // SAFETY: a minted exc-class block: tp_name@0x18 is the leaked
+        // class-name C string (bounded scan).
+        let tp = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
+        if tp >= 0x1000 {
+            // SAFETY: tp_name is the mint's leaked NUL-terminated string.
+            return unsafe { std::ffi::CStr::from_ptr(tp as *const std::ffi::c_char) }
+                .to_string_lossy()
+                .into_owned();
+        }
+        return "Exception".to_string();
+    }
     let o = &*h;
     let decoded = match o.payload.borrow().as_ref() {
         Some(CePayload::Str(s)) => Some(s.clone()),
@@ -408,7 +422,11 @@ pub unsafe extern "C" fn PyErr_Fetch(
     };
     // The class token (a Str handle carrying the class name — the same
     // shape PyExc_* tokens have, so Restore/Fetch round-trips).
-    let exc_h = new_handle(CeKind::Str, CePayload::Str(st.class.clone()));
+    // T5-CPPFN round-2: the CLASS slot is a real CLASS object to C
+    // consumers (pybind's obj_class_name walks Py_TYPE->tp_name right
+    // after Fetch) — the layout-backed exception-class block, not a
+    // CeKind::Str token (whose ob_type discriminant derefs as a pointer).
+    let exc_h = crate::exports_pyfunc::exc_class_block(&st.class.clone());
     // The value: prefer the raised instance; a class+msg error renders
     // str(exc) (the message) per CPython's val = str-shaped instance.
     let val_h = match &st.instance {

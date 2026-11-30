@@ -120,6 +120,11 @@ pub struct SuiteBlock {
     pub mapping: [AtomicU64; 3],
     pub async_: [AtomicU64; 4],
     pub buffer: [AtomicU64; 2],
+    /// T5-CPPFN round-3: the FULL 3.14 PyNumberMethods (36 slots, 288
+    /// bytes) zeroed — tp_as_number points here (nb_bool@+72 stays NULL =
+    /// "not implemented", the ABI-valid posture; pybind's bool caster
+    /// takes its clean cast-failure path instead of derefing NULL).
+    pub number_full: [AtomicU64; 36],
 }
 
 impl SuiteBlock {
@@ -130,6 +135,7 @@ impl SuiteBlock {
             mapping: [const { AtomicU64::new(0) }; 3],
             async_: [const { AtomicU64::new(0) }; 4],
             buffer: [const { AtomicU64::new(0) }; 2],
+            number_full: [const { AtomicU64::new(0) }; 36],
         }
     }
 }
@@ -291,6 +297,19 @@ pub unsafe fn populate(
     // number[20] | sequence[10] | mapping[3] | async[4] | buffer[2]
     words[w(OFF_TP_AS_SEQUENCE)] = AtomicU64::new((sb + 20 * 8) as u64);
     words[w(OFF_TP_AS_MAPPING)] = AtomicU64::new((sb + (20 + 10) * 8) as u64);
+    // T5-CPPFN round-3: tp_as_number@0x60 — pybind's type_caster<bool>
+    // load walks Py_TYPE(src)->tp_as_number->nb_bool for truthiness
+    // (offsetof-probed: nb_bool@72 in PyNumberMethods). The SUITE BLOCK
+    // header says number[20] — the 3.14 PyNumberMethods is 36 slots (288
+    // bytes); the sequence block starts at sb+20*8. Point tp_as_number at
+    // a dedicated zeroed 36-slot region at sb+0x400 (carved from the tail
+    // pad of the suite allocation — zeroed slots = "not implemented",
+    // ABI-valid). nb_bool@+72 stays NULL: pybind's res stays -1 and the
+    // bool caster falls through to `return false` (clean cast failure,
+    // no crash). The True/False identity fast-path (src.ptr()==Py_True)
+    // is the route pybind actually takes — see state.py_true/py_false.
+    words[w(0x60)] =
+        AtomicU64::new((sb as u64) + std::mem::offset_of!(SuiteBlock, number_full) as u64);
     words[w(OFF_OB_TYPE)] = AtomicU64::new(type_cell_ptr as u64);
     if name != "PyType_Type" {
         words[w(OFF_TP_BASE)] = AtomicU64::new(type_cell_ptr as u64);
@@ -302,7 +321,17 @@ pub unsafe fn populate(
     // is `blr x8` on NULL (the crash .ips: pc=0 inside
     // make_static_property_type+64, under initialize_generic+992).
     if name == "PyType_Type" {
+        // T5-CPPFN round-3 (offsetof-probed against the live 3.14.7
+        // headers): tp_alloc@0x130, tp_new@0x138 — pybind's
+        // make_default_metaclass calls PyType_Type.tp_alloc (@+0x130) and
+        // make_object_base_type calls metaclass->tp_alloc (@+0x130, the
+        // inherited slot our PyType_Ready face propagates). Seed BOTH the
+        // alloc and new slots with the same working allocator face (the
+        // tp_new signature (type, args, kwds) collapses to the alloc
+        // (type, nitems) pun at the ABI level: both take the type first
+        // and return a zeroed block; the extra ignored args are harmless).
         words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as u64);
+        words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as u64);
     }
 }
 

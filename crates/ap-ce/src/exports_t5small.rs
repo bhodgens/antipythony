@@ -292,6 +292,15 @@ pub unsafe extern "C" fn _PyUnicode_IsNumeric(ch: u32) -> c_int {
 /// minted ce handles or valid C data per the signature; this fn performs
 /// no derefs beyond that contract (see the module [unsafe-ok] note).
 pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
+    // T5-CPPFN (gh #63 band): the pybind function_record TYPE block
+    // (minted by our PyType_FromSpec funcrec arm) demands the CPython
+    // PyObject_New semantics — a REAL tp_basicsize zeroed block the
+    // caller writes cpp_func_rec through at +0x10. A CeObject token
+    // handle would have its payload RefCell corrupted by that write
+    // (the measured "Could not allocate function object" family).
+    if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
+        return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
+    }
     // A bare object of type `object` carrying no payload. The C caller
     // initializes the payload via its own layout knowledge — which under
     // our ABI contract (payload is OURS, apx_python.h) means the caller
@@ -313,6 +322,11 @@ pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
 /// minted ce handles or valid C data per the signature; this fn performs
 /// no derefs beyond that contract (see the module [unsafe-ok] note).
 pub unsafe extern "C" fn _PyObject_GC_New(_type: PyObjPtr) -> PyObjPtr {
+    // T5-CPPFN: the funcrec type block arm mirrors _PyObject_New (the
+    // GC/tracked distinction does not exist at the block layer).
+    if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
+        return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
+    }
     // SAFETY/owner: same new_handle route as _PyObject_New (documented
     // equivalence — see the section header). Null type is tolerated like
     // CPython's NULL-type crash is NOT tolerated here: we mint the bare

@@ -1,4 +1,6 @@
 //! The layout-backed PyCFunctionObject face (gh issue #56).
+//! [unsafe-ok: CPython-layout block faces per the reprdef family posture - populate-in-place word writes at offsetof-probed offsets; every block is a leaked allocation (never freed); the T5-CPPFN funcrec/exc-class faces carry per-site SAFETY comments]
+//!
 //!
 //! R14 TypeLayoutCell posture, applied to the CFunction tokens: the
 //! `PyObject*` PyCMethod_New (== every wheel-compiled PyCFunction_NewEx
@@ -139,7 +141,10 @@ pub fn is_foreign_type_object(h: CeHandle) -> bool {
 /// type registration contract). Answers None when implausible — the caller
 /// falls back to the CeKind-free opaque face.
 pub fn foreign_type_name(h: CeHandle) -> Option<String> {
-    let tp_name = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const usize) };
+    // T5-CPPFN round-3: tp_name is at +0x18 in the 3.14 PyTypeObject
+    // (offsetof-probed: PyObject_VAR_HEAD is 24 bytes). The old +0x10
+    // offset read the ob_size slot — always 0 on our mints.
+    let tp_name = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
     if tp_name < 0x1000 {
         return None;
     }
@@ -499,5 +504,257 @@ pub fn module_payload_any(h: CeHandle) -> Option<(String, ap_obj::int::Gc<ap_obj
     match borrowed.as_ref() {
         Some(CePayload::Module { name, ns }) => Some((name.clone(), ns.clone())),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The layout-backed function_record PyObject face (T5-CPPFN, gh #63 band).
+//
+// pybind's cpp_function::initialize_generic mints a `function_record`
+// PyObject through `detail::function_record_PyObject_New()`:
+//   PyObject_New(function_record_PyObject, get_function_record_PyTypeObject())
+// where the type comes from OUR PyType_FromSpec face (spec name
+// "pybind11_builtins.pybind11_detail_function_record_v1_..."). CPython's
+// PyObject_New returns a tp_basicsize zeroed block with ob_type wired; the
+// caller then writes `cpp_func_rec` (a raw function_record*) at +0x10 —
+// PAST the 16-byte PyObject_HEAD. A CeKind::Type token handle has its
+// payload RefCell there: the write CORRUPTED the handle (measured
+// "Could not allocate function object" family, gh #63).
+//
+// The face: PyType_FromSpec mints the funcrec TYPE as a real 16-byte
+// PyObject_HEAD block (ob_type = the PyType_Type layout cell — Py_TYPE
+// walks, GetFlags readers, and pointer-identity checks see CPython
+// semantics), and _PyObject_New on it allocates a 24-byte zeroed block
+// (16-byte head + the 8-byte cpp_func_rec word) with ob_type = the type
+// block. The block address (NOT a CeObject) is what pybind receives;
+// its +0x10 write lands in our allocated word. Round-trip: the block is
+// registered in the minted set, so to_value answers a synthetic opaque
+// token (pybind never asks the runtime for its Value — the record is
+// C++-side state read back through GET_SELF's m_self).
+//
+// TypeLayoutCell populate-in-place posture: the type block carries
+// refcnt=immortal-shared, ob_type=&PyType_Type cell, tp_name=leaked
+// qualified name, tp_basicsize=24, tp_flags=DEFAULT|HEAPTYPE — the words
+// CPython-ABI consumers probe.
+// ---------------------------------------------------------------------------
+
+/// sizeof(function_record_PyObject): PyObject_HEAD (16) + cpp_func_rec
+/// pointer (8) = 24 bytes on arm64 (pybind's C++ sizeof; the spec's
+/// basicsize).
+pub const FUNCREC_BLOCK_BYTES: usize = 24;
+/// sizeof(function_record_PyObject) as a TYPE block: just the head —
+/// a type object's "instance" layout is the PyTypeObject itself; the
+/// 16-byte head covers every word C consumers probe (ob_refcnt/ob_type).
+pub const FUNCREC_TYPE_BLOCK_BYTES: usize = 16;
+
+/// The leaked qualified spec name (pybind's
+/// function_record_PyTypeObject_methods::tp_plainname_impl — we mint the
+/// type at FromSpec time from the spec's OWN name, so this static is the
+/// fallback when the caller's name pointer is unreadable).
+fn funcrec_type_name() -> *const std::ffi::c_char {
+    static NAME: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::ffi::CString::new("pybind11_builtins.pybind11_detail_function_record").unwrap()
+    })
+    .as_ptr()
+}
+
+/// The registry of minted funcrec blocks (type blocks AND instance
+/// blocks). Leaked allocations — addresses stable for the process
+/// lifetime.
+fn funcrec_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_funcrec_block(addr: usize) {
+    funcrec_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+    // Minted-set membership: to_value must not payload-borrow these
+    // (they are NOT CeObjects) — the unminted-gate would synthesize a
+    // foreign token anyway, but explicit registration keeps the
+    // discriminator honest for sibling faces.
+    crate::state::note_minted(addr);
+}
+
+/// True iff `h` is a minted funcrec block (type or instance face).
+pub fn is_funcrec_block(h: CeHandle) -> bool {
+    funcrec_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// Mint the function_record TYPE block: a 16-byte PyObject_HEAD with
+/// ob_type = the PyType_Type layout cell (the CPython "the type object's
+/// ob_type is its metatype" contract; Py_TYPE checks and FromSpec-type
+/// identity compares walk it).
+pub fn mint_funcrec_type_block(qualname: &str) -> CeHandle {
+    let total = FUNCREC_TYPE_BLOCK_BYTES + 64; // TAIL_PAD — foreign speculative reads see 0
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "funcrec type mint: alloc_zeroed failed");
+    unsafe {
+        let words = raw as *mut u64;
+        // ob_refcnt@0x0: the immortal-shared encoding (a type object is
+        // never deallocated by pybind; the emulation owns the word).
+        std::ptr::write_unaligned(words, 1);
+        // ob_type@0x8: &PyType_Type layout cell (the metatype).
+        let type_cell = crate::exports_alias::cell_address("PyType_Type")
+            .expect("PyType_Type must be a layout-backed cell (R14 table)");
+        std::ptr::write_unaligned(words.add(1), type_cell as u64);
+    }
+    let _ = qualname; // the spec name rides the caller's static memory; the block face does not need it
+    note_funcrec_block(raw as usize);
+    raw as CeHandle
+}
+
+/// Mint a function_record INSTANCE block: 24 bytes zeroed (16-byte head
+/// + the cpp_func_rec word at +0x10), ob_type = the type block. The
+/// CALLER (pybind) writes cpp_func_rec through the returned pointer.
+pub fn mint_funcrec_instance_block(type_block: CeHandle) -> CeHandle {
+    let total = FUNCREC_BLOCK_BYTES + 64; // TAIL_PAD
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "funcrec instance mint: alloc_zeroed failed");
+    unsafe {
+        let words = raw as *mut u64;
+        // ob_refcnt@0x0: 1 (PyObject_New's fresh refcount).
+        std::ptr::write_unaligned(words, 1);
+        // ob_type@0x8: the funcrec type block (is_function_record_PyObject's
+        // pointer-compare fast path).
+        std::ptr::write_unaligned(words.add(1), type_block as usize as u64);
+        // +0x10: cpp_func_rec stays NULL — pybind writes it immediately
+        // after PyObject_New returns (function_record_PyObject_New).
+    }
+    note_funcrec_block(raw as usize);
+    raw as CeHandle
+}
+
+/// Mint a layout-backed EXCEPTION-CLASS block (the PyExc_* token face,
+/// T5-CPPFN round-2): CPython's PyExc_<Name> are real CLASS objects —
+/// pybind's error_fetch_and_normalize does `obj_class_name(exc)` =
+/// `Py_TYPE(obj)->tp_name` (or tp_name directly when PyType_Check fires),
+/// so the token's ob_type must be the PyType_Type cell and the cell's
+/// tp_flags must carry Py_TPFLAGS_TYPE_SUBCLASS (bit 31 — the byte at
+/// +0xab bit 7). A plain CeKind::Str token reads ob_type=4 as a POINTER
+/// (the measured SIGSEGV at 0xaf = 4+0xab... wait: 4+0xa7; actually the
+/// fault address is the tp_name load at +0x18 off the small int). The
+/// block: 16-byte PyObject_HEAD (immortal refcnt, ob_type = PyType_Type
+/// cell) + tp_name@0x18 = the leaked class name + tp_flags@0xa8 with
+/// DEFAULT|TYPE_SUBCLASS — enough for PyType_Check, tp_name reads, and
+/// GetFlags consumers. Registered in the funcrec-block registry (the
+/// NOT-a-CeObject discriminator set).
+pub fn mint_exc_class_block(name: &str) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let total = 0x1c0 + 64; // covers tp_flags@0xa8 + tail pad
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(512, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "exc class mint: alloc_zeroed failed");
+    let words = raw as *mut AtomicU64;
+    unsafe {
+        // ob_refcnt@0x0: the immortal-shared encoding (PyExc_* are
+        // immortal singletons; pybind skips its pokes on the high tag).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+        // ob_type@0x8: the PyType_Type layout cell (PyType_CheckExact +
+        // Py_TYPE walks).
+        let type_cell = crate::exports_alias::cell_address("PyType_Type")
+            .expect("PyType_Type must be a layout-backed cell (R14 table)");
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell as u64));
+        // tp_name@0x18: the leaked class name ("RuntimeError" etc).
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(leak_cstr(name) as u64));
+        // tp_flags@0xa8: DEFAULT | TYPE_SUBCLASS (bit 31) — PyType_Check's
+        // byte-probe at +0xab bit 7 must fire.
+        std::ptr::write_unaligned(
+            (raw as *mut u8).add(0xa8) as *mut AtomicU64,
+            AtomicU64::new((1u64 << 18) | (1u64 << 31)),
+        );
+    }
+    note_funcrec_block(raw as usize);
+    raw as CeHandle
+}
+
+/// The exception-class block registry: class name -> block (identity —
+/// CPython's PyExc_* are stable singletons).
+fn exc_class_blocks() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The exception-class block for `name` (mint-once, identity-stable).
+pub fn exc_class_block(name: &str) -> CeHandle {
+    let mut m = exc_class_blocks().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(addr) = m.get(name) {
+        return *addr as CeHandle;
+    }
+    let h = mint_exc_class_block(name);
+    m.insert(name.to_string(), h as usize);
+    h
+}
+
+#[cfg(test)]
+mod t5cppfn_roundtrip {
+    #[test]
+    fn str_block_asutf8_roundtrip() {
+        crate::exports_alias::resolve_all();
+        let cstr = std::ffi::CString::new("hello").unwrap();
+        let h = unsafe { crate::exports::PyUnicode_FromStringAndSize(cstr.as_ptr(), -1) };
+        assert!(!h.is_null());
+        let mut size: isize = 0;
+        // SAFETY: probe FFI; h is a live minted block (never freed).
+        let p = unsafe { crate::exports::PyUnicode_AsUTF8AndSize(h, &mut size as *mut isize) };
+        assert_eq!(size, 5, "size must be strlen");
+        // SAFETY: p points at 5 readable bytes + NUL.
+        let got = unsafe { std::ffi::CStr::from_ptr(p).to_str().unwrap() };
+        assert_eq!(got, "hello");
+    }
+}
+
+#[cfg(test)]
+mod t5cppfn_roundtrip2 {
+    #[test]
+    fn str_block_mint_face_direct() {
+        crate::exports_alias::resolve_all();
+        let h = crate::exports_pyfunc::mint_layout_str("hello");
+        println!("is_pystr_block={}", crate::exports_pyfunc::is_pystr_block(h));
+        println!("val={:?}", crate::exports_pyfunc::str_block_value(h));
+        let mut size: isize = 0;
+        // SAFETY: probe FFI; h is a live minted block.
+        let p = unsafe {
+            crate::exports::PyUnicode_AsUTF8AndSize(
+                h as *mut std::ffi::c_void,
+                &mut size as *mut isize,
+            )
+        };
+        println!("size={size} p_null={}", p.is_null());
+        // SAFETY: p points at size readable bytes + NUL.
+        let got = unsafe { std::ffi::CStr::from_ptr(p).to_str().unwrap() };
+        println!("got={got:?}");
+    }
+}
+
+#[cfg(test)]
+mod t5cppfn_roundtrip3 {
+    #[test]
+    fn str_block_direct_word_probe() {
+        crate::exports_alias::resolve_all();
+        let h = crate::exports_pyfunc::mint_layout_str("hello");
+        // SAFETY: probe — direct word reads of the mint's own allocation.
+        unsafe {
+            let w0 = std::ptr::read_unaligned(h as *const u64);
+            let w1 = std::ptr::read_unaligned((h as usize + 8) as *const u64);
+            let len = std::ptr::read_unaligned((h as usize + 0x10) as *const u64);
+            let d0 = std::ptr::read_unaligned((h as usize + 0x28) as *const u64);
+            println!("w0={w0:#x} w1={w1:#x} len={len} d0={d0:#x}");
+            let bytes = std::slice::from_raw_parts((h as usize + 0x28) as *const u8, 8);
+            println!("bytes={:?}", bytes);
+        }
     }
 }

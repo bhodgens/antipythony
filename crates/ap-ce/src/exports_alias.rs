@@ -407,6 +407,42 @@ pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) 
     extern "C" {
         fn apx_PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long;
     }
+    // T5-CPPFN (gh #63 band): the pybind function_record spec (name
+    // "pybind11_builtins.pybind11_detail_function_record_*") demands a
+    // REAL CPython-layout type block, not a CeKind::Type token — the
+    // caller immediately PyObject_New()s against the returned pointer and
+    // writes cpp_func_rec past its 16-byte head; Py_TYPE/GetFlags readers
+    // and pointer-identity compares walk ob_type. Mint the layout-backed
+    // type block (the TypeLayoutCell populate-in-place posture) and
+    // register it in the funcrec face.
+    //
+    // SAFETY: spec is a live caller pointer (the PyType_FromSpec ABI);
+    // the +0 name word is a static NUL-terminated C string per the
+    // PyType_Spec contract; single word read, bounded CStr walk.
+    let name_raw = unsafe { std::ptr::read_unaligned(spec as *const usize) };
+    let spec_name = if name_raw >= 0x1000 {
+        // SAFETY: spec->name is a live NUL-terminated C string per the
+        // PyType_Spec ABI (bounded walk; type spec names are short).
+        let mut bytes = Vec::new();
+        unsafe {
+            let mut p = name_raw as *const u8;
+            for _ in 0..256 {
+                let b = *p;
+                if b == 0 {
+                    break;
+                }
+                bytes.push(b);
+                p = p.add(1);
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let is_funcrec = spec_name.contains("pybind11_detail_function_record");
+    if is_funcrec {
+        return crate::exports_pyfunc::mint_funcrec_type_block(&spec_name) as PyObjPtr;
+    }
     // SAFETY: apx_PyType_FromSpec is the C ABI shim fn registered by
     // ap-ce; spec/slots are live caller pointers across the call and its
     // negative return (with the indicator set by apx_type_register's

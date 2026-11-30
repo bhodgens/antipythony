@@ -496,11 +496,12 @@ fn g9_pyexc_singletons_are_identity_stable() {
         assert!(stable, "every PyExc_* accessor must be identity-stable");
     }
     // The cached handle carries the Python class NAME (the raise path reads
-    // the payload string).
+    // the payload string). T5-CPPFN round-3: the token face is now the
+    // layout-backed exception-class BLOCK (a real class object to C
+    // consumers — pybind's obj_class_name walks Py_TYPE->tp_name); the
+    // name rides the block's tp_name C string, not a CePayload::Str.
     let h = v1 as ap_ce::state::CeHandle;
-    let payload = unsafe { (*h).payload.borrow() };
-    match payload.as_ref() {
-        Some(ap_ce::state::CePayload::Str(s)) => assert_eq!(s, "ValueError"),
-        other => panic!("PyExc_ValueError payload must be Str(ValueError), got {other:?}"),
-    }
+    let name = ap_ce::exports_pyfunc::foreign_type_name(h)
+        .unwrap_or_default();
+    assert_eq!(name, "ValueError", "PyExc_ValueError block tp_name must be the class name");
 }

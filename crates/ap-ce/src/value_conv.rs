@@ -34,6 +34,21 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             h as usize
         ))));
     }
+    // T5-CPPFN (gh #63 band): the pybind function_record blocks (type +
+    // instance faces) are NOT CeObjects — they are 16/24-byte CPython
+    // PyObject_HEAD blocks whose +0x10 word is pybind's cpp_func_rec
+    // pointer (C++-side state, written by pybind after PyObject_New).
+    // Payload-borrowing them would read the caller's raw pointer as a
+    // RefCell flag. CPython semantics for to_value here: pybind never
+    // asks the runtime for the record's Value — answer an opaque token
+    // (identity rides the block address; from_value re-mints only for
+    // BuiltinFn markers, never for these).
+    if crate::state::is_funcrec_block(h) {
+        return Some(Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            "pybind11_detail_function_record",
+        )));
+    }
     // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
     // Value alive for the process lifetime (handles are never freed), and
     // for Opaque payloads that Value is a strong Gc clone. Holding one
@@ -180,6 +195,16 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
 /// The runtime-object address behind a handle's Opaque payload (0 when
 /// the payload is not an Opaque) — the transient-note key.
 fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
+    // T5-CPPFN: the funcrec/str/pystr BLOCK faces are NOT CeObjects — the
+    // CeObject deref below would read pybind's cpp_func_rec word (or the
+    // str length word) as a RefCell flag (the gh #63 band discriminators).
+    if crate::state::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+    {
+        return 0;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle.
     unsafe {
         let o = &*h;
@@ -217,6 +242,17 @@ pub fn as_i64(h: crate::state::CeHandle) -> Option<i64> {
 
 /// The deref lives in a private helper (issue #27, same shape as to_value_impl).
 fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
+    // T5-CPPFN round-3: BLOCK faces (str/pyfunc/module/funcrec) are NOT
+    // CeObjects — the deref below would read the caller's data word as a
+    // RefCell flag (the gp18 SIGBUS: add3(1,2,"x") passes a str handle and
+    // PyLong_AsLong's error path type_name_of'd it).
+    if crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::state::is_funcrec_block(h)
+    {
+        return None;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.

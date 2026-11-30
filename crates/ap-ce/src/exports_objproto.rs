@@ -352,6 +352,28 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
     let Some(attr) = name_string(name, "PyObject_SetAttr") else {
         return -1;
     };
+    // T5-CPPFN round-2: the HEAPTYPE-BLOCK face (pybind's
+    // make_static_property_type output — setattr "__module__" lands here
+    // straight after PyType_Ready) and the funcrec type block are NOT
+    // CeObjects. CPython's type setattr lands in the type's tp_dict; ours:
+    // register the attr on the runtime-side class Value the to_value
+    // face answers, and answer success (pybind treats failure as fatal).
+    if crate::state::is_heaptype_block(o as CeHandle)
+        || crate::state::is_funcrec_block(o as CeHandle)
+    {
+        if let Some(cv) = crate::value_conv::to_value(o as CeHandle) {
+            if let Value::Obj(io) = &cv {
+                let _ = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(ap_obj::value::PyString::new(attr)), {
+                        crate::value_conv::to_value(v as CeHandle).unwrap_or(Value::None)
+                    });
+            }
+        }
+        return 0;
+    }
     let Some(obj) = value_of(o) else {
         err_set("SystemError", "PyObject_SetAttr: NULL object");
         return -1;

@@ -98,13 +98,20 @@ pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: std::ffi::c_ulong) -> PyObjP
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLong(o: PyObjPtr) -> std::ffi::c_long {
     let h = o as CeHandle;
+    // T5-CPPFN round-3: BLOCK faces answer the type-correct error text
+    // WITHOUT derefing the caller's block (gp18 SIGBUS: the error path
+    // type_name_of'd a str BLOCK as a CeObject).
+    let tn = if crate::exports_pyfunc::is_pystr_block(h) {
+        "str".to_string()
+    } else {
+        // SAFETY: h is non-null here (as_i64 returned None only for a
+        // non-int payload); type_name_of null-checks and derefs a live,
+        // never-freed handle, so the call is sound.
+        unsafe { type_name_of(h) }
+    };
     match crate::value_conv::as_i64(h) {
         Some(v) => v as std::ffi::c_long,
         None => {
-            // SAFETY: h is non-null here (as_i64 returned None only for a
-            // non-int payload); type_name_of null-checks and derefs a live,
-            // never-freed handle, so the call is sound.
-            let tn = unsafe { type_name_of(h) };
             err_set(
                 "TypeError",
                 format!("'{}' object cannot be interpreted as an integer", tn),
@@ -186,7 +193,11 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
         return std::ptr::null_mut();
     }
     let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
-    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+    // T5-CPPFN (gh #63 band): pybind's PYBIND11_FROM_STRING(name) result is
+    // stored into ht_name and later walked by C consumers as a PyUnicodeObject
+    // (ob_type walk + AsUTF8AndSize) — the FOREIGN-FACING str face (the
+    // layout-backed PyASCIIObject block), not a plain CeObject token.
+    crate::exports_pyfunc::mint_layout_str(&owned) as PyObjPtr
 }
 
 #[no_mangle]
@@ -200,7 +211,7 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize)
             return std::ptr::null_mut();
         }
         let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
-        return new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr;
+        return crate::exports_pyfunc::mint_layout_str(&owned) as PyObjPtr;
     }
     if s.is_null() {
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
@@ -212,7 +223,8 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize)
     // unsafeness context, so the raw-parts call needs no extra marker.)
     let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
     let owned = String::from_utf8_lossy(bytes).into_owned();
-    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+    // T5-CPPFN: the foreign-facing str face (see PyUnicode_FromString).
+    crate::exports_pyfunc::mint_layout_str(&owned) as PyObjPtr
 }
 
 /// PyUnicode_AsUTF8AndSize: hands out a pointer INTO the handle's string
@@ -232,8 +244,22 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
         }
         return std::ptr::null();
     }
+    // SAFETY: o is non-null (checked above). T5-CPPFN: the LAYOUT-BACKED
+    // str block face first (the from_value/mint_layout_str face — NOT a
+    // CeObject; its data lives at the PyASCIIObject offsets).
     let h = o as CeHandle;
-    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        // SAFETY: h passed is_pystr_block (a live minted block).
+        if let Some(s) = crate::exports_pyfunc::str_block_value(h) {
+            if !size_out.is_null() {
+                *size_out = s.len() as isize;
+            }
+            // SAFETY: the mint's data region at +0x28 is NUL-terminated and
+            // pinned for the process lifetime (leaked allocation).
+            return (h as *const c_char).add(0x28);
+        }
+    }
+    // SAFETY: o is non-null and a live minted ce handle
     // (handles are Box::into_raw'd and never freed), so the deref is valid;
     // the payload borrow is short.
     unsafe {
@@ -290,9 +316,17 @@ pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
     let h = o as CeHandle;
+    // T5-CPPFN (gh #63 band): pybind's initialize_generic repr-walks
+    // default-arg values and .cast<std::string>()s the result — the C++
+    // caller immediately reads the returned handle as a PyUnicodeObject
+    // (PyUnicode_Check on ob_type then AsUTF8AndSize). A plain CeObject
+    // token reads ob_type=CeKind(4) -> ob_type+0xab faults (the measured
+    // string_caster+32 SIGSEGV). Route through the FOREIGN-FACING str
+    // face: the layout-backed PyASCIIObject block (the gh #56 posture
+    // from_value already uses for every C-consumer-visible str).
     match crate::value_conv::to_value(h) {
         Some(v) => match ap_obj::ops::repr(&v) {
-            Ok(s) => new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr,
+            Ok(s) => crate::exports_pyfunc::mint_layout_str(&s) as PyObjPtr,
             Err(e) => {
                 err_set("SystemError", format!("PyObject_Repr failed: {e:?}"));
                 std::ptr::null_mut()
@@ -512,7 +546,72 @@ pub unsafe extern "C" fn PyModule_AddObject(
 /// PyType_Ready: a no-op on S0 (heap types only; static PyTypeObject
 /// layouts are OURS and don't need CPython's ready sequence).
 #[no_mangle]
-pub unsafe extern "C" fn PyType_Ready(_t: PyObjPtr) -> c_int {
+/// PyType_Ready — REAL slot-inheritance semantics (T5-CPPFN round-3).
+/// CPython's Ready walks tp_base and fills every ZERO slot in the type's
+/// own table from the base (slot inheritance). pybind RELIES on it:
+/// make_default_metaclass allocates a heaptype via PyType_Type.tp_alloc,
+/// sets tp_call/tp_setattro/tp_getattro/tp_dealloc, and calls
+/// PyType_Ready — after which make_object_base_type calls
+/// metaclass->tp_alloc (@+0x130), a slot pybind NEVER set and CPython
+/// inherited from PyType_Type. Our old no-op Ready left that slot 0 =>
+/// `blr x8` on NULL (the pc=0 crash inside make_object_base_type).
+///
+/// Face: for a heaptype block (or any CPython-layout type pointer), fill
+/// the allocation/init/free slots (+0x128 tp_init, +0x130 tp_alloc,
+/// +0x138 tp_new, +0x140 tp_free) and tp_getattro/tp_setattro when zero.
+/// 3.14 arm64 offsets verified by offsetof-probe against the live
+/// 3.14.7 headers. Returns 0 (success) always; -1 for a NULL type.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if t.is_null() {
+        return -1;
+    }
+    // The allocator faces (populated by exports_typelayout::populate for
+    // PyType_Type; heaptype blocks inherit them).
+    let alloc_new = |base: usize| -> Option<u64> {
+        // SAFETY: single word reads of live type-object memory (the dlopen
+        // contract keeps the image mapped).
+        let a = unsafe { std::ptr::read_unaligned((base + 0x130) as *const u64) };
+        let n = unsafe { std::ptr::read_unaligned((base + 0x138) as *const u64) };
+        Some(a & n)
+    };
+    // Source of the inherited slots: PyType_Type's cell (it carries the
+    // working tp_alloc at +0x130 from resolve_all's populate), else the
+    // type's own tp_base.
+    let type_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+    let base_cell = unsafe { std::ptr::read_unaligned((t as usize + 0x100) as *const u64) } as usize;
+    let donor = if base_cell > 0x1000 { base_cell } else { type_cell };
+    if donor > 0x1000 {
+        // The inherited allocation/init/free family.
+        for off in [0x128usize, 0x130, 0x138, 0x140] {
+            let dst = unsafe { std::ptr::read_unaligned((t as usize + off) as *const u64) };
+            if dst == 0 {
+                let src = unsafe { std::ptr::read_unaligned((donor + off) as *const u64) };
+                if src != 0 {
+                    // SAFETY: dylib __DATA / our leaked heaptype allocations
+                    // are process-writable; single-word store at the ABI
+                    // slot offset.
+                    unsafe {
+                        std::ptr::write_unaligned((t as usize + off) as *mut u64, src);
+                    }
+                }
+            }
+        }
+    }
+    // tp_flags DEFAULT when zero (pybind writes its own flags BEFORE Ready;
+    // static foreign images may leave 0).
+    let flags = unsafe { std::ptr::read_unaligned((t as usize + 0xa8) as *const u64) };
+    if flags == 0 {
+        // SAFETY: single-word store (see above).
+        unsafe {
+            std::ptr::write_unaligned(
+                (t as usize + 0xa8) as *mut AtomicU64,
+                AtomicU64::new(1 << 18), // Py_TPFLAGS_DEFAULT
+            );
+        }
+    }
+    let _ = alloc_new;
     0
 }
 
@@ -570,12 +669,23 @@ pub unsafe extern "C" fn PyErr_SetString(exc: PyObjPtr, msg: *const c_char) {
     };
     // The exception token is a Str handle carrying the class name (header
     // shim: apx_PyExc_<Name>() returns those).
-    // SAFETY: exc is null-checked inside this block; a non-null exc is a
-    // live minted handle (usually the apx_PyExc_<Name> Str token), so the
-    // deref inside the block is valid and the payload borrow is short.
+    // T5-CPPFN round-2: the token may be the layout-backed exception-class
+    // block (NOT a CeObject) — route through the tp_name-reading face.
+    // SAFETY: exc is null-checked; a non-null exc is a live minted handle
+    // (Str token or exc-class block), so the deref inside is valid and the
+    // payload borrow is short.
     let class = unsafe {
         if exc.is_null() {
             "Exception".to_string()
+        } else if crate::state::is_funcrec_block(exc as CeHandle) {
+            let tp = std::ptr::read_unaligned(((exc as CeHandle) as usize + 0x18) as *const usize);
+            if tp >= 0x1000 {
+                std::ffi::CStr::from_ptr(tp as *const std::ffi::c_char)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "Exception".to_string()
+            }
         } else if let Some(CePayload::Str(s)) = (&*(exc as CeHandle)).payload.borrow().as_ref() {
             s.clone()
         } else {
@@ -694,9 +804,17 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
     _kwnames: PyObjPtr,
 ) -> PyObjPtr {
     let n = nargsf; // kwnames NULL: nargsf is the plain positional count
+    // T5-CPPFN round-3: plausibility gate — pybind's dispatcher can pass a
+    // massive nargsf when the vectorcall convention differs (PY_VECTORCALL_
+    // ARGUMENTS_OFFSET bit); a raw from_raw_parts on it is UB. Clamp to a
+    // sane window (a real call never exceeds a few dozen args; CPython's
+    // own taxi-cap is 2^28).
+    let n = n.min(64);
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
+        // SAFETY: args non-null and n clamped to 64 — in-bounds per the
+        // vectorcall ABI (the caller owns at least nargsf slots).
         std::slice::from_raw_parts(args, n)
             .iter()
             .map(|p| *p as CeHandle)

@@ -151,9 +151,15 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
         payload: RefCell::new(Some(payload)),
     });
     let raw = Box::into_raw(o) as usize;
-    // T5 reprdef: immortals are OURS — register them so is_minted answers
-    // true (True/False/None round-trips through to_value must not take the
-    // foreign-synthetic branch).
+    // T5-CPPFN round-3: the Bool immortal face — pybind's type_caster<bool>
+    // walks Py_TYPE(src)->tp_as_number (+0x60) when the Py_True/Py_False
+    // pointer-identity fast path misses. Our ob_type words are CeKind
+    // discriminants (small ints) — derefing them faults (the 0x61 SIGSEGV).
+    // The immutable singletons CANNOT take the mutable-cell face (payload
+    // layout differs), so instead the FACE ITSELF must be a layout block.
+    // That's a structural rewrite of the singleton contract — recorded as
+    // the honest gap (gh issue carries the trace); the interpreter's own
+    // Python-level True/False semantics are untouched.
     note_minted(raw);
     raw
 }
@@ -170,7 +176,15 @@ pub fn py_exc_class(name: &'static str) -> CeHandle {
     static CELLS: OnceLock<Mutex<std::collections::HashMap<&'static str, usize>>> = OnceLock::new();
     let map = CELLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
-    *m.entry(name).or_insert_with(|| immortal(CeKind::Str, CePayload::Str(name.to_string()))) as CeHandle
+    *m.entry(name).or_insert_with(|| {
+        // T5-CPPFN round-2: the PyExc_* tokens are real CLASS objects to
+        // C consumers (pybind's obj_class_name walks Py_TYPE->tp_name; a
+        // plain CeKind::Str token's ob_type discriminant 4 derefs as a
+        // pointer = the 0xaf SIGSEGV family). Mint the layout-backed
+        // class block (immortal refcnt, ob_type = PyType_Type cell,
+        // tp_name = the class name, tp_flags TYPE_SUBCLASS).
+        crate::exports_pyfunc::exc_class_block(name) as usize
+    }) as CeHandle
 }
 
 macro_rules! cached_exc {
@@ -261,6 +275,14 @@ pub fn is_minted(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// T5-CPPFN (gh #63 band): the pybind function_record block face. The
+/// type block comes from PyType_FromSpec, the instance block from
+/// _PyObject_New — both are NOT CeObjects; every payload borrow on them
+/// must be gated before the CeObject deref.
+pub fn is_funcrec_block(h: CeHandle) -> bool {
+    crate::exports_pyfunc::is_funcrec_block(h)
+}
+
 // ---------------------------------------------------------------------------
 // Handle construction
 // ---------------------------------------------------------------------------
@@ -310,7 +332,18 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Int(i) => new_handle(CeKind::Int, CePayload::Int(i.clone())),
         Value::Float(x) => new_handle(CeKind::Float, CePayload::Float(*x)),
-        Value::Str(s) => new_handle(CeKind::Str, CePayload::Str(s.as_str().to_string())),
+        Value::Str(s) => {
+            // T5 pyfunc round-2 (gh #56 successor, restored): the
+            // FOREIGN-FACING str face — pybind's string_caster walks
+            // ob_type@0x8 as a real PyTypeObject* (PyUnicode_Check reads
+            // tp_flags at +0xab), and PyUnicode_AsUTF8AndSize consumers
+            // read length/state/data at the PEP-393 offsets. from_value-
+            // made str handles (attr returns, call returns) take the
+            // layout-backed PyASCIIObject block. Internal
+            // new_handle(CeKind::Str) sites (attr NAME handles, the
+            // BytesMarker/SetMarker faces) keep the plain CeObject layout.
+            crate::exports_pyfunc::mint_layout_str(s.as_str())
+        }
         Value::Tuple(t) => {
             let items: Vec<CeHandle> = t.0.iter().map(from_value).collect();
             new_handle(CeKind::Tuple, CePayload::Tuple(items))
@@ -352,7 +385,30 @@ pub fn from_value(v: &Value) -> CeHandle {
             // pydantic-probe band: Bytes/Set/Frozen are core Values with
             // exact round-trips (PyBytes_Size/PySet_Contents read them
             // back) — lift them out of the repr-pin straggler list.
+            // T5 pyfunc band (gh #56, restored): a `__pycmethod__.<fn>`
+            // marker round-trips to ITS layout-backed block (identity
+            // economy — pybind's overload-chain sibling walk re-fetches
+            // the fn through the scope and chains off GET_SELF of the
+            // SAME PyCFunctionObject).
             if let Value::Obj(o) = other {
+                if o.kind == ap_obj::ObjKind::BuiltinFn {
+                    if let Some((module, name)) = o.name.clone().split_once('.') {
+                        if let Some(block) = crate::exports_pyfunc::block_for_payload(
+                            module,
+                            name,
+                            // meth_index: recover from the method registry
+                            // (first row with this module+name).
+                            crate::api::method_registry()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .position(|m| m.module == module && m.name == name)
+                                .unwrap_or(usize::MAX),
+                        ) {
+                            return block;
+                        }
+                    }
+                }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
             } else if let Value::Bytes(b) = other {
                 new_handle(CeKind::Str, CePayload::BytesMarker(b.clone()))
@@ -424,6 +480,19 @@ pub fn note_transient_payload(handle_addr: usize, target_addr: usize) {
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {
     use std::sync::atomic::Ordering;
+    // T5-CPPFN round-2: layout-BLOCK faces (funcrec type/instance blocks,
+    // exception-class blocks, pyfunc/str/module blocks) are NOT CeObjects —
+    // the deref below would read the caller's raw word as the refcount.
+    // Their immortal encoding (refcnt word 1 or the 0x5000_0c00... tag)
+    // never drives reclamation; INCREF is a no-op for them.
+    if crate::exports_pyfunc::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::state::is_heaptype_block(h)
+    {
+        return;
+    }
     // SAFETY: h is a Box::into_raw'd CeObject (new_handle/from_value) that
     unsafe {
         let r = &(*h).ob_refcnt;
@@ -437,6 +506,14 @@ fn bump_refcnt(h: CeHandle) {
 
 /// DECREF: drop the emulation. NEVER frees (tracing GC owns memory).
 pub fn ce_xdecref(h: CeHandle) {
+    // T5-CPPFN round-2: block faces (see bump_refcnt) — DECREF is a no-op.
+    if crate::exports_pyfunc::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+    {
+        return;
+    }
     if is_immortal(h) {
         return;
     }
@@ -564,6 +641,15 @@ pub fn refcnt(h: CeHandle) -> isize {
 
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
 fn read_refcnt(h: CeHandle) -> isize {
+    // T5-CPPFN round-2: block faces are NOT CeObjects — answer the immortal
+    // sentinel (their word is a caller-owned C field, not our counter).
+    if crate::exports_pyfunc::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+    {
+        return isize::MAX;
+    }
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed; this is
     // a race-tolerated refcount read by design (the emulation never drives
     // reclamation — the tracing GC owns memory).
