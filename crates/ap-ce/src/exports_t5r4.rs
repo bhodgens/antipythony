@@ -769,11 +769,33 @@ pub unsafe extern "C" fn PyModule_AddObjectRef(
 /// PyModule_AddType — add a type object under its name. Same add route as
 /// AddObject (the type handle carries its own name; CPython uses the
 /// type's tp_name, not a caller-supplied string).
+///
+/// T5-mint (issue #42 THPDtype_init wall): for a FOREIGN CPython-layout
+/// STATIC type object (torch's THPDtypeType/THPGeneratorClass family in
+/// libtorch's __DATA), CPython's PyModule_AddType runs PyType_Ready(type)
+/// first — which mints tp_dict (+0x108), defaults tp_base (+0x100), and
+/// wires ob_type (+0x08). torch's `*_init` steps then read tp_dict
+/// DIRECTLY and PyDict_SetItemString("__module__", "torch") into it. Our
+/// previous route (value_of on foreign memory → ns set) left tp_dict NULL
+/// and the chain SEGV'd derefing it. The foreign face here performs the
+/// PyType_Ready semantics on the image in place:
+///   - tp_dict NULL  -> mint a real dict handle, write the word,
+///   - tp_base NULL  -> default to our PyBaseObject_Type layout cell,
+///   - ob_type  NULL -> our PyType_Type layout cell,
+///   - register addr->dict in the foreign-type table so later attr reads
+///     on the same address resolve, and install the type under its
+///     tp_name's last component in the module ns.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
     if t.is_null() {
         err_set("SystemError", "PyModule_AddType: NULL type");
         return -1;
+    }
+    // The fault-free CPython-layout discriminator: a foreign static type
+    // is NOT a minted CeObject and must never be value_of-deref'd.
+    // SAFETY: the shim reads with vm_read_overwrite (never faults).
+    if unsafe { apx_foreign_cpython_type(t) } == 1 {
+        return unsafe { foreign_type_ready_and_add(m, t) };
     }
     // The type handle's name: the token payload (Type spec record) or the
     // opaque object name — mirror CPython's PyType_GetName.
@@ -791,6 +813,88 @@ pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
     let cname = std::ffi::CString::new(name).unwrap_or_default();
     // SAFETY: cname is a live NUL-terminated CString for the call; the
     // callee copies the key (the AddObject ns route — measured GOT).
+    unsafe { crate::exports::PyModule_AddObject(m, cname.as_ptr(), t) }
+}
+
+/// PyTypeObject word offsets, CPython 3.14 arm64 (tp_dict probed live:
+/// a heap type's +0x108 word IS its __dict__; tp_base +0x100 verified
+/// against id(object)).
+const FOREIGN_TP_BASE: usize = 0x100;
+const FOREIGN_TP_DICT: usize = 0x108;
+const FOREIGN_TP_NAME: usize = 0x18;
+
+/// The foreign-static type registry: address -> minted tp_dict handle.
+/// The +0x108 word itself now holds our handle for torch's direct read;
+/// this table is the reverse-lookup face for attr reads on the address.
+pub fn foreign_type_dicts() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+extern "C" {
+    /// The C shim probe (apx_shim.c): fault-free CPython-layout-object
+    /// discriminator (see apx_foreign_cpython_object).
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+    /// The TYPE-shaped variant (apx_shim.c): also fires for torch's
+    /// UNREADY static PyTypeObjects whose ob_type is still 0 but whose
+    /// tp_name (+0x18) is a statically-set plausible C string.
+    fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
+}
+
+/// The PyType_Ready-equivalent for a foreign CPython-layout static type
+/// image, then the module-ns install. Returns AddObject's rc.
+///
+/// SAFETY (callers): t passed apx_foreign_cpython_object (fault-free
+/// vm_read_overwrite probe), so the image is mapped readable memory;
+/// dylib __DATA words are process-writable. Writes are single-word
+/// stores at fixed CPython ABI offsets.
+unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
+    let base = t as usize;
+    // tp_dict: THE gate. Mint a real dict handle and write the word.
+    let dict_word = unsafe { *((base + FOREIGN_TP_DICT) as *const u64) };
+    let dict_handle = if dict_word == 0 {
+        let h = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+        unsafe { *((base + FOREIGN_TP_DICT) as *mut u64) = h as u64 };
+        h as usize
+    } else {
+        dict_word as usize
+    };
+    foreign_type_dicts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(base, dict_handle);
+    // tp_base default: our PyBaseObject_Type layout cell address (the
+    // static-type dialect — the cell IS the type object at the symbol).
+    let base_word = unsafe { *((base + FOREIGN_TP_BASE) as *const u64) };
+    if base_word == 0 {
+        if let Some(addr) = crate::exports_alias::cell_address("PyBaseObject_Type") {
+            unsafe { *((base + FOREIGN_TP_BASE) as *mut u64) = addr as u64 };
+        }
+    }
+    // ob_type default: our PyType_Type layout cell (inherit posture).
+    let ob_type = unsafe { *(base as *const u64).add(1) };
+    if ob_type == 0 {
+        if let Some(addr) = crate::exports_alias::cell_address("PyType_Type") {
+            unsafe { *(base as *mut u64).add(1) = addr as u64 };
+        }
+    }
+    // Install under the tp_name's LAST component (CPython splits the
+    // qualified name on the final dot). tp_name points into the foreign
+    // image's static memory (mapped — the foreign probe passed; the
+    // NUL-terminated form is the CPython ABI contract).
+    let tp_name_raw = unsafe { *((base + FOREIGN_TP_NAME) as *const u64) };
+    let name = if tp_name_raw == 0 {
+        String::new()
+    } else {
+        // SAFETY: tp_name is mapped static memory per the probe above.
+        unsafe { std::ffi::CStr::from_ptr(tp_name_raw as *const std::ffi::c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let simple = name.rsplit('.').next().unwrap_or(&name).to_string();
+    let cname = std::ffi::CString::new(simple).unwrap_or_default();
+    // SAFETY: cname live for the call; the callee copies the key.
     unsafe { crate::exports::PyModule_AddObject(m, cname.as_ptr(), t) }
 }
 
@@ -1963,4 +2067,81 @@ pub unsafe extern "C" fn PyObject_CallObject(callable: PyObjPtr, args: PyObjPtr)
     // SAFETY: forwarding to the S0 Call owner; empty is a fresh immortal
     // posture handle (never freed) when minted, else the caller's tuple.
     unsafe { crate::exports::PyObject_Call(callable, empty, std::ptr::null_mut()) }
+}
+
+#[cfg(test)]
+mod addtype_tests {
+    use super::*;
+    use crate::state::{new_handle, CeKind, CePayload};
+
+    /// T5-mint RED pin (issue #42 THPDtype_init wall): torch's THPDtype_init
+    /// calls PyModule_AddType(module, &THPDtypeType) — a FOREIGN CPython-
+    /// layout STATIC type object in libtorch's __DATA — then reads
+    /// `THPDtypeType->tp_dict` (offset +0x108, probed live on CPython 3.14.7
+    /// arm64: a heap type's tp_dict word IS its __dict__) and passes it to
+    /// PyDict_SetItemString("__module__", "torch"). CPython's
+    /// PyModule_AddType runs PyType_Ready(type) FIRST, which mints tp_dict.
+    /// THE PIN: after AddType on a hand-rolled foreign static type image,
+    /// the +0x108 word must hold a REAL dict handle — PyDict_SetItemString
+    /// with it must succeed and the module ns must carry the type name.
+    #[test]
+    fn addtype_foreign_static_populates_tp_dict() {
+        // Hand-rolled CPython-layout static PyTypeObject image (torch's
+        // THPDtypeType shape): ob_refcnt=1, ob_type=&PyType_Type-like ptr,
+        // tp_name at +0x18 -> "torch.dtype", tp_base (+0x100) NULL,
+        // tp_dict (+0x108) NULL.
+        let mut img = [0u64; 64];
+        img[0] = 1; // ob_refcnt
+        img[1] = 0x1_0000_0000; // ob_type: real-looking ptr (> 4096)
+        let name: &'static [u8] = Box::leak(b"torch.dtype\0".to_vec().into_boxed_slice());
+        img[3] = name.as_ptr() as u64; // tp_name at +0x18
+                                       // everything else stays zero: tp_base NULL, tp_dict NULL.
+        let t = img.as_mut_ptr() as PyObjPtr;
+
+        let m = new_handle(
+            CeKind::Module,
+            CePayload::Module {
+                name: "torch._C".to_string(),
+                ns: ap_obj::dict::PyDict::new(),
+            },
+        );
+
+        let rc = unsafe { PyModule_AddType(m as PyObjPtr, t) };
+        assert_eq!(rc, 0, "AddType must succeed on a foreign static type");
+
+        // THE GATE: tp_dict (+0x108) now holds a real dict handle, and
+        // PyDict_SetItemString on it works (torch's exact next call).
+        let dict_word = unsafe { *(img.as_ptr().add(0x108 / 8)) };
+        assert_ne!(dict_word, 0, "tp_dict must be populated by AddType");
+        let rc2 = unsafe {
+            crate::exports::PyDict_SetItemString(
+                dict_word as usize as PyObjPtr,
+                b"__module__\0".as_ptr() as *const std::ffi::c_char,
+                {
+                    let s = new_handle(CeKind::Str, CePayload::Str("torch".to_string()));
+                    ce_newref(s);
+                    s as PyObjPtr
+                },
+            )
+        };
+        assert_eq!(rc2, 0, "SetItemString on the minted tp_dict must succeed");
+
+        // PyType_Ready defaults: tp_base (+0x100) defaults to a type-object
+        // address (our PyBaseObject_Type layout cell), ob_type non-null.
+        let tp_base = unsafe { *(img.as_ptr().add(0x100 / 8)) };
+        assert_ne!(tp_base, 0, "tp_base must default like PyType_Ready");
+
+        // Module ns carries the type under its simple name ("dtype").
+        // SAFETY: m is a live minted handle; short borrow.
+        let ns = match unsafe { &*m }.payload.borrow().as_ref() {
+            Some(CePayload::Module { ns, .. }) => ns.clone(),
+            _ => panic!("module payload"),
+        };
+        let has_dtype = {
+            let probe = ap_obj::value::Value::Str(ap_obj::value::PyString::new("dtype"));
+            ns.get(&probe)
+                .is_some_and(|v| !matches!(v, ap_obj::value::Value::None))
+        };
+        assert!(has_dtype, "module ns must carry the type under 'dtype'");
+    }
 }

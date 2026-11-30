@@ -19,6 +19,11 @@ use ap_obj::value::{PyString, Tuple, Value};
 
 use crate::exports_objproto::OpRes;
 use crate::ffi_types::PyObjPtr;
+
+extern "C" {
+    /// The TYPE-shaped fault-free discriminator (apx_shim.c).
+    fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
+}
 use crate::state::{
     ce_newref, err_set, from_value, new_handle, py_none, CeHandle, CeKind, CePayload,
 };
@@ -548,6 +553,30 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// PyType_IsSubtype.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // T5-mint (pybind11 initialize_generic overload-chain walk): pybind calls
+    // IsSubtype(existing->ob_type, PyType_Type) on objects pulled from the
+    // scope dict — for OUR handle objects ob_type is a CeKind discriminant
+    // (not a type pointer). CPython answers 0 there; our old forward returned
+    // -1 (error), which pybind treats as truthy and then walks ob_type/tp_name
+    // raw — SEGV. A non-class (or foreign/static) `a` is answered 0 first:
+    // only real class handles route to the runtime MRO walk.
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    // SAFETY: fault-free vm_read_overwrite discriminator (the shim).
+    if unsafe { apx_foreign_cpython_type(a) } == 1 {
+        // Foreign CPython-layout type: compare against b only when b is our
+        // layout-backed cell or a foreign type (identity posture for now).
+        let same = a == b;
+        return same as c_int;
+    }
+    let not_a_class = match value_of(a) {
+        Some(Value::Obj(o)) => o.kind != ap_obj::ObjKind::UserClass,
+        _ => true,
+    };
+    if not_a_class {
+        return 0;
+    }
     // SAFETY: forwarding to PyObject_IsSubclass with the same handles; the
     // callee null-checks per its documented contract, so caller-supplied
     // handles stay valid for the call.

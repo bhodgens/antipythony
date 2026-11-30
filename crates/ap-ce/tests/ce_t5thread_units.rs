@@ -25,8 +25,16 @@
 
 use ap_ce::exports_t5small as ts;
 
+/// fix-t5-r8b: the threadstate tests MUTATE the process-global attach cell
+/// (Save/Release/Swap). Cargo runs this suite's tests on parallel threads,
+/// so every test that touches the cell (or pins GetDict identity across
+/// calls) takes this lock — a pre-existing race surfaced when the
+/// startup-attach pin widened the mutation window.
+static SERIALIZER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn identity_relations_attached() {
+    let _g = SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
     let g = ts::PyThreadState_Get();
     assert!(!g.is_null(), "Get: non-NULL on the attached thread");
     assert_eq!(
@@ -59,6 +67,7 @@ fn identity_relations_attached() {
 
 #[test]
 fn save_restore_bracket_identity() {
+    let _g = SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
     let g = ts::PyThreadState_Get();
     let saved = ts::PyEval_SaveThread();
     assert_eq!(saved, g, "SaveThread answers the previous state");
@@ -88,6 +97,7 @@ fn save_restore_bracket_identity() {
 
 #[test]
 fn new_swap_clear_delete_lifecycle() {
+    let _g = SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
     let interp = ts::PyInterpreterState_Get();
     let g = ts::PyThreadState_Get();
     let nts = ts::PyThreadState_New(interp);
@@ -131,6 +141,7 @@ fn tss_keyed_table_roundtrip() {
 
 #[test]
 fn interp_and_state_dicts_stable() {
+    let _g = SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
     let interp = ts::PyInterpreterState_Get();
     let d1 = ts::PyInterpreterState_GetDict(interp);
     assert!(!d1.is_null(), "interp dict non-NULL (measured)");
@@ -145,6 +156,58 @@ fn interp_and_state_dicts_stable() {
     // NOTE: when the full test harness has a runtime attached this may be
     // non-NULL — the pin is non-crash + a valid frame-or-NULL answer.
     let _ = ts::PyThreadState_GetFrame(ts::PyThreadState_Get());
+}
+
+#[test]
+fn startup_attach_dialect() {
+    let _g = SERIALIZER.lock().unwrap_or_else(|p| p.into_inner());
+    // fix-t5-r8b (issue #51) RED-first pin: the STARTUP-ATTACH face. Under
+    // CPython the importing thread's state is attached for the interpreter
+    // lifetime — pybind's get_python_state_dict leads with the UNCHECKED
+    // read and must never see NULL on the runtime thread before an explicit
+    // Save/Release detach. The attach face mints + attaches the implicit
+    // state; the detached dialect (Save/Release -> NULL) still holds after.
+    let attached = ts::attach_initial_thread_state();
+    assert!(
+        !attached.is_null(),
+        "startup attach mints + attaches the implicit state"
+    );
+    assert_eq!(
+        ts::PyThreadState_GetUnchecked(),
+        attached,
+        "GetUnchecked answers the attached state post-install"
+    );
+    assert_eq!(
+        ts::PyThreadState_Get(),
+        attached,
+        "Get == the startup-attached token"
+    );
+    // The per-state dict at +0x10 exists the moment the state exists (the
+    // mint installs it; pybind reads the word RAW).
+    assert!(
+        !ts::PyThreadState_GetDict().is_null(),
+        "state dict non-NULL right after the startup attach"
+    );
+    // The DETACHED dialect is untouched: Save detaches (NULL), Restore
+    // re-attaches the SAME token.
+    let saved = ts::PyEval_SaveThread();
+    assert_eq!(saved, attached, "Save answers the attached token");
+    assert!(
+        ts::PyThreadState_GetUnchecked().is_null(),
+        "detached: GetUnchecked NULL (the pinned dialect holds)"
+    );
+    ts::PyEval_RestoreThread(saved);
+    assert_eq!(
+        ts::PyThreadState_GetUnchecked(),
+        attached,
+        "Restore re-attaches the SAME token"
+    );
+    // Idempotence: a second attach answers the SAME state (no re-mint).
+    assert_eq!(
+        ts::attach_initial_thread_state(),
+        attached,
+        "attach is idempotent (identity-stable)"
+    );
 }
 
 #[test]

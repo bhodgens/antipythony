@@ -391,6 +391,41 @@ int apx_foreign_cpython_object(const void *obj) {
     return 0;
 }
 
+/* T5-mint (issue #42 THPDtype_init wall): the TYPE-shaped foreign probe.
+ * torch's static PyTypeObjects (THPDtypeType et al) are UNREADY at image
+ * time: ob_type is NULL/0 and ob_refcnt is a packed header blob — the
+ * object-shaped probe above classifies them as OUR handles (ob_type <=
+ * 0x11). But their tp_name (+0x18) IS set statically (CPython's static-
+ * type dialect: tp_name is the one field the image always carries). So:
+ * foreign TYPE iff (the object probe fires) OR (tp_name resolves to a
+ * plausible printable C string through the fault-free cstr probe). */
+int apx_cstr_plausible(const void *addr);
+int apx_foreign_cpython_type(const void *obj) {
+    if ((uintptr_t)obj < 4096) {
+        return 0;
+    }
+    if (apx_foreign_cpython_object(obj) == 1) {
+        return 1;
+    }
+    unsigned char buf[296];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)obj,
+        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
+    if (kr != KERN_SUCCESS || got < sizeof(buf)) {
+        return 0;
+    }
+    unsigned long tp_name;
+    __builtin_memcpy(&tp_name, buf + 0x18, 8);
+    if (tp_name < 4096) {
+        return 0;
+    }
+    if (apx_cstr_plausible((const void *)(uintptr_t)tp_name) == 1) {
+        return 1;
+    }
+    return 0;
+}
+
 int apx_cstr_plausible(const void *addr) {
     if ((uintptr_t)addr < 4096) {
         return 0;

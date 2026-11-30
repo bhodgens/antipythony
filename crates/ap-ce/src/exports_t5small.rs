@@ -824,9 +824,32 @@ fn interp_state_token() -> PyInterpreterStatePtr {
 
 /// Mint a fresh thread-state token (the PyThreadState_New route; also the
 /// initial state at first accessor touch).
-fn mint_thread_state() -> PyThreadStatePtr {
-    let b = Box::new(0u64);
-    Box::into_raw(b)
+fn mint_thread_state() -> *mut u64 {
+    // T5-mint: CPython-layout _ts image (64 zeroed bytes) with the per-state
+    // dict pointer at +0x10. pybind11's get_python_state_dict reads
+    // tstate->dict at +0x10 RAW; the old 8-byte Box left that word to heap
+    // junk (NULL → its error path → raise_from on a NULL exception chain →
+    // SEGV). The dict is the SAME cell PyThreadState_GetDict mints (write
+    // through CELLS is deferred: GetDict finds no entry and mints its own —
+    // instead we mint HERE and push the row so both faces share one dict).
+    let layout = std::alloc::Layout::from_size_align(64, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        let b = Box::new(0u64);
+        return Box::into_raw(b);
+    }
+    // Mint the state dict NOW and install at +0x10.
+    let d = ap_obj::dict::PyDict::new();
+    let cell = crate::state::from_value(&ap_obj::value::Value::Dict(d));
+    crate::state::ce_newref(cell);
+    static CELLS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    CELLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((raw as usize, cell as usize));
+    unsafe { *(raw.add(0x10) as *mut usize) = cell as usize };
+    raw as *mut u64
 }
 
 /// The CURRENT thread state, minting the main state on first touch (the
@@ -840,6 +863,22 @@ fn current_thread_state() -> PyThreadStatePtr {
     let ts = mint_thread_state();
     CURRENT_TSTATE.store(ts as usize, Ordering::SeqCst);
     ts
+}
+
+/// The STARTUP-ATTACH face (fix-t5-r8b, issue #51): CPython attaches the
+/// importing thread's state for the WHOLE interpreter lifetime — the main
+/// thread's `PyThreadState_GetUnchecked` never answers NULL until an
+/// explicit Save/Release detach. Our process-global cell starts at 0, so
+/// pybind's `get_python_state_dict` (which leads with the UNCHECKED read —
+/// no other C-API call may have minted the state yet) answered NULL on the
+/// dlopen/PyInit thread, took its error path, and `raise_from` crashed on
+/// `Py_DECREF(NULL)` of the fetched (empty) error. The runtime calls this
+/// once at ce-bridge install (the earliest runtime-ready moment): the
+/// implicit state exists from then on, while the detached dialect is
+/// untouched — Save/Release still detach (the pinned unit gates hold).
+/// Idempotent; answers the attached token.
+pub fn attach_initial_thread_state() -> PyThreadStatePtr {
+    current_thread_state()
 }
 
 /// PyThreadState_Get(void) -> PyThreadState*
@@ -986,11 +1025,16 @@ pub extern "C" fn PyThreadState_Clear(_tstate: PyThreadStatePtr) {}
 #[no_mangle]
 pub extern "C" fn PyThreadState_Delete(tstate: PyThreadStatePtr) {
     if !tstate.is_null() {
-        // SAFETY: tstate is the token PyThreadState_New returned (a
-        // Box::into_raw'd u64 consumed exactly once per the CPython
-        // lifecycle: New -> Clear -> Delete), so reclaiming it here is
-        // sound; the null case is skipped above.
-        drop(unsafe { Box::from_raw(tstate) });
+        // SAFETY: tstate is the token PyThreadState_New returned (the
+        // alloc_zeroed 64-byte _ts image consumed exactly once per the
+        // CPython lifecycle: New -> Clear -> Delete), so reclaiming with the
+        // matching layout is sound; the null case is skipped above.
+        drop(unsafe {
+            std::alloc::dealloc(
+                tstate as *mut u8,
+                std::alloc::Layout::from_size_align(64, 8).unwrap(),
+            )
+        });
     }
 }
 

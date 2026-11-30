@@ -114,6 +114,13 @@ fn ensure_pycall_installed() {
     // PyExc_* cells) must be populated before any dlopen consumer binds
     // them — the install point is the earliest runtime-ready moment.
     ap_ce::exports_alias::resolve_all();
+    // fix-t5-r8b (issue #51): the STARTUP-ATTACH face. CPython attaches
+    // the importing thread's state for the interpreter lifetime —
+    // GetUnchecked never answers NULL until an explicit detach. Without
+    // this, pybind's get_python_state_dict (the UNCHECKED read, first
+    // threadstate touch of the whole torch chain) answered NULL on the
+    // dlopen thread and its raise_from error path crashed Py_DECREF(NULL).
+    ap_ce::exports_t5small::attach_initial_thread_state();
 }
 
 /// The ce-side seam-install entry (weakref_ctx::ensure_installed calls
