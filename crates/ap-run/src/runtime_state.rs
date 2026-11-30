@@ -151,8 +151,10 @@ registry_table!(
     RE_CACHE_T,
     RE_CACHE_T_acc,
     (
-        HashMap<(String, u32), Gc<ap_obj::PyObject>>,
-        Vec<(String, u32)>
+        // Issue #59: the key is the pattern's WTF-8 bytes (a lone surrogate
+        // is legal in a pattern, so a `String` key cannot carry it).
+        HashMap<(Vec<u8>, u32), Gc<ap_obj::PyObject>>,
+        Vec<(Vec<u8>, u32)>
     ),
     "module-level re.compile cache + order ledger (sre.rs thread_local)"
 );

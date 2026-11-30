@@ -654,3 +654,93 @@ print(repr('\ud800'.encode('utf-7').decode('utf-7')))
 "#,
     );
 }
+
+/// Issue #59: the sre engine now walks `u32` code points, so a lone
+/// surrogate in the SUBJECT matches like CPython. RED pre-fix: the entry
+/// points raised NotImplementedError ("the sre engine does not support a
+/// lone surrogate ... yet").
+#[test]
+fn i59_sre_surrogate_subject() {
+    common::interpreter_gate();
+    check(
+        "i59-sre-subject",
+        r#"
+import re
+s = 'a\ud800b'
+m = re.search('b', s)
+print(m.span(), repr(m.group(0)))
+print([repr(x) for x in re.findall('.', s)])
+print([repr(x) for x in re.split('b', s)])
+print(repr(re.sub('b', 'X', s)))
+print(repr(re.sub('(.)', r'<\1>', s)))
+print(repr(s[m.start():m.end()]))
+"#,
+    );
+}
+
+/// Issue #59: a lone surrogate in the PATTERN (literal, bracket class,
+/// surrogate-only class range) compiles and matches like CPython.
+#[test]
+fn i59_sre_surrogate_pattern() {
+    common::interpreter_gate();
+    check(
+        "i59-sre-pattern",
+        r#"
+import re
+print([repr(x) for x in re.findall('[\ud800]', 'a\ud800b')])
+p = re.compile('\ud800')
+print(repr(p), repr(p.pattern))
+print(repr(p.search('a\ud800b')))
+print(repr(re.match('\ud800', '\ud800')))
+print([repr(x) for x in re.findall('[\ud800-\udfff]', 'a\ud800\udc00z')])
+print(repr(re.sub('[\ud800]', '-', 'a\ud800b')))
+print(repr(re.compile('\ud800').findall('x\ud800y\ud800')))
+print(repr(re.search('\ud800', 'a\ud800b').span()))
+"#,
+    );
+}
+
+/// Issue #59: a capture group around a surrogate — .group(1), .span(1),
+/// split's group field, findall's group projection and a \1 template.
+#[test]
+fn i59_sre_capture_group_around_surrogate() {
+    common::interpreter_gate();
+    check(
+        "i59-sre-capture",
+        r#"
+import re
+s = 'a\ud800b'
+m = re.search('(.\ud800)b', s)
+print(m.span(1), repr(m.group(1)), repr(m.group(0)))
+m2 = re.match(r'(a*\ud800)', 'a\ud800')
+print(repr(m2.group(1)), m2.span(1))
+print([repr(x) for x in re.split('(\ud800)', s)])
+print([repr(x) for x in re.findall('(.)', s)])
+print(repr(re.sub('(\ud800)', r'[\1]', s)))
+print(repr(m.groups()))
+"#,
+    );
+}
+
+/// Issue #59 control row: the same five shapes over ORDINARY text must be
+/// byte-identical to the pre-conversion engine (nothing changed for
+/// surrogate-free subjects/patterns).
+#[test]
+fn i59_sre_nonsurrogate_control() {
+    common::interpreter_gate();
+    check(
+        "i59-sre-control",
+        r#"
+import re
+t = 'abc def'
+print(re.search('b', t).span(), repr(re.search('b', t).group(0)))
+print(re.findall('.', t))
+print(re.split(' ', t))
+print(repr(re.sub('b', 'X', t)))
+print(re.findall('(.)', t))
+print(repr(re.sub('(.)', r'<\1>', t)))
+print(re.findall('[abc]', t))
+print(repr(re.compile('[abc]').pattern))
+"#,
+    );
+}
