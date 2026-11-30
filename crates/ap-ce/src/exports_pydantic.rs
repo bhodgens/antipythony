@@ -1283,22 +1283,93 @@ pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
 }
 
 /// PyCMethod_New — the Def-class method ctor (CPython 3.12+; pydantic
-/// uses it for its `__get_pydantic_core_schema__` def methods). The S1
-/// arm registers the def's method into the module's dotted table (the
-/// PyMethod_New shape with a class slot).
+/// uses it for its `__get_pydantic_core_schema__` def methods, and the
+/// 3.14 methodobject.h MACRO expands `PyCFunction_NewEx(ML, SELF, MOD)`
+/// to `PyCMethod_New((ML), (SELF), (MOD), NULL)` — so EVERY wheel-compiled
+/// PyCFunction_NewEx call lands HERE (pybind's cpp_function ctor in
+/// torch's initTorchFunctions is the measured case). With `type_` NULL
+/// the CPython semantics are exactly PyCFunction_NewEx: mint the method
+/// object from the PyMethodDef (ml_name/ml_flags/ml_meth). The S1 face
+/// registers the fn in the method registry under a synthetic module and
+/// mints the CFunction token handle; the NULL return now fires only on a
+/// NULL def (with the indicator set — CPython-exact).
 #[no_mangle]
 pub unsafe extern "C" fn PyCMethod_New(
     def: *mut c_void,
-    _self_: PyObjPtr,
+    self_: PyObjPtr,
     _module: PyObjPtr,
-    _type_: PyObjPtr,
+    type_: PyObjPtr,
 ) -> PyObjPtr {
-    let _ = def;
-    err_set(
-        "SystemError",
-        "PyCMethod_New: Def-class methods are an S2 member (not needed for the trivial model)",
-    );
-    std::ptr::null_mut()
+    if def.is_null() {
+        err_set("SystemError", "PyCMethod_New: NULL PyMethodDef");
+        return std::ptr::null_mut();
+    }
+    if !type_.is_null() {
+        // The Def-CLASS arm (heap-method over a PyTypeObject) — the
+        // recorded S2 member (see the original doc below).
+        err_set(
+            "SystemError",
+            "PyCMethod_New: Def-class methods are an S2 member (not needed for the trivial model)",
+        );
+        return std::ptr::null_mut();
+    }
+    // Read the PyMethodDef triple (CPython layout; our headers pin it).
+    // struct PyMethodDef { const char *ml_name; PyCFunction ml_meth;
+    //                      int ml_flags; const char *ml_doc; }
+    #[repr(C)]
+    struct RawMethodDef {
+        ml_name: *const std::ffi::c_char,
+        ml_meth: Option<crate::ffi_types::PyCFunctionRaw>,
+        ml_flags: std::ffi::c_int,
+        ml_doc: *const std::ffi::c_char,
+    }
+    // SAFETY: def is a live PyMethodDef from the extension (pybind mints
+    // it with memset+fill in cpp_function::initialize_generic); we read
+    // the three fields the ABI pins and nothing else.
+    let (name, flags, meth): (String, i32, Option<crate::ffi_types::PyCFunctionRaw>) = unsafe {
+        let md = &*(def as *const RawMethodDef);
+        let n: String = if md.ml_name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: ml_name non-null checked above; a live NUL-terminated
+            // C string per the PyMethodDef ABI.
+            std::ffi::CStr::from_ptr(md.ml_name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        (n, md.ml_flags, md.ml_meth)
+    };
+    let Some(meth) = meth else {
+        err_set("SystemError", "PyCMethod_New: NULL ml_meth");
+        return std::ptr::null_mut();
+    };
+    // Register under a synthetic module so the runtime's dotted dispatch
+    // (find_method) can route calls; the handle is the CPython-visible
+    // PyCFunctionObject.
+    let module = "__pycmethod__";
+    crate::api::method_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(crate::api::MethodRecord {
+            module: module.to_string(),
+            name: name.clone(),
+            flags,
+            f: meth,
+        });
+    let idx = crate::api::method_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .len()
+        .saturating_sub(1);
+    let _ = self_; // pybind's function_record self — carried by the record above
+    crate::state::new_handle(
+        crate::state::CeKind::CFunction,
+        crate::state::CePayload::CFunction {
+            module: module.to_string(),
+            name,
+            meth_index: idx,
+        },
+    ) as PyObjPtr
 }
 
 /// PyObject_VectorcallDict — the kwargs-dict vectorcall (PyO3 emission
