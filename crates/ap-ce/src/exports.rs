@@ -790,7 +790,13 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
     nargsf: usize,
     _kwnames: PyObjPtr,
 ) -> PyObjPtr {
-    let n = nargsf; // kwnames NULL: nargsf is the plain positional count
+    // CPython ABI: nargsf's top bit is PY_VECTORCALL_ARGUMENTS_OFFSET (a
+    // promise that args[-1] is writable), never a count — mask it before it is
+    // read anywhere, or a flag-bearing caller reads as a 2^63-element vector.
+    // The caller already applied the offset to `args` (it may index from -1
+    // for the backup slot); never re-offset it here.
+    const VECTORCALL_ARGUMENTS_OFFSET: usize = 1 << (usize::BITS - 1);
+    let n = nargsf & !VECTORCALL_ARGUMENTS_OFFSET; // remaining bits: positional count
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
@@ -1078,7 +1084,13 @@ pub unsafe extern "C" fn apx_instance_value(o: PyObjPtr, out: *mut ap_obj::value
             _ => return -1,
         }
     };
-    match crate::value_map::take_runtime_value(key) {
+    // G3 (2026-11-28): READ the entry, never remove it — the payload key is
+    // the instance's identity for the handle's whole lifetime. `take_runtime_value`
+    // here would make the SECOND resolve of the same handle answer -1 (the same
+    // take-once bug value_conv's CeInstance arm had). Unreferenced export today;
+    // any future wiring (the pointer form of value_conv's CeInstance arm) needs
+    // exactly this read semantics.
+    match crate::value_map::get_runtime_value(key) {
         Some(v) => {
             // SAFETY: out was null-checked above and points at the caller's Value
             // slot, valid and aligned for the write (apx header contract).

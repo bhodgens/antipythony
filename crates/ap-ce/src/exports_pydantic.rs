@@ -1346,7 +1346,12 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
             return std::ptr::null_mut();
         }
     };
-    let n = nargsf;
+    // CPython ABI: same PY_VECTORCALL_ARGUMENTS_OFFSET contract as
+    // PyObject_Vectorcall — the top bit is a promise that args[-1] is
+    // writable, never a count, so mask it before the vector is walked.
+    // `args` already carries the caller's offset; never re-offset it here.
+    const VECTORCALL_ARGUMENTS_OFFSET: usize = 1 << (usize::BITS - 1);
+    let n = nargsf & !VECTORCALL_ARGUMENTS_OFFSET; // remaining bits: positional count
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {

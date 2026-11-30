@@ -116,3 +116,11 @@ expected_dir = "tests/ce-s1/expected"
 hosts = ["darwin-aarch64:39bc5119e0222e575c42502d586836dfa0523f43aaffe58c2dc7abd896fccca2"]
 host_independent = true
 note = "pydantic-core differential summary (M* rows, counts); the 15 documented divergences live in NEXT-PYDIFF.md, none are host-dialect."
+
+[[case]]
+name = "i47_nargsoffset_cpython314_stdout"
+expected_dir = "tests/ce-s1/expected"
+hosts = ["darwin-aarch64:33aed846505a4d33674a06e5e715f5c8ad76d7ec4264a8be6e134efaab5dd5b6"]
+host_independent = true
+note = "issue #47 differential: PyObject_Vectorcall / PyObject_VectorcallDict flagged vs unflagged rows print only call results and a slot-intact bool (no host dialect)."
+

@@ -1,0 +1,6 @@
+A vc n=2 fn (('f', 7, 0), ('f', 7, 0), True)
+B vc n=2 callable (('call', 11, 2), ('call', 11, 2), True)
+C vc n=1 (('one', 7), ('one', 7), True)
+D vc n=0 ('zero', 'zero', True)
+E vcd n=2 no kw (('f', 7, 0), ('f', 7, 0), True)
+F vcd n=2 kw (('f', 7, 100), ('f', 7, 100), True)

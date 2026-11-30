@@ -113,6 +113,43 @@ fn ce_instance_handle_resolves_through_value_map() {
 }
 
 #[test]
+fn apx_instance_value_reads_the_map_never_takes_it() {
+    // Issue #47 (same class as G3): apx_instance_value is the pointer form of
+    // value_conv's CeInstance arm. It must resolve through the READ accessor —
+    // `take_runtime_value` removed the entry, so the second resolve of the same
+    // handle answered -1 and any caller that converted twice lost the instance.
+    let key = 0xBEEF_0047usize;
+    let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "payload.Read");
+    // set_runtime_value parks Obj values WEAKLY (G12), so the test keeps the
+    // strong reference for the instance's lifetime — as the runtime does.
+    ap_ce::value_map::set_runtime_value(key, Value::Obj(inst.clone()));
+    let h = new_handle(
+        CeKind::Instance,
+        CePayload::CeInstance {
+            class_spec: 0,
+            payload_key: key,
+        },
+    );
+    for round in 0..2 {
+        let mut out = Value::None;
+        // SAFETY: test FFI call — `h` is a live handle minted just above and
+        // `out` points at a live local Value the callee only writes.
+        let rc = unsafe { ap_ce::exports::apx_instance_value(h as *mut _, &mut out) };
+        assert_eq!(rc, 0, "resolve must succeed on round {round}");
+        match out {
+            Value::Obj(o) => assert_eq!(o.name, "payload.Read"),
+            other => panic!("round {round}: expected the attached instance, got {other:?}"),
+        }
+    }
+    // The entry is still parked (a take-once resolve would have consumed it).
+    assert!(
+        ap_ce::value_map::get_runtime_value(key).is_some(),
+        "the payload entry survives every resolve"
+    );
+    ap_ce::value_map::forget(key);
+}
+
+#[test]
 fn err_state_roundtrip_for_bridge_flow() {
     err_clear();
     assert!(!err_is_set());
