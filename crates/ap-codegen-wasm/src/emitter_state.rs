@@ -138,6 +138,11 @@ pub const FN_BIG_DECSTR: u32 = 86; // ($int) -> $str  full decimal print
 /// assignment), so 87 is the first free slot. FN_FIRST_USER moves 87 -> 88
 /// in this same change; FT_F_STR=116 appends at the types.rs tail.
 pub const FN_FLOAT_REPR: u32 = 87; // (f64) -> $str  float repr
+/// leaf bughunt Dnew3: function repr driver, appended AFTER FN_FLOAT_REPR —
+/// the emit call sits last in lower.rs's prelude chain (emit order IS index
+/// assignment, so 88 is the first free slot). FN_FIRST_USER moves 88 -> 89
+/// in this same change; FT_FN_REPR=117 appends at the types.rs tail.
+pub const FN_FN_REPR: u32 = 88; // (o) -> $str  "<function A.m at 0x1f>"
 /// First wasm function index of the EMITTED user functions (Item::FnDef /
 /// Stmt::LocalDef), which follow the prelude densely. `_start` is
 /// computed at emit time as FN_FIRST_USER + n_user_fns.
@@ -150,6 +155,8 @@ pub const FN_FLOAT_REPR: u32 = 87; // (f64) -> $str  float repr
 /// attr_get_or_raise — FN_FIRST_USER 78 -> 87.
 /// leaf wasm-d9 (D9): FN_FLOAT_REPR(87) appended after emit_big_drivers —
 /// FN_FIRST_USER 87 -> 88.
+/// leaf bughunt Dnew3: FN_FN_REPR(88) appended after float_repr —
+/// FN_FIRST_USER 88 -> 89.
 /// NOTE: main's FN_APPEND_F64(76)/FN_FLOAT_TO_STR(77)/FN_WIDEN_128(78)
 /// constants are PHANTOM — those three helpers are emitted inside emit()
 /// at indices ~35-37 (emit runs first), so their const values are wrong on
@@ -157,7 +164,7 @@ pub const FN_FLOAT_REPR: u32 = 87; // (f64) -> $str  float repr
 /// renumbering this leaf; calls never reached it because no wasm corpus
 /// case printed a float. The constants need renumbering to the real
 /// emit-order slots in a follow-up leaf.
-pub const FN_FIRST_USER: u32 = 88;
+pub const FN_FIRST_USER: u32 = 89;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback

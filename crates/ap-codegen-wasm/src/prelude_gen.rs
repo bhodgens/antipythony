@@ -385,10 +385,15 @@ fn emit_str_snapshot(f: &mut Function) {
     f.instruction(&Instruction::I32Const(1));
     f.instruction(&Instruction::LocalGet(5));
     f.instruction(&Instruction::StructNew(T_STR));
-    f.instruction(&Instruction::LocalSet(2)); // stash the char
+    // leaf bughunt Dnew3 enabler: stash the CHAR in local 1, never local 2 —
+    // local 2 holds the SOURCE $str for the whole loop (data/len reads at the
+    // top of each iteration). The old LocalSet(2) clobbered the source after
+    // the first char, so iteration 2 read a 1-char string's data with the
+    // full length -> out-of-bounds array.get (trap). `for c in "ab"` failed.
+    f.instruction(&Instruction::LocalSet(1)); // stash the char
     f.instruction(&Instruction::LocalGet(3));
     f.instruction(&Instruction::LocalGet(7));
-    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::LocalGet(1));
     f.instruction(&Instruction::ArraySet(T_OBJ_ARR));
     f.instruction(&Instruction::LocalGet(7));
     f.instruction(&Instruction::I32Const(1));
