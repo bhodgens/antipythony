@@ -39,6 +39,7 @@
 # See plans/antipythony/tests/T-10-threading.md for the case table, per-case
 # determinism rules, and CONTRACT-GAPS.
 
+import functools
 import json
 import os
 import re
@@ -83,13 +84,78 @@ def _mask_ref_stdlib(data: bytes) -> bytes:
     """
     return re.sub(rb"/[^\s\"',;()]*?lib/python3\.14/([^\s\"',;()]*)",
                   rb"<REF>/lib/python3.14/\1", data)
-    # NOTE: line NUMBERS inside threading.py frames are also version- and
-    # host-conditional (darwin 3.14.7: 1082/1024; linux 3.14.10: 1083/1025).
-    # Masking them would drop the semantic frame identity, so instead the
-    # Face-A self-check skips T109 on non-darwin hosts (see DARWIN_PINNED).
+    # NOTE: line NUMBERS inside threading.py frames are also patch-conditional
+    # (3.14.7: 1082/1024; 3.14.10: 1083/1025). Masking them would drop the
+    # semantic frame identity, so instead the Face-A self-check skips the case
+    # unless the resolved reference IS the pinned patch (see PIN_PATCH_T10;
+    # issue #37 — the drift axis is the CPython patch, not the OS, so the old
+    # darwin-only guard let macos-15 + 3.14.10 through and it drifted).
 
 
-DARWIN_PINNED_T10 = frozenset({"T109-exception-in-thread"})
+# Cases whose pinned triple is frozen to one exact CPython PATCH release.
+# T109's thread-excepthook stderr embeds the reference's threading.py frame
+# line numbers (issue #17, then issue #37): 3.14.7 emits bootstrap_inner
+# 1082/_bootstrap 1024; 3.14.10 emits 1083/1025 — byte-verified identical
+# shift on BOTH CI legs (ubuntu and macos-15 both run 3.14.10 under
+# setup-python), which proves the drift rides the patch version, not the OS.
+# Keyed by stem -> pinned 'X.Y.Z'; the guard below skips whenever the resolved
+# reference reports a different patch.
+PIN_PATCH_T10 = {"T109-exception-in-thread": "3.14.7"}
+
+# Cases whose REFERENCE run needs a host thread capacity above the default
+# OS floor (issue #37): T133-10k-tasks-bounded spawns N=10_000 real OS
+# threads from plain CPython; hosted macos-15 runners enforce
+# kern.num_taskthreads below 10k, so the reference child dies with
+# "RuntimeError: can't start new thread" (proven via the rc/stderr
+# diagnostics added above; run 46114320141 / 46328971712). This is a host
+# CAPABILITY gap, not an engine or reference behavior: the case stays
+# pinned and runs wherever the capacity exists (ubuntu CI: green; this
+# dev box: 16384, green). Where the probe shows the 10k+margin demand
+# cannot fit, the two reference-executing tests skip with an auditable
+# reason — house style for capability gates (see the CORES<4 scaling
+# skipif below; AP_REQUIRE_REFERENCE governs the MISSING-REFERENCE
+# channel only, not capability skips).
+# Probe sources: darwin `sysctl -n kern.num_taskthreads`; linux
+# /proc/self/limits "max user processes"; AP_T10_THREAD_CAP overrides the
+# probe (test seam + documented manual override, e.g. cgroup pids.max
+# caps the probe cannot see). Unknown/failed probe -> no skip (fail the
+# case rather than silently widen).
+_THREAD_CASES = {
+    "T133-10k-tasks-bounded": 10_000 + 128,  # N=10000 workers + interpreter headroom
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _host_thread_cap() -> int | None:
+    override = os.environ.get("AP_T10_THREAD_CAP", "").strip()
+    if override.isdigit():
+        return int(override)
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "kern.num_taskthreads"],
+                                 capture_output=True, timeout=10, text=True)
+            return int(out.stdout.strip()) if out.returncode == 0 else None
+        with open("/proc/self/limits") as fh:
+            for line in fh:
+                if line.lower().startswith("max user processes"):
+                    # fields: "Max user processes  <soft>  <hard>"; 'unlimited'
+                    # -> None (no cap visible -> don't skip, run the case).
+                    parts = line.split()
+                    return int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _require_thread_capacity(stem: str) -> None:
+    need = _THREAD_CASES.get(stem)
+    if need is None:
+        return
+    cap = _host_thread_cap()
+    if cap is not None and cap < need:
+        pytest.skip(
+            f"{stem}: reference spawns 10k OS threads; host thread cap is "
+            f"{cap} < {need} (host capability, issue #37)")
 
 
 CORPUS_DIR = REPO_ROOT / "tests" / "corpus" / "threading"
@@ -99,6 +165,26 @@ EXPECTED_DIR = CORPUS_DIR / "expected"
 # AP_REQUIRE_REFERENCE=1 skip->fail policy; see tests/tools/_ref_python.py.
 sys.path.insert(0, str(REPO_ROOT / "tests" / "tools"))
 from _ref_python import reference_or_skip  # noqa: E402
+
+
+import functools
+
+
+@functools.lru_cache(maxsize=1)
+def _reference_version() -> str:
+    """Exact 'X.Y.Z' reported by the resolved reference interpreter.
+
+    _ref_python exposes only a coarse 3.14 boolean (_is_python_314), so the
+    patch level is read directly from `reference_or_skip() --version` once per
+    process (issue #37: T109's guard needs the PATCH, not just 3.14)."""
+    out = subprocess.run([reference_or_skip(), "--version"],
+                         capture_output=True, timeout=10)
+    text = (out.stdout + out.stderr).decode(errors="replace")
+    m = re.search(r"Python (\d+\.\d+\.\d+)", text)
+    if not m:
+        raise RuntimeError(f"cannot parse reference --version output: {text!r}")
+    return m.group(1)
+
 AP_CONFORM = os.environ.get(
     "AP_CONFORM", str(REPO_ROOT / "target" / "debug" / "ap-conform")
 )
@@ -184,11 +270,18 @@ def test_expected_stdout_nonempty_and_exit_pinned(case):
 
 @pytest.mark.parametrize("case", ALL_CASES, ids=case_ids())
 def test_expected_bytes_stable(case):
-    # T109's pin embeds darwin-3.14.7 threading.py line numbers (1082/1024);
-    # linux 3.14.10 emits 1083/1025 — the live reference itself cannot
-    # reproduce the pin off-darwin (issue #17 host-conditional class).
-    if case.stem in DARWIN_PINNED_T10 and sys.platform != "darwin":
-        pytest.skip("T109 pin is darwin-3.14.7-frozen (threading.py line numbers)")
+    # T109's pin embeds 3.14.7 threading.py line numbers (1082/1024); any
+    # other patch (e.g. CI's 3.14.10 -> 1083/1025 on BOTH OSes) makes the
+    # live reference itself unable to reproduce it — OS-independent drift
+    # (issue #37; supersedes the issue #17 darwin-only guard).
+    _require_thread_capacity(case.stem)
+    if case.stem in PIN_PATCH_T10:
+        ref_ver = _reference_version()
+        if ref_ver != PIN_PATCH_T10[case.stem]:
+            pytest.skip(
+                f"{case.stem} pin is CPython {PIN_PATCH_T10[case.stem]}-frozen "
+                f"(threading.py frame line numbers); resolved reference is "
+                f"{ref_ver} (issue #37)")
     # Re-run the reference and byte-compare all three channels against the
     # pinned triple (C-24/C-27: stdout, stderr, exit code; no trimming, no
     # normalization). Drift here means a race leaked into output: the case is
@@ -198,6 +291,13 @@ def test_expected_bytes_stable(case):
     exp_out = (EXPECTED_DIR / (stem + ".stdout")).read_bytes()
     exp_err = (EXPECTED_DIR / (stem + ".stderr")).read_bytes()
     exp_rc = int((EXPECTED_DIR / (stem + ".exit")).read_bytes())
+    if proc.stdout == b"" and exp_out != b"":
+        # T133 CI-only empty-stdout (issue #37): the stdout-first assert order
+        # hid the child's death reason; surface it.
+        pytest.fail(
+            f"{stem}: EMPTY stdout (want {len(exp_out)} bytes) — the child "
+            f"exited before printing. rc={proc.returncode} "
+            f"stderr(tail 2KB)={proc.stderr[-2048:]!r}")
     assert proc.stdout == exp_out, (
         f"{stem}: stdout drift\n got={proc.stdout!r}\nwant={exp_out!r}"
     )
@@ -216,6 +316,7 @@ def test_case_is_three_run_deterministic(case):
     # case that flakes here is nondeterministic BY CONSTRUCTION and cannot pin
     # anything; per the corpus-grows rule it gets rewritten into rendezvous
     # form (Event/Barrier/queue/join), not deleted.
+    _require_thread_capacity(case.stem)
     results = []
     for _ in range(3):
         proc = run_ref(case)
