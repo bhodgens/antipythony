@@ -233,7 +233,9 @@ pub fn mint_layout_pycfunc(
             ce,
             CeObject {
                 ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-                ob_type: CeKind::CFunction,
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::CFunction,
+                )),
                 payload: std::cell::RefCell::new(Some(CePayload::CFunction {
                     module: "__pycmethod__".to_string(),
                     name: name.to_string(),
@@ -310,13 +312,60 @@ fn pyunicode_type_cell() -> usize {
         .expect("PyUnicode_Type must be a layout-backed cell (R14 table)")
 }
 
-/// True iff `h` is a layout-backed str block (ob_type@0x8 IS the
-/// PyUnicode_Type cell address). Sound: plain CeObject str tokens hold
-/// the CeKind discriminant (4) at 0x8, never a real static address.
+/// The layout-backed str BLOCK registry (T5-RELSGV): shape sniffing
+/// (ob_type == the PyUnicode_Type cell) became ambiguous when every plain
+/// CeObject's ob_type word took the layout-cell face — a plain mint
+/// borrowed as a block read its RefCell flag as the length and answered
+/// garbage ('attribute name must be string, not NULL'). The mint
+/// registers the block base; membership is exact.
+fn str_block_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_str_block(addr: usize) {
+    str_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+/// The layout-backed module BLOCK registry (T5-RELSGV): same exactness
+/// argument as the str registry — the shape sniff (ob_type == the
+/// PyModule_Type cell) became ambiguous when plain CeObject module mints
+/// took the same cell word, and borrowing a plain mint as a head-layout
+/// block answered garbage (the SetAttr NULL-value stop).
+fn module_block_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_module_block(addr: usize) {
+    module_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+/// True iff `h` is a layout-backed module block (registry-exact: minted
+/// by mint_layout_module — a real PyModuleObject head face, NOT a plain
+/// CeObject).
+pub fn is_pymodule_block(h: CeHandle) -> bool {
+    module_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// True iff `h` is a layout-backed str block (registry-exact: minted by
+/// mint_layout_str — a real PyASCIIObject face, NOT a CeObject).
 pub fn is_pystr_block(h: CeHandle) -> bool {
-    let addr = h as usize;
-    let ob_type = unsafe { std::ptr::read_unaligned((addr + 0x8) as *const usize) };
-    ob_type == pyunicode_type_cell()
+    str_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
 }
 
 /// The byte length of a str block's inline data (scan to the NUL — utf-8
@@ -389,7 +438,9 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
             ce,
             CeObject {
                 ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-                ob_type: CeKind::Str,
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Str,
+                )),
                 payload: std::cell::RefCell::new(Some(CePayload::Str(s.to_string()))),
             },
         );
@@ -397,6 +448,7 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
     // SAFETY: raw is the mint's pinned allocation; the CeObject offset is
     // the mint's own layout math.
     let ce_addr = unsafe { raw.add(PYASCII_HEAD_BYTES + data_bytes) as usize };
+    note_str_block(raw as usize);
     crate::state::note_minted(raw as usize);
     crate::state::note_minted(ce_addr);
     raw as CeHandle
@@ -415,12 +467,6 @@ const PYMODULE_HEAD_BYTES: usize = 48;
 fn pymodule_type_cell() -> usize {
     crate::exports_alias::cell_address("PyModule_Type")
         .expect("PyModule_Type must be a layout-backed cell (R14 table)")
-}
-
-/// True iff `h` is a layout-backed module block.
-pub fn is_pymodule_block(h: CeHandle) -> bool {
-    let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
-    ob_type == pymodule_type_cell()
 }
 
 /// The CeObject co-allocated after a module block.
@@ -462,7 +508,9 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
             ce,
             CeObject {
                 ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-                ob_type: CeKind::Module,
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Module,
+                )),
                 payload: std::cell::RefCell::new(Some(CePayload::Module {
                     name: name.to_string(),
                     ns,
@@ -473,6 +521,7 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
     // SAFETY: raw is the mint's pinned allocation; the CeObject rides at
     // the module head offset.
     let ce_addr = unsafe { raw.add(PYMODULE_HEAD_BYTES) as usize };
+    note_module_block(raw as usize);
     crate::state::note_minted(raw as usize);
     crate::state::note_minted(ce_addr);
     raw as CeHandle
@@ -723,7 +772,10 @@ mod t5cppfn_roundtrip2 {
     fn str_block_mint_face_direct() {
         crate::exports_alias::resolve_all();
         let h = crate::exports_pyfunc::mint_layout_str("hello");
-        println!("is_pystr_block={}", crate::exports_pyfunc::is_pystr_block(h));
+        println!(
+            "is_pystr_block={}",
+            crate::exports_pyfunc::is_pystr_block(h)
+        );
         println!("val={:?}", crate::exports_pyfunc::str_block_value(h));
         let mut size: isize = 0;
         // SAFETY: probe FFI; h is a live minted block.

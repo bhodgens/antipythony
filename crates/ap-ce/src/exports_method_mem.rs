@@ -612,7 +612,6 @@ pub extern "C" fn PyGILState_Check() -> c_int {
     }
 }
 
-
 /// PyEval_ThreadsInitialized — always 1 post-02.07 (threads exist).
 #[no_mangle]
 pub extern "C" fn PyEval_ThreadsInitialized() -> c_int {

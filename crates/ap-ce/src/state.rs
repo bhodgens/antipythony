@@ -118,7 +118,15 @@ pub struct CeObject {
     /// count never drives reclamation or synchronizes anything). Layout is
     /// unchanged: AtomicIsize is same-size/same-align as isize.
     pub ob_refcnt: std::sync::atomic::AtomicIsize,
-    pub ob_type: CeKind,
+    /// The ob_type WORD as C consumers see it: the LAYOUT TYPE-CELL address
+    /// for the handle's kind (T5-RELSGV root fix). CPython ABI consumers
+    /// (pybind casters, Py_TYPE walks) deref this word as a PyTypeObject*
+    /// — the old CeKind discriminant (a small int) in an under-padded word
+    /// faulted the walk (the release-only silent SIGSEGV family). Static/
+    /// heap padding is zeroed and the word is always a real cell address.
+    /// The CeKind discriminant is recovered via [`kind_of_word`] (the
+    /// reverse cell-address map) or from the payload.
+    pub ob_type: std::sync::atomic::AtomicU64,
     pub payload: RefCell<Option<CePayload>>,
 }
 
@@ -126,41 +134,96 @@ pub type CeHandle = *mut CeObject;
 
 // ---------------------------------------------------------------------------
 // The immortal singletons (Py_None / Py_True / Py_False data symbols).
+//
+// T5-RELSGV ROOT FIX: pybind's type_caster<bool> (and every other C
+// consumer) identifies the singletons by the ADDRESS of the exported
+// `_Py_TrueStruct` / `_Py_FalseStruct` / `_Py_NoneStruct` data symbols —
+// CPython's Py_True IS that struct (Py_True == &_Py_TrueStruct). The old
+// face exported POINTER CELLS (an AtomicUsize holding a Box'd CeObject
+// elsewhere on the heap): the consumer's GOT-loaded symbol address never
+// equaled the heap object, the identity fast path missed EVERY compare,
+// and the caster fell through to the Py_TYPE(src)->tp_as_number walk —
+// against a CeKind-discriminant ob_type word whose 7 PADDING bytes were
+// UNINITIALIZED heap residue (Box::new does not zero struct padding;
+// debug builds malloc-zero, release builds fault — the release-only
+// silent SIGSEGV). FIX: the exported statics ARE the singleton objects
+// (inline CeObject structs, static memory => zeroed padding), and
+// py_none/py_true/py_false return their addresses. Identity, immortality
+// (refcnt isize::MAX), and the payload RefCell all hold in place.
 // ---------------------------------------------------------------------------
 
-static NONE_CELL: OnceLock<usize> = OnceLock::new();
-static TRUE_CELL: OnceLock<usize> = OnceLock::new();
-static FALSE_CELL: OnceLock<usize> = OnceLock::new();
+/// A static CeObject holder: `CeObject` itself is not `Sync` (RefCell),
+/// but the singleton protocol is worker-serialized (markers.rs posture)
+/// and the payload is write-once at const-eval. Same unsafe-Sync shape
+/// the OnceLock cells relied on.
+#[repr(transparent)]
+pub struct Singleton(pub CeObject);
+unsafe impl Sync for Singleton {}
 
+#[no_mangle]
+pub static _Py_NoneStruct: Singleton = Singleton(CeObject {
+    ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal
+    ob_type: std::sync::atomic::AtomicU64::new(0),              // kind_cell_word at first touch
+    payload: RefCell::new(Some(CePayload::Bool(false))),
+});
+
+#[no_mangle]
+pub static _Py_TrueStruct: Singleton = Singleton(CeObject {
+    ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal
+    ob_type: std::sync::atomic::AtomicU64::new(0),              // kind_cell_word at first touch
+    payload: RefCell::new(Some(CePayload::Bool(true))),
+});
+
+#[no_mangle]
+pub static _Py_FalseStruct: Singleton = Singleton(CeObject {
+    ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal
+    ob_type: std::sync::atomic::AtomicU64::new(0),              // kind_cell_word at first touch
+    payload: RefCell::new(Some(CePayload::Bool(false))),
+});
+
+/// The singletons ARE the exported data symbols (address identity with the
+/// CPython ABI contract; see the band comment). Registered in the minted
+/// set on first touch so the to_value membership gate admits them, and the
+/// ob_type word is patched to the layout-cell face (const eval cannot
+/// resolve the cell table).
 pub fn py_none() -> CeHandle {
-    *NONE_CELL.get_or_init(|| immortal(CeKind::None, CePayload::Bool(false))) as CeHandle
+    singleton_handle(&_Py_NoneStruct, CeKind::None)
 }
 
 pub fn py_true() -> CeHandle {
-    *TRUE_CELL.get_or_init(|| immortal(CeKind::Bool, CePayload::Bool(true))) as CeHandle
+    singleton_handle(&_Py_TrueStruct, CeKind::Bool)
 }
 
 pub fn py_false() -> CeHandle {
-    *FALSE_CELL.get_or_init(|| immortal(CeKind::Bool, CePayload::Bool(false))) as CeHandle
+    singleton_handle(&_Py_FalseStruct, CeKind::Bool)
 }
 
-fn immortal(kind: CeKind, payload: CePayload) -> usize {
-    let o = Box::new(CeObject {
-        ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal: INCREF/DECREF never reach 0
-        ob_type: kind,
-        payload: RefCell::new(Some(payload)),
-    });
-    let raw = Box::into_raw(o) as usize;
-    // T5-CPPFN round-3: the Bool immortal face — pybind's type_caster<bool>
-    // walks Py_TYPE(src)->tp_as_number (+0x60) when the Py_True/Py_False
-    // pointer-identity fast path misses. Our ob_type words are CeKind
-    // discriminants (small ints) — derefing them faults (the 0x61 SIGSEGV).
-    // The immutable singletons CANNOT take the mutable-cell face (payload
-    // layout differs), so instead the FACE ITSELF must be a layout block.
-    // That's a structural rewrite of the singleton contract — recorded as
-    // the honest gap (gh issue carries the trace); the interpreter's own
-    // Python-level True/False semantics are untouched.
-    note_minted(raw);
+fn singleton_handle(s: &'static Singleton, kind: CeKind) -> CeHandle {
+    let raw = s as *const Singleton as *mut CeObject;
+    // First-touch registration + ob_type patch (const statics cannot run
+    // note_minted / the cell lookup at eval time); OnceLock per singleton,
+    // no allocation in the steady path.
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if seen
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize)
+    {
+        note_minted(raw as usize);
+        // T5-RELSGV: patch the ob_type word to the layout-cell face. The
+        // static const-eval wrote 0; the word MUST be a real cell address
+        // before any foreign Py_TYPE walk (the singletons are the MOST
+        // walked objects in the whole ABI surface).
+        // SAFETY: raw is the process-lifetime static; the word is our own
+        // field; CPython ABI consumers treat ob_type words as pointers and
+        // never write them on immortal singletons.
+        unsafe {
+            (*raw)
+                .ob_type
+                .store(kind_cell_word(kind), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     raw
 }
 
@@ -267,6 +330,29 @@ pub fn is_heaptype_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
+/// ob_type WORD is the PyType_Type cell — visually identical to a foreign
+/// PyTypeObject. The to_value foreign-type sniff must not borrow these as
+/// C blocks; membership is exact.
+pub fn type_tokens() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn note_type_token(addr: usize) {
+    type_tokens()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+pub fn is_type_token(h: CeHandle) -> bool {
+    type_tokens()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
 /// True iff `h` was minted by this runtime (a genuine CeObject pointer).
 pub fn is_minted(h: CeHandle) -> bool {
     minted_handles()
@@ -287,6 +373,65 @@ pub fn is_funcrec_block(h: CeHandle) -> bool {
 // Handle construction
 // ---------------------------------------------------------------------------
 
+/// The CeKind -> layout-cell address map (the ob_type WORD face). Cells
+/// come from the R14 exports_alias table (populated at ce-bridge install
+/// — every new_handle call site is a post-install C-face path). A missing
+/// cell (pre-install mint) degrades to the BaseObject cell name resolved
+/// late; if THAT is missing too, the discriminant itself is the word
+/// (pre-install mints are never walked by foreign Py_TYPE consumers —
+/// the dlopen contract).
+pub fn kind_cell_word(kind: CeKind) -> u64 {
+    use crate::exports_alias::cell_address;
+    let name: &str = match kind {
+        CeKind::None => "PyBaseObject_Type", // NoneType: base-object face (identity rides py_none() addr)
+        CeKind::Bool => "PyBool_Type",
+        CeKind::Int => "PyLong_Type",
+        CeKind::Float => "PyFloat_Type",
+        CeKind::Str => "PyUnicode_Type",
+        CeKind::Tuple => "PyTuple_Type",
+        CeKind::List => "PyList_Type",
+        CeKind::Dict => "PyDict_Type",
+        CeKind::Module => "PyModule_Type",
+        CeKind::CFunction => "PyCFunction_Type",
+        CeKind::Type => "PyType_Type",
+        CeKind::Instance | CeKind::Opaque => "PyBaseObject_Type",
+    };
+    match cell_address(name) {
+        Some(a) => a as u64,
+        None => (kind as usize) as u64, // pre-install fallback (never C-walked)
+    }
+}
+
+/// The reverse map: layout-cell address -> CeKind. Unrecognized words
+/// (foreign blocks, minted-set strays) answer None — callers degrade to
+/// payload-derived kinds.
+pub fn kind_of_word(word: u64) -> Option<CeKind> {
+    static REV: OnceLock<std::collections::HashMap<u64, CeKind>> = OnceLock::new();
+    let m = REV.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        let pairs: [(CeKind, &str); 11] = [
+            (CeKind::Bool, "PyBool_Type"),
+            (CeKind::Int, "PyLong_Type"),
+            (CeKind::Float, "PyFloat_Type"),
+            (CeKind::Str, "PyUnicode_Type"),
+            (CeKind::Tuple, "PyTuple_Type"),
+            (CeKind::List, "PyList_Type"),
+            (CeKind::Dict, "PyDict_Type"),
+            (CeKind::Module, "PyModule_Type"),
+            (CeKind::CFunction, "PyCFunction_Type"),
+            (CeKind::Type, "PyType_Type"),
+            (CeKind::Instance, "PyBaseObject_Type"),
+        ];
+        for (k, n) in pairs {
+            if let Some(a) = crate::exports_alias::cell_address(n) {
+                m.insert(a as u64, k);
+            }
+        }
+        m
+    });
+    m.get(&word).copied()
+}
+
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
     // at CPython offsets must see 0, not RefCell internals).
@@ -298,7 +443,7 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     if raw.is_null() {
         let boxed = Box::into_raw(Box::new(CeObject {
             ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-            ob_type: kind,
+            ob_type: std::sync::atomic::AtomicU64::new(kind_cell_word(kind)),
             payload: RefCell::new(Some(payload)),
         }));
         note_minted(boxed as usize);
@@ -309,7 +454,7 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
             raw,
             CeObject {
                 ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-                ob_type: kind,
+                ob_type: std::sync::atomic::AtomicU64::new(kind_cell_word(kind)),
                 payload: RefCell::new(Some(payload)),
             },
         );
@@ -372,7 +517,16 @@ pub fn from_value(v: &Value) -> CeHandle {
             // 'str' where CPython has the class).
             let name = o.name.clone();
             match crate::slots::spec_index_for_class_name(&name) {
-                Some(idx) => new_handle(CeKind::Type, CePayload::Type { spec_index: idx }),
+                Some(idx) => {
+                    let h = new_handle(CeKind::Type, CePayload::Type { spec_index: idx });
+                    // T5-RELSGV: a plain Type mint now carries the
+                    // PyType_Type cell as its ob_type WORD (the C-walk
+                    // face) — identical to a foreign PyTypeObject's word.
+                    // Register it so the to_value foreign-type sniff does
+                    // not borrow a CeObject as a C type block.
+                    note_type_token(h as usize);
+                    h
+                }
                 None => new_handle(CeKind::Opaque, CePayload::Opaque(o.clone())),
             }
         }
@@ -735,20 +889,23 @@ fn free_block(p: *mut c_void) {
 
 impl CeObject {
     pub fn type_name(&self) -> &'static str {
-        match self.ob_type {
-            CeKind::None => "NoneType",
-            CeKind::Bool => "bool",
-            CeKind::Int => "int",
-            CeKind::Float => "float",
-            CeKind::Str => "str",
-            CeKind::Tuple => "tuple",
-            CeKind::List => "list",
-            CeKind::Dict => "dict",
-            CeKind::Module => "module",
-            CeKind::CFunction => "builtin_function_or_method",
-            CeKind::Type => "type",
-            CeKind::Instance => "object", // refined via spec name at bridge
-            CeKind::Opaque => "object",   // refined at to_value
+        // The ob_type word is the layout-cell address (T5-RELSGV); recover
+        // the CeKind via the reverse cell map. Payload-derivable kinds win
+        // where the word is ambiguous (None/False share faces with objects).
+        match crate::state::kind_of_word(self.ob_type.load(std::sync::atomic::Ordering::Relaxed)) {
+            Some(CeKind::None) => "NoneType",
+            Some(CeKind::Bool) => "bool",
+            Some(CeKind::Int) => "int",
+            Some(CeKind::Float) => "float",
+            Some(CeKind::Str) => "str",
+            Some(CeKind::Tuple) => "tuple",
+            Some(CeKind::List) => "list",
+            Some(CeKind::Dict) => "dict",
+            Some(CeKind::Module) => "module",
+            Some(CeKind::CFunction) => "builtin_function_or_method",
+            Some(CeKind::Type) => "type",
+            Some(CeKind::Instance) => "object", // refined via spec name at bridge
+            _ => "object",                      // refined at to_value
         }
     }
 }

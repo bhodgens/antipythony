@@ -103,9 +103,17 @@ macro_rules! apx_exc {
     };
 }
 
-apx_exc!(apx_PyExc_BaseException, "BaseException", py_exc_base_exception);
+apx_exc!(
+    apx_PyExc_BaseException,
+    "BaseException",
+    py_exc_base_exception
+);
 apx_exc!(apx_PyExc_Exception, "Exception", py_exc_exception);
-apx_exc!(apx_PyExc_AssertionError, "AssertionError", py_exc_assertion_error);
+apx_exc!(
+    apx_PyExc_AssertionError,
+    "AssertionError",
+    py_exc_assertion_error
+);
 apx_exc!(apx_PyExc_ImportError, "ImportError", py_exc_import_error);
 apx_exc!(apx_PyExc_LookupError, "LookupError", py_exc_lookup_error);
 apx_exc!(
@@ -124,7 +132,11 @@ apx_exc!(
     py_exc_unicode_decode_error
 );
 apx_exc!(apx_PyExc_UserWarning, "UserWarning", py_exc_user_warning);
-apx_exc!(apx_PyExc_RecursionError, "RecursionError", py_exc_recursion_error);
+apx_exc!(
+    apx_PyExc_RecursionError,
+    "RecursionError",
+    py_exc_recursion_error
+);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
@@ -566,7 +578,10 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
         if crate::state::is_heaptype_block(h) {
             let raw = unsafe { crate::exports_typelayout::heaptype_alloc_pub() };
             if raw.is_null() {
-                err_set("SystemError", "PyType_GenericAlloc: heaptype allocation failed");
+                err_set(
+                    "SystemError",
+                    "PyType_GenericAlloc: heaptype allocation failed",
+                );
                 return std::ptr::null_mut();
             }
             return raw as PyObjPtr;
@@ -591,7 +606,10 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
                 .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
             let raw = unsafe { std::alloc::alloc_zeroed(layout) };
             if raw.is_null() {
-                err_set("SystemError", "PyType_GenericAlloc: foreign allocation failed");
+                err_set(
+                    "SystemError",
+                    "PyType_GenericAlloc: foreign allocation failed",
+                );
                 return std::ptr::null_mut();
             }
             // SAFETY: the block is ours (freshly zeroed, size >= 16).

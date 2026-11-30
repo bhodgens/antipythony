@@ -323,8 +323,10 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
     decoded.unwrap_or_else(|| {
         // Fall back to the payload kind name (a Type handle named the
         // class; an unrecognized shape degrades to Exception — recorded).
-        match o.ob_type {
-            CeKind::Str => "Exception".to_string(),
+        // T5-RELSGV: kind recovery via the payload (the ob_type word is a
+        // layout-cell address now).
+        match o.payload.borrow().as_ref() {
+            Some(CePayload::Str(_)) => "Exception".to_string(),
             _ => "Exception".to_string(),
         }
     })

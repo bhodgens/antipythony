@@ -580,8 +580,13 @@ pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
     // working tp_alloc at +0x130 from resolve_all's populate), else the
     // type's own tp_base.
     let type_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
-    let base_cell = unsafe { std::ptr::read_unaligned((t as usize + 0x100) as *const u64) } as usize;
-    let donor = if base_cell > 0x1000 { base_cell } else { type_cell };
+    let base_cell =
+        unsafe { std::ptr::read_unaligned((t as usize + 0x100) as *const u64) } as usize;
+    let donor = if base_cell > 0x1000 {
+        base_cell
+    } else {
+        type_cell
+    };
     if donor > 0x1000 {
         // The inherited allocation/init/free family.
         for off in [0x128usize, 0x130, 0x138, 0x140] {
@@ -729,13 +734,21 @@ apx_exc!(apx_PyExc_TypeError, "TypeError", py_exc_type_error);
 apx_exc!(apx_PyExc_RuntimeError, "RuntimeError", py_exc_runtime_error);
 apx_exc!(apx_PyExc_IndexError, "IndexError", py_exc_index_error);
 apx_exc!(apx_PyExc_KeyError, "KeyError", py_exc_key_error);
-apx_exc!(apx_PyExc_AttributeError, "AttributeError", py_exc_attribute_error);
+apx_exc!(
+    apx_PyExc_AttributeError,
+    "AttributeError",
+    py_exc_attribute_error
+);
 apx_exc!(
     apx_PyExc_NotImplementedError,
     "NotImplementedError",
     py_exc_not_implemented_error
 );
-apx_exc!(apx_PyExc_OverflowError, "OverflowError", py_exc_overflow_error);
+apx_exc!(
+    apx_PyExc_OverflowError,
+    "OverflowError",
+    py_exc_overflow_error
+);
 apx_exc!(
     apx_PyExc_ZeroDivisionError,
     "ZeroDivisionError",
@@ -745,13 +758,21 @@ apx_exc!(apx_PyExc_MemoryError, "MemoryError", py_exc_memory_error);
 apx_exc!(apx_PyExc_SystemError, "SystemError", py_exc_system_error);
 // T5-R8 down-payment restore (alias band consumers): the remaining tokens.
 apx_exc!(apx_PyExc_BufferError, "BufferError", py_exc_buffer_error);
-apx_exc!(apx_PyExc_FutureWarning, "FutureWarning", py_exc_future_warning);
+apx_exc!(
+    apx_PyExc_FutureWarning,
+    "FutureWarning",
+    py_exc_future_warning
+);
 apx_exc!(
     apx_PyExc_ModuleNotFoundError,
     "ModuleNotFoundError",
     py_exc_module_not_found_error
 );
-apx_exc!(apx_PyExc_StopIteration, "StopIteration", py_exc_stop_iteration);
+apx_exc!(
+    apx_PyExc_StopIteration,
+    "StopIteration",
+    py_exc_stop_iteration
+);
 apx_exc!(apx_PyExc_SyntaxError, "SyntaxError", py_exc_syntax_error);
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
@@ -804,11 +825,11 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
     _kwnames: PyObjPtr,
 ) -> PyObjPtr {
     let n = nargsf; // kwnames NULL: nargsf is the plain positional count
-    // T5-CPPFN round-3: plausibility gate — pybind's dispatcher can pass a
-    // massive nargsf when the vectorcall convention differs (PY_VECTORCALL_
-    // ARGUMENTS_OFFSET bit); a raw from_raw_parts on it is UB. Clamp to a
-    // sane window (a real call never exceeds a few dozen args; CPython's
-    // own taxi-cap is 2^28).
+                    // T5-CPPFN round-3: plausibility gate — pybind's dispatcher can pass a
+                    // massive nargsf when the vectorcall convention differs (PY_VECTORCALL_
+                    // ARGUMENTS_OFFSET bit); a raw from_raw_parts on it is UB. Clamp to a
+                    // sane window (a real call never exceeds a few dozen args; CPython's
+                    // own taxi-cap is 2^28).
     let n = n.min(64);
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()

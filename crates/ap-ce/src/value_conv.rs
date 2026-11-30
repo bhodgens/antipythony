@@ -82,7 +82,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // read tp_name and produced the garbage-CFunction-payload SIGBUS at
     // pybind's initialize_generic+568 (repr of a default-arg torch type).
     // Restore the runtime class Value (repr: "<class 'name'>" CPython-exact).
-    if crate::exports_pyfunc::is_foreign_type_object(h) {
+    // T5-RELSGV: plain CeObject Type mints carry the SAME cell word now —
+    // exclude them (their payload borrows as Type).
+    if crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h) {
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
@@ -123,7 +125,10 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             CePayload::Int(i) => Some(Value::Int(i.clone())),
             CePayload::Float(x) => Some(Value::Float(*x)),
             CePayload::Bool(b) => {
-                if o.ob_type == CeKind::None {
+                // T5-RELSGV: the None identity rides the py_none() ADDRESS
+                // (the ob_type word is a layout-cell address now, not a
+                // CeKind discriminant).
+                if h as usize == crate::state::py_none() as usize {
                     Some(Value::None)
                 } else {
                     Some(Value::Bool(*b))

@@ -78,9 +78,11 @@ fn int_parts(h: CeHandle) -> Option<(bool, num_bigint::BigInt)> {
     // never freed), so the deref is valid; the payload borrow is short.
     unsafe {
         let o = &*h;
-        // Py_None mints a Bool-kind handle with kind == CeKind::None —
+        // Py_None mints a Bool-payload handle at the _Py_NoneStruct address —
         // the None singleton is NOT an int (measured: export None -> -1).
-        if o.ob_type == CeKind::None {
+        // T5-RELSGV: identity is the ADDRESS now (the ob_type word is a
+        // layout-cell address, not a CeKind discriminant).
+        if h as usize == crate::state::py_none() as usize {
             return None;
         }
         match o.payload.borrow().as_ref() {

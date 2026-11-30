@@ -9,7 +9,9 @@
 
 use ap_ce::payloads;
 use ap_ce::runtime_ctx;
-use ap_ce::state::{err_clear, err_is_set, err_take, new_handle, CeHandle, CeKind, CePayload};
+use ap_ce::state::{
+    err_clear, err_is_set, err_take, new_handle, py_none, CeHandle, CeKind, CePayload,
+};
 use ap_ce::value_conv::to_value;
 use ap_obj::value::Value;
 
@@ -114,7 +116,12 @@ fn opaque_handles_round_trip_faithfully() {
     // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
     unsafe {
         let ce = &*(h as CeHandle);
-        assert_eq!(ce.ob_type, CeKind::Opaque);
+        // T5-RELSGV: the ob_type word is the layout-cell face now; assert
+        // the Opaque word (the BaseObject cell).
+        assert_eq!(
+            ce.ob_type.load(std::sync::atomic::Ordering::Relaxed),
+            ap_ce::state::kind_cell_word(ap_ce::state::CeKind::Opaque)
+        );
         assert!(matches!(&*ce.payload.borrow(), Some(CePayload::Opaque(_))));
     }
 }
@@ -196,7 +203,7 @@ mod objproto_units {
         install_objproto_vtable, test_vtable_installed, ObjProtoVTable, OpRes, PY_EQ, PY_LT, PY_NE,
     };
     use ap_ce::ffi_types::PyObjPtr;
-    use ap_ce::state::{err_clear, err_is_set, err_take, new_handle, CeKind, CePayload};
+    use ap_ce::state::{err_clear, err_is_set, err_take, new_handle, py_none, CeKind, CePayload};
     use ap_obj::value::Value;
 
     /// The probe vtable BODY (fn pointers, so a leaked const-shaped copy is
@@ -382,10 +389,9 @@ mod objproto_units {
     fn not_and_istrue_shapes() {
         let _ = install_objproto_vtable(probe_vtable!());
         let t = new_handle(CeKind::Bool, CePayload::Bool(true));
-        let n = new_handle(CeKind::None, CePayload::Bool(false));
-        // to_value maps CeKind::None + Bool(false) payload to Value::None —
-        // the probe vtable answers !matches!(None) => true... wait: None is
-        // falsy. The probe: !matches!(obj, Value::None) => None => false.
+        // T5-RELSGV: None identity is the _Py_NoneStruct singleton ADDRESS
+        // (a fresh None-kind mint would compare as Bool(false) now).
+        let n = py_none();
         // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
         let r1 = unsafe { ap_ce::exports_objproto::PyObject_IsTrue(t as PyObjPtr) };
         assert_eq!(r1, 1);
@@ -501,7 +507,9 @@ fn g9_pyexc_singletons_are_identity_stable() {
     // consumers — pybind's obj_class_name walks Py_TYPE->tp_name); the
     // name rides the block's tp_name C string, not a CePayload::Str.
     let h = v1 as ap_ce::state::CeHandle;
-    let name = ap_ce::exports_pyfunc::foreign_type_name(h)
-        .unwrap_or_default();
-    assert_eq!(name, "ValueError", "PyExc_ValueError block tp_name must be the class name");
+    let name = ap_ce::exports_pyfunc::foreign_type_name(h).unwrap_or_default();
+    assert_eq!(
+        name, "ValueError",
+        "PyExc_ValueError block tp_name must be the class name"
+    );
 }

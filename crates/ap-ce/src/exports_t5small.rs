@@ -49,10 +49,11 @@ macro_rules! alias_data {
 alias_data! {
     // ---- S1-token: the buffer tier's memoryview type object ----
     PyMemoryView_Type;
-    // ---- S1-token-private-singletons: the immortal singletons ----
-    _Py_NoneStruct;
-    _Py_TrueStruct;
-    _Py_FalseStruct;
+    // ---- S1-token-private-singletons: _Py_NoneStruct / _Py_TrueStruct /
+    //      _Py_FalseStruct are NOT here any more — T5-RELSGV moved them to
+    //      state.rs as INLINE singleton structs (the CPython ABI contract:
+    //      the symbol address IS the object; a pointer cell here made
+    //      pybind's identity fast path miss every compare). ----
     _Py_NotImplementedStruct;
     _Py_EllipsisObject;
     // ---- the weakref type tokens ----
@@ -81,13 +82,10 @@ pub fn resolve_all() {
     // answers for `type(memoryview(...))` (gcsupport/builtins memoryview
     // arm). The mint is identity-stable (one PyObject per process).
     pub_cell!(PyMemoryView_Type, apx_PyMemoryView_Type());
-    // The immortal singletons: forward to the EXISTING immortal handles
-    // (state::py_none/py_true/py_false — refcount isize::MAX, so INCREF /
-    // DECREF by C consumers can never free or wrap them). The value cells
+    // The immortal singletons: _Py_NoneStruct/_Py_TrueStruct/_Py_FalseStruct
+    // ARE the statics themselves now (state.rs inline structs — see the
+    // T5-RELSGV band comment); no cell stores. The value cells
     // that have no prior owner mint identity-stable handles below.
-    pub_cell!(_Py_NoneStruct, crate::state::py_none());
-    pub_cell!(_Py_TrueStruct, crate::state::py_true());
-    pub_cell!(_Py_FalseStruct, crate::state::py_false());
     pub_cell!(_Py_NotImplementedStruct, apx_py_not_implemented());
     pub_cell!(_Py_EllipsisObject, apx_py_ellipsis());
     // The weakref type tokens: the runtime Type objects the weakref module
