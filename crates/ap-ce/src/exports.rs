@@ -219,7 +219,10 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
         return std::ptr::null_mut();
     }
     let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
-    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+    // T5 pyfunc round-2: the C-value str face (layout-backed block).
+    crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+        owned,
+    ))) as PyObjPtr
 }
 
 #[no_mangle]
@@ -230,7 +233,10 @@ pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize)
     }
     let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
     let owned = String::from_utf8_lossy(bytes).into_owned();
-    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
+    // T5 pyfunc round-2: the C-value str face (layout-backed block).
+    crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+        owned,
+    ))) as PyObjPtr
 }
 
 /// PyUnicode_AsUTF8AndSize: hands out a pointer INTO the handle's string
@@ -242,6 +248,18 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     size_out: *mut isize,
 ) -> *const c_char {
     let h = o as CeHandle;
+    // T5 pyfunc round-2: layout-backed str blocks — the data pointer IS
+    // the face's inline utf-8 bytes (NUL-terminated at mint), the CPython
+    // borrowed-reference contract, no leak.
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        if !size_out.is_null() {
+            // SAFETY: size_out is the caller's writable isize slot.
+            unsafe {
+                *size_out = std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as isize;
+            }
+        }
+        return (h as usize + 0x28) as *const c_char;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
@@ -286,7 +304,9 @@ pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
                 ap_obj::value::Value::Str(sv) => sv.as_str().to_string(),
                 other => ap_obj::ops::repr(other).unwrap_or_else(|_| "<str failed>".to_string()),
             };
-            new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr
+            // T5 pyfunc round-2: the C-value str face (layout-backed block).
+            crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(s)))
+                as PyObjPtr
         }
         None => {
             err_set("SystemError", "PyObject_Str: NULL input");
@@ -301,7 +321,11 @@ pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
     let h = o as CeHandle;
     match crate::value_conv::to_value(h) {
         Some(v) => match ap_obj::ops::repr(&v) {
-            Ok(s) => new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr,
+            // T5 pyfunc round-2: the C-value str face (layout-backed block;
+            // pybind's signature generator casts repr() results).
+            Ok(s) => crate::state::from_value(&ap_obj::value::Value::Str(
+                ap_obj::value::PyString::new(s),
+            )) as PyObjPtr,
             Err(e) => {
                 err_set("SystemError", format!("PyObject_Repr failed: {e:?}"));
                 std::ptr::null_mut()
@@ -487,6 +511,17 @@ pub unsafe extern "C" fn PyModule_AddObject(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
+    // T5 pyfunc round-2b: layout-backed module blocks ride the face.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+            );
+            return 0;
+        }
+        return -1;
+    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -533,6 +568,17 @@ pub unsafe extern "C" fn apx_TypeName(o: PyObjPtr) -> *const c_char {
 unsafe fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
+    }
+    // T5 pyfunc round-2: layout-backed block faces (the CeObject rides
+    // after the CPython head — a generic deref here reads head words).
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return "str".to_string();
+    }
+    if crate::exports_pyfunc::is_pyfunc_block(h) {
+        return "builtin_function_or_method".to_string();
+    }
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return "module".to_string();
     }
     let o = &*h;
     match o.payload.borrow().as_ref() {
@@ -729,30 +775,19 @@ pub unsafe extern "C" fn apx_method_register(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
-    // SAFETY: name and m were null-checked above; m is a live minted module
-    unsafe {
-        if let Some(CePayload::Module { name: mod_name, ns }) = &mut *(&*h).payload.borrow_mut() {
-            let mn = mod_name.clone();
-            let _ = ns.set(
-                ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
-                crate::state::marker_for(&mn, &n),
-            );
-        } else {
-            return -1;
-        }
-    }
+    // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    let Some((mn, ns)) = crate::exports_pyfunc::module_payload_any(h) else {
+        return -1;
+    };
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
+        crate::state::marker_for(&mn, &n),
+    );
     crate::api::method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(crate::api::MethodRecord {
-            module: {
-                // module name from the handle payload
-                let o = &*(m as CeHandle);
-                match o.payload.borrow().as_ref() {
-                    Some(CePayload::Module { name, .. }) => name.clone(),
-                    _ => String::new(),
-                }
-            },
+            module: mn,
             name: n,
             flags: flags as i32,
             f: meth,

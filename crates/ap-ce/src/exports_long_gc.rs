@@ -126,6 +126,16 @@ unsafe fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
     }
+    // T5 pyfunc round-2: block faces (generic deref would read head words).
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return "str".to_string();
+    }
+    if crate::exports_pyfunc::is_pyfunc_block(h) {
+        return "builtin_function_or_method".to_string();
+    }
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return "module".to_string();
+    }
     let o = &*h;
     match o.payload.borrow().as_ref() {
         Some(CePayload::Type { spec_index }) => crate::slots::record_clone(*spec_index)

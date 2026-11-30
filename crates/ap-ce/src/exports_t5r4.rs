@@ -670,14 +670,8 @@ pub unsafe extern "C" fn PyModule_GetName(m: PyObjPtr) -> *const c_char {
         err_set("SystemError", "PyModule_GetName: NULL module");
         return std::ptr::null();
     }
-    // SAFETY: h is non-null (checked above) and a live minted ce handle,
-    // so the deref is valid; the payload borrow is short.
-    let name = unsafe {
-        match (&*h).payload.borrow().as_ref() {
-            Some(CePayload::Module { name, .. }) => Some(name.clone()),
-            _ => None,
-        }
-    };
+    // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match name {
         Some(n) => {
             let leaked: &'static str = Box::leak(n.into_boxed_str());
@@ -699,12 +693,8 @@ pub unsafe extern "C" fn PyModule_GetFilenameObject(m: PyObjPtr) -> PyObjPtr {
         err_set("SystemError", "PyModule_GetFilenameObject: NULL module");
         return std::ptr::null_mut();
     }
-    let is_module = unsafe {
-        matches!(
-            (&*h).payload.borrow().as_ref(),
-            Some(CePayload::Module { .. })
-        )
-    };
+    // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    let is_module = crate::exports_pyfunc::module_payload_any(h).is_some();
     if !is_module {
         err_set("SystemError", "PyModule_GetFilenameObject: not a module");
         return std::ptr::null_mut();
@@ -2006,7 +1996,11 @@ pub unsafe extern "C" fn PyUnicode_InternFromString(s: *const c_char) -> PyObjPt
             return h as PyObjPtr;
         }
     }
-    let h = new_handle(CeKind::Str, CePayload::Str(owned.clone()));
+    // T5 pyfunc round-2: the C-value str face (layout-backed block) —
+    // pybind casts interned strings through string_caster too.
+    let h = crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+        owned.clone(),
+    )));
     INTERN_TABLE
         .lock()
         .unwrap_or_else(|p| p.into_inner())

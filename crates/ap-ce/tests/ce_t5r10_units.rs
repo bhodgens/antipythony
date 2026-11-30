@@ -53,7 +53,11 @@ unsafe extern "C" fn dummy_dealloc(_self: PyObjPtr) {}
 unsafe extern "C" fn dummy_new(_cls: PyObjPtr, _args: PyObjPtr) -> PyObjPtr {
     std::ptr::null_mut()
 }
-unsafe extern "C" fn dummy_init(_self: PyObjPtr, _args: PyObjPtr, _kwds: PyObjPtr) -> std::ffi::c_int {
+unsafe extern "C" fn dummy_init(
+    _self: PyObjPtr,
+    _args: PyObjPtr,
+    _kwds: PyObjPtr,
+) -> std::ffi::c_int {
     0
 }
 
@@ -155,7 +159,10 @@ fn pytype_fromspec_tokens_are_distinct_per_registration() {
     let ta = unsafe { PyType_FromSpec(&mut spec_a, slots.as_mut_ptr()) };
     let tb = unsafe { PyType_FromSpec(&mut spec_b, slots.as_mut_ptr()) };
     assert!(!ta.is_null() && !tb.is_null());
-    assert_ne!(ta, tb, "distinct FromSpec registrations mint distinct tokens");
+    assert_ne!(
+        ta, tb,
+        "distinct FromSpec registrations mint distinct tokens"
+    );
 }
 
 // ---------------------------------------------------------------------------

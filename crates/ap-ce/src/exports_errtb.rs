@@ -413,7 +413,10 @@ pub unsafe extern "C" fn PyErr_Fetch(
     // str(exc) (the message) per CPython's val = str-shaped instance.
     let val_h = match &st.instance {
         Some(v) => crate::state::from_value(v),
-        None => new_handle(CeKind::Str, CePayload::Str(st.value_text.clone())),
+        // T5 pyfunc round-2: the C-value str face (layout-backed block).
+        None => crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+            st.value_text.clone(),
+        ))),
     };
     // The tb slot: None (the tb snapshot is NOT parked here — a fresh
     // Namespace value per Fetch raced the GC in the double-Fetch repro,
@@ -582,7 +585,10 @@ pub unsafe extern "C" fn PyErr_GetRaisedException() -> PyObjPtr {
             // `except` binding sees (class name + args=(str,)).
             match crate::runtime_ctx::make_exception_instance(&st.class, &st.value_text) {
                 Some(v) => crate::state::from_value(&v) as PyObjPtr,
-                None => new_handle(CeKind::Str, CePayload::Str(st.value_text)) as PyObjPtr,
+                // T5 pyfunc round-2: the C-value str face (layout block).
+                None => crate::state::from_value(&ap_obj::value::Value::Str(
+                    ap_obj::value::PyString::new(st.value_text),
+                )) as PyObjPtr,
             }
         }
     }
