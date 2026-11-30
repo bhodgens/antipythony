@@ -338,6 +338,65 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "i44_continue_outer_try",
         "try:\n    for i in range(3):\n        if i == 1:\n            continue\n        print('body', i)\nfinally:\n    print('outer')\nprint('after')\n",
         "body 0\nbody 2\nouter\nafter\n",
+    // ---- leaf i61 (issue #61): the `float` builtin on the wasm slice ----
+    // The headline defect: `float('inf')` aborted with a host error inside
+    // the first user function (the `float` name was never a supported
+    // builtin, so the call fell to the generic path and ref.cast'ed a null
+    // to $function). CPython prints `inf`.
+    ("i61_float_inf_no_trap", "print(float('inf'))\n", "inf\n", 0),
+    // string shapes: decimal, signed zero, exponent, surrounding whitespace.
+    (
+        "i61_float_str_basic",
+        "print(float('1.5'))\nprint(float('-0.0'))\nprint(float('1e10'))\nprint(float(' 2 '))\n",
+        "1.5\n-0.0\n10000000000.0\n2.0\n",
+        0,
+    ),
+    // inf / infinity / nan, case-insensitive, optional sign. "infinity" must
+    // win over the "inf" prefix match.
+    (
+        "i61_float_specials",
+        "print(float('inf'))\nprint(float('infinity'))\nprint(float('nan'))\nprint(float('-Inf'))\nprint(float('+NaN'))\nprint(float('INFINITY'))\nprint(float('-inf'))\n",
+        "inf\ninf\nnan\n-inf\nnan\ninf\n-inf\n",
+        0,
+    ),
+    // number shapes: int, bools, the 0-arg form, a float identity, a negative
+    // int and a $bigint (2**63) through the limb-Horner coercion.
+    (
+        "i61_float_number",
+        "print(float(2))\nprint(float(True))\nprint(float(False))\nprint(float())\nprint(float(1.25))\nprint(float(-3))\nprint(float(2 ** 63))\n",
+        "2.0\n1.0\n0.0\n0.0\n1.25\n-3.0\n9.223372036854776e+18\n",
+        0,
+    ),
+    // shortest-repr round-trip through the decimal driver (the exact
+    // |e| <= 22 power-of-ten window), plus overflow / underflow.
+    (
+        "i61_float_str_precision",
+        "print(float('0.1'))\nprint(float('3.141592653589793'))\nprint(float('2.675'))\nprint(float('1e-7'))\nprint(float('1e400'))\nprint(float('1e-400'))\nprint(float('+1.5e2'))\nprint(float('  7  '))\n",
+        "0.1\n3.141592653589793\n2.675\n1e-07\ninf\n0.0\n150.0\n7.0\n",
+        0,
+    ),
+    // grammar edges: no integer part, no fraction, zero significand with a
+    // huge exponent (must be 0.0, not 0*inf = nan), subnormals.
+    (
+        "i61_float_str_edges",
+        "print(float('.5'))\nprint(float('5.'))\nprint(float('00.5'))\nprint(float('0e999'))\nprint(float('1e-320'))\nprint(float('5e-324'))\n",
+        "0.5\n5.0\n0.5\n0.0\n1e-320\n5e-324\n",
+        0,
+    ),
+    // ValueError with CPython's exact message (the whole original string,
+    // quoted) for the empty / non-numeric / hex / double-dot / blank /
+    // truncated-infinity shapes.
+    (
+        "i61_float_valueerror",
+        "try:\n    float('')\nexcept ValueError as e:\n    print(e)\ntry:\n    float('abc')\nexcept ValueError as e:\n    print(e)\ntry:\n    float('0x10')\nexcept ValueError as e:\n    print(e)\ntry:\n    float('1.2.3')\nexcept ValueError as e:\n    print(e)\ntry:\n    float('  ')\nexcept ValueError as e:\n    print(e)\ntry:\n    float('infinit')\nexcept ValueError as e:\n    print(e)\n",
+        "could not convert string to float: ''\ncould not convert string to float: 'abc'\ncould not convert string to float: '0x10'\ncould not convert string to float: '1.2.3'\ncould not convert string to float: '  '\ncould not convert string to float: 'infinit'\n",
+        0,
+    ),
+    // TypeError for a non-string / non-number argument, CPython's message.
+    (
+        "i61_float_typeerror",
+        "try:\n    float([1])\nexcept TypeError as e:\n    print(e)\ntry:\n    float(None)\nexcept TypeError as e:\n    print(e)\n",
+        "float() argument must be a string or a real number, not 'list'\nfloat() argument must be a string or a real number, not 'NoneType'\n",
         0,
     ),
 ];
@@ -392,6 +451,98 @@ const OPEN_CASES: &[(&str, &str)] = &[
         "D10: owned by leaf fix-wasm-bigint (issue #31)",
     ),
 ];
+
+/// Emit-order proof (leaf i61, issue #61): function indices ARE emit order, so
+/// a driver appended at the prelude tail must show up at exactly its
+/// `FN_*` constant in the emitted module, and `FN_FIRST_USER` must be the
+/// first `FT_PY_RO` entry. This is the guard for the phantom-index failure
+/// class that has bitten this backend three times (main's FN_APPEND_F64 /
+/// FN_FLOAT_TO_STR / FN_WIDEN_128 constants point at nothing).
+#[test]
+fn i61_emit_order_float_parse_index() {
+    use ap_codegen_wasm::emitter_state as fx;
+    use ap_codegen_wasm::types;
+    // fd_write, abort_msg, proc_exit — the three imports precede rt_init(3).
+    const N_IMPORTS: u32 = 3;
+
+    fn scan(src: &str) -> (Vec<u32>, usize, Option<u32>) {
+        let (module, _scope) = ap_parse::lower_source(src).expect("parse");
+        let bytes = ap_codegen_wasm::lower_module(&module).expect("lower");
+        let mut fn_types: Vec<u32> = Vec::new();
+        let mut n_types = 0usize;
+        let mut start_export: Option<u32> = None;
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            match payload.expect("payload") {
+                wasmparser::Payload::TypeSection(ts) => {
+                    // the type section is rec-GROUP encoded: type indices are
+                    // the FLATTENED entries across groups, so the FT index
+                    // space is the sum of the group sizes.
+                    n_types = ts
+                        .into_iter()
+                        .map(|g| g.expect("rec group").types().count())
+                        .sum();
+                }
+                wasmparser::Payload::FunctionSection(fs) => {
+                    for t in fs {
+                        fn_types.push(t.expect("functype idx"));
+                    }
+                }
+                wasmparser::Payload::ExportSection(es) => {
+                    for e in es {
+                        let e = e.expect("export");
+                        if e.name == "_start" {
+                            start_export = Some(e.index);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fn_types, n_types, start_export)
+    }
+
+    // (a) module-level source: no user functions, only prelude + _start.
+    let (fn_types, n_types, start_export) = scan("print(float('inf'))\n");
+    assert!(
+        (n_types as u32) > types::FT_FLOAT_PARSE,
+        "type section carries FT_FLOAT_PARSE={} but has only {} entries",
+        types::FT_FLOAT_PARSE,
+        n_types
+    );
+    let at = |abs: u32| fn_types[(abs - N_IMPORTS) as usize];
+    // The new driver sits at its constant, typed FT_FLOAT_PARSE (o) -> o.
+    assert_eq!(
+        at(fx::FN_FLOAT_PARSE),
+        types::FT_FLOAT_PARSE,
+        "function {} must be the float-parse driver",
+        fx::FN_FLOAT_PARSE
+    );
+    // The Dragon4 block still owns 89..=94 (FN_BN_*), the driver follows it.
+    assert_eq!(
+        at(fx::FN_BN_COPY),
+        types::FT_BN_COPY,
+        "FN_BN_COPY moved — the dense append order broke"
+    );
+    assert_eq!(
+        fn_types.len() as u32 + N_IMPORTS,
+        fx::FN_FIRST_USER + 1,
+        "prelude must end exactly at FN_FIRST_USER with _start after it"
+    );
+    assert_eq!(start_export, Some(fx::FN_FIRST_USER));
+
+    // (b) one user function: FN_FIRST_USER is that function's FT_PY_RO body
+    // and _start shifts with it.
+    let user_src = "def f(x):\n    return float(x)\nprint(f('1e3'))\n";
+    let (fn_types2, _, start_export2) = scan(user_src);
+    let at2 = |abs: u32| fn_types2[(abs - N_IMPORTS) as usize];
+    assert_eq!(at2(fx::FN_FIRST_USER), types::FT_PY_RO);
+    assert_eq!(
+        fn_types2.len() as u32 + N_IMPORTS,
+        fx::FN_FIRST_USER + 2,
+        "one user function: prelude + 1 body + _start"
+    );
+    assert_eq!(start_export2, Some(fx::FN_FIRST_USER + 1));
+}
 
 #[test]
 fn bughunt_wasmfix_pins() {

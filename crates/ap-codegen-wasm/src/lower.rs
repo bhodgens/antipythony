@@ -1683,9 +1683,14 @@ pub fn lower_module_ex(
     prelude::float_repr_bn(&mut funcs, &mut code);
     // bh-wasm D10/D2 (main/T5 wave-p): big-operand binop drivers
     // (FN_BIG_OBJ_ARITH = 95, FN_BIG_MOD_SMI = 96) — dense append after the
-    // bughunt tail block; FN_FIRST_USER moved 95 -> 97 (emitter_state). New
-    // FT appended at the tail: FT_O_L_O = 124.
+    // bughunt tail block. New FT appended at the tail: FT_O_L_O = 124.
     prelude::emit_big_obj_drivers(&mut funcs, &mut code, &mut tab);
+    // leaf i61 (issue #61): the `float` BUILTIN constructor driver
+    // (FN_FLOAT_PARSE = 97) — dense append AFTER the D10/D2 drivers; emit
+    // order IS index assignment, so it lands on the next free slot 97.
+    // FN_FIRST_USER moves 97 -> 98 (emitter_state). New FT appended at the
+    // tail: FT_FLOAT_PARSE = 125.
+    prelude::float_parse(&mut funcs, &mut code, &mut tab);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame
@@ -4867,6 +4872,19 @@ fn gen_emit_builtin(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitCt
             }
             f.instruction(&Instruction::Call(fx::FN_BOOL_OBJ));
         }
+        // leaf i61 (issue #61): float(x) inside a generator body — the same
+        // constructor driver as the plain path (it needs no frame temps).
+        "float" => {
+            if pos.is_empty() {
+                f.instruction(&Instruction::F64Const(0f64.into()));
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+            } else {
+                for a in &pos {
+                    gen_emit_expr(f, a, ctx, gen);
+                }
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_PARSE));
+            }
+        }
         "isinstance" => {
             for a in &pos {
                 gen_emit_expr(f, a, ctx, gen);
@@ -7833,6 +7851,7 @@ fn is_supported_builtin(n: &str) -> bool {
             | "sum"
             | "iter"
             | "tuple"
+            | "float"
     )
 }
 
@@ -7981,6 +8000,20 @@ fn emit_builtin_call(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitC
             emit_args(f, args, ctx);
             f.instruction(&Instruction::Call(fx::FN_LEN));
         }
+        // leaf i61 (issue #61): float(x) — the constructor driver. float() is
+        // 0.0; float(x) parses numbers/strings in FN_FLOAT_PARSE (CPython's
+        // grammar, ValueError/TypeError on the CPython messages).
+        "float" => match args.len() {
+            0 => {
+                f.instruction(&Instruction::F64Const(0f64.into()));
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+            }
+            1 => {
+                emit_args(f, args, ctx);
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_PARSE));
+            }
+            _ => unreachable!("scan vetted float() arity (0 or 1)"),
+        },
         // 03.03: isinstance/issubclass (S-03-31) — bool-object result.
         "isinstance" => {
             // FT (o, ty): the CLASS operand (2nd, top of stack after

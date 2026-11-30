@@ -155,6 +155,15 @@ pub const FN_BN_MUL10: u32 = 91; // (ptr i32) -> ()            cell *= 10
 pub const FN_BN_CMP: u32 = 92; // (a i32, b i32) -> i32    -1 / 0 / 1
 pub const FN_BN_SUB: u32 = 93; // (a i32, b i32) -> ()      a -= b (a >= b)
 pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
+/// leaf i61 (issue #61): the `float` BUILTIN CONSTRUCTOR driver, appended
+/// AFTER FN_BN_COPY — its emit call sits last in lower.rs's prelude chain
+/// (emit order IS index assignment), so 95 is the first free slot.
+/// FN_FIRST_USER moves 95 -> 96 in this same change; FT_FLOAT_PARSE=124
+/// appends at the types.rs tail. Signature (o) -> o: $float identity,
+/// int/bool coercion, or the CPython $str grammar (decimal with optional
+/// sign/exponent, inf/infinity/nan case-insensitive, surrounding ASCII
+/// whitespace), with ValueError/TypeError on the CPython messages.
+pub const FN_FLOAT_PARSE: u32 = 95;
 /// First wasm function index of the EMITTED user functions (Item::FnDef /
 /// Stmt::LocalDef), which follow the prelude densely. `_start` is
 /// computed at emit time as FN_FIRST_USER + n_user_fns.
@@ -169,6 +178,10 @@ pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
 /// FN_FIRST_USER 87 -> 88.
 /// leaf bughunt Dnew3: FN_FN_REPR(88) appended after float_repr —
 /// FN_FIRST_USER 88 -> 89.
+/// leaf i43 (issue #43): FN_BN_SET64(89)..FN_BN_COPY(94) appended after
+/// fn_repr — FN_FIRST_USER 89 -> 95.
+/// leaf i61 (issue #61): FN_FLOAT_PARSE(95) appended after the Dragon4 block
+/// — FN_FIRST_USER 95 -> 96.
 /// NOTE: main's FN_APPEND_F64(76)/FN_FLOAT_TO_STR(77)/FN_WIDEN_128(78)
 /// constants are PHANTOM — those three helpers are emitted inside emit()
 /// at indices ~35-37 (emit runs first), so their const values are wrong on
@@ -182,7 +195,11 @@ pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
 pub const FN_BIG_OBJ_ARITH: u32 = 95; // (op i32, a o, b o) -> o  exact big-operand int arith
 pub const FN_BIG_MOD_SMI: u32 = 96; // (a o, m i64) -> i64   Python % by a positive i64
 
-pub const FN_FIRST_USER: u32 = 97;
+/// leaf i61 (issue #61): the `float` builtin constructor driver, appended
+/// AFTER the D10/D2 block — dense append; FN_FIRST_USER moves 97 -> 98.
+pub const FN_FLOAT_PARSE: u32 = 97; // (o) -> o  float(...) constructor
+
+pub const FN_FIRST_USER: u32 = 98;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback
