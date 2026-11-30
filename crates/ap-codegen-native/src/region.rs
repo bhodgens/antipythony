@@ -114,6 +114,8 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
             | Inst::MatchExc(..)
+            | Inst::StageExc(..)
+            | Inst::ClearExc
             | Inst::Reraise
             | Inst::SuspendMarker
             | Inst::OsrPoll
@@ -256,6 +258,7 @@ fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static s
             Inst::PushExcInfo(_) | Inst::PopExcInfo(_) | Inst::MatchExc(..) | Inst::Reraise => {
                 "exception machinery"
             }
+            Inst::StageExc(_) | Inst::ClearExc => "exception state",
             Inst::SuspendMarker => "generator suspend",
             Inst::OsrPoll => "osr poll",
             Inst::IterNew(..) | Inst::IterNext(..) => "iterator protocol",

@@ -238,7 +238,8 @@ fn writes_of(inst: &crate::cfg::Inst) -> Option<TempId> {
         | Inst::BinOp(_, _, _, d)
         | Inst::Compare(_, _, _, d)
         | Inst::Call(_, _, d)
-        | Inst::MatchExc(_, _, d) => Some(*d),
+        | Inst::MatchExc(_, _, d)
+        | Inst::StageExc(d) => Some(*d),
         _ => None,
     }
 }
@@ -263,11 +264,13 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::MatchExc(_, _, d) => vec![*d],
+        Inst::StageExc(d) => vec![*d],
         Inst::Print(v) => vec![*v],
         Inst::IterNew(src, d) => vec![*src, *d],
         Inst::IterNext(it, d, st) => vec![*it, *d, *st],
         Inst::PushExcInfo(_)
         | Inst::PopExcInfo(_)
+        | Inst::ClearExc
         | Inst::Reraise
         | Inst::SuspendMarker
         | Inst::OsrPoll => vec![],

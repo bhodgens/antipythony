@@ -13,10 +13,13 @@
 //! ap-ir is owned by NOBODY in 02.05/02.06).
 //!
 //! pon patterns adopted here (per docs/pon-study-lowering.md):
-//! - RaiseTerm-emit-then-redirect: `raise` lowers to a dedicated
-//!   [`Terminator::Raise`] whose target block is fixed retroactively by
-//!   [`redirect_raise_targets`] to the innermost enclosing handler — raises
-//!   are ordinary edges, no unwinding anywhere.
+//! - RaiseTerm-emit-with-explicit-target: `raise` lowers to a dedicated
+//!   [`Terminator::Raise`] whose target block is the innermost enclosing
+//!   handler's dispatch at the point of lowering ([`Lowerer::raise_to_enclosing`])
+//!   — raises are ordinary edges, no unwinding anywhere. (The target comes
+//!   from the semantic region stack, NOT from the block's region tag: inside
+//!   a handler body the tag still names the region just entered, and
+//!   retargeting at it would loop back into the same handler.)
 //! - finally trampolines with value parking: every protected phase of a
 //!   `try/finally` gets departing-edge trampolines; `return` parks its
 //!   value in a shared return slot and jumps the trampoline chain.
@@ -94,6 +97,18 @@ pub enum Inst {
     PushExcInfo(ExceptionRegionId),
     /// Pop the exception-handling record (pon PopExcInfo analogue).
     PopExcInfo(ExceptionRegionId),
+    /// Stage the in-flight exception into `dst` at an exception-table
+    /// dispatch entry (issue #45). Both representations are normalized
+    /// here: a value raise (`h_raise` parked the instance in `ctx.ret`)
+    /// lands in the slot; a helper failure stays host-represented in
+    /// `ctx.pending_exc` and stages `None`. Written once per dispatch, read
+    /// by the handler binding and by every bare `raise` in the handler.
+    StageExc(TempId),
+    /// Clear the in-flight exception state on the normal exit edge of a
+    /// handler body (CPython's POP_EXCEPT): after a handler completes,
+    /// nothing is being handled any more, so a later bare `raise` must not
+    /// resurrect it.
+    ClearExc,
     /// Exception-handling probe: tests the in-flight exception against
     /// the matcher set of the region; binds it to `dst` on match.
     /// (pon MatchExc analogue.)
@@ -156,7 +171,8 @@ pub enum Terminator {
     /// return slot when trampolines are in play; see Return parking).
     Return(TempId),
     /// Raise: target is the innermost handler's dispatch block, or exit
-    /// if no handler encloses. Fixed by [`redirect_raise_targets`].
+    /// if no handler encloses. Set at emission time by
+    /// [`Lowerer::raise_to_enclosing`].
     Raise(TempId, Option<BlockId>),
     /// Generator yield: suspend with a value, resume at `resume`.
     Suspend(TempId, u32, BlockId),
@@ -284,8 +300,13 @@ struct Lowerer<'a> {
     cur: BlockId,
     /// Stack of open exception regions with their resume blocks.
     regions: Vec<(ExceptionRegionId, BlockId)>,
-    /// Raise terminators awaiting redirect (RaiseTerm-emit-then-redirect).
-    pending_raises: Vec<BlockId>,
+    /// Issue #45: the slot holding the exception a bare `raise` re-raises.
+    /// `Some` only while lowering a handler body (and the unwind-path
+    /// `finally` attached to it) — CPython's "exception currently being
+    /// handled". `None` means no handler is active in this frame, and a
+    /// bare `raise` is then `RuntimeError: No active exception to
+    /// reraise`.
+    inflight_slot: Option<TempId>,
     /// hp-forloop: open loop contexts (innermost last) — the break/continue
     /// jump targets. `cont` is the block the continue edge jumps to (the
     /// loop's step/head block); `brk` is the block the break edge jumps to
@@ -312,7 +333,7 @@ impl<'a> Lowerer<'a> {
             next_temp: 0,
             cur: BlockId(u32::MAX), // set by lower_body's entry block
             regions: Vec::new(),
-            pending_raises: Vec::new(),
+            inflight_slot: None,
             loops: Vec::new(),
         }
     }
@@ -366,9 +387,6 @@ impl<'a> Lowerer<'a> {
             self.push_inst(Inst::Const(ConstValue::None, none_t));
             self.set_term(Terminator::Return(none_t));
         }
-        // RaiseTerm-redirect: fix every pending raise to the innermost
-        // enclosing handler dispatch, or the function-exit reraise.
-        self.redirect_raise_targets();
         // Generator state machine (pon transform_generator analogue).
         if self
             .func
@@ -380,23 +398,6 @@ impl<'a> Lowerer<'a> {
             transform_generator(&mut self.func)?;
         }
         Ok(())
-    }
-
-    /// pon `redirect_raise_terms` analogue: every Raise with target None
-    /// is retargeted to the innermost open region's dispatch block; raises
-    /// outside any region fall out of the function (None → exit edge).
-    fn redirect_raise_targets(&mut self) {
-        let targets: Vec<Option<BlockId>> = self
-            .pending_raises
-            .iter()
-            .map(|b| self.func.blocks[b.0 as usize].region)
-            .map(|r| r.and_then(|rid| self.func.regions.get(rid.0 as usize).map(|ri| ri.dispatch)))
-            .collect();
-        for (b, target) in self.pending_raises.drain(..).zip(targets) {
-            if let Some(Terminator::Raise(_t, slot)) = &mut self.func.blocks[b.0 as usize].term {
-                *slot = target;
-            }
-        }
     }
 
     fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), CodegenError> {
@@ -604,17 +605,31 @@ impl<'a> Lowerer<'a> {
                 let t = match exc {
                     Some(e) => self.lower_expr(e)?,
                     None => {
-                        // bare raise = reraise in-flight (S-02-28)
-                        self.push_inst(Inst::Reraise);
-                        self.set_term(Terminator::Unreachable);
+                        // Bare `raise` (S-02-28): re-raise the exception the
+                        // enclosing handler is handling. Inside a handler
+                        // body (or a `finally` on the unwind path) the cfg
+                        // already staged that exception in `inflight_slot`;
+                        // OUTSIDE any handler CPython raises
+                        // RuntimeError("No active exception to reraise"),
+                        // which h_reraise produces (issue #45: this used to
+                        // park SystemError "Reraise with no in-flight
+                        // exception").
+                        match self.inflight_slot {
+                            Some(slot) => {
+                                self.raise_to_enclosing(slot);
+                            }
+                            None => {
+                                self.push_inst(Inst::Reraise);
+                                self.set_term(Terminator::Unreachable);
+                            }
+                        }
                         let b = self.func.new_block();
                         self.cur = b;
                         self.func.blocks[b.0 as usize].region = self.cur_region();
                         return Ok(());
                     }
                 };
-                self.set_term(Terminator::Raise(t, None));
-                self.pending_raises.push(self.cur);
+                self.raise_to_enclosing(t);
                 let b = self.func.new_block();
                 self.cur = b;
                 self.func.blocks[b.0 as usize].region = self.cur_region();
@@ -643,8 +658,7 @@ impl<'a> Lowerer<'a> {
                 self.push_inst(Inst::LoadGlobal("AssertionError".into(), exc_t));
                 let call_t = self.temp();
                 self.push_inst(Inst::Call(exc_t, vec![msg_t], call_t));
-                self.set_term(Terminator::Raise(call_t, None));
-                self.pending_raises.push(self.cur);
+                self.raise_to_enclosing(call_t);
                 self.cur = join_b;
                 self.func.blocks[join_b.0 as usize].region = self.cur_region();
             }
@@ -670,12 +684,26 @@ impl<'a> Lowerer<'a> {
     /// pon try_.rs analogue: PushExcInfo region, handler dispatch chain,
     /// PopExcInfo on every exit edge, finally trampolines with value
     /// parking.
+    ///
+    /// Issue #45 shape. The dispatch block is the ONE entry point for an
+    /// exception raised in the protected body, and it starts by staging the
+    /// in-flight exception ([`Inst::StageExc`]) so that
+    ///
+    /// * the handler binding (`as n`) and
+    /// * every bare `raise` in the handler body / unwind-path `finally`
+    ///
+    /// re-raise the SAME exception (CPython's PUSH_EXC_INFO record). A
+    /// `try`/`finally` with no handler has no matcher, so its dispatch IS
+    /// the unwind path: the finally body runs with the exception in flight
+    /// and the record then re-raises outward (CPython runs `finally` on the
+    /// exception path too — this used to leave the dispatch block
+    /// unterminated, i.e. fail-closed at the verifier).
     fn lower_try(&mut self, t: &ap_ir::item::TryStmt) -> Result<(), CodegenError> {
         if !t.orelse.is_empty() {
             return Err(CodegenError::Unsupported("Try else"));
         }
-        // Blocks: protected body, dispatch (matcher chain), handlers,
-        // exit; finally either inline (no-handler-exit) or as trampoline.
+        // Blocks: protected body, dispatch (matcher chain / unwind), exit;
+        // finally either inline (no-handler-exit) or as trampoline.
         let has_finally = !t.finalbody.is_empty();
 
         let dispatch = self.func.new_block();
@@ -707,55 +735,109 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Handler dispatch: MatchExc chain over the handlers in source
-        // order (S-02-30); unmatched → reraise outward.
+        // Dispatch: the exception entry point (raise edges and helper
+        // failures both land here). Stage the in-flight exception ONCE.
         self.cur = dispatch;
         self.func.blocks[dispatch.0 as usize].region = self.cur_region();
-        let mut next = None::<BlockId>;
-        for h in &t.handlers {
-            if h.ty.is_some() {
-                // Typed handlers need the isinstance path against the
-                // exception's class chain (host-owned) — fail-closed in
-                // the v0 slice, not silent wrong-code.
-                return Err(CodegenError::Unsupported("typed except handler"));
-            }
-            let h_b = self.func.new_block();
-            let unmatched = self.func.new_block();
-            let exc_t = self.temp();
-            let matched_t = self.temp();
-            let bind_slot = h.name.clone().map(|n| self.local(&n));
-            self.push_inst(Inst::MatchExc(region, bind_slot, exc_t));
-            self.push_inst(Inst::Const(ConstValue::Bool(true), matched_t));
-            self.set_term(Terminator::Branch(matched_t, h_b, unmatched));
-            next = Some(unmatched);
+        let exc_slot = self.temp();
+        self.push_inst(Inst::StageExc(exc_slot));
 
-            self.cur = h_b;
-            self.func.blocks[h_b.0 as usize].region = Some(region);
-            self.push_inst(Inst::PopExcInfo(region));
-            self.lower_stmts(&h.body)?;
+        if t.handlers.is_empty() {
+            // try/finally: the dispatch is the unwind path. With the
+            // exception in flight the finally body runs, then the record
+            // re-raises outward.
+            if has_finally {
+                let saved = self.inflight_slot;
+                self.inflight_slot = Some(exc_slot);
+                self.lower_stmts(&t.finalbody)?;
+                self.inflight_slot = saved;
+            }
             if self.func.blocks[self.cur.0 as usize].term.is_none() {
+                self.raise_to_enclosing(exc_slot);
+            }
+        } else {
+            // Handler dispatch: MatchExc chain over the handlers in source
+            // order (S-02-30); unmatched → reraise outward.
+            let mut unmatched = None::<BlockId>;
+            for h in &t.handlers {
+                if h.ty.is_some() {
+                    // Typed handlers need the isinstance path against the
+                    // exception's class chain (host-owned) — fail-closed in
+                    // the v0 slice, not silent wrong-code.
+                    return Err(CodegenError::Unsupported("typed except handler"));
+                }
+                let h_b = self.func.new_block();
+                let unmatched_b = self.func.new_block();
+                let matched_t = self.temp();
+                let bind_slot = h.name.clone().map(|n| self.local(&n));
+                self.push_inst(Inst::MatchExc(region, bind_slot, exc_slot));
+                self.push_inst(Inst::Const(ConstValue::Bool(true), matched_t));
+                self.set_term(Terminator::Branch(matched_t, h_b, unmatched_b));
+                unmatched = Some(unmatched_b);
+
+                self.cur = h_b;
+                self.func.blocks[h_b.0 as usize].region = Some(region);
+                self.push_inst(Inst::PopExcInfo(region));
+                let saved = self.inflight_slot;
+                self.inflight_slot = Some(exc_slot);
+                self.lower_stmts(&h.body)?;
+                if self.func.blocks[self.cur.0 as usize].term.is_none() {
+                    // Handler completed: the exception is no longer being
+                    // handled (POP_EXCEPT). CPython pops it BEFORE the
+                    // statement's own finally runs — a bare `raise` in
+                    // `try: ... except: pass finally: raise` is
+                    // RuntimeError, not a re-raise of the handled
+                    // exception (probe vs CPython 3.14.7).
+                    self.push_inst(Inst::ClearExc);
+                    self.inflight_slot = saved;
+                    if has_finally {
+                        self.lower_stmts(&t.finalbody)?;
+                    }
+                    if self.func.blocks[self.cur.0 as usize].term.is_none() {
+                        self.set_term(Terminator::Goto(exit_b));
+                    }
+                }
+                self.inflight_slot = saved;
+            }
+            if let Some(unmatched_b) = unmatched {
+                self.cur = unmatched_b;
+                self.func.blocks[unmatched_b.0 as usize].region = self.cur_region();
+                // Unmatched: no handler claims the record, so it rides the
+                // unwind to the enclosing region (which pops it). The
+                // finally runs first when present, with the exception in
+                // flight.
                 if has_finally {
+                    let saved = self.inflight_slot;
+                    self.inflight_slot = Some(exc_slot);
                     self.lower_stmts(&t.finalbody)?;
+                    self.inflight_slot = saved;
                 }
                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
-                    self.set_term(Terminator::Goto(exit_b));
+                    self.raise_to_enclosing(exc_slot);
                 }
             }
-        }
-        if let Some(unmatched_b) = next {
-            self.cur = unmatched_b;
-            self.func.blocks[unmatched_b.0 as usize].region = self.cur_region();
-            // Unmatched: pop nothing here (the record rides the unwind to
-            // the enclosing region, which pops it — the exit-side reraise
-            // path pops at the enclosing PopExcInfo); emit Reraise.
-            self.push_inst(Inst::Reraise);
-            self.set_term(Terminator::Unreachable);
         }
 
         // Exit block (region already popped on every entering edge).
         self.cur = exit_b;
         self.func.blocks[exit_b.0 as usize].region = self.cur_region();
         Ok(())
+    }
+
+    /// Emit `raise v` with an EXPLICIT target: the innermost region open at
+    /// THIS point in the lowering, i.e. the enclosing handler's dispatch
+    /// block, or the frame exit when none encloses.
+    ///
+    /// The target must come from the semantic region stack, not from the
+    /// block's `region` tag: inside a handler body the block is still tagged
+    /// with the (already entered) region, so the old block-tag redirect sent
+    /// a `raise` in a handler straight back to that handler's own dispatch —
+    /// a re-match loop. The block tag also drives the clif helper-failure
+    /// edge through `Terminator::Raise(_, Some(t))`, so helper failures in a
+    /// handler body land on the enclosing handler for the same reason.
+    fn raise_to_enclosing(&mut self, v: TempId) {
+        let target = self.regions.last().map(|(_, d)| *d);
+        self.set_term(Terminator::Raise(v, target));
     }
 
     fn cur_region(&self) -> Option<ExceptionRegionId> {
@@ -1054,6 +1136,41 @@ impl<'a> Lowerer<'a> {
 /// `region` to either PopExcInfo or route through the dispatch (raise
 /// edge). Fail-closed: a violation is a compile error, not wrong code.
 pub fn verify_pop_exc_coverage(func: &Func) -> Result<(), CodegenError> {
+    // Nesting map: a region's PARENT is the region tag of the block that
+    // pushes it (its PushExcInfo lives in the enclosing region's protected
+    // body). Needed because "leaves the region" cannot be decided from a
+    // block tag alone: a Goto from the enclosing body into a NESTED
+    // region's body is an intra-region edge — the record keeps riding and
+    // the nested region pops it on its own exit — while the flat rule below
+    // called every such edge a leak, so no nested try/except could ever
+    // lower (issue #45's nested-handler pin).
+    let mut parents: Vec<Option<ExceptionRegionId>> = vec![None; func.regions.len()];
+    for (rid, _) in func.regions.iter().enumerate() {
+        let region = ExceptionRegionId(rid as u32);
+        for b in &func.blocks {
+            if b.insts
+                .iter()
+                .any(|i| matches!(i, Inst::PushExcInfo(r) if *r == region))
+            {
+                parents[rid] = b.region;
+                break;
+            }
+        }
+    }
+    let nested_in = |mut r: ExceptionRegionId, ancestor: ExceptionRegionId| -> bool {
+        let mut guard = 0usize;
+        while let Some(p) = parents.get(r.0 as usize).copied().flatten() {
+            if p == ancestor {
+                return true;
+            }
+            r = p;
+            guard += 1;
+            if guard > func.regions.len() {
+                return false; // malformed nesting; fail the flat rule below
+            }
+        }
+        false
+    };
     for (rid, info) in func.regions.iter().enumerate() {
         let region = ExceptionRegionId(rid as u32);
         // Collect push sites.
@@ -1073,9 +1190,17 @@ pub fn verify_pop_exc_coverage(func: &Func) -> Result<(), CodegenError> {
             )));
         }
         // Every block INSIDE the region (region tag == rid, and not the
-        // dispatch block itself) must PopExcInfo before a Goto/Return
-        // exit, or its terminator must be a Raise (the record rides the
-        // unwind) — else the region leaks.
+        // dispatch block itself) must PopExcInfo before an edge that leaves
+        // the region, or its terminator must be a Raise (the record rides
+        // the unwind) — else the region leaks. Edges into a region NESTED
+        // inside this one are intra-region transfers, not exits.
+        let exits_region = |target: BlockId| -> bool {
+            match func.blocks[target.0 as usize].region {
+                Some(t) if t == region => false,
+                Some(t) if nested_in(t, region) => false,
+                _ => true,
+            }
+        };
         for (bi, b) in func.blocks.iter().enumerate() {
             if b.region != Some(region) || Some(BlockId(bi as u32)) == Some(info.dispatch) {
                 continue;
@@ -1085,9 +1210,11 @@ pub fn verify_pop_exc_coverage(func: &Func) -> Result<(), CodegenError> {
                 .iter()
                 .any(|i| matches!(i, Inst::PopExcInfo(r) if *r == region));
             let leak = match &b.term {
-                Some(Terminator::Goto(_))
-                | Some(Terminator::Return(_))
-                | Some(Terminator::Branch(..)) => !pops,
+                Some(Terminator::Goto(t)) => exits_region(*t) && !pops,
+                Some(Terminator::Return(_)) => !pops,
+                Some(Terminator::Branch(_, a, c)) => {
+                    (exits_region(*a) || exits_region(*c)) && !pops
+                }
                 _ => false,
             };
             if leak {

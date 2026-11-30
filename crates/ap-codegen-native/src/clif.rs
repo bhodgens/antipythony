@@ -650,6 +650,9 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_osr_fill" => &[0, 0, 0],
         "apjit_h_osr_load" => &[0, 0, 0],
         "apjit_h_match_exc" => &[0, 0, 0],
+        // issue #45: stage/clear the in-flight exception state.
+        "apjit_h_stage_exc" => &[0],
+        "apjit_h_clear_exc" => &[],
         // 0206-embed en-route fix: h_raise is ctx + 1 param (the exception
         // value temp) — it was grouped with h_suspend (ctx + 2) here, so
         // the DECLARED helper signature took 3 params while every Raise
@@ -685,6 +688,8 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_push_exc", h_push_exc as *const u8),
         ("apjit_h_pop_exc", h_pop_exc as *const u8),
         ("apjit_h_match_exc", h_match_exc as *const u8),
+        ("apjit_h_stage_exc", h_stage_exc as *const u8),
+        ("apjit_h_clear_exc", h_clear_exc as *const u8),
         ("apjit_h_reraise", h_reraise as *const u8),
         ("apjit_h_const_none", h_const_none as *const u8),
         ("apjit_h_const_bool", h_const_bool as *const u8),
@@ -1219,6 +1224,19 @@ fn emit_cfg_with_osr<M: Module>(
                     let f = helpers["apjit_h_pop_exc"];
                     let a1 = iconst!(fb, region.0 as i64);
                     fb.ins().call(f, &[ctx_ptr, a1]);
+                }
+                Inst::StageExc(dst) => {
+                    // Issue #45: normalize the in-flight exception into the
+                    // dispatch's staged slot before the handler binding and
+                    // any bare `raise` read it.
+                    let f = helpers["apjit_h_stage_exc"];
+                    let a1 = iconst!(fb, temp_slot(*dst));
+                    let r = fb.ins().call(f, &[ctx_ptr, a1]);
+                    check_status(fb, r, raise_target);
+                }
+                Inst::ClearExc => {
+                    let f = helpers["apjit_h_clear_exc"];
+                    fb.ins().call(f, &[ctx_ptr]);
                 }
                 Inst::MatchExc(region, bind, dst) => {
                     let f = helpers["apjit_h_match_exc"];

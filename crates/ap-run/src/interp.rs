@@ -1604,7 +1604,9 @@ fn exec_stmt(
                     match &*inflight {
                         Some(prev) => (**prev).clone(),
                         None => {
-                            return Err(raise("RuntimeError", "No active exception to re-raise"));
+                            // CPython 3.14.7 text (no hyphen) — matches the
+                            // JIT helper and the wasm backend.
+                            return Err(raise("RuntimeError", "No active exception to reraise"));
                         }
                     }
                 }

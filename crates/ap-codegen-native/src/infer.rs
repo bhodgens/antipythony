@@ -222,6 +222,7 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::MatchExc(_, _, d) => vec![*d],
+        Inst::StageExc(d) => vec![*d],
         Inst::Print(v) => vec![*v],
         // hp-forloop: iterator handles are boxed protocol values — the
         // iterable/handle temps ride the temps universe (slot space) but
@@ -230,6 +231,7 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
         Inst::IterNext(it, d, st) => vec![*it, *d, *st],
         Inst::PushExcInfo(_)
         | Inst::PopExcInfo(_)
+        | Inst::ClearExc
         | Inst::Reraise
         | Inst::SuspendMarker
         | Inst::OsrPoll => vec![],
