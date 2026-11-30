@@ -35,8 +35,7 @@ fn check(name: &str, src: &str) {
     };
     let (ref_out, ref_err, ref_rc) = run_reference(py, src);
     for tier in ["0", "bytecode"] {
-        let (out, err, rc) =
-            common::run_aprun_eval_with_env(src, &[("APX_TIER", tier)]);
+        let (out, err, rc) = common::run_aprun_eval_with_env(src, &[("APX_TIER", tier)]);
         assert_eq!(
             (ref_rc, &ref_out, &ref_err),
             (rc, &out, &err),
