@@ -245,6 +245,101 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "True\nTrue\n",
         0,
     ),
+    // ---- issue #44: break/continue out of a try/finally run the finalbody
+    // exactly once (ctx.fin_bodies inlined at the loop-jump site, narrowed
+    // by try_table region depth). CPython 3.14.7 rows, verified on
+    // /opt/homebrew/bin/python3.14.
+    // The issue's own repro: the break leaves the try, so `fin 0` prints
+    // BEFORE the loop exit (`after`).
+    (
+        "i44_break_finally",
+        "for i in range(3):\n    try:\n        break\n    finally:\n        print('fin', i)\nprint('after')\n",
+        "fin 0\nafter\n",
+        0,
+    ),
+    // continue: every iteration that continues runs the finalbody once; the
+    // body prints are interleaved exactly as CPython orders them.
+    (
+        "i44_continue_finally",
+        "for i in range(5):\n    try:\n        if i % 2 == 0:\n            continue\n        print('body', i)\n    finally:\n        print('fin', i)\nprint('after')\n",
+        "fin 0\nbody 1\nfin 1\nfin 2\nbody 3\nfin 3\nfin 4\nafter\n",
+        0,
+    ),
+    // nested try/finally, both INSIDE the loop: innermost first, then the
+    // enclosing one, then the loop exit — once each.
+    (
+        "i44_break_nested_finally",
+        "for i in range(2):\n    try:\n        try:\n            break\n        finally:\n            print('inner-fin', i)\n    finally:\n        print('outer-fin', i)\nprint('after')\n",
+        "inner-fin 0\nouter-fin 0\nafter\n",
+        0,
+    ),
+    // break with a PENDING exception (raised and caught just before the
+    // break): the handler's break still runs the finalbody once, with the
+    // caught exception still published.
+    (
+        "i44_break_pending_exception",
+        "for i in range(3):\n    try:\n        try:\n            raise ValueError('x')\n        except ValueError:\n            print('caught', i)\n            break\n    finally:\n        print('fin', i)\nprint('after')\n",
+        "caught 0\nfin 0\nafter\n",
+        0,
+    ),
+    // the try ENCLOSES the loop: the break must NOT run the finalbody at the
+    // jump (the break stays inside the region) — the region's normal-path
+    // copy runs it once, AFTER the loop.
+    (
+        "i44_break_outer_try_finally",
+        "try:\n    for i in range(3):\n        break\nfinally:\n    print('outer-fin')\nprint('after')\n",
+        "outer-fin\nafter\n",
+        0,
+    ),
+    // mixed depths: inner try inside the loop (runs at the break), outer try
+    // around the loop (runs at region completion). Exactly one copy each.
+    (
+        "i44_break_mixed_nesting",
+        "try:\n    for i in range(2):\n        try:\n            break\n        finally:\n            print('inner', i)\nfinally:\n    print('outer')\nprint('after')\n",
+        "inner 0\nouter\nafter\n",
+        0,
+    ),
+    // `while` + continue out of a try/finally (the While continue target is
+    // the body-block end, a different depth than the For loop head).
+    (
+        "i44_continue_while_finally",
+        "i = 0\nwhile i < 4:\n    i = i + 1\n    try:\n        if i % 2 == 0:\n            continue\n        print('body', i)\n    finally:\n        print('fin', i)\nprint('after')\n",
+        "body 1\nfin 1\nfin 2\nbody 3\nfin 3\nfin 4\nafter\n",
+        0,
+    ),
+    // break INSIDE the finally body: runs once (the normal-path copy) and
+    // then leaves the loop — must not re-enter the (already running) finally.
+    (
+        "i44_break_in_finally_body",
+        "for i in range(3):\n    try:\n        print('body', i)\n    finally:\n        print('fin', i)\n        if i == 1:\n            break\nprint('after')\n",
+        "body 0\nfin 0\nbody 1\nfin 1\nafter\n",
+        0,
+    ),
+    // non-regression: nested return still runs inner then outer once.
+    (
+        "i44_return_nested_once",
+        "def f():\n    try:\n        try:\n            return 7\n        finally:\n            print('inner')\n    finally:\n        print('outer')\nprint(f())\n",
+        "inner\nouter\n7\n",
+        0,
+    ),
+    // break exits only the INNER (for) loop from inside a try/finally; the
+    // enclosing while resumes. (A nested `for`+`break` shape is NOT pinned:
+    // it hangs on a PRE-EXISTING nested-For defect unrelated to #44 — see
+    // the issue close comment.)
+    (
+        "i44_break_for_in_while_finally",
+        "i = 0\nwhile i < 2:\n    for j in range(2):\n        try:\n            break\n        finally:\n            print('fin', i, j)\n    print('outer-body', i)\n    i = i + 1\nprint('after')\n",
+        "fin 0 0\nouter-body 0\nfin 1 0\nouter-body 1\nafter\n",
+        0,
+    ),
+    // continue with NO try inside the loop, only around it: nothing inlines,
+    // the region's own copy runs once after the loop.
+    (
+        "i44_continue_outer_try",
+        "try:\n    for i in range(3):\n        if i == 1:\n            continue\n        print('body', i)\nfinally:\n    print('outer')\nprint('after')\n",
+        "body 0\nbody 2\nouter\nafter\n",
+        0,
+    ),
 ];
 
 /// Replace every `0x<hex>` run with the literal `0xADDR` — the masking

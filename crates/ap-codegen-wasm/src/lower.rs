@@ -2684,10 +2684,14 @@ struct EmitCtx<'a> {
     /// Passive-segment (offset, len) of the bare-`raise` fallback message
     /// "No active exception to reraise" (interned once per module, D5).
     reraise_msg: (u32, u32),
-    /// try/finally bodies pending inline before a `return` (D11, mirrors
-    /// the c633a0b bytecode-mode inlining discipline: innermost LAST, a
-    /// return emits rev() = innermost first).
-    fin_bodies: Vec<Vec<ap_ir::item::Stmt>>,
+    /// try/finally bodies pending inline before a NON-LOCAL exit (`return`,
+    /// `break`, `continue`; D11, mirrors the c633a0b bytecode-mode inlining
+    /// discipline: innermost LAST, emitted rev() = innermost first). The u32
+    /// is the try_table region label's absolute depth: a `return` runs every
+    /// pending body (the function is leaving), while a loop jump runs only
+    /// the bodies whose region label sits DEEPER than its jump target — the
+    /// ones the Br actually leaves.
+    fin_bodies: Vec<(u32, Vec<ap_ir::item::Stmt>)>,
 }
 
 /// Shared temp locals (valid in `_start` AND user-function frames; user
@@ -5627,7 +5631,7 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             // fin stack is DISABLED while emitting them (a return inside a
             // finally overrides the pending ones — CPython semantics).
             let saved_fin = std::mem::take(&mut ctx.fin_bodies);
-            for fin in saved_fin.iter().rev() {
+            for (_, fin) in saved_fin.iter().rev() {
                 for s in fin {
                     emit_stmt(f, s, ctx);
                 }
@@ -5640,7 +5644,7 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
         }
         Stmt::Return(None) => {
             let saved_fin = std::mem::take(&mut ctx.fin_bodies);
-            for fin in saved_fin.iter().rev() {
+            for (_, fin) in saved_fin.iter().rev() {
                 for s in fin {
                     emit_stmt(f, s, ctx);
                 }
@@ -5728,10 +5732,12 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
         }
         Stmt::Break => {
             let target = ctx.br_break.expect("scan tracked loop nesting");
+            emit_fin_bodies_for_jump(f, ctx, target);
             f.instruction(&Instruction::Br(ctx.depth - target));
         }
         Stmt::Continue => {
             let target = ctx.br_continue.expect("scan tracked loop nesting");
+            emit_fin_bodies_for_jump(f, ctx, target);
             f.instruction(&Instruction::Br(ctx.depth - target));
         }
         // leaf 03.04c: For over an iterable (S-02-17): iter() once, then
@@ -6490,9 +6496,11 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
             std::borrow::Cow::Owned(catches.to_vec()),
         ));
         ctx.depth += 1;
-        // finalbody open for Return inlining (innermost LAST on the stack;
-        // a return emits rev() = innermost first)
-        ctx.fin_bodies.push(ts.finalbody.clone());
+        // finalbody open for Return/Break/Continue inlining (innermost LAST
+        // on the stack; a non-local exit emits rev() = innermost first). The
+        // recorded depth is this try_table's label, so a loop jump runs only
+        // the regions it actually leaves (issue #44).
+        ctx.fin_bodies.push((ctx.depth, ts.finalbody.clone()));
         if ts.handlers.is_empty() {
             for s in &ts.body {
                 emit_stmt(f, s, ctx);
@@ -6556,6 +6564,39 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
     for s in &ts.finalbody {
         emit_stmt(f, s, ctx);
     }
+}
+
+/// Inline the pending try/finally bodies a `break`/`continue` jumps OUT of
+/// (issue #44). A loop jump leaves exactly the try_table regions whose label
+/// sits DEEPER than the jump target label: those still-pending finalbodies
+/// run at the jump site, innermost first, before the Br — the same discipline
+/// `return` uses (ctx.fin_bodies), narrowed by region depth so a try that
+/// ENCLOSES the loop is not run early (its own region completion still runs
+/// the normal-path copy exactly once).
+///
+/// `ctx.fin_bodies` is strictly increasing in region depth along the stack
+/// (each push happens under one more label), so the bodies to run are a
+/// SUFFIX: `split` is the first entry whose region label is DEEPER than the
+/// jump target — `[..split]` stays pending (still encloses the target) and
+/// `[split..]` runs in reverse, innermost first. While an inlined copy is
+/// emitted only the prefix is live, so a `break`/`continue` INSIDE that
+/// finally still runs the enclosing pending bodies (CPython does — the
+/// nested jump exits the outer try too) and never re-enters its own.
+/// The stack is restored afterwards: statements after the (unreachable) Br
+/// are still lowered in the same region and must see it intact.
+fn emit_fin_bodies_for_jump(f: &mut Function, ctx: &mut EmitCtx, target: u32) {
+    let saved_fin = std::mem::take(&mut ctx.fin_bodies);
+    let split = saved_fin
+        .iter()
+        .position(|(d, _)| *d > target)
+        .unwrap_or(saved_fin.len());
+    ctx.fin_bodies = saved_fin[..split].to_vec();
+    for (_, fin) in saved_fin[split..].iter().rev() {
+        for s in fin {
+            emit_stmt(f, s, ctx);
+        }
+    }
+    ctx.fin_bodies = saved_fin;
 }
 
 /// try/except/else without finally.
