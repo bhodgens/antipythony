@@ -6594,6 +6594,29 @@ fn call_value_inner_impl(
                                 };
                                 return Ok(builtins::interned_type(interp, tname));
                             }
+                            // T5 openfd (gh #57): io.open(fd) streams answer
+                            // their REAL io class (type(open(0)) is
+                            // _io.TextIOWrapper); the <fdopen> marker gates
+                            // the arm so pre-existing Opaque("TextIOWrapper")
+                            // markers (sys.stdin etc.) keep their shape.
+                            if so.kind == ap_obj::ObjKind::Opaque
+                                && matches!(
+                                    so.name.as_str(),
+                                    "TextIOWrapper"
+                                        | "BufferedReader"
+                                        | "BufferedWriter"
+                                        | "BufferedRWPair"
+                                        | "BufferedRandom"
+                                        | "FileIO"
+                                )
+                                && so.attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_str("<fdopen>")
+                                    .is_some()
+                            {
+                                return Ok(builtins::interned_type(interp, &so.name));
+                            }
                         }
                     }
                     // Class-statement keyword marker (lowering): the class-creation
@@ -9204,6 +9227,29 @@ fn call_value_inner_impl(
                                         && so.name.starts_with("<methodcaller:")
                                     {
                                         return Ok(builtins::interned_type(interp, "methodcaller"));
+                                    }
+                                    // T5 openfd (gh #57): io.open(fd) streams
+                                    // report their REAL io class (type(open(0))
+                                    // is _io.TextIOWrapper); <fdopen> gates the
+                                    // arm so pre-existing Opaque("TextIOWrapper")
+                                    // markers keep their shape.
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "TextIOWrapper"
+                                                | "BufferedReader"
+                                                | "BufferedWriter"
+                                                | "BufferedRWPair"
+                                                | "BufferedRandom"
+                                                | "FileIO"
+                                        )
+                                        && so.attrs
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .get_str("<fdopen>")
+                                            .is_some()
+                                    {
+                                        return Ok(builtins::interned_type(interp, &so.name));
                                     }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && so.name.starts_with("<itemgetter:")
@@ -16128,6 +16174,30 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") =>
             {
                 "itemgetter"
+            }
+            // T5 openfd (gh #57): io.open(fd) streams report their REAL io
+            // class via __class__/type() (CPython type(open(0)) is
+            // _io.TextIOWrapper) — the <fdopen> marker gates the arm so the
+            // pre-existing sys.stdin Opaque("TextIOWrapper") keeps its
+            // historical shape.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(
+                        o.name.as_str(),
+                        "TextIOWrapper"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                            | "FileIO"
+                    )
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("<fdopen>")
+                        .is_some() =>
+            {
+                o.name.as_str()
             }
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<methodcaller:") =>

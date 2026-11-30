@@ -2112,6 +2112,20 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // T5 openfd: io.open(fd) streams report their real io
+                    // class (TextIOWrapper/BufferedReader/BufferedWriter/
+                    // FileIO) — CPython type(open(0)).__name__ is
+                    // "_io.TextIOWrapper" → __name__ "TextIOWrapper".
+                    "TextIOWrapper" | "BufferedReader" | "BufferedWriter"
+                    | "BufferedRWPair" | "BufferedRandom" | "FileIO"
+                    if o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("<fdopen>")
+                        .is_some() =>
+                    {
+                        o.name.clone()
+                    }
                     // Issue #5: hash objects are _hashlib.HASH instances —
                     // __name__ is the bare "HASH" (the qualified form is only
                     // the repr: <class '_hashlib.HASH'>).
