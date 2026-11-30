@@ -200,3 +200,91 @@ are S2/S4 thread-state/frame surface.**
 - Verdict class: **BLOCKED — reach requires S2-core landed + S3 numpy tier
   priced + 3 pure-Python wedge fixes, of which the typing hang is the
   cheapest and most broadly valuable (fix T4-blocking first).**
+
+
+---
+
+# PRICING RE-REFRESH 2026-11-29 #2 — record-derived (leaf `fix-t5-refresh2`; NO fresh binary, NO cargo)
+
+Second refresh, same day as the first. Method: pure record re-derivation — the
+R8 capture (`torch_r8_capture.json`), the 2026-11-29 delta JSON, and the nine
+session records below. No binary was built or nm'd (the heavy cargo lane is
+held by a sibling leaf); any count that needs a fresh-binary measurement is
+marked **NEEDS-FRESH-BUILD**.
+
+## Denominator re-derivation (161-symbol delta → export-complete)
+
+Demand (unchanged): libtorch_python.dylib 2.13.0 cp314 arm64 = **320 public
+`Py*` + 25 private/_-prefixed = 345 C-API names**. At the first refresh
+(main e95174e): covered 159, delta 161, fully bucketed.
+
+Bands landed SINCE that refresh, with the record evidence that closes them:
+
+| band (since refresh) | members | record | delta effect |
+|---|---|---|---|
+| R4 S1-wrapper 81 + S1-token remainder | 81+ | NEXT-T5-R4 (5f730543; nm-verified W1–W4) | 85 wrappers + token heads |
+| R8 down-payment `_Type` cells | 13 | NEXT-T5-R8 capture (468da994) | token head `_PyMemoryView_Type` etc. |
+| R14/SINIT TypeLayoutCells | 15 of ~28 (layout, not new syms) | NEXT-T5-SINIT + lldb-evidence-r14 | static-init SEGV cleared |
+| R5-era manageddict/unstable | 7 + `_PyObject_SetManagedDict` bonus | NEXT-T5-R6 (1bc8033d, byte-exact differential) | 143 → 136 (torch_r10 json) |
+| R6-era threadstate/tss/interp | 17 + Swap + GetCurrent bonus | NEXT-T5-R7 (f0766529; byte-exact `t5thread`) | 161 → 143 (torch_r9 json) |
+| R8b startup-attach | (face, no new syms) | NEXT-T5-R8B (9bb3989d) | #51 GOT/SEGV wall cleared |
+| frameval + EFH eval-frame hooks | 5 + 6 | NEXT-T5-FRAMEVAL + NEXT-T5-EFH | 136 → 130 claimed (torch_r10/r11) |
+| SMALL2 nm-dialect correction | re-count | NEXT-T5-SMALL2 (f8a42daa) | **129 of the "remaining 130" were ALREADY exported** (T-only nm undercount); true remaining = 1 |
+| P2 `_Py_Dealloc` phase-2 | 1 | NEXT-T5-P2 (bc0c0403) | 344 → **345/345** |
+| PYINIT PyInit + final 13 `_Type` cells | 13 cells (layout) | NEXT-T5-PYINIT (a64e995f) | #42 PyInit wall cleared |
+| MINT foreign-static class-mint | (face) | NEXT-T5-MINT (9c1401eb) | THPDtype_init wall cleared |
+| R10 `_datetime` band + 2 convention fixes | (stdlib face) | NEXT-T5-R10 (9f1a8630) | #54 stops cleared |
+| PYFUNC layout blocks (PyCFunctionObject/PyASCIIObject/PyModuleObject) | (faces) | NEXT-T5-PYFUNC (52a62d8b) | #56 stop cleared |
+| REPRDEF foreign-type/heap-type/tp_new faces | (faces) | NEXT-T5-REPRDEF (85754c63) | +568 SIGBUS family cleared |
+
+**Record-derived denominator: 345/345 demand names export — the delta 161 is
+fully covered on the export set.** Evidence chain: SMALL2's correction (exported
+344, sole gap `_Py_Dealloc`) + P2's export + the R13 capture's first-hand
+statement "dlopen of torch/_C SUCCEEDS (all 345 demand names bind incl.
+_Py_Dealloc)". The chain then ran through every C-level init wall (static
+inits, PyInit, THP*_init, pybind internals incl. PyType_Type tp_new,
+initialize_generic, initONNXBindings) and now exits at a PYTHON-level stop
+(#57). The band faces (R8b/R10/PYFUNC/REPRDEF) added no new torch-demand
+symbols — they fixed the semantic depth of already-exported ones.
+
+**NEEDS-FRESH-BUILD**: any nm re-verification of these counts against current
+main. Additionally — **CRITICAL**: the fixwave-merge landing (74ad3955, via
+the parked-WIP commits 755863d0/68bed27a) DELETED the entire T5 export surface
+from main's tree (~9.5k lines: exports_{t5r4,t5small,typelayout,pyfunc,alias,
+buffer,capsule,weakdict,dlopen}.rs, apx_shim.c, unicode_classify.rs, and all
+20 tests/t5-probe capture JSONs). Until the parked state is restored, a fresh
+binary of main HEAD would re-measure at ~159/320 covered. **Restoring the
+parked T5 surface to main is the top successor-queue item**; no numbers in
+this section are invalidated (they describe the bands as landed, which the
+parked commits preserve verbatim).
+
+## R-table status (done-or-remaining)
+
+| # | leaf (first-refresh pricing) | priced | status | what's left |
+|---|---|---|---|---|
+| R1 | stdlib sweep (`timeit` + chain gaps) | 2–4 h | **DONE** | none observed; further gaps surface only as the chain advances |
+| R2 | native `_ctypes`/dlopen | 6–12 h | **DONE** | ctypes call-time depth beyond torch's CDLL paths untested |
+| R3 | alias/re-export band 38 | 2–4 h | **DONE** | none |
+| R4 | S1-wrapper 85 + S1-token 47 | 24–31 h | **DONE** (R4 leaf + token-cell conversion across R8/SINIT/PYINIT) | 13 of ~28 `_Type` cells got layout backing via SINIT+PYINIT; any ctor that layout-derefs a still-thin cell faults the same way — fix pattern is one-file per cell (filed in NEXT-T5-SINIT) |
+| R5 | S1-era manageddict/unstable 7 | 4–6 h | **DONE** (via NEXT-T5-R6 leaf) | none |
+| R6 | threadstate/tss/interp 17 | 8–12 h | **DONE** (via NEXT-T5-R7, +2 bonus; R8b startup-attach face) | recorded divergences only (Get-while-detached, Acquire-on-attached, Next(NULL)) — all outside torch's import dialect |
+| R7 | frame-eval introspection 5 | 6–10 h | **DONE** (frameval 5 + EFH 6) | profile-hook CALL semantics beyond presence unproven |
+| R8 | byte-capture dlopen abort + numpy re-price | 2–4 h | **PARTIAL** | byte-capture superseded (chain runs rc=0); **numpy S3 demand re-price NOT done** — rides the successor queue |
+
+## Re-priced remaining bands + successor queue (dependency order)
+
+| # | item | class | est. | depends on |
+|---|---|---|---|---|
+| S1 | **Restore the parked T5 export surface to main** (755863d0/68bed27a carry it verbatim; fixwave merge 74ad3955 dropped it from the tree) | bookkeeping/revert-shaped | 1–2 h + fresh-binary re-verify (**NEEDS-FRESH-BUILD**) | nothing |
+| S2 | **#57 `open()`-int-fd** (current chain stop; sibling leaf in flight on `fix-t5-openfd`) | builtin surface | 2–4 h | S1 (needs the exports on main to build/test) |
+| S3 | **#58 heap-type machinery** — `PyType_Ready` is a no-op on the tp_new-allocated static_property type; real tp_dict/MRO/getset dispatch (S2-class structural, filed) | S2 structural | 8–16 h | S2 (chain reaches the heap-type consumers only after import completes) |
+| S4 | **pybind call-time (self,args,kwargs) ABI proof** — method-table install is proven; an actual CALL through a registered PyMethodDef into a pybind dispatcher is unproven | S1-class but unproven | 6–12 h | S2 (needs a running chain that gets far enough to call) |
+| S5 | **S2-buffer protocol depth** — the 7 named members export, but real exporter/consumer paths (torch tensor export is buffer-native) are exercised only at run-stage, not import | S2 structural | 12–20 h | S3/S4 |
+| S6 | **numpy S3 demand re-price** (R8's unfinished half) — comfyui hard-requires numpy; 874-symbol package per survey §1 | pricing leaf | 2–4 h | S1 (fresh binary) |
+| S7 | torch run-stage walls (first real tensor op: allocator bridges, THP variable round-trip, autograd edges) | discovery | unpriced until reached | S3–S6 |
+
+Verdict class: **the C-level wall campaign is COMPLETE** — torch `import`
+finishes (rc=0 3/3, NEXT-T5-REPRDEF); the stop is Python-level (#57), with
+#58 (heap-type) and the pybind call ABI as the two known structural bands
+behind it, and numpy as the priced-on-top tier. T5 remains BLOCKED for
+*reach* (comfyui run-stage) but is no longer blocked at any C-init wall.
