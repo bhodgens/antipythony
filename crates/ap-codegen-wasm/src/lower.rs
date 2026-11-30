@@ -1558,6 +1558,14 @@ pub fn lower_module_ex(
     // emitter sets the same value later; rt_init's bytes are emitted first).
     BIGINT_GLOBAL_BASE.with(|b| b.set(G_MOD_BASE + scan.module_names.len() as u32 + 8));
 
+    // leaf bughunt Dnew3: the function-object IDENTITY counter sits at the
+    // globals TAIL (after the big-literal slots) so no existing global index
+    // moves. Computed here (before any body is emitted) because the four
+    // $function constructors read it with GlobalGet.
+    FN_IDENT_GLOBAL.with(|g| {
+        g.set(G_MOD_BASE + scan.module_names.len() as u32 + 8 + scan.bigints.len() as u32)
+    });
+
     // ---- function section: rt_init(2), prelude, user fns, _start ----
     let mut funcs = FunctionSection::new();
     funcs.function(FT_VOID); // 2 rt_init
@@ -1635,6 +1643,11 @@ pub fn lower_module_ex(
     // lands on the next free slot 87); FN_FIRST_USER moved 87 -> 88
     // (emitter_state). New FT appended at the tail: FT_F_STR = 116.
     prelude::float_repr(&mut funcs, &mut code, &mut tab);
+    // leaf bughunt Dnew3: function repr driver (FN_FN_REPR = 88) — dense
+    // append AFTER float_repr (emit order IS index assignment, so it lands on
+    // the next free slot 88); FN_FIRST_USER moved 88 -> 89 (emitter_state).
+    // New FT appended at the tail: FT_FN_REPR = 117.
+    prelude::fn_repr(&mut funcs, &mut code, &mut tab);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame
@@ -1855,6 +1868,17 @@ pub fn lower_module_ex(
             ))]),
         );
     }
+    // leaf bughunt Dnew3: the function-object IDENTITY counter (i64, starts
+    // at 1). APPENDED at the globals tail (after the big-literal slots) so
+    // NO existing global index moves; FN_IDENT_GLOBAL (set above) names it.
+    globals.global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::extended([Instruction::I64Const(1)]),
+    );
 
     // NOTE: the data-segment blob is snapshotted AFTER _start emission —
     // the EH-wrap prologue pushes the source filename + "<module>" into the
@@ -2244,6 +2268,27 @@ fn bigint_lookup(scan: &Scan, digits: &str) -> u32 {
 // GlobalSection is emitted, read during function-body emission).
 thread_local! {
     static BIGINT_GLOBAL_BASE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// leaf bughunt Dnew3: global index of the function-identity counter
+    /// (set per module at emit; the four $function constructors read it).
+    static FN_IDENT_GLOBAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Global index of the function-object IDENTITY counter (Dnew3).
+fn fn_ident_global() -> u32 {
+    FN_IDENT_GLOBAL.with(|g| g.get())
+}
+
+/// Push the per-object identity for a `$function` under construction and
+/// bump the counter (leaf bughunt Dnew3). Leaves the CURRENT value on the
+/// stack as the F_FN_IDENT (last) field operand; the counter global then
+/// advances by one, so two live function objects never share an identity.
+fn push_fn_ident(f: &mut Function) {
+    let g = fn_ident_global();
+    f.instruction(&Instruction::GlobalGet(g));
+    f.instruction(&Instruction::GlobalGet(g));
+    f.instruction(&Instruction::I64Const(1));
+    f.instruction(&Instruction::I64Add);
+    f.instruction(&Instruction::GlobalSet(g));
 }
 
 /// Emit rt_init materialization for every big literal: digits at their
@@ -4881,6 +4926,7 @@ fn gen_emit_generator_new(
     f.instruction(&Instruction::RefNull(hc(T_DICT)));
     // owner: a generator function is never a method binding on this slice.
     f.instruction(&Instruction::RefNull(hc(T_TYPE)));
+    push_fn_ident(f); // Dnew3: identity (repr address)
     f.instruction(&Instruction::StructNew(T_FUNCTION));
     // $generator struct: [type(under fn), fn, state=0, locals(objarr), null,
     // null] — type was pushed before the $function build.
@@ -5320,6 +5366,7 @@ fn emit_generator_call(f: &mut Function, slot: usize, args: &[Arg], ctx: &mut Em
     f.instruction(&Instruction::RefNull(hc(T_CELL_ARR))); // cells
     f.instruction(&Instruction::RefNull(hc(T_DICT))); // globals
     f.instruction(&Instruction::RefNull(hc(T_TYPE))); // owner (not a method here)
+    push_fn_ident(f); // Dnew3: identity (repr address)
     f.instruction(&Instruction::StructNew(T_FUNCTION));
     f.instruction(&Instruction::LocalSet(TEMP_LOCAL_FN)); // stash the fn ($function-typed local)
                                                           // 3. $generator struct: [null-type, fn, state=0, locals, null, null]
@@ -5412,6 +5459,7 @@ fn emit_function_object(f: &mut Function, slot: usize, ctx: &mut EmitCtx) {
             f.instruction(&Instruction::RefNull(hc(T_TYPE)));
         }
     }
+    push_fn_ident(f); // Dnew3: identity (repr address)
     f.instruction(&Instruction::StructNew(T_FUNCTION));
 }
 
@@ -7601,6 +7649,7 @@ fn emit_lambda_object(f: &mut Function, slot: usize, ctx: &mut EmitCtx) {
     )));
     // owner: a generator function is never a method binding on this slice.
     f.instruction(&Instruction::RefNull(hc(T_TYPE)));
+    push_fn_ident(f); // Dnew3: identity (repr address)
     f.instruction(&Instruction::StructNew(T_FUNCTION));
 }
 

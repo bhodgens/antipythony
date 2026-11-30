@@ -1,3 +1,6 @@
-<function f>
-<function m>
-<function <lambda>>
+<function f at 0xADDR>
+<function A.m at 0xADDR>
+<function <lambda> at 0xADDR>
+[<function f at 0xADDR>, <function A.m at 0xADDR>]
+True
+True

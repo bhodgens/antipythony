@@ -2818,6 +2818,186 @@ pub fn float_repr(
     );
 }
 
+// ===========================================================================
+// leaf bughunt Dnew3: function repr — FN_FN_REPR = 88, FT_FN_REPR = 117.
+// ===========================================================================
+/// fn_repr (FT_FN_REPR): (o) -> $str — CPython's `repr(function)` /
+/// `str(function)` shape: `<function QUALNAME at 0xHEX>`.
+///
+/// QUALNAME is derived from the FUNCTION OBJECT only: `owner` (F_FN_OWNER,
+/// the defining class set by the class body) + "." + the code object's name,
+/// else the bare code name. The code object has NO qualname field and none is
+/// added; nested-function qualnames (`outer.<locals>.inner`) stay divergent
+/// (the owner field is null for a def nested in a function) — recorded gap.
+///
+/// HEX is the minted per-object identity (F_FN_IDENT, i64): the wasm slice
+/// has no object address, so creation assigns a module-global counter. It is
+/// stable for the object's life and distinct between live objects, rendered
+/// lowercase with no leading zeros (CPython prints `id()` in lowercase hex).
+///
+/// Locals: FT_FN_REPR has ONE param (0 = the $function), so the grid pad is
+/// local 1 and the work slots are 2..=10: 2=acc ($str, oref) 3=ident i64
+/// 4=t i64 5=ndigits i32 6=shift i64 7=i i32 8=d i32 9=hexarr (byte_arr)
+/// 10=hex ($str, oref).
+pub fn fn_repr(
+    funcs: &mut wasm_encoder::FunctionSection,
+    code: &mut wasm_encoder::CodeSection,
+    strings: &mut StrTab,
+) {
+    let (pre_off, pre_len) = strings.push("<function ");
+    let (at_off, at_len) = strings.push(" at 0x");
+    let (gt_off, gt_len) = strings.push(">");
+    let (dot_off, dot_len) = strings.push(".");
+    add(
+        funcs,
+        code,
+        FT_FN_REPR,
+        &[
+            (1, ValType::I64), // 1 = grid pad
+            (1, oref()),       // 2 = acc ($str qualname)
+            (1, ValType::I64), // 3 = ident
+            (1, ValType::I64), // 4 = t
+            (1, ValType::I32), // 5 = ndigits
+            (1, ValType::I64), // 6 = shift
+            (1, ValType::I32), // 7 = i
+            (1, ValType::I32), // 8 = d
+            (
+                1,
+                ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: hc(T_BYTE_ARR),
+                }),
+            ), // 9 = hexarr
+            (1, oref()),       // 10 = hex ($str)
+        ],
+        |f| {
+            // ---- qualname: owner != null ? owner.name + "." + code.name
+            //                               : code.name
+            lget_cast(f, 0, T_FUNCTION);
+            sget(f, T_FUNCTION, F_FN_CODE);
+            sget(f, T_CODE, F_CODE_NAME);
+            f.instruction(&Instruction::LocalSet(2)); // acc = code.name
+            lget_cast(f, 0, T_FUNCTION);
+            sget(f, T_FUNCTION, F_FN_OWNER);
+            f.instruction(&Instruction::RefIsNull);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::Else);
+            lget_cast(f, 0, T_FUNCTION);
+            sget(f, T_FUNCTION, F_FN_OWNER);
+            sget(f, T_TYPE, F_TYPE_NAME); // owner class name
+            push_str_literal_seg(f, dot_off, dot_len);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            lget_cast(f, 0, T_FUNCTION);
+            sget(f, T_FUNCTION, F_FN_CODE);
+            sget(f, T_CODE, F_CODE_NAME);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            f.instruction(&Instruction::LocalSet(2)); // acc = "A" + "." + "m"
+            f.instruction(&Instruction::End);
+
+            // ---- hex: ident -> lowercase hex digits, no leading zeros.
+            lget_cast(f, 0, T_FUNCTION);
+            sget(f, T_FUNCTION, F_FN_IDENT);
+            f.instruction(&Instruction::LocalSet(3)); // ident
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalSet(4)); // t = ident
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalSet(5)); // ndigits = 1 ("0")
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I64Const(16));
+            f.instruction(&Instruction::I64LtU);
+            f.instruction(&Instruction::BrIf(1)); // t < 16 -> done
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I64Const(4));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::LocalSet(4));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // hexarr = byte_arr[ndigits]
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::ArrayNewDefault(T_BYTE_ARR));
+            f.instruction(&Instruction::LocalSet(9));
+            // shift = (ndigits - 1) * 4 (i64)
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Const(4));
+            f.instruction(&Instruction::I64Mul);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalSet(7)); // i = 0
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32GeU);
+            f.instruction(&Instruction::BrIf(1)); // i >= ndigits -> done
+
+            // nibble d = (ident >> shift) & 0xF
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I64Const(15));
+            f.instruction(&Instruction::I64And);
+            f.instruction(&Instruction::I32WrapI64);
+            f.instruction(&Instruction::LocalSet(8));
+            // arr[i] = d < 10 ? '0'+d : 'a'-10+d
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I32Const(10));
+            f.instruction(&Instruction::I32LtU);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I32Const('0' as i32));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I32Const('a' as i32 - 10));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::ArraySet(T_BYTE_ARR));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I64Const(4));
+            f.instruction(&Instruction::I64Sub);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // $str build: (type, hash, kind, len, data)
+            f.instruction(&Instruction::GlobalGet(g_str()));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::StructNew(T_STR));
+            f.instruction(&Instruction::LocalSet(10)); // hex
+
+            // ---- "<function " + qualname + " at 0x" + hex + ">"
+            push_str_literal_seg(f, pre_off, pre_len);
+            lget_cast(f, 2, T_STR);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            push_str_literal_seg(f, at_off, at_len);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            lget_cast(f, 10, T_STR);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+            push_str_literal_seg(f, gt_off, gt_len);
+            f.instruction(&Instruction::Call(fx::FN_STR_CAT));
+        },
+    );
+}
+
 /// int_to_str (FT_O_STR): (x) -> $str — decimal repr of an int/bool.
 fn int_to_str(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::CodeSection) {
     add(
@@ -3464,40 +3644,19 @@ fn py_str(
             f.instruction(&Instruction::Call(fx::FN_EXC_MSG));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // leaf wasm-strplus: function object (def / lambda / bound
-            // method) — print(<function>) used to fall through to the null
-            // return and the caller trapped on the null $str. DIVERGENCE
-            // recorded by design: CPython prints '<function NAME at 0xADDR>'
-            // / '<bound method X of <...>>' / '<built-in function X>' with
-            // runtime addresses; the wasm backend prints the deterministic
-            // no-address shapes '<function NAME>' / '<function NAME>' (a
-            // bound method keeps its $code name) so corpus pins stay
-            // byte-stable (slicing is unsupported on the wasm slice, so
-            // addresses cannot be stripped at pin time — see
-            // NEXT-WASM-STRPLUS.md).
+            // leaf bughunt Dnew3 (owner ruling: option 1 = match CPython):
+            // the function repr is FN_FN_REPR — "<function QUALNAME at
+            // 0xHEX>", where QUALNAME is owner-qualified (A.m) and HEX is
+            // the minted per-object identity (F_FN_IDENT). No fallback arm.
+            // NOTE (out of scope, unchanged): $method (bound method) objects
+            // are NOT $function subtypes and never reach this arm — they keep
+            // their own divergent shape (see the leaf report).
             f.instruction(&Instruction::LocalGet(2));
             f.instruction(&Instruction::RefTestNullable(hc(T_FUNCTION)));
             f.instruction(&Instruction::If(BlockType::Empty));
-            {
-                // "<function " + code.name + ">" via FN_STR_CAT (the
-                // tuple-arm call shape); $str acc local 6, tmp local 7.
-                let (lt_off, lt_len) = strings.push("<function ");
-                let (gt_off, gt_len) = strings.push(">");
-                push_str_literal_seg(f, lt_off, lt_len);
-                f.instruction(&Instruction::LocalSet(6));
-                lget_cast(f, 2, T_FUNCTION);
-                sget(f, T_FUNCTION, F_FN_CODE);
-                sget(f, T_CODE, F_CODE_NAME);
-                f.instruction(&Instruction::LocalSet(8));
-                f.instruction(&Instruction::LocalGet(6));
-                f.instruction(&Instruction::LocalGet(8));
-                f.instruction(&Instruction::Call(fx::FN_STR_CAT));
-                f.instruction(&Instruction::LocalSet(6));
-                f.instruction(&Instruction::LocalGet(6));
-                push_str_literal_seg(f, gt_off, gt_len);
-                f.instruction(&Instruction::Call(fx::FN_STR_CAT));
-                f.instruction(&Instruction::Return);
-            }
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::Call(fx::FN_FN_REPR));
+            f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
             // other (bytes repr is V064's path via FN_BYTES_REPR — v1: raw)
             f.instruction(&Instruction::RefNull(hc(T_STR)));

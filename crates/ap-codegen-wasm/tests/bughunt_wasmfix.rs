@@ -9,7 +9,8 @@
 //! Family covered: D1 (stored False truthy), D2 (i64 mul overflow + big
 //! literal), D3 (abs(i64::MIN)), D5 (bare raise), D6 (float==float),
 //! D9 (print(1.5)), D10 (int precision), D11 (finally after raise),
-//! D12a (`1 in [1,2]`), NEW str+str, NEW print(A.m).
+//! D12a (`1 in [1,2]`), NEW str+str, Dnew3 function repr (masked address,
+//! class-qualified name, per-object identity distinctness).
 
 /// (case name, python source, expected stdout, expected exit code).
 const CASES: &[(&str, &str, &str, i32)] = &[
@@ -155,29 +156,95 @@ const CASES: &[(&str, &str, &str, i32)] = &[
     ("d12a_in_list", "print(1 in [1, 2])\n", "True\n", 0),
     // NEW: str + str must concatenate (was: FN_BINOP cast to $int trap).
     ("new_str_concat", "print('a' + 'b')\n", "ab\n", 0),
-    // NEW: print(A.m) must not trap on the function repr. v1 surface returns
-    // the bare function name (CPython prints `<function A.m>`; the name alone
-    // is the honest non-trapping stand-in — design note, not byte-exact).
+    // NEW (Dnew3, owner ruling option 1 = match CPython): the function repr
+    // is `<function QUALNAME at 0xHEX>` — class-qualified for a method, a
+    // minted lowercase-hex per-object identity for the address. The address
+    // is masked (mask_addrs) because a minted identity and CPython's real
+    // pointer can never agree; the SHAPE is what is pinned.
     (
         "new_print_method",
         "class A:\n    def m(self):\n        return 1\nprint(A.m)\n",
-        "m\n",
+        "<function A.m at 0xADDR>\n",
+        0,
+    ),
+    // module-level function: bare name, no owner qualifier.
+    (
+        "new_print_function",
+        "def f():\n    pass\nprint(f)\n",
+        "<function f at 0xADDR>\n",
+        0,
+    ),
+    // lambda: the code name is <lambda>.
+    ("new_print_lambda", "g = lambda: 0\nprint(g)\n", "<function <lambda> at 0xADDR>\n", 0),
+    // a function stored in a container, printed by the list repr.
+    (
+        "new_print_fn_list",
+        "def f():\n    pass\nclass A:\n    def m(self):\n        pass\nprint([f, A.m])\n",
+        "[<function f at 0xADDR>, <function A.m at 0xADDR>]\n",
+        0,
+    ),
+    // DISTINCTNESS (the property option 1 buys): two distinct function
+    // objects must carry different minted identities (a fixed placeholder
+    // prints False on line 1) and one object's identity must be stable
+    // across reads (line 2). Neither line shows an address, so nothing here
+    // needs masking — these are raw CPython bytes.
+    (
+        "new_print_fn_identity",
+        "g = lambda: 0\nh = lambda: 1\ndef f():\n    pass\nprint(repr(g) != repr(h))\nprint(repr(f) == repr(f))\n",
+        "True\nTrue\n",
         0,
     ),
 ];
 
+/// Replace every `0x<hex>` run with the literal `0xADDR` — the masking
+/// tests/corpus/gc/gc009_finalizer_raises_unraisable.py applies to function
+/// addresses (its line 35). Applied ONLY to the `new_print_*` function-repr
+/// rows: a wasm MINTED identity can never equal CPython's real pointer, and
+/// both differ per run, so the address is a harness concern; the words, the
+/// qualifier and the join stay pinned byte-exactly.
+fn mask_addrs(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < c.len() {
+        if c[i] == '0' && i + 1 < c.len() && c[i + 1] == 'x' {
+            let mut k = i + 2;
+            while k < c.len() && c[k].is_ascii_hexdigit() {
+                k += 1;
+            }
+            if k > i + 2 {
+                out.push_str("0xADDR");
+                i = k;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Open wasm-backend shapes (2026-11-27 recovery): their fixes were parked
 /// on wip-bench-20261127 in unrunnable form and were dropped at the merge.
 /// D2/D10 are owned by the wasm-bigint continuation leaf (branch
-/// fix-wasm-bigint, honest-stopped PARTIAL); the function-repr divergence
-/// needs its own leaf. D9 (float print) LEFT this list when leaf wasm-d9
-/// landed FN_FLOAT_REPR — its rows are real pins above. Each remaining
-/// entry is skipped with the owning leaf named rather than silently deleted.
+/// fix-wasm-bigint, honest-stopped PARTIAL). The function-repr divergence
+/// LEFT this list when leaf bughunt Dnew3 landed FN_FN_REPR (owner ruling:
+/// option 1, match CPython) — its rows are real masked pins above. Each
+/// remaining entry is skipped with the owning leaf named rather than
+/// silently deleted.
 const OPEN_CASES: &[(&str, &str)] = &[
-    ("d2_mul_overflow", "D2/D10: owned by leaf fix-wasm-bigint (issue #31)"),
-    ("d2_big_literal", "D2: owned by leaf fix-wasm-bigint (issue #31)"),
-    ("d10_int_precision", "D10: owned by leaf fix-wasm-bigint (issue #31)"),
-    ("new_print_method", "function repr: recorded designed divergence on main (NEXT-WASM-STRPLUS)"),
+    (
+        "d2_mul_overflow",
+        "D2/D10: owned by leaf fix-wasm-bigint (issue #31)",
+    ),
+    (
+        "d2_big_literal",
+        "D2: owned by leaf fix-wasm-bigint (issue #31)",
+    ),
+    (
+        "d10_int_precision",
+        "D10: owned by leaf fix-wasm-bigint (issue #31)",
+    ),
 ];
 
 #[test]
@@ -206,16 +273,20 @@ fn bughunt_wasmfix_pins() {
         };
         match ap_host::run(&bytes, 256 * 1024) {
             Ok(out) => {
-                let ok = out.stdout == *want_stdout && out.exit_code == *want_exit;
+                // dnew3 function-repr rows compare MASKED (a minted identity,
+                // like CPython's real pointer, is per-run and never equal).
+                let got = if name.starts_with("new_print_") {
+                    mask_addrs(&out.stdout)
+                } else {
+                    out.stdout.clone()
+                };
+                let ok = got == *want_stdout && out.exit_code == *want_exit;
                 if ok {
                     passed += 1;
                 } else {
                     failures.push(format!(
                         "{name}: MISMATCH\n  want stdout {:?} exit {}\n  got  stdout {:?} exit {}",
-                        want_stdout,
-                        want_exit,
-                        out.stdout,
-                        out.exit_code,
+                        want_stdout, want_exit, got, out.exit_code,
                     ));
                 }
             }

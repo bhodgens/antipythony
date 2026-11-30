@@ -211,6 +211,7 @@ pub const F_CODE_FLAGS: u32 = 2;
 pub const F_CODE_PARAM_NAMES: u32 = 3;
 pub const F_CODE_FUNC_IDX: u32 = 4;
 // $function: type(0) code(1) defaults(2) kwdefaults(3) cells(4) globals(5) owner(6)
+//            ident(7)
 pub const F_FN_CODE: u32 = 1;
 pub const F_FN_DEFAULTS: u32 = 2;
 pub const F_FN_KWDEFAULTS: u32 = 3;
@@ -220,6 +221,13 @@ pub const F_FN_GLOBALS: u32 = 5;
 /// zero-argument `super()` start class; a function nested in a method keeps
 /// null, so its bare `super()` raises RuntimeError as on CPython).
 pub const F_FN_OWNER: u32 = 6;
+/// leaf bughunt Dnew3: the per-object IDENTITY used by the function repr
+/// ("<function A.m at 0x1f>"). There is no address on the wasm slice, so the
+/// value is MINTED at creation from the module-global counter
+/// (G_FN_IDENT) and stored here — stable for the object's life and distinct
+/// between live objects. Appended LAST (index 7) so no existing field index
+/// moves; every $function constructor pushes it.
+pub const F_FN_IDENT: u32 = 7;
 // $cell: v(0)
 pub const F_CELL_V: u32 = 0;
 // $exception: type(0) args(1) tb(2) context(3) cause(4) suppress(5)
@@ -709,6 +717,9 @@ pub fn build_type_section_with_prefix(prefix: usize) -> wasm_encoder::TypeSectio
             fr(T_CELL_ARR, false), // cells
             fr(T_DICT, false),     // globals
             fr(T_TYPE, true),      // owner: defining class of a method, else null
+            // leaf bughunt Dnew3: minted per-object identity (repr address);
+            // APPENDED LAST — no existing field index moves.
+            field_i64(false), // ident
         ]),
         // 25 $cell — bare struct
         bare(vec![field_pyobj_ref_mut()]),
@@ -1084,6 +1095,10 @@ pub const FT_BB_B: u32 = 115;
 /// leaf wasm-d9 (D9): (f64) -> $str — float repr (`print(1.5)` -> "1.5").
 /// APPENDED at the true tail (after FT_BB_B=115); ids never move.
 pub const FT_F_STR: u32 = 116;
+/// leaf bughunt Dnew3: (o) -> $str — function repr driver
+/// (`<function A.m at 0x1f>`). APPENDED at the true tail (after
+/// FT_F_STR=116); ids never move.
+pub const FT_FN_REPR: u32 = 117;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1216,6 +1231,10 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     // 116 FT_F_STR (leaf wasm-d9, D9): (f64) -> $str — float repr driver
     //     (FN_FLOAT_REPR, appended at the emit tail of the prelude)
     types.ty().function([f64v()], [sg()]);
+    // 117 FT_FN_REPR (leaf bughunt Dnew3): (o) -> $str — function repr driver
+    //     (FN_FN_REPR, appended at the emit tail of the prelude after
+    //     FN_FLOAT_REPR)
+    types.ty().function([o()], [sg()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).
