@@ -39,6 +39,7 @@
 # See plans/antipythony/tests/T-10-threading.md for the case table, per-case
 # determinism rules, and CONTRACT-GAPS.
 
+import functools
 import json
 import os
 import re
@@ -100,6 +101,61 @@ def _mask_ref_stdlib(data: bytes) -> bytes:
 # Keyed by stem -> pinned 'X.Y.Z'; the guard below skips whenever the resolved
 # reference reports a different patch.
 PIN_PATCH_T10 = {"T109-exception-in-thread": "3.14.7"}
+
+# Cases whose REFERENCE run needs a host thread capacity above the default
+# OS floor (issue #37): T133-10k-tasks-bounded spawns N=10_000 real OS
+# threads from plain CPython; hosted macos-15 runners enforce
+# kern.num_taskthreads below 10k, so the reference child dies with
+# "RuntimeError: can't start new thread" (proven via the rc/stderr
+# diagnostics added above; run 46114320141 / 46328971712). This is a host
+# CAPABILITY gap, not an engine or reference behavior: the case stays
+# pinned and runs wherever the capacity exists (ubuntu CI: green; this
+# dev box: 16384, green). Where the probe shows the 10k+margin demand
+# cannot fit, the two reference-executing tests skip with an auditable
+# reason — house style for capability gates (see the CORES<4 scaling
+# skipif below; AP_REQUIRE_REFERENCE governs the MISSING-REFERENCE
+# channel only, not capability skips).
+# Probe sources: darwin `sysctl -n kern.num_taskthreads`; linux
+# /proc/self/limits "max user processes"; AP_T10_THREAD_CAP overrides the
+# probe (test seam + documented manual override, e.g. cgroup pids.max
+# caps the probe cannot see). Unknown/failed probe -> no skip (fail the
+# case rather than silently widen).
+_THREAD_CASES = {
+    "T133-10k-tasks-bounded": 10_000 + 128,  # N=10000 workers + interpreter headroom
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _host_thread_cap() -> int | None:
+    override = os.environ.get("AP_T10_THREAD_CAP", "").strip()
+    if override.isdigit():
+        return int(override)
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "kern.num_taskthreads"],
+                                 capture_output=True, timeout=10, text=True)
+            return int(out.stdout.strip()) if out.returncode == 0 else None
+        with open("/proc/self/limits") as fh:
+            for line in fh:
+                if line.lower().startswith("max user processes"):
+                    # fields: "Max user processes  <soft>  <hard>"; 'unlimited'
+                    # -> None (no cap visible -> don't skip, run the case).
+                    parts = line.split()
+                    return int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _require_thread_capacity(stem: str) -> None:
+    need = _THREAD_CASES.get(stem)
+    if need is None:
+        return
+    cap = _host_thread_cap()
+    if cap is not None and cap < need:
+        pytest.skip(
+            f"{stem}: reference spawns 10k OS threads; host thread cap is "
+            f"{cap} < {need} (host capability, issue #37)")
 
 
 CORPUS_DIR = REPO_ROOT / "tests" / "corpus" / "threading"
@@ -213,6 +269,7 @@ def test_expected_bytes_stable(case):
     # other patch (e.g. CI's 3.14.10 -> 1083/1025 on BOTH OSes) makes the
     # live reference itself unable to reproduce it — OS-independent drift
     # (issue #37; supersedes the issue #17 darwin-only guard).
+    _require_thread_capacity(case.stem)
     if case.stem in PIN_PATCH_T10:
         ref_ver = _reference_version()
         if ref_ver != PIN_PATCH_T10[case.stem]:
@@ -254,6 +311,7 @@ def test_case_is_three_run_deterministic(case):
     # case that flakes here is nondeterministic BY CONSTRUCTION and cannot pin
     # anything; per the corpus-grows rule it gets rewritten into rendezvous
     # form (Event/Barrier/queue/join), not deleted.
+    _require_thread_capacity(case.stem)
     results = []
     for _ in range(3):
         proc = run_ref(case)
