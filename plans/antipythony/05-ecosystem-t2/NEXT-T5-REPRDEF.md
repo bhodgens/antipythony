@@ -85,8 +85,8 @@ CrashReports `.ips` files, both first-hand):
 
 - `TypeError open() argument must be str, not int` — **landable** (builtin
   open surface work, no crash, no C-ABI machinery).
-- Filed as issues (see the gh links in the leaf comments): open()-with-int
-  TypeError; the heaptype blocks are allocation-only (PyType_Ready no-op) —
+- Filed as gh #57 (open()-with-int TypeError) and gh #58 (heap-type
+  machinery): the heaptype blocks are allocation-only (PyType_Ready no-op) —
   real heap-type machinery (tp_dict, MRO, getset dispatch on
   pybind11_static_property) is the next structural band if any consumer
   invokes static_property descriptors.
