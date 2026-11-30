@@ -18,16 +18,7 @@ use ap_obj::value::{PyString, Value};
 /// mismatches. `n` (locale) treats the C locale = `,` grouping + `.` point.
 pub fn format_value(value: &Value, spec: &str) -> Result<String, ap_obj::exc::PyException> {
     // Empty spec: str(v) for str, repr(v) otherwise.
-    // Issue #3 (enum format edges): the empty-spec form must use the FULL
-    // str() semantics (user/int-derived instance __str__ dispatch), not the
-    // value-layer repr — CPython format(M.A) == str(M.A) == "M.A" for an
-    // int-mixin enum member, and format(SC.A) == "a" for StrEnum.
     if spec.is_empty() {
-        if let Some(interp) = crate::builtins_modules::current_interp() {
-            if matches!(value, Value::Obj(_)) {
-                return crate::builtins::py_str_of(value);
-            }
-        }
         return ap_obj::ops::to_str(value);
     }
     // Common spec grammar (PEP 3101):

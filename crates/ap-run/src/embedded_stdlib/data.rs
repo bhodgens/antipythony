@@ -607,13 +607,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "colorsys",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/colorsys.py"
-        )),
-    ),
-    (
         "compression",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2140,13 +2133,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "fractions",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/fractions.py"
-        )),
-    ),
-    (
         "ftplib",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2165,13 +2151,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../vendored_stdlib/genericpath.py"
-        )),
-    ),
-    (
-        "getopt",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/getopt.py"
         )),
     ),
     (
@@ -2826,13 +2805,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "timeit",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/timeit.py"
-        )),
-    ),
-    (
         "tldextract",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3253,34 +3225,6 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "zoneinfo",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/__init__.py"
-        )),
-    ),
-    (
-        "zoneinfo._common",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_common.py"
-        )),
-    ),
-    (
-        "zoneinfo._tzpath",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_tzpath.py"
-        )),
-    ),
-    (
-        "zoneinfo._zoneinfo",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vendored_stdlib/zoneinfo/_zoneinfo.py"
-        )),
-    ),
-    (
         "zope",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3325,4 +3269,4 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).
-pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 473;
+pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 465;

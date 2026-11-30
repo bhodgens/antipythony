@@ -1,8 +1,0 @@
-<module>
-m
-outer
-inner
-<module>
-['ValueError: boom\n']
-'DEFAULT'
-'a!'

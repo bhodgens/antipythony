@@ -261,20 +261,9 @@ static PyObject *apx_PyMethod_Type_real = NULL;
 static inline int apx_iter_next(PyObject *it, PyObject **out) {
     return PyIter_NextItem(it, out);
 }
-/* T5 R3: the arm-neutral POINTER spelling of a _Type token — on CPython
-   the struct address IS the type object pointer (the antipythony header
-   spells the same macro as &(*accessor()), which collapses the same way). */
-#define APX_TYPE_TOKEN(t)  (&(t))
 /* PyMODINIT_FUNC: the antipythony header has no such token; the diff
    sources use the arm-neutral apx_modinit macro. */
 #define apx_modinit PyObject *
-/* Plan 10 S2 slice 3: the dict-watcher callback typedef — the
-   antipythony header spells it apx_PyDict_WatchCallback; CPython's real
-   PyDict_WatchCallback has an enum first arg (same ABI). */
-#define apx_PyDict_WatchCallback PyDict_WatchCallback
-/* PyObjectArenaAllocator is real CPython (cpython/objimpl.h); the
-   antipythony header #defines the name onto its own struct — undo it. */
-#undef PyObjectArenaAllocator
 /* PyCMethod_New / PyCapsule_Import / PyModule_FromDefAndSpec2 /
    PyModule_ExecDef / PyModuleDef_Init / PyModule_GetNameObject: all real
    CPython symbols — no mapping needed. */

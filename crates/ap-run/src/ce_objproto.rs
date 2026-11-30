@@ -82,29 +82,6 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
-    // T5 R4 W2: primitive receivers (dict/list/str/set/...) answer through
-    // the interpreter's OWN attr route — classes::attr_get_opt's fallback
-    // arm returns Ok(None) for every non-Obj receiver, so the C-side
-    // GetAttr/HasAttr family missed dict.keys etc. (measured: 'dict'
-    // object has no attribute 'keys' from a C probe while the Python-level
-    // hasattr answers True). Obj receivers keep the classes route (MRO/
-    // __getattr__ semantics live there).
-    if !matches!(obj, Value::Obj(_))
-        || matches!(
-            obj,
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Module
-        )
-    {
-        match crate::interp::attr_get_for_ce(&interp, obj, name) {
-            Ok(Some(v)) => return ap_ce::exports_objproto::OpRes::val(v),
-            Ok(None) => {
-                return ap_ce::exports_objproto::OpRes::missing_with_text(
-                    crate::ce_objproto::attr_miss_text(obj, name),
-                )
-            }
-            Err(flow) => return flow_to_opres(Err(flow)),
-        }
-    }
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),
         Ok(None) => ap_ce::exports_objproto::OpRes::missing_with_text(attr_miss_text(obj, name)),

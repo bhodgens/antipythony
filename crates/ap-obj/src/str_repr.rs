@@ -205,47 +205,12 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
         let mut precision: Option<usize> = None;
         if chars.peek() == Some(&'.') {
             chars.next();
-            // T5-R1 (timeit.format_time): `.*` — dynamic precision from the
-            // next arg / keyed value (negative = per CPython a missing
-            // precision for the consumed arg; the value is taken abs and 0
-            // means "no precision", matching CPython's %.0f-style handling
-            // of a 0 star for s/r but explicit 0 for numeric convs).
-            if chars.peek() == Some(&'*') {
+            let mut p = 0usize;
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                p = p * 10 + d as usize;
                 chars.next();
-                let pv = if let Some(key) = &mapping_key {
-                    let d = mapping.as_ref().expect("mapping checked at key parse");
-                    match d.get(&Value::Str(crate::PyString::new(key.clone()))) {
-                        Some(v) => v,
-                        None => return Err(PyException::new("KeyError", key.clone())),
-                    }
-                } else {
-                    let a = args.get(arg_i).cloned().unwrap_or(Value::None);
-                    arg_i += 1;
-                    a
-                };
-                let p = match &pv {
-                    Value::Bool(b) => i64::from(*b),
-                    Value::Int(n) => match n.to_i64() {
-                        Some(x) => x,
-                        None => return Err(PyException::new("TypeError", "* wants int")),
-                    },
-                    _ => return Err(PyException::new("TypeError", "* wants int")),
-                };
-                if p < 0 {
-                    // CPython: a negative * precision behaves as precision 0
-                    // ('%.*f' % (-1, 1.23456) == '1'; '%.*s' % (-2, ...) == '').
-                    precision = Some(0);
-                } else {
-                    precision = Some(p as usize);
-                }
-            } else {
-                let mut p = 0usize;
-                while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
-                    p = p * 10 + d as usize;
-                    chars.next();
-                }
-                precision = Some(p);
             }
+            precision = Some(p);
         }
         // length modifiers (h/l/L) — accepted and ignored
         while matches!(chars.peek(), Some('h') | Some('l') | Some('L')) {

@@ -169,12 +169,7 @@ print("\n".join(out))
 "#;
     // The probe's own "\n".join(out) is itself a list fast-path call.
     let (out, err, rc) = ours(src, &[]);
-    assert_eq!(
-        rc,
-        0,
-        "subclass probe rc: {}",
-        String::from_utf8_lossy(&err)
-    );
+    assert_eq!(rc, 0, "subclass probe rc: {}", String::from_utf8_lossy(&err));
     let text = String::from_utf8_lossy(&out).to_string();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "two results, got {text:?}");
@@ -209,12 +204,7 @@ except TypeError as e:
     print("TE:", str(e))
 "#;
     let (out, err, rc) = ours(src, &[]);
-    assert_eq!(
-        rc,
-        0,
-        "non-iterable probe rc: {}",
-        String::from_utf8_lossy(&err)
-    );
+    assert_eq!(rc, 0, "non-iterable probe rc: {}", String::from_utf8_lossy(&err));
     let (bout, berr, brc) = ours(src, &[("APX_TIER", "bytecode")]);
     assert_eq!(out, bout, "tree0 vs bytecode non-iterable output");
     assert_eq!(err, berr, "tree0 vs bytecode non-iterable stderr");

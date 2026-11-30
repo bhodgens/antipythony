@@ -320,12 +320,6 @@ enum Found {
     Namespace { dir: String },
     /// Single-file module.
     Module { file: String },
-    /// T5-R2: a native CPython extension (suffix .cpython-314-darwin.so /
-    /// .abi3.so / .so). Loading dlopens the binary (undefined symbols
-    /// resolve against the exporting process — the source-shim model);
-    /// a dlopen failure raises ImportError with the dlerror text (the
-    /// torch symbol wall — R8's capture scope).
-    Extension { file: String },
     /// Leaf tier1-linecache: a module served from the EMBEDDED
     /// vendored_stdlib store (embedded_stdlib.rs). The name is the import
     /// path the store keys (e.g. "enum", "encodings.aliases"); the file
@@ -500,13 +494,6 @@ fn find_on_path(name: &str) -> Option<Found> {
                 file: file.to_string_lossy().into_owned(),
             });
         }
-        // T5-R2: CPython FileFinder order — extension suffixes BEFORE the
-        // namespace-dir fallback (torch/_C is a .so beside a .pyi-only dir).
-        if let Some(f) = extension_candidate(bp, name) {
-            return Some(Found::Extension {
-                file: f.to_string_lossy().into_owned(),
-            });
-        }
     }
     // Leaf tier1-linecache: standalone-binary arm — no sys.path entry served
     // the face and the vendored tree is absent, so the embedded store answers
@@ -514,19 +501,6 @@ fn find_on_path(name: &str) -> Option<Found> {
     // machine; __file__ keeps the CPython-shaped vendored path label).
     if embedded_store_active() {
         return find_embedded(name);
-    }
-    None
-}
-
-/// T5-R2: the CPython EXTENSION_SUFFIXES probe (`.cpython-314-darwin.so`,
-/// `.abi3.so`, `.so`) for `name` under `bp` — first existing file wins
-/// (FileFinder checks the suffix list in order).
-fn extension_candidate(bp: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    for suffix in [".cpython-314-darwin.so", ".abi3.so", ".so"] {
-        let f = bp.join(format!("{name}{suffix}"));
-        if f.is_file() {
-            return Some(f);
-        }
     }
     None
 }
@@ -546,13 +520,6 @@ fn find_submodule(parent_dir: &str, name: &str) -> Option<Found> {
                 init: init.to_string_lossy().into_owned(),
             });
         }
-        // T5-R2: extension suffixes beat the namespace fallback (CPython
-        // FileFinder: package-with-__init__ > suffix files > namespace).
-        if let Some(f) = extension_candidate(bp, name) {
-            return Some(Found::Extension {
-                file: f.to_string_lossy().into_owned(),
-            });
-        }
         return Some(Found::Namespace {
             dir: dir.to_string_lossy().into_owned(),
         });
@@ -561,11 +528,6 @@ fn find_submodule(parent_dir: &str, name: &str) -> Option<Found> {
     if file.is_file() {
         return Some(Found::Module {
             file: file.to_string_lossy().into_owned(),
-        });
-    }
-    if let Some(f) = extension_candidate(bp, name) {
-        return Some(Found::Extension {
-            file: f.to_string_lossy().into_owned(),
         });
     }
     // Leaf tier1-linecache: the parent resolved through the embedded store
@@ -1100,64 +1062,6 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
             }
         }
     }
-    // T5 R10 (issue #54): the native `_datetime` band. CPython builds
-    // _datetime INTO the exe (no .so exists to dlopen — the ce seam's
-    // ensure_loaded correctly finds no candidate and the import died
-    // ModuleNotFoundError before the datetime.py `except ImportError`
-    // fallback even ran in chains where a C extension observes the
-    // failing import). CPython's split: the C `_datetime` carries the
-    // classes; datetime.py star-imports them. Our runtime's honest face:
-    // exec the vendored _pydatetime.py INTO a "_datetime" module (the
-    // same shape as the collections.abc arm above) so
-    // `from _datetime import *` binds identity-stable classes
-    // (datetime.date IS _datetime.date IS _pydatetime.date — CPython's
-    // own ImportError fallback has the same property when _datetime is
-    // absent). SHAPE DECISION (leaf contract): ap-obj has NO datetime
-    // Value machinery (survey: no Datetime ObjKind/primitive), so a real
-    // C face over datetime Values is not supportable; the pure-Python
-    // fallback exec is the smallest CPython-shape the runtime can back —
-    // recorded in NEXT-T5-R10.md.
-    if name == "_datetime" && sys_modules_get("_pydatetime").is_none() {
-        // The source: the embedded store face (always present) or the
-        // on-disk vendored copy.
-        for base in sys_path_entries() {
-            let f = std::path::Path::new(&base).join("_pydatetime.py");
-            if f.is_file() {
-                if let Ok(compiled) = compile_file(&f.to_string_lossy(), false, String::new()) {
-                    if let Ok(loaded) =
-                        load_into(interp, &compiled, "_pydatetime", &f.to_string_lossy(), "")
-                    {
-                        let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
-                        if run_loaded(interp, &loaded, &stmts).is_ok() {
-                            let (m, mns) = builtins_modules::new_module(name);
-                            let _ = mns.set(s("__name__"), s(name));
-                            for (k, v) in loaded.ns.items() {
-                                let _ = mns.set(k, v);
-                            }
-                            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(std::sync::Arc::new((*mns).clone()));
-                            let mv = Value::Obj(m);
-                            // Both faces share the SAME ns (identity: the
-                            // classes mint once, `_pydatetime` import and
-                            // `_datetime` star-import bind the same
-                            // objects). sys.modules pre-insert mirrors the
-                            // collections.abc arm.
-                            let (pm, pns) = builtins_modules::new_module("_pydatetime");
-                            let _ = pns.set(s("__name__"), s("_pydatetime"));
-                            for (k, v) in loaded.ns.items() {
-                                let _ = pns.set(k, v);
-                            }
-                            *pm.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(std::sync::Arc::new((*pns).clone()));
-                            sys_modules_insert("_pydatetime", &Value::Obj(pm));
-                            sys_modules_insert(name, &mv);
-                            return Ok(mv);
-                        }
-                    }
-                }
-            }
-        }
-    }
     // T1 (scrapy fix pass): DOTTED names try the file finder FIRST when the
     // parent package exposes __path__ (native importlib now points at the
     // vendored dir), so `import importlib.resources` resolves the vendored
@@ -1682,58 +1586,6 @@ fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<()
             // A module inside a package gets the parent name as __package__.
             let package = name.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
             exec_compiled(interp, name, file, package, &compiled)
-        }
-        Found::Extension { file } => {
-            // T5-R2: the extension-module load — dlopen NOW|LOCAL (CPython
-            // sys.getdlopenflags default), surface dlerror as ImportError
-            // (the torch symbol wall: undefined Py* symbols against the
-            // exporting process — R8's capture scope).
-            //
-            // Issue #42: after a successful dlopen, RESOLVE AND CALL the
-            // PyInit_<shortname> export (PEP 489: shortname = everything
-            // after the last dot). The ap-ce dlopen face converts BOTH
-            // init dialects: single-phase against our bridge (the
-            // source-shim .so route — module_create filled the ce ns +
-            // method table) and multi-phase / CPython-layout PyModuleDef
-            // (the binary-wheel route — m_name at +40 after the
-            // PyModuleDef_Base, m_slots walk with Py_mod_exec). The
-            // converted module lands in the ce module registry; the
-            // native_ce_module seam then materializes the runtime module
-            // Value exactly as for registered C extensions (the
-            // pydantic_core path). Extensions whose init registers
-            // objects we cannot back fail LOUD at PyInit, never silently.
-            match ap_ce::exports_dlopen::dlopen_and_run_pyinit(file, name) {
-                Ok(()) => {
-                    let base = name.rsplit('.').next().unwrap_or(name);
-                    match crate::ce_bridge::native_ce_module(interp, base) {
-                        Some(Ok(m)) => {
-                            sys_modules_insert(name, &m);
-                            Ok(())
-                        }
-                        Some(Err(f)) => Err(f),
-                        None => {
-                            // dlopen + PyInit ran but the bridge never
-                            // registered a module ns — try the FULL name
-                            // before the graceful ImportError (the
-                            // multi-phase face registers under m_name,
-                            // which may be the dotted name itself).
-                            match crate::ce_bridge::native_ce_module(interp, name) {
-                                Some(Ok(m)) => {
-                                    sys_modules_insert(name, &m);
-                                    Ok(())
-                                }
-                                _ => Err(raise(
-                                    "ImportError",
-                                    format!(
-                                        "extension module '{name}' loaded but has no registered PyInit surface"
-                                    ),
-                                )),
-                            }
-                        }
-                    }
-                }
-                Err((class, msg)) => Err(raise(&class, msg)),
-            }
         }
         Found::Package { dir, init } => {
             let compiled = compile_file(init, true, dir.clone())?;

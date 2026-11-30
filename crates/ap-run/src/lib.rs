@@ -17,19 +17,14 @@
 
 pub mod aot_runtime;
 pub mod ast_bridge;
-pub mod buffers;
 pub mod builtins;
 pub mod builtins_modules;
-pub mod capsules;
-pub mod weakrefs;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).
 pub mod bz2_lzma;
 pub mod ce_bridge;
 pub mod ce_objproto;
 pub mod cell_slot;
-// T5-R2: native dlopen face (real _ctypes surface the torch chain needs).
 pub mod classes;
-pub mod ctypes_mod;
 /// Leaf tier1-linecache: the embedded vendored_stdlib source store (the
 /// importer's standalone-binary fallback face; read side only).
 pub mod embedded_stdlib;

@@ -413,10 +413,7 @@ pub unsafe extern "C" fn PyErr_Fetch(
     // str(exc) (the message) per CPython's val = str-shaped instance.
     let val_h = match &st.instance {
         Some(v) => crate::state::from_value(v),
-        // T5 pyfunc round-2: the C-value str face (layout-backed block).
-        None => crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
-            st.value_text.clone(),
-        ))),
+        None => new_handle(CeKind::Str, CePayload::Str(st.value_text.clone())),
     };
     // The tb slot: None (the tb snapshot is NOT parked here — a fresh
     // Namespace value per Fetch raced the GC in the double-Fetch repro,
@@ -585,10 +582,7 @@ pub unsafe extern "C" fn PyErr_GetRaisedException() -> PyObjPtr {
             // `except` binding sees (class name + args=(str,)).
             match crate::runtime_ctx::make_exception_instance(&st.class, &st.value_text) {
                 Some(v) => crate::state::from_value(&v) as PyObjPtr,
-                // T5 pyfunc round-2: the C-value str face (layout block).
-                None => crate::state::from_value(&ap_obj::value::Value::Str(
-                    ap_obj::value::PyString::new(st.value_text),
-                )) as PyObjPtr,
+                None => new_handle(CeKind::Str, CePayload::Str(st.value_text)) as PyObjPtr,
             }
         }
     }
@@ -629,30 +623,9 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
 pub unsafe extern "C" fn PyErr_NewException(
     name: *const c_char,
     base: PyObjPtr,
-    dict: PyObjPtr,
+    _dict: PyObjPtr,
 ) -> PyObjPtr {
-    let h = new_exception_impl(name, base, std::ptr::null());
-    // Plan 10.04: honor the class-dict param (CPython semantics — the
-    // pydantic shim's PydanticCustomError.type/.message methods ride it).
-    if !h.is_null() && !dict.is_null() {
-        if let Some(ap_obj::value::Value::Dict(d)) = crate::value_conv::to_value(dict as CeHandle) {
-            if let Some(ap_obj::value::Value::Obj(o)) = crate::value_conv::to_value(h as CeHandle) {
-                if o.kind == ap_obj::ObjKind::UserClass {
-                    if let Some(t) = o
-                        .class_ref
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                    {
-                        for (k, v) in d.items() {
-                            let _ = t.dict.set(k, v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    h
+    new_exception_impl(name, base, std::ptr::null())
 }
 
 /// PyErr_NewExceptionWithDoc(name, doc, base, dict): doc lands in the
@@ -730,30 +703,7 @@ unsafe fn new_exception_impl(name: *const c_char, base: PyObjPtr, doc: *const c_
 fn code_handle_for(row: &FrameRow) -> PyObjPtr {
     let v = crate::runtime_ctx::make_code_value(&row.0, &row.1, row.2);
     match v {
-        Some(v) => {
-            let h = crate::state::from_value(&v);
-            // Frame-eval seam (fix-t5-frameval): stamp the frame row's
-            // Arc<FnDef> registry key onto the code handle so
-            // PyCode_Addr2Line resolves the line table. The runtime_frame_query
-            // fill now carries the fn key in the row's f_lasti slot (row.3,
-            // previously a constant -1); >0 marks a function frame.
-            if row.3 > 0 {
-                let key = ap_obj::Int::from_i64(row.3);
-                if let Some(CePayload::Opaque(o)) = unsafe {
-                    let ptr = h as CeHandle;
-                    // SAFETY: h is a live minted ce handle (Box::into_raw'd,
-                    // never freed); short payload borrow (worker-serialization
-                    // protocol, the markers.rs claim).
-                    (&*ptr).payload.borrow().as_ref()
-                } {
-                    let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__ap_fn_key__")),
-                        ap_obj::value::Value::Int(key),
-                    );
-                }
-            }
-            h as PyObjPtr
-        }
+        Some(v) => crate::state::from_value(&v) as PyObjPtr,
         None => std::ptr::null_mut(),
     }
 }

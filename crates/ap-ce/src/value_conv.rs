@@ -21,86 +21,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if h.is_null() {
         return None;
     }
-    // T5 reprdef leaf: the membership gate. Foreign PyObject pointers (real
-    // libtorch objects arriving through pybind's repr/str walk) are NOT
-    // CeObjects; borrowing their words produced the garbage-payload SIGBUS
-    // family. Answer a repr-plausible token for them instead of borrowing.
-    if !crate::state::is_minted(h) {
-        if std::env::var_os("APX_CE_TRACE").is_some() {
-            eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
-        }
-        return Some(Value::Str(PyString::new(format!(
-            "<foreign object at {:#x}>",
-            h as usize
-        ))));
-    }
-    // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
-    // Value alive for the process lifetime (handles are never freed), and
-    // for Opaque payloads that Value is a strong Gc clone. Holding one
-    // across a C call must NOT pin the runtime object against the
-    // collector: CPython's PyObject* borrowing convention treats a
-    // borrowed handle as a weak observation. The runtime bridge therefore
-    // pins handle payloads in ap-gc's HANDLE_PINS at from_value time and
-    // releases them when the handle's emulated refcount hits 0 — the
-    // weakref machinery never sees a phantom strong edge from a dead
-    // handle. (Handles C keeps for real keep ob_refcnt >= 1 and stay
-    // pinned — the correct semantics.)
-    crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
-    // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
-    // never freed), so the deref is valid; the payload RefCell borrow is
-    // short (worker-serialization protocol, the markers.rs claim).
-    // T5 pyfunc band (gh #56): CFunction tokens minted by PyCMethod_New
-    // are LAYOUT-BACKED blocks — the m_ml word is a def address the
-    // runtime owns, and the payload rides after the 56-byte block.
-    // T5 reprdef round-2: the PyType_Type tp_new slot's heap-type blocks
-    // (pybind static_property). Restore a UserClass Value with a real attrs
-    // dict so PyObject_SetAttrString on them succeeds (pybind internals
-    // step 2 sets __module__ on the type).
-    if crate::state::is_heaptype_block(h) {
-        let name =
-            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "heaptype".to_string());
-        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name);
-        return Some(Value::Obj(io));
-    }
-    // T5 reprdef leaf: a FOREIGN PyTypeObject (ob_type = the PyType_Type
-    // layout cell) is not a CeObject — borrowing its +0x10 as a RefCell flag
-    // read tp_name and produced the garbage-CFunction-payload SIGBUS at
-    // pybind's initialize_generic+568 (repr of a default-arg torch type).
-    // Restore the runtime class Value (repr: "<class 'name'>" CPython-exact).
-    if crate::exports_pyfunc::is_foreign_type_object(h) {
-        let name =
-            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
-        if std::env::var_os("APX_CE_TRACE").is_some() {
-            eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
-        }
-        return Some(Value::Obj(ap_obj::PyObject::new(
-            ap_obj::ObjKind::UserClass,
-            name,
-        )));
-    }
-    if crate::exports_pyfunc::is_pyfunc_block(h) {
-        if std::env::var_os("APX_CE_TRACE").is_some() {
-            let pl = crate::exports_pyfunc::block_payload(h);
-            eprintln!(
-                "[t5repr] to_value pyfunc_block h={:#x} payload={:?}",
-                h as usize, pl
-            );
-        }
-        return crate::exports_pyfunc::block_payload(h)
-            .map(|(module, name, _idx)| crate::state::marker_for(&module, &name));
-    }
-    // T5 pyfunc round-2: layout-backed str blocks restore the text Value.
-    if crate::exports_pyfunc::is_pystr_block(h) {
-        return crate::exports_pyfunc::str_block_value(h).map(|s| Value::Str(PyString::new(s)));
-    }
-    // T5 pyfunc round-2b: layout-backed module blocks restore the Module.
-    if crate::exports_pyfunc::is_pymodule_block(h) {
-        return crate::exports_pyfunc::module_block_ns(h).map(|(name, ns)| {
-            let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, name);
-            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(ns);
-            Value::Obj(m)
-        });
-    }
+    // SAFETY: h is non-null (checked above) and a live minted ce handle
+    // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
+    // borrow is short (worker-serialization protocol, the markers.rs claim).
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();
@@ -169,19 +92,6 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 Some(crate::value_map::take_runtime_value(*payload_key)?)
             }
             CePayload::Opaque(v) => Some(Value::Obj(v.clone())),
-        }
-    }
-}
-
-/// The runtime-object address behind a handle's Opaque payload (0 when
-/// the payload is not an Opaque) — the transient-note key.
-fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
-    // SAFETY: caller precondition — h is a live minted ce handle.
-    unsafe {
-        let o = &*h;
-        match o.payload.borrow().as_ref() {
-            Some(CePayload::Opaque(v)) => std::sync::Arc::as_ptr(v) as *const u8 as usize,
-            _ => 0,
         }
     }
 }

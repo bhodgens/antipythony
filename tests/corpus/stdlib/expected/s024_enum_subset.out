@@ -13,9 +13,3 @@ True True
 3 ['A', 'B', 'C']
 True False
 v
-Col.RED 1
-<M.A: 1> M.A M.A M.A
-STRICT <P.X: 1> <P.X: 1> P.X
-CONFORM <Q.X: 1> <Q.X: 1> Q.X
-EJECT int 3
-KEEP <W.X|2: 3> W.X|2

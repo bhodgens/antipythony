@@ -309,27 +309,6 @@ impl PyObject {
             out.push_str("])");
             return out;
         }
-        // Plan 10 S2 slice 2: PyCapsule renders from live state at REPR
-        // time (`<capsule object "n" at 0x...>` / NULL name → `NULL`
-        // unquoted, probed CPython 3.14.7). Address-bearing on both
-        // runtimes — differential drivers pin the prefix and strip
-        // addresses (the memoryview <memory at 0x> posture).
-        if self.kind == ObjKind::Opaque && self.name == "PyCapsule" {
-            let name = self
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&crate::value::Value::Str(crate::PyString::new("<name>")))
-                .map(|v| match v {
-                    crate::value::Value::Str(n) => Some(n.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or(None);
-            return match name {
-                Some(n) => format!("<capsule object \"{}\" at 0x{:x}>", n, ptr),
-                None => format!("<capsule object NULL at 0x{:x}>", ptr),
-            };
-        }
         match self.kind {
             ObjKind::UserInstance => {
                 format!(

@@ -248,11 +248,6 @@ fn gen_fiber_body(
         free_cells,
         locals,
     ));
-    // Frame-eval seam: stamp the def's registry key (PyCode_Addr2Line
-    // route for generator/coroutine frames riding py_frames).
-    frame
-        .fn_key
-        .set(std::sync::Arc::as_ptr(&entry.def) as usize);
     // T121-fix: the fiber's line cell is the frame's OWN line_track (the
     // same cell touch_line writes lock-free through the frame; the frame_stack
     // alias set is unchanged).
