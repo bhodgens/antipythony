@@ -484,7 +484,15 @@ fn print_to_file(
             // stdout/stderr strict check above already refused surrogates
             // for the console, so a generic writer (StringIO) accepts them.
             Value::Str(sv) => out.extend_from_slice(sv.as_bytes()),
-            other => out.extend_from_slice(py_str_of(other).map_err(Flow::from_py)?.as_bytes()),
+            // B2/F1 (issue #48): a str-SUBCLASS instance IS its payload —
+            // print(t) writes the payload bytes, not the object repr.
+            other => {
+                if let Some(p) = crate::classes::str_derived_payload_pystr(other) {
+                    out.extend_from_slice(p.as_bytes());
+                } else {
+                    out.extend_from_slice(py_str_of(other).map_err(Flow::from_py)?.as_bytes());
+                }
+            }
         }
     }
     if ap_obj::wtf8::has_surrogates_bytes(end) {

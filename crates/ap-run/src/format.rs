@@ -31,10 +31,15 @@ pub fn format_value(
     // value-layer repr — CPython format(M.A) == str(M.A) == "M.A" for an
     // int-mixin enum member, and format(SC.A) == "a" for StrEnum.
     if spec.is_empty() {
-        if let Some(interp) = crate::builtins_modules::current_interp() {
-            if matches!(value, Value::Obj(_)) {
-                return crate::builtins::py_str_of(value).map(PyString::new);
+        if crate::builtins_modules::current_interp().is_some() && matches!(value, Value::Obj(_)) {
+            // B2/F1 (issue #48): a str-SUBCLASS instance IS its payload —
+            // return the payload HANDLE (a lone surrogate cannot round-trip
+            // through py_str_of's `String`; the old path fell back to the
+            // quoted object repr, so f"{t}" was `'a\ud800b'`).
+            if let Some(p) = crate::classes::str_derived_payload_pystr(value) {
+                return Ok(p);
             }
+            return crate::builtins::py_str_of(value).map(PyString::new);
         }
         // A str formats to ITSELF (surrogates preserved).
         if let Value::Str(s) = value {
@@ -44,6 +49,11 @@ pub fn format_value(
     }
     // Common spec grammar (PEP 3101):
     //   [[fill]align][sign][z][#][0][width][grouping][.precision][type]
+    // B2/F1 (issue #48): a str-SUBCLASS instance formats as its PAYLOAD text
+    // (CPython: format(t, '>3') pads the payload, 3 code points).
+    if let Some(p) = crate::classes::str_derived_payload_pystr(value) {
+        return format_value(&Value::Str(p), spec);
+    }
     let p = parse_spec(spec)?;
 
     let out: Vec<u8> = match value {

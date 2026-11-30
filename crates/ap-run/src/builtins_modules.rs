@@ -2757,7 +2757,9 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
 /// bytes-like object" TypeError (not the generic str_arg message).
 fn re_str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
     match v {
-        Value::Str(x) => Ok(x.as_str().to_string()),
+        // B2/F1 (issue #48): the sre engine cannot hold a lone surrogate yet
+        // — TYPED NotImplementedError instead of the as_str() fence panic.
+        Value::Str(_) => sre_str(v, fname),
         // 02.08 gap (s022): re over BYTES subjects (tokenize
         // detect_encoding's cookie_re on bytes lines). Decode latin-1
         // (1 byte == 1 char) so the char-based engine matches byte
@@ -2781,10 +2783,30 @@ fn flag_bits(v: &Value) -> Option<u32> {
     v.as_int().and_then(|i| i.to_i64()).map(|n| n as u32)
 }
 
+/// B2/F1 (issue #48): the sre engine (`crates/ap-run/src/sre.rs`) is
+/// `Vec<char>`-based, so a lone surrogate in the PATTERN or the SUBJECT has
+/// no representation there yet. Until that engine walks `u32` code points this
+/// is a TYPED `NotImplementedError` rather than the `as_str()` fence panic
+/// (issue #48 acceptance: exact, or a typed exception — never a panic).
+fn sre_str(v: &Value, fname: &str) -> Result<String, Flow> {
+    match v {
+        Value::Str(x) => match x.as_str_opt() {
+            Some(s) => Ok(s.to_string()),
+            None => Err(raise(
+                "NotImplementedError",
+                format!(
+                    "{fname}: the sre engine does not support a lone surrogate in the pattern or subject yet (issue #48)"
+                ),
+            )),
+        },
+        other => str_arg(other, fname),
+    }
+}
+
 fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
     match v {
-        Value::Str(sv) => {
-            let pat = sv.as_str().to_string();
+        Value::Str(_) => {
+            let pat = sre_str(v, fname)?;
             let compiled = crate::sre::compile_pattern(&pat, flags)?;
             Ok((Arc::new(crate::sre::PatBox { compiled }), flags))
         }
@@ -2794,8 +2816,8 @@ fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::
 
 fn compile_arg(v: &Value, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
     match v {
-        Value::Str(sv) => {
-            let pat = sv.as_str().to_string();
+        Value::Str(_) => {
+            let pat = sre_str(v, fname)?;
             let compiled = crate::sre::compile_pattern(&pat, 0)?;
             Ok((Arc::new(crate::sre::PatBox { compiled }), 0))
         }
@@ -4662,11 +4684,28 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
     // (unassigned) elsewhere outside the covered planes. charset_normalizer
     // is_punct/is_symbol probes only branch on "P" / "S" / "N" prefixes.
     if name == "category" {
-        let ch = match args.first() {
-            Some(Value::Str(x)) => x.as_str().chars().next().unwrap_or('\0'),
+        // CPython: exactly ONE code point; a lone surrogate is U+Cs.
+        let cps = match args.first() {
+            Some(Value::Str(x)) => x.code_points(),
             _ => return Some(Err(raise("TypeError", "category() argument must be str"))),
         };
-        return Some(Ok(s(general_category(ch))));
+        if cps.len() != 1 {
+            return Some(Err(raise(
+                "TypeError",
+                format!(
+                    "category(): argument must be a unicode character, not a string of length {}",
+                    cps.len()
+                ),
+            )));
+        }
+        let cat = match char::from_u32(cps[0]) {
+            // B2/F1 (issue #48): a lone surrogate has no `char` form —
+            // CPython answers the surrogate category Cs.
+            None if ap_obj::wtf8::is_surrogate(cps[0]) => "Cs".to_string(),
+            None => "Cn".to_string(),
+            Some(ch) => general_category(ch),
+        };
+        return Some(Ok(s(cat)));
     }
     if name != "normalize" {
         return None;
@@ -4681,7 +4720,7 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         }
     };
     let text = match args.get(1) {
-        Some(Value::Str(t)) => t.as_str().to_string(),
+        Some(Value::Str(t)) => t.clone(),
         _ => {
             return Some(Err(raise(
                 "TypeError",
@@ -4690,19 +4729,52 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         }
     };
     use unicode_normalization::UnicodeNormalization;
-    let out: String = match form.as_str() {
-        "NFC" => text.nfc().collect(),
-        "NFD" => text.nfd().collect(),
-        "NFKC" => text.nfkc().collect(),
-        "NFKD" => text.nfkd().collect(),
-        other => {
-            return Some(Err(raise(
-                "ValueError",
-                format!("invalid normalization form {other}"),
-            )));
+    let nf = |s: &str| -> String {
+        match form.as_str() {
+            "NFC" => s.nfc().collect(),
+            "NFD" => s.nfd().collect(),
+            "NFKC" => s.nfkc().collect(),
+            _ => s.nfkd().collect(),
         }
     };
-    Some(Ok(s(out)))
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        return Some(Err(raise(
+            "ValueError",
+            format!("invalid normalization form {form}"),
+        )));
+    }
+    if !text.has_surrogates() {
+        let out: String = nf(text.as_str());
+        return Some(Ok(s(out)));
+    }
+    // B2/F1 (issue #48): a lone surrogate has no decomposition and (being an
+    // unassigned code point) acts as a composition blocker, so normalizing
+    // the surrogate-free RUNS around it is exactly UAX#15's answer
+    // (CPython: normalize('NFC', '\ud800') == '\ud800').
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    let mut run = 0usize;
+    while i < b.len() {
+        let (cp, n) = match ap_obj::wtf8::decode_at(b, i) {
+            Some(x) => x,
+            None => break,
+        };
+        if ap_obj::wtf8::is_surrogate(cp) {
+            if run < i {
+                let seg = String::from_utf8_lossy(&b[run..i]).into_owned();
+                out.extend_from_slice(nf(&seg).as_bytes());
+            }
+            ap_obj::wtf8::push_cp(&mut out, cp);
+            run = i + n;
+        }
+        i += n;
+    }
+    if run < b.len() {
+        let seg = String::from_utf8_lossy(&b[run..]).into_owned();
+        out.extend_from_slice(nf(&seg).as_bytes());
+    }
+    Some(Ok(Value::Str(PyString::from_wtf8(out))))
 }
 
 fn binop_by_name(name: &str, a: &Value, b: &Value) -> BResult {
@@ -6640,9 +6712,47 @@ fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
     out
 }
 
-pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
+/// B2/F1 (issue #48): CPython's filesystem-encoding refusal for a str that
+/// carries a lone surrogate.
+///
+/// CPython encodes str paths/env keys with `sys.getfilesystemencoding()`
+/// (utf-8 on this host) and the `surrogateescape` handler; a lone surrogate
+/// OUTSIDE DC80..DCFF is a `UnicodeEncodeError` whose position is a CODE
+/// POINT index (`os.stat('/tmp/\ud800')` -> position 5). A run of adjacent
+/// surrogates reports `characters in position N-M`, exactly like the print
+/// boundary (see builtins::print_encode_error).
+pub(crate) fn fs_encode_error(bytes: &[u8]) -> Flow {
+    let cps = ap_obj::wtf8::code_points(bytes);
+    let mut start = 0usize;
+    while start < cps.len() && !ap_obj::wtf8::is_surrogate(cps[start]) {
+        start += 1;
+    }
+    let mut end = start + 1;
+    while end < cps.len() && ap_obj::wtf8::is_surrogate(cps[end]) {
+        end += 1;
+    }
+    let msg = if end == start + 1 {
+        format!(
+            "'utf-8' codec can't encode character '\\u{:04x}' in position {}: surrogates not allowed",
+            cps.get(start).copied().unwrap_or(0),
+            start
+        )
+    } else {
+        format!(
+            "'utf-8' codec can't encode characters in position {}-{}: surrogates not allowed",
+            start,
+            end - 1
+        )
+    };
+    raise("UnicodeEncodeError", msg)
+}
+
+/// B2/F1 (issue #48): the raw BYTES of a str-like argument (a lone surrogate
+/// passes through as WTF-8). Same acceptance rules as [`str_arg`]
+/// (`__fspath__` coercion for path-likes).
+pub(crate) fn str_arg_wtf8(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
     match v {
-        Value::Str(x) => Ok(x.as_str().to_string()),
+        Value::Str(x) => Ok(x.as_bytes().to_vec()),
         // T2 (pytest safe_exists -> os.path.exists(Path)): path-like objects
         // coerce via __fspath__ (CPython os.fspath protocol).
         Value::Obj(_) => {
@@ -6658,7 +6768,7 @@ pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
                         Err(_) => crate::interp::call_value_pub3(&f, std::slice::from_ref(v))?,
                     };
                     match r {
-                        Value::Str(s) => Ok(s.as_str().to_string()),
+                        Value::Str(s) => Ok(s.as_bytes().to_vec()),
                         other => Err(raise(
                             "TypeError",
                             format!("{fname}() argument must be str, not {}", other.type_name()),
@@ -6675,6 +6785,33 @@ pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
             "TypeError",
             format!("{fname}() argument must be str, not {}", other.type_name()),
         )),
+    }
+}
+
+/// B2/F1 (issue #48): the generic `&str` coercion every native module entry
+/// takes.
+///
+/// A str carrying a lone surrogate has NO `&str` form (the fence), and
+/// CPython itself refuses it wherever the value crosses a filesystem/env
+/// boundary — the encoder raises `UnicodeEncodeError`. That is what this
+/// raises now (typed, never a panic). Pure-string consumers that must KEEP
+/// the surrogate (`os.path.join`, `textwrap`, `strftime`, ...) use
+/// [`str_arg_wtf8`] / [`str_bytes_arg`] instead.
+pub(crate) fn str_arg(v: &Value, fname: &str) -> Result<String, Flow> {
+    let b = str_arg_wtf8(v, fname)?;
+    match String::from_utf8(b) {
+        Ok(s) => {
+            // CPython refuses a NUL anywhere in a path/env value when it
+            // crosses to the OS ("ValueError: embedded null byte") — before
+            // the syscall, not as an OSError.
+            if s.contains('\0') {
+                return Err(raise("ValueError", "embedded null byte"));
+            }
+            Ok(s)
+        }
+        // Not valid UTF-8 => the payload carries a lone surrogate (the only
+        // way this tree mints such bytes).
+        Err(e) => Err(fs_encode_error(e.as_bytes())),
     }
 }
 
@@ -7732,13 +7869,26 @@ pub fn call_json(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
     }
 }
 
+/// CPython reports JSON positions as CODE POINT indices (`char N`) and
+/// 1-based columns; the scanner works in bytes, so translate on the way out
+/// (identical for ASCII, and a WTF-8 surrogate is one code point, three
+/// bytes — issue #48).
+fn cp_pos(doc: &[u8], pos: usize) -> usize {
+    let pos = pos.min(doc.len());
+    if doc.is_ascii() {
+        return pos;
+    }
+    ap_obj::wtf8::cp_len(&doc[..pos])
+}
+
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
-fn json_error(msg: &str, doc: &str, pos: usize) -> Flow {
+fn json_error(msg: &str, doc: &[u8], pos: usize) -> Flow {
     // CPython: "{msg}: line {l} column {c} (char {p})" — 1-based line/col.
     let (line, col) = line_col(doc, pos);
+    let cpos = cp_pos(doc, pos);
     let e = ExceptionValue::new(
         "JSONDecodeError",
-        vec![s(format!("{msg}: line {line} column {col} (char {pos})"))],
+        vec![s(format!("{msg}: line {line} column {col} (char {cpos})"))],
     );
     // Attach structured attrs for e.msg/e.lineno/e.colno/e.pos/e.doc reads
     // (attr_get hook consults EXC_ATTRS by object identity path — we stash the
@@ -7746,8 +7896,10 @@ fn json_error(msg: &str, doc: &str, pos: usize) -> Flow {
     let obj = None::<Value>;
     let _ = obj;
     EXC_ATTRS.with(|t| {
-        t.borrow_mut()
-            .insert(format!("json:{pos}:{line}:{col}:{msg}"), doc.to_string())
+        t.borrow_mut().insert(
+            format!("json:{pos}:{line}:{col}:{msg}"),
+            String::from_utf8_lossy(doc).into_owned(),
+        )
     });
     Flow::Raise(e)
 }
@@ -7762,29 +7914,47 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-fn json_error2(msg: &str, doc: &str, pos: usize) -> Flow {
+fn json_error2(msg: &str, doc: &[u8], pos: usize) -> Flow {
     let (line, col) = line_col(doc, pos);
+    let cpos = cp_pos(doc, pos);
     LAST_JSON_ERR.with(|c| {
-        *c.borrow_mut() = Some((msg.to_string(), line, col, pos as i64, doc.to_string()))
+        *c.borrow_mut() = Some((
+            msg.to_string(),
+            line,
+            col,
+            cpos as i64,
+            String::from_utf8_lossy(doc).into_owned(),
+        ))
     });
     Flow::Raise(ExceptionValue::new(
         "JSONDecodeError",
-        vec![s(format!("{msg}: line {line} column {col} (char {pos})"))],
+        vec![s(format!("{msg}: line {line} column {col} (char {cpos})"))],
     ))
 }
 
-fn line_col(doc: &str, pos: usize) -> (i64, i64) {
+/// 1-based (line, column) for a byte offset. BYTE-safe: `pos` may land inside
+/// a multi-byte sequence (or a WTF-8 surrogate, issue #48), so the scan never
+/// slices a `str` at a non-boundary.
+fn line_col(doc: &[u8], pos: usize) -> (i64, i64) {
     let upto = &doc[..pos.min(doc.len())];
-    let line = upto.matches('\n').count() as i64 + 1;
-    let col = match upto.rfind('\n') {
-        Some(idx) => (upto[idx + 1..].chars().count() + 1) as i64,
-        None => (upto.chars().count() + 1) as i64,
+    let line = upto.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
+    let col = match upto.iter().rposition(|&b| b == b'\n') {
+        Some(idx) => (ap_obj::wtf8::cp_len(&upto[idx + 1..]) + 1) as i64,
+        None => (ap_obj::wtf8::cp_len(upto) + 1) as i64,
     };
     (line, col)
 }
 
+/// Numeric token spans are ASCII by construction (the scanner only accepts
+/// digits, `-`, `.`, `e`, `+`), so a byte slice is always a valid `str` here.
+fn num_span(bytes: &[u8], a: usize, b: usize) -> String {
+    String::from_utf8_lossy(&bytes[a.min(bytes.len())..b.min(bytes.len())]).into_owned()
+}
+
 struct JsonParser<'a> {
-    doc: &'a str,
+    /// The document BYTES (WTF-8 when the input str carries a lone
+    /// surrogate — issue #48; every scanner offset is a byte offset into
+    /// this slice).
     bytes: &'a [u8],
     pos: usize,
     parse_float: Option<String>,
@@ -7845,7 +8015,7 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
             Ok(())
         } else {
-            Err(json_error2(msg, self.doc, self.pos))
+            Err(json_error2(msg, self.bytes, self.pos))
         }
     }
     fn parse_value(&mut self) -> Result<Value, Flow> {
@@ -7868,15 +8038,15 @@ impl<'a> JsonParser<'a> {
                 self.parse_lit("-Infinity", f(f64::NEG_INFINITY))
             }
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
-            _ => Err(json_error2("Expecting value", self.doc, self.pos)),
+            _ => Err(json_error2("Expecting value", self.bytes, self.pos)),
         }
     }
     fn parse_lit(&mut self, lit: &str, v: Value) -> Result<Value, Flow> {
-        if self.doc[self.pos..].starts_with(lit) {
+        if self.bytes[self.pos..].starts_with(lit.as_bytes()) {
             self.pos += lit.len();
             Ok(v)
         } else {
-            Err(json_error2("Expecting value", self.doc, self.pos))
+            Err(json_error2("Expecting value", self.bytes, self.pos))
         }
     }
     /// ppfix-json: scan the numeric token span once, then decode.
@@ -7888,7 +8058,7 @@ impl<'a> JsonParser<'a> {
     /// char 1, '1.'/'1e' -> "Extra data" at char 2, '[01]' -> "Expecting
     /// ',' delimiter" at char 2).
     fn parse_number(&mut self) -> Result<Value, Flow> {
-        let doc = self.doc;
+        let doc = self.bytes;
         let bytes = self.bytes;
         let start = self.pos;
         let mut p = start;
@@ -7921,8 +8091,8 @@ impl<'a> JsonParser<'a> {
                     p += 1;
                 }
             } else {
-                let text = &doc[start..int_end];
-                return self.finish_int(text, neg, start, int_end);
+                let text = num_span(doc, start, int_end);
+                return self.finish_int(&text, neg, start, int_end);
             }
         }
         if p < bytes.len() && (bytes[p] | 0x20) == b'e' {
@@ -7940,17 +8110,17 @@ impl<'a> JsonParser<'a> {
             } else {
                 // '1e'/'1e+' with no exponent digits: CPython scans only
                 // the '1', then Extra data at the 'e'
-                let text = &doc[start..int_end];
-                return self.finish_int(text, neg, start, int_end);
+                let text = num_span(doc, start, int_end);
+                return self.finish_int(&text, neg, start, int_end);
             }
         }
         self.pos = p;
         if !is_float {
-            let text = &doc[start..p];
-            return self.finish_int(text, neg, start, p);
+            let text = num_span(doc, start, p);
+            return self.finish_int(&text, neg, start, p);
         }
         // float span: one std f64 parse on the sliced span (grisu)
-        let text = &doc[start..p];
+        let text = num_span(doc, start, p);
         if let Some(pfn) = &self.parse_float {
             self.pos = p;
             return call_named(pfn, &[s(text)]);
@@ -7990,7 +8160,7 @@ impl<'a> JsonParser<'a> {
                 } else {
                     return Ok(Value::Int(
                         Int::parse_base10(text)
-                            .map_err(|_| json_error2("Expecting value", self.doc, start))?,
+                            .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
             } else {
@@ -7999,7 +8169,7 @@ impl<'a> JsonParser<'a> {
                 } else {
                     return Ok(Value::Int(
                         Int::parse_base10(text)
-                            .map_err(|_| json_error2("Expecting value", self.doc, start))?,
+                            .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
             };
@@ -8012,7 +8182,7 @@ impl<'a> JsonParser<'a> {
                 Err(_) => {
                     return Ok(Value::Int(
                         Int::parse_base10(text)
-                            .map_err(|_| json_error2("Expecting value", self.doc, start))?,
+                            .map_err(|_| json_error2("Expecting value", self.bytes, start))?,
                     ));
                 }
             }
@@ -8090,32 +8260,34 @@ impl<'a> JsonParser<'a> {
                 // unterminated: CPython reports the opening quote
                 return Err(json_error2(
                     "Unterminated string starting at",
-                    self.doc,
+                    self.bytes,
                     open,
                 ));
             }
             if p > span_start {
-                // bulk-copy the escape-free span (UTF-8 safe: see above)
-                if let Some(chunk) = self.doc.get(span_start..p) {
-                    out.extend_from_slice(chunk.as_bytes());
+                // bulk-copy the escape-free span (UTF-8 safe: see above).
+                // B2/F1 (issue #48): copy from the ORIGINAL bytes so a
+                // surrogate-carrying span keeps its WTF-8 payload (`doc` is
+                // a lossy offset-preserving view of the same length).
+                if let Some(chunk) = self.bytes.get(span_start..p) {
+                    out.extend_from_slice(chunk);
                 } else {
                     // truncated multi-byte char at the span end (EOF cut):
-                    // walk char-wise up to the boundary then raise
+                    // walk code points up to the boundary then raise
                     // Unterminated at the opening quote (old loop shape)
                     let mut q = span_start;
                     while q < p {
-                        let rest = &self.doc[q..];
-                        match rest.chars().next() {
-                            Some(ch) if q + ch.len_utf8() <= p => {
-                                ap_obj::wtf8::push_cp(&mut out, ch as u32);
-                                q += ch.len_utf8();
+                        match ap_obj::wtf8::decode_at(self.bytes, q) {
+                            Some((cp, n)) if q + n <= p => {
+                                ap_obj::wtf8::push_cp(&mut out, cp);
+                                q += n;
                             }
                             _ => break,
                         }
                     }
                     return Err(json_error2(
                         "Unterminated string starting at",
-                        self.doc,
+                        self.bytes,
                         open,
                     ));
                 }
@@ -8125,7 +8297,7 @@ impl<'a> JsonParser<'a> {
                 return Ok(out);
             }
             if sig == 3 {
-                return Err(json_error2("Invalid control character at", self.doc, p));
+                return Err(json_error2("Invalid control character at", self.bytes, p));
             }
             // --- backslash escape: p is the backslash
             self.pos = p + 1;
@@ -8133,7 +8305,7 @@ impl<'a> JsonParser<'a> {
                 None => {
                     return Err(json_error2(
                         "Unterminated string starting at",
-                        self.doc,
+                        self.bytes,
                         open,
                     ));
                 }
@@ -8157,7 +8329,7 @@ impl<'a> JsonParser<'a> {
                         || HEX_VAL[bytes[self.pos + 2] as usize] == 0xFF
                         || HEX_VAL[bytes[self.pos + 3] as usize] == 0xFF
                     {
-                        return Err(json_error2("Invalid \\uXXXX escape", self.doc, p + 1));
+                        return Err(json_error2("Invalid \\uXXXX escape", self.bytes, p + 1));
                     }
                     let cp = (HEX_VAL[bytes[self.pos] as usize] as u32) << 12
                         | (HEX_VAL[bytes[self.pos + 1] as usize] as u32) << 8
@@ -8193,7 +8365,7 @@ impl<'a> JsonParser<'a> {
                         if self.pos < bytes.len() && bytes[self.pos] == b'\\' {
                             return Err(json_error2(
                                 "Invalid \\uXXXX escape",
-                                self.doc,
+                                self.bytes,
                                 self.pos + 1,
                             ));
                         }
@@ -8208,7 +8380,7 @@ impl<'a> JsonParser<'a> {
                 // B6: any unrecognized escape must raise (the old catch-all
                 // pushed the escaped char literally, so '"\z"' parsed).
                 _ => {
-                    return Err(json_error2("Invalid \\escape", self.doc, p + 1));
+                    return Err(json_error2("Invalid \\escape", self.bytes, p + 1));
                 }
             }
         }
@@ -8235,7 +8407,7 @@ impl<'a> JsonParser<'a> {
                     if self.peek() == Some(b']') {
                         return Err(json_error2(
                             "Illegal trailing comma before end of array",
-                            self.doc,
+                            self.bytes,
                             comma_pos,
                         ));
                     }
@@ -8244,7 +8416,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(list(items));
                 }
-                _ => return Err(json_error2("Expecting ',' delimiter", self.doc, self.pos)),
+                _ => return Err(json_error2("Expecting ',' delimiter", self.bytes, self.pos)),
             }
         }
     }
@@ -8264,7 +8436,7 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string().map_err(|_| {
                 json_error2(
                     "Expecting property name enclosed in double quotes",
-                    self.doc,
+                    self.bytes,
                     self.pos,
                 )
             })?;
@@ -8295,7 +8467,7 @@ impl<'a> JsonParser<'a> {
                     if self.peek() == Some(b'}') {
                         return Err(json_error2(
                             "Illegal trailing comma before end of object",
-                            self.doc,
+                            self.bytes,
                             comma_pos,
                         ));
                     }
@@ -8304,7 +8476,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return self.finish_object(d, pairs);
                 }
-                _ => return Err(json_error2("Expecting ',' delimiter", self.doc, self.pos)),
+                _ => return Err(json_error2("Expecting ',' delimiter", self.bytes, self.pos)),
             }
         }
     }
@@ -8360,18 +8532,22 @@ impl<'a> JsonParser<'a> {
 }
 
 fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
-    // D9 (memperf audit 2026-11-06): the str path borrows the receiver
-    // (was: full String copy per loads — the doc itself is only re-copied
-    // into LAST_JSON_ERR on the error path).
-    let doc: std::borrow::Cow<'_, str> = match v {
-        Value::Str(x) => std::borrow::Cow::Borrowed(x.as_str()),
+    // D9 (memperf audit 2026-11-06): the str path BORROWS the receiver's
+    // bytes (no per-loads String copy; the doc is only re-materialized on the
+    // error path).
+    // B2/F1 (issue #48): the scanner runs on BYTES, so a Python str that
+    // already carries a lone surrogate parses instead of tripping the fence
+    // (the string builders re-mint WTF-8 payloads).
+    let doc_bytes: &[u8] = match v {
+        Value::Str(x) => x.as_bytes(),
         Value::Bytes(b) => {
-            std::borrow::Cow::Owned(String::from_utf8(b.to_vec()).map_err(|_| {
+            std::str::from_utf8(b.as_slice()).map_err(|_| {
                 raise(
                     "UnicodeDecodeError",
                     "'utf-8' codec can't decode byte in position: invalid continuation byte",
                 )
-            })?)
+            })?;
+            b.as_slice()
         }
         other => {
             return Err(raise(
@@ -8397,8 +8573,7 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
         .map(callable_name_pub)
         .transpose()?;
     let mut p = JsonParser {
-        doc: &doc,
-        bytes: doc.as_bytes(),
+        bytes: doc_bytes,
         pos: 0,
         parse_float,
         object_pairs_hook,
@@ -8406,8 +8581,8 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     };
     let out = p.parse_value()?;
     p.skip_ws();
-    if p.pos != doc.len() {
-        return Err(json_error2("Extra data", &doc, p.pos));
+    if p.pos != doc_bytes.len() {
+        return Err(json_error2("Extra data", doc_bytes, p.pos));
     }
     Ok(out)
 }
@@ -9259,7 +9434,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // to "." here, silently listing the cwd.
                 let path = match args.first() {
                     None => ".".to_string(),
-                    Some(Value::Str(x)) => x.as_str().to_string(),
+                    Some(Value::Str(x)) => str_arg(&Value::Str(x.clone()), "listdir")?,
                     Some(v @ Value::Obj(_)) => str_arg(v, "listdir")?,
                     Some(_) => {
                         return Err(Flow::Raise(crate::exc_hier::ExceptionValue::new(
@@ -10414,81 +10589,90 @@ pub fn call_posixpath(
     let r: BResult = (|| -> BResult {
         match name {
             "join" => {
-                let mut parts = Vec::new();
+                // B2/F1 (issue #48): posixpath is a code-point algorithm and
+                // WTF-8 is self-synchronizing — join on BYTES so a lone
+                // surrogate passes through (CPython: join('a\ud800','b')).
+                let mut parts: Vec<Vec<u8>> = Vec::new();
                 for a in args {
-                    parts.push(str_arg(a, "join")?);
+                    parts.push(path_bytes_arg(a, "join")?);
                 }
-                let mut joined = String::new();
+                let mut joined: Vec<u8> = Vec::new();
                 for p in parts {
-                    if p.starts_with('/') || joined.is_empty() {
+                    if p.starts_with(b"/") || joined.is_empty() {
                         // absolute part resets; empty accumulator adopts
                         joined = p;
-                    } else if joined.ends_with('/') {
-                        joined.push_str(&p);
+                    } else if joined.ends_with(b"/") {
+                        joined.extend_from_slice(&p);
                     } else {
-                        joined.push('/');
-                        joined.push_str(&p);
+                        joined.push(b'/');
+                        joined.extend_from_slice(&p);
                     }
                 }
-                Ok(s(joined))
+                Ok(pystr_bytes(joined))
             }
             "split" => {
-                let p = str_arg(required(args, "split")?, "split")?;
-                match p.rfind('/') {
+                let p = path_bytes_arg(required(args, "split")?, "split")?;
+                match p.iter().rposition(|&b| b == b'/') {
                     Some(idx) => {
                         let (head, tail) = p.split_at(idx);
                         Ok(tuple(vec![
-                            s(if head.is_empty() {
-                                "/".to_string()
+                            pystr_bytes(if head.is_empty() {
+                                b"/".to_vec()
                             } else {
-                                head.to_string()
+                                head.to_vec()
                             }),
-                            s(tail[1..].to_string()),
+                            pystr_bytes(tail[1..].to_vec()),
                         ]))
                     }
-                    None => Ok(tuple(vec![s(""), s(p)])),
+                    None => Ok(tuple(vec![s(""), pystr_bytes(p)])),
                 }
             }
             "splitext" => {
-                let p = str_arg(required(args, "splitext")?, "splitext")?;
-                let (base, ext) = split_ext(&p);
-                Ok(tuple(vec![s(base), s(ext)]))
+                let p = path_bytes_arg(required(args, "splitext")?, "splitext")?;
+                let (base, ext) = split_ext_bytes(&p);
+                Ok(tuple(vec![pystr_bytes(base), pystr_bytes(ext)]))
             }
             "splitdrive" => {
-                let p = str_arg(required(args, "splitdrive")?, "splitdrive")?;
-                Ok(tuple(vec![s(""), s(p)]))
+                let p = path_bytes_arg(required(args, "splitdrive")?, "splitdrive")?;
+                Ok(tuple(vec![s(""), pystr_bytes(p)]))
             }
             "dirname" => {
-                let p = str_arg(required(args, "dirname")?, "dirname")?;
-                Ok(s(match p.rfind('/') {
-                    Some(0) => "/".to_string(),
-                    Some(idx) => p[..idx].to_string(),
-                    None => String::new(),
+                let p = path_bytes_arg(required(args, "dirname")?, "dirname")?;
+                Ok(pystr_bytes(match p.iter().rposition(|&b| b == b'/') {
+                    Some(0) => b"/".to_vec(),
+                    Some(idx) => p[..idx].to_vec(),
+                    None => Vec::new(),
                 }))
             }
             "basename" => {
-                let p = str_arg(required(args, "basename")?, "basename")?;
-                Ok(s(match p.rfind('/') {
-                    Some(idx) => p[idx + 1..].to_string(),
+                let p = path_bytes_arg(required(args, "basename")?, "basename")?;
+                Ok(pystr_bytes(match p.iter().rposition(|&b| b == b'/') {
+                    Some(idx) => p[idx + 1..].to_vec(),
                     None => p,
                 }))
             }
-            "exists" | "lexists" => {
-                let p = str_arg(required(args, "exists")?, "exists")?;
-                Ok(Value::Bool(std::path::Path::new(&p).exists() || p == "/"))
-            }
-            "isdir" => {
-                let p = str_arg(required(args, "isdir")?, "isdir")?;
-                Ok(Value::Bool(std::path::Path::new(&p).is_dir()))
-            }
-            "isfile" => {
-                let p = str_arg(required(args, "isfile")?, "isfile")?;
-                Ok(Value::Bool(std::path::Path::new(&p).is_file()))
-            }
+            // CPython's os.path.exists/isdir/isfile/islink/lexists swallow
+            // (OSError, ValueError) — and UnicodeEncodeError IS a ValueError,
+            // so a lone-surrogate path answers False instead of raising.
+            "exists" | "lexists" => match str_arg(required(args, "exists")?, "exists") {
+                Ok(p) => Ok(Value::Bool(std::path::Path::new(&p).exists() || p == "/")),
+                Err(_) => Ok(Value::Bool(false)),
+            },
+            "isdir" => match str_arg(required(args, "isdir")?, "isdir") {
+                Ok(p) => Ok(Value::Bool(std::path::Path::new(&p).is_dir())),
+                Err(_) => Ok(Value::Bool(false)),
+            },
+            "isfile" => match str_arg(required(args, "isfile")?, "isfile") {
+                Ok(p) => Ok(Value::Bool(std::path::Path::new(&p).is_file())),
+                Err(_) => Ok(Value::Bool(false)),
+            },
             // A-3: real lstat-based islink (was a hardcoded false — broke
             // os.path.islink on every symlink once os.symlink landed).
             "islink" => {
-                let p = str_arg(required(args, "islink")?, "islink")?;
+                let p = match str_arg(required(args, "islink")?, "islink") {
+                    Ok(p) => p,
+                    Err(_) => return Ok(Value::Bool(false)),
+                };
                 let c_path = std::ffi::CString::new(p.as_str())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
                 // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
@@ -10509,27 +10693,33 @@ pub fn call_posixpath(
                 }
             }
             "ismount" => {
-                let p = str_arg(required(args, "ismount")?, "ismount")?;
-                Ok(Value::Bool(p == "/"))
+                let p = path_bytes_arg(required(args, "ismount")?, "ismount")?;
+                Ok(Value::Bool(p == b"/"))
             }
-            "normcase" => Ok(s(str_arg(required(args, "normcase")?, "normcase")?)),
+            "normcase" => Ok(pystr_bytes(path_bytes_arg(
+                required(args, "normcase")?,
+                "normcase",
+            )?)),
             "normpath" => {
-                let p = str_arg(required(args, "normpath")?, "normpath")?;
-                Ok(s(norm_path(&p)))
+                let p = path_bytes_arg(required(args, "normpath")?, "normpath")?;
+                Ok(pystr_bytes(norm_path_bytes(&p)))
             }
             "abspath" => {
-                let p = str_arg(required(args, "abspath")?, "abspath")?;
-                if p.starts_with('/') {
-                    Ok(s(norm_path(&p)))
+                let p = path_bytes_arg(required(args, "abspath")?, "abspath")?;
+                if p.starts_with(b"/") {
+                    Ok(pystr_bytes(norm_path_bytes(&p)))
                 } else {
                     let cwd =
                         std::env::current_dir().map_err(|e| raise("OSError", e.to_string()))?;
-                    Ok(s(norm_path(&format!("{}/{}", cwd.to_string_lossy(), p))))
+                    let mut full = cwd.to_string_lossy().as_bytes().to_vec();
+                    full.push(b'/');
+                    full.extend_from_slice(&p);
+                    Ok(pystr_bytes(norm_path_bytes(&full)))
                 }
             }
             "isabs" => {
-                let p = str_arg(required(args, "isabs")?, "isabs")?;
-                Ok(Value::Bool(p.starts_with('/')))
+                let p = path_bytes_arg(required(args, "isabs")?, "isabs")?;
+                Ok(Value::Bool(p.starts_with(b"/")))
             }
             // A-2 item 5: realpath with REAL symlink resolution — iterative
             // string walk per donor Lib/posixpath.py realpath/_joinrealpath
@@ -10740,6 +10930,88 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
     match r {
         Err(Flow::Next) => None,
         other => Some(other),
+    }
+}
+
+/// B2/F1 (issue #48): a path argument's WTF-8 BYTES (path-likes coerce via
+/// `__fspath__` exactly like [`str_arg`]).
+fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
+    str_arg_wtf8(v, fname)
+}
+
+/// B2/F1 (issue #48): mint a str from WTF-8 bytes.
+fn pystr_bytes(b: Vec<u8>) -> Value {
+    Value::Str(PyString::from_wtf8(b))
+}
+
+/// B2/F1 (issue #48): byte port of [`split_ext`] (see [`norm_path_bytes`]).
+fn split_ext_bytes(p: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let last_slash = p
+        .iter()
+        .rposition(|&b| b == b'/')
+        .map(|x| x + 1)
+        .unwrap_or(0);
+    let base = &p[last_slash..];
+    match base.iter().rposition(|&b| b == b'.') {
+        Some(idx) if idx > 0 => (
+            p[..last_slash + idx].to_vec(),
+            p[last_slash + idx..].to_vec(),
+        ),
+        _ => (p.to_vec(), Vec::new()),
+    }
+}
+
+/// B2/F1 (issue #48): byte port of [`norm_path`].
+///
+/// posixpath is a code-point algorithm; WTF-8 is self-synchronizing and the
+/// separators (`/` 0x2F, `.` 0x2E) can never occur inside a multi-byte
+/// sequence, so scanning bytes is code-point exact — a lone surrogate travels
+/// through untouched, exactly as in CPython.
+fn norm_path_bytes(p: &[u8]) -> Vec<u8> {
+    let (root, rest): (&[u8], &[u8]) = if !p.starts_with(b"/") {
+        (b"", p)
+    } else if !p[1..].starts_with(b"/") {
+        (b"/", &p[1..])
+    } else if !p[2..].starts_with(b"/") {
+        (b"//", &p[2..])
+    } else {
+        let mut i = 0usize;
+        while i < p.len() && p[i] == b'/' {
+            i += 1;
+        }
+        (b"/", &p[i..])
+    };
+    let absolute = !root.is_empty();
+    let mut out: Vec<&[u8]> = Vec::new();
+    for part in rest.split(|&b| b == b'/') {
+        if part.is_empty() || part == b"." {
+            continue;
+        }
+        if part == b".." {
+            if !out.is_empty() && *out.last().unwrap() != b".." {
+                out.pop();
+            } else if !absolute {
+                out.push(b"..");
+            }
+            continue;
+        }
+        out.push(part);
+    }
+    let mut joined: Vec<u8> = Vec::new();
+    for (i, part) in out.iter().enumerate() {
+        if i > 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(part);
+    }
+    if absolute {
+        let mut r = root.to_vec();
+        r.extend_from_slice(&joined);
+        r
+    } else if joined.is_empty() {
+        b".".to_vec()
+    } else {
+        joined
     }
 }
 
@@ -16135,7 +16407,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         if name == "BytesIO" {
                             bytes_arg(v)?
                         } else {
-                            str_arg(v, name)?.into_bytes()
+                            str_bytes_arg(v, name)?
                         }
                     }
                 };
@@ -16413,7 +16685,11 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         }
                         bytes_arg(data_v)?
                     } else {
-                        let text = str_arg(data_v, "write")?;
+                        // B2/F1 (issue #48): the argument is taken as WTF-8
+                        // BYTES — a lone surrogate is a legal StringIO
+                        // write in CPython (StringIO is in-memory and does
+                        // not encode at a boundary).
+                        let text = str_bytes_arg(data_v, "write")?;
                         let enc = {
                             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                             match a.get(&s("<encoding>")) {
@@ -16424,8 +16700,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         match enc.as_str() {
                             "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => {
                                 let mut out = Vec::with_capacity(text.len());
-                                for ch in text.chars() {
-                                    let cp = ch as u32;
+                                for cp in ap_obj::wtf8::code_points(&text) {
                                     if cp > 0xFF {
                                         return Err(raise(
                                             "UnicodeEncodeError",
@@ -16439,7 +16714,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                                 }
                                 out
                             }
-                            _ => text.into_bytes(),
+                            _ => text,
                         }
                     };
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -16512,7 +16787,13 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             }
                         }
                     }
-                    return Ok(i(n as i64));
+                    return Ok(i(if is_bytes_stream {
+                        n as i64
+                    } else {
+                        // CPython text streams return the CODE POINT count
+                        // (a lone surrogate is one char, three bytes).
+                        ap_obj::wtf8::cp_len(&payload) as i64
+                    }));
                 }
                 Err(raise("SystemError", "bad stream"))
             }
@@ -16537,11 +16818,34 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 stream_set_pos(v, np.max(0) as usize);
                 Ok(i(np.max(0)))
             }
+            // B2/F1 (issue #48): CPython's IOBase.writelines — one write()
+            // dispatch per item (a lone surrogate rides the write path).
+            "writelines" => {
+                let v = required(args, "writelines")?;
+                let items = match args.get(1) {
+                    Some(Value::List(l)) => l.items().to_vec(),
+                    Some(Value::Tuple(t)) => t.0.to_vec(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("'{}' object is not iterable", other.type_name()),
+                        ))
+                    }
+                    None => return Err(raise("TypeError", "writelines() missing argument")),
+                };
+                for item in items {
+                    crate::builtins::call_method_pub(&v, "write", std::slice::from_ref(&item))?;
+                }
+                Ok(Value::None)
+            }
             "getvalue" => {
                 let (data, _, _) = stream_parts(required(args, "getvalue")?)?;
                 if let Value::Obj(o) = required(args, "getvalue")? {
                     if o.name == "StringIO" {
-                        return Ok(s(String::from_utf8_lossy(&data).to_string()));
+                        // B2/F1 (issue #48): the buffer is WTF-8 — a lone
+                        // surrogate written into the stream must come back
+                        // unchanged (from_utf8_lossy turned it into U+FFFD).
+                        return Ok(Value::Str(PyString::from_wtf8(data)));
                     }
                 }
                 Ok(Value::Bytes(Gc::new(data)))
@@ -18374,7 +18678,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     let mname = match name {
                         "read" | "readline" | "write" | "tell" | "seek" | "getvalue" | "close"
                         | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
-                        | "flush" | "truncate" => {
+                        | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
                         }
                         _ => return None,
@@ -18689,6 +18993,7 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             | ("pystr", "isnumeric")
             | ("pystr", "isdecimal")
             | ("pystr", "format")
+            | ("pystr", "format_map")
             | ("pystr", "rindex")
             | ("pystr", "__len__")
             // bytes surface.
@@ -22596,6 +22901,56 @@ pub fn call_builtin_values(
                 ))
             }
             ("pyint", "__len__") => Err(raise("TypeError", "object of type 'int' has no len()")),
+            // B2/F1 (issue #48): str.format_map was MISSING (AttributeError,
+            // so the whole shape exited rc 1). CPython resolves named fields
+            // against the mapping — exactly what `format(**mapping)` does
+            // here, so the arm delegates with the dict's items as kwargs.
+            ("pystr", "format_map") => {
+                let dmap = a(1)
+                    .ok_or_else(|| raise("TypeError", "format_map() missing required argument"))?;
+                let entries: Vec<(String, Value)> = match &dmap {
+                    Value::Dict(dd) => {
+                        let mut kv: Vec<(String, Value)> = Vec::new();
+                        for (k, val) in dd.items().iter() {
+                            match k {
+                                Value::Str(ks) => match ks.as_str_opt() {
+                                    Some(s) => kv.push((s.to_string(), val.clone())),
+                                    // A surrogate-bearing key is legal text but
+                                    // has no `&str` form; the field lookup uses
+                                    // `String` keys, so it can only miss.
+                                    None => {
+                                        return Err(raise(
+                                            "KeyError",
+                                            String::from_utf8_lossy(ks.as_bytes()).into_owned(),
+                                        ))
+                                    }
+                                },
+                                other => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "format_map() argument must be a mapping, got {}",
+                                            other.type_name()
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
+                        kv
+                    }
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "format_map() argument must be a mapping, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
+                call_native("pystr", "format", std::slice::from_ref(&recv), &entries)
+                    .unwrap_or_else(|| Err(raise("AttributeError", "format")))
+            }
             ("pystr", "format") => {
                 if let Value::Str(tmpl) = &recv {
                     let mut pos_args: Vec<Value> = Vec::new();
@@ -22686,19 +23041,14 @@ pub fn call_builtin_values(
                             saw_manual = true;
                             pos_args.get(idx).cloned().unwrap_or(Value::None)
                         } else {
-                            let key = s(name_str.clone());
                             match kwargs.iter().find(|(k, _)| *k == name_str) {
                                 Some((_, v)) => v.clone(),
                                 None => {
-                                    return Err(raise(
-                                        "KeyError",
-                                        crate::builtins::builtin_repr(std::slice::from_ref(&key))
-                                            .map(|x| match x {
-                                                Value::Str(sv) => sv.as_str().to_string(),
-                                                _ => String::new(),
-                                            })
-                                            .unwrap_or_default(),
-                                    ));
+                                    // CPython raises KeyError(key): the RAW
+                                    // field name (KeyError.__str__ adds the
+                                    // repr quotes itself — pre-quoting here
+                                    // double-quoted the message).
+                                    return Err(raise("KeyError", name_str.clone()));
                                 }
                             }
                         };
@@ -22708,26 +23058,26 @@ pub fn call_builtin_values(
                                 "cannot switch from automatic field numbering to manual field specification",
                             ));
                         }
-                        let rendered0 = match conv.as_str() {
-                            "r" => crate::builtins::builtin_repr(std::slice::from_ref(&value))
-                                .map(|x| match x {
-                                    Value::Str(sv) => sv.as_str().to_string(),
-                                    _ => String::new(),
-                                })
-                                .unwrap_or_default(),
-                            "s" => crate::builtins::py_str_of(&value).unwrap_or_default(),
-                            "a" => crate::builtins::builtin_repr(std::slice::from_ref(&value))
-                                .map(|x| match x {
-                                    Value::Str(sv) => sv.as_str().to_string(),
-                                    _ => String::new(),
-                                })
-                                .unwrap_or_default(),
-                            _ => String::new(),
-                        };
                         let rendered = if conv.is_empty() || conv == "s" {
                             crate::format::format_value(&value, &spec).map_err(Flow::from_py)?
                         } else {
-                            ap_obj::PyString::new(rendered0)
+                            // B2/F1 (issue #48): only !r / !a reach here, and
+                            // they render through repr (which escapes a lone
+                            // surrogate). Evaluated LAZILY — the old eager
+                            // `py_str_of` arm ran for !s too and tripped the
+                            // as_str fence on a surrogate-bearing value.
+                            let rendered0 = match conv.as_str() {
+                                "r" | "a" => {
+                                    crate::builtins::builtin_repr(std::slice::from_ref(&value))
+                                        .map(|x| match x {
+                                            Value::Str(sv) => sv.as_bytes().to_vec(),
+                                            _ => Vec::new(),
+                                        })
+                                        .unwrap_or_default()
+                                }
+                                _ => Vec::new(),
+                            };
+                            ap_obj::PyString::from_wtf8(rendered0)
                         };
                         out.extend_from_slice(rendered.as_bytes());
                         i = j + 1;
@@ -23091,7 +23441,9 @@ fn frozenset_of(items: Vec<Value>) -> std::sync::Arc<ap_obj::dict::PySet> {
 fn stream_payload(v: &Value, data: Vec<u8>) -> Value {
     if let Value::Obj(o) = v {
         if matches!(o.name.as_str(), "StringIO" | "TextIOWrapper") {
-            return s(String::from_utf8_lossy(&data).to_string());
+            // B2/F1 (issue #48): text payloads are WTF-8 (a read() of a
+            // surrogate-carrying buffer must not degrade to U+FFFD).
+            return Value::Str(PyString::from_wtf8(data));
         }
     }
     Value::Bytes(Gc::new(data))

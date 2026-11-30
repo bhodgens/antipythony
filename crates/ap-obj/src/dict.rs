@@ -629,12 +629,12 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // CPython) equal their string — SC.A == "a".
         (Value::Str(_), Value::Obj(_)) | (Value::Obj(_), Value::Str(_)) => {
             match (str_payload(a), str_payload(b), a, b) {
-                (Some(p), _, Value::Str(i), _) => p == i.as_str(),
-                (_, Some(p), Value::Str(i), _) => p == i.as_str(),
+                (Some(p), _, Value::Str(i), _) => p.as_bytes() == i.as_bytes(),
+                (_, Some(p), Value::Str(i), _) => p.as_bytes() == i.as_bytes(),
                 // Issue #9: Obj-first order (dict stored a str-subclass key,
                 // query is the plain str) — compare the payload either way.
-                (Some(p), _, _, Value::Str(i)) => p == i.as_str(),
-                (_, Some(p), _, Value::Str(i)) => p == i.as_str(),
+                (Some(p), _, _, Value::Str(i)) => p.as_bytes() == i.as_bytes(),
+                (_, Some(p), _, Value::Str(i)) => p.as_bytes() == i.as_bytes(),
                 _ => false,
             }
         }
@@ -658,7 +658,7 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 let xs = str_payload_of_obj(x);
                 let ys = str_payload_of_obj(y);
                 if let (Some(a), Some(b)) = (xs, ys) {
-                    return a == b;
+                    return a.as_bytes() == b.as_bytes();
                 }
             }
             // 02.08f (s026): union markers compare structurally by ARMS —
@@ -747,7 +747,10 @@ pub(crate) fn int_payload(v: &Value) -> Option<Int> {
 /// Issue #9: str-SUBCLASS instances (pygments `class include(str)`) park
 /// their string under __ap_str__ (the builtin-base ctor path) — the same
 /// payload rules apply: eq/hash/join key by the string.
-pub(crate) fn str_payload(v: &Value) -> Option<String> {
+/// B2/F1 (issue #48): the string payload of a str-derived instance as WTF-8
+/// BYTES — a payload may carry a lone surrogate (the `String` accessor would
+/// return None and equality silently fell through to identity).
+pub(crate) fn str_payload(v: &Value) -> Option<crate::wtf8::Wtf8Bytes> {
     match v {
         Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -755,7 +758,7 @@ pub(crate) fn str_payload(v: &Value) -> Option<String> {
                 .get_str("_value_")
                 .or_else(|| attrs.get_str("__ap_str__"))
             {
-                Some(Value::Str(s)) => Some(s.as_str().to_string()),
+                Some(Value::Str(s)) => Some(crate::wtf8::Wtf8Bytes::new(s.as_bytes().into())),
                 _ => None,
             }
         }
@@ -765,7 +768,7 @@ pub(crate) fn str_payload(v: &Value) -> Option<String> {
 
 /// Issue #9: __ap_str__ payload of a UserInstance (str-subclass instances).
 /// Presence-gated: only the builtin-base str ctor parks this key.
-pub(crate) fn str_payload_of_obj(o: &crate::object::PyObject) -> Option<String> {
+pub(crate) fn str_payload_of_obj(o: &crate::object::PyObject) -> Option<crate::wtf8::Wtf8Bytes> {
     if o.kind != crate::object::ObjKind::UserInstance {
         return None;
     }
@@ -775,7 +778,7 @@ pub(crate) fn str_payload_of_obj(o: &crate::object::PyObject) -> Option<String> 
         .unwrap_or_else(|p| p.into_inner())
         .get_str("__ap_str__")
     {
-        Some(Value::Str(s)) => Some(s.as_str().to_string()),
+        Some(Value::Str(s)) => Some(crate::wtf8::Wtf8Bytes::new(s.as_bytes().into())),
         _ => None,
     }
 }

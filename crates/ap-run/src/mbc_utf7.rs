@@ -1,4 +1,16 @@
 use crate::builtins_modules::raise;
+
+/// Append the UTF-16BE code unit(s) for `cp` (a lone surrogate is ONE unit,
+/// an astral code point becomes a surrogate PAIR) — the RFC 2152 form.
+fn push_utf16_units(cp: u32, units: &mut Vec<u16>) {
+    if cp <= 0xFFFF {
+        units.push(cp as u16);
+    } else {
+        let v = cp - 0x1_0000;
+        units.push(0xD800 | (v >> 10) as u16);
+        units.push(0xDC00 | (v & 0x3FF) as u16);
+    }
+}
 /// UTF-7 (RFC 2152): the pure-Python wrapper path. Direct chars pass through;
 /// '+' encodes as '+-'; other non-direct chars encode as a modified-base64
 /// UTF-16BE run terminated by '-'. Direct set: alphanumerics plus
@@ -27,28 +39,21 @@ pub fn utf_7_encode(text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> 
         } else if direct(c) {
             out.push(c as u8);
         } else {
-            if ap_obj::wtf8::is_surrogate(c) {
-                return Err(raise(
-                    "UnicodeEncodeError",
-                    format!(
-                        "'utf-7' codec can't encode character '\\u{:04x}' in position {}: surrogates not allowed",
-                        c,
-                        i - 1
-                    ),
-                ));
-            }
-            // modified-base64 run: accumulate consecutive non-direct chars
-            let mut units: Vec<u16> = vec![u16::try_from(c)
-                .map_err(|_| raise("UnicodeEncodeError", "surrogates not allowed in utf-7"))?];
+            // modified-base64 run: accumulate consecutive non-direct chars as
+            // UTF-16BE CODE UNITS. RFC 2152 encodes the UTF-16 form, so a
+            // lone surrogate is ONE unit (`'\ud800'.encode('utf-7')` ->
+            // b'+2AA-', CPython 3.14.7) and an astral char is a surrogate
+            // PAIR (issue #48: the old arm rejected surrogates outright and
+            // silently DROPPED astral units).
+            let mut units: Vec<u16> = Vec::new();
+            push_utf16_units(c, &mut units);
             while i < cps.len() {
                 let nc = cps[i];
                 if nc == 0x2B || direct(nc) {
                     break;
                 }
                 i += 1;
-                if let Ok(u) = u16::try_from(nc) {
-                    units.push(u);
-                }
+                push_utf16_units(nc, &mut units);
             }
             out.push(b'+');
             // UTF-16BE bytes -> base64 WITHOUT padding, '+' instead of '/'.
@@ -74,14 +79,9 @@ pub fn utf_7_encode(text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> 
                 let sextet = (acc << (6 - nbits)) & 0x3F;
                 out.push(ALPHA[sextet as usize]);
             }
-            // a '-' terminator is needed when the next char would otherwise
-            // continue the base64 run (alphanumeric)
-            if i < cps.len() {
-                let nc = cps[i];
-                if (nc < 0x80 && (nc as u8).is_ascii_alphanumeric()) || nc == 0x2B || nc == 0x2D {
-                    out.push(b'-');
-                }
-            }
+            // CPython ALWAYS terminates the shifted run with '-'
+            // ('\ud800'.encode('utf-7') == b'+2AA-' — even at end of string).
+            out.push(b'-');
         }
     }
     Ok(out)
@@ -151,9 +151,10 @@ pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, 
                     continue;
                 }
             }
-            if let Some(ch) = char::from_u32(u as u32) {
-                push_ch(&mut out, ch);
-            }
+            // B2/F1 (issue #48): a lone surrogate unit is a legal utf-7
+            // payload (`b'+2AA-'` -> '\ud800', CPython 3.14.7) — emit the
+            // CODE POINT, not a `char` (which cannot hold one).
+            ap_obj::wtf8::push_cp(&mut out, u as u32);
             k += 1;
         }
     }

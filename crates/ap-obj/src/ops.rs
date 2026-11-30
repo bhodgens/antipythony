@@ -55,7 +55,7 @@ pub fn binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
                 Value::Tuple(t) => t.0.to_vec(),
                 other => vec![other.clone()],
             };
-            return crate::str_repr::percent_format(fmt.as_str(), &args);
+            return crate::str_repr::percent_format(fmt.as_bytes(), &args);
         }
     }
     match op {
@@ -442,7 +442,7 @@ fn float_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
                     Value::List(l) => l.items().to_vec(),
                     other => vec![other.clone()],
                 };
-                return crate::str_repr::percent_format(fmt.as_str(), &args);
+                return crate::str_repr::percent_format(fmt.as_bytes(), &args);
             }
             if bf == 0.0 {
                 return Err(PyException::zero_division());

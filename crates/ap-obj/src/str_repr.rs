@@ -103,25 +103,29 @@ use crate::value::Value;
 /// conversions (%s %r %d %i %u %f %F %e %E %g %G %x %X %o %c %%) with the
 /// `%-09.3f` flag/width/precision vocabulary. Mapping-key %(name)s is
 /// supported when `args` is a single dict (02.04: argparse's action __str__).
-pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
+pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> {
     use crate::value::Value;
     // Mapping form: fmt % dict — %(key)s pulls named values.
     let mapping: Option<crate::dict::PyDict> = match args {
         [Value::Dict(d)] => Some((**d).clone()),
         _ => None,
     };
-    let mut out = String::new();
+    // B2/F1 (issue #48): the output is WTF-8 BYTES — a `%s`/`%c` argument or
+    // the format string itself may carry a lone surrogate, which no `str`
+    // (and therefore no `String`) can hold.
+    let mut out: Vec<u8> = Vec::new();
     let mut arg_i = 0usize;
-    let mut chars = fmt.chars().peekable();
+    let cps: Vec<u32> = crate::wtf8::code_points(fmt);
+    let mut chars = cps.iter().copied().peekable();
     while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
+        if c != b'%' as u32 {
+            crate::wtf8::push_cp(&mut out, c);
             continue;
         }
         // %%
-        if chars.peek() == Some(&'%') {
+        if chars.peek() == Some(&(b'%' as u32)) {
             chars.next();
-            out.push('%');
+            out.push(b'%');
             continue;
         }
         // flags
@@ -135,14 +139,14 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
         // then fall through to the shared spec machinery; the keyed value
         // becomes the conversion argument.
         let mut mapping_key: Option<String> = None;
-        if chars.peek() == Some(&'(') {
+        if chars.peek() == Some(&(b'(' as u32)) {
             chars.next();
             let mut key = String::new();
             for ch in chars.by_ref() {
-                if ch == ')' {
+                if ch == ')' as u32 {
                     break;
                 }
-                key.push(ch);
+                key.push(char::from_u32(ch).unwrap_or('\u{FFFD}'));
             }
             if mapping.is_none() {
                 return Err(PyException::new("TypeError", "format requires a mapping"));
@@ -150,24 +154,24 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
             mapping_key = Some(key);
         }
         loop {
-            match chars.peek() {
-                Some('-') => {
+            match chars.peek().copied() {
+                Some(c) if c == b'-' as u32 => {
                     left_align = true;
                     chars.next();
                 }
-                Some('+') => {
+                Some(c) if c == b'+' as u32 => {
                     plus = true;
                     chars.next();
                 }
-                Some(' ') => {
+                Some(c) if c == b' ' as u32 => {
                     space = true;
                     chars.next();
                 }
-                Some('0') => {
+                Some(c) if c == b'0' as u32 => {
                     zero_pad = true;
                     chars.next();
                 }
-                Some('#') => {
+                Some(c) if c == b'#' as u32 => {
                     alt = true;
                     chars.next();
                 }
@@ -177,7 +181,7 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
         // width — literal digits or `*` (next arg / keyed value; negative
         // flips to left-align per CPython).
         let mut width: Option<usize> = None;
-        if chars.peek() == Some(&'*') {
+        if chars.peek() == Some(&(b'*' as u32)) {
             chars.next();
             let wv = if let Some(key) = &mapping_key {
                 let d = mapping.as_ref().expect("mapping checked at key parse");
@@ -208,21 +212,25 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 width = Some(w as usize);
             }
         } else {
-            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+            while let Some(d) = chars
+                .peek()
+                .and_then(|c| char::from_u32(*c))
+                .and_then(|ch| ch.to_digit(10))
+            {
                 width = Some(width.unwrap_or(0) * 10 + d as usize);
                 chars.next();
             }
         }
         // precision
         let mut precision: Option<usize> = None;
-        if chars.peek() == Some(&'.') {
+        if chars.peek() == Some(&(b'.' as u32)) {
             chars.next();
             // T5-R1 (timeit.format_time): `.*` — dynamic precision from the
             // next arg / keyed value (negative = per CPython a missing
             // precision for the consumed arg; the value is taken abs and 0
             // means "no precision", matching CPython's %.0f-style handling
             // of a 0 star for s/r but explicit 0 for numeric convs).
-            if chars.peek() == Some(&'*') {
+            if chars.peek() == Some(&(b'*' as u32)) {
                 chars.next();
                 let pv = if let Some(key) = &mapping_key {
                     let d = mapping.as_ref().expect("mapping checked at key parse");
@@ -252,7 +260,11 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 }
             } else {
                 let mut p = 0usize;
-                while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                while let Some(d) = chars
+                    .peek()
+                    .and_then(|c| char::from_u32(*c))
+                    .and_then(|ch| ch.to_digit(10))
+                {
                     p = p * 10 + d as usize;
                     chars.next();
                 }
@@ -260,10 +272,14 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
             }
         }
         // length modifiers (h/l/L) — accepted and ignored
-        while matches!(chars.peek(), Some('h') | Some('l') | Some('L')) {
+        while matches!(
+            chars.peek().copied(),
+            Some(c) if c == b'h' as u32 || c == b'l' as u32 || c == b'L' as u32
+        ) {
             chars.next();
         }
-        let conv = chars.next().unwrap_or('%');
+        let conv_cp = chars.next().unwrap_or(b'%' as u32);
+        let conv = char::from_u32(conv_cp).unwrap_or('\u{FFFD}');
         let arg = if let Some(key) = &mapping_key {
             let d = mapping.as_ref().expect("mapping checked at key parse");
             match d.get(&Value::Str(crate::PyString::new(key.clone()))) {
@@ -275,22 +291,24 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
             arg_i += 1;
             a
         };
-        let rendered = match conv {
+        let rendered: Vec<u8> = match conv {
             's' => {
-                let s = match &arg {
-                    Value::Str(x) => x.as_str().to_string(),
-                    other => crate::ops::to_str(other)?,
+                // B2/F1: a str argument contributes its BYTES (a lone
+                // surrogate is one code point; `as_str()` is the fence).
+                let mut s: Vec<u8> = match &arg {
+                    Value::Str(x) => x.as_bytes().to_vec(),
+                    other => crate::ops::to_str(other)?.into_bytes(),
                 };
-                match precision {
-                    Some(p) => s.chars().take(p).collect::<String>(),
-                    None => s,
+                if let Some(p) = precision {
+                    s = truncate_cps(&s, p).to_vec();
                 }
+                s
             }
             'r' => {
                 let s = crate::ops::repr(&arg)?;
                 match precision {
-                    Some(p) => s.chars().take(p).collect::<String>(),
-                    None => s,
+                    Some(p) => truncate_cps(s.as_bytes(), p).to_vec(),
+                    None => s.into_bytes(),
                 }
             }
             'd' | 'i' | 'u' => {
@@ -312,7 +330,7 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 } else {
                     ""
                 };
-                format!("{}{}", sign, digits)
+                format!("{}{}", sign, digits).into_bytes()
             }
             'f' | 'F' => {
                 let f = float_of(&arg)?;
@@ -329,7 +347,9 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 };
                 let body = s.trim_start_matches('-').to_string();
                 let conv_ch = if conv == 'F' { 'F' } else { 'f' };
-                format!("{}{}{}", sign, body, /*placeholder*/ "").replace('e', &conv_ch.to_string())
+                format!("{}{}{}", sign, body, /*placeholder*/ "")
+                    .replace('e', &conv_ch.to_string())
+                    .into_bytes()
             }
             'e' | 'E' => {
                 let f = float_of(&arg)?;
@@ -338,11 +358,11 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 let s = fix_exp_notation(&s);
                 let s = if conv == 'E' { s.to_uppercase() } else { s };
                 if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
-                    format!("-{}", s.trim_start_matches('-'))
+                    format!("-{}", s.trim_start_matches('-')).into_bytes()
                 } else if plus {
-                    format!("+{}", s)
+                    format!("+{}", s).into_bytes()
                 } else {
-                    s
+                    s.into_bytes()
                 }
             }
             'g' | 'G' => {
@@ -353,11 +373,11 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 let s = trim_g_trailing(f, &s, p);
                 let s = if conv == 'G' { s.to_uppercase() } else { s };
                 if f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
-                    format!("-{}", s.trim_start_matches('-'))
+                    format!("-{}", s.trim_start_matches('-')).into_bytes()
                 } else if plus {
-                    format!("+{}", s)
+                    format!("+{}", s).into_bytes()
                 } else {
-                    s
+                    s.into_bytes()
                 }
             }
             'x' | 'X' => {
@@ -394,7 +414,7 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 } else {
                     ""
                 };
-                format!("{}{}{}", sign, prefix, s)
+                format!("{}{}{}", sign, prefix, s).into_bytes()
             }
             'o' => {
                 let n = int_of(&arg)?;
@@ -418,32 +438,41 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                     ""
                 };
                 let prefix = if alt { "0o" } else { "" };
-                format!("{}{}{}", sign, prefix, s)
+                format!("{}{}{}", sign, prefix, s).into_bytes()
             }
             'c' => match &arg {
                 Value::Str(x) => {
-                    let mut it = x.as_str().chars();
-                    match (it.next(), it.next()) {
-                        (Some(ch), None) => ch.to_string(),
+                    // B2/F1: `%c` takes ONE code point — a lone surrogate
+                    // counts as one (CPython: '\ud800' % () style is legal).
+                    let cps = x.code_points();
+                    match cps.as_slice() {
+                        [cp] => {
+                            let mut b = Vec::with_capacity(3);
+                            crate::wtf8::push_cp(&mut b, *cp);
+                            b
+                        }
                         _ => return Err(PyException::new("TypeError", "%c requires int or char")),
                     }
                 }
                 other => {
                     let n = int_of(other)?;
-                    match char::from_u32(clamp_i64_to_u32(n)) {
-                        Some(ch) => ch.to_string(),
-                        None => {
-                            return Err(PyException::new(
-                                "OverflowError",
-                                "%c arg not in range(0x110000)",
-                            ))
-                        }
+                    let cp = clamp_i64_to_u32(n);
+                    // Surrogates are VALID `%c` arguments in CPython
+                    // (0xD800 <= cp <= 0xDFFF => a lone surrogate).
+                    if cp > 0x10FFFF {
+                        return Err(PyException::new(
+                            "OverflowError",
+                            "%c arg not in range(0x110000)",
+                        ));
                     }
+                    let mut b = Vec::with_capacity(4);
+                    crate::wtf8::push_cp(&mut b, cp);
+                    b
                 }
             },
-            '%' => "%".to_string(),
+            '%' => vec![b'%'],
             other => {
-                let idx = fmt.chars().count() - 1 - chars.clone().count();
+                let idx = cps.len() - 1 - chars.clone().count();
                 return Err(PyException::new(
                     "ValueError",
                     format!(
@@ -453,12 +482,14 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                 ));
             }
         };
-        // width padding
-        let padded = match width {
-            Some(w) if rendered.chars().count() < w => {
-                let pad_n = w - rendered.chars().count();
+        // width padding (width counts CODE POINTS — a lone surrogate is one)
+        let padded: Vec<u8> = match width {
+            Some(w) if crate::wtf8::cp_len(&rendered) < w => {
+                let pad_n = w - crate::wtf8::cp_len(&rendered);
                 if left_align {
-                    format!("{}{}", rendered, " ".repeat(pad_n))
+                    let mut b = rendered.clone();
+                    b.extend(std::iter::repeat(b' ').take(pad_n));
+                    b
                 } else if zero_pad
                     && matches!(
                         conv,
@@ -466,20 +497,26 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
                     )
                 {
                     // zero-padding goes after the sign/prefix
-                    if let Some(rest) = rendered.strip_prefix('-') {
-                        format!("-{}{}", "0".repeat(pad_n), rest)
-                    } else if let Some(rest) = rendered.strip_prefix('+') {
-                        format!("+{}{}", "0".repeat(pad_n), rest)
+                    let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
+                    if matches!(rendered.first(), Some(b'-') | Some(b'+')) {
+                        b.push(rendered[0]);
+                        b.extend(std::iter::repeat(b'0').take(pad_n));
+                        b.extend_from_slice(&rendered[1..]);
                     } else {
-                        format!("{}{}", "0".repeat(pad_n), rendered)
+                        b.extend(std::iter::repeat(b'0').take(pad_n));
+                        b.extend_from_slice(&rendered);
                     }
+                    b
                 } else {
-                    format!("{}{}", " ".repeat(pad_n), rendered)
+                    let mut b: Vec<u8> = Vec::with_capacity(rendered.len() + pad_n);
+                    b.extend(std::iter::repeat(b' ').take(pad_n));
+                    b.extend_from_slice(&rendered);
+                    b
                 }
             }
             _ => rendered,
         };
-        out.push_str(&padded);
+        out.extend_from_slice(&padded);
     }
     // Mapping form consumes the dict as a whole (arg_i stays 0).
     if mapping.is_none() && arg_i < args.len() {
@@ -488,7 +525,36 @@ pub fn percent_format(fmt: &str, args: &[Value]) -> Result<Value, PyException> {
             "not all arguments converted during string formatting",
         ));
     }
-    Ok(Value::Str(crate::PyString::new(out)))
+    // B2/F1: `from_wtf8` re-classifies surrogate-free payloads into the
+    // Ascii/Unicode arms, so every existing consumer path is unchanged.
+    Ok(Value::Str(crate::PyString::from_wtf8(out)))
+}
+
+/// B2/F1 (issue #48): the first `n` CODE POINTS of a WTF-8 payload.
+///
+/// `str::chars().take(n)` cannot be used: a lone surrogate is one code point
+/// spread over three bytes, and a `char` can never hold it. ASCII and valid
+/// UTF-8 keep the exact `char_indices` boundary; a surrogate payload walks
+/// the WTF-8 decoder.
+fn truncate_cps(b: &[u8], n: usize) -> &[u8] {
+    if let Ok(s) = std::str::from_utf8(b) {
+        return match s.char_indices().nth(n) {
+            Some((i, _)) => &b[..i],
+            None => b,
+        };
+    }
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while k < n {
+        match crate::wtf8::decode_at(b, i) {
+            Some((_, len)) => {
+                i += len;
+                k += 1;
+            }
+            None => return b,
+        }
+    }
+    &b[..i]
 }
 
 fn fix_exp_notation(s: &str) -> String {
