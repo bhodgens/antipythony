@@ -5163,6 +5163,49 @@ pub fn instantiate(
     // carry the class payload back-ref so except-as / isinstance see the
     // real class (e001/e007).
     if t.flags.is_exception && init_f.as_ref().is_none_or(|f| !is_user_function(f)) {
+        // gh #41: CPython's OSError.__new__ applies the errno->subclass
+        // dispatch table (exceptions.c get_oserror) at CONSTRUCTION: any
+        // direct OSError(errno, ...) call with a mapped errno returns the
+        // SUBCLASS instance (FileNotFoundError etc.), not OSError. Mirror
+        // the io_flow table in builtins_modules.rs exactly (same darwin
+        // errno numbers; ground-truthed vs CPython 3.14.7 OSError(N)).
+        if t.name == "OSError" {
+            if let Some(eno) = args
+                .first()
+                .and_then(|v| v.as_int())
+                .and_then(|n| n.to_i64())
+            {
+                let mapped = match eno {
+                    1 | 13 | 107 => "PermissionError",
+                    2 => "FileNotFoundError",
+                    3 => "ProcessLookupError",
+                    4 => "InterruptedError",
+                    10 => "ChildProcessError",
+                    17 => "FileExistsError",
+                    20 => "NotADirectoryError",
+                    21 => "IsADirectoryError",
+                    32 | 58 => "BrokenPipeError",
+                    35 | 36 | 37 => "BlockingIOError",
+                    53 => "ConnectionAbortedError",
+                    54 => "ConnectionResetError",
+                    60 => "TimeoutError",
+                    61 => "ConnectionRefusedError",
+                    _ => "",
+                };
+                if !mapped.is_empty() {
+                    // Recurse into instantiate with the subclass payload so
+                    // the instance carries the subclass class_ref (type(e)
+                    // and isinstance see FileNotFoundError).
+                    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(sub_v) = table.get(mapped).cloned() {
+                        drop(table);
+                        if let Some(sub_t) = type_of(interp, &sub_v) {
+                            return instantiate(interp, &sub_v, &sub_t, args, kwargs);
+                        }
+                    }
+                }
+            }
+        }
         let obj = alloc_instance(t);
         {
             let Value::Obj(io) = &obj else { unreachable!() };
