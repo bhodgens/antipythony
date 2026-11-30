@@ -377,3 +377,51 @@ ic_invalidation 9/9; cargo ap-bytecode+ap-run --release rc=0,
   lazy BoundMethod mint, GC registry nursery/batching, homogeneous
   int-list compare, bulk list-of-str join, str.split per-piece allocation,
   json C-style scanner.
+
+---
+
+## ADDENDUM 2026-11-28 (structural fixes, branch state)
+
+### Leaves returned (deleg_a9ece613)
+1. fp-sort-fair @ 6e0a183: p08_sort.py list.sort rows now sort a copy of
+   precomputed data. Ratios before -> after (median of 5):
+   list.sort 48KiB 0.141->0.844, 1MiB 0.102->0.946, 1M 0.126->0.919.
+   sorted() controls unchanged (~0.79-0.93x). Workload mismatch confirmed;
+   no row reliably >=1.0x (some runs 1.008/1.011x, medians below 1.0x).
+2. fp-join-fast @ 0046cad: homogeneous Value::List fast path for str.join;
+   focused test 8/8; A/B 2.68x/3.36x. ALSO fixes an existing wrong
+   TypeError index: the generic path used hardcoded 0, CPython reports
+   item 1 for `"-".join(["a", 1, "b"])`.
+3. fp-split-fuse @ 61bb3cc: one-allocation str.split/rsplit; focused test
+   3/3; gates green; A/B shows NO measured win (0.718->0.701 / 0.827->
+   0.810 GB/s, inside noise). Kept because semantics are equivalent and
+   one allocation is removed, but no perf claim made.
+
+### BRANCH STATE (do not assume main checkout has these)
+- The shared main checkout switched to `bughunt-fixwave-20261127` under
+  sibling work and has uncommitted WIP in builtins_modules.rs,
+  interp.rs, frame.rs, ap-codegen-wasm files. I did NOT touch these.
+- My local merges of fp-sort-fair and fp-join-fast landed on
+  `bughunt-fixwave-20261127` (9ae6029, 2dc889a) — reachable, but that
+  branch is sibling-owned.
+- Clean integration branch `fp-integrate-main` @ b977f06 has ALL THREE
+  leaves merged from main 1bee323, no WIP. Use this branch for the
+  final verification/merge; do NOT merge fp-split-fuse into a checkout
+  with builtins_modules.rs WIP.
+
+### Honest verification gap
+- tier_seam_differential failed 0/3 under host memory preflight
+  (Pages free ~60MB < 2GB) on BOTH leaf binaries and untouched HEAD.
+  Environmental, not a regression. Re-run in a quiet window before
+  the final gate sign-off.
+
+### Next
+- Ask sibling to commit/stash their WIP or cherry-pick b977f06 tree into
+  a clean branch. Re-run the full 64-row bench with the fair sort probe
+  and both str fixes, then re-evaluate issue #33.
+
+### Integration decision (2026-11-28)
+- Orchestrator asked which integration path to use; the user did not
+  answer before the prompt timed out. NO action taken on sibling WIP.
+- `fp-integrate-main` @ b977f06 remains the clean branch with all three
+  leaves merged. Use it for verification when the user decides.

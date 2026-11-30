@@ -1,0 +1,64 @@
+ANTIPYTHONY vs CPython 3.14.7 — ranked by IMPORTANCE for fast Python execution
+importance = how often the primitive sits on hot paths in typical workloads
+(dict ops = every attribute/global lookup + method call; str = text/web; json = API boundary)
+bar: % = vs-CPython geomean (48KiB+1MiB); ### right of | = faster, # left of | = slower
+
+======================================================================
+TIER 1 — CRITICAL: dict/str core + json (weight 7-10)
+These sit on EVERY hot path. Antipythony is slower on almost all of them.
+======================================================================
+dict.getitem               w=10    -93%  |.......#
+                               (every attribute + global lookup)
+dict.build                 w=9    -87%  |........#
+                               (object/kwargs/module namespaces)
+json.dumps                 w=8     +8%  |
+                               (API response encode)
+json.loads                 w=8    -62%  |..............#
+                               (API request decode)
+str.join                   w=8    -79%  |..........#
+                               (text/web output building)
+str.split                  w=8    -51%  |.................#
+                               (text/log parsing)
+dict.iter                  w=7    -93%  |.......#
+                               (serialization, mapping loops)
+str.replace                w=7    +34%  ##|
+                               (text normalization)
+
+======================================================================
+TIER 2 — HIGH: text search + app-level helpers (weight 4-6)
+======================================================================
+list.sort / sorted         w=6    -78%  |...........#
+                               (app ranking/dedup)
+str.find                   w=6   +280%  ##############|
+                               (search/parse)
+int(decimal_str)           w=5    +31%  ##|
+                               (input/config/web params)
+str.upper                  w=4   +243%  ############|
+                               (case normalization)
+
+======================================================================
+TIER 3 — MEDIUM: protocol/IO/hashing boundary (weight ≤3)
+Rarely on hot paths; several already FASTER than CPython.
+======================================================================
+int.from_bytes             w=3   +111%  ######|
+                               (binary protocols)
+int.to_bytes               w=3    -22%  |.........................#
+                               (binary protocols)
+sha256                     w=3    -25%  |........................#
+                               (hashing boundary)
+b64decode                  w=2  +1957%  ##############################|
+                               (encoding boundary)
+b64decode(one-shot)        w=2  +1527%  ##############################|
+                               (encoding boundary)
+b64encode                  w=2  +1780%  ##############################|
+                               (encoding boundary)
+b64encode(one-shot)        w=2  +1048%  ##############################|
+                               (encoding boundary)
+hex(big_int)               w=2    -20%  |.........................#
+                               (crypto/ids)
+md5                        w=2    -11%  |...........................#
+                               (legacy hashing)
+hexlify                    w=1    +13%  #|
+                               (niche encoding)
+unhexlify                  w=1   +211%  ###########|
+                               (niche encoding)

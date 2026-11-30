@@ -55,6 +55,46 @@ fn payload_alloc_roundtrip_and_take() {
 }
 
 #[test]
+fn g12_payload_reattach_frees_the_stale_block() {
+    // G12 (bughunt fixwave): re-attaching a key (the address-recycling path)
+    // must FREE the previous malloc block, not leak it. The old plain-`insert`
+    // code dropped only the PayloadSlot struct (a usize, no Drop) and leaked
+    // the previous block.
+    //
+    // The witness is the payload_stale_free_count() counter, NOT address
+    // reuse: "free then same-size malloc returns the same pointer" is
+    // allocator-LIFO behavior the C standard does not guarantee, and it was
+    // flaky across build states.
+    let key = 0xC0FFEE_12usize;
+    let before = payloads::payload_stale_free_count();
+    let p1 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p1.is_null(), "first alloc returns a block");
+    assert_eq!(
+        payloads::payload_stale_free_count(),
+        before,
+        "a first alloc frees nothing"
+    );
+    let p2 = payloads::payload_alloc(key, 3, 128);
+    assert!(!p2.is_null(), "re-attach alloc returns a block");
+    assert_eq!(
+        payloads::payload_stale_free_count(),
+        before + 1,
+        "re-attach must free the stale block (G12)"
+    );
+    assert_eq!(
+        payloads::payload_of(key) as usize,
+        p2 as usize,
+        "the registry keys on exactly one live block per key"
+    );
+    // The free seam detaches + frees (and releases the value_map entry).
+    payloads::payload_take(key);
+    assert!(
+        payloads::payload_of(key).is_null(),
+        "take detaches the block"
+    );
+}
+
+#[test]
 fn opaque_handles_round_trip_faithfully() {
     // A runtime callable (BuiltinFn marker) must survive handle -> to_value
     // with the EXACT object (identity), not a repr pin — the PyObject_Call
@@ -82,8 +122,11 @@ fn opaque_handles_round_trip_faithfully() {
 #[test]
 fn ce_instance_handle_resolves_through_value_map() {
     // alloc_ce_instance's contract: bridge attaches the runtime Value under
-    // the payload key; the CeInstance handle's to_value finds it (the map
-    // entry is take-once).
+    // the payload key; the CeInstance handle's to_value finds it. G3
+    // (bughunt fixwave): the map is a STORE keyed by the instance's stable
+    // address — NOT take-once. The old take-once behavior made a SECOND
+    // conversion of the same instance NULL (SystemError "PyObject_GetAttr:
+    // NULL object"), because nothing re-attached the entry between calls.
     let key = 0xBEEFusize;
     let inst = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, "payload.Box");
     ap_ce::value_map::set_runtime_value(key, Value::Obj(inst.clone()));
@@ -95,15 +138,37 @@ fn ce_instance_handle_resolves_through_value_map() {
         },
     );
     let back = to_value(h).expect("CeInstance resolves via the map");
-    match back {
+    match &back {
         Value::Obj(o) => assert_eq!(o.name, "payload.Box"),
         other => panic!("expected the attached instance, got {other:?}"),
     }
-    // Take-once: second resolve falls to None (documented handoff model).
-    assert!(
-        to_value(h).is_none(),
-        "CeInstance map entries are take-once"
+    // Repeatable: a second resolve of the SAME handle yields the SAME
+    // runtime object (Arc identity) — the two-C-calls-one-instance contract.
+    let again = to_value(h).expect("second conversion must not be NULL (G3)");
+    match (&back, &again) {
+        (Value::Obj(a), Value::Obj(b)) => assert!(
+            std::sync::Arc::ptr_eq(a, b),
+            "the same C handle must convert to the SAME runtime object"
+        ),
+        other => panic!("expected two Obj resolutions, got {other:?}"),
+    }
+    // A freshly-minted handle for the same key (the bridge re-mints per
+    // call) resolves to the same object too.
+    let h2 = new_handle(
+        CeKind::Instance,
+        CePayload::CeInstance {
+            class_spec: 0,
+            payload_key: key,
+        },
     );
+    let third = to_value(h2).expect("re-minted handle resolves");
+    match (&back, &third) {
+        (Value::Obj(a), Value::Obj(b)) => assert!(
+            std::sync::Arc::ptr_eq(a, b),
+            "a re-minted handle for the same key must resolve to the same object"
+        ),
+        other => panic!("expected Obj, got {other:?}"),
+    }
 }
 
 #[test]
@@ -362,5 +427,80 @@ mod objproto_units {
         // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
         let rc3 = unsafe { ap_ce::exports_objproto::apx_PyIter_Check(std::ptr::null_mut()) };
         assert_eq!(rc3, 0, "NULL is not an iterator");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bughunt G9 (fixwave-unsafe-soundness): PyExc_* stable-singleton contract.
+// CPython: PyExc_ValueError &co are THE SAME object on every access; identity
+// compare == 1. The old apx_exc! macro minted a fresh handle per call.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g9_pyexc_singletons_are_identity_stable() {
+    let v1 = unsafe { ap_ce::exports::apx_PyExc_ValueError() };
+    let v2 = unsafe { ap_ce::exports::apx_PyExc_ValueError() };
+    assert_eq!(
+        v1, v2,
+        "apx_PyExc_ValueError must return the same object every call"
+    );
+    let t1 = unsafe { ap_ce::exports::apx_PyExc_TypeError() };
+    let t2 = unsafe { ap_ce::exports::apx_PyExc_TypeError() };
+    assert_eq!(
+        t1, t2,
+        "apx_PyExc_TypeError must return the same object every call"
+    );
+    // Different classes must NOT alias each other.
+    assert_ne!(v1, t1, "ValueError and TypeError handles must be distinct");
+    // The full exported family is stable.
+    for stable in [
+        unsafe { ap_ce::exports::apx_PyExc_RuntimeError() }
+            == unsafe { ap_ce::exports::apx_PyExc_RuntimeError() },
+        unsafe { ap_ce::exports::apx_PyExc_IndexError() }
+            == unsafe { ap_ce::exports::apx_PyExc_IndexError() },
+        unsafe { ap_ce::exports::apx_PyExc_KeyError() }
+            == unsafe { ap_ce::exports::apx_PyExc_KeyError() },
+        unsafe { ap_ce::exports::apx_PyExc_AttributeError() }
+            == unsafe { ap_ce::exports::apx_PyExc_AttributeError() },
+        unsafe { ap_ce::exports::apx_PyExc_NotImplementedError() }
+            == unsafe { ap_ce::exports::apx_PyExc_NotImplementedError() },
+        unsafe { ap_ce::exports::apx_PyExc_OverflowError() }
+            == unsafe { ap_ce::exports::apx_PyExc_OverflowError() },
+        unsafe { ap_ce::exports::apx_PyExc_ZeroDivisionError() }
+            == unsafe { ap_ce::exports::apx_PyExc_ZeroDivisionError() },
+        unsafe { ap_ce::exports::apx_PyExc_MemoryError() }
+            == unsafe { ap_ce::exports::apx_PyExc_MemoryError() },
+        unsafe { ap_ce::exports::apx_PyExc_SystemError() }
+            == unsafe { ap_ce::exports::apx_PyExc_SystemError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseException() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseException() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_Exception() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_Exception() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_AssertionError() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_AssertionError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_ImportError() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_ImportError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_LookupError() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_LookupError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_DeprecationWarning() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_DeprecationWarning() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseExceptionGroup() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_BaseExceptionGroup() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_UnicodeDecodeError() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_UnicodeDecodeError() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_UserWarning() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_UserWarning() },
+        unsafe { ap_ce::exports_pydantic::apx_PyExc_RecursionError() }
+            == unsafe { ap_ce::exports_pydantic::apx_PyExc_RecursionError() },
+    ] {
+        assert!(stable, "every PyExc_* accessor must be identity-stable");
+    }
+    // The cached handle carries the Python class NAME (the raise path reads
+    // the payload string).
+    let h = v1 as ap_ce::state::CeHandle;
+    let payload = unsafe { (*h).payload.borrow() };
+    match payload.as_ref() {
+        Some(ap_ce::state::CePayload::Str(s)) => assert_eq!(s, "ValueError"),
+        other => panic!("PyExc_ValueError payload must be Str(ValueError), got {other:?}"),
     }
 }

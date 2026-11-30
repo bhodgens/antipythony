@@ -660,7 +660,7 @@ fn thread_method(
         "is_alive" | "isAlive" => {
             let alive = crate::threading::entry_for_pub(addr)
                 .map(|e| {
-                    let b = e.borrow();
+                    let b = e.lock().unwrap_or_else(|p| p.into_inner());
                     b.started && !b.done.load(std::sync::atomic::Ordering::SeqCst)
                 })
                 .unwrap_or(false);
@@ -711,7 +711,7 @@ fn thread_method(
             // Property reads land in native_attr, not here; harmless fallback.
             let e = crate::threading::entry_for_pub(addr);
             let v = e.and_then(|e| {
-                let b = e.borrow();
+                let b = e.lock().unwrap_or_else(|p| p.into_inner());
                 if method == "ident" {
                     b.ident
                 } else {
@@ -2023,7 +2023,7 @@ pub fn native_thread_attr(obj: &Value, name: &str) -> Option<Value> {
                 "ident" | "native_id" => {
                     let e = crate::threading::entry_for_pub(addr);
                     let v = e.and_then(|e| {
-                        let b = e.borrow();
+                        let b = e.lock().unwrap_or_else(|p| p.into_inner());
                         if name == "ident" {
                             b.ident
                         } else {
@@ -2204,7 +2204,7 @@ pub fn thread_repr_pub(o: &Gc<PyObject>) -> String {
     let addr = Arc::as_ptr(o).addr();
     let (started, done, ident) = match crate::threading::entry_for_pub(addr) {
         Some(e) => {
-            let b = e.borrow();
+            let b = e.lock().unwrap_or_else(|p| p.into_inner());
             (
                 b.started,
                 b.done.load(std::sync::atomic::Ordering::SeqCst),

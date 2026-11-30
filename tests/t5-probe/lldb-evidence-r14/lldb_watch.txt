@@ -1,3 +1,0 @@
-[cell+0x68] (what ctor reads) = 0x0
-[[cell]+0x68] (what we want it to read) = 0x103327d20
-CONCLUSION: torch reads THROUGH the symbol address as the type object; the exported symbol itself must be the 416-byte layout.

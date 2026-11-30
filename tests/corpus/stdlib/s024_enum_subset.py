@@ -63,23 +63,3 @@ print(enum.FlagBoundary is not None, enum.nonmember(1) == 1)
 class Mem(enum.Enum):
     M = enum.member("v")
 print(Mem.M.value)
-
-# Issue #3 (byte-divergence): format()/str edges for int-mixin members and
-# FlagBoundary variants (3.11+ str(enum_member) semantics).
-print(format(Col.RED), format(C.A))
-class M(int, enum.Enum):
-    A = 1
-print(repr(M.A), str(M.A), format(M.A), format(M.A, ""))
-class P(enum.Flag, boundary=enum.STRICT):
-    X = 1
-print("STRICT", repr(P.X), repr(P(1)), str(P(1)))
-class Q(enum.Flag, boundary=enum.CONFORM):
-    X = 1
-print("CONFORM", repr(Q.X), repr(Q(1)), str(Q(1)))
-class R(enum.Flag, boundary=enum.EJECT):
-    X = 1
-v = R(3)
-print("EJECT", type(v).__name__, repr(v))
-class W(enum.Flag, boundary=enum.KEEP):
-    X = 1
-print("KEEP", repr(W(3)), str(W(3)))

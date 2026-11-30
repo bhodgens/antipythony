@@ -39,9 +39,13 @@ pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
         0
     } else {
         // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
-        // CeObject the ce layer never frees; this is a plain isize read of the
+        // CeObject the ce layer never frees; atomic Relaxed read of the
         // emulated refcount field.
-        unsafe { (*(o as CeHandle)).ob_refcnt }
+        unsafe {
+            (*(o as CeHandle))
+                .ob_refcnt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
@@ -81,49 +85,6 @@ pub unsafe extern "C" fn PyLong_FromLong(v: std::ffi::c_long) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> PyObjPtr {
     new_handle(CeKind::Int, CePayload::Int(ap_obj::int::Int::from_i64(v))) as PyObjPtr
-}
-
-/// PyObject *PyLong_FromString(const char *str, char **pend, int base)
-///
-/// The decimal/probe face: parse `str` in `base` (0/8/10/16 and the rest
-/// of CPython's bases via the runtime int parser; 99999999999999999999-
-/// shaped probe strings are the t5efh differential's demand). pend ==
-/// NULL (the probe dialect); parse failure -> NULL + ValueError (the
-/// CPython contract).
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_FromString(
-    str: *const std::ffi::c_char,
-    pend: *mut *mut std::ffi::c_char,
-    base: c_int,
-) -> PyObjPtr {
-    if str.is_null() {
-        err_set("ValueError", "PyLong_FromString: NULL string");
-        return std::ptr::null_mut();
-    }
-    // SAFETY: str is the caller's NUL-terminated C string per the
-    // signature; CStr borrow ends before any mint.
-    let s = unsafe { std::ffi::CStr::from_ptr(str) }
-        .to_string_lossy()
-        .into_owned();
-    // Parse via the runtime int parser (Int::parse_base — CPython's
-    // bases 0/2..36 incl. the base-0 prefix dialect).
-    let parsed = ap_obj::int::Int::parse_base(s.trim(), base.max(0) as u32).ok();
-    match parsed {
-        Some(i) => {
-            if !pend.is_null() {
-                // SAFETY: pend is the caller's char** out-slot.
-                unsafe { *pend = (str as *mut std::ffi::c_char).byte_add(s.trim_end().len()) };
-            }
-            new_handle(CeKind::Int, CePayload::Int(i)) as PyObjPtr
-        }
-        None => {
-            err_set(
-                "ValueError",
-                format!("invalid literal for int() with base {base}"),
-            );
-            std::ptr::null_mut()
-        }
-    }
 }
 
 #[no_mangle]
@@ -179,10 +140,16 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+    // CPython ABI: NULL is accepted and yields NaN with an SystemError set;
+    // dereferencing it here would be UB (audit finding 3).
+    if o.is_null() {
+        err_set("SystemError", "PyFloat_AsDouble: NULL input");
+        return f64::NAN;
+    }
     let h = o as CeHandle;
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Float(x)) => *x,
@@ -219,24 +186,33 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
         return std::ptr::null_mut();
     }
     let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
-    // T5 pyfunc round-2: the C-value str face (layout-backed block).
-    crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
-        owned,
-    ))) as PyObjPtr
+    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize) -> PyObjPtr {
+    // CPython ABI: n < 0 means "strlen(s)" and requires a NUL-terminated s;
+    // passing it through `as usize` would wrap to a ~2^63 len and read the
+    // whole heap (audit finding 5).
+    if n < 0 {
+        if s.is_null() {
+            err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
+            return std::ptr::null_mut();
+        }
+        let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+        return new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr;
+    }
     if s.is_null() {
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
         return std::ptr::null_mut();
     }
+    // SAFETY: s is non-null (checked above) and names at least n readable
+    // bytes (n >= 0 here — the negative arm above handled the strlen case),
+    // per the C API contract. (No inner block needed: this fn is already an
+    // unsafeness context, so the raw-parts call needs no extra marker.)
     let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
     let owned = String::from_utf8_lossy(bytes).into_owned();
-    // T5 pyfunc round-2: the C-value str face (layout-backed block).
-    crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
-        owned,
-    ))) as PyObjPtr
+    new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
 }
 
 /// PyUnicode_AsUTF8AndSize: hands out a pointer INTO the handle's string
@@ -247,22 +223,19 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     o: PyObjPtr,
     size_out: *mut isize,
 ) -> *const c_char {
-    let h = o as CeHandle;
-    // T5 pyfunc round-2: layout-backed str blocks — the data pointer IS
-    // the face's inline utf-8 bytes (NUL-terminated at mint), the CPython
-    // borrowed-reference contract, no leak.
-    if crate::exports_pyfunc::is_pystr_block(h) {
+    // CPython ABI: NULL is accepted and yields NULL + SystemError;
+    // dereferencing it here would be UB (audit finding 4).
+    if o.is_null() {
+        err_set("SystemError", "PyUnicode_AsUTF8AndSize: NULL input");
         if !size_out.is_null() {
-            // SAFETY: size_out is the caller's writable isize slot.
-            unsafe {
-                *size_out = std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as isize;
-            }
+            *size_out = -1;
         }
-        return (h as usize + 0x28) as *const c_char;
+        return std::ptr::null();
     }
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    let h = o as CeHandle;
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Str(s)) => {
@@ -304,9 +277,7 @@ pub unsafe extern "C" fn PyObject_Str(o: PyObjPtr) -> PyObjPtr {
                 ap_obj::value::Value::Str(sv) => sv.as_str().to_string(),
                 other => ap_obj::ops::repr(other).unwrap_or_else(|_| "<str failed>".to_string()),
             };
-            // T5 pyfunc round-2: the C-value str face (layout-backed block).
-            crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(s)))
-                as PyObjPtr
+            new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr
         }
         None => {
             err_set("SystemError", "PyObject_Str: NULL input");
@@ -321,11 +292,7 @@ pub unsafe extern "C" fn PyObject_Repr(o: PyObjPtr) -> PyObjPtr {
     let h = o as CeHandle;
     match crate::value_conv::to_value(h) {
         Some(v) => match ap_obj::ops::repr(&v) {
-            // T5 pyfunc round-2: the C-value str face (layout-backed block;
-            // pybind's signature generator casts repr() results).
-            Ok(s) => crate::state::from_value(&ap_obj::value::Value::Str(
-                ap_obj::value::PyString::new(s),
-            )) as PyObjPtr,
+            Ok(s) => new_handle(CeKind::Str, CePayload::Str(s)) as PyObjPtr,
             Err(e) => {
                 err_set("SystemError", format!("PyObject_Repr failed: {e:?}"));
                 std::ptr::null_mut()
@@ -474,29 +441,6 @@ pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_in
     crate::api::module_create(def_base) as PyObjPtr
 }
 
-/// int PyModule_AddStringConstant(PyObject *m, const char *name,
-/// const char *value) — CPython macro expanded to a real symbol (binary
-/// wheels reference the symbol, not the macro — issue #42 probe face).
-#[no_mangle]
-pub unsafe extern "C" fn PyModule_AddStringConstant(
-    m: PyObjPtr,
-    name: *const c_char,
-    value: *const c_char,
-) -> c_int {
-    if name.is_null() || value.is_null() {
-        err_set("SystemError", "PyModule_AddStringConstant: NULL input");
-        return -1;
-    }
-    // SAFETY: both C strings were null-checked above and are static
-    // per the PyModule_AddStringConstant contract; the object face is
-    // PyModule_AddObject (the ONE OWNER of module-attr installs).
-    let v = unsafe { PyUnicode_FromString(value) };
-    if v.is_null() {
-        return -1;
-    }
-    unsafe { PyModule_AddObject(m, name, v) }
-}
-
 /// PyModule_AddObject (steals on success).
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddObject(
@@ -511,17 +455,6 @@ pub unsafe extern "C" fn PyModule_AddObject(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
-    // T5 pyfunc round-2b: layout-backed module blocks ride the face.
-    if crate::exports_pyfunc::is_pymodule_block(h) {
-        if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
-            let _ = ns.set(
-                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
-                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
-            );
-            return 0;
-        }
-        return -1;
-    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -568,17 +501,6 @@ pub unsafe extern "C" fn apx_TypeName(o: PyObjPtr) -> *const c_char {
 unsafe fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
-    }
-    // T5 pyfunc round-2: layout-backed block faces (the CeObject rides
-    // after the CPython head — a generic deref here reads head words).
-    if crate::exports_pyfunc::is_pystr_block(h) {
-        return "str".to_string();
-    }
-    if crate::exports_pyfunc::is_pyfunc_block(h) {
-        return "builtin_function_or_method".to_string();
-    }
-    if crate::exports_pyfunc::is_pymodule_block(h) {
-        return "module".to_string();
     }
     let o = &*h;
     match o.payload.borrow().as_ref() {
@@ -648,40 +570,35 @@ pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
 /// each returns a Str handle carrying the class name (interned per call —
 /// cheap and identity-stable for the S0 raise path).
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            // T5 R3: identity-stable mint (the CPython data-symbol dialect:
-            // PyExc_* are process-lifetime singletons — every read of the
-            // token yields the SAME pointer). First call mints + parks the
-            // handle in a process-global cell; later calls answer the cell.
-            static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let p = *CELL.get_or_init(|| {
-                new_handle(CeKind::Str, CePayload::Str($class.to_string())) as usize
-            });
-            p as PyObjPtr
+            // bughunt G9: STABLE singleton — CPython's PyExc_* are cached
+            // class objects; identity across calls must hold.
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_ValueError, "ValueError");
-apx_exc!(apx_PyExc_TypeError, "TypeError");
-apx_exc!(apx_PyExc_RuntimeError, "RuntimeError");
-apx_exc!(apx_PyExc_IndexError, "IndexError");
-apx_exc!(apx_PyExc_KeyError, "KeyError");
-apx_exc!(apx_PyExc_AttributeError, "AttributeError");
-apx_exc!(apx_PyExc_NotImplementedError, "NotImplementedError");
-apx_exc!(apx_PyExc_OverflowError, "OverflowError");
-apx_exc!(apx_PyExc_ZeroDivisionError, "ZeroDivisionError");
-apx_exc!(apx_PyExc_MemoryError, "MemoryError");
-apx_exc!(apx_PyExc_SystemError, "SystemError");
-// T5 R8 down-payment: captured torch-delta PyExc_ tokens (R8 capture;
-// identity-stable Str mint per the R3 dialect).
-apx_exc!(apx_PyExc_BufferError, "BufferError");
-apx_exc!(apx_PyExc_FutureWarning, "FutureWarning");
-apx_exc!(apx_PyExc_ModuleNotFoundError, "ModuleNotFoundError");
-apx_exc!(apx_PyExc_StopIteration, "StopIteration");
-apx_exc!(apx_PyExc_SyntaxError, "SyntaxError");
+apx_exc!(apx_PyExc_ValueError, "ValueError", py_exc_value_error);
+apx_exc!(apx_PyExc_TypeError, "TypeError", py_exc_type_error);
+apx_exc!(apx_PyExc_RuntimeError, "RuntimeError", py_exc_runtime_error);
+apx_exc!(apx_PyExc_IndexError, "IndexError", py_exc_index_error);
+apx_exc!(apx_PyExc_KeyError, "KeyError", py_exc_key_error);
+apx_exc!(apx_PyExc_AttributeError, "AttributeError", py_exc_attribute_error);
+apx_exc!(
+    apx_PyExc_NotImplementedError,
+    "NotImplementedError",
+    py_exc_not_implemented_error
+);
+apx_exc!(apx_PyExc_OverflowError, "OverflowError", py_exc_overflow_error);
+apx_exc!(
+    apx_PyExc_ZeroDivisionError,
+    "ZeroDivisionError",
+    py_exc_zero_division_error
+);
+apx_exc!(apx_PyExc_MemoryError, "MemoryError", py_exc_memory_error);
+apx_exc!(apx_PyExc_SystemError, "SystemError", py_exc_system_error);
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
 /// registered runtime pycall (runtime_ctx). NULL callable => TypeError;
@@ -775,19 +692,30 @@ pub unsafe extern "C" fn apx_method_register(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
-    // T5 pyfunc round-2b: module tokens may ride the layout block face.
-    let Some((mn, ns)) = crate::exports_pyfunc::module_payload_any(h) else {
-        return -1;
-    };
-    let _ = ns.set(
-        ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
-        crate::state::marker_for(&mn, &n),
-    );
+    // SAFETY: name and m were null-checked above; m is a live minted module
+    unsafe {
+        if let Some(CePayload::Module { name: mod_name, ns }) = &mut *(&*h).payload.borrow_mut() {
+            let mn = mod_name.clone();
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
+                crate::state::marker_for(&mn, &n),
+            );
+        } else {
+            return -1;
+        }
+    }
     crate::api::method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(crate::api::MethodRecord {
-            module: mn,
+            module: {
+                // module name from the handle payload
+                let o = &*(m as CeHandle);
+                match o.payload.borrow().as_ref() {
+                    Some(CePayload::Module { name, .. }) => name.clone(),
+                    _ => String::new(),
+                }
+            },
             name: n,
             flags: flags as i32,
             f: meth,

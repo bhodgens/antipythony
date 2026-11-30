@@ -94,18 +94,8 @@ pub extern "C" fn apx_PyFunction_Type() -> PyObjPtr {
 }
 
 fn type_token(name: &str) -> PyObjPtr {
-    // T5 R3: identity-stable mint (the CPython data-symbol dialect — the
-    // _Type tokens are process-lifetime singletons). One cache keyed by
-    // the type name; first mint wins.
-    static CACHE: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, p)) = g.iter().find(|(n, _)| n == name) {
-        return *p as PyObjPtr;
-    }
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Type, name);
-    let p = new_handle(CeKind::Opaque, CePayload::Opaque(o)) as usize;
-    g.push((name.to_string(), p));
-    p as PyObjPtr
+    new_handle(CeKind::Opaque, CePayload::Opaque(o)) as PyObjPtr
 }
 
 /// The owned type NAME behind a handle (the objectproto vtable's
@@ -322,8 +312,9 @@ struct PyMutexState {
     cv: std::sync::Condvar,
 }
 
-static PYMUTEX: std::sync::Mutex<Option<std::collections::HashMap<usize, PyMutexState>>> =
-    std::sync::Mutex::new(None);
+static PYMUTEX: std::sync::Mutex<
+    Option<std::collections::HashMap<usize, std::sync::Arc<PyMutexState>>>,
+> = std::sync::Mutex::new(None);
 
 fn mutex_state(addr: usize) -> bool {
     let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
@@ -340,38 +331,39 @@ pub unsafe extern "C" fn PyMutex_Lock(m: *mut c_void) {
         return;
     }
     let addr = m as usize;
-    // Install the state on first use (CPython: static PyMutex m = {0}).
-    {
+    // Install on first use (CPython: static PyMutex m = {0}) and take a
+    // handle to the state. Entries are never removed for the process
+    // lifetime, so the Arc keeps the state alive regardless of later
+    // registry inserts/resizes.
+    //
+    // Audit 2026-11-28 finding 6: the previous shape held the outer PYMUTEX
+    // guard `g` (to borrow `st`) ACROSS the parking loop, then re-locked the
+    // same non-reentrant mutex inside the loop body — a guaranteed
+    // self-deadlock on the first contended lock. Fix: one registry
+    // acquisition installs + clones the Arc<PyMutexState> handle, the guard
+    // drops, and the parking loop touches ONLY the Arc'd state (atomics +
+    // its own condvar). wait_timeout releases the registry mutex while
+    // parked, so PyMutex_Unlock's lock()+notify_one cannot deadlock against
+    // us. No unsafety, no raw pointers, no re-lock.
+    let st: std::sync::Arc<PyMutexState> = {
         let mut g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
         let map = g.get_or_insert_with(std::collections::HashMap::new);
-        map.entry(addr).or_insert_with(|| PyMutexState {
-            locked: std::sync::atomic::AtomicBool::new(false),
-            cv: std::sync::Condvar::new(),
-        });
-    }
-    // The registry guard is the parking lock. The per-mutex locked flag is
-    // an atomic; parking rides a timed wait on the registry's condvar so
-    // the guard types stay simple across the FFI.
-    let g = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-    let map = g.as_ref().expect("just installed");
-    let st = map.get(&addr).expect("installed above");
+        map.entry(addr)
+            .or_insert_with(|| {
+                std::sync::Arc::new(PyMutexState {
+                    locked: std::sync::atomic::AtomicBool::new(false),
+                    cv: std::sync::Condvar::new(),
+                })
+            })
+            .clone()
+    };
     while st.locked.swap(true, std::sync::atomic::Ordering::Acquire) {
-        // Park on the registry condvar (borrow scope ends before wait).
-        let cv = {
-            let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-            let st2 = g2
-                .as_ref()
-                .expect("installed above")
-                .get(&addr)
-                .expect("installed above");
-            &st2.cv as *const std::sync::Condvar
-        };
-        // SAFETY: the state lives in the process-global registry (never
-        // removed), so the condvar pointer stays valid; re-lock for wait.
-        let g2 = PYMUTEX.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: cv points at the registry entry's Condvar; entries are never
-        let cv = unsafe { &*cv };
-        let _ = cv.wait_timeout(g2, std::time::Duration::from_millis(1));
+        // Park on THIS mutex's condvar (not a shared registry condvar):
+        // timed wait so the swap retry below also fires without a notify.
+        let _ = st.cv.wait_timeout(
+            PYMUTEX.lock().unwrap_or_else(|p| p.into_inner()),
+            std::time::Duration::from_millis(1),
+        );
         // loop retries the swap; Unlock's notify wakes us early
     }
 }
@@ -620,13 +612,26 @@ pub extern "C" fn PyGILState_Check() -> c_int {
     }
 }
 
-// PyEval_SaveThread / PyEval_RestoreThread MOVED to exports_t5small.rs
-// (the threadstate band): CPython semantics — SaveThread detaches the
-// current state and answers it (non-NULL); RestoreThread re-attaches the
-// token (identity round-trips). The old body here minted a throwaway
-// counter token with no detach semantics; the band's CURRENT_TSTATE cell
-// is the one owner now. The header decls resolve flat to the t5small
-// exports (same crate, one #[no_mangle] each — the duplicate-symbol gate).
+/// PyEval_SaveThread — returns a non-NULL token (CPython: the previous
+/// thread state; ours: a per-thread counter box address — non-nullness is
+/// the contract Py_BEGIN_ALLOW_THREADS relies on).
+#[no_mangle]
+pub unsafe extern "C" fn PyEval_SaveThread() -> *mut c_void {
+    let b = Box::new(0u64);
+    Box::into_raw(b) as *mut c_void
+}
+
+/// PyEval_RestoreThread — consume the token.
+#[no_mangle]
+pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut c_void) {
+    if !tstate.is_null() {
+        let b = tstate as *mut u64;
+        // SAFETY: tstate is the token PyEval_SaveThread returned (a
+        // Box::into_raw'd u64, consumed exactly once per CPython contract),
+        // so reclaiming it here is sound; the null case is skipped above.
+        drop(unsafe { Box::from_raw(b) });
+    }
+}
 
 /// PyEval_ThreadsInitialized — always 1 post-02.07 (threads exist).
 #[no_mangle]

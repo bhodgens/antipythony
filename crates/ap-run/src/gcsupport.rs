@@ -117,9 +117,6 @@ fn weakrefable(v: &Value) -> bool {
             }
             true
         }
-        // Plan 10 S2 slice 2: capsules are NOT weakrefable (probed CPython
-        // 3.14.7: `cannot create weak reference to 'PyCapsule' object`).
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => false,
         Value::Obj(o) => !matches!(o.kind, ap_obj::ObjKind::Iterator),
     }
 }
@@ -164,6 +161,11 @@ pub fn weakref_ref(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     {
         let tattrs = token.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = tattrs.set(interned_key("<target_addr>"), i(target_addr as i64));
+        // C1: the registration seq rides on the token so weakref_call can
+        // consult the entry's dead flag — after the address is REUSED by a
+        // new object, address-liveness alone would wrongly revive a dead
+        // ref (the C1c oracle's exact false-alive shape).
+        let _ = tattrs.set(interned_key("<target_seq>"), i(wseq as i64));
     }
     if !untracked_immortal {
         ap_gc::weakref_add(ap_gc::WeakEntry {
@@ -282,7 +284,44 @@ pub fn weakref_call(token: &Gc<PyObject>) -> Value {
     drain_worker_regs_if_main();
     let addr = target_addr_of_token(token);
     let pinned = INTERNED_TYPE_PINS.with(|p| p.borrow().iter().any(|v| target_addr_of(v) == addr));
-    if addr == 0 || (!ap_gc::weakref_alive(addr) && !pinned) {
+    if addr == 0 {
+        return Value::None;
+    }
+    // C1 has TWO death signals and a ref is dead when EITHER fires:
+    // (a) the entry's own dead flag (keyed by the token's registration
+    //     seq) — the sweep's verdict, sound across address reuse. A PRUNED
+    //     entry (fired + drained, seq absent from the table) was dead too:
+    //     CPython drops a no-callback dead ref immediately and a fired
+    //     callback ref stays dead; either way the token keeps answering
+    //     None forever after.
+    // (b) address-liveness via weakref_alive — the registry-count-vs-
+    //     external-refs rule (sc == 1 = only bookkeeping holds it =
+    //     refcount-dead NOW, no collect needed).
+    // The seq lookup distinguishes "no entry ever" (untracked-immortal
+    // token, no <target_seq> attr -> None -> use the address rule only)
+    // from "entry existed and is now gone" (seq attr present -> dead).
+    let has_seq = token
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("<target_seq>")
+        .is_some();
+    let seq_dead = if has_seq {
+        token
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_str("<target_seq>")
+            .and_then(|v| v.as_int())
+            .and_then(|iv| iv.to_i64())
+            .filter(|&n| n > 0)
+            .map(|n| ap_gc::weakref_seq_dead(n as u64) != Some(false))
+            .unwrap_or(true) // entry pruned: was dead, stays dead
+    } else {
+        false
+    };
+    let addr_dead = !ap_gc::weakref_alive(addr) && !pinned;
+    if seq_dead || addr_dead {
         return Value::None;
     }
     target_value_by_addr(addr).unwrap_or_else(|| {
@@ -1822,9 +1861,6 @@ pub fn install(interp: &Arc<Interpreter>) {
         weakbridge_callback,
         fire_dead_weakrefs_pub,
     );
-    // Plan 10 S2 slice 2: the capsule-destructor seam (has_dtor + fire;
-    // gcsupport owns the capsule finalizer surface like bridge_del).
-    ap_gc::set_capsule_bridge(capsule_has_dtor_pub, capsule_fire_dtor_pub);
     ap_gc::clear_roots();
     ap_gc::clear_safepoints();
     ap_gc::add_root_dict(&interp.globals);
@@ -1839,15 +1875,6 @@ pub fn install(interp: &Arc<Interpreter>) {
 
 fn fire_dead_weakrefs_pub() {
     fire_dead_weakrefs();
-}
-
-// Plan 10 S2 slice 2: the capsule-destructor seam impls.
-fn capsule_has_dtor_pub(v: &Value) -> bool {
-    crate::capsules::capsule_has_dtor(v)
-}
-
-fn capsule_fire_dtor_pub(v: &Value) {
-    crate::capsules::fire_capsule_destructor(v);
 }
 
 fn weakbridge_sys_modules() -> Vec<Value> {

@@ -964,7 +964,7 @@ fn run_frame(
             }
             let v = match fl.get(&p.name) {
                 Some(Loc::Slot(s)) => s.borrow().clone(),
-                Some(Loc::CellSlot(cell)) => cell.borrow().clone(),
+                Some(Loc::CellSlot(cell)) => cell.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 None => None,
             };
             locals[i] = v;
@@ -983,7 +983,9 @@ fn run_frame(
                 if locals.len() > slot as usize && locals[slot as usize].is_none() {
                     let lv = match v {
                         Loc::Slot(s) => s.borrow().clone(),
-                        Loc::CellSlot(cell) => cell.borrow().clone(),
+                        Loc::CellSlot(cell) => {
+                            cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     if lv.is_some() {
                         locals[slot as usize] = lv;
@@ -1626,24 +1628,22 @@ fn run_frame(
                         stack.push(v);
                     }
                     Ok(None) => {
-                        // CPython 3.14 attribute-miss wording (issue #8
-                        // family): modules say "module 'x' has no
-                        // attribute 'y'"; other objects keep the type-name
-                        // prefix (the tree-walker's shape).
-                        if let Value::Obj(mo) = &obj {
-                            if mo.kind == ap_obj::ObjKind::Module {
-                                raise_or_propagate!(raise_flow(
-                                    "AttributeError",
-                                    format!("module '{}' has no attribute '{}'", mo.name, name),
-                                ));
+                        // The tree-walker's exact AttributeError shape
+                        // (interp.rs Expr::Attribute arm, module suffix
+                        // included).
+                        let extra = match &obj {
+                            Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                                format!(" (module '{}')", mo.name)
                             }
-                        }
+                            _ => String::new(),
+                        };
                         raise_or_propagate!(raise_flow(
                             "AttributeError",
                             format!(
-                                "'{}' object has no attribute '{}'",
+                                "'{}' object has no attribute '{}'{}",
                                 crate::classes::display_type_name(&obj),
-                                name
+                                name,
+                                extra
                             ),
                         ));
                     }
@@ -1935,21 +1935,19 @@ fn run_frame(
                 let callee = match crate::interp::attr_get_public(interp, &recv, name) {
                     Ok(Some(v)) => v,
                     Ok(None) => {
-                        // CPython 3.14 module-miss wording (issue #8 family).
-                        if let Value::Obj(mo) = &recv {
-                            if mo.kind == ap_obj::ObjKind::Module {
-                                raise_or_propagate!(raise_flow(
-                                    "AttributeError",
-                                    format!("module '{}' has no attribute '{}'", mo.name, name),
-                                ));
+                        let extra = match &recv {
+                            Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                                format!(" (module '{}')", mo.name)
                             }
-                        }
+                            _ => String::new(),
+                        };
                         raise_or_propagate!(raise_flow(
                             "AttributeError",
                             format!(
-                                "'{}' object has no attribute '{}'",
+                                "'{}' object has no attribute '{}'{}",
                                 crate::classes::display_type_name(&recv),
-                                name
+                                name,
+                                extra
                             ),
                         ));
                     }

@@ -59,6 +59,18 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
     }
 }
 
+/// bughunt A2 (fixwave-unsafe-soundness): clamp a user-supplied pad width to
+/// usize the way CPython clamps to non-negative. The MemoryError itself is
+/// raised at the allocation site (try_reserve), matching CPython's
+/// malloc-failure -> MemoryError behavior instead of a hard abort.
+pub(crate) fn just_width_to_usize(width: i64) -> usize {
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
+}
+
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
     match v {
         Value::Int(i) => i.to_i64().ok_or_else(|| {
@@ -960,10 +972,6 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
-        // T5-R2: native _ctypes (dlopen/dlsym/RTLD_* + CDLL ctor) — the
-        // registry entry answers `import _ctypes` BEFORE the file finder;
-        // the vendored ctypes shim imports from it (CPython's split).
-        ("_ctypes", crate::ctypes_mod::build_ctypes),
     ]
 }
 
@@ -4807,7 +4815,8 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                             // A1: None = length does not fit ssize_t; CPython's
                             // operator.length_hint returns the saturated
                             // PY_SSIZE_T_MAX in that case (len() itself raises).
-                            crate::iter::range_len(ints[0], ints[1], ints[2]).unwrap_or(i64::MAX)
+                            crate::iter::range_len(ints[0], ints[1], ints[2])
+                                .unwrap_or(i64::MAX)
                         }
                         _ => 0,
                     },
@@ -7495,27 +7504,32 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // JSONDecoder arm). Subclassing JSONDecoder is not exercised.
     let _ = ns.set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
     let _ = ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
-    let dec = PyObject::new(ap_obj::ObjKind::Namespace, "decoder");
-    let _ = dec
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONDecoder"), marker("json.JSONDecoder"));
-    let _ = dec
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
-    let _ = ns.set(s("decoder"), Value::Obj(dec));
-    let enc = PyObject::new(ap_obj::ObjKind::Namespace, "encoder");
-    let _ = enc
-        .attrs
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
-    let _ = ns.set(s("encoder"), Value::Obj(enc));
-    let sc = PyObject::new(ap_obj::ObjKind::Namespace, "scanner");
-    let _ = ns.set(s("scanner"), Value::Obj(sc));
+    // I5 (bughunt fixwave 2026-11-29): decoder/encoder/scanner are REAL
+    // module-kind objects (CPython: json.decoder etc are genuine submodules
+    // in sys.modules). The old Namespace-kind stubs made `import
+    // json.decoder` die in the importer's parent-attr adoption (it only
+    // adopts Module-kind attrs) with ModuleNotFoundError, and `from
+    // json.decoder import JSONDecodeError` with it. Attribute identity holds:
+    // JSONDecodeError is the interned type object on both faces (s008 pin).
+    let (dec, dec_ns) = new_module("json.decoder");
+    let _ = dec_ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
+    let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
+    let dec = finish(dec, dec_ns);
+    let _ = ns.set(s("decoder"), dec.clone());
+    let (enc, enc_ns) = new_module("json.encoder");
+    let _ = enc_ns.set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
+    let enc = finish(enc, enc_ns);
+    let _ = ns.set(s("encoder"), enc.clone());
+    let (sc, sc_ns) = new_module("json.scanner");
+    let sc = finish(sc, sc_ns);
+    let _ = ns.set(s("scanner"), sc.clone());
+    // Submodule registry entries so get_or_make_module("json.decoder")
+    // resolves directly (import_module_inner's native-dotted arm) and the
+    // importer's dotted walk inserts each into sys.modules with the parent
+    // link.
+    module_cache_insert("json.decoder", &dec);
+    module_cache_insert("json.encoder", &enc);
+    module_cache_insert("json.scanner", &sc);
     finish(m, ns)
 }
 
@@ -8657,8 +8671,51 @@ fn json_out_hint(v: &Value) -> usize {
     }
 }
 
+/// B2/F1 (bughunt 2026-11-28): decode one WTF-8 sequence at byte offset `i`
+/// into its code point. Lone surrogates live in the payload as the 3-byte
+/// ED A0 80..ED BF BF triplets (ap-obj::wtf8), which is NOT valid UTF-8 —
+/// `chars()` on those bytes is UB (the debug-build UB check aborted
+/// json.dumps(chr(0xd800)) with rc 134). The caller must have verified
+/// `wtf8::has_surrogates` (the no-surrogate fast path keeps `chars()`).
+/// Returns (code_point, byte_len).
+fn wtf8_decode_at(b: &[u8], i: usize) -> (u32, usize) {
+    let x = b[i];
+    if x < 0x80 {
+        return (x as u32, 1);
+    }
+    if x < 0xE0 {
+        return (
+            ((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F),
+            2,
+        );
+    }
+    if x < 0xF0 {
+        return (
+            ((x as u32 & 0x0F) << 12)
+                | ((b[i + 1] as u32 & 0x3F) << 6)
+                | (b[i + 2] as u32 & 0x3F),
+            3,
+        );
+    }
+    (
+        ((x as u32 & 0x07) << 18)
+            | ((b[i + 1] as u32 & 0x3F) << 12)
+            | ((b[i + 2] as u32 & 0x3F) << 6)
+            | (b[i + 3] as u32 & 0x3F),
+        4,
+    )
+}
+
 fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
+    // B2/F1: a payload containing WTF-8 surrogate triplets cannot be walked
+    // with chars() (UB). Route the whole string through the byte-cursor
+    // decoder; surrogate-free strings (the overwhelming case) keep the
+    // original chars()-based path unchanged.
+    if ap_obj::wtf8::has_surrogates(text) {
+        dump_string_wtf8(text, ensure_ascii, out);
+        return;
+    }
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -8719,22 +8776,118 @@ fn dump_string(text: &str, ensure_ascii: bool, out: &mut String) {
                 i += 1;
             }
             _ => {
-                // non-ASCII: \\uXXXX (or surrogate pair for astral)
-                let ch = text[i..].chars().next().unwrap();
-                let cp = ch as u32;
+                // non-ASCII: \\uXXXX (or surrogate pair for astral).
+                // B2/F1: decode via the WTF-8 byte cursor — chars() on a
+                // surrogate-bearing payload is UB (the panic this fixes).
+                let (cp, w) = wtf8_decode_at(b, i);
                 if !ensure_ascii {
-                    // ensure_ascii off: raw UTF-8 (pre-ppfix shape)
-                    out.push(ch);
+                    // ensure_ascii off: raw (WTF-8 bytes verbatim — CPython
+                    // emits the raw encoded char, surrogates included).
+                    out.push_str(&text[i..i + w]);
                 } else if cp > 0xFFFF {
-                    let s = cp - 0x10000;
-                    let hi = 0xD800 + (s >> 10);
-                    let lo = 0xDC00 + (s & 0x3FF);
+                    let s2 = cp - 0x10000;
+                    let hi = 0xD800 + (s2 >> 10);
+                    let lo = 0xDC00 + (s2 & 0x3FF);
                     write_u16_escape(out, hi);
                     write_u16_escape(out, lo);
                 } else {
                     write_u16_escape(out, cp);
                 }
-                i += ch.len_utf8();
+                i += w;
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// B2/F1 (bughunt 2026-11-28): json string-escape walk for payloads that
+/// contain WTF-8 lone-surrogate triplets. Byte-cursor, code-point-correct:
+/// never forms a Rust char (the ED A0 80..ED BF BF sequences are not valid
+/// UTF-8 and `chars()` on them is UB). Valid-UTF-8 code points render
+/// byte-identically to `dump_string`; each lone surrogate D800..DFFF renders
+/// as the CPython-exact six-char escape \\udXXX (lowercase hex) under
+/// ensure_ascii, or its raw WTF-8 bytes verbatim when !ensure_ascii.
+fn dump_string_wtf8(text: &str, ensure_ascii: bool, out: &mut String) {
+    // NOTE: the caller (dump_string) already pushed the opening quote.
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Bulk-copy the leading ordinary-ASCII run (same shape as the
+        // non-surrogate path — cls 0 bytes never need escaping).
+        let span = esc_span_len(&text[i..], ensure_ascii);
+        if span > 0 {
+            out.push_str(&text[i..i + span]);
+            i += span;
+            continue;
+        }
+        let x = b[i];
+        // WTF-8 lone-surrogate triplet: ED A0 80 .. ED BF BF. Valid UTF-8
+        // never contains these bytes, so this arm is unambiguous.
+        if x == 0xED && i + 2 < b.len() && (0xA0..=0xBF).contains(&b[i + 1]) {
+            let cp = 0xD800 + (((b[i + 1] as u32 & 0x1F) << 6) | (b[i + 2] as u32 & 0x3F));
+            if ensure_ascii {
+                write_u16_escape(out, cp);
+            } else {
+                out.push_str(&text[i..i + 3]);
+            }
+            i += 3;
+            continue;
+        }
+        // Everything else is valid UTF-8: reuse the escape-table walk.
+        // (DUMP_CLASS never yields 0: ASCII specials get 1..10, non-ASCII
+        // bytes get 0xFF -> the `_` arm, which branches on ensure_ascii.)
+        let cls = DUMP_CLASS[x as usize];
+        match cls {
+            1 => {
+                out.push_str("\\\"");
+                i += 1;
+            }
+            2 => {
+                out.push_str("\\\\");
+                i += 1;
+            }
+            3 => {
+                out.push_str("\\b");
+                i += 1;
+            }
+            4 => {
+                out.push_str("\\f");
+                i += 1;
+            }
+            5 => {
+                out.push_str("\\n");
+                i += 1;
+            }
+            6 => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            7 => {
+                out.push_str("\\t");
+                i += 1;
+            }
+            10 => {
+                static HEXDIG: [u8; 16] = *b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEXDIG[(x >> 4) as usize] as char);
+                out.push(HEXDIG[(x & 0xF) as usize] as char);
+                i += 1;
+            }
+            _ => {
+                // non-ASCII: raw WTF-8 bytes verbatim when ensure_ascii is
+                // off (CPython emits the raw encoded char), else \\uXXXX /
+                // surrogate pair via the byte decoder.
+                let (cp, w) = wtf8_decode_at(b, i);
+                if !ensure_ascii {
+                    out.push_str(&text[i..i + w]);
+                } else if cp > 0xFFFF {
+                    let s2 = cp - 0x10000;
+                    write_u16_escape(out, 0xD800 + (s2 >> 10));
+                    write_u16_escape(out, 0xDC00 + (s2 & 0x3FF));
+                } else {
+                    write_u16_escape(out, cp);
+                }
+                i += w;
             }
         }
     }
@@ -8805,12 +8958,6 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ("O_TEMPORARY", 0),
         ("O_NOFOLLOW", libc::O_NOFOLLOW as i64),
         ("O_SYNC", libc::O_SYNC as i64),
-        // T5-R2: dlopen flags — torch's USE_RTLD_GLOBAL arm does
-        // sys.setdlopenflags(os.RTLD_GLOBAL | os.RTLD_LAZY).
-        ("RTLD_LAZY", libc::RTLD_LAZY as i64),
-        ("RTLD_NOW", libc::RTLD_NOW as i64),
-        ("RTLD_LOCAL", libc::RTLD_LOCAL as i64),
-        ("RTLD_GLOBAL", libc::RTLD_GLOBAL as i64),
     ] {
         ns_const(&ns, k, i(v));
     }
@@ -10090,23 +10237,15 @@ fn io_flow_path(e: std::io::Error, path: &str) -> Flow {
 }
 
 fn os_error(path: &str, e: &std::io::Error) -> Flow {
-    // Issue #4 (umbrella): CPython-exact OSError — raw errno ->
-    // subclass taxonomy + errno_text strerror + the offending path as
-    // args[2] (str() renders "[Errno N] msg: 'path'"). The old kind-map
-    // built args from io::Error's Display ("... (os error 2)"), which
-    // left errno/strerror None and a non-CPython message.
-    let eno = e.raw_os_error().unwrap_or(0) as i64;
-    let class = match e.raw_os_error() {
-        Some(2) => "FileNotFoundError",
-        Some(1) | Some(13) => "PermissionError",
-        Some(17) => "FileExistsError",
-        Some(20) => "NotADirectoryError",
-        Some(21) => "IsADirectoryError",
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => "FileNotFoundError",
+        std::io::ErrorKind::PermissionDenied => "PermissionError",
+        std::io::ErrorKind::AlreadyExists => "FileExistsError",
+        std::io::ErrorKind::InvalidInput => "ValueError",
         _ => "OSError",
     };
-    let mut ev = ExceptionValue::new(class, vec![i(eno), s(errno_text(eno))]);
-    ev.args.push(s(path.to_string()));
-    Flow::Raise(ev)
+    let _ = path;
+    Flow::Raise(ExceptionValue::new(kind, vec![s(e.to_string())]))
 }
 
 /// strerror(3) texts for darwin errnos 1..=107 (host libc strings,
@@ -11447,18 +11586,8 @@ fn os_release() -> String {
 }
 
 pub fn call_platform(name: &str, _args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
-    // T5-R2 en-route fix: CPython's platform.system() reports the KERNEL
-    // name (Darwin/Windows/Linux), not Rust's env::consts::OS ("macos").
-    // torch/__init__ gates `lib_ext = ".dylib" if platform.system() ==
-    // "Darwin"` on this exact string.
-    let system = match std::env::consts::OS {
-        "macos" => "Darwin",
-        "windows" => "Windows",
-        "linux" => "Linux",
-        other => other,
-    };
     let r: BResult = match name {
-        "system" => Ok(s(system)),
+        "system" => Ok(s(std::env::consts::OS)),
         "machine" => Ok(s(std::env::consts::ARCH)),
         "node" => Ok(s(hostname())),
         "processor" => Ok(s("")),
@@ -12708,8 +12837,10 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             let digest = sha2::Sha512::digest(&data);
                             let mut concat = data.clone();
                             concat.extend_from_slice(&digest);
-                            let mag =
-                                num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &concat);
+                            let mag = num_bigint::BigInt::from_bytes_be(
+                                num_bigint::Sign::Plus,
+                                &concat,
+                            );
                             Mt::new_seeded_big(&mag)
                         }
                         Some(_) => {
@@ -13222,15 +13353,12 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
                 let data = bytes_arg(required(args, name)?)?;
-                // Issue #5: REAL hasher object model — the accumulated data
-                // rides <data> (like the shake XOF arm) so update()/copy()
-                // are live; digest/hexdigest COMPUTE per call instead of
-                // reading precomputed attrs.
+                let hex = hex_digest_of(name, &data);
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
-                    let _ = attrs.set(s("<alg>"), s(name));
+                    let _ = attrs.set(s("hexdigest"), s(hex.clone()));
+                    let _ = attrs.set(s("digest"), Value::Bytes(Gc::new(hex_bytes(&hex))));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(
                         s("block_size"),
@@ -13371,17 +13499,12 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                         ));
                     }
                 }
+                let hex = blake2_variable_hex(name, &data, ds, &key, &salt, &person);
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    // Issue #5: live-hasher shape — data + algorithm ride
-                    // <data>/<alg>; digest/hexdigest compute per call.
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
-                    let _ = attrs.set(s("<alg>"), s(name));
-                    let _ = attrs.set(s("<blake_ds>"), i(ds as i64));
-                    let _ = attrs.set(s("<blake_key>"), Value::Bytes(Gc::new(key)));
-                    let _ = attrs.set(s("<blake_salt>"), Value::Bytes(Gc::new(salt)));
-                    let _ = attrs.set(s("<blake_person>"), Value::Bytes(Gc::new(person)));
+                    let _ = attrs.set(s("hexdigest"), s(hex.clone()));
+                    let _ = attrs.set(s("digest"), Value::Bytes(Gc::new(hex_bytes(&hex))));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(s("block_size"), i(if name == "blake2b" { 128 } else { 64 }));
                     let _ = attrs.set(s("digest_size"), i(ds as i64));
@@ -14020,6 +14143,18 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let mut fds = Vec::new();
                     for it in items {
                         let fd = as_int_i64(it)?;
+                        // CPython parity (_selectmodule.c): a negative fd is
+                        // out of range too, with its OWN message. Without
+                        // this, FD_SET(fd, ...) on glibc computes a NEGATIVE
+                        // word index and writes up to 16*8 bytes below the
+                        // stack fd_set (audit 2026-11-28 findings 1+2: stack
+                        // corruption + OOB FD_ISSET read on the retain loop).
+                        if fd < 0 {
+                            return Err(raise(
+                                "ValueError",
+                                &format!("file descriptor cannot be a negative integer ({fd})"),
+                            ));
+                        }
                         if fd >= 1024 {
                             return Err(raise(
                                 "ValueError",
@@ -14036,7 +14171,7 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
                 // SAFETY: std::mem::zeroed() on libc::fd_set (opaque int-array/bitfield layout) — all-zero is the valid empty-set pattern per the C API.
                 let mut write_set: libc::fd_set = unsafe { std::mem::zeroed() };
-                // SAFETY: FD_ZERO/FD_SET macros on the zeroed fd_sets above with i32 fds from to_fdlist (validated ints, checked < 1024 before this point).
+                // SAFETY: FD_ZERO/FD_SET macros on the zeroed fd_sets with i32 fds from to_fdlist (validated ints, checked 0 <= fd < 1024 before this point — the negative-fd arm is what makes the FD_SET word index in-range).
                 unsafe {
                     libc::FD_ZERO(&mut read_set);
                     libc::FD_ZERO(&mut write_set);
@@ -16703,7 +16838,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "close" => {
                 // Write-mode streams flush their buffer to disk on close.
                 if let Value::Obj(o) = required(args, "close")? {
-let (has_path, path, buf, fdopen, closefd, fd) = {
+                    let (has_path, path, buf, fdopen, closefd, fd) = {
                         let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                         let path = match attrs.get(&s("<path>")) {
                             Some(Value::Str(x)) => Some(x.as_str().to_string()),
@@ -17368,18 +17503,6 @@ pub fn call_native(
             }
         }
         "math" => call_math(fname, args, kwargs),
-        // T5-R2: native _ctypes markers (_ctypes.CDLL / dlopen / dlsym / dlclose).
-        // torch calls CDLL(path, mode=ctypes.RTLD_GLOBAL) — fold the `mode`
-        // kwarg into positional position 1 (CPython ctor: 2nd param).
-        "_ctypes" => {
-            let mut a2: Vec<Value> = args.to_vec();
-            for (k, v) in kwargs {
-                if k == "mode" && a2.len() < 2 {
-                    a2.push(v.clone());
-                }
-            }
-            crate::ctypes_mod::call_ctypes(fname, &a2)
-        }
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -17415,8 +17538,6 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
-        // Plan 10 S2: memoryview method markers ("memoryview.release" etc).
-        "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -17672,22 +17793,8 @@ pub fn call_native(
         "weakref" => crate::gcsupport::call_weakref(fname, args, kwargs),
         "weakref.finalize" => crate::gcsupport::call_weakref_finalize(args, kwargs),
         // 10.02: registered C-extension modules (PyModule_AddFunctions
-        // route) dispatch through the ap-ce bridge. Plan 10.04: Python
-        // kwargs ride a TRAILING dict positional (the bridge contract).
-        _ => {
-            let call_args: Vec<Value> = if mod_name.contains("pydantic") && !kwargs.is_empty() {
-                let mut v2 = args.to_vec();
-                let d = PyDict::new();
-                for (k, val) in kwargs {
-                    let _ = d.set(Value::Str(PyString::new(k.clone())), val.clone());
-                }
-                v2.push(Value::Dict(d));
-                v2
-            } else {
-                args.to_vec()
-            };
-            crate::ce_bridge::call_ce_module_fn(mod_name, fname, &call_args)
-        }
+        // route) dispatch through the ap-ce bridge.
+        _ => crate::ce_bridge::call_ce_module_fn(mod_name, fname, args),
     }
 }
 
@@ -17744,177 +17851,6 @@ fn builtins_modules_stream_bytesio_alias(wrapper: &Value) -> Value {
         return Value::Obj(alias);
     }
     wrapper.clone()
-}
-
-/// Issue #5: does this _HASH object's <alg> start with "shake"? (shake XOF
-/// digest/hexdigest take a REQUIRED length; fixed-size hashers take none.)
-fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
-    match attrs.get(&s("<alg>")) {
-        Some(Value::Str(a)) => a.as_str().starts_with("shake"),
-        _ => false,
-    }
-}
-
-/// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
-/// marker dispatch reads/mutates the receiver's live <data> buffer).
-fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
-    let full = format!("<hashlib.hasher.{op}>");
-    let bm = PyObject::with_self(
-        ap_obj::ObjKind::BoundMethod,
-        full.as_str(),
-        Value::Obj(recv.clone()),
-    );
-    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&full));
-    Value::Obj(bm)
-}
-
-/// Issue #5: hasher ops over the live <data> buffer — args[0] is the hash
-/// object (BoundMethod self). Returns None when the shape doesn't match so
-/// the generic marker router keeps looking.
-pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>> {
-    let op = full.strip_prefix("<hashlib.hasher.")?.strip_suffix('>')?;
-    let recv = match args.first() {
-        Some(Value::Obj(o)) if o.name.ends_with("_HASH") => o.clone(),
-        _ => return Some(Some(Err(raise("TypeError", "missing self")))),
-    };
-    let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
-    let alg = match attrs.get(&s("<alg>")) {
-        Some(Value::Str(a)) => a.as_str().to_string(),
-        _ => return Some(Some(Err(raise("SystemError", "hasher state lost")))),
-    };
-    let is_blake = attrs.get(&s("<blake_ds>")).is_some();
-    let ds: usize = if is_blake {
-        attrs
-            .get(&s("<blake_ds>"))
-            .and_then(|v| v.as_int())
-            .and_then(|n| n.to_i64())
-            .unwrap_or(64) as usize
-    } else {
-        0
-    };
-    let key: Vec<u8> = if is_blake {
-        match attrs.get(&s("<blake_key>")) {
-            Some(Value::Bytes(b)) => b.as_ref().clone(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    let salt: Vec<u8> = if is_blake {
-        match attrs.get(&s("<blake_salt>")) {
-            Some(Value::Bytes(b)) => b.as_ref().clone(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    let person: Vec<u8> = if is_blake {
-        match attrs.get(&s("<blake_person>")) {
-            Some(Value::Bytes(b)) => b.as_ref().clone(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    drop(attrs);
-    let data_of = || -> Result<Vec<u8>, Flow> {
-        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        match attrs.get(&s("<data>")) {
-            Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
-            _ => Err(raise("SystemError", "hasher state lost")),
-        }
-    };
-    let set_data = |new: Vec<u8>| {
-        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(new)));
-    };
-    let compute_hex = |data: &[u8]| -> String {
-        if is_blake {
-            blake2_variable_hex(&alg, data, ds, &key, &salt, &person)
-        } else {
-            hex_digest_of(&alg, data)
-        }
-    };
-    let r: BResult = (|| -> BResult {
-        match op {
-            "hexdigest" => {
-                let data = data_of()?;
-                Ok(s(compute_hex(&data)))
-            }
-            "digest" => {
-                let data = data_of()?;
-                Ok(Value::Bytes(Gc::new(hex_bytes(&compute_hex(&data)))))
-            }
-            "update" => {
-                let mut data = data_of()?;
-                let chunk = match args.get(1) {
-                    Some(Value::Bytes(b)) => b.as_ref().clone(),
-                    // CPython 3.14 update(str): "Strings must be encoded
-                    // before hashing" (probed live; differs from the ctor
-                    // message kept in bytes_arg).
-                    Some(Value::Str(_)) => {
-                        return Err(raise("TypeError", "Strings must be encoded before hashing"))
-                    }
-                    // CPython 3.14 update(non-buffer): "object supporting the
-                    // buffer API required" (probed live).
-                    Some(_) => {
-                        return Err(raise(
-                            "TypeError",
-                            "object supporting the buffer API required",
-                        ))
-                    }
-                    // CPython 3.14 update(): "HASH.update() takes exactly one
-                    // argument (0 given)" (probed live).
-                    None => {
-                        return Err(raise(
-                            "TypeError",
-                            "HASH.update() takes exactly one argument (0 given)",
-                        ))
-                    }
-                };
-                data.extend_from_slice(&chunk);
-                set_data(data);
-                Ok(Value::None)
-            }
-            "copy" => {
-                // CPython copy(): a NEW hash object with the SAME state.
-                let data = data_of()?;
-                let fresh = PyObject::new(ap_obj::ObjKind::Opaque, recv.name.as_str());
-                {
-                    let fa = fresh.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    for k in [
-                        "<data>",
-                        "<alg>",
-                        "name",
-                        "block_size",
-                        "digest_size",
-                        "<blake_ds>",
-                        "<blake_key>",
-                        "<blake_salt>",
-                        "<blake_person>",
-                    ] {
-                        if let Some(v) = {
-                            let ra = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                            ra.get(&s(k)).map(|v| v.clone())
-                        } {
-                            let _ = fa.set(s(k), v);
-                        }
-                    }
-                }
-                *fresh.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = recv
-                    .repr_text
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                Ok(Value::Obj(fresh))
-            }
-            _ => Err(raise("SystemError", format!("hasher fn {op} unbound"))),
-        }
-    })();
-    Some(match r {
-        Err(Flow::Next) => None,
-        other => Some(other),
-    })
 }
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
@@ -18339,14 +18275,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
                     Some(Value::Obj(bm))
                 }
-                // Plan 10 S2: the REAL memoryview surface (buffers.rs) —
-                // attrs + method markers over the Opaque view model.
-                "memoryview" => crate::buffers::memoryview_attr(obj, o, name),
                 "struct.Struct" => crate::structmod::struct_attr(obj, name),
-                // T5-R2: CDLL getattr = dlsym (missing symbol -> the
-                // __ap_attr_err__ marker whose call raises with the dlerror
-                // text; dunders fall through to AttributeError at the caller).
-                "ctypes.CDLL" => crate::ctypes_mod::cdll_attr_pub(obj, name),
                 "textwrap.TextWrapper" if name == "wrap" => {
                     let mname = "textwrap.TextWrapper.wrap";
                     let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname, obj.clone());
@@ -18375,8 +18304,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     .get(&s("<encoding>")),
                 // 02.04: weakref/finalize token surfaces (alive, detach,
                 // __call__ handling rides the call path in interp.rs).
-                "_weakref_token" | "_weakref_proxy" | "_finalize_token" => match name {
-                    "__class__" => Some(marker("weakref.ref")),
+                "_weakref_token" | "_finalize_token" => match name {
                     "alive" => Some(Value::Bool(crate::gcsupport::finalize_alive(o))),
                     "detach" | "__call__" => {
                         let mname = format!("weakref.{name}");
@@ -18606,11 +18534,9 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     match name {
                         // A-2 item 1: shake XOF objects carry <data> and
-                        // require a length argument on digest/hexdigest
-                        // (alg starts with "shake") — the OLD marker shape.
-                        "hexdigest"
-                            if attrs.get(&s("<data>")).is_some() && alg_is_shake(&attrs) =>
-                        {
+                        // require a length argument on digest/hexdigest;
+                        // fixed-size hashes carry precomputed hex/digest.
+                        "hexdigest" if attrs.get(&s("<data>")).is_some() => {
                             let data = attrs.get(&s("<data>")).unwrap();
                             let alg = match attrs.get(&s("<alg>")) {
                                 Some(Value::Str(a)) => a.as_str().to_string(),
@@ -18625,7 +18551,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 Some(marker(&format!("<hashlib.shake_hexdigest.{alg}>")));
                             Some(Value::Obj(bm))
                         }
-                        "digest" if attrs.get(&s("<data>")).is_some() && alg_is_shake(&attrs) => {
+                        "digest" if attrs.get(&s("<data>")).is_some() => {
                             let data = attrs.get(&s("<data>")).unwrap();
                             let alg = match attrs.get(&s("<alg>")) {
                                 Some(Value::Str(a)) => a.as_str().to_string(),
@@ -18640,44 +18566,26 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 Some(marker(&format!("<hashlib.shake_digest.{alg}>")));
                             Some(Value::Obj(bm))
                         }
-                        // Issue #5: fixed-size hashers — digest/hexdigest/
-                        // update/copy are live methods over the <data> buffer.
-                        "hexdigest" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "hexdigest"))
-                        }
-                        "digest" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "digest"))
-                        }
-                        "update" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "update"))
-                        }
-                        "copy" if attrs.get(&s("<data>")).is_some() => {
-                            Some(bound_hasher_marker(o, "copy"))
-                        }
-                        "hexdigest" if attrs.get(&s("<data>")).is_none() => {
-                            attrs.get(&s("hexdigest")).map(|v| {
-                                let bm = PyObject::with_self(
-                                    ap_obj::ObjKind::BoundMethod,
-                                    "<hashlib.hexdigest>",
-                                    v.clone(),
-                                );
-                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(marker("<hashlib.hexdigest>"));
-                                Value::Obj(bm)
-                            })
-                        }
-                        "digest" if attrs.get(&s("<data>")).is_none() => {
-                            attrs.get(&s("digest")).map(|v| {
-                                let bm = PyObject::with_self(
-                                    ap_obj::ObjKind::BoundMethod,
-                                    "<hashlib.digest>",
-                                    v.clone(),
-                                );
-                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(marker("<hashlib.digest>"));
-                                Value::Obj(bm)
-                            })
-                        }
+                        "hexdigest" => attrs.get(&s("hexdigest")).map(|v| {
+                            let bm = PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "<hashlib.hexdigest>",
+                                v.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(marker("<hashlib.hexdigest>"));
+                            Value::Obj(bm)
+                        }),
+                        "digest" => attrs.get(&s("digest")).map(|v| {
+                            let bm = PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "<hashlib.digest>",
+                                v.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(marker("<hashlib.digest>"));
+                            Value::Obj(bm)
+                        }),
                         "name" | "block_size" | "digest_size" => attrs.get(&s(name)),
                         _ => None,
                     }
@@ -18955,11 +18863,6 @@ pub fn call_native_marker_impl(
     // over the getcodec namespace receiver riding args[0]).
     if let Some(rest) = full.strip_prefix("_mbc.") {
         return crate::mbc::call_mbc(rest, args, &[]);
-    }
-    // Issue #5: hashlib hasher ops over the live <data> buffer — the hash
-    // object rides args[0] (BoundMethod self); update() mutates it.
-    if full.starts_with("<hashlib.hasher.") {
-        return call_hashlib_hasher(full, args).flatten();
     }
     // Issue #13: the mbc mixin method markers (`__ap_mbc__.encode` over the
     // wrapper instance riding args[0]); the codec name comes from the
@@ -19352,20 +19255,20 @@ fn attr_lookup_value(v: &Value, name: &str) -> Result<Value, Flow> {
     match got {
         Some(x) => Ok(x),
         None => {
-            // CPython 3.14 module attribute-miss wording (issue #8 family):
-            // "module 'json' has no attribute 'x'" (no type-name prefix, no
-            // parenthesized suffix).
-            if let Value::Obj(mo) = v {
-                if mo.kind == ap_obj::ObjKind::Module {
-                    return Err(raise(
-                        "AttributeError",
-                        format!("module '{}' has no attribute '{}'", mo.name, name),
-                    ));
+            let mod_name = match v {
+                Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                    format!(" (module '{}')", mo.name)
                 }
-            }
+                _ => String::new(),
+            };
             Err(raise(
                 "AttributeError",
-                format!("'{}' object has no attribute '{}'", v.type_name(), name),
+                format!(
+                    "'{}' object has no attribute '{}'{}",
+                    v.type_name(),
+                    name,
+                    mod_name
+                ),
             ))
         }
     }
@@ -20896,7 +20799,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "center") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20912,9 +20816,27 @@ pub fn call_builtin_values(
                         return Ok(s(src.to_string()));
                     }
                     let total = width - len;
-                    let left = total / 2;
+                    // bughunt A2 side-fix (CPython byte-exactness): CPython's
+                    // center splits pads as left = total/2 + (total & width
+                    // & 1) — extra pad on the RIGHT except when total and
+                    // width are BOTH odd (unicode_pad in unicodeobject.c).
+                    // MERGE NOTE: fix-bh-B2F1-C1 proposed plain total/2 here;
+                    // probed against CPython 3.14.7 ('ab'.center(5) = '  ab '
+                    // needs left=2; 'a'.center(4) = ' a  ' needs left=1) and
+                    // the (total & width & 1) term is what matches — kept.
+
+                    let left = total / 2 + (total & width & 1);
                     let right = total - left;
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * total);
+                    // bughunt A2: reserve with try_reserve so an unallocatable
+                    // padded length raises MemoryError (CPython behavior)
+                    // instead of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * total)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.extend(std::iter::repeat_n(fill, left));
                     out.push_str(src);
                     out.extend(std::iter::repeat_n(fill, right));
@@ -20931,7 +20853,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "zfill") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     // D9 (memperf audit 2026-11-06): cached len + borrowed
                     // str slices (was: Vec<char> copy of the receiver plus
                     // sign/rest Vec copies plus collect-to-String rebuilds).
@@ -20946,7 +20869,12 @@ pub fn call_builtin_values(
                     };
                     // sign.chars().count() + rest.chars().count() == x.len().
                     let pad = width - x.len();
-                    let mut out = String::with_capacity(src.len() + pad);
+                    // bughunt A2: try_reserve — same abort-vs-MemoryError
+                    // shape as ljust/rjust/center above.
+                    let mut out = String::new();
+                    if out.try_reserve(src.len() + pad).is_err() {
+                        return Err(raise("MemoryError", ""));
+                    }
                     out.push_str(sign);
                     for _ in 0..pad {
                         out.push('0');
@@ -20965,7 +20893,8 @@ pub fn call_builtin_values(
             }
             ("pystr", "ljust") | ("pystr", "rjust") => {
                 if let Value::Str(x) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Str(f)) if !f.as_str().is_empty() => {
                             f.as_str().chars().next().unwrap()
@@ -20978,7 +20907,16 @@ pub fn call_builtin_values(
                     let len = x.len();
                     let pad = width.saturating_sub(len);
                     let src = x.as_str();
-                    let mut out = String::with_capacity(src.len() + fill.len_utf8() * pad);
+                    // bughunt A2: try_reserve so an unallocatable padded
+                    // length raises MemoryError (CPython behavior) instead
+                    // of aborting the process (with_capacity aborts).
+                    let mut out = String::new();
+                    if out
+                        .try_reserve(src.len() + fill.len_utf8() * pad)
+                        .is_err()
+                    {
+                        return Err(raise("MemoryError", ""));
+                    }
                     if fname != "ljust" {
                         out.extend(std::iter::repeat_n(fill, pad));
                     }
@@ -21819,7 +21757,8 @@ pub fn call_builtin_values(
             }
             ("pybytes", "center") | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
-                    let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0) as usize;
+                    let width =
+                        just_width_to_usize(a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0));
                     let fill = match a(2) {
                         Some(Value::Bytes(f)) if !f.is_empty() => f[0],
                         _ => b' ',
@@ -21828,19 +21767,30 @@ pub fn call_builtin_values(
                     let out: Vec<u8> = if width <= len {
                         b.to_vec()
                     } else if fname == "zfill" {
-                        let mut out = Vec::with_capacity(width);
                         let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
                             Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
                             _ => (Vec::new(), b.to_vec()),
                         };
+                        // bughunt A2: try_reserve — unallocatable padded
+                        // length raises MemoryError (CPython) not abort.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend_from_slice(&sign);
                         out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
                         out.extend_from_slice(&body);
                         out
                     } else {
                         let total = width - len;
-                        let left = total / 2;
-                        let mut out = Vec::with_capacity(width);
+                        let left = total / 2 + (total & width & 1); // CPython unicode_pad parity
+
+
+                        // bughunt A2: try_reserve — same as pystr arms.
+                        let mut out = Vec::new();
+                        if out.try_reserve(width).is_err() {
+                            return Err(raise("MemoryError", ""));
+                        }
                         out.extend(std::iter::repeat_n(fill, left));
                         out.extend_from_slice(b);
                         out.extend(std::iter::repeat_n(fill, total - left));
@@ -22074,8 +22024,6 @@ pub fn call_builtin_values(
                     for k in d.keys() {
                         let _ = d.pop(&k);
                     }
-                    // Plan 10 S2 slice 3: the CLEARED event (probed id 4).
-                    crate::weakrefs::fire_dict_watch(&Value::Dict(d.clone()), None, None, 4);
                     return Ok(Value::None);
                 }
                 Err(raise(
@@ -22878,40 +22826,6 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                     ))),
                 ));
             }
-        }
-        // Plan 10 S2: memoryview iterates its WINDOW bytes as ints. A
-        // released view cannot raise from this arm (Option-of-iterator
-        // contract) — it answers the empty iterator here; the OPERATION
-        // surfaces (len/getitem/attrs/methods) raise the CPython ValueError
-        // and iteration of a released view is only reachable via the
-        // mv.__iter__ marker path, which does raise (buffers.rs). Recorded
-        // divergence: iter(released_mv) yields nothing instead of raising
-        // (CPython raises; unreachable from the with-block release pattern
-        // the stdlib uses).
-        if o.name == "memoryview" {
-            let st = match crate::buffers::mv_state(v) {
-                Ok(st) => st,
-                Err(_) => {
-                    return Some(crate::iter::PyIterator::new(
-                        crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
-                            Vec::new().into_iter(),
-                        ))),
-                    ))
-                }
-            };
-            let ints: Vec<Value> = if st.released {
-                Vec::new()
-            } else {
-                let s0 = st.start.clamp(0, st.data.len() as i64) as usize;
-                let e0 = (st.start + st.len).clamp(0, st.data.len() as i64) as usize;
-                st.data.as_ref()[s0..e0.max(s0)]
-                    .iter()
-                    .map(|b| i(*b as i64))
-                    .collect()
-            };
-            return Some(crate::iter::PyIterator::new(
-                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
-            ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element
         // __iter__ = direct children in document order).

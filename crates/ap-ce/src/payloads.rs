@@ -16,11 +16,14 @@
 //! handle minting: any handle for the same runtime object resolves to the
 //! same block (via the payload_key carried in CePayload::Instance).
 //!
-//! Known limitation (honest gap): blocks are freed only at process exit —
-//! the GC cycle collector does not know about them, and a freed runtime
-//! object whose address gets recycled re-allocates (the stale block
-//! leaks, bounded by construction sites). tp_dealloc wiring to
-//! `payload_take` is the S1 follow-up.
+//! Known limitation (honest gap, G12): blocks are freed at re-attachment
+//! (payload_alloc frees the stale block) and through the `payload_take`
+//! seam — but `payload_take` is still NOT wired to object death: the GC
+//! cycle collector does not know about the registry, so a LIVE-then-dead
+//! instance's block is released only at process exit unless something calls
+//! payload_take. At-GC free (tp_dealloc -> payload_take) remains the S1
+//! follow-up; the bound is tp_basicsize bytes per ce instance ever created
+//! (measured in tests/ce-examples/g12pay_probe.py).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -36,15 +39,47 @@ struct PayloadSlot {
 
 static SLOTS: Mutex<Option<HashMap<usize, PayloadSlot>>> = Mutex::new(None);
 
+/// G12 diagnostic observable: how many stale payload blocks have been freed
+/// by a re-attach. The address-reuse proof (free then same-size malloc
+/// returns the same pointer) depended on allocator LIFO behavior, which the
+/// C standard does not guarantee — it was flaky across build states. This
+/// counter is the deterministic witness that re-attach actually frees.
+static STALE_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of stale payload blocks freed on re-attach (G12 witness).
+pub fn payload_stale_free_count() -> u64 {
+    STALE_FREED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Allocate (zeroed) the C payload block for a runtime object. Called by
 /// ap-run's ce_bridge right after instance allocation when the spec's
-/// tp_basicsize > 0. Re-attachment for the same key re-initializes the
-/// entry (the old block leaks — address-recycling case, see module doc).
+/// tp_basicsize > 0. Re-attachment for the same key FREES the stale block
+/// before installing the replacement (G12, bughunt fixwave): the old code
+/// used a plain `insert`, which dropped only the `PayloadSlot` struct (a
+/// `usize` — no Drop) and leaked the previous malloc block on the
+/// address-recycling path.
 pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
+    // Detach any stale block for this key FIRST, under the lock, so the
+    // registry owns exactly one live block per key.
+    let stale: usize = {
+        let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        g.get_or_insert_with(HashMap::new)
+            .remove(&key)
+            .map(|s| s.data)
+            .unwrap_or(0)
+    };
     // SAFETY: the libc allocator has no preconditions beyond a non-zero
-    // size (the .max(1) guard pins that); the returned block is owned by the
-    // ce payload registry and released only through the matching free seam.
-    let data = unsafe { libc::malloc(basicsize.max(1)) };
+    // size (the .max(1) guard pins that). `stale` (when non-zero) came from
+    // a previous payload_alloc malloc and its slot was just removed under
+    // the lock, so no alias remains — the free is single. The returned block
+    // is owned by the ce payload registry and released via payload_take.
+    let data = unsafe {
+        if stale != 0 {
+            libc::free(stale as *mut c_void);
+            STALE_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        libc::malloc(basicsize.max(1))
+    };
     if !data.is_null() {
         // SAFETY: data was just allocated with exactly basicsize.max(1) bytes
         unsafe {
@@ -82,8 +117,10 @@ pub fn payload_is_spec(key: usize, spec: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Detach + free (the future tp_dealloc route; exposed for tests and the
-/// S1 dealloc wiring).
+/// Detach + free (the tp_dealloc route; used by tests and the S1 dealloc
+/// wiring). G12: also releases the runtime-side Value the bridge parked for
+/// this key, so the two registries (SLOTS + value_map) stay in lockstep and
+/// a freed ce instance stops pinning its object.
 pub fn payload_take(key: usize) {
     let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(m) = g.as_mut() {
@@ -93,4 +130,7 @@ pub fn payload_take(key: usize) {
             unsafe { libc::free(s.data as *mut c_void) };
         }
     }
+    // Release the runtime-side Value for this key (drop the strong Arc the
+    // G3 peek-store left in value_map). Harmless when no entry exists.
+    let _ = crate::value_map::take_runtime_value(key);
 }

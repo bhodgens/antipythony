@@ -1021,42 +1021,9 @@ fn mark_reachable_scoped(
     // referenced iff sc - 1 (registry) > internal (graph edges): something
     // outside the tracked graph (root dict, live frame, native stack
     // temporary) holds a reference. Scoped mode: iterate SCOPE addrs only.
-    // Plan 10 S2 slice 2: capsule objects NEVER seed as
-    // externally-referenced. The ce ownership model leaks one Arc per
-    // C-side handle (never freed), so a capsule's strong count includes
-    // that immortal ref forever — the subtract-refs invariant cannot see
-    // the Python-side del. Capsules cannot participate in cycles (their
-    // attrs reference only the name string + raw ints) and nothing is
-    // kept alive THROUGH a capsule, so skipping the seed is sound: the
-    // capsule is judged garbage exactly when no root-reachable object
-    // points at it (CPython semantics).
-    let is_capsule = |v: &Value| {
-        matches!(
-            v,
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
-        )
-    };
-    // Plan 10 S2 slice 3 (weakref tier): objects fronted by TRANSIENT ce
-    // handles don't seed either. The ce from_value mints a strong Gc
-    // clone into the handle payload (the faithful-handle contract) for
-    // every handle->C projection; that clone bumps the target's strong
-    // count for the handle's lifetime, which would read as an external
-    // reference forever (handles are never freed). CPython's borrowed-
-    // handle convention says a PyObject* the extension didn't INCREF'd
-    // keeps nothing alive — so the bridge notes each projection here and
-    // the seeding skips those targets exactly like capsules (an object
-    // with a live strong ref from a REAL root still seeds through that
-    // root; one projected only into C reads garbage — the CPython del
-    // semantics the weakref tier pins).
     match scope {
         None => {
             for (addr, t) in registry.iter() {
-                if is_capsule(&t.value) {
-                    continue;
-                }
-                if transient_ce_fronted(*addr) {
-                    continue;
-                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
                 if sc > internal + 1 {
@@ -1069,12 +1036,6 @@ fn mark_reachable_scoped(
                 let Some(t) = registry.get(addr) else {
                     continue;
                 };
-                if is_capsule(&t.value) {
-                    continue;
-                }
-                if transient_ce_fronted(*addr) {
-                    continue;
-                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
                 if sc > internal + 1 {
@@ -1527,17 +1488,7 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
                 .contains(addr)
         {
             let before = strong_count_of(v);
-            // Plan 10 S2 slice 2: capsule destructors ride the dedicated
-            // seam (the raw C fn pointer is NOT a Python callable —
-            // call_del_finalizer would no-op it).
-            if matches!(
-                v,
-                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
-            ) {
-                weakbridge::capsule_fire_dtor(v);
-            } else {
-                weakbridge::call_del_finalizer(v);
-            }
+            weakbridge::call_del_finalizer(v);
             let after = strong_count_of(v);
             if after > before {
                 truly_resurrected.insert(*addr);
@@ -1679,14 +1630,6 @@ fn has_del(v: &Value) -> bool {
             tr.and_then(|w| w.upgrade())
                 .map(|t| t.lookup("__del__").is_some())
                 .unwrap_or(false)
-        }
-        // Plan 10 S2 slice 2: a capsule carrying a destructor finalizes
-        // like a __del__ object (CPython tp_dealloc contract). Probed
-        // through the ap-run capsule seam; false when no runtime is up
-        // (unit tests / pure ce use — C-side capsules then never fire,
-        // matching the "no runtime owns the object" honesty posture).
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
-            weakbridge::capsule_has_dtor(v)
         }
         _ => false,
     }
@@ -1869,16 +1812,46 @@ pub fn is_tracked(v: &Value) -> bool {
 /// Weakref liveness for the ap-run weakref surface.
 /// hp-nursery: ledger-resident targets are alive (a fresh container holding
 /// a weakref must not report dead before its flush).
+///
+/// C1 (bughunt 2026-11-28, the audit's registry-count-vs-external-refs
+/// liveness rule): the registry holds ONE strong clone per tracked object,
+/// so a target whose Arc strong count is 1 is held by NOTHING but this
+/// bookkeeping — the mutator's last reference is already gone. In CPython
+/// the object's refcount hit zero right there: its weakrefs must answer
+/// dead IMMEDIATELY, not at the next sweep (the sweep only judges cycles;
+/// waiting for it left 47/50 false-alives in the address-reuse oracle).
+/// sc >= 2 means a real reference exists somewhere (stack/registry-plus-
+/// holder/cycle partner) -> alive, exactly as before; cycles keep their
+/// sc >= 2 from the intra-graph partners and correctly stay alive until
+/// the sweep judges them garbage (weakref dies at collect, standard
+/// semantics). Race note: reading the count after the registry lookup can
+/// only UNDERSTATES liveness momentarily during a concurrent clone (a
+/// ref mutator holds counts >= 2 while alive; a drop to 1 mid-read means
+/// the last external ref dropped) — no false-dead window for a live,
+/// Python-visible object.
 pub fn weakref_alive(target_addr: usize) -> bool {
     if target_addr == 0 {
         return false;
     }
-    pending_contains(target_addr)
-        || reg_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .registry
-            .contains_key(&target_addr)
+    if pending_contains(target_addr) {
+        // hp-nursery ledger-resident row: same external-refs rule as the
+        // registry below — the ledger row holds ONE strong clone; sc > 1
+        // means a real reference exists. A del'd target whose only holder
+        // is its ledger row answers dead immediately (C1: refcount-death
+        // must flip weakrefs without waiting for the registry flush).
+        return PENDING.with(|p| {
+            p.borrow()
+                .iter()
+                .find(|r| r.addr == target_addr)
+                .map(|r| strong_count_of(&r.value) > 1)
+                .unwrap_or(true)
+        });
+    }
+    let st = reg_state().lock().unwrap_or_else(|p| p.into_inner());
+    match st.registry.get(&target_addr) {
+        None => false,
+        Some(t) => strong_count_of(&t.value) > 1,
+    }
 }
 
 // C8 (memperf audit 2026-11-06): side index target-addr -> positions in
@@ -2003,51 +1976,6 @@ pub fn weakref_take_dead() -> Vec<(usize, Option<Value>)> {
     out
 }
 
-/// Plan 10 S2 slice 3 (weakref tier): transient ce-handle payload notes.
-/// The bridge calls `transient_ce_note(handle_addr, target_addr)` when a
-/// from_value-minted handle carries an Opaque/Value payload clone into
-/// C; `transient_ce_fronted(target_addr)` answers whether any such
-/// payload clone currently fronts the target in the seeding-skip probe.
-/// The table is process-global (02.09b posture), bounded by live
-/// projections, and cleared per major collect when the handle side has
-/// no other refs — approximated by clearing on every collect sweep
-/// (stale rows only ever SKIP a seed, which the root-seeded floors
-/// catch; the soundness direction is skip-safe, never false-keep).
-static TRANSIENT_CE_PAYLOADS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<usize>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Note a handle payload clone fronting `target_addr` (the bridge call).
-pub fn transient_ce_note(_handle_addr: usize, target_addr: usize) {
-    if target_addr == 0 {
-        return;
-    }
-    TRANSIENT_CE_PAYLOADS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(target_addr);
-}
-
-/// Does a transient ce payload clone front this address? (seeding-skip)
-fn transient_ce_fronted(target_addr: usize) -> bool {
-    if target_addr == 0 {
-        return false;
-    }
-    TRANSIENT_CE_PAYLOADS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&target_addr)
-}
-
-/// Clear the transient-payload table (called at each collect sweep —
-/// stale rows are re-noted on the next projection).
-pub fn transient_ce_clear() {
-    TRANSIENT_CE_PAYLOADS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clear();
-}
-
 /// Is this weakref (by target address + registration order) dead?
 pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
     let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
@@ -2058,23 +1986,17 @@ pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
         .map(|e| e.dead)
 }
 
-/// Plan 10 S2 slice 3: mark every entry watching `target_addr` dead
-/// WITHOUT returning it for callback firing (PyObject_ClearWeakRefs's
-/// dealloc-path contract — CPython clears the refs silently there; the
-/// callbacks are NOT run and the entries stay put so ref() reads None).
-/// The normal death path (weakref_take_dead via the collector) is
-/// unchanged.
-pub fn weakref_mark_dead(target_addr: usize) {
-    let mut st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
-    let positions: Vec<usize> = match st.index.get(&target_addr) {
-        Some(v) => v.clone(),
-        None => return,
-    };
-    for p in positions {
-        if let Some(e) = st.entries.get_mut(p) {
-            e.dead = true;
-        }
-    }
+/// C1 (bughunt 2026-11-28): the dead flag of the entry registered under
+/// `seq` (the seq ap-run stamped on the token at mint). `None` = the entry
+/// was already pruned (fired/drained) — for liveness purposes a pruned
+/// no-callback entry WAS dead, and CPython drops a no-callback dead ref
+/// immediately, so callers treat None as dead-unless-revivable-by-addr.
+/// This is the only sound signal once the target address is RECYCLED by a
+/// new object: address liveness alone would wrongly revive the dead ref
+/// (the C1c 48/50 false-alive oracle).
+pub fn weakref_seq_dead(seq: u64) -> Option<bool> {
+    let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+    st.entries.iter().find(|e| e.seq == seq).map(|e| e.dead)
 }
 
 /// Append a gc.callbacks observer.

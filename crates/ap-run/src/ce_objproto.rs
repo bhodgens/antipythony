@@ -82,28 +82,20 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
-    // T5 R4 W2: primitive receivers (dict/list/str/set/...) answer through
-    // the interpreter's OWN attr route — classes::attr_get_opt's fallback
-    // arm returns Ok(None) for every non-Obj receiver, so the C-side
-    // GetAttr/HasAttr family missed dict.keys etc. (measured: 'dict'
-    // object has no attribute 'keys' from a C probe while the Python-level
-    // hasattr answers True). Obj receivers keep the classes route (MRO/
-    // __getattr__ semantics live there).
-    if !matches!(obj, Value::Obj(_))
-        || matches!(
-            obj,
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Module
-        )
-    {
-        match crate::interp::attr_get_for_ce(&interp, obj, name) {
-            Ok(Some(v)) => return ap_ce::exports_objproto::OpRes::val(v),
-            Ok(None) => {
-                return ap_ce::exports_objproto::OpRes::missing_with_text(
-                    crate::ce_objproto::attr_miss_text(obj, name),
-                )
-            }
-            Err(flow) => return flow_to_opres(Err(flow)),
-        }
+    // G1 (bughunt fixwave): route through the INTERPRETER'S attr walk
+    // (interp::attr_get — the exact surface `s.upper()` resolves through)
+    // FIRST. The pre-G1 path went straight to classes::attr_get_opt, which
+    // has no primitive-receiver arms, so every C-API attr read on a
+    // str/bytes/int receiver (PyObject_VectorcallMethod / PyObject_GetAttr)
+    // raised AttributeError while the same lookup worked from Python code.
+    match crate::interp::attr_get_public(&interp, obj, name) {
+        Ok(Some(v)) => return ap_ce::exports_objproto::OpRes::val(v),
+        // Walk miss/AttributeError: fall back to attr_get_opt so any
+        // receiver with a dedicated attr_get_opt surface the walk declines
+        // keeps its pre-G1 answer. If both decline, this yields the
+        // CPython-dialect miss text.
+        Ok(None) | Err(Flow::Raise(_)) => {}
+        Err(other) => return flow_to_opres(Err(other)),
     }
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),

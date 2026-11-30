@@ -169,15 +169,24 @@ pub fn errtb_peek() -> Option<(String, String)> {
 pub type FrameRow = (String, String, i64, i64);
 
 /// Resolve the live Python frame chain, OUTERMOST FIRST
-/// (interp.py_frames order; sys._getframe(0) = the LAST row).
-pub type FrameQueryFn = unsafe extern "C" fn(*mut FrameBuf) -> c_int;
+/// (interp.py_frames order; sys._getframe(0) = the LAST row). The callee
+/// APPENDS rows into the caller's spare capacity via [`fill_frame_buf`];
+/// it must never drop the (uninitialized / stale) destination slots.
+pub type FrameQueryFn = fn(rows: &mut Vec<FrameRow>) -> c_int;
 
-/// The C-visible frame buffer the query fills (fixed capacity).
-#[repr(C)]
-pub struct FrameBuf {
-    pub rows: *mut FrameRow,
-    pub cap: usize,
-    pub len: usize,
+/// Append `rows` into `buf`'s SPARE CAPACITY (the caller sizes `buf` with
+/// `Vec::with_capacity`). `Vec::extend` writes into spare capacity WITHOUT
+/// dropping the destination bytes, so this never runs drop glue on the
+/// uninitialized (or stale, post-`clear`) slot contents. G8 (bughunt
+/// fixwave): the old frame-buffer fill assigned through a raw pointer
+/// (`*out.rows.add(i) = r`) into uninitialized slots — FrameRow carries
+/// String drop glue, so that was UB (drop of garbage bytes -> invalid free).
+/// Returns the number of rows appended.
+pub fn fill_frame_buf(buf: &mut Vec<FrameRow>, rows: Vec<FrameRow>) -> usize {
+    let start = buf.len();
+    let room = buf.capacity().saturating_sub(buf.len());
+    buf.extend(rows.into_iter().take(room));
+    buf.len() - start
 }
 
 /// Exception-subclass predicate: (raised class name, target class name) ->
@@ -224,22 +233,13 @@ pub fn frame_rows() -> Option<Vec<FrameRow>> {
     let f = frame_query_fn()?;
     const CAP: usize = 256;
     let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
-    let mut buf = FrameBuf {
-        rows: storage.as_mut_ptr(),
-        cap: CAP,
-        len: 0,
-    };
-    // SAFETY: f is ap-run's installed frame-query fn (FrameQueryFn ABI,
-    // OnceLock first-wins); it fills at most buf.cap rows into the CAP-slot
-    // storage behind buf.rows, so callee writes stay in-bounds.
-    unsafe { (f)(&mut buf) };
-    if buf.len > CAP {
-        buf.len = CAP;
+    // The callee appends into the spare capacity via fill_frame_buf, which
+    // writes WITHOUT dropping the (uninitialized) slots — never construct a
+    // &mut to uninit FrameRow bytes (G8). Clamp to CAP afterwards.
+    let _ = (f)(&mut storage);
+    if storage.len() > CAP {
+        storage.truncate(CAP);
     }
-    // SAFETY: storage backs CAP FrameRow slots and buf.len was clamped to
-    // CAP by the check above, so every element in [0, buf.len) was
-    // initialised by the callee and set_len is sound.
-    unsafe { storage.set_len(buf.len) };
     Some(storage)
 }
 
@@ -413,10 +413,7 @@ pub unsafe extern "C" fn PyErr_Fetch(
     // str(exc) (the message) per CPython's val = str-shaped instance.
     let val_h = match &st.instance {
         Some(v) => crate::state::from_value(v),
-        // T5 pyfunc round-2: the C-value str face (layout-backed block).
-        None => crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
-            st.value_text.clone(),
-        ))),
+        None => new_handle(CeKind::Str, CePayload::Str(st.value_text.clone())),
     };
     // The tb slot: None (the tb snapshot is NOT parked here — a fresh
     // Namespace value per Fetch raced the GC in the double-Fetch repro,
@@ -585,10 +582,7 @@ pub unsafe extern "C" fn PyErr_GetRaisedException() -> PyObjPtr {
             // `except` binding sees (class name + args=(str,)).
             match crate::runtime_ctx::make_exception_instance(&st.class, &st.value_text) {
                 Some(v) => crate::state::from_value(&v) as PyObjPtr,
-                // T5 pyfunc round-2: the C-value str face (layout block).
-                None => crate::state::from_value(&ap_obj::value::Value::Str(
-                    ap_obj::value::PyString::new(st.value_text),
-                )) as PyObjPtr,
+                None => new_handle(CeKind::Str, CePayload::Str(st.value_text)) as PyObjPtr,
             }
         }
     }
@@ -629,30 +623,9 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
 pub unsafe extern "C" fn PyErr_NewException(
     name: *const c_char,
     base: PyObjPtr,
-    dict: PyObjPtr,
+    _dict: PyObjPtr,
 ) -> PyObjPtr {
-    let h = new_exception_impl(name, base, std::ptr::null());
-    // Plan 10.04: honor the class-dict param (CPython semantics — the
-    // pydantic shim's PydanticCustomError.type/.message methods ride it).
-    if !h.is_null() && !dict.is_null() {
-        if let Some(ap_obj::value::Value::Dict(d)) = crate::value_conv::to_value(dict as CeHandle) {
-            if let Some(ap_obj::value::Value::Obj(o)) = crate::value_conv::to_value(h as CeHandle) {
-                if o.kind == ap_obj::ObjKind::UserClass {
-                    if let Some(t) = o
-                        .class_ref
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                    {
-                        for (k, v) in d.items() {
-                            let _ = t.dict.set(k, v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    h
+    new_exception_impl(name, base, std::ptr::null())
 }
 
 /// PyErr_NewExceptionWithDoc(name, doc, base, dict): doc lands in the
@@ -730,30 +703,7 @@ unsafe fn new_exception_impl(name: *const c_char, base: PyObjPtr, doc: *const c_
 fn code_handle_for(row: &FrameRow) -> PyObjPtr {
     let v = crate::runtime_ctx::make_code_value(&row.0, &row.1, row.2);
     match v {
-        Some(v) => {
-            let h = crate::state::from_value(&v);
-            // Frame-eval seam (fix-t5-frameval): stamp the frame row's
-            // Arc<FnDef> registry key onto the code handle so
-            // PyCode_Addr2Line resolves the line table. The runtime_frame_query
-            // fill now carries the fn key in the row's f_lasti slot (row.3,
-            // previously a constant -1); >0 marks a function frame.
-            if row.3 > 0 {
-                let key = ap_obj::Int::from_i64(row.3);
-                if let Some(CePayload::Opaque(o)) = unsafe {
-                    let ptr = h as CeHandle;
-                    // SAFETY: h is a live minted ce handle (Box::into_raw'd,
-                    // never freed); short payload borrow (worker-serialization
-                    // protocol, the markers.rs claim).
-                    (&*ptr).payload.borrow().as_ref()
-                } {
-                    let _ = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__ap_fn_key__")),
-                        ap_obj::value::Value::Int(key),
-                    );
-                }
-            }
-            h as PyObjPtr
-        }
+        Some(v) => crate::state::from_value(&v) as PyObjPtr,
         None => std::ptr::null_mut(),
     }
 }

@@ -40,9 +40,12 @@ pub struct AotFnEntry {
     pub num_slots: u32,
     /// The cfg's interned name table (ExecCtx::names).
     pub name_table: Vec<String>,
-    /// The static IC payload pointer + slot count (never recorded in
+    /// The static IC payload pointer + BYTE length (never recorded in
     /// tier-0-native code; the layout rides the row for the future
-    /// in-binary adaptive tier).
+    /// in-binary adaptive tier). NOTE (audit 2026-11-28): this is the
+    /// link.rs blob byte length (slot_count * IC_CELL_PITCH = 32), NOT a
+    /// cell count; `call_body` divides it down before it reaches
+    /// ExecCtx.ic_len (which IS a cell count — runtime.rs's ic_cell bound).
     pub ic_ptr: *mut u8,
     pub ic_len: u32,
 }
@@ -139,8 +142,17 @@ pub fn call_body(
     // FeedbackCell-shaped view keeps the recording helpers' null-check
     // contract intact without ever writing (ic recording is a no-op for
     // these cells by layout — all EMPTY, pitch-frozen).
+    // Audit 2026-11-28 (NEEDS-PROOF ic_len): the manifest row carries the
+    // BYTE length (link.rs: ic_len = slot_count * IC_CELL_PITCH); ExecCtx
+    // .ic_len is a CELL count (runtime.rs ic_cell: slot < ic_len bounds the
+    // FeedbackCell add()). The old raw copy made the guard a 32x lax
+    // superset — a slot id in [cell_count, byte_len) passed the check and
+    // read INTO the neighboring cell (harmless today only because every
+    // AOT cell is all-zero and recording is a no-op — but a landmine for
+    // the in-binary adaptive tier). Normalize once here, at AOT-call setup
+    // (NOT on the hot ic_cell path): one integer division per AoT call.
     ctx.ic_base = aot.ic_ptr as *mut ap_codegen_native::feedback::FeedbackCell;
-    ctx.ic_len = aot.ic_len;
+    ctx.ic_len = aot.ic_len / ap_codegen_native::link::IC_CELL_PITCH as u32;
     crate::jit_hook::aot_load_slots(&mut ctx, frame, &names);
 
     // 02.05g root-shim seam (identical to jit_call_body): capture this
@@ -149,6 +161,11 @@ pub fn call_body(
     // own frame) and the frame outlives the code() call below; clear_capture_point()
     // runs on every exit path immediately after, per rootscan's capture-point contract.
     unsafe { ap_gc::set_capture_point(ap_gc::caller_frame_pointer()) };
+    // Audit 2026-11-28 finding 7: a panic in code() (host callback unwind)
+    // must not leave a stale capture point for the next GC fp-chain walk.
+    // The guard clears it during unwind; the explicit clear below stays for
+    // the linear path (the clear is idempotent).
+    let _capture_guard = crate::capture_guard::CapturePointGuard;
     let call_r = code(&mut ctx as *mut ExecCtx);
     ap_gc::clear_capture_point();
 
