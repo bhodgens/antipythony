@@ -32,28 +32,50 @@ fn interpreter_gate() {
 
 #[cfg(target_os = "macos")]
 fn memory_pressure_ok() -> bool {
-    // The repo's canonical harness uses sysctlbyname here; this leaf adds
-    // no new unchecked blocks (issue #15 ratchet). A bounded preflight via
-    // vm_stat's page-free count is enough to refuse an obviously wedged
-    // host; on any read failure the gate is left open.
+    // Issue #52: the original gate counted ONLY `Pages free`, which macOS
+    // keeps deliberately near-zero on a HEALTHY machine (this repo's own
+    // dev box: ~125 MB free with ~10 GB inactive — every CI macos-15 leg
+    // and every local run REFUSED to start). Linux's branch (MemAvailable)
+    // counts reclaimable memory; the vm_stat equivalent is
+    // free + inactive + speculative (wired/compressed stay excluded).
+    // Page size is parsed from vm_stat's own header instead of a hardcoded
+    // 16 KB, so Intel (4 KB) hosts measure correctly too.
     let out = match std::process::Command::new("vm_stat").output() {
         Ok(o) => o,
         Err(_) => return true,
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let page_size = 16_384u64; // Apple silicon
-    let free_pages = text
+    let page = |key: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| {
+                v.trim()
+                    .trim_end_matches('.')
+                    .replace(',', "")
+                    .parse::<u64>()
+                    .ok()
+            })
+    };
+    let ps = text
         .lines()
-        .find_map(|l| l.strip_prefix("Pages free:"))
-        .and_then(|v| {
-            v.trim()
-                .trim_end_matches('.')
-                .replace(',', "")
-                .parse::<u64>()
-                .ok()
+        .find_map(|l| {
+            let i = l.find("page size of ")?;
+            let rest = l[i + "page size of ".len()..].trim();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
         })
-        .unwrap_or(0);
-    free_pages.saturating_mul(page_size) > 2 * 1024 * 1024 * 1024 || free_pages == 0
+        .unwrap_or(16_384);
+    // Fail-open only on genuinely missing data (no `Pages free:` line).
+    // Available ≈ free + inactive + speculative; wired/compressed excluded.
+    let available = page("Pages free:").map(|f| {
+        f.saturating_mul(ps)
+            + page("Pages inactive:").unwrap_or(0).saturating_mul(ps)
+            + page("Pages speculative:").unwrap_or(0).saturating_mul(ps)
+    });
+    match available {
+        Some(bytes) => bytes > 2 * 1024 * 1024 * 1024,
+        None => true,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
