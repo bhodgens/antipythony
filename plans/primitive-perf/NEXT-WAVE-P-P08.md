@@ -43,11 +43,14 @@ record-only. NO code, probe, or harness changes (brief §3.3 forbids them here).
 
 ## POST-MERGE P06 RE-MEASURE (2026-11-30, fp-integrate-main merged)
 
-fp-integrate-main (b977f066: fp-sort-fair c3deeb30 + fp-split-fuse b977f066) merged
-into main as 80801b34 on branch merge-fpint. IMPORTANT lineage correction: **fp-join-fast
-was ALREADY on main** (merged 9ae6029b on 2026-11-28 from fp-join-fast 0046cada, which is
-the merge base of the integration branch) — main's committed capture rows for join already
-carried the join lever. The branch's only new perf content vs main = fp-sort-fair
+fp-integrate-main (b977f066: fp-sort-fair c3deeb30 + fp-split-fuse b977f066) is IN main:
+landed via a4034109 (merge origin/main lineage) during the bughunt-opens wave; the leaf's
+own verification merge (80801b34 on merge-fpint, off the pre-wave base 28f511f6) validated
+conflict resolution and byte-exact gates independently. IMPORTANT lineage correction:
+**fp-join-fast was ALREADY on main** (merged 9ae6029b on 2026-11-28 from fp-join-fast
+0046cada, which is the merge base of the integration branch) — main's committed capture
+rows for join already carried the join lever. The branch's only new perf content vs
+pre-wave main = fp-sort-fair
 (probe fairness only, no runtime change) + fp-split-fuse (split materialization).
 
 Re-measure (fresh release binary sha 69063abc..., APX_TIER=bytecode gate legs, quiet
