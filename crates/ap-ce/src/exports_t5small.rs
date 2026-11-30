@@ -865,6 +865,22 @@ fn current_thread_state() -> PyThreadStatePtr {
     ts
 }
 
+/// The STARTUP-ATTACH face (fix-t5-r8b, issue #51): CPython attaches the
+/// importing thread's state for the WHOLE interpreter lifetime — the main
+/// thread's `PyThreadState_GetUnchecked` never answers NULL until an
+/// explicit Save/Release detach. Our process-global cell starts at 0, so
+/// pybind's `get_python_state_dict` (which leads with the UNCHECKED read —
+/// no other C-API call may have minted the state yet) answered NULL on the
+/// dlopen/PyInit thread, took its error path, and `raise_from` crashed on
+/// `Py_DECREF(NULL)` of the fetched (empty) error. The runtime calls this
+/// once at ce-bridge install (the earliest runtime-ready moment): the
+/// implicit state exists from then on, while the detached dialect is
+/// untouched — Save/Release still detach (the pinned unit gates hold).
+/// Idempotent; answers the attached token.
+pub fn attach_initial_thread_state() -> PyThreadStatePtr {
+    current_thread_state()
+}
+
 /// PyThreadState_Get(void) -> PyThreadState*
 ///
 /// The attached state's identity. CPython 3.14 measured: == GetUnchecked()
