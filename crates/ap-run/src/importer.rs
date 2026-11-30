@@ -1100,6 +1100,64 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
             }
         }
     }
+    // T5 R10 (issue #54): the native `_datetime` band. CPython builds
+    // _datetime INTO the exe (no .so exists to dlopen — the ce seam's
+    // ensure_loaded correctly finds no candidate and the import died
+    // ModuleNotFoundError before the datetime.py `except ImportError`
+    // fallback even ran in chains where a C extension observes the
+    // failing import). CPython's split: the C `_datetime` carries the
+    // classes; datetime.py star-imports them. Our runtime's honest face:
+    // exec the vendored _pydatetime.py INTO a "_datetime" module (the
+    // same shape as the collections.abc arm above) so
+    // `from _datetime import *` binds identity-stable classes
+    // (datetime.date IS _datetime.date IS _pydatetime.date — CPython's
+    // own ImportError fallback has the same property when _datetime is
+    // absent). SHAPE DECISION (leaf contract): ap-obj has NO datetime
+    // Value machinery (survey: no Datetime ObjKind/primitive), so a real
+    // C face over datetime Values is not supportable; the pure-Python
+    // fallback exec is the smallest CPython-shape the runtime can back —
+    // recorded in NEXT-T5-R10.md.
+    if name == "_datetime" && sys_modules_get("_pydatetime").is_none() {
+        // The source: the embedded store face (always present) or the
+        // on-disk vendored copy.
+        for base in sys_path_entries() {
+            let f = std::path::Path::new(&base).join("_pydatetime.py");
+            if f.is_file() {
+                if let Ok(compiled) = compile_file(&f.to_string_lossy(), false, String::new()) {
+                    if let Ok(loaded) =
+                        load_into(interp, &compiled, "_pydatetime", &f.to_string_lossy(), "")
+                    {
+                        let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
+                        if run_loaded(interp, &loaded, &stmts).is_ok() {
+                            let (m, mns) = builtins_modules::new_module(name);
+                            let _ = mns.set(s("__name__"), s(name));
+                            for (k, v) in loaded.ns.items() {
+                                let _ = mns.set(k, v);
+                            }
+                            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(std::sync::Arc::new((*mns).clone()));
+                            let mv = Value::Obj(m);
+                            // Both faces share the SAME ns (identity: the
+                            // classes mint once, `_pydatetime` import and
+                            // `_datetime` star-import bind the same
+                            // objects). sys.modules pre-insert mirrors the
+                            // collections.abc arm.
+                            let (pm, pns) = builtins_modules::new_module("_pydatetime");
+                            let _ = pns.set(s("__name__"), s("_pydatetime"));
+                            for (k, v) in loaded.ns.items() {
+                                let _ = pns.set(k, v);
+                            }
+                            *pm.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(std::sync::Arc::new((*pns).clone()));
+                            sys_modules_insert("_pydatetime", &Value::Obj(pm));
+                            sys_modules_insert(name, &mv);
+                            return Ok(mv);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // T1 (scrapy fix pass): DOTTED names try the file finder FIRST when the
     // parent package exposes __path__ (native importlib now points at the
     // vendored dir), so `import importlib.resources` resolves the vendored
