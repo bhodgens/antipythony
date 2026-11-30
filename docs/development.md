@@ -92,6 +92,20 @@ suites at once; on a memory-pressured box use `-j 2` (this rule predates
 the mitigation - the GC differential was SIGKILLed under default
 parallelism once before).
 
+### The ast-getattr fence probe profile (issue #50)
+
+`crates/ap-cli/tests/ast_getattr_fence.rs` spawns `ap-run-probe` and prefers
+the release build (strict 600 s deadline, the profile its calibration was
+measured on). `cargo test --workspace` only builds the DEBUG probe; that is
+fine — the suite detects the profile, scales its own deadline x10 (debug
+frames are ~10x slower), and prints the exact fast-path command. An explicit
+`AP_AST_FENCE_DEADLINE_SECS` always overrides either default. If NO probe
+exists (e.g. `cargo test -p ap-cli --test ast_getattr_fence` on a clean
+target dir), the suite refuses to run with a SETUP error naming
+`cargo build --release -p ap-run --bin ap-run-probe` — a missing helper is
+never reported as a probe hang. Resolution lives in
+`crates/ap-cli/tests/common/probe_bin.rs`.
+
 ### Why CI gates, not git hooks
 
 These gates run in CI, not as local git hooks, on purpose: this machine
