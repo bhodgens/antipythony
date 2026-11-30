@@ -6394,10 +6394,18 @@ fn call_value_inner_impl(
                                         // 02.08 gap re-verify (issue #19):
                                         // type(C[int]) is typing._GenericAlias.
                                         | "typing._GenericAlias"
+                                        // T5-R2 restore: the native CDLL opaque
+                                        // reports CDLL / _FuncPtr.
+                                        | "ctypes.CDLL"
+                                        | "ctypes._FuncPtr"
                                 )
                             {
                                 let tname = if so.name == "random.Random" {
                                     "Random"
+                                } else if so.name == "ctypes.CDLL" {
+                                    "CDLL"
+                                } else if so.name == "ctypes._FuncPtr" {
+                                    "_FuncPtr"
                                 } else {
                                     so.name.as_str()
                                 };
@@ -9166,6 +9174,10 @@ fn call_value_inner_impl(
                                                                 // value is the dotted
                                                                 // module marker).
                                                                 | "random.Random"
+                                                                // T5-R2 restore: native CDLL
+                                                                // opaque reports CDLL.
+                                                                | "ctypes.CDLL"
+                                                                | "ctypes._FuncPtr"
                                                         ))
                                                 {
                                                     // Named native iterators and
@@ -9173,6 +9185,10 @@ fn call_value_inner_impl(
                                                     // their own name (s012/A-3 item 5).
                                                     if o.name == "random.Random" {
                                                         "Random".to_string()
+                                                    } else if o.name == "ctypes.CDLL" {
+                                                        "CDLL".to_string()
+                                                    } else if o.name == "ctypes._FuncPtr" {
+                                                        "_FuncPtr".to_string()
                                                     } else {
                                                         o.name.as_str().to_string()
                                                     }
@@ -16231,6 +16247,25 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         }
     }
     if let Some(v) = builtins_modules::native_attr(obj, name) {
+        // T5-R2 restore: the CDLL attr arm signals an access-time
+        // AttributeError (CPython __getattr__: dunder -> AttributeError(name);
+        // missing symbol -> AttributeError("dlsym(...)")) via the
+        // __ap_attr_err__ marker — raise HERE so the text is CPython-exact.
+        if let Value::Obj(mo) = &v {
+            if mo.kind == ap_obj::ObjKind::BuiltinFn && mo.name == "__ap_attr_err__" {
+                let msg = mo
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<msg>")))
+                    .and_then(|mv| match mv {
+                        Value::Str(st) => Some(st.as_str().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| name.to_string());
+                return Err(raise("AttributeError", msg));
+            }
+        }
         return Ok(Some(v));
     }
     // fix_bytes gate: native-type receivers need __getattribute__ to

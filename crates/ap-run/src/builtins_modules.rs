@@ -950,6 +950,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
         ("_posixsubprocess", build__posixsubprocess),
+        // T5-R2 restore: native _ctypes dlopen face; the vendored ctypes
+        // shim imports RTLD_*/CDLL from it (CPython's thin-ctypes split).
+        ("_ctypes", crate::ctypes_mod::build_ctypes),
         ("marshal", build_marshal_stub),
         ("posix", build_os),
         ("codeop", build_codeop),
@@ -8957,6 +8960,12 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ("O_TEMPORARY", 0),
         ("O_NOFOLLOW", libc::O_NOFOLLOW as i64),
         ("O_SYNC", libc::O_SYNC as i64),
+        // T5-R2 restore: dlopen flags — torch's USE_RTLD_GLOBAL arm does
+        // sys.setdlopenflags(os.RTLD_GLOBAL | os.RTLD_LAZY).
+        ("RTLD_LAZY", libc::RTLD_LAZY as i64),
+        ("RTLD_NOW", libc::RTLD_NOW as i64),
+        ("RTLD_LOCAL", libc::RTLD_LOCAL as i64),
+        ("RTLD_GLOBAL", libc::RTLD_GLOBAL as i64),
     ] {
         ns_const(&ns, k, i(v));
     }
@@ -12231,8 +12240,20 @@ fn os_release() -> String {
 
 pub fn call_platform(name: &str, _args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = match name {
-        "system" => Ok(s(std::env::consts::OS)),
-        "machine" => Ok(s(std::env::consts::ARCH)),
+        // T5-R2 restore: CPython reports "Darwin" (uname sysname), not the
+        // Rust consts "macos" — torch gates its .dylib CDLL on it and the
+        // t5_ctypes differential probes it.
+        "system" => Ok(s(uname_tuple()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::env::consts::OS.to_string()))),
+        "machine" => {
+            // CPython reports the uname machine ("arm64"), not "aarch64".
+            Ok(s(uname_tuple()
+                .get(4)
+                .cloned()
+                .unwrap_or_else(|| std::env::consts::ARCH.to_string())))
+        }
         "node" => Ok(s(hostname())),
         "processor" => Ok(s("")),
         "python_version" => Ok(s("3.14.0")),
@@ -18175,6 +18196,19 @@ pub fn call_native(
             }
         }
         "math" => call_math(fname, args, kwargs),
+        // T5-R2 restore: native _ctypes markers (_ctypes.CDLL / dlopen /
+        // dlsym / dlclose). torch calls CDLL(path, mode=ctypes.RTLD_GLOBAL)
+        // — fold the `mode` kwarg into positional position 1 (CPython ctor:
+        // 2nd param).
+        "_ctypes" => {
+            let mut a2: Vec<Value> = args.to_vec();
+            for (k, v) in kwargs {
+                if k == "mode" && a2.len() < 2 {
+                    a2.push(v.clone());
+                }
+            }
+            crate::ctypes_mod::call_ctypes(fname, &a2)
+        }
         "itertools" => call_itertools(fname, args, kwargs),
         "operator" => call_operator(fname, args, kwargs),
         "heapq" => call_heapq(fname, args, kwargs),
@@ -18951,6 +18985,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     Some(Value::Obj(bm))
                 }
                 "struct.Struct" => crate::structmod::struct_attr(obj, name),
+                // T5-R2 restore: CDLL getattr = dlsym (missing symbol -> the
+                // __ap_attr_err__ marker whose call raises with the dlerror
+                // text; dunders fall through to AttributeError at the caller).
+                "ctypes.CDLL" => crate::ctypes_mod::cdll_attr_pub(obj, name),
                 "textwrap.TextWrapper" if name == "wrap" => {
                     let mname = "textwrap.TextWrapper.wrap";
                     let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname, obj.clone());

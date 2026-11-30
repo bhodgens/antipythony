@@ -2143,6 +2143,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // s016: dict views report dict_keys/values/items (protocol
                     // dicts seeded in interned_type for the ABC hooks).
                     | "dict_keys" | "dict_values" | "dict_items" => o.name.clone(),
+                    // T5-R2 restore: the native CDLL opaque reports CDLL
+                    // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
+                    "ctypes.CDLL" => "CDLL".to_string(),
+                    "ctypes._FuncPtr" => "_FuncPtr".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -3618,6 +3622,16 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("getrecursionlimit")),
         builtin_marker("sys.getrecursionlimit"),
     );
+    // T5-R2 restore: dlopen flags getters/setters (torch's USE_RTLD_GLOBAL
+    // arm reads sys.getdlopenflags / sys.setdlopenflags(...)).
+    let _ = ns.set(
+        Value::Str(PyString::new("getdlopenflags")),
+        builtin_marker("sys.getdlopenflags"),
+    );
+    let _ = ns.set(
+        Value::Str(PyString::new("setdlopenflags")),
+        builtin_marker("sys.setdlopenflags"),
+    );
     let _ = ns.set(
         Value::Str(PyString::new("audit")),
         builtin_marker("sys.audit"),
@@ -4174,6 +4188,13 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) as i64,
         )))),
+        // T5-R2 restore: sys.getdlopenflags/setdlopenflags. Report/accept the
+        // CPython-darwin default (RTLD_NOW=2 | RTLD_LOCAL=4) without re-actual
+        // dlopen-mode plumbing beyond the native face's own OR-ing.
+        "getdlopenflags" => Some(Ok(Value::Int(Int::from_i64(
+            libc::RTLD_NOW as i64 | libc::RTLD_LOCAL as i64,
+        )))),
+        "setdlopenflags" => Some(Ok(Value::None)),
         "setrecursionlimit" => {
             let n = args
                 .first()
@@ -5329,6 +5350,18 @@ pub fn call_builtin(
 ) -> crate::EvalResult {
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ScopeDebug) {
         eprintln!("[CB] name={}", name);
+    }
+    // T5-R2 restore: _FuncPtr call-through (the raw C address) is the
+    // documented v0 gap — fail LOUD naming the symbol, never silently
+    // return 0.
+    if let Some(sym) = name.strip_prefix("ctypes._FuncPtr.call.") {
+        let sym = sym.split_once('.').map(|x| x.1).unwrap_or(sym);
+        return Err(raise(
+            "NotImplementedError",
+            format!(
+                "ctypes: calling native function {sym:?} through its raw address is not supported (v0 face)"
+            ),
+        ));
     }
     // Wave-68: copy._reconstruct dictiter form — fresh dict.
     if name == "__dict__new__" {

@@ -90,10 +90,41 @@ fn ensure_pycall_installed() {
         let _ = ap_ce::exports_errtb::install_matches(runtime_exc_matches);
         let _ = ap_ce::exports_errtb::install_newexc(runtime_new_exception);
         let _ = ap_ce::runtime_ctx::install_errtb(runtime_errtb_dispatch);
+        // Plan 10 S2: the buffer-protocol seam (PyObject_GetBuffer /
+        // PyMemoryView_* / PyStructSequence_* route through it).
+        let _ = ap_ce::runtime_ctx::install_buffer(crate::buffers::runtime_buffer_dispatch);
+        // fix-t5-frameval: the frame-eval introspection seam (PyEval_* /
+        // PyCode_Addr2Line route through it).
+        let _ = ap_ce::runtime_ctx::install_frame_eval(runtime_frame_eval_dispatch);
+        // Plan 10 S2 slice 2: the capsule seam (PyCapsule_* route through it).
+        let _ = ap_ce::capsule_ctx::install_capsule(crate::capsules::runtime_capsule_dispatch);
+        // Plan 10 S2 slice 3: the weakref + dict-watcher seam
+        // (PyWeakref_* / PyObject_ClearWeakRefs / PyDict_Watch* route
+        // through it).
+        let _ = ap_ce::weakref_ctx::install_weakref(crate::weakrefs::runtime_weakref_dispatch);
     });
     // Leaf 1005b: the object-protocol band installs alongside (an
     // extension may hit PyObject_GetAttr before any PyObject_Call).
     crate::ce_objproto::ensure_objproto_installed();
+    // T5 R3: the alias band's UNPREFIXED data symbols (PyType_Type /
+    // PyExc_* cells) must be populated before any dlopen consumer binds
+    // them — the install point is the earliest runtime-ready moment.
+    ap_ce::exports_alias::resolve_all();
+    // fix-t5-r8b (issue #51): the STARTUP-ATTACH face. CPython attaches
+    // the importing thread's state for the interpreter lifetime —
+    // GetUnchecked never answers NULL until an explicit detach. Without
+    // this, pybind's get_python_state_dict (the UNCHECKED read, first
+    // threadstate touch of the whole torch chain) answered NULL on the
+    // dlopen thread and its raise_from error path crashed Py_DECREF(NULL).
+    ap_ce::exports_t5small::attach_initial_thread_state();
+}
+
+/// The ce-side seam-install entry (weakref_ctx::ensure_installed calls
+/// it through the extern "C" apx_ensure_ce_seams symbol — the runtime
+/// binary exports it via -export_dynamic). Idempotent.
+#[no_mangle]
+pub extern "C" fn apx_ensure_ce_seams() {
+    ensure_pycall_installed();
 }
 
 /// Leaf 10.04: tp_new payload allocation — allocate the C-visible instance
@@ -365,7 +396,18 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     if std::env::var_os("APX_CE_TRACE").is_some() {
         eprintln!("[ap-ce] module_fn {module}.{fname} nargs={}", args.len());
     }
-    let (flags, f) = ap_ce::api::find_method(module, fname)?;
+    // Plan 10.04: nested ce module fns (pydantic_core.core_schema.__getattr__)
+    // arrive with fname = "<submod>.<fn>" after the dotted split; the registry
+    // row keys on the FULL module name. Re-split once when the flat lookup
+    // misses.
+    let (flags, f) = ap_ce::api::find_method(module, fname).or_else(|| {
+        // Nested ce module fns ("a.b.c.fn" after the dotted split leaves
+        // fname="b.c.fn" with module="a"): the registry row keys on the
+        // FULL module name + leaf — reassemble every prefix candidate.
+        fname
+            .rsplit_once('.')
+            .and_then(|(prefix, leaf)| ap_ce::api::find_method(&format!("{module}.{prefix}"), leaf))
+    })?;
     let _ = flags; // METH_* collapse to the tuple form on S0
     Some((|| {
         // pydantic-probe band: pass the REAL module handle as self (the
@@ -535,6 +577,17 @@ unsafe fn dlopen_fullname(libc_name: *const std::ffi::c_char) -> *mut std::ffi::
     unsafe { libc::dlopen(libc_name, libc::RTLD_NOW | libc::RTLD_LOCAL) }
 }
 
+/// Is `name` importable through the ce seam: a .so candidate OR a nested
+/// ce module registered by a loaded extension (Plan 10.04: pydantic_core
+/// registers pydantic_core._pydantic_core / .core_schema as nested
+/// modules; the dotted import walk consults this probe).
+fn ext_seam_exists(name: &str) -> bool {
+    if ext_lib_candidates(name).iter().any(|p| p.is_file()) {
+        return true;
+    }
+    ap_ce::api::module_registered(name)
+}
+
 /// Is a loadable extension library visible for `name`?
 fn ext_lib_candidates(name: &str) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
@@ -569,7 +622,7 @@ fn script_dir() -> Option<std::path::PathBuf> {
 /// candidate dirs? (1005c: the dotted-walk import path answers before the
 /// ModuleNotFoundError — import_file_module's finder only knows .py.)
 pub fn ext_lib_exists(name: &str) -> bool {
-    ext_lib_candidates(name).into_iter().any(|p| p.is_file())
+    ext_seam_exists(name)
 }
 
 /// dlopen the extension lib + run PyInit_<name>. Returns true when the
@@ -631,11 +684,8 @@ fn ensure_loaded(name: &str) -> bool {
 // ===========================================================================
 
 /// The live Python frame chain as (qualname, filename, lineno, f_lasti)
-/// rows, OUTERMOST FIRST (interp.py_frames order). Appends into the caller's
-/// SPARE-CAPACITY Vec via ap-ce's fill_frame_buf — which writes WITHOUT
-/// dropping the uninitialized destination slots (G8: FrameRow carries String
-/// drop glue, so a raw `*p = r` into uninit slots is UB). No raw-pointer
-/// frame buffer crosses this seam anymore.
+/// rows, OUTERMOST FIRST (interp.py_frames order). C ABI: fills the
+/// caller's FrameBuf; each row is written by value into the buffer.
 fn runtime_frame_query(rows_out: &mut Vec<ap_ce::exports_errtb::FrameRow>) -> std::ffi::c_int {
     let interp = crate::interp::current_interp_handle();
     let rows: Vec<ap_ce::exports_errtb::FrameRow> = {
@@ -650,15 +700,23 @@ fn runtime_frame_query(rows_out: &mut Vec<ap_ce::exports_errtb::FrameRow>) -> st
                         _ => None,
                     })
                     .unwrap_or_else(|| interp.script_path.clone());
+                // Issue #2: co_name is the BARE last component (the C-side
+                // make_code_value sets co_name from this row).
+                // fix-t5-frameval: the f_lasti slot (row.3) carries the
+                // frame's Arc<FnDef> registry key (0 for module frames) so
+                // PyFrame_GetCode's mint can stamp __ap_fn_key__ onto the
+                // code handle for PyCode_Addr2Line.
                 (
-                    f.qualname.clone(),
+                    crate::frame::co_name_of(&f.qualname).to_string(),
                     file,
                     f.last_line.get().max(1) as i64,
-                    -1i64, // f_lasti: statement granularity (documented)
+                    f.fn_key.get() as i64,
                 )
             })
             .collect()
     };
+    // G8 (bughunt fixwave): fill via the spare-capacity append — never a
+    // raw-pointer store into uninitialized FrameRow slots (String drop glue).
     ap_ce::exports_errtb::fill_frame_buf(rows_out, rows);
     0
 }
@@ -1060,4 +1118,171 @@ fn exception_value_of(v: &Value) -> Option<crate::exc_hier::ExceptionValue> {
         Ok(ev) => Some(ev),
         Err(_) => None,
     }
+}
+
+// ===========================================================================
+// fix-t5-frameval: the frame-eval introspection dispatch (ap-ce
+// runtime_ctx::FrameEvalOp). Every op is total: Some -> ErrTbOut, None ->
+// None_/NoIdx.
+// ===========================================================================
+
+/// The fn's lowered line for a CPython-convention BYTE offset (2 bytes per
+/// instruction). Dialect measured on CPython 3.14.7 (/tmp/t5fprobe):
+/// offsets before/at the first entry -> the FIRST recorded line; interior
+/// offsets -> the line current at that offset; offsets >= the code length
+/// (>= 2 * instr_count) -> -1. Resolves fn_key -> Arc<FnDef> by registry
+/// scan, then lowers (cold path; the interpreter's own BC_CACHE is
+/// thread-local and this op may run on a ce-worker thread — a fresh
+/// lower_fn gives the identical line table).
+fn addr2line_for_fn_key(
+    interp: &crate::frame::Interpreter,
+    fn_key: usize,
+    byte_offset: i64,
+) -> Option<i64> {
+    // Resolve the def Arc behind the key: scan both fn tables.
+    let def: std::sync::Arc<ap_ir::item::FnDef> = {
+        let mut found = None;
+        let reg = interp
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(reg) = reg {
+            for id in reg.entry_ids() {
+                if let Some(e) = reg.entry(id) {
+                    if std::sync::Arc::as_ptr(&e.def) as usize == fn_key {
+                        found = Some(e.def.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            for e in interp
+                .functions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+            {
+                if std::sync::Arc::as_ptr(&e.def) as usize == fn_key {
+                    found = Some(e.def.clone());
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for e in interp
+                .nested_functions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+            {
+                if std::sync::Arc::as_ptr(&e.def) as usize == fn_key {
+                    found = Some(e.def.clone());
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    // Lower (pure fn of the def — same table the interpreter runs).
+    let code = match ap_bytecode::lower_fn(&def) {
+        ap_bytecode::lower::LowerOutcome::Code(c) => c,
+        ap_bytecode::lower::LowerOutcome::Fallback(_) => return None,
+    };
+    let n = code.instrs.len() as i64;
+    // CPython byte-offset space: 2 bytes per instruction.
+    if byte_offset >= n * 2 {
+        return Some(-1);
+    }
+    let idx = if byte_offset < 0 {
+        0u32
+    } else {
+        (byte_offset / 2) as u32
+    };
+    Some(code.lines.line_for(idx) as i64)
+}
+
+unsafe extern "C" fn runtime_frame_eval_dispatch(
+    op: *const ap_ce::runtime_ctx::FrameEvalOp,
+    out: *mut ap_ce::runtime_ctx::ErrTbOut,
+) -> std::ffi::c_int {
+    let Some(op) = op.as_ref() else {
+        return -1;
+    };
+    let out = &mut *out;
+    let interp = crate::interp::current_interp_handle();
+    match op {
+        ap_ce::runtime_ctx::FrameEvalOp::CurrentFrameIdx => {
+            let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
+            match st.len() {
+                0 => *out = ap_ce::runtime_ctx::ErrTbOut::NoIdx,
+                n => *out = ap_ce::runtime_ctx::ErrTbOut::Idx(n - 1),
+            }
+        }
+        ap_ce::runtime_ctx::FrameEvalOp::FrameFnKey(idx) => {
+            let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
+            match st.get(*idx) {
+                Some(f) => {
+                    let k = f.fn_key.get();
+                    *out = ap_ce::runtime_ctx::ErrTbOut::Idx(k);
+                }
+                None => *out = ap_ce::runtime_ctx::ErrTbOut::NoIdx,
+            }
+        }
+        ap_ce::runtime_ctx::FrameEvalOp::RootBuiltins => {
+            // CPython: the calling frame's f_builtins == builtins.__dict__.
+            // Answer the dict the PYTHON-LEVEL builtins module exposes (the
+            // module's own ns when it was materialized), so a C consumer's
+            // PyEval_GetBuiltins() is identity-equal with builtins.__dict__;
+            // fall back to the root dict when the module face isn't there.
+            let v = match crate::importer::sys_modules_get("builtins") {
+                Some(Value::Obj(m)) => {
+                    let ns = m.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                    match ns.as_ref() {
+                        Some(d) => Value::Dict(d.clone()),
+                        None => Value::Dict(interp.builtins.clone()),
+                    }
+                }
+                _ => Value::Dict(interp.builtins.clone()),
+            };
+            *out = ap_ce::runtime_ctx::ErrTbOut::Value(v);
+        }
+        ap_ce::runtime_ctx::FrameEvalOp::CurrentFrameLocals => {
+            let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(f) = st.last() else {
+                *out = ap_ce::runtime_ctx::ErrTbOut::None_;
+                return 0;
+            };
+            // CPython 3.14 measured dialect: FUNCTION frames return a
+            // FRESH dict per call; MODULE frames return f_locals = the
+            // globals dict ITSELF (identity stable across calls).
+            if f.is_module {
+                *out = ap_ce::runtime_ctx::ErrTbOut::Value(Value::Dict(f.globals.clone()));
+                return 0;
+            }
+            let snap = ap_obj::dict::PyDict::new();
+            {
+                for (k, loc) in f.locals.borrow().iter() {
+                    let v = match loc {
+                        crate::frame::Loc::Slot(c) => c.borrow().clone(),
+                        crate::frame::Loc::CellSlot(c) => {
+                            c.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
+                    };
+                    if let Some(v) = v {
+                        let _ = snap.set(Value::Str(PyString::new(k.as_str())), v);
+                    }
+                }
+            }
+            *out = ap_ce::runtime_ctx::ErrTbOut::Value(Value::Dict(snap));
+        }
+        ap_ce::runtime_ctx::FrameEvalOp::Addr2Line(fn_key, byte_offset) => {
+            match addr2line_for_fn_key(&interp, *fn_key, *byte_offset) {
+                Some(line) => *out = ap_ce::runtime_ctx::ErrTbOut::Idx(line as usize),
+                None => *out = ap_ce::runtime_ctx::ErrTbOut::Value(Value::Int(Int::from_i64(-1))),
+            }
+        }
+    }
+    0
 }

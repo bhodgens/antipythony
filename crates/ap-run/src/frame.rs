@@ -43,6 +43,13 @@ pub fn next_frame_id() -> u64 {
     })
 }
 
+/// CPython co_name/co_qualname split (issue #2): `__qualname__` carries the
+/// dotted scope chain ('outer.<locals>.inner', 'C.m'); `co_name` is the BARE
+/// last dotted component ('inner', 'm'); the module frame is '<module>'.
+pub fn co_name_of(qualname: &str) -> &str {
+    qualname.rsplit('.').next().unwrap_or(qualname)
+}
+
 /// A single execution frame.
 pub struct Frame {
     /// Locals (module frames keep this empty and use `globals` directly).
@@ -88,7 +95,10 @@ pub struct Frame {
     pub declared_nonlocals: DeclaredNames,
     /// Qualname for traceback rendering.
     pub qualname: String,
-    /// Wave-58: the last executed statement's source line IN THIS
+    /// fix-t5-frameval: the frame's Arc<FnDef> registry key (0 for module
+    /// frames) — PyFrame_GetCode's mint stamps it as __ap_fn_key__ so
+    /// PyCode_Addr2Line can resolve the lowered line table.
+    pub fn_key: std::cell::Cell<usize>,
     /// frame. The old frame_stack-of-cells approach let a parent
     /// frame's touch_line overwrite a child's cell mid-unwind (shared
     /// fs.last() writes), so traceback entries recorded the caller's
@@ -161,6 +171,7 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: "<module>".to_string(),
+            fn_key: std::cell::Cell::new(0),
             is_module: true,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -199,6 +210,7 @@ impl Frame {
             declared_globals,
             declared_nonlocals,
             qualname: qualname.to_string(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -228,6 +240,7 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -269,6 +282,7 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
@@ -863,15 +877,15 @@ impl Interpreter {
 
     pub fn write_out(&self, s: &str) -> Result<(), crate::Flow> {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
-        // B2/F1 (bughunt 2026-11-28): a payload carrying WTF-8 surrogate
-        // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
-        // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
-        // with the position counted in code points across the written
-        // string (probed vs 3.14.7: earlier buffered output stays flushed;
-        // the failing write emits nothing). Mirror that here: flush the
-        // buffered prefix first, then surface the exception instead of
-        // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
-        // UTF-8; release would mojibake).
+                                                       // B2/F1 (bughunt 2026-11-28): a payload carrying WTF-8 surrogate
+                                                       // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
+                                                       // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
+                                                       // with the position counted in code points across the written
+                                                       // string (probed vs 3.14.7: earlier buffered output stays flushed;
+                                                       // the failing write emits nothing). Mirror that here: flush the
+                                                       // buffered prefix first, then surface the exception instead of
+                                                       // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
+                                                       // UTF-8; release would mojibake).
         if ap_obj::wtf8::has_surrogates(s) {
             {
                 let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
@@ -916,9 +930,10 @@ impl Interpreter {
                         end - 1
                     )
                 };
-                return Err(crate::Flow::Raise(
-                    crate::exc_hier::ExceptionValue::msg("UnicodeEncodeError", msg),
-                ));
+                return Err(crate::Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                    "UnicodeEncodeError",
+                    msg,
+                )));
             }
             // Unreachable: has_surrogates true implies a surrogate exists.
             return Ok(());
