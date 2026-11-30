@@ -1648,6 +1648,10 @@ pub fn lower_module_ex(
     // the next free slot 88); FN_FIRST_USER moved 88 -> 89 (emitter_state).
     // New FT appended at the tail: FT_FN_REPR = 117.
     prelude::fn_repr(&mut funcs, &mut code, &mut tab);
+    // leaf i43 (issue #43): Dragon4 bignum primitives (FN_BN_SET64 = 89 ..
+    // FN_BN_COPY = 94) — dense append AFTER fn_repr; FN_FIRST_USER moved
+    // 89 -> 95 (emitter_state). New FT appended at the tail: 118..=123.
+    prelude::float_repr_bn(&mut funcs, &mut code);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame

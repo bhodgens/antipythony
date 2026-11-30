@@ -143,6 +143,18 @@ pub const FN_FLOAT_REPR: u32 = 87; // (f64) -> $str  float repr
 /// assignment, so 88 is the first free slot). FN_FIRST_USER moves 88 -> 89
 /// in this same change; FT_FN_REPR=117 appends at the types.rs tail.
 pub const FN_FN_REPR: u32 = 88; // (o) -> $str  "<function A.m at 0x1f>"
+/// leaf i43 (issue #43): the six Dragon4 bignum primitives that back the
+/// shortest-round-trip float repr. They are appended AFTER FN_FN_REPR — the
+/// emit calls sit last in lower.rs's prelude chain (emit order IS index
+/// assignment), so 89 is the first free slot and the block owns 89..=94.
+/// FN_FIRST_USER moves 89 -> 95 in this same change; FT_BN_* (118..=123)
+/// append at the types.rs tail.
+pub const FN_BN_SET64: u32 = 89; // (ptr i32, v i64) -> ()   cell = u64
+pub const FN_BN_SHL: u32 = 90; // (ptr i32, bits i32) -> ()  cell <<= bits
+pub const FN_BN_MUL10: u32 = 91; // (ptr i32) -> ()            cell *= 10
+pub const FN_BN_CMP: u32 = 92; // (a i32, b i32) -> i32    -1 / 0 / 1
+pub const FN_BN_SUB: u32 = 93; // (a i32, b i32) -> ()      a -= b (a >= b)
+pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
 /// First wasm function index of the EMITTED user functions (Item::FnDef /
 /// Stmt::LocalDef), which follow the prelude densely. `_start` is
 /// computed at emit time as FN_FIRST_USER + n_user_fns.
@@ -164,7 +176,7 @@ pub const FN_FN_REPR: u32 = 88; // (o) -> $str  "<function A.m at 0x1f>"
 /// renumbering this leaf; calls never reached it because no wasm corpus
 /// case printed a float. The constants need renumbering to the real
 /// emit-order slots in a follow-up leaf.
-pub const FN_FIRST_USER: u32 = 89;
+pub const FN_FIRST_USER: u32 = 95;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback
@@ -186,13 +198,26 @@ pub const LIMB_SCRATCH: i32 = 36864;
 /// Print statements are never re-entered at the same depth concurrently on
 /// the single-threaded slice, so 16 levels bound the deepest legal nesting.
 pub const PRINT_SAVES: i32 = 33920;
-/// leaf wasm-d9 (D9): float-repr byte scratch — 64 bytes ABOVE every other
+/// leaf wasm-d9 (D9): float-repr FORMAT scratch — 64 bytes ABOVE every other
 /// scratch block (LIMB_SCRATCH's 4 KB cell region ends at 40960; the print
-/// buffer is bounded below PRINT_SAVES=33920 by design). FN_FLOAT_REPR
-/// writes sign + <=19 integer digits + '.' + <=17 fraction digits (< 40
-/// bytes), then copies the used prefix into the $str's GC array, so no
-/// later allocation can observe the bytes.
+/// buffer is bounded below PRINT_SAVES=33920 by design). FN_FLOAT_REPR writes
+/// sign + digits + '.' + exponent (< 24 bytes since leaf i43: at most 17
+/// significant digits, 3 exponent digits), then copies the used prefix into
+/// the $str's GC array, so no later allocation can observe the bytes.
 pub const FLOAT_SCRATCH: i32 = 40960;
+/// leaf i43 (issue #43): Dragon4 bignum cells for the shortest-repr search.
+/// Layout per cell: [len:u32][limb0:u32]...[limb62:u32] = 256 bytes, u32
+/// little-endian limbs. A subnormal needs < 36 limbs for each of R / S / MP /
+/// MM (S = 2^1076 is the widest), so 63 limbs per cell is 1.7x headroom and
+/// no bounds check is emitted. R=41088 S=41344 MP=41600 MM=41856 T1=42112
+/// T2/DIGITS=42624 (24 ASCII digits + pad) — all below the 2-page (128 KiB)
+/// memory minimum and above every other scratch block.
+pub const FXS_BN_R: i32 = 41088;
+pub const FXS_BN_S: i32 = 41344;
+pub const FXS_BN_MP: i32 = 41600;
+pub const FXS_BN_MM: i32 = 41856;
+pub const FXS_BN_T1: i32 = 42112;
+pub const FXS_BN_DIGITS: i32 = 42624;
 
 // ---------------------------------------------------------------------------
 // $binop / $unop / $compare opcode encoding (spec S-07-45 prelude op table).
