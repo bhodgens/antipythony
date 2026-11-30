@@ -277,7 +277,16 @@ pub unsafe fn populate(
         0
     });
     words[w(OFF_TP_VECTORCALL_OFFSET)] = AtomicU64::new((-1isize) as u64);
-    words[w(OFF_TP_FLAGS)] = AtomicU64::new(PY_TPFLAGS_DEFAULT);
+    // T5 pyfunc round-2: PyUnicode_Check (pybind string_caster) reads
+    // PyType_FastSubclass(tp_flags, Py_TPFLAGS_UNICODE_SUBCLASS) off the
+    // type cell — the layout-backed str face's ob_type points here, so
+    // the str cell must carry the subclass bit (1<<28; probed live:
+    // CPython 3.14.7 str tp_flags = 0x10401502).
+    words[w(OFF_TP_FLAGS)] = AtomicU64::new(if name == "PyUnicode_Type" {
+        PY_TPFLAGS_DEFAULT | (1u64 << 28)
+    } else {
+        PY_TPFLAGS_DEFAULT
+    });
     let sb = suite_block as usize;
     // number[20] | sequence[10] | mapping[3] | async[4] | buffer[2]
     words[w(OFF_TP_AS_SEQUENCE)] = AtomicU64::new((sb + 20 * 8) as u64);

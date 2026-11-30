@@ -544,6 +544,20 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     if a.is_null() || b.is_null() {
         return 0;
     }
+    // T5 pyfunc round-2 (gh #56 successor): pybind's module_ ctor calls
+    // IsSubtype(Py_TYPE(m_ptr), ...) — for a plain CeObject module token
+    // Py_TYPE reads the CeKind discriminant (8 = Module), not a pointer.
+    // A sub-page value cannot be a live type object: answer 0 (CPython's
+    // not-a-subtype) before any deref.
+    if (a as usize) < 0x1000 || (b as usize) < 0x1000 {
+        return 0;
+    }
+    // CPython IsSubtype(x, x) is always true (the MRO walk starts at the
+    // type itself) — the layout-backed module/type faces' ob_type IS the
+    // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.
+    if a == b {
+        return 1;
+    }
     // SAFETY: fault-free vm_read_overwrite discriminator (the shim).
     if unsafe { apx_foreign_cpython_type(a) } == 1 {
         // Foreign CPython-layout type: compare against b only when b is our
@@ -877,7 +891,10 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteUTF8(
 pub extern "C" fn PyUnicodeWriter_Finish(w: usize) -> PyObjPtr {
     match writer_take(w) {
         Some(s) => {
-            let h = new_handle(CeKind::Str, CePayload::Str(s));
+            // T5 pyfunc round-2: the C-value str face (layout-backed block).
+            let h = crate::state::from_value(&ap_obj::value::Value::Str(
+                ap_obj::value::PyString::new(s),
+            ));
             ce_newref(h);
             h as PyObjPtr
         }
@@ -907,7 +924,8 @@ pub unsafe extern "C" fn PyUnicode_New(size: isize, _maxchar: PyObjPtr) -> PyObj
     } else {
         String::new()
     };
-    let h = new_handle(CeKind::Str, CePayload::Str(s));
+    // T5 pyfunc round-2: the C-value str face (layout-backed block).
+    let h = crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(s)));
     ce_newref(h);
     h as PyObjPtr
 }
@@ -1014,7 +1032,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_Create(
         end - 1,
         why
     );
-    new_handle(CeKind::Str, CePayload::Str(msg)) as PyObjPtr
+    // T5 pyfunc round-2: the C-value str face (layout-backed block).
+    crate::state::from_value(&ap_obj::value::Value::Str(ap_obj::value::PyString::new(
+        msg,
+    ))) as PyObjPtr
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,14 +1077,12 @@ pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
         })
         .unwrap_or_else(|| name.clone());
     let mh = h as CeHandle;
-    // SAFETY: mh is the handle module_create just returned (non-null
-    unsafe {
-        if let Some(CePayload::Module { ns, .. }) = (&*mh).payload.borrow_mut().as_mut() {
-            let _ = ns.set(
-                Value::Str(PyString::new("__spec__")),
-                Value::Str(PyString::new(spec_name)),
-            );
-        }
+    // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    if let Some((_, ns)) = crate::exports_pyfunc::module_payload_any(mh) {
+        let _ = ns.set(
+            Value::Str(PyString::new("__spec__")),
+            Value::Str(PyString::new(spec_name)),
+        );
     }
     h
 }
@@ -1093,12 +1112,7 @@ pub unsafe extern "C" fn PyModule_GetNameObject(module: PyObjPtr) -> PyObjPtr {
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
-    let n = unsafe {
-        match (&*h).payload.borrow().as_ref() {
-            Some(CePayload::Module { name, .. }) => Some(name.clone()),
-            _ => None,
-        }
-    };
+    let n = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match n {
         Some(name) => new_ref(&Value::Str(PyString::new(name))),
         None => {
@@ -1361,15 +1375,15 @@ pub unsafe extern "C" fn PyCMethod_New(
         .unwrap_or_else(|p| p.into_inner())
         .len()
         .saturating_sub(1);
-    let _ = self_; // pybind's function_record self — carried by the record above
-    crate::state::new_handle(
-        crate::state::CeKind::CFunction,
-        crate::state::CePayload::CFunction {
-            module: module.to_string(),
-            name,
-            meth_index: idx,
-        },
-    ) as PyObjPtr
+    // T5 pyfunc band (gh #56): the returned PyObject* IS a CPython
+    // PyCFunctionObject-layout block (ob_refcnt/ob_type=&PyCFunction_Type/
+    // m_ml=runtime-owned def/m_self=self/m_module), populated in place at
+    // mint; the CeObject payload rides after the block so the dotted
+    // dispatch stays unchanged. pybind's initialize_generic reads
+    // m_ml->ml_doc (free+strdup) and GET_SELF's m_self right after this
+    // call — the pre-band CeObject token had zeros/garbage there
+    // (+3488 SIGSEGV, 3/3).
+    crate::exports_pyfunc::mint_layout_pycfunc(&name, flags, meth, self_, idx)
 }
 
 /// PyObject_VectorcallDict — the kwargs-dict vectorcall (PyO3 emission

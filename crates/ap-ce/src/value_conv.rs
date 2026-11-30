@@ -36,6 +36,25 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
     // never freed), so the deref is valid; the payload RefCell borrow is
     // short (worker-serialization protocol, the markers.rs claim).
+    // T5 pyfunc band (gh #56): CFunction tokens minted by PyCMethod_New
+    // are LAYOUT-BACKED blocks — the m_ml word is a def address the
+    // runtime owns, and the payload rides after the 56-byte block.
+    if crate::exports_pyfunc::is_pyfunc_block(h) {
+        return crate::exports_pyfunc::block_payload(h)
+            .map(|(module, name, _idx)| crate::state::marker_for(&module, &name));
+    }
+    // T5 pyfunc round-2: layout-backed str blocks restore the text Value.
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return crate::exports_pyfunc::str_block_value(h).map(|s| Value::Str(PyString::new(s)));
+    }
+    // T5 pyfunc round-2b: layout-backed module blocks restore the Module.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return crate::exports_pyfunc::module_block_ns(h).map(|(name, ns)| {
+            let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, name);
+            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(ns);
+            Value::Obj(m)
+        });
+    }
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();

@@ -218,7 +218,20 @@ pub fn from_value(v: &Value) -> CeHandle {
         }
         Value::Int(i) => new_handle(CeKind::Int, CePayload::Int(i.clone())),
         Value::Float(x) => new_handle(CeKind::Float, CePayload::Float(*x)),
-        Value::Str(s) => new_handle(CeKind::Str, CePayload::Str(s.as_str().to_string())),
+        Value::Str(s) => {
+            // T5 pyfunc round-2 (gh #56 successor): the FOREIGN-FACING str
+            // face — pybind's string_caster walks ob_type@0x8 as a real
+            // PyTypeObject* (PyUnicode_Check reads tp_flags at +0xab), and
+            // PyUnicode_AsUTF8AndSize consumers read length/state/data at
+            // the PEP-393 offsets. from_value-made str handles (attr
+            // returns, call returns — every handle a C consumer receives
+            // through the seam faces) take the layout-backed PyASCIIObject
+            // block. Internal new_handle(CeKind::Str) sites (attr NAME
+            // handles, the BytesMarker/SetMarker faces) keep the plain
+            // CeObject layout — their consumers read payloads, never the
+            // PyUnicode words.
+            crate::exports_pyfunc::mint_layout_str(s.as_str())
+        }
         Value::Tuple(t) => {
             let items: Vec<CeHandle> = t.0.iter().map(from_value).collect();
             new_handle(CeKind::Tuple, CePayload::Tuple(items))
@@ -260,7 +273,30 @@ pub fn from_value(v: &Value) -> CeHandle {
             // pydantic-probe band: Bytes/Set/Frozen are core Values with
             // exact round-trips (PyBytes_Size/PySet_Contents read them
             // back) — lift them out of the repr-pin straggler list.
+            // T5 pyfunc band (gh #56): a `__pycmethod__.<fn>` marker
+            // round-trips to ITS layout-backed block (identity economy —
+            // pybind's overload-chain sibling walk re-fetches the fn
+            // through the scope and chains off GET_SELF of the SAME
+            // PyCFunctionObject).
             if let Value::Obj(o) = other {
+                if o.kind == ap_obj::ObjKind::BuiltinFn {
+                    if let Some((module, name)) = o.name.clone().split_once('.') {
+                        if let Some(block) = crate::exports_pyfunc::block_for_payload(
+                            module,
+                            name,
+                            // meth_index: recover from the method registry
+                            // (first row with this module+name).
+                            crate::api::method_registry()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .position(|m| m.module == module && m.name == name)
+                                .unwrap_or(usize::MAX),
+                        ) {
+                            return block;
+                        }
+                    }
+                }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
             } else if let Value::Bytes(b) = other {
                 new_handle(CeKind::Str, CePayload::BytesMarker(b.clone()))
