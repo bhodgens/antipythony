@@ -25,8 +25,8 @@ use std::sync::Mutex;
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    static INTERNED_NAMES: std::cell::RefCell<std::collections::HashMap<String, Gc<PyString>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static INTERNED_NAMES: std::cell::RefCell<std::collections::HashMap<String, Gc<PyString>, crate::namehash::FxBuildHasher>> =
+        std::cell::RefCell::new(Default::default());
 }
 
 /// The interned `Gc<PyString>` handle for a process-static name. Same

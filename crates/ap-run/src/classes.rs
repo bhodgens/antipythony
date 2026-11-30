@@ -3093,6 +3093,14 @@ pub fn special_lookup(
     v: &Value,
     name: &str,
 ) -> Option<(Value, Arc<TypeRef>)> {
+    // Issue #66: EVERY arm below matches Value::Obj (the None fallback is
+    // the `_ =>` arm); a non-Obj operand can never hit. Gating here removes
+    // TWO RwLock acquisitions per non-Obj operand on every dunder probe
+    // (the P09 loop's `hit += 1` / `is not None` paths pay this per step).
+    // Behavior-identical by construction.
+    if !matches!(v, Value::Obj(_)) {
+        return None;
+    }
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
             let t = o

@@ -227,13 +227,35 @@ impl PyDict {
         }
     }
 
-    /// Rebuild at `used*3` capacity (power of two), dropping dead entries.
-    fn resize(state: &mut DictState) {
-        let min_used = state.used * 3;
+    /// Issue #66: pre-grow the index table so `additional` inserts need no
+    /// resize (dict-comprehension / literal build with a KNOWN source size;
+    /// CPython dictcomp similarly pre-allocates via PyDict_New + merge
+    /// sizing). Capacity-only: used/entries/insertion order untouched, so
+    /// the probe hit set, iteration order, repr, and every epoch are
+    /// identical to the grow-on-demand path — the resize that WOULD have
+    /// happened at load 2/3 is simply paid now. No epoch bump (content
+    /// unchanged; the C3 seed cache rides content, not capacity).
+    pub fn reserve(&self, additional: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // find_or_claim grows when (used + dummies + 1) * 3 > cap * 2; for
+        // `additional` more inserts (empty-dummy case: dummies stay 0 on a
+        // fresh comp dict) the table must satisfy (used + additional) * 3 <=
+        // cap * 2 at the LAST insert's pre-check.
+        let need = (state.used + state.dummies + additional) * 3;
+        if need <= state.indices.len() * 2 {
+            return; // already fits (or fits at the next-load check)
+        }
+        let min_used = state.used + state.dummies + additional;
         let mut new_cap = 8usize;
-        while new_cap <= min_used {
+        while new_cap * 2 <= min_used * 3 {
             new_cap <<= 1;
         }
+        Self::resize_to(&mut state, new_cap);
+    }
+
+    /// Rebuild at `new_cap` (power of two), dropping dead entries. Shared
+    /// by the load-triggered `resize` and the `reserve` pre-growth.
+    fn resize_to(state: &mut DictState, new_cap: usize) {
         let old = std::mem::take(&mut state.entries);
         state.indices = vec![DKIX_EMPTY; new_cap];
         state.mask = new_cap - 1;
@@ -251,6 +273,16 @@ impl PyDict {
             state.entries.push(Some(entry));
             state.indices[i] = (state.entries.len() - 1) as isize;
         }
+    }
+
+    /// Rebuild at `used*3` capacity (power of two), dropping dead entries.
+    fn resize(state: &mut DictState) {
+        let min_used = state.used * 3;
+        let mut new_cap = 8usize;
+        while new_cap <= min_used {
+            new_cap <<= 1;
+        }
+        Self::resize_to(state, new_cap);
     }
 
     /// `d[key] = value` (insert or overwrite). Overwrite keeps the FIRST
@@ -319,6 +351,14 @@ impl PyDict {
 
     pub fn get(&self, key: &Value) -> Option<Value> {
         let h = Self::hash_of(key).ok()? as u64;
+        self.get_hashed(key, h)
+    }
+
+    /// Issue #66: pre-hashed get (the subscript path hashes once for its
+    /// unhashable-check AND needs the same hash for the probe; the old
+    /// shape hashed twice — hash_int's 2^61-1 modulo was a visible leaf).
+    /// Bit-identical to `get` for the same (key, h) pair.
+    pub fn get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let probe = Self::probe(&state, key, h);
         probe.slot.and_then(|slot| {
@@ -370,6 +410,60 @@ impl PyDict {
             perturb >>= 5;
             i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
         }
+    }
+
+    /// Issue #66: STRICT `&str` fast-path probe (three-state):
+    /// `Some(Some(v))` content hit, `Some(None)` definitive miss, `None` =
+    /// the probe ABSTAINED because it met an `Obj` key whose `values_eq`
+    /// arm against a plain-str query is not statically decidable here
+    /// (str-payload instances / str subclasses CAN equal a plain str —
+    /// dict.rs values_eq (Str, Obj) payload arms). Callers MUST replay the
+    /// generic `Value::Str` probe on abstain, making the answer
+    /// bit-identical by construction; the hit set is unchanged on every
+    /// other key shape (all remaining values_eq arms vs Str are statically
+    /// false: None/Bool/Int/Float/Str-mismatch/Bytes/List/Tuple/Dict/Set/
+    /// Frozen/Ellipsis). Hash parity: `str_key_hash` mirrors
+    /// `PyString::py_hash` exactly (the A4 get_str invariant).
+    fn probe_str_decidable(state: &DictState, name: &str) -> Option<Option<Value>> {
+        let h = str_key_hash(name) as u64;
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Some(None),
+                ix if ix >= 0 => {
+                    if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        match &entry.key {
+                            Value::Str(s) => {
+                                if s.as_str() == name {
+                                    return Some(Some(entry.value.clone()));
+                                }
+                            }
+                            Value::Obj(_) => return None,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// Blocking variant of `probe_str_decidable` (same lock posture as
+    /// `get`/`get_str`; no user code runs inside the borrow).
+    pub fn get_str_decidable(&self, name: &str) -> Option<Option<Value>> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::probe_str_decidable(&state, name)
+    }
+
+    /// Contention-tolerant variant (same abstention shape as `try_get`:
+    /// outer None ALSO covers a contended borrow — the caller's fallback
+    /// must handle both, exactly like the 02.07 retry loop does).
+    pub fn try_get_str_decidable(&self, name: &str) -> Option<Option<Value>> {
+        let state = self.state.try_lock().ok()?;
+        Self::probe_str_decidable(&state, name)
     }
 
     /// `name in d` for the `&str` fast path (no key mint, no value clone).
@@ -524,7 +618,40 @@ impl PyDict {
 /// A4: hash of a `&str` dict key matching `PyString::py_hash` EXACTLY
 /// (ASCII → utf8 bytes == ascii bytes; all-chars ≤ 0xFF → latin1 bytes;
 /// else UTF-8 bytes). Any drift here silently misses probes in `get_str`.
-fn str_key_hash(name: &str) -> i64 {
+///
+/// Issue #66: siphash13 MEMO. Every hot str-key probe (frame globals Name
+/// reads, attr dicts, builtins, module ns) hashed the identifier bytes
+/// again per access; the hash is a pure function of content, so one
+/// thread-local Fx-memo per distinct name removes the siphash from the
+/// per-step path. Bit-identical by construction (same input, same
+/// function); the memo is per-thread and process-lifetime-bounded by the
+/// distinct-name set (the same set INTERNED_NAMES already caches; the
+/// cap is a leak fence for pathological dynamic-key workloads — over the
+/// cap, hashing proceeds unspeeded).
+pub(crate) fn str_key_hash(name: &str) -> i64 {
+    if let Some(h) = STR_HASH_MEMO.with(|m| m.borrow().get(name).copied()) {
+        return h;
+    }
+    let h = str_key_hash_raw(name);
+    STR_HASH_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() < STR_HASH_MEMO_CAP {
+            m.insert(name.to_string(), h);
+        }
+    });
+    h
+}
+
+const STR_HASH_MEMO_CAP: usize = 65_536;
+
+thread_local! {
+    /// name -> siphash13 content hash (issue #66; see str_key_hash).
+    static STR_HASH_MEMO: std::cell::RefCell<
+        std::collections::HashMap<String, i64, crate::namehash::FxBuildHasher>,
+    > = std::cell::RefCell::new(Default::default());
+}
+
+fn str_key_hash_raw(name: &str) -> i64 {
     if name.is_ascii() {
         crate::hash::hash_bytes(name.as_bytes())
     } else if name.chars().all(|c| (c as u32) <= 0xFF) {

@@ -95,6 +95,18 @@ thread_local! {
     static DEAD_ITER_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Issue #66: true when THIS thread has dead iterator ids awaiting the F5
+/// prune. The cached pull fast path checks this per step (a pending prune
+/// forces one full-path pull, which drains + prunes — the same cadence the
+/// pre-cache code ran at). Exact thread-local length check (the list is
+/// per-thread by construction; a shared flag could be cleared by another
+/// thread and silently defer this thread's prune).
+pub fn dead_iter_ids_pending() -> bool {
+    DEAD_ITER_IDS
+        .try_with(|d| !d.borrow().is_empty())
+        .unwrap_or(false)
+}
+
 impl Drop for PyIterator {
     fn drop(&mut self) {
         if let Some(id) = self.table_id.get() {

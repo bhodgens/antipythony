@@ -143,7 +143,17 @@ pub fn hash_int(v: &Int) -> Result<i64, PyException> {
 }
 
 /// i64 fast path: same modulus arithmetic on non-negative residue.
+///
+/// Issue #66: |x| < p needs no division — x mod p IS x (and CPython's
+/// long_hash returns the value itself for small ints; only -1 remaps).
+/// The u64 `%` (20-30 cycles) was paid on EVERY int dict probe/insert in
+/// the P09 profile (hash_int delegates here for every Smi).
 pub fn hash_i64(x: i64) -> i64 {
+    // p = HASH_MODULUS = 2^61 - 1 (fits in i64).
+    const P: i64 = 0x1fff_ffff_ffff_ffff;
+    if x > -P && x < P {
+        return if x == -1 { -2 } else { x };
+    }
     let m = (x.unsigned_abs() % HASH_MODULUS) as i64;
     let h = if x < 0 { -m } else { m };
     if h == -1 {
