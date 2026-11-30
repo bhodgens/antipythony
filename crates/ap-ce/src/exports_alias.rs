@@ -427,3 +427,12 @@ pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) 
         },
     ) as PyObjPtr
 }
+
+/// Reverse: the layout-cell NAME for an address (trace diagnostics).
+pub fn name_for_cell(addr: usize) -> Option<&'static str> {
+    let addrs = layout_cell_addrs();
+    addrs
+        .iter()
+        .position(|a| *a as usize == addr)
+        .and_then(|i| crate::exports_typelayout::LAYOUT_NAMES.get(i).copied())
+}

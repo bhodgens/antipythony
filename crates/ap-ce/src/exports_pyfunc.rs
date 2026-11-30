@@ -109,6 +109,61 @@ pub fn block_payload(h: CeHandle) -> Option<(String, String, usize)> {
     }
 }
 
+/// ---------------------------------------------------------------------------
+/// The FOREIGN-TYPE face (T5 reprdef leaf): pybind's +568 signature walk reprs
+/// its default-arg values, which for torch's initTorchFunctions include REAL
+/// PyTypeObject structs (ob_type = the PyType_Type layout cell — foreign heap
+/// types registered through PyType_FromSpec routes). to_value's plain-token
+/// path borrowed their +0x10 (tp_name low word) as a RefCell flag and read
+/// +0x18 (tp_basicsize/attr) as a CFunction payload — the garbage-String
+/// marker_for memmove SIGBUS at initialize_generic+568. A foreign type
+/// object is NOT a CeObject: dispatch it by its ob_type cell BEFORE any
+/// payload borrow, restoring a runtime UserClass Value (repr renders
+/// "<class 'name'>" CPython-exact from tp_name).
+/// ---------------------------------------------------------------------------
+
+/// True iff `h` is a foreign PyTypeObject (ob_type IS the PyType_Type layout
+/// cell). Sound: our own CeKind::Type tokens carry the CeKind discriminant at
+/// +0x8 (never a static cell address), and the pyfunc/str/module blocks carry
+/// their own cells.
+pub fn is_foreign_type_object(h: CeHandle) -> bool {
+    let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+    match crate::exports_alias::cell_address("PyType_Type") {
+        Some(cell) => ob_type == cell,
+        None => false,
+    }
+}
+
+/// The tp_name behind a foreign type object (dot-qualified, CPython ABI:
+/// `const char *tp_name` at +0x10; live static/heap memory per the foreign
+/// type registration contract). Answers None when implausible — the caller
+/// falls back to the CeKind-free opaque face.
+pub fn foreign_type_name(h: CeHandle) -> Option<String> {
+    let tp_name = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const usize) };
+    if tp_name < 0x1000 {
+        return None;
+    }
+    // SAFETY: tp_name passed the plausibility gate; a live NUL-terminated
+    // C string per the PyTypeObject ABI (bounded scan: type names are
+    // short — a corrupt word cannot run away further than 1K).
+    let mut bytes = Vec::new();
+    unsafe {
+        let mut p = tp_name as *const u8;
+        for _ in 0..1024 {
+            let b = *p;
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+            p = p.add(1);
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// The `PyCFunction_Type` layout-cell address (ob_type wiring). Populated
 /// by resolve_all before any dlopen consumer; the ADDRESS is stable from
 /// static init.
@@ -187,6 +242,10 @@ pub fn mint_layout_pycfunc(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(def as *const RawMethodDef as usize, raw as usize);
+    // The block address AND the co-allocated CeObject are both minted
+    // handles (the to_value gate answers both — pybind sees the BLOCK).
+    crate::state::note_minted(raw as usize);
+    crate::state::note_minted(ce as usize);
     raw as *mut c_void
 }
 
@@ -330,6 +389,11 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
             },
         );
     }
+    // SAFETY: raw is the mint's pinned allocation; the CeObject offset is
+    // the mint's own layout math.
+    let ce_addr = unsafe { raw.add(PYASCII_HEAD_BYTES + data_bytes) as usize };
+    crate::state::note_minted(raw as usize);
+    crate::state::note_minted(ce_addr);
     raw as CeHandle
 }
 
@@ -401,6 +465,11 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
             },
         );
     }
+    // SAFETY: raw is the mint's pinned allocation; the CeObject rides at
+    // the module head offset.
+    let ce_addr = unsafe { raw.add(PYMODULE_HEAD_BYTES) as usize };
+    crate::state::note_minted(raw as usize);
+    crate::state::note_minted(ce_addr);
     raw as CeHandle
 }
 

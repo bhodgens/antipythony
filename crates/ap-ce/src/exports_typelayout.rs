@@ -295,6 +295,80 @@ pub unsafe fn populate(
     if name != "PyType_Type" {
         words[w(OFF_TP_BASE)] = AtomicU64::new(type_cell_ptr as u64);
     }
+    // T5 reprdef round-2: the PyType_Type metatype slot table must carry a
+    // WORKING allocator at +0x130 (tp_new in the 3.14 layout; probed live
+    // non-null on CPython 3.14.7). pybind's make_static_property_type —
+    // the FIRST thing pybind's internals init does — calls it; a zero slot
+    // is `blr x8` on NULL (the crash .ips: pc=0 inside
+    // make_static_property_type+64, under initialize_generic+992).
+    if name == "PyType_Type" {
+        words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as u64);
+    }
+}
+
+/// The heap-type block size pybind's make_static_property_type writes into
+/// (its slot pokes reach +0x358; a PyHeapTypeObject tail included => 0x4A8
+/// covers every CPython 3.14 arm64 PyTypeObject + heap tail field).
+const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
+
+/// CPython 3.12+ immortal-shared refcnt encoding (probed live: static type
+/// ob_refcnt = 0x50000c0000000 — pybind's 32-bit immortality check sees the
+/// high tag and skips INCREF/DECREF pokes on the allocated type).
+const PY_IMMORTAL_SHARED_REFCNT: u64 = 0x5000_0c00_0000_0000;
+
+/// The tp_new/alloc slot pybind calls through PyType_Type (+0x130 in the
+/// 3.14 arm64 slot table, probed: live CPython non-null; ours was zero =>
+/// `blr x8` on NULL = the initialize_generic-family SIGSEGV at pc=0).
+/// Allocates a zeroed PyHeapTypeObject-sized block: ob_refcnt immortal,
+/// ob_type = the PyType_Type cell, tp_name = the caller's cell-derived
+/// static, tp_basicsize = the full alloc (so consumers sizing it see a
+/// real type), tp_flags = DEFAULT|HEAPTYPE.
+unsafe extern "C" fn pytype_type_tp_new(
+    _type_cell: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let layout = std::alloc::Layout::from_size_align(PYHEAPTYPE_ALLOC_BYTES, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(1200, 8).unwrap());
+    let raw = std::alloc::alloc_zeroed(layout);
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    // ob_refcnt@0: immortal-shared (pybind pokes are skipped).
+    std::ptr::write_unaligned(words.add(0), AtomicU64::new(PY_IMMORTAL_SHARED_REFCNT));
+    // ob_type@8: the PyType_Type cell itself (metatype).
+    let type_cell = cell_address_pub("PyType_Type") as u64;
+    std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
+    // tp_name@0x18: a leaked static string (pybind overwrites +0x18 with
+    // its own "pybind11_static_property" tp_name right after the alloc).
+    std::ptr::write_unaligned(words.add(3), AtomicU64::new(static_type_name() as u64));
+    // tp_basicsize@0x20: the full block.
+    std::ptr::write_unaligned(words.add(4), AtomicU64::new(PYHEAPTYPE_ALLOC_BYTES as u64));
+    // tp_flags@0xa8 (the 3.14 slot table; pybind rewrites it with
+    // Py_TPFLAGS_DEFAULT|HEAPTYPE bits right after — seed HEAPTYPE).
+    std::ptr::write_unaligned(
+        words.add(0xa8 / 8),
+        AtomicU64::new(PY_TPFLAGS_DEFAULT | (1u64 << 14)), // Py_TPFLAGS_HEAPTYPE
+    );
+    // Register in the minted-handle registry: to_value must answer a
+    // setattr-able class-ish Value, NOT synthesize a foreign repr.
+    crate::state::note_minted(raw as usize);
+    crate::state::note_heaptype_block(raw as usize);
+    raw as crate::ffi_types::PyObjPtr
+}
+
+fn static_type_name() -> *const std::ffi::c_char {
+    static NAME: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::ffi::CString::new("apx.heaptype").expect("static cstr"))
+        .as_ptr()
+}
+
+/// Pub shim over the private cell_address lookup (the allocator needs the
+/// PyType_Type cell address; exports_alias owns the table).
+fn cell_address_pub(name: &str) -> usize {
+    crate::exports_alias::cell_address(name).unwrap_or(0)
 }
 
 /// Populate every suite+layout pair. `cells` is the array of the 15

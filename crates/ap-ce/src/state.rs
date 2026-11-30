@@ -157,7 +157,9 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
             ob_type: kind,
             payload: RefCell::new(Some(payload)),
         });
-        return Box::into_raw(o) as usize;
+        let boxed = Box::into_raw(o) as usize;
+        note_minted(boxed);
+        return boxed;
     }
     unsafe {
         std::ptr::write(
@@ -169,12 +171,69 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
             },
         );
     }
+    note_minted(raw as usize);
     raw as usize
 }
 
 // ---------------------------------------------------------------------------
 // Handle construction
 // ---------------------------------------------------------------------------
+
+/// ---------------------------------------------------------------------------
+/// The minted-handle registry (T5 reprdef leaf): the membership set of every
+/// CeObject address this runtime minted. to_value gates on it — foreign
+/// PyObject pointers (real libtorch objects reaching our PyObject_Repr /
+/// PyObject_Str through pybind's signature walk) must NEVER be borrowed as
+/// CeObjects; their +0x10/+0x18 words are foreign fields, and the borrow
+/// produced the garbage-CFunction-payload SIGBUS family (gh #56 successor).
+/// Registration is a plain Mutex<HashSet>: mint sites are the ONLY writers
+/// (never re-entrant with to_value), and membership is checked once per
+/// handle->Value projection.
+/// ---------------------------------------------------------------------------
+pub fn minted_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record a minted CeObject address (call at EVERY mint site).
+pub fn note_minted(addr: usize) {
+    minted_handles()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+/// The heap-type blocks allocated by the PyType_Type tp_new slot (pybind's
+/// make_static_property_type route): real CPython PyTypeObject-layout blocks
+/// that carry NO CeObject payload — to_value must restore a setattr-able
+/// class Value for them (PyObject_SetAttrString("__module__") on the
+/// allocated type is the next pybind internals step).
+pub fn heaptype_blocks() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn note_heaptype_block(addr: usize) {
+    heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+pub fn is_heaptype_block(h: CeHandle) -> bool {
+    heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// True iff `h` was minted by this runtime (a genuine CeObject pointer).
+pub fn is_minted(h: CeHandle) -> bool {
+    minted_handles()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
@@ -185,11 +244,13 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
     if raw.is_null() {
-        return Box::into_raw(Box::new(CeObject {
+        let boxed = Box::into_raw(Box::new(CeObject {
             ob_refcnt: 1,
             ob_type: kind,
             payload: RefCell::new(Some(payload)),
         }));
+        note_minted(boxed as usize);
+        return boxed;
     }
     unsafe {
         std::ptr::write(
@@ -201,6 +262,7 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
             },
         );
     }
+    note_minted(raw as usize);
     raw
 }
 
