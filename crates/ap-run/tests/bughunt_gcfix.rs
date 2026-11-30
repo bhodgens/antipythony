@@ -127,6 +127,98 @@ print("c1 ok")
 }
 
 // ---------------------------------------------------------------------------
+// C1 residual (gh #46): the PROXY attribute path read liveness by address
+// only (`ap_gc::weakref_alive(addr)`), which applies the row rule but not the
+// token's permanent `<dead>` latch. Collect the target, let the allocator
+// recycle its payload address for a successor instance, then dereference the
+// proxy: CPython raises ReferenceError (the address is meaningless to a dead
+// ref); the pre-fix path forwarded the attribute to the successor object.
+// 200 iterations so address reuse is near-certain at least once.
+// ---------------------------------------------------------------------------
+#[test]
+fn c1_proxy_dead_raises_referenceerror_after_addr_reuse() {
+    common::interpreter_gate();
+    check(
+        "c1-proxy-dead-addr-reuse",
+        r#"
+import gc
+import weakref
+
+class Obj:
+    pass
+
+# 200 iterations, one proxy each. Only the token survives (it records the
+# target's address, not a reference), so every target dies in the collect
+# below and every token latches dead.
+proxies = []
+for i in range(200):
+    o = Obj()
+    o.marker = "target"
+    proxies.append(weakref.proxy(o))
+    del o
+
+gc.collect()
+
+# Same-shape allocations of the same size as the freed targets recycle the
+# payload blocks (bulk free -> bulk alloc reuses them). A successor lands on
+# a dead proxy's recorded address while still alive, which is exactly the
+# shape an address-only liveness read mistakes for the original target.
+churn = [Obj() for _ in range(400)]
+for s in churn:
+    s.marker = "successor"
+
+resurrected = 0
+wrong_text = 0
+for p in proxies:
+    try:
+        got = p.marker
+    except ReferenceError as e:
+        if str(e) != "weakly-referenced object no longer exists":
+            wrong_text += 1
+    else:
+        resurrected += 1
+        if resurrected <= 3:
+            print("resurrected", got)
+
+print("proxy-dead proxies", len(proxies), "resurrected", resurrected, "wrong-text", wrong_text)
+assert resurrected == 0, "dead proxy named a successor object"
+assert wrong_text == 0, "ReferenceError text diverged from CPython"
+"#,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C1 residual (gh #46) live path: the token-aware read must still forward to
+// a LIVE target (the latch/None branch must not swallow the live case).
+// ---------------------------------------------------------------------------
+#[test]
+fn c1_proxy_live_target_forwards_attrs() {
+    common::interpreter_gate();
+    check(
+        "c1-proxy-live-forward",
+        r#"
+import weakref
+
+class Obj:
+    pass
+
+o = Obj()
+o.value = 7
+p = weakref.proxy(o)
+seen = []
+for i in range(10):
+    o.value = i
+    seen.append(p.value)
+print("proxy-live", seen)
+assert seen == list(range(10))
+o.value = 42
+assert p.value == 42
+print("proxy-live-after-write", p.value)
+"#,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // C2: a __del__ that calls gc.collect() must not self-deadlock on the plain
 // COLLECT Mutex. CPython runs finalizers outside the collection lock, so the
 // nested collect completes and the program exits 0. The buggy build hung

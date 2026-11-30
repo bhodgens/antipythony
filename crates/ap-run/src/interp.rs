@@ -16453,27 +16453,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // runs BEFORE native_attr so the proxy object never answers directly.
     if let Value::Obj(o) = obj {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "_weakref_proxy" {
-            let addr = o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<target_addr>")))
-                .and_then(|v| v.as_int())
-                .and_then(|iv| iv.to_i64())
-                .map(|n| n.max(0) as usize)
-                .unwrap_or(0);
-            if addr == 0 || !ap_gc::weakref_alive(addr) {
+            // gh #46 / C1: read liveness through the TOKEN, never the bare
+            // address. `ap_gc::weakref_alive(addr)` applies the row-only
+            // rule but NOT the token's permanent `<dead>` latch, so after a
+            // collected target's payload address is recycled this path
+            // reads the SUCCESSOR row as alive and forwards the attribute
+            // to a stranger. weakref_call consults the latch (and drains
+            // worker registrations) and hands back the live target value
+            // itself; None means the referent is gone for good.
+            let target = crate::gcsupport::weakref_call(o);
+            if let Value::None = target {
                 return Err(raise(
                     "ReferenceError",
                     "weakly-referenced object no longer exists",
                 ));
             }
-            let Some(target) = crate::gcsupport::target_value_by_addr(addr) else {
-                return Err(raise(
-                    "ReferenceError",
-                    "weakly-referenced object no longer exists",
-                ));
-            };
             // Dunders keep builtin semantics (repr/str/class handled by the
             // generic paths); everything else forwards to the target.
             if name.starts_with("__") && name.ends_with("__") {
@@ -16981,6 +16975,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     let cache_key = (slot_id, cname.clone());
                                     let cached = {
                                         use crate::runtime_state as rs;
+                                        // gh #46: this sweep deliberately keeps the
+                                        // ADDRESS-ONLY count rule. It is cache hygiene,
+                                        // not a weakref identity read: the entries are
+                                        // strong wrapper clones (no weakref token exists
+                                        // here), so "row present with an external holder"
+                                        // is exactly the eviction question, and a permanent
+                                        // token latch would pin dead entries forever.
                                         rs::with_active_mut(rs::CELL_WRAPPER_CACHE_T_acc(), |m| {
                                             m.retain(|_, w| {
                                                 ap_gc::weakref_alive(std::sync::Arc::as_ptr(w)
