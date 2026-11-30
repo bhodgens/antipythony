@@ -40,4 +40,30 @@ record-only. NO code, probe, or harness changes (brief §3.3 forbids them here).
 
 - Sort rows -> tier-seam / dispatch-floor lever (closest to parity).
 - join/split -> merge fp-integrate-main first, then re-measure P06.
+
+## POST-MERGE P06 RE-MEASURE (2026-11-30, fp-integrate-main merged)
+
+fp-integrate-main (b977f066: fp-sort-fair c3deeb30 + fp-split-fuse b977f066) merged
+into main as 80801b34 on branch merge-fpint. IMPORTANT lineage correction: **fp-join-fast
+was ALREADY on main** (merged 9ae6029b on 2026-11-28 from fp-join-fast 0046cada, which is
+the merge base of the integration branch) — main's committed capture rows for join already
+carried the join lever. The branch's only new perf content vs main = fp-sort-fair
+(probe fairness only, no runtime change) + fp-split-fuse (split materialization).
+
+Re-measure (fresh release binary sha 69063abc..., APX_TIER=bytecode gate legs, quiet
+window load 2.5-3.6, 3-run median + 2 stability legs + tree0 lineage leg; capture:
+tests/bench/primitive/wave-p-p06-postmerge-20261130.json):
+
+- str.join 48KiB: 0.552 median (0.552/0.563/0.551) vs main capture 0.535 — noise-band,
+  no delta (join lever already on main).
+- str.join 1MiB: 0.686 (0.686/0.727/0.621) vs 0.722 — within run-to-run noise.
+- str.split 48KiB: 0.474 (0.451/0.474/0.482) vs 0.446 — +0.028 from fp-split-fuse.
+- str.split 1MiB: 0.476 (0.473/0.532/0.476) vs 0.532 — 5-leg spread 0.473-0.532 spans
+  main's number; no resolvable delta.
+
+Verdict: 0/4 P06 rows flip; all stay under the 0.95 honest-stop line. P06 remains
+routed to hot-path-parity (alloc/mint floor, not the dispatch floor). The gh #33
+18-row gate stays 0/18. Bytecode default flip stays BLOCKED.
+
+Routing continues:
 - json.loads + dict rows -> hot-path-parity/01-nursery + lazy BoundMethod mint.

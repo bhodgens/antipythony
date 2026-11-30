@@ -26,10 +26,10 @@ Quiet window: exploratory leg at load 5.17 (< 10 OK); all gate legs at load 2.07
 | 10 | sorted(list[int]) 48KiB | bytecode | 0.852 | FAIL | median of 3 (0.832/0.862/0.852) |
 | 11 | sorted(list[int]) 1MiB | bytecode | 0.921 | FAIL | median of 3 (0.901/0.952/0.921) |
 | 12 | sorted(list[int])_1M | bytecode | 0.887 | FAIL | median of 3 (0.856/0.888/0.887) |
-| 13 | str.join 48KiB | bytecode | 0.535 | FAIL | record-only; fp-integrate-main NOT merged |
-| 14 | str.join 1MiB | bytecode | 0.722 | FAIL | " |
-| 15 | str.split 48KiB | bytecode | 0.446 | FAIL | " |
-| 16 | str.split 1MiB | bytecode | 0.532 | FAIL | " |
+| 13 | str.join 48KiB | bytecode | 0.552 | FAIL | post-merge re-measure 2026-11-30, median of 3 gate legs (0.552/0.563/0.551); main capture 0.535 — fp-join-fast was already on main (9ae6029b), delta is noise-band |
+| 14 | str.join 1MiB | bytecode | 0.686 | FAIL | post-merge re-measure (0.686/0.727/0.621); main capture 0.722 — within run-to-run noise, no lever delta |
+| 15 | str.split 48KiB | bytecode | 0.474 | FAIL | post-merge re-measure (0.451/0.474/0.482); main capture 0.446 — fp-split-fuse +0.028, still alloc/mint-floor bound |
+| 16 | str.split 1MiB | bytecode | 0.476 | FAIL | post-merge re-measure (0.473/0.532/0.476); main capture 0.532 — within noise band (5-leg spread 0.473–0.532), no lever delta |
 | 17 | json.loads 48KiB | bytecode | 0.487 | FAIL | registry-insert nursery PENDING |
 | 18 | json.loads 1MiB | bytecode | 0.294 | FAIL | " |
 

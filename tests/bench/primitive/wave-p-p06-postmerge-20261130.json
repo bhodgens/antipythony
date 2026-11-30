@@ -1,0 +1,110 @@
+{
+  "capture": "wave-p-p06-post-merge",
+  "generated_utc": "2026-11-30T23:06:28Z",
+  "tree": {
+    "branch": "merge-fpint (fp-integrate-main merged into main)",
+    "commit": "80d05063 (merge 80801b34 + xtask pin fix)"
+  },
+  "binary": {
+    "path": "target/release/antipythony",
+    "sha256": "69063abc09518d8395ae221a1db45bad21ed98544528bd58961b6f30aff8e0fa",
+    "freshness": "fresh CARGO_TARGET_DIR build in the merge worktree 2026-11-30 13:15 MST; mtime > all crates/ sources feeding the binary; -V smoke OK; sha re-verified before legs"
+  },
+  "reference": {
+    "python": "/opt/homebrew/bin/python3.14 (CPython 3.14.7)",
+    "same_host": true
+  },
+  "tier_policy": "gate legs APX_TIER=bytecode (env-sanitized per brief 3.0.3); tree0 leg recorded for lineage honesty; NEVER compare rows across tiers/lineages",
+  "quiet_window": {
+    "legs_1_3_load_range": "3.63 and 2.47-2.60 (1-min avg, < 4)",
+    "legs_4_5_tree0_load": "2.47-2.60",
+    "wait": "polled ~40 min total for load < 4; intermediate spikes 5-11 from sibling cargo lanes"
+  },
+  "procedure": "3 gate legs (bytecode) median + 2 stability legs + 1 tree0 lineage leg; same run_bench.py --only P06 harness as wave-p-capture-20261130.json; row passes only if ALL 3 gate ratios >= 1.0x",
+  "p06": {
+    "rows": [
+      {
+        "row_identity": "str.join 48KiB",
+        "tier": "bytecode",
+        "ratios_gate_leg_bytecode": [
+          0.552,
+          0.563,
+          0.551
+        ],
+        "median_ratio": 0.552,
+        "stability_legs_4_5": [
+          0.541,
+          0.57
+        ],
+        "tree0_gate1_ratio": 0.519,
+        "main_capture_20261130_median": 0.535,
+        "delta_vs_main": 0.017,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 13.8767,
+        "antipythony_gbs_gate1": 7.6597
+      },
+      {
+        "row_identity": "str.join 1MiB",
+        "tier": "bytecode",
+        "ratios_gate_leg_bytecode": [
+          0.686,
+          0.727,
+          0.621
+        ],
+        "median_ratio": 0.686,
+        "stability_legs_4_5": [
+          0.708,
+          0.653
+        ],
+        "tree0_gate1_ratio": 0.693,
+        "main_capture_20261130_median": 0.722,
+        "delta_vs_main": -0.036,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 15.392,
+        "antipythony_gbs_gate1": 10.565
+      },
+      {
+        "row_identity": "str.split 48KiB",
+        "tier": "bytecode",
+        "ratios_gate_leg_bytecode": [
+          0.451,
+          0.474,
+          0.482
+        ],
+        "median_ratio": 0.474,
+        "stability_legs_4_5": [
+          0.461,
+          0.466
+        ],
+        "tree0_gate1_ratio": 0.448,
+        "main_capture_20261130_median": 0.446,
+        "delta_vs_main": 0.028,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 1.616,
+        "antipythony_gbs_gate1": 0.7282
+      },
+      {
+        "row_identity": "str.split 1MiB",
+        "tier": "bytecode",
+        "ratios_gate_leg_bytecode": [
+          0.473,
+          0.532,
+          0.476
+        ],
+        "median_ratio": 0.476,
+        "stability_legs_4_5": [
+          0.503,
+          0.496
+        ],
+        "tree0_gate1_ratio": 0.511,
+        "main_capture_20261130_median": 0.532,
+        "delta_vs_main": -0.056,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 1.7447,
+        "antipythony_gbs_gate1": 0.8254
+      }
+    ],
+    "rows_passed": 0,
+    "verdict": "FAIL 0/4 rows >= 1.0x - fp-join-fast was ALREADY on main (9ae6029b) so main's capture rows already carried the join lever; the branch adds fp-sort-fair + fp-split-fuse only. split-fuse shows +0.020 at 48KiB (0.446->0.466) but -0.036 at 1MiB (0.532->0.496); join deltas are within run-to-run noise (join 48KiB +0.017, 1MiB -0.036). No row regressed beyond the capture's own noise band; the P06 rows remain dispatch/alloc-floor bound and stay routed to hot-path-parity."
+  }
+}
