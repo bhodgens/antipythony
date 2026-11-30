@@ -1,0 +1,4 @@
+neg: file descriptor cannot be a negative integer (-64)
+big: filedescriptor out of range in select()
+([], [], [])
+([0], [], [])

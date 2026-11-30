@@ -11,6 +11,7 @@
 
 pub mod bigint_lit;
 pub mod emitter_state;
+pub mod float_repr;
 pub mod lower;
 pub mod prelude;
 pub mod prelude_classes;

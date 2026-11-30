@@ -112,7 +112,12 @@ impl std::fmt::Debug for CePayload {
 #[repr(C)]
 pub struct CeObject {
     /// Emulated refcount (survey commitment 1). Never drives reclamation.
-    pub ob_refcnt: isize,
+    /// Audit 2026-11-28 (NEEDS-PROOF data-race item): was a plain `isize`
+    /// read/written from multiple workers — formally a data race even
+    /// though the count is decorative. Atomic now; Relaxed everywhere (the
+    /// count never drives reclamation or synchronizes anything). Layout is
+    /// unchanged: AtomicIsize is same-size/same-align as isize.
+    pub ob_refcnt: std::sync::atomic::AtomicIsize,
     pub ob_type: CeKind,
     pub payload: RefCell<Option<CePayload>>,
 }
@@ -141,7 +146,7 @@ pub fn py_false() -> CeHandle {
 
 fn immortal(kind: CeKind, payload: CePayload) -> usize {
     let o = Box::new(CeObject {
-        ob_refcnt: isize::MAX, // immortal: INCREF/DECREF never reach 0
+        ob_refcnt: std::sync::atomic::AtomicIsize::new(isize::MAX), // immortal: INCREF/DECREF never reach 0
         ob_type: kind,
         payload: RefCell::new(Some(payload)),
     });
@@ -149,12 +154,57 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// The exception-class singletons (bughunt G9, fixwave-unsafe-soundness).
+// CPython: PyExc_ValueError &co are STABLE singletons — every call returns
+// the same object (identity compare == 1). The old apx_exc! macro minted a
+// FRESH Str handle per call. Same OnceLock-immortal pattern as py_none above.
+// ---------------------------------------------------------------------------
+
+/// Cached immortal exception-class handle for `name` (ValueError, ...).
+pub fn py_exc_class(name: &'static str) -> CeHandle {
+    static CELLS: OnceLock<Mutex<std::collections::HashMap<&'static str, usize>>> = OnceLock::new();
+    let map = CELLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
+    *m.entry(name).or_insert_with(|| immortal(CeKind::Str, CePayload::Str(name.to_string()))) as CeHandle
+}
+
+macro_rules! cached_exc {
+    ($fn_name:ident, $pyname:literal) => {
+        pub fn $fn_name() -> CeHandle {
+            py_exc_class($pyname)
+        }
+    };
+}
+
+cached_exc!(py_exc_value_error, "ValueError");
+cached_exc!(py_exc_type_error, "TypeError");
+cached_exc!(py_exc_runtime_error, "RuntimeError");
+cached_exc!(py_exc_index_error, "IndexError");
+cached_exc!(py_exc_key_error, "KeyError");
+cached_exc!(py_exc_attribute_error, "AttributeError");
+cached_exc!(py_exc_not_implemented_error, "NotImplementedError");
+cached_exc!(py_exc_overflow_error, "OverflowError");
+cached_exc!(py_exc_zero_division_error, "ZeroDivisionError");
+cached_exc!(py_exc_memory_error, "MemoryError");
+cached_exc!(py_exc_system_error, "SystemError");
+cached_exc!(py_exc_base_exception, "BaseException");
+cached_exc!(py_exc_exception, "Exception");
+cached_exc!(py_exc_assertion_error, "AssertionError");
+cached_exc!(py_exc_import_error, "ImportError");
+cached_exc!(py_exc_lookup_error, "LookupError");
+cached_exc!(py_exc_deprecation_warning, "DeprecationWarning");
+cached_exc!(py_exc_base_exception_group, "BaseExceptionGroup");
+cached_exc!(py_exc_unicode_decode_error, "UnicodeDecodeError");
+cached_exc!(py_exc_user_warning, "UserWarning");
+cached_exc!(py_exc_recursion_error, "RecursionError");
+
+// ---------------------------------------------------------------------------
 // Handle construction
 // ---------------------------------------------------------------------------
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
     Box::into_raw(Box::new(CeObject {
-        ob_refcnt: 1,
+        ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
         ob_type: kind,
         payload: RefCell::new(Some(payload)),
     }))
@@ -273,11 +323,14 @@ pub fn ce_newref(h: CeHandle) {
 /// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {
+    use std::sync::atomic::Ordering;
     // SAFETY: h is a Box::into_raw'd CeObject (new_handle/from_value) that
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX {
-            *r += 1;
+        let r = &(*h).ob_refcnt;
+        // fetch_add saturates at isize::MAX via the check (the immortal
+        // sentinel never moves); Relaxed — the count drives nothing.
+        if r.load(Ordering::Relaxed) != isize::MAX {
+            r.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -289,11 +342,13 @@ pub fn ce_xdecref(h: CeHandle) {
 
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
 fn drop_refcnt(h: CeHandle) {
+    use std::sync::atomic::Ordering;
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed (tracing
     unsafe {
-        let r = &mut (*h).ob_refcnt;
-        if *r != isize::MAX && *r > 0 {
-            *r -= 1;
+        let r = &(*h).ob_refcnt;
+        let cur = r.load(Ordering::Relaxed);
+        if cur != isize::MAX && cur > 0 {
+            r.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -307,7 +362,7 @@ fn read_refcnt(h: CeHandle) -> isize {
     // SAFETY: h is a Box::into_raw'd CeObject that is never freed; this is
     // a race-tolerated refcount read by design (the emulation never drives
     // reclamation — the tracing GC owns memory).
-    unsafe { (*h).ob_refcnt }
+    unsafe { (*h).ob_refcnt.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 // ---------------------------------------------------------------------------

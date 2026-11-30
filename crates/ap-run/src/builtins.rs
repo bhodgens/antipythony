@@ -346,11 +346,36 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
             return Ok(Value::None);
         }
         if let Value::Str(x) = &handle {
-            interp.write_out(x.as_str());
+            interp.write_out(x.as_str())?;
         }
         return Ok(Value::None);
     }
-    interp.write_out(&out);
+    // B2/F1: console print writes PER-ARGUMENT (same granularity as
+    // CPython's TextIOWrapper calls — see print_to_file) so the
+    // UnicodeEncodeError position counts within the offending argument.
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            interp.write_out(&sep)?;
+        }
+        let is_container = matches!(
+            a,
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::Frozen(_)
+        );
+        let interp_rc = crate::builtins_modules::current_interp();
+        let s = if is_container {
+            match interp_rc.as_ref() {
+                Some(ic) => match crate::interp::repr_with_classes_public(ic, a) {
+                    Ok(Value::Str(s)) => s.as_str().to_string(),
+                    _ => py_str_of(a).map_err(Flow::from_py)?,
+                },
+                None => py_str_of(a).map_err(Flow::from_py)?,
+            }
+        } else {
+            py_str_of(a).map_err(Flow::from_py)?
+        };
+        interp.write_out(&s)?;
+    }
+    interp.write_out(&end)?;
     Ok(Value::None)
 }
 
@@ -369,7 +394,19 @@ fn print_to_file(interp: &Interpreter, v: &Value, args: &[Value], sep: &str, end
     }
     out.push_str(end);
     if is_stdout {
-        interp.write_out(&out);
+        // B2/F1: CPython's print() writes PER-ARGUMENT through the stdout
+        // TextIOWrapper (probed: print("mid", chr(0xd800)) makes write()
+        // calls 'mid', ' ', '\ud800', ...) — so the UnicodeEncodeError
+        // position counts within the offending ARGUMENT, not the joined
+        // line. Match that write granularity for console stdout.
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                interp.write_out(sep)?;
+            }
+            let t = py_str_of(a).map_err(Flow::from_py)?;
+            interp.write_out(&t)?;
+        }
+        interp.write_out(end)?;
         return Ok(Value::None);
     }
     // Namespace stderr (sys.stderr): write to the process stderr, matching
@@ -3864,7 +3901,9 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
                 for (k, loc) in fr.locals.borrow().iter() {
                     let v = match loc {
                         crate::frame::Loc::Slot(c) => c.borrow().clone(),
-                        crate::frame::Loc::CellSlot(c) => c.borrow().clone(),
+                        crate::frame::Loc::CellSlot(c) => {
+                            c.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     if let Some(v) = v {
                         let _ = d.set(Value::Str(PyString::new(k.as_str())), v);
@@ -4066,7 +4105,7 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
             let r = (|| {
                 if let Some(p) = args.first() {
                     let text = py_str_of(p).unwrap_or_default();
-                    interp.write_out(&text);
+                    interp.write_out(&text)?;
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
                 let mut line = String::new();
@@ -5878,7 +5917,7 @@ pub fn call_builtin(
         "input" => {
             if let Some(p) = args.first() {
                 let text = py_str_of(p).unwrap_or_default();
-                interp.write_out(&text);
+                interp.write_out(&text)?;
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             let mut line = String::new();
@@ -6101,14 +6140,27 @@ pub fn call_builtin(
                 Some(Value::Str(x)) => x.as_str().to_string(),
                 _ => return Err(raise("TypeError", "__import__() argument must be str")),
             };
-            // I5: CPython __import__('json.decoder') returns the TOP package
-            // (json); import_module already returns the top package for
-            // dotted names, so the identity pin holds.
+            // I5: CPython __import__('json.decoder') without a fromlist
+            // returns the TOP package (json), never the leaf submodule.
+            // import_module resolves the full dotted name (so the leaf lands
+            // in sys.modules + the parent link); fetch the top back through
+            // sys.modules for the no-fromlist dotted shape. With a fromlist,
+            // the leaf itself is the result.
+            let fromlist = args.get(3).cloned().unwrap_or(Value::None);
             let interp = crate::builtins_modules::current_interp()
                 .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
             let interp = std::sync::Arc::new(interp);
-            match crate::importer::import_module(&interp, &mod_name) {
-                Ok(v) => Ok(v),
+            let top = mod_name.split('.').next().unwrap_or(&mod_name).to_string();
+            let result = crate::importer::import_module(&interp, &mod_name);
+            match result {
+                Ok(v) => {
+                    if mod_name.contains('.') && matches!(fromlist, Value::None) {
+                        if let Some(tv) = crate::importer::sys_modules_get(&top) {
+                            return Ok(tv);
+                        }
+                    }
+                    Ok(v)
+                }
                 Err(Flow::Raise(e)) => Err(Flow::Raise(e)),
                 Err(other) => Err(other),
             }

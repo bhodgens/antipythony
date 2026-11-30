@@ -450,7 +450,13 @@ pub struct PyList {
     /// Capacity actually reserved (CPython `allocated`); kept so growth
     /// mirrors CPython's `newsize + newsize>>3 + 6` pattern, though the
     /// exact values are unobservable (S-01-31-adjacent).
-    allocated: std::cell::Cell<usize>,
+    /// Audit 2026-11-28 (weak-type fix): was `Cell<usize>` — mutated in
+    /// `reserve_for`/`clear` OUTSIDE the `items` Mutex, so two workers
+    /// racing `append`/`clear` raced a non-Sync Cell. Now an atomic
+    /// idempotent store (same-value writes only — the value is unobservable
+    /// capacity), which makes `PyList` auto `Send + Sync` and its staged
+    /// markers DELETED (ap-obj/markers.rs).
+    allocated: std::sync::atomic::AtomicUsize,
 }
 
 /// 02.09c: the list payload. `Smi` is the unboxed fast path — an exact
@@ -585,7 +591,7 @@ impl Clone for PyList {
     fn clone(&self) -> Self {
         PyList {
             items: Mutex::new(self.items.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            allocated: std::cell::Cell::new(0),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -616,7 +622,7 @@ impl PyList {
     pub fn new() -> Gc<PyList> {
         let l = Gc::new(PyList {
             items: Mutex::new(ListStorage::Boxed(Vec::new())),
-            allocated: std::cell::Cell::new(0),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
         });
         crate::gc_gate::gc_register_pub(&Value::List(l.clone()));
         l
@@ -640,7 +646,7 @@ impl PyList {
         }
         let l = Gc::new(PyList {
             items: Mutex::new(ListStorage::Smi(raw)),
-            allocated: std::cell::Cell::new(0),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
         });
         crate::gc_gate::gc_register_pub(&Value::List(l.clone()));
         Some(l)
@@ -655,7 +661,7 @@ impl PyList {
         let (storage, _) = smi_storage_of(items);
         let l = Gc::new(PyList {
             items: Mutex::new(storage),
-            allocated: std::cell::Cell::new(0),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
         });
         crate::gc_gate::gc_register_pub(&Value::List(l.clone()));
         l
@@ -701,13 +707,16 @@ impl PyList {
     /// and drops the guard before the caller's second lock. Capacity values
     /// are unobservable (S-01-31-adjacent), so the extra lock hop is sound.
     fn reserve_for(&self, newsize: usize) {
-        if newsize > self.allocated.get() {
+        use std::sync::atomic::Ordering;
+        // Relaxed: the value is unobservable capacity (S-01-31-adjacent);
+        // only the atomicity (vs the old Cell) is load-bearing.
+        if newsize > self.allocated.load(Ordering::Relaxed) {
             let new_allocated = (newsize + (newsize >> 3) + 6) & !3;
             self.items
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .reserve_tail(new_allocated - newsize);
-            self.allocated.set(new_allocated);
+            self.allocated.store(new_allocated, Ordering::Relaxed);
         }
     }
 
@@ -829,7 +838,9 @@ impl PyList {
     /// forever. CPython's `list_clear` frees the item array; match it.
     pub fn clear(&self) {
         *self.items.lock().unwrap_or_else(|p| p.into_inner()) = ListStorage::Boxed(Vec::new());
-        self.allocated.set(0);
+        // Relaxed store: unobservable capacity; atomicity is load-bearing.
+        self.allocated
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Shared `repr` recursion helper: format with CPython punctuation

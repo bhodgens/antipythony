@@ -88,24 +88,37 @@ fn new_ref(v: &Value) -> PyObjPtr {
 // ---------------------------------------------------------------------------
 
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($class.to_string())) as PyObjPtr
+            // bughunt G9: STABLE singleton (see state.rs py_exc_class).
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_BaseException, "BaseException");
-apx_exc!(apx_PyExc_Exception, "Exception");
-apx_exc!(apx_PyExc_AssertionError, "AssertionError");
-apx_exc!(apx_PyExc_ImportError, "ImportError");
-apx_exc!(apx_PyExc_LookupError, "LookupError");
-apx_exc!(apx_PyExc_DeprecationWarning, "DeprecationWarning");
-apx_exc!(apx_PyExc_BaseExceptionGroup, "BaseExceptionGroup");
-apx_exc!(apx_PyExc_UnicodeDecodeError, "UnicodeDecodeError");
-apx_exc!(apx_PyExc_UserWarning, "UserWarning");
-apx_exc!(apx_PyExc_RecursionError, "RecursionError");
+apx_exc!(apx_PyExc_BaseException, "BaseException", py_exc_base_exception);
+apx_exc!(apx_PyExc_Exception, "Exception", py_exc_exception);
+apx_exc!(apx_PyExc_AssertionError, "AssertionError", py_exc_assertion_error);
+apx_exc!(apx_PyExc_ImportError, "ImportError", py_exc_import_error);
+apx_exc!(apx_PyExc_LookupError, "LookupError", py_exc_lookup_error);
+apx_exc!(
+    apx_PyExc_DeprecationWarning,
+    "DeprecationWarning",
+    py_exc_deprecation_warning
+);
+apx_exc!(
+    apx_PyExc_BaseExceptionGroup,
+    "BaseExceptionGroup",
+    py_exc_base_exception_group
+);
+apx_exc!(
+    apx_PyExc_UnicodeDecodeError,
+    "UnicodeDecodeError",
+    py_exc_unicode_decode_error
+);
+apx_exc!(apx_PyExc_UserWarning, "UserWarning", py_exc_user_warning);
+apx_exc!(apx_PyExc_RecursionError, "RecursionError", py_exc_recursion_error);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
@@ -144,7 +157,18 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: isize) -
         err_set("SystemError", "PyBytes_FromStringAndSize: NULL buffer");
         return std::ptr::null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s as *const u8, n.max(0) as usize);
+    // CPython ABI: n < 0 means strlen(s). The old `n.max(0) as usize` arm
+    // silently produced an EMPTY Bytes for negative n (no OOB — but wrong);
+    // match PyUnicode_FromStringAndSize's strlen parity instead.
+    let bytes = if n < 0 {
+        // SAFETY: s non-null (checked above); CStr reads to the NUL.
+        std::ffi::CStr::from_ptr(s).to_bytes()
+    } else {
+        // SAFETY: s non-null (checked above) and names at least n bytes
+        // (n >= 0 here), per the C API contract. (Inside the enclosing
+        // this whole fn is already an unsafeness context.)
+        std::slice::from_raw_parts(s as *const u8, n as usize)
+    };
     new_ref(&Value::Bytes(std::sync::Arc::new(bytes.to_vec())))
 }
 
@@ -1302,25 +1326,30 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     };
     let meth_h = from_value(&meth);
     let n = nargsf.saturating_sub(1);
-    let items: Vec<CeHandle> = if args.is_null() || n == 0 {
+    // SAFETY: forwarding to the pycall seam. G1: PyObject_Vectorcall's ABI is
+    // (callable, ARRAY OF PyObject*, nargsf, kwnames) — the old code passed
+    // the TUPLE HANDLE cast to a pointer with n = nargsf-1, so any n-ary
+    // call (find("b")) made Vectorcall read the first bytes of the tuple
+    // handle's payload struct as a "PyObject*" — the misaligned 0x2 handle
+    // deref in value_conv. Forward the tail arg handles directly as the
+    // array (CPython's VectorcallMethod shape: args[1..nargsf] are the
+    // call's positional args; Vectorcall mints the tuple itself).
+    // A kwnames call (kwargs through the method-vectorcall shape) is not an
+    // S1 surface — CPython's contract needs kwnames-derived counts; keep the
+    // tail-only forward (same pre-G1 scope).
+    let tail: Vec<PyObjPtr> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
         std::slice::from_raw_parts(args.add(1), n)
             .iter()
-            .map(|p| *p as CeHandle)
+            .map(|p| *p)
             .collect()
     };
-    let args_t = new_handle(CeKind::Tuple, CePayload::Tuple(items));
-    ce_newref(args_t);
-    // SAFETY: forwarding to the pycall seam; args_t is a freshly minted
-    unsafe {
-        crate::exports::PyObject_Vectorcall(
-            meth_h as PyObjPtr,
-            args_t as *const PyObjPtr,
-            n,
-            kwnames,
-        )
-    }
+    // SAFETY: tail.as_ptr() is valid for the call duration (the Vec lives
+    // to the end of this statement) and its n elements are minted handles
+    // from from_raw_parts above; the callee reads exactly n entries per
+    // the vectorcall contract.
+    unsafe { crate::exports::PyObject_Vectorcall(meth_h as PyObjPtr, tail.as_ptr(), n, kwnames) }
 }
 
 // ---------------------------------------------------------------------------

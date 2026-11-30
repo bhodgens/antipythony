@@ -246,7 +246,9 @@ except TypeError as e:
 }
 
 #[test]
-#[ignore = "i5 OPEN: dotted submodule of a native module (json.decoder) has no importer surface yet — needs parent-attr fallback in importer.rs; tracked in .hermes/audits/2026-11-27-fixwave-incident.md continuation"]
+// I5 FIXED: decoder/encoder/scanner are real module-kind submodules now;
+// the dotted walk inserts them into sys.modules and __import__ with no
+// fromlist returns the TOP package (CPython semantics).
 fn i5_import_dotted_returns_top() {
     common::interpreter_gate();
     check(
@@ -255,6 +257,37 @@ fn i5_import_dotted_returns_top() {
 import json
 m = __import__("json.decoder")
 print(m is json)
+"#,
+    );
+}
+
+#[test]
+fn i5_from_json_decoder_import_error_class() {
+    common::interpreter_gate();
+    check(
+        "i5-from-import",
+        r#"
+from json.decoder import JSONDecodeError
+print(JSONDecodeError.__name__)
+import json
+print(json.decoder.JSONDecodeError is json.JSONDecodeError)
+"#,
+    );
+}
+
+#[test]
+fn i5_dotted_import_sys_modules_and_catch() {
+    common::interpreter_gate();
+    check(
+        "i5-sysmodules",
+        r#"
+import json.decoder
+import sys
+print(sys.modules["json.decoder"].__name__)
+try:
+    json.loads("{bad")
+except json.decoder.JSONDecodeError:
+    print("caught")
 "#,
     );
 }
@@ -273,6 +306,157 @@ try:
     print("NO-RAISE")
 except TypeError as e:
     print("TypeError")
+"#,
+    );
+}
+
+#[test]
+fn a2_rjust_huge_width_memory_error() {
+    common::interpreter_gate();
+    check(
+        "a2-rjust-huge",
+        r#"
+try:
+    r = "a".rjust(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a".ljust(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a".center(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = "a" * (2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+try:
+    r = b"a".center(2**62)
+    print("no-error", len(r))
+except MemoryError:
+    print("MemoryError")
+# Small cases stay byte-exact: negative width returns the string unchanged.
+print(repr("a".rjust(5)), repr("a".ljust(5)), repr("a".center(5)), repr("a".zfill(5)))
+print(repr("a".rjust(-3)), repr("a".ljust(-3)), repr("a".center(-3)), repr("a".zfill(-3)))
+// ===========================================================================
+// B2/F1 (bughunt 2026-11-28): lone-surrogate UB — the JSON encoder and the
+// f-string/format-spec machinery walked Python str payloads with chars();
+// a lone surrogate (U+D800..U+DFFF) is stored as a WTF-8 ED A0 80..BF BF
+// triplet, which is NOT valid UTF-8, so the debug UB check aborted with
+// an invalid-value-for-char precondition violation (rc 134).
+// CPython-exact shapes pinned here: dumps escape, format-spec errors,
+// stdout strict-utf8 UnicodeEncodeError (per-argument write granularity).
+// ===========================================================================
+
+#[test]
+fn b2f1_json_dumps_lone_surrogate_escapes() {
+    common::interpreter_gate();
+    check(
+        "b2f1-json-dumps-escape",
+        r#"
+import json
+print(json.dumps(chr(0xd800)))
+print(json.dumps(chr(0xdfff)))
+print(json.dumps('a' + chr(0xd800) + 'b'))
+print(json.dumps({'k': chr(0xd800)}, ensure_ascii=False))
+print(json.dumps(chr(0x1f600)))
+print(len(chr(0xd800) + 'tail'))
+print((chr(0xd800) + 'tail').encode('utf-8', 'replace'))
+
+
+"#,
+    );
+}
+
+#[test]
+fn a11_slice_indices_negative_step() {
+    common::interpreter_gate();
+    check(
+        "a11-slice-indices-negstep",
+        r#"
+cases = [
+    (slice(None, None, -1), 3),
+    (slice(None, None, -2), 5),
+    (slice(4, None, -1), 6),
+    (slice(None, 1, -1), 4),
+    (slice(-5, None, -3), 10),
+    (slice(None, None, -1), 0),
+    (slice(None, 10, -1), 3),
+    (slice(10, None, -1), 3),
+    (slice(None, -10, -1), 3),
+    (slice(5, 1, -2), 10),
+    (slice(-100, 100, -1), 5),
+    (slice(None, None, 1), 3),
+    (slice(None, None, 2), 7),
+    (slice(-5, None, -3), 3),
+    (slice(None, None, -1), 1),
+    (slice(None, None, -1), 2),
+]
+for sl, n in cases:
+    print(sl.indices(n))
+fn b2f1_format_spec_surrogate_fill() {
+    common::interpreter_gate();
+    check(
+        "b2f1-format-spec-fill",
+        r#"
+# The format itself succeeds; the strict-utf8 stdout encode raises AFTER.
+r = 'a'
+out = f"{r:{chr(0xd800)}>3}"
+print(len(out))
+# surrogate type code: exact ValueError
+try:
+    format('a', chr(0xd800))
+except ValueError as e:
+    print('VE1:', repr(str(e)))
+try:
+    format(5, chr(0xd800))
+except ValueError as e:
+    print('VE2:', repr(str(e)))
+# invalid spec (surrogate fill + junk type char)
+try:
+    format('a', chr(0xd800) + 'x')
+except ValueError as e:
+    print('VE3:', repr(str(e)))
+# non-surrogate astral fill works verbatim
+print(repr(format('a', chr(0xd100) + '<3')))
+"#,
+    );
+}
+
+#[test]
+fn b2f1_stdout_strict_utf8_encode_error() {
+    common::interpreter_gate();
+    check(
+        "b2f1-stdout-encode-error",
+        r#"
+import sys
+# direct sys.stdout.write: exact message + position within the fragment
+try:
+    sys.stdout.write(chr(0xd800) + 'tail')
+except UnicodeEncodeError as e:
+    print('W1:', repr(str(e)))
+try:
+    sys.stdout.write('ab' + chr(0xd800) + 'cd')
+except UnicodeEncodeError as e:
+    print('W2:', repr(str(e)))
+# print() writes per-argument: the surrogate arg fails at ITS position 0
+try:
+    print('mid', chr(0xd800), 'end')
+except UnicodeEncodeError as e:
+    print('P1:', repr(str(e)))
+# consecutive-surrogate run reports the whole run
+try:
+    sys.stdout.write(chr(0xd800) + chr(0xdbff))
+except UnicodeEncodeError as e:
+    print('W3:', repr(str(e)))
+
+
 "#,
     );
 }

@@ -82,6 +82,21 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
+    // G1 (bughunt fixwave): route through the INTERPRETER'S attr walk
+    // (interp::attr_get — the exact surface `s.upper()` resolves through)
+    // FIRST. The pre-G1 path went straight to classes::attr_get_opt, which
+    // has no primitive-receiver arms, so every C-API attr read on a
+    // str/bytes/int receiver (PyObject_VectorcallMethod / PyObject_GetAttr)
+    // raised AttributeError while the same lookup worked from Python code.
+    match crate::interp::attr_get_public(&interp, obj, name) {
+        Ok(Some(v)) => return ap_ce::exports_objproto::OpRes::val(v),
+        // Walk miss/AttributeError: fall back to attr_get_opt so any
+        // receiver with a dedicated attr_get_opt surface the walk declines
+        // keeps its pre-G1 answer. If both decline, this yields the
+        // CPython-dialect miss text.
+        Ok(None) | Err(Flow::Raise(_)) => {}
+        Err(other) => return flow_to_opres(Err(other)),
+    }
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),
         Ok(None) => ap_ce::exports_objproto::OpRes::missing_with_text(attr_miss_text(obj, name)),

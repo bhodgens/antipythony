@@ -849,8 +849,24 @@ pub extern "C" fn h_osr_load(ctx: &mut ExecCtx, buf: *const u8, idx: i64, dst: u
     if idx == 0 {
         note_osr_transfer();
     }
+    // Audit 2026-11-28 (NEEDS-PROOF h_osr_load): this helper runs in RELEASE
+    // too (export_name symbol, called from compiled code). The bounds check
+    // was debug_assert-only; a shared-table drift (emitter vs eligibility)
+    // would read OOB slots in release. Fail-closed instead: an out-of-range
+    // idx parks a SystemError (the OSR entry's "anything else" arm turns it
+    // into the helper-failure exit) and leaves the slot untouched. One
+    // predictable branch — the hot path (idx in range) pays nothing extra.
+    if idx < 0 || idx as usize >= crate::osr::OSR_MAX_LIVE || dst as usize >= ctx.slots.len() {
+        ctx.pending_exc = Some(ap_obj::PyException::new(
+            "SystemError",
+            "OSR transfer slot out of range (shared-table contract violated)",
+        ));
+        return;
+    }
     let b = buf as *const crate::osr::OsrTransferBuffer;
-    // SAFETY: the shared-table contract above (idx in bounds; buffer live).
+    // SAFETY: the shared-table contract above (idx in bounds — now ALSO
+    // checked at runtime above; buffer live for the whole OSR call per the
+    // OSR-BY-CALL frame-parking discipline).
     let v = unsafe { &(*b).slots[idx as usize] };
     ctx.slots[dst as usize] = v.clone();
 }

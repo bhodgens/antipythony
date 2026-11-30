@@ -39,9 +39,13 @@ pub extern "C" fn Py_Refcnt(o: PyObjPtr) -> isize {
         0
     } else {
         // SAFETY: o is non-null (checked above) and is a Box::into_raw'd
-        // CeObject the ce layer never frees; this is a plain isize read of the
+        // CeObject the ce layer never frees; atomic Relaxed read of the
         // emulated refcount field.
-        unsafe { (*(o as CeHandle)).ob_refcnt }
+        unsafe {
+            (*(o as CeHandle))
+                .ob_refcnt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
@@ -136,10 +140,16 @@ pub unsafe extern "C" fn PyFloat_FromDouble(v: f64) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_AsDouble(o: PyObjPtr) -> f64 {
+    // CPython ABI: NULL is accepted and yields NaN with an SystemError set;
+    // dereferencing it here would be UB (audit finding 3).
+    if o.is_null() {
+        err_set("SystemError", "PyFloat_AsDouble: NULL input");
+        return f64::NAN;
+    }
     let h = o as CeHandle;
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Float(x)) => *x,
@@ -181,10 +191,25 @@ pub unsafe extern "C" fn PyUnicode_FromString(s: *const c_char) -> PyObjPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_FromStringAndSize(s: *const c_char, n: isize) -> PyObjPtr {
+    // CPython ABI: n < 0 means "strlen(s)" and requires a NUL-terminated s;
+    // passing it through `as usize` would wrap to a ~2^63 len and read the
+    // whole heap (audit finding 5).
+    if n < 0 {
+        if s.is_null() {
+            err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
+            return std::ptr::null_mut();
+        }
+        let owned = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+        return new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr;
+    }
     if s.is_null() {
         err_set("SystemError", "PyUnicode_FromStringAndSize: NULL input");
         return std::ptr::null_mut();
     }
+    // SAFETY: s is non-null (checked above) and names at least n readable
+    // bytes (n >= 0 here — the negative arm above handled the strlen case),
+    // per the C API contract. (No inner block needed: this fn is already an
+    // unsafeness context, so the raw-parts call needs no extra marker.)
     let bytes = std::slice::from_raw_parts(s as *const u8, n as usize);
     let owned = String::from_utf8_lossy(bytes).into_owned();
     new_handle(CeKind::Str, CePayload::Str(owned)) as PyObjPtr
@@ -198,10 +223,19 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     o: PyObjPtr,
     size_out: *mut isize,
 ) -> *const c_char {
+    // CPython ABI: NULL is accepted and yields NULL + SystemError;
+    // dereferencing it here would be UB (audit finding 4).
+    if o.is_null() {
+        err_set("SystemError", "PyUnicode_AsUTF8AndSize: NULL input");
+        if !size_out.is_null() {
+            *size_out = -1;
+        }
+        return std::ptr::null();
+    }
     let h = o as CeHandle;
-    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
-    // null-check per the apx header contract; handles are Box::into_raw'd and
-    // never freed), so the deref is valid; the payload borrow is short.
+    // SAFETY: o is non-null (checked above) and a live minted ce handle
+    // (handles are Box::into_raw'd and never freed), so the deref is valid;
+    // the payload borrow is short.
     unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Str(s)) => {
@@ -536,25 +570,35 @@ pub unsafe extern "C" fn PyErr_Occurred() -> PyObjPtr {
 /// each returns a Str handle carrying the class name (interned per call —
 /// cheap and identity-stable for the S0 raise path).
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            new_handle(CeKind::Str, CePayload::Str($class.to_string())) as PyObjPtr
+            // bughunt G9: STABLE singleton — CPython's PyExc_* are cached
+            // class objects; identity across calls must hold.
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_ValueError, "ValueError");
-apx_exc!(apx_PyExc_TypeError, "TypeError");
-apx_exc!(apx_PyExc_RuntimeError, "RuntimeError");
-apx_exc!(apx_PyExc_IndexError, "IndexError");
-apx_exc!(apx_PyExc_KeyError, "KeyError");
-apx_exc!(apx_PyExc_AttributeError, "AttributeError");
-apx_exc!(apx_PyExc_NotImplementedError, "NotImplementedError");
-apx_exc!(apx_PyExc_OverflowError, "OverflowError");
-apx_exc!(apx_PyExc_ZeroDivisionError, "ZeroDivisionError");
-apx_exc!(apx_PyExc_MemoryError, "MemoryError");
-apx_exc!(apx_PyExc_SystemError, "SystemError");
+apx_exc!(apx_PyExc_ValueError, "ValueError", py_exc_value_error);
+apx_exc!(apx_PyExc_TypeError, "TypeError", py_exc_type_error);
+apx_exc!(apx_PyExc_RuntimeError, "RuntimeError", py_exc_runtime_error);
+apx_exc!(apx_PyExc_IndexError, "IndexError", py_exc_index_error);
+apx_exc!(apx_PyExc_KeyError, "KeyError", py_exc_key_error);
+apx_exc!(apx_PyExc_AttributeError, "AttributeError", py_exc_attribute_error);
+apx_exc!(
+    apx_PyExc_NotImplementedError,
+    "NotImplementedError",
+    py_exc_not_implemented_error
+);
+apx_exc!(apx_PyExc_OverflowError, "OverflowError", py_exc_overflow_error);
+apx_exc!(
+    apx_PyExc_ZeroDivisionError,
+    "ZeroDivisionError",
+    py_exc_zero_division_error
+);
+apx_exc!(apx_PyExc_MemoryError, "MemoryError", py_exc_memory_error);
+apx_exc!(apx_PyExc_SystemError, "SystemError", py_exc_system_error);
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
 /// registered runtime pycall (runtime_ctx). NULL callable => TypeError;

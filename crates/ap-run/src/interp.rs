@@ -3687,7 +3687,7 @@ pub fn store_name(
     }
     if frame.declared_nonlocals.contains(name) {
         if let Some(cell) = frame.free_cells.get(name) {
-            *cell.borrow_mut() = Some(v);
+            *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
             return Ok(());
         }
         return Err(raise(
@@ -3696,7 +3696,7 @@ pub fn store_name(
         ));
     }
     if let Some(cell) = frame.my_cells.get(name) {
-        *cell.borrow_mut() = Some(v);
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
         return Ok(());
     }
     if let Some(ns) = &frame.class_ns {
@@ -8141,36 +8141,66 @@ fn call_value_inner_impl(
                         if step == 0 {
                             return Err(raise("ValueError", "slice step cannot be zero"));
                         }
-                        let dflt_lo = if step < 0 { n - 1 } else { 0 };
-                        let dflt_hi = if step < 0 { -1 } else { n };
-                        let mut start = if matches!(lo, Value::None) {
-                            dflt_lo
-                        } else {
-                            as_i(&lo, dflt_lo)
-                        };
-                        let mut stop = if matches!(hi, Value::None) {
-                            dflt_hi
-                        } else {
-                            as_i(&hi, dflt_hi)
-                        };
-                        if start < 0 {
-                            start += n;
-                            if start < 0 {
-                                start = if step < 0 { -1 } else { 0 };
+                        // bughunt A11 (fixwave-unsafe-soundness): port the
+                        // EXACT _PySlice_GetLongIndices semantics
+                        // (Objects/sliceobject.c — slice.indices uses the
+                        // LONG path, not PySlice_AdjustIndices): bounds are
+                        // lower = (step<0) ? -1 : 0 and upper = (step<0) ?
+                        // n-1 : n. None start/stop default to the bound on
+                        // the correct side DIRECTLY (never the += n
+                        // adjustment); a negative given index adjusts by n
+                        // then clamps to lower; a non-negative index clamps
+                        // to upper. The old code fed the -1 default through
+                        // the += n arm, so slice(None,None,-1).indices(3)
+                        // returned (2,2,-1) instead of CPython's (2,-1,-1).
+                        let lower = if step < 0 { -1 } else { 0 };
+                        let upper = if step < 0 { n - 1 } else { n };
+                        let adj = |x: &Value| -> i64 {
+                            let raw = as_i(x, if step < 0 { i64::MIN / 4 } else { i64::MAX / 4 });
+                            let raw = if matches!(x, Value::None) {
+                                if step < 0 {
+                                    i64::MIN / 4
+                                } else {
+                                    i64::MAX / 4
+                                }
+                            } else {
+                                raw
+                            };
+                            if raw < 0 {
+                                let v = raw.saturating_add(n);
+                                if v < lower {
+                                    lower
+                                } else {
+                                    v
+                                }
+                            } else if raw > upper {
+                                upper
+                            } else {
+                                raw
                             }
-                        }
-                        if start > n {
-                            start = n;
-                        }
-                        if stop < 0 {
-                            stop += n;
-                            if stop < 0 {
-                                stop = if step < 0 { -1 } else { 0 };
+                        };
+                        let start = if matches!(lo, Value::None) {
+                            // CPython: None start = upper for step<0, lower
+                            // for step>0.
+                            if step < 0 {
+                                upper
+                            } else {
+                                lower
                             }
-                        }
-                        if stop > n {
-                            stop = n;
-                        }
+                        } else {
+                            adj(&lo)
+                        };
+                        let stop = if matches!(hi, Value::None) {
+                            // CPython: None stop = lower for step<0, upper
+                            // for step>0.
+                            if step < 0 {
+                                lower
+                            } else {
+                                upper
+                            }
+                        } else {
+                            adj(&hi)
+                        };
                         return Ok(Value::Tuple(Gc::new(Tuple(vec![
                             Value::Int(Int::from_i64(start)),
                             Value::Int(Int::from_i64(stop)),
@@ -8237,7 +8267,7 @@ fn call_value_inner_impl(
                         if o.name.ends_with("stderr__") {
                             eprint!("{s}");
                         } else {
-                            interp.write_out(&s);
+                            interp.write_out(&s)?;
                         }
                         return Ok(Value::Int(ap_obj::Int::from_i64(s.len() as i64)));
                     }
@@ -10638,7 +10668,7 @@ fn bind_params(
             match locals.get(name) {
                 Some(Loc::Slot(slot)) => {
                     let cell = my_cells.get_mut(name).unwrap();
-                    *cell.borrow_mut() = slot.borrow().clone();
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = slot.borrow().clone();
                     locals.insert(name.clone(), Loc::CellSlot(cell.clone()));
                 }
                 // 02.04: forward-classified cells that are NOT bound yet
@@ -10708,9 +10738,9 @@ fn bind_params(
                         .get(name)
                         .and_then(|loc| match loc {
                             Loc::Slot(s) => s.borrow().clone(),
-                            Loc::CellSlot(c) => c.borrow().clone(),
+                            Loc::CellSlot(c) => c.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                         });
-                    let cell: CellSlot = CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
+                    let cell: CellSlot = CellSlotHandle(Arc::new(std::sync::Mutex::new(slot_val)));
                     free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
@@ -16530,7 +16560,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     let c =
                                         ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "cell");
-                                    let cur = cell.borrow().clone().unwrap_or(Value::None);
+                                    let cur = cell
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                        .unwrap_or(Value::None);
                                     let _ = c
                                         .attrs
                                         .lock()
@@ -17166,7 +17200,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     rs::with_active(rs::CELL_BACKING_T_acc(), |reg| reg.get(&key).cloned())
                 };
                 if let Some(cell) = live {
-                    return Ok(Some(cell.borrow().clone().unwrap_or(Value::None)));
+                    return Ok(Some(
+                        cell.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ));
                 }
                 if let Some(v) = o
                     .attrs

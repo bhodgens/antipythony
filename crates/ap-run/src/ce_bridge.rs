@@ -299,10 +299,31 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
         }
         let _ = ce_newref(r as CeHandle);
         if is_new {
-            // S1 (leaf 10.04): the C fn VALIDATES the ctor args; the runtime
-            // allocates the instance AND its tp_basicsize C payload block,
-            // keyed so every later C handle for this object round-trips
-            // faithfully (payload + identity, not a repr pin).
+            // S1 (leaf 10.04): a tp_new that echoes back the CLASS object
+            // delegates allocation to the runtime — the C fn VALIDATES the
+            // ctor args and the runtime allocates the instance AND its
+            // tp_basicsize C payload block, keyed so every later C handle for
+            // this object round-trips faithfully (payload + identity, not a
+            // repr pin). spike.Point / payload.Box / geom.Seg / pydantic
+            // Model all return `cls`, so this arm is unchanged for them.
+            //
+            // G10 (bughunt fixwave): CPython's type_call uses ANY OTHER
+            // tp_new return as the call result (running tp_init only when the
+            // result is an instance of the type). The bridge used to DISCARD
+            // the return unconditionally, so a tp_new returning Py_None or a
+            // substitute/cached object produced a fresh instance instead of
+            // the returned object. Honor the non-class return.
+            let rv = ap_ce::value_conv::to_value(r as CeHandle);
+            let is_cls_echo = matches!(
+                &rv,
+                Some(Value::Obj(o))
+                    if o.kind == ap_obj::ObjKind::UserClass || o.kind == ap_obj::ObjKind::Type
+            );
+            if !is_cls_echo {
+                if let Some(v) = rv {
+                    return Ok(v);
+                }
+            }
             return alloc_ce_instance(spec_index);
         }
         handle_to_result(r as CeHandle)
@@ -610,11 +631,12 @@ fn ensure_loaded(name: &str) -> bool {
 // ===========================================================================
 
 /// The live Python frame chain as (qualname, filename, lineno, f_lasti)
-/// rows, OUTERMOST FIRST (interp.py_frames order). C ABI: fills the
-/// caller's FrameBuf; each row is written by value into the buffer.
-unsafe extern "C" fn runtime_frame_query(
-    buf: *mut ap_ce::exports_errtb::FrameBuf,
-) -> std::ffi::c_int {
+/// rows, OUTERMOST FIRST (interp.py_frames order). Appends into the caller's
+/// SPARE-CAPACITY Vec via ap-ce's fill_frame_buf — which writes WITHOUT
+/// dropping the uninitialized destination slots (G8: FrameRow carries String
+/// drop glue, so a raw `*p = r` into uninit slots is UB). No raw-pointer
+/// frame buffer crosses this seam anymore.
+fn runtime_frame_query(rows_out: &mut Vec<ap_ce::exports_errtb::FrameRow>) -> std::ffi::c_int {
     let interp = crate::interp::current_interp_handle();
     let rows: Vec<ap_ce::exports_errtb::FrameRow> = {
         let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
@@ -637,12 +659,7 @@ unsafe extern "C" fn runtime_frame_query(
             })
             .collect()
     };
-    let out = &mut *buf;
-    let n = rows.len().min(out.cap);
-    for (i, r) in rows.into_iter().take(n).enumerate() {
-        *out.rows.add(i) = r;
-    }
-    out.len = n;
+    ap_ce::exports_errtb::fill_frame_buf(rows_out, rows);
     0
 }
 

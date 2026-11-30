@@ -169,15 +169,24 @@ pub fn errtb_peek() -> Option<(String, String)> {
 pub type FrameRow = (String, String, i64, i64);
 
 /// Resolve the live Python frame chain, OUTERMOST FIRST
-/// (interp.py_frames order; sys._getframe(0) = the LAST row).
-pub type FrameQueryFn = unsafe extern "C" fn(*mut FrameBuf) -> c_int;
+/// (interp.py_frames order; sys._getframe(0) = the LAST row). The callee
+/// APPENDS rows into the caller's spare capacity via [`fill_frame_buf`];
+/// it must never drop the (uninitialized / stale) destination slots.
+pub type FrameQueryFn = fn(rows: &mut Vec<FrameRow>) -> c_int;
 
-/// The C-visible frame buffer the query fills (fixed capacity).
-#[repr(C)]
-pub struct FrameBuf {
-    pub rows: *mut FrameRow,
-    pub cap: usize,
-    pub len: usize,
+/// Append `rows` into `buf`'s SPARE CAPACITY (the caller sizes `buf` with
+/// `Vec::with_capacity`). `Vec::extend` writes into spare capacity WITHOUT
+/// dropping the destination bytes, so this never runs drop glue on the
+/// uninitialized (or stale, post-`clear`) slot contents. G8 (bughunt
+/// fixwave): the old frame-buffer fill assigned through a raw pointer
+/// (`*out.rows.add(i) = r`) into uninitialized slots — FrameRow carries
+/// String drop glue, so that was UB (drop of garbage bytes -> invalid free).
+/// Returns the number of rows appended.
+pub fn fill_frame_buf(buf: &mut Vec<FrameRow>, rows: Vec<FrameRow>) -> usize {
+    let start = buf.len();
+    let room = buf.capacity().saturating_sub(buf.len());
+    buf.extend(rows.into_iter().take(room));
+    buf.len() - start
 }
 
 /// Exception-subclass predicate: (raised class name, target class name) ->
@@ -224,22 +233,13 @@ pub fn frame_rows() -> Option<Vec<FrameRow>> {
     let f = frame_query_fn()?;
     const CAP: usize = 256;
     let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
-    let mut buf = FrameBuf {
-        rows: storage.as_mut_ptr(),
-        cap: CAP,
-        len: 0,
-    };
-    // SAFETY: f is ap-run's installed frame-query fn (FrameQueryFn ABI,
-    // OnceLock first-wins); it fills at most buf.cap rows into the CAP-slot
-    // storage behind buf.rows, so callee writes stay in-bounds.
-    unsafe { (f)(&mut buf) };
-    if buf.len > CAP {
-        buf.len = CAP;
+    // The callee appends into the spare capacity via fill_frame_buf, which
+    // writes WITHOUT dropping the (uninitialized) slots — never construct a
+    // &mut to uninit FrameRow bytes (G8). Clamp to CAP afterwards.
+    let _ = (f)(&mut storage);
+    if storage.len() > CAP {
+        storage.truncate(CAP);
     }
-    // SAFETY: storage backs CAP FrameRow slots and buf.len was clamped to
-    // CAP by the check above, so every element in [0, buf.len) was
-    // initialised by the callee and set_len is sound.
-    unsafe { storage.set_len(buf.len) };
     Some(storage)
 }
 
