@@ -1084,6 +1084,11 @@ pub const FT_BB_B: u32 = 115;
 /// bh-wasm D10 (2026-11-29): (o int-obj, i64 positive-modulus) -> i64 —
 /// big-operand % fold (FN_BIG_MOD_SMI).
 pub const FT_O_L_O: u32 = 116;
+/// 117 FT_FLOAT_REPR (bh-wasm2, D9 residual): (f64 x, i32 buf-ptr) -> i32 —
+/// the aprt.float_repr host import: CPython-exact repr of a RUNTIME f64,
+/// written as ASCII bytes into the module's exported linear memory at the
+/// pointer; returns the byte length (0 on a bad pointer).
+pub const FT_FLOAT_REPR: u32 = 117;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1214,6 +1219,10 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     types.ty().function([big(), big()], [big()]);
     // 116 FT_O_L_O (bh-wasm D10): (o int-obj, i64 modulus) -> i64
     types.ty().function([o(), i64v()], [i64v()]);
+    // 117 FT_FLOAT_REPR (bh-wasm2 D9 residual): (f64, i32) -> i32 — the
+    //     aprt.float_repr host import writes the f64's CPython-exact repr
+    //     bytes at the pointer and returns the length.
+    types.ty().function([wasm_encoder::ValType::F64, i32v()], [i32v()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).

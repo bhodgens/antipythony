@@ -118,3 +118,34 @@ byte-identical, final battery 7/7, clippy ratchet 0.
 - **wasm dynamic-float repr (gh #43) + 3+-limb print (gh #31 tail)**:
   dispatched to a fixer subagent (branch fix-bh-wasm2, isolated worktree).
 
+## ADDENDUM 2 2026-11-29 (Wave 3): the two wasm-backend residuals CLOSED
+
+Branch fix-bh-wasm2 (worktree ~/git/anticoagulant-w2, off 5e3d1dab). Both
+"Remaining honest gaps" wasm entries are now FIXED and gated.
+
+- **wasm D9 dynamic-float repr** (72f3e4ea): a float
+  computed at RUNTIME no longer fail-closes. Approach (b) — a new host
+  import `aprt.float_repr(f64, i32)->i32` writes the CPython-exact repr
+  bytes into linear memory; py_str's float arm reads them back into a $str.
+  The host reuses ap-codegen-wasm's float_repr::py_float_repr, so the
+  dynamic repr is byte-identical to the constant path. Because a function
+  import precedes every defined function, all emitter_state FN_* consts
+  were bumped +1 (FN_RT_INIT 3->4, FN_FIRST_USER 89->90). NOTE: this
+  amends the checks.rs §4 "no host imports for repr" decision — recorded as
+  the one sanctioned repr host-call (the runtime f64 shortest-roundtrip
+  cannot be reproduced in wasm bytecode without a Ryu/Grisu port).
+- **wasm #31 3+-limb PRINT** (8d98a7b8): FN_BIG_DECSTR (which existed but was never
+  wired, and carried two latent bugs — a never-written i32 local for the
+  limb count, and a 1e9-vs-10 constant in the 9-digit chunk loop) was
+  rewritten as a one-digit-per-pass renderer; int_to_str's bigint branch
+  delegates to it. 2**64 now prints 18446744073709551616.
+
+New corpus families/cases (only grow): float_wasm FLT01 (runtime-float
+repr battery) + int_wasm INT02/INT05/INT06/INT09/INT10/INT11/INT12, all
+pinned against CPython 3.14.7. Still fail-closed (documented, unchanged):
+`//` FLOORDIV/DIV and bitwise/shift with a >i64 operand.
+
+Probe record (antipythony host): hello byte-exact; a 28-case bigint battery
+26/28 byte-exact (the 2 fails are the `//`-with-big fail-closed gap, not
+printing); a 17-line runtime-float battery byte-exact incl.
+0.30000000000000004, 0.7999999999999999, 1e20, 1e16, 1e-5, -0.0, inf, nan.
