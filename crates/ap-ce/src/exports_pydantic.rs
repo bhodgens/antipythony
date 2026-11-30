@@ -62,6 +62,12 @@ fn mv() -> Option<MappingVTable> {
     MAPPING.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Clone-out accessor for sibling bands (the W2 import/mapping surfaces
+/// route through the SAME table — one runtime, one vtable).
+pub fn mapping_vtable_pub() -> Option<MappingVTable> {
+    mv()
+}
+
 /// Alias the objproto install so the ce_bridge seam references one fn.
 pub fn ensure_installed() -> bool {
     // Real vtable install happens through exports_objproto; this fn exists
@@ -494,10 +500,35 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// PyType_IsSubtype.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
+    // CPython IsSubtype(x, x) is always true (the MRO walk starts at the
+    // type itself) — the layout-backed module/type faces' ob_type IS the
+    // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.
+    if a == b {
+        return 1;
+    }
+    // SAFETY: fault-free vm_read_overwrite discriminator (the shim).
+    if unsafe { apx_foreign_cpython_type(a) } == 1 {
+        // Foreign CPython-layout type: compare against b only when b is our
+        // layout-backed cell or a foreign type (identity posture for now).
+        let same = a == b;
+        return same as c_int;
+    }
+    let not_a_class = match value_of(a) {
+        Some(Value::Obj(o)) => o.kind != ap_obj::ObjKind::UserClass,
+        _ => true,
+    };
+    if not_a_class {
+        return 0;
+    }
     // SAFETY: forwarding to PyObject_IsSubclass with the same handles; the
     // callee null-checks per its documented contract, so caller-supplied
     // handles stay valid for the call.
     unsafe { PyObject_IsSubclass(a, b) }
+}
+
+extern "C" {
+    /// The TYPE-shaped fault-free discriminator (apx_shim.c).
+    fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
 }
 
 /// PyType_Freeze — immutability marker; S1 accepts (pydantic freezes its
@@ -526,6 +557,56 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
         }
     };
     let Some(idx) = spec else {
+        // T5 reprdef-family: a HEAPTYPE block (allocated by the PyType_Type
+        // +0x130 tp_new face — pybind's make_static_property_type output)
+        // passed as the alloc type. CPython's PyType_GenericAlloc honors the
+        // type's tp_basicsize; mirror that: allocate a zeroed block of the
+        // heaptype size (pybind writes its instance payload through the same
+        // layout dialect it allocated the type with) and hand it back.
+        if crate::state::is_heaptype_block(h) {
+            let raw = unsafe { crate::exports_typelayout::heaptype_alloc_pub() };
+            if raw.is_null() {
+                err_set("SystemError", "PyType_GenericAlloc: heaptype allocation failed");
+                return std::ptr::null_mut();
+            }
+            return raw as PyObjPtr;
+        }
+        // T5 reprdef-family: a type OBJECT we did not mint — a FOREIGN
+        // static PyTypeObject (torch/pybind's C++ static-init types —
+        // unminted, never FromSpec'd; ob_type may even be 0 pre-Ready).
+        // CPython's PyType_GenericAlloc honors the type's tp_basicsize and
+        // returns a zeroed block with ob_type = the type. The pointer was
+        // just passed by live pybind code in this address space (mapped),
+        // so mirror: read tp_basicsize at +0x20, clamp, allocate, wire
+        // ob_type when zero (inherit posture).
+        //
+        // SAFETY: word reads of the caller's live type object (the dlopen
+        // contract keeps the image mapped); single unaligned word reads,
+        // no string walks. The basicsize plausibility window (16..1MB)
+        // keeps a garbage word from turning into a huge alloc.
+        let f_basicsize = unsafe { std::ptr::read_unaligned((h as usize + 0x20) as *const usize) };
+        if (16..=(1 << 20)).contains(&f_basicsize) {
+            let size = f_basicsize as usize;
+            let layout = std::alloc::Layout::from_size_align(size, 8)
+                .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            if raw.is_null() {
+                err_set("SystemError", "PyType_GenericAlloc: foreign allocation failed");
+                return std::ptr::null_mut();
+            }
+            // SAFETY: the block is ours (freshly zeroed, size >= 16).
+            unsafe {
+                std::ptr::write_unaligned(raw as *mut usize, 1usize);
+                let ot = std::ptr::read_unaligned((h as usize + 8) as *const usize);
+                let wire = if ot == 0 {
+                    crate::exports_alias::cell_address("PyType_Type").unwrap_or(0)
+                } else {
+                    ot
+                };
+                std::ptr::write_unaligned(raw.add(8) as *mut usize, wire);
+            }
+            return raw as PyObjPtr;
+        }
         err_set(
             "TypeError",
             "PyType_GenericAlloc: not a FromSpec type handle",

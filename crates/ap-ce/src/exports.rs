@@ -441,6 +441,29 @@ pub unsafe extern "C" fn PyModule_Create2(def_base: PyObjPtr, _api_version: c_in
     crate::api::module_create(def_base) as PyObjPtr
 }
 
+/// int PyModule_AddStringConstant(PyObject *m, const char *name,
+/// const char *value) — CPython macro expanded to a real symbol (binary
+/// wheels reference the symbol, not the macro — issue #42 probe face).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddStringConstant(
+    m: PyObjPtr,
+    name: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    if name.is_null() || value.is_null() {
+        err_set("SystemError", "PyModule_AddStringConstant: NULL input");
+        return -1;
+    }
+    // SAFETY: both C strings were null-checked above and are static
+    // per the PyModule_AddStringConstant contract; the object face is
+    // PyModule_AddObject (the ONE OWNER of module-attr installs).
+    let v = unsafe { PyUnicode_FromString(value) };
+    if v.is_null() {
+        return -1;
+    }
+    unsafe { PyModule_AddObject(m, name, v) }
+}
+
 /// PyModule_AddObject (steals on success).
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddObject(
@@ -455,6 +478,17 @@ pub unsafe extern "C" fn PyModule_AddObject(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
+    // T5 pyfunc round-2b: layout-backed module blocks ride the face.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None),
+            );
+            return 0;
+        }
+        return -1;
+    }
     // SAFETY: name was null-checked above; m is a live minted module handle
     // (the ce layer never frees handles), so the deref is valid and the
     // borrow is short (worker-serialization protocol).
@@ -599,6 +633,16 @@ apx_exc!(
 );
 apx_exc!(apx_PyExc_MemoryError, "MemoryError", py_exc_memory_error);
 apx_exc!(apx_PyExc_SystemError, "SystemError", py_exc_system_error);
+// T5-R8 down-payment restore (alias band consumers): the remaining tokens.
+apx_exc!(apx_PyExc_BufferError, "BufferError", py_exc_buffer_error);
+apx_exc!(apx_PyExc_FutureWarning, "FutureWarning", py_exc_future_warning);
+apx_exc!(
+    apx_PyExc_ModuleNotFoundError,
+    "ModuleNotFoundError",
+    py_exc_module_not_found_error
+);
+apx_exc!(apx_PyExc_StopIteration, "StopIteration", py_exc_stop_iteration);
+apx_exc!(apx_PyExc_SyntaxError, "SyntaxError", py_exc_syntax_error);
 
 /// PyObject_Call — leaf 10.04: the REAL call-back, dispatched through the
 /// registered runtime pycall (runtime_ctx). NULL callable => TypeError;
@@ -692,18 +736,14 @@ pub unsafe extern "C" fn apx_method_register(
         .to_string_lossy()
         .into_owned();
     let h = m as CeHandle;
-    // SAFETY: name and m were null-checked above; m is a live minted module
-    unsafe {
-        if let Some(CePayload::Module { name: mod_name, ns }) = &mut *(&*h).payload.borrow_mut() {
-            let mn = mod_name.clone();
-            let _ = ns.set(
-                ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
-                crate::state::marker_for(&mn, &n),
-            );
-        } else {
-            return -1;
-        }
-    }
+    // T5 pyfunc round-2b: module tokens may ride the layout block face.
+    let Some((mn, ns)) = crate::exports_pyfunc::module_payload_any(h) else {
+        return -1;
+    };
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
+        crate::state::marker_for(&mn, &n),
+    );
     crate::api::method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

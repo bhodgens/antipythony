@@ -1,0 +1,438 @@
+//! The T5 R3 alias band: the alias-shaped members of the torch delta
+//! (NEXT-T5 pricing refresh, delta 161) re-exported under their UNPREFIXED
+//! CPython C symbols so BINARY wheels (torch's dlopen of
+//! libtorch_python.dylib) resolve against the exporting antipythony
+//! binary.
+//!
+//! Every symbol here FORWARDS to an existing apx_*-prefixed implementation
+//! (one owner per C symbol is preserved — these are aliases, not
+//! reimplementations):
+//! - the 19 `_Type` identity tokens in the torch demand (the 1006 token
+//!   pattern: the apx_Py<Name>_Type accessor fns own the mint);
+//! - the 14 `PyExc_*` exception-object tokens in the demand (the
+//!   apx_PyExc_<Name> Str-token accessors own the mint);
+//! - PyIter_Check / PyModule_AddFunctions / PyTuple_Pack / PyType_FromSpec
+//!   (forwarders; the shim's varargs/spec-walker routes stay the owners).
+//!
+//! Dialect contracts:
+//! - In CPython the `_Type`/`PyExc_*` symbols are DATA (`PyObject`/
+//!   `PyTypeObject` globals): a wheel's undefined reference binds to the
+//!   SYMBOL and reads the pointer stored there. We therefore export
+//!   #[no_mangle] statics of pointer width, populated by `resolve_all()`
+//!   at ce-bridge install time — before any dlopen consumer can run (the
+//!   runtime is fully initialized when a wheel loads). C reads
+//!   `extern PyObject *PyExc_ValueError;` and gets the live minted token.
+//! - The four functions are plain CPython-signature forwarders.
+//!
+//! [unsafe-ok: FFI alias shims over live minted ce handles; the static
+//! writes are the documented one-time install (resolve_all), everything
+//! else forwards with no derefs of its own]
+
+use std::ffi::{c_int, c_long, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::ffi_types::PyObjPtr;
+
+// ---------------------------------------------------------------------------
+// The exported data symbols. AtomicUsize is the pointer-width cell (Rust
+// statics must be Sync; the ABI is a raw pointer-sized value either way).
+// Populated exactly once by resolve_all().
+// ---------------------------------------------------------------------------
+
+macro_rules! alias_data {
+    ($($sym:ident;)*) => {
+        $(
+            /// The CPython data symbol (e.g. `PyObject *PyExc_ValueError`).
+            #[no_mangle]
+            pub static $sym: AtomicUsize = AtomicUsize::new(0);
+        )*
+    };
+}
+
+/// The layout-backed _Type symbols (R14 round-2): the symbol ITSELF is the
+/// 416-byte PyTypeObject-shaped block. The lldb round-1 evidence (this
+/// leaf) showed torch's ctors read `tp_as_sequence`/`tp_as_mapping`
+/// THROUGH the dyld-bound symbol address (`ldr x8,[GOT]` then
+/// `ldp x9,x10,[x8,#0x68]`) — no pointer hop — so the exported symbol must
+/// BE the layout, not a cell holding a pointer.
+macro_rules! alias_type_layout {
+    ($($sym:ident;)*) => {
+        $(
+            // The layout-backed data symbol: the symbol ITSELF is the 416-
+            // byte PyTypeObject-shaped block. Interior mutability via the
+            // AtomicU64 words (Sync); resolve_all writes through the raw
+            // addr (documented one-time install).
+            #[no_mangle]
+            pub static $sym: crate::exports_typelayout::TypeLayoutCell =
+                crate::exports_typelayout::TypeLayoutCell::new();
+        )*
+    };
+}
+
+alias_type_layout! {
+    PyType_Type;
+    PyBaseObject_Type;
+    PyBool_Type;
+    PyByteArray_Type;
+    PyBytes_Type;
+    PyComplex_Type;
+    PyDict_Type;
+    PyFloat_Type;
+    PyFrozenSet_Type;
+    PyList_Type;
+    PyLong_Type;
+    PyModule_Type;
+    PySet_Type;
+    PyTuple_Type;
+    PyUnicode_Type;
+    // ---- T5-R8 down-payment + issue #42 secondary: the remaining _Type
+    // tokens converted to layout-backed statics (same one-file pattern;
+    // any static ctor that layout-derefs one of these faults exactly like
+    // the R13 crash otherwise) ----
+    PyCFunction_Type;
+    PyCell_Type;
+    PyCode_Type;
+    PyFrame_Type;
+    PyGen_Type;
+    PyProperty_Type;
+    PySlice_Type;
+    PyCapsule_Type;
+    PyMethod_Type;
+    PyFunction_Type;
+    PyClassMethod_Type;
+    PyStaticMethod_Type;
+    PyInstanceMethod_Type;
+}
+
+/// The populated layout-cell address for a _Type symbol name (the T5-mint
+/// foreign-type face: foreign static type objects default their tp_base/
+/// ob_type to these cells). Resolves AFTER resolve_all() — the words are
+/// populated by the one-time install; the ADDRESS is stable from static
+/// init. None for a non-layout name.
+pub fn cell_address(name: &str) -> Option<usize> {
+    let idx = crate::exports_typelayout::name_index_pub(name)?;
+    Some(layout_cell_addrs()[idx] as usize)
+}
+
+/// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
+/// (the populate_all contract). SAFETY: addr_of_mut! on the exported
+/// statics — Rust marks non-mut statics immutable in ITS type system, but
+/// the CPython ABI these symbols implement has always been a mutable C
+/// global (external consumers mutate type objects); the populate write is
+/// the documented one-time install, same posture as the pub_cell stores.
+fn layout_cell_addrs() -> Vec<*mut crate::exports_typelayout::TypeLayoutCell> {
+    // Bind through addr_of_mut! which permits mutation of the pointed-to
+    // memory (interior-mutable AtomicU64 words); the static itself is only
+    // read for its address.
+    [
+        &PyTuple_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyType_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBaseObject_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyList_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyDict_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyUnicode_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyLong_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFloat_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBool_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyBytes_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PySet_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFrozenSet_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyComplex_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyByteArray_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyModule_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        // ---- issue #42 secondary additions (LAYOUT_NAMES order) ----
+        &PyCFunction_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCell_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCode_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFrame_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyGen_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyProperty_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PySlice_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyCapsule_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyFunction_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyClassMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyStaticMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyInstanceMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+    ]
+    .into_iter()
+    .collect()
+}
+
+alias_data! {
+    // ---- PyExc_* exception-object tokens (14 of the torch demand) ----
+    PyExc_ValueError;
+    PyExc_TypeError;
+    PyExc_RuntimeError;
+    PyExc_IndexError;
+    PyExc_KeyError;
+    PyExc_AttributeError;
+    PyExc_NotImplementedError;
+    PyExc_OverflowError;
+    PyExc_ZeroDivisionError;
+    PyExc_MemoryError;
+    PyExc_SystemError;
+    PyExc_BaseException;
+    PyExc_Exception;
+    PyExc_AssertionError;
+    PyExc_ImportError;
+    PyExc_LookupError;
+    PyExc_DeprecationWarning;
+    PyExc_UserWarning;
+    PyExc_RecursionError;
+    // ---- T5 R8 down-payment residual (the non-_Type tokens; the _Type
+    // members moved to alias_type_layout! above) ----
+    PyExc_BufferError;
+    PyExc_FutureWarning;
+    PyExc_ModuleNotFoundError;
+    PyExc_StopIteration;
+    PyExc_SyntaxError;
+}
+
+/// Mint every data cell through its apx_ accessor (the ONE OWNER of the
+/// mint) and publish the pointer into the exported static. Idempotent
+/// (first wins; accessors mint fresh equal-valued tokens per call — the
+/// published value is what C consumers see, the accessor face stays
+/// untouched).
+pub fn resolve_all() {
+    // R14 round-2 FIRST: populate the layout-backed _Type symbols IN PLACE
+    // (the symbol address IS the type object — see alias_type_layout!).
+    let mut addrs = layout_cell_addrs();
+    let mut cells: Vec<crate::exports_typelayout::TypeLayoutCell> = (0..addrs.len())
+        .map(|_| crate::exports_typelayout::TypeLayoutCell::new())
+        .collect();
+    // SAFETY: the one-time install write; consumers cannot read before
+    // ce-bridge install completes (the dlopen contract).
+    unsafe {
+        crate::exports_typelayout::populate_all(&mut cells);
+    }
+    for (i, a) in addrs.iter_mut().enumerate() {
+        unsafe {
+            let src = &cells[i] as *const crate::exports_typelayout::TypeLayoutCell;
+            std::ptr::copy_nonoverlapping(
+                (*src).words.as_ptr() as *const u8,
+                (**a).words.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<crate::exports_typelayout::TypeLayoutCell>(),
+            );
+        }
+    }
+    macro_rules! pub_cell {
+        ($sym:ident, $value:expr) => {{
+            // SAFETY: the one-time install write; consumers cannot read
+            // before ce-bridge install completes (the dlopen contract).
+            let p: usize = $value;
+            unsafe {
+                let cell = &$sym as *const AtomicUsize as *mut AtomicUsize;
+                (*cell).store(p, Ordering::SeqCst);
+            }
+        }};
+    }
+
+    pub_cell!(
+        PyExc_ValueError,
+        crate::exports::apx_PyExc_ValueError() as usize
+    );
+    pub_cell!(
+        PyExc_TypeError,
+        crate::exports::apx_PyExc_TypeError() as usize
+    );
+    pub_cell!(
+        PyExc_RuntimeError,
+        crate::exports::apx_PyExc_RuntimeError() as usize
+    );
+    pub_cell!(
+        PyExc_IndexError,
+        crate::exports::apx_PyExc_IndexError() as usize
+    );
+    pub_cell!(
+        PyExc_KeyError,
+        crate::exports::apx_PyExc_KeyError() as usize
+    );
+    pub_cell!(
+        PyExc_AttributeError,
+        crate::exports::apx_PyExc_AttributeError() as usize
+    );
+    pub_cell!(
+        PyExc_NotImplementedError,
+        crate::exports::apx_PyExc_NotImplementedError() as usize
+    );
+    pub_cell!(
+        PyExc_OverflowError,
+        crate::exports::apx_PyExc_OverflowError() as usize
+    );
+    pub_cell!(
+        PyExc_ZeroDivisionError,
+        crate::exports::apx_PyExc_ZeroDivisionError() as usize
+    );
+    pub_cell!(
+        PyExc_MemoryError,
+        crate::exports::apx_PyExc_MemoryError() as usize
+    );
+    pub_cell!(
+        PyExc_SystemError,
+        crate::exports::apx_PyExc_SystemError() as usize
+    );
+    pub_cell!(
+        PyExc_BaseException,
+        crate::exports_pydantic::apx_PyExc_BaseException() as usize
+    );
+    pub_cell!(
+        PyExc_Exception,
+        crate::exports_pydantic::apx_PyExc_Exception() as usize
+    );
+    pub_cell!(
+        PyExc_AssertionError,
+        crate::exports_pydantic::apx_PyExc_AssertionError() as usize
+    );
+    pub_cell!(
+        PyExc_ImportError,
+        crate::exports_pydantic::apx_PyExc_ImportError() as usize
+    );
+    pub_cell!(
+        PyExc_LookupError,
+        crate::exports_pydantic::apx_PyExc_LookupError() as usize
+    );
+    pub_cell!(
+        PyExc_DeprecationWarning,
+        crate::exports_pydantic::apx_PyExc_DeprecationWarning() as usize
+    );
+    pub_cell!(
+        PyExc_UserWarning,
+        crate::exports_pydantic::apx_PyExc_UserWarning() as usize
+    );
+    pub_cell!(
+        PyExc_RecursionError,
+        crate::exports_pydantic::apx_PyExc_RecursionError() as usize
+    );
+    // ---- T5 R8 down-payment wiring (NEXT-T5-R8 capture; the apx_ token
+    // mint in exports_pydantic/exports is the ONE OWNER per symbol) ----
+
+    pub_cell!(
+        PyExc_BufferError,
+        crate::exports::apx_PyExc_BufferError() as usize
+    );
+    pub_cell!(
+        PyExc_FutureWarning,
+        crate::exports::apx_PyExc_FutureWarning() as usize
+    );
+    pub_cell!(
+        PyExc_ModuleNotFoundError,
+        crate::exports::apx_PyExc_ModuleNotFoundError() as usize
+    );
+    pub_cell!(
+        PyExc_StopIteration,
+        crate::exports::apx_PyExc_StopIteration() as usize
+    );
+    pub_cell!(
+        PyExc_SyntaxError,
+        crate::exports::apx_PyExc_SyntaxError() as usize
+    );
+    // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
+    //      private singletons/weakref-type cells (owner accessors in
+    //      exports_t5small) ----
+    crate::exports_t5small::resolve_all();
+}
+
+// ---------------------------------------------------------------------------
+// The 4 function aliases (exact CPython signatures; pure forwarders)
+// ---------------------------------------------------------------------------
+
+/// int PyIter_Check(PyObject *o)
+#[no_mangle]
+pub unsafe extern "C" fn PyIter_Check(o: PyObjPtr) -> c_int {
+    crate::exports_objproto::apx_PyIter_Check(o)
+}
+
+/// int PyModule_AddFunctions(PyObject *m, PyMethodDef *table) — forwards
+/// to the C shim's walker (the ONE OWNER; compiled into this binary).
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) -> c_int {
+    extern "C" {
+        fn apx_PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) -> c_int;
+    }
+    apx_PyModule_AddFunctions(m, table)
+}
+
+/// PyObject *PyTuple_Pack(Py_ssize_t n, ...) — the varargs face. Rust
+/// cannot declare C-variadic fns on stable 1.94 (c_variadic is nightly-
+/// only and the repo pins no bootstrap), so the symbol is emitted in the
+/// C shim (apx_shim.c: apx_tuple_pack_trampoline-backed `PyTuple_Pack`),
+/// which walks the va_list and forwards to apx_PyTuple_Pack (the ONE
+/// OWNER array-form mint in exports_containers).
+// (No Rust fn here: see apx_shim.c — the C side owns the varargs alias.)
+
+/// PyObject *PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
+/// FLAT-NAMESPACE CPython face (the symbol binary wheels like
+/// libtorch_python.dylib import). The registration itself stays with the
+/// shim's spec-walker (apx_PyType_FromSpec — the ONE OWNER, whose
+/// header-macro consumers keep the `long` index contract), but the RETURN
+/// here is CPython's: a NON-NULL PyTypeObject-shaped token handle on
+/// success, NULL only on failure WITH the indicator set.
+///
+/// R10 (issue #54): the pre-R10 face returned the raw spec-table INDEX,
+/// which CPython-ABI callers read as a PyObject* — index 0 is NULL, so
+/// pybind's get_function_record_PyTypeObject saw FromSpec "fail" with no
+/// pending error and its error_already_set ctor fired the
+/// "error indicator not set" RuntimeError inside initTorchFunctions.
+#[no_mangle]
+pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> PyObjPtr {
+    extern "C" {
+        fn apx_PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long;
+    }
+    // SAFETY: apx_PyType_FromSpec is the C ABI shim fn registered by
+    // ap-ce; spec/slots are live caller pointers across the call and its
+    // negative return (with the indicator set by apx_type_register's
+    // err_set) is handled below.
+    let idx = unsafe { apx_PyType_FromSpec(spec, slots) };
+    if idx < 0 {
+        // apx_type_register already err_set() the SystemError — the
+        // CPython-exact NULL-on-failure WITH indicator contract.
+        return std::ptr::null_mut();
+    }
+    // The identity-stable type token over the registered spec (the same
+    // mint from_handle uses for UserClass round-trips): a CeKind::Type
+    // handle whose payload pins the spec index. Non-NULL is the contract.
+    crate::state::new_handle(
+        crate::state::CeKind::Type,
+        crate::state::CePayload::Type {
+            spec_index: idx as usize,
+        },
+    ) as PyObjPtr
+}
+
+/// Reverse: the layout-cell NAME for an address (trace diagnostics).
+pub fn name_for_cell(addr: usize) -> Option<&'static str> {
+    let addrs = layout_cell_addrs();
+    addrs
+        .iter()
+        .position(|a| *a as usize == addr)
+        .and_then(|i| crate::exports_typelayout::LAYOUT_NAMES.get(i).copied())
+}

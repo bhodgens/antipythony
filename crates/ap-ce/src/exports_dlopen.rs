@@ -1,0 +1,653 @@
+//! Issue #42: the PyInit-registration wall for dlopen'd BINARY extensions.
+//!
+//! Today the importer's `Found::Extension` arm dlopens torch/_C (all static
+//! initializers run) and then consults the ce module registry — which only
+//! source-shim extensions populate via `apx_register_module_init`. A real
+//! wheel's `PyInit_<name>` export is never called, so no module object
+//! materializes and the import dies with "loaded but has no registered
+//! PyInit surface".
+//!
+//! CPython 3.14 flow this module mirrors (Python/dynload_shlib.c +
+//! import.c `_PyImport_FindExtensionObject`):
+//!   dlopen(path, RTLD_NOW|RTLD_LOCAL)
+//!   -> dlsym(handle, "PyInit_" + shortname)   [PEP 489: shortname =
+//!      everything after the last '.']
+//!   -> call it
+//!      * returns a PyModuleDef*-shaped object => MULTI-phase init
+//!        (PyModuleDef_Init returned the raw def): create via
+//!        PyModule_FromDefAndSpec semantics, then walk m_slots and run
+//!        Py_mod_create / every Py_mod_exec slot,
+//!      * returns a module handle minted by OUR PyModule_Create2 =>
+//!        SINGLE-phase init (module_create already registered the ns +
+//!        method table; exec is the create itself),
+//!   -> the module lands in the ce module registry; ap-run's importer
+//!      seam (native_ce_module / finish_module) converts it to the
+//!      runtime module Value and inserts sys.modules.
+//!
+//! THE CONVERSION GAP (the layout hazard this module must characterize):
+//! a binary wheel's static PyModuleDef is laid out with CPython's FULL
+//! PyModuleDef (Python 3.14, arm64):
+//!   offset 0   PyModuleDef_Base m_base (ob_refcnt, ob_type, ob_size,
+//!              m_init, m_index, m_copy — 40 bytes)
+//!   offset 40  const char* m_name
+//!   offset 48  const char* m_doc
+//!   offset 56  Py_ssize_t m_size
+//!   offset 64  PyMethodDef* m_methods
+//!   offset 72  PyModuleDef_Slot* m_slots
+//!   offset 80  traverse/clear/free fn pointers
+//! while OUR apx header's PyModuleDef is the 4-field struct (m_name at
+//! offset 0, m_methods at 24) — extensions compiled against OUR header via
+//! `antipythony build-ext` (geom, pydantic_core) use THAT layout, and
+//! `api::module_create` reads offsets 0/24. So PyInit returns land in TWO
+//! dialects and `module_create` cannot read the CPython-layout def
+//! directly (offset 0 is the ob_refcnt word — reading it as a char* would
+//! fault on the m_base header).
+//!
+//! The discriminator is safe on both dialects: OUR minted handles are
+//! `CeObject { ob_refcnt: isize, ob_type: CeKind, payload }` — ob_type
+//! (CeKind) is a tiny discriminant (0..=17) at offset 8; a CPython def's
+//! ob_type word holds a real heap/binary address (> 2^32) and ob_refcnt a
+//! small live count (1..=huge but never isize::MAX). We accept the
+//! CeObject dialect ONLY when ob_type reads as a valid small CeKind AND
+//! the payload borrow succeeds; everything else is treated as a
+//! CPython-layout PyModuleDef and converted through the def-walk face.
+//!
+//! [unsafe-ok: FFI over dlopen'd extension init functions — dlsym-cast to
+//! the PyInit C signature per extension convention; all raw derefs are
+//! guarded by the documented CeObject/PyModuleDef layout discriminators;
+//! per-repo gate this file carries the [unsafe-ok] tag for every FFI line]
+
+use std::ffi::{c_char, c_int, CStr, CString};
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use ap_obj::value::Value;
+
+use crate::ffi_types::PyObjPtr;
+use crate::state::{CeHandle, CeKind};
+
+/// PyModuleDef_Base size on CPython 3.14 arm64 (probed: 6 pointers/words).
+const CPYTHON_MODULEDEF_BASE_SIZE: usize = 40;
+/// offsetof(PyModuleDef, m_name) under the CPython full layout.
+const CPYTHON_OFF_M_NAME: usize = CPYTHON_MODULEDEF_BASE_SIZE; // 40
+/// offsetof(PyModuleDef, m_methods).
+const CPYTHON_OFF_M_METHODS: usize = CPYTHON_OFF_M_NAME + 24; // 64
+/// offsetof(PyModuleDef, m_slots).
+const CPYTHON_OFF_M_SLOTS: usize = CPYTHON_OFF_M_METHODS + 8; // 72
+
+/// PyModuleDef_Slot layout: { int slot; void *pfunc; } = 16 bytes/row.
+const CPY_MOD_CREATE: c_int = 1; // Py_mod_create (moduleobject.h:74)
+const CPY_MOD_EXEC: c_int = 2; // Py_mod_exec (moduleobject.h:75)
+
+/// The dlopen'd-image record: module short name -> dl handle, so the
+/// importer's post-dlopen face can dlsym the init without reopening.
+static DL_INIT_TABLE: OnceLock<Mutex<Vec<DlInitEntry>>> = OnceLock::new();
+
+struct DlInitEntry {
+    /// The dlopen'd absolute path (dedupe key).
+    path: String,
+    /// The raw dlopen handle (kept open for process lifetime — CPython
+    /// never dlcloses an extension either).
+    _handle: usize,
+}
+
+fn dl_init_table() -> &'static Mutex<Vec<DlInitEntry>> {
+    DL_INIT_TABLE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Short module name per PEP 489: everything after the last dot
+/// (`torch._C` -> `_C`; bare `geom` -> `geom`).
+pub fn short_name(full: &str) -> &str {
+    full.rsplit('.').next().unwrap_or(full)
+}
+
+/// The PyInit_ symbol for a module name (PEP 489 face).
+pub fn pyinit_symbol(full: &str) -> String {
+    format!("PyInit_{}", short_name(full))
+}
+
+// ---------------------------------------------------------------------------
+// The two-dialect discriminator
+// ---------------------------------------------------------------------------
+
+/// Is `p` a handle minted by OUR state layer (the CeObject dialect)?
+fn is_own_handle(p: usize) -> bool {
+    if p == 0 {
+        return false;
+    }
+    // The registry route: a single-phase init ran OUR PyModule_Create2,
+    // which pushed a ModuleRecord whose handle IS the return value — so
+    // membership in the module registry is an exact, deref-free
+    // discriminator (no payload read on a possibly-foreign pointer).
+    crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p2| p2.into_inner())
+        .iter()
+        .any(|m| m.handle == p)
+}
+
+/// Is `def` a CPython-layout PyModuleDef (m_name at +40, readable)?
+// SAFETY: the candidate pointer is the PyInit return; the +40 read is
+// guarded by the non-null check, and a NULL m_name fails the gate.
+fn is_cpython_layout_def(def: usize) -> bool {
+    if def == 0 {
+        return false;
+    }
+    let name_ptr =
+        unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) } as usize;
+    if name_ptr < 4096 {
+        return false;
+    }
+    // SAFETY: name_ptr passed the non-null page guard; m_name is a static
+    // NUL-terminated string per the PyModuleDef contract.
+    let name = unsafe { CStr::from_ptr(name_ptr as *const c_char) };
+    !name.to_bytes().is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// The CPython-layout def walk (module-create from a foreign def)
+// ---------------------------------------------------------------------------
+
+/// Install the CPython-layout def's method table into the freshly created
+/// module handle. Mirrors api::module_create's walk, at the CPython
+/// offsets. Returns () best-effort: an unreadable table leaves the module
+/// method-free (the conversion gap is reported by the caller's trace).
+// SAFETY: def passed is_cpython_layout_def; m_methods is NULL or a
+// NULL-terminated PyMethodDef array (the PyModuleDef contract).
+unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
+    let methods = unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_METHODS) as *const u64) }
+        as *const crate::api::ApxCMethodDef;
+    if methods.is_null() {
+        return;
+    }
+    let mut md = methods;
+    // Bounded walk: a corrupt table cannot spin forever (64 rows cap —
+    // generous for any real module's method table).
+    for _ in 0..64 {
+        if (*md).ml_name.is_null() {
+            break;
+        }
+        let mn = CStr::from_ptr((*md).ml_name).to_string_lossy().into_owned();
+        if let Some(meth) = (*md).ml_meth {
+            crate::api::module_add_function(h, &mn, (*md).ml_flags, meth);
+        }
+        md = md.add(1);
+    }
+}
+
+/// Walk the CPython-layout m_slots table: run Py_mod_create (best-effort
+/// consult — CPython passes it (spec, module); our face passes the minted
+/// handle and ignores a NULL return), then EVERY Py_mod_exec slot with the
+/// module handle. Returns Ok(()) or the exec-slot error as (class, msg)
+/// via the err state.
+// SAFETY: def passed is_cpython_layout_def; m_slots is NULL or a
+// {slot, pfunc} array terminated by slot==0 (the PyModuleDef contract).
+unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String> {
+    let slots =
+        unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_SLOTS) as *const u64) } as usize;
+    if slots == 0 {
+        return Ok(());
+    }
+    // PyModuleDef_Slot = { int slot; void *pfunc; } — 16-byte stride.
+    let mut row = slots;
+    for _ in 0..64 {
+        let slot_id = unsafe { *((row) as *const c_int) };
+        if slot_id == 0 {
+            break;
+        }
+        let pfunc = unsafe { std::ptr::read_unaligned((row + 8) as *const u64) } as usize;
+        match slot_id {
+            CPY_MOD_CREATE => {
+                // CPython: int (*create)(PyObject *spec, PyModuleDef *def)
+                // -> module. Our face: the module already exists (we mint
+                // the ns handle ourselves); a create fn that returns its
+                // OWN module object is unsupported here — recorded, not
+                // fatal (recorded divergence: Py_mod_create ownership).
+                if pfunc != 0 {
+                    let f: unsafe extern "C" fn(usize, usize) -> usize = std::mem::transmute(pfunc);
+                    let _made = f(0, def);
+                    // A create fn returning non-zero-and-not-ours would
+                    // need deeper bridge surgery; the exec slots below
+                    // still run against OUR handle.
+                }
+            }
+            CPY_MOD_EXEC => {
+                if pfunc != 0 {
+                    let f: unsafe extern "C" fn(PyObjPtr, c_int) -> c_int =
+                        std::mem::transmute(pfunc);
+                    let rc = f(h as PyObjPtr, 0);
+                    if rc != 0 {
+                        return Err("exec slot failed".to_string());
+                    }
+                }
+            }
+            // Py_mod_multiple_interpreters / Py_mod_gil / future slots:
+            // advisory metadata — CPython itself just records them.
+            _ => {}
+        }
+        row += 16;
+    }
+    Ok(())
+}
+
+/// Create the module for a CPython-layout def: mint OUR module handle,
+/// install __name__/__doc__ from the def fields, register it in the
+/// module registry under the DEF's m_name (the registry key the importer
+/// seam consults), then install methods + run slots.
+/// Returns the handle or Err(class, msg).
+pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)> {
+    if !is_cpython_layout_def(def) {
+        return Err((
+            "ImportError".to_string(),
+            format!("PyInit returned an unreadable module def at {def:#x}"),
+        ));
+    }
+    // SAFETY: the def passed the layout gate; the three reads are the
+    // documented CPython PyModuleDef field offsets (arm64 3.14).
+    let (name, m_doc) = unsafe {
+        let name_ptr =
+            std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) as *const c_char;
+        let doc_ptr =
+            std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME + 8) as *const u64) as *const c_char;
+        let n = CStr::from_ptr(name_ptr).to_string_lossy().into_owned();
+        let d = if doc_ptr.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(doc_ptr).to_string_lossy().into_owned())
+        };
+        (n, d)
+    };
+    let ns = ap_obj::dict::PyDict::new();
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__name__")),
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new(name.clone())),
+    );
+    let _ = ns.set(
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new("__doc__")),
+        ap_obj::value::Value::Str(ap_obj::value::PyString::new(m_doc.unwrap_or_default())),
+    );
+    // T5 pyfunc round-2b: the C-face module token IS a PyModuleObject
+    // block (pybind's module_ ctor PyModule_Check walks ob_type as a
+    // pointer); the CeObject payload rides after the head.
+    let h = crate::exports_pyfunc::mint_layout_module(&name, ns);
+    crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(crate::api::ModuleRecord {
+            name: name.clone(),
+            handle: h as usize,
+        });
+    // SAFETY: the def passed the layout gate (the two fns re-check via
+    // the contract offsets).
+    unsafe {
+        install_methods_cpython_layout(h, def);
+    }
+    if let Err(e) = unsafe { run_slots_cpython_layout(h, def) } {
+        return Err((
+            "ImportError".to_string(),
+            format!("extension '{name}' exec slot failed: {e}"),
+        ));
+    }
+    Ok(h)
+}
+
+// ---------------------------------------------------------------------------
+// The dlopen+dlsym face (the importer's post-dlopen PyInit registration)
+// ---------------------------------------------------------------------------
+
+/// dlopen `path` and run its `PyInit_<shortname>` export, converting the
+/// return through BOTH dialects (own-handle single-phase; CPython-layout
+/// def multi-phase). The module lands in the ce module registry keyed by
+/// the FULL module name when it differs from the def name (nested/dotted
+/// imports like `torch._C` register under `_C` from the def; the caller
+/// re-keys with `register_module_under`).
+/// Returns Ok(()) with the module registered, or Err(class, msg).
+pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (String, String)> {
+    let sym = pyinit_symbol(module_name);
+    let Ok(cpath) = CString::new(path) else {
+        return Err((
+            "ImportError".to_string(),
+            "extension path is not a valid C string".to_string(),
+        ));
+    };
+    let Ok(csym) = CString::new(sym.clone()) else {
+        return Err((
+            "ImportError".to_string(),
+            format!("module short name cannot form {sym}"),
+        ));
+    };
+    // SAFETY: cpath is a live NUL-terminated CString across dlopen;
+    // RTLD_NOW|RTLD_LOCAL are the CPython sys.getdlopenflags defaults;
+    // dlerror() is read immediately per the C API; the handle is leaked
+    // for process lifetime (CPython never dlcloses extension modules —
+    // their statics stay referenced).
+    unsafe {
+        let h = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if h.is_null() {
+            let err = libc::dlerror();
+            let msg = if err.is_null() {
+                format!("dlopen({path}) failed")
+            } else {
+                // SAFETY: dlerror() returned a valid C string per the API.
+                CStr::from_ptr(err).to_string_lossy().into_owned()
+            };
+            return Err(("ImportError".to_string(), msg));
+        }
+        dl_init_table()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(DlInitEntry {
+                path: path.to_string(),
+                _handle: h as usize,
+            });
+        let init = libc::dlsym(h, csym.as_ptr());
+        if init.is_null() {
+            return Err((
+                "ImportError".to_string(),
+                format!("'{path}' does not export {sym}"),
+            ));
+        }
+        // SAFETY: init resolved by name — the PyInit_<name> C signature
+        // (fn() -> PyObject*) is the loader contract (PEP 489 / dynload).
+        let f: unsafe extern "C" fn() -> usize = std::mem::transmute(init);
+        let ret = f();
+        if ret == 0 {
+            // Error state may or may not be set; surface what we have.
+            return match crate::state::err_take() {
+                Some(pair) => Err(pair),
+                None => Err((
+                    "ImportError".to_string(),
+                    format!("{sym} returned NULL without setting an error"),
+                )),
+            };
+        }
+        // The two-dialect conversion.
+        if is_own_handle(ret) {
+            // SINGLE-phase against OUR bridge: the init ran PyModule_Create
+            // (our module_create already registered the ns + methods). The
+            // registry key is the def's m_name; re-key to the FULL module
+            // name when the import is nested (torch._C def name is "_C").
+            let def_name = registry_name_of_handle(ret as CeHandle)
+                .unwrap_or_else(|| short_name(module_name).to_string());
+            rekey_module(&def_name, module_name);
+            return Ok(());
+        }
+        // MULTI-phase (PyModuleDef_Init) or single-phase against CPython
+        // headers (PyModule_Create2 from the CPython layout): both land
+        // as a CPython-layout def for us.
+        let h = module_from_cpython_def(ret)?;
+        // Registry key: the def's m_name, re-keyed to the full name.
+        // module_from_cpython_def registered under the def name already;
+        // re-key when nested.
+        let def_name = registry_name_of_handle(h).unwrap_or_else(|| def_name_of(ret));
+        rekey_module(&def_name, module_name);
+        let _ = h;
+        Ok(())
+    }
+}
+
+/// The registry name behind a minted module handle (payload read).
+fn registry_name_of_handle(h: CeHandle) -> Option<String> {
+    // T5 pyfunc round-2b: layout-backed module blocks (module_create /
+    // module_from_cpython_def mints) ride the block face.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return crate::exports_pyfunc::module_block_ns(h).map(|(name, _)| name);
+    }
+    // SAFETY: h is a handle minted by new_handle/module_create in THIS
+    // process (gated by is_own_handle upstream); the payload borrow is
+    // short with no re-entrant borrow.
+    unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(crate::state::CePayload::Module { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The def's m_name (for error messages after a failed slot run).
+fn def_name_of(def: usize) -> String {
+    if !is_cpython_layout_def(def) {
+        return String::new();
+    }
+    // SAFETY: the def passed the layout gate.
+    unsafe {
+        let name_ptr =
+            std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) as *const c_char;
+        CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+    }
+}
+
+/// Add an ALIAS registry row so the full dotted module name resolves to
+/// the same handle (the importer seam consults by full name; the ce ns
+/// was built under the def's m_name).
+fn rekey_module(def_name: &str, full_name: &str) {
+    if def_name == full_name {
+        return;
+    }
+    let tab = crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(rec) = tab.iter().find(|m| m.name == def_name) else {
+        return;
+    };
+    let handle = rec.handle;
+    drop(tab);
+    crate::api::module_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(crate::api::ModuleRecord {
+            name: full_name.to_string(),
+            handle,
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Unit gates
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_name_pep489() {
+        assert_eq!(short_name("torch._C"), "_C");
+        assert_eq!(short_name("geom"), "geom");
+        assert_eq!(pyinit_symbol("torch._C"), "PyInit__C");
+        assert_eq!(pyinit_symbol("geom"), "PyInit_geom");
+    }
+
+    #[test]
+    fn own_handle_discriminator() {
+        let h = crate::state::new_handle(
+            CeKind::Module,
+            crate::state::CePayload::Module {
+                name: "probe".to_string(),
+                ns: ap_obj::dict::PyDict::new(),
+            },
+        );
+        // Single-phase semantics: PyModule_Create2 registered the row
+        // before PyInit returned — mirror that here.
+        crate::api::module_registry()
+            .lock()
+            .unwrap_or_else(|p2| p2.into_inner())
+            .push(crate::api::ModuleRecord {
+                name: "probe".to_string(),
+                handle: h as usize,
+            });
+        assert!(is_own_handle(h as usize));
+        // A CPython-layout def image: ob_refcnt=1, ob_type=big ptr.
+        let mut img = [0u64; 12];
+        img[0] = 1;
+        img[1] = 0x1_0000_0000; // fake &PyModule_Type
+                                // m_name at +40: point at a leaked literal (process-lifetime bytes).
+        let name: &'static [u8] = Box::leak(b"_C\0".to_vec().into_boxed_slice());
+        img[5] = name.as_ptr() as u64; // offset 40
+        assert!(!is_own_handle(img.as_ptr() as usize));
+        assert!(is_cpython_layout_def(img.as_ptr() as usize));
+        assert_eq!(def_name_of(img.as_ptr() as usize), "_C");
+    }
+
+    /// RED-first pin (issue #42) — POST-fix: a real dlopen'd .so whose
+    /// PyInit returns a CPython-layout PyModuleDef (multi-phase face,
+    /// Py_mod_exec slot) converts through dlopen_and_run_pyinit: the
+    /// module registers, the exec slot runs, the method table resolves.
+    /// The .so is built from a header-free C snippet (hand-rolled
+    /// PyModuleDef/PyMethodDef/PyModuleDef_Slot raw layouts — LP64 ABI,
+    /// identical on macOS arm64 and Linux x86_64); skipped when no C
+    /// compiler exists (CI has cc).
+    #[test]
+    fn dlopen_and_run_pyinit_wheel_shaped_so() {
+        // 1. source: hand-rolled CPython 3.14 LP64 layouts.
+        //    PyMethodDef row: {name*, meth*, flags:i32, pad4, doc*} = 32B.
+        //    PyModuleDef: base(40) + name*(40) + doc*(48) + size(56) +
+        //    methods*(64) + slots*(72) + 3 fn ptrs (80/88/96) = 104B.
+        //    PyModuleDef_Slot: {slot:i32, pad, pfunc*} = 16B.
+        let src = r#"
+#include <stddef.h>
+typedef struct { const char *ml_name; void *ml_meth; int ml_flags;
+                 int _pad; const char *ml_doc; } RawMethodDef;
+typedef struct { int slot; int _pad; void *pfunc; } RawSlot;
+static void *probe_impl(void *self, void *args) {
+    (void)self; (void)args;
+    return (void *)0; /* replaced below by the string mint via the
+                         registry face — the pin only checks dispatch */
+}
+static RawMethodDef k_methods[] = {
+    { "probe", probe_impl, 1, 0, "" },
+    { 0, 0, 0, 0, 0 },
+};
+static int exec_ran = 0;
+static int pinmod_exec(void *m) {
+    (void)m;
+    exec_ran = 1;
+    return 0;
+}
+static RawSlot k_slots[] = { { 2, 0, (void *)pinmod_exec }, { 0, 0, 0 } };
+static const char k_name[] = "pinmod";
+static char k_def[104];
+static void *def_init(void) {
+    /* zero + fill the CPython full PyModuleDef layout */
+    for (int i = 0; i < 104; i++) k_def[i] = 0;
+    unsigned long refcnt = 1;
+    __builtin_memcpy(k_def, &refcnt, 8);
+    const char *name_ptr = k_name;
+    __builtin_memcpy(k_def + 40, &name_ptr, 8);
+    static const char k_doc[] = "";
+    const char *doc_ptr = k_doc;
+    __builtin_memcpy(k_def + 48, &doc_ptr, 8);
+    long m_size = 0;
+    __builtin_memcpy(k_def + 56, &m_size, 8);
+    void *methods_ptr = (void *)k_methods;
+    __builtin_memcpy(k_def + 64, &methods_ptr, 8);
+    void *slots_ptr = (void *)k_slots;
+    __builtin_memcpy(k_def + 72, &slots_ptr, 8);
+    return (void *)k_def; /* PyModuleDef_Init analog: the raw def */
+}
+void *PyInit_pinmod(void) { return def_init(); }
+int pinmod_exec_ran(void) { return exec_ran; }
+"#;
+        let dir = std::env::temp_dir().join(format!("apx_pin_pyinit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = dir.join("pinmod.c");
+        std::fs::write(&c, src).unwrap();
+        let so = dir.join("pinmod.so");
+        let cc = find_cc();
+        let Some(cc) = cc else {
+            eprintln!("no C compiler: dlopen pin skipped");
+            return;
+        };
+        let st = std::process::Command::new(&cc)
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&so)
+            .arg(&c)
+            .output()
+            .expect("cc spawn");
+        assert!(
+            st.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        // 2. run the face.
+        let r = dlopen_and_run_pyinit(so.to_str().unwrap(), "pkg.pinmod");
+        assert!(r.is_ok(), "dlopen_and_run_pyinit failed: {:?}", r.err());
+        // 3. module registered under the def m_name AND rekeyed to full.
+        assert!(
+            crate::api::module_ns("pinmod").is_some(),
+            "registry row 'pinmod' missing"
+        );
+        assert!(
+            crate::api::module_ns("pkg.pinmod").is_some(),
+            "rekey row missing"
+        );
+        // 4. exec slot ran (the .so's own counter, read via dlsym).
+        let cso = std::ffi::CString::new(so.to_str().unwrap().to_string()).unwrap();
+        // SAFETY: the handle is the same live image dlopen_and_run_pyinit
+        // registered (dlopen refcounts — this returns the same handle).
+        unsafe {
+            let h = libc::dlopen(cso.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            assert!(!h.is_null(), "re-open of the pinned .so failed");
+            let csym = std::ffi::CString::new("pinmod_exec_ran").unwrap();
+            let f = libc::dlsym(h, csym.as_ptr());
+            assert!(!f.is_null(), "exec_ran symbol missing");
+            let g: unsafe extern "C" fn() -> i32 = std::mem::transmute(f);
+            assert_eq!(g(), 1, "Py_mod_exec slot did not run");
+        }
+        // 5. method-table marker installed in the ns.
+        let ns = crate::api::module_ns("pinmod").unwrap();
+        assert!(
+            ns.items()
+                .iter()
+                .any(|(k, _)| matches!(k, Value::Str(n) if n.as_str() == "probe")),
+            "method table not installed in the module ns"
+        );
+        // 5. method-table marker installed in the ns.
+        let ns = crate::api::module_ns("pinmod").unwrap();
+        assert!(
+            ns.items()
+                .iter()
+                .any(|(k, _)| matches!(k, Value::Str(n) if n.as_str() == "probe")),
+            "method table not installed in the module ns"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn find_cc() -> Option<String> {
+        for c in ["cc", "clang", "gcc"] {
+            if std::process::Command::new(c)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return Some(c.to_string());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn module_from_cpython_def_creates_and_registers() {
+        let name: &'static [u8] = Box::leak(b"probe_mod\0".to_vec().into_boxed_slice());
+        let mut img = [0u64; 12];
+        img[0] = 1;
+        img[1] = 0x1_0000_0000;
+        img[5] = name.as_ptr() as u64;
+        let def = img.as_ptr() as usize;
+        let h = module_from_cpython_def(def).expect("def must convert");
+        let ns = crate::api::module_ns("probe_mod").expect("registry row must exist");
+        let items: Vec<(String,)> = ns
+            .items()
+            .iter()
+            .filter_map(|(k, _)| match k {
+                ap_obj::value::Value::Str(s) => Some((s.as_str().to_string(),)),
+                _ => None,
+            })
+            .collect();
+        assert!(items.iter().any(|(k,)| k == "__name__"));
+        let n = registry_name_of_handle(h).unwrap();
+        assert_eq!(n, "probe_mod");
+        rekey_module("probe_mod", "pkg.probe_mod");
+        assert!(crate::api::module_ns("pkg.probe_mod").is_some());
+    }
+}

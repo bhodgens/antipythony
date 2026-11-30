@@ -48,9 +48,10 @@ pub use gcmod::{
     collect, collect_gen, disable, enable, flush_test, freeze, gc_register, gc_tracked_len,
     get_count, get_object_by_addr, get_objects, get_threshold, is_enabled, is_tracked,
     reset_for_test, set_threshold, stats, unfreeze, weakref_add, weakref_alive, weakref_count_for,
-    weakref_entry_count, weakref_is_dead, weakref_next_seq, weakref_seq_dead, weakref_prune_fired, weakref_take_dead,
-    weakref_tokens_for, GcStats, WeakEntry,
+    weakref_entry_count, weakref_is_dead, weakref_mark_dead, weakref_next_seq, weakref_prune_fired,
+    weakref_seq_dead, weakref_take_dead, weakref_tokens_for, GcStats, WeakEntry,
 };
+pub use gcmod::{transient_ce_clear, transient_ce_note};
 
 /// Leaf 02.05g: the GC roots shim — safepoint-map registry + fp-chain
 /// walker (the MMTk root feed for native JIT frames).
@@ -61,5 +62,8 @@ pub use rootscan::{
     WalkedFrame, FP_CHAIN_MAX_DEPTH,
 };
 
+pub use weakbridge::capsule_fire_probe;
+pub use weakbridge::capsule_has_dtor_probe;
 /// The bridge module path (ap-run installs via weakbridge::set_bridge).
 pub use weakbridge::set_bridge;
+pub use weakbridge::set_capsule_bridge;

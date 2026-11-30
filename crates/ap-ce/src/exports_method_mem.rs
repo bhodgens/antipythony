@@ -612,26 +612,6 @@ pub extern "C" fn PyGILState_Check() -> c_int {
     }
 }
 
-/// PyEval_SaveThread — returns a non-NULL token (CPython: the previous
-/// thread state; ours: a per-thread counter box address — non-nullness is
-/// the contract Py_BEGIN_ALLOW_THREADS relies on).
-#[no_mangle]
-pub unsafe extern "C" fn PyEval_SaveThread() -> *mut c_void {
-    let b = Box::new(0u64);
-    Box::into_raw(b) as *mut c_void
-}
-
-/// PyEval_RestoreThread — consume the token.
-#[no_mangle]
-pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut c_void) {
-    if !tstate.is_null() {
-        let b = tstate as *mut u64;
-        // SAFETY: tstate is the token PyEval_SaveThread returned (a
-        // Box::into_raw'd u64, consumed exactly once per CPython contract),
-        // so reclaiming it here is sound; the null case is skipped above.
-        drop(unsafe { Box::from_raw(b) });
-    }
-}
 
 /// PyEval_ThreadsInitialized — always 1 post-02.07 (threads exist).
 #[no_mangle]

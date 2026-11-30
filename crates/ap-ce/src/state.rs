@@ -150,7 +150,12 @@ fn immortal(kind: CeKind, payload: CePayload) -> usize {
         ob_type: kind,
         payload: RefCell::new(Some(payload)),
     });
-    Box::into_raw(o) as usize
+    let raw = Box::into_raw(o) as usize;
+    // T5 reprdef: immortals are OURS — register them so is_minted answers
+    // true (True/False/None round-trips through to_value must not take the
+    // foreign-synthetic branch).
+    note_minted(raw);
+    raw
 }
 
 // ---------------------------------------------------------------------------
@@ -197,17 +202,98 @@ cached_exc!(py_exc_base_exception_group, "BaseExceptionGroup");
 cached_exc!(py_exc_unicode_decode_error, "UnicodeDecodeError");
 cached_exc!(py_exc_user_warning, "UserWarning");
 cached_exc!(py_exc_recursion_error, "RecursionError");
+// T5-R8 down-payment restore (alias band): the remaining demand tokens.
+cached_exc!(py_exc_buffer_error, "BufferError");
+cached_exc!(py_exc_future_warning, "FutureWarning");
+cached_exc!(py_exc_module_not_found_error, "ModuleNotFoundError");
+cached_exc!(py_exc_stop_iteration, "StopIteration");
+cached_exc!(py_exc_syntax_error, "SyntaxError");
+
+// ---------------------------------------------------------------------------
+// T5 reprdef restore: the minted-handle + heaptype-block registries
+// (state.rs reprdef band). Every mint route registers; value_conv's
+// membership gate consumes it (unminted pointers answer a synthetic token —
+// never a payload borrow).
+// ---------------------------------------------------------------------------
+
+pub fn minted_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record a minted CeObject address (call at EVERY mint site).
+pub fn note_minted(addr: usize) {
+    minted_handles()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+/// The heap-type blocks allocated by the PyType_Type tp_new slot (pybind's
+/// make_static_property_type route): real CPython PyTypeObject-layout blocks
+/// that carry NO CeObject payload — to_value must restore a setattr-able
+/// class Value for them (PyObject_SetAttrString("__module__") on the
+/// allocated type is the next pybind internals step).
+pub fn heaptype_blocks() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn note_heaptype_block(addr: usize) {
+    heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+pub fn is_heaptype_block(h: CeHandle) -> bool {
+    heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// True iff `h` was minted by this runtime (a genuine CeObject pointer).
+pub fn is_minted(h: CeHandle) -> bool {
+    minted_handles()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
 
 // ---------------------------------------------------------------------------
 // Handle construction
 // ---------------------------------------------------------------------------
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
-    Box::into_raw(Box::new(CeObject {
-        ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
-        ob_type: kind,
-        payload: RefCell::new(Some(payload)),
-    }))
+    // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
+    // at CPython offsets must see 0, not RefCell internals).
+    const TAIL_PAD: usize = 64;
+    let total = std::mem::size_of::<CeObject>() + TAIL_PAD;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
+    if raw.is_null() {
+        let boxed = Box::into_raw(Box::new(CeObject {
+            ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+            ob_type: kind,
+            payload: RefCell::new(Some(payload)),
+        }));
+        note_minted(boxed as usize);
+        return boxed;
+    }
+    unsafe {
+        std::ptr::write(
+            raw,
+            CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: kind,
+                payload: RefCell::new(Some(payload)),
+            },
+        );
+    }
+    note_minted(raw as usize);
+    raw
 }
 
 /// Value -> handle (new reference, refcount 1; immortals returned shared).
@@ -320,6 +406,20 @@ pub fn ce_newref(h: CeHandle) {
     bump_refcnt(h)
 }
 
+/// Plan 10 S2 slice 3 (weakref tier): a CE handle's Opaque payload is a
+/// strong Gc clone of the runtime object it fronts. When that handle was
+/// a TRANSIENT (borrowed) mint — from_value at the ce boundary, its
+/// emulated refcount back at the mint baseline — CPython's borrowed-
+/// handle convention says the object must NOT stay alive just because
+/// the borrow existed. The runtime bridge records such transient
+/// payloads in ap-gc's TRANSIENT_CE_PAYLOADS table so the collector
+/// treats those clones as non-root edges (the capsule destructor seam's
+/// minted handles are exempt: they pin deliberately). Called from
+/// to_value on every handle->Value projection.
+pub fn note_transient_payload(handle_addr: usize, target_addr: usize) {
+    ap_gc::transient_ce_note(handle_addr, target_addr);
+}
+
 /// The deref lives in a private helper: `clippy::not_unsafe_ptr_arg_deref`
 /// (deny-by-default) rejects raw-pointer derefs in `pub` safe fn bodies (issue #27).
 fn bump_refcnt(h: CeHandle) {
@@ -337,7 +437,112 @@ fn bump_refcnt(h: CeHandle) {
 
 /// DECREF: drop the emulation. NEVER frees (tracing GC owns memory).
 pub fn ce_xdecref(h: CeHandle) {
-    drop_refcnt(h)
+    if is_immortal(h) {
+        return;
+    }
+    drop_refcnt(h);
+    if is_leased(h) && refcnt(h) == 0 {
+        ce_dealloc(h);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lease table (DESIGN-PyDealloc.md phase 1): per-handle lifetime record
+// for OPT-IN refcount-tracked handles. Handles minted by `new_handle` /
+// `from_value` are NOT leased (the emulation stays inert for them); a
+// leased handle is one whose C-side ownership contract is real (the
+// capsule band first: the destructor fn pointer already exists there).
+// ---------------------------------------------------------------------------
+
+/// The registered tp_dealloc-equivalent: (payload Value snapshot) -> ()
+/// — dispatched on the interpreter thread through the same call discipline
+/// as the capsule destructor seam.
+pub type CeDtor = fn(usize);
+
+#[derive(Debug, Default)]
+pub struct HandleLife {
+    /// Tombstone: every accessor of a LEASED handle checks this; use of a
+    /// dead handle raises SystemError instead of silently reading None.
+    pub dead: bool,
+    /// C-21 discipline: the destructor chain ran exactly once.
+    pub fired: bool,
+    /// The registered destructor (0 = none). A plain fn pointer over the
+    /// payload's opaque fields, per the capsule-seam model.
+    pub dtor: Option<CeDtor>,
+    /// Opaque fields the destructor chain needs after the payload is
+    /// taken (the capsule's pointer/name/dtor-fn triple lands here).
+    pub dtor_ctx: usize,
+}
+
+fn life_table() -> &'static Mutex<std::collections::HashMap<usize, HandleLife>> {
+    static T: OnceLock<Mutex<std::collections::HashMap<usize, HandleLife>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Mint a LEASED handle: same shape as `new_handle`, but registered in the
+/// HandleLife table so DECREF-to-zero runs `ce_dealloc` (tombstone +
+/// destructor). This is the DESIGN-PyDealloc phase-1 entry point.
+pub fn new_leased_handle(kind: CeKind, payload: CePayload, dtor: Option<CeDtor>) -> CeHandle {
+    let h = new_handle(kind, payload);
+    let mut t = life_table().lock().unwrap_or_else(|p| p.into_inner());
+    t.insert(
+        h as usize,
+        HandleLife {
+            dead: false,
+            fired: false,
+            dtor,
+            dtor_ctx: h as usize,
+        },
+    );
+    h
+}
+
+fn is_immortal(h: CeHandle) -> bool {
+    refcnt(h) == isize::MAX
+}
+
+fn is_leased(h: CeHandle) -> bool {
+    life_table()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// Tombstone/destructor state read (the accessor check).
+pub fn handle_is_dead(h: CeHandle) -> bool {
+    life_table()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .map(|l| l.dead)
+        .unwrap_or(false)
+}
+
+/// The dealloc path (DESIGN-PyDealloc.md §3.2): tombstone FIRST
+/// (re-entrancy: a destructor may touch the handle — accessors then see
+/// dead), take the payload (drops the Gc<T> strong clones — the runtime
+/// edge hand-back), run the registered destructor ONCE. The Box is NEVER
+/// freed (tracing GC owns memory; §0 verdict).
+pub fn ce_dealloc(h: CeHandle) {
+    let life = {
+        let mut t = life_table().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(l) = t.get_mut(&(h as usize)) else {
+            return; // not leased: the emulation never acts (unchanged posture)
+        };
+        if l.fired {
+            return; // C-21: once only
+        }
+        l.dead = true;
+        l.fired = true;
+        (l.dtor, l.dtor_ctx)
+    };
+    // SAFETY: h is a live leased handle (its Box is never freed), so the
+    // payload take is valid; the RefCell borrow is short.
+    let _taken = unsafe { (*h).payload.borrow_mut().take() };
+    let (dtor, dtor_ctx) = life;
+    if let Some(dtor) = dtor {
+        dtor(dtor_ctx);
+    }
 }
 
 /// The deref lives in a private helper (issue #27, same shape as bump_refcnt).
