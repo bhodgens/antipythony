@@ -303,6 +303,26 @@ pub fn set_capture_mirror(slot: std::sync::Arc<std::sync::atomic::AtomicUsize>) 
     CAPTURE_MIRROR.with(|m| *m.borrow_mut() = Some(slot));
 }
 
+/// Audit 2026-11-28 finding 7: the jit_call_body seam's unwind guard. The
+/// capture-point protocol (set / call / clear) is linear; a panic inside the
+/// called JIT body unwinds past the clears and leaves a stale frame pointer
+/// in BOTH the per-thread CAPTURE_POINT and this thread's census mirror —
+/// either one makes the next GC fp-chain walk read a dead frame. Drop clears
+/// both; on the linear path the explicit clears also run (idempotent), so
+/// the guard costs one thread-local write per exit and nothing else.
+struct CaptureAndMirrorGuard;
+
+impl Drop for CaptureAndMirrorGuard {
+    fn drop(&mut self) {
+        ap_gc::clear_capture_point();
+        CAPTURE_MIRROR.with(|m| {
+            if let Some(slot) = m.borrow().as_ref() {
+                slot.store(0, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+}
+
 /// One cached JIT compilation for a function.
 struct JitEntry {
     jit: JitFunc,
@@ -1089,7 +1109,7 @@ fn load_slots_into_ctx(ctx: &mut ExecCtx, frame: &Frame, names: &[String]) {
         }
         let v = match frame.locals.borrow().get(name) {
             Some(Loc::Slot(s)) => s.borrow().clone(),
-            Some(Loc::CellSlot(cell)) => cell.borrow().clone(),
+            Some(Loc::CellSlot(cell)) => cell.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             None => None,
         };
         ctx.slots[i] = v.unwrap_or(Value::None);
@@ -1298,6 +1318,12 @@ pub fn jit_call_body(
     // frame stays live across `je.jit.call` (all exits clear before
     // returning).
     unsafe { ap_gc::set_capture_point(ap_gc::caller_frame_pointer()) };
+    // Audit 2026-11-28 finding 7: a panic inside je.jit.call_status / call_fast
+    // (host-callback unwind) must not leave a stale capture point for the next
+    // GC fp-chain walk. This guard clears BOTH the per-thread CAPTURE_POINT and
+    // the 02.09b census mirror during unwind; the explicit clears after the
+    // match stay for the linear path (both clears are idempotent).
+    let _capture_guard = CaptureAndMirrorGuard;
     // 02.09b P6: mirror the capture into this thread's census slot (the
     // collector reads every mutator's slot; see gcsupport::install_worker_thread).
     CAPTURE_MIRROR.with(|m| {

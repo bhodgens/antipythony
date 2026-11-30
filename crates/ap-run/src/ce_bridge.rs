@@ -398,13 +398,15 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
             // The old code newref'd r and dropped it, always minting.
             let h = r as CeHandle;
             // SAFETY: r is non-null (checked above) and is a live ce handle for
-            // the duration of the marker call; reading ob_type is a plain field
-            // read. [unsafe-ok: G10 reads the returned handle's kind/payload]
-            let kind = unsafe { (*h).ob_type };
-            if kind == ap_ce::state::CeKind::None {
+            // the duration of the marker call; reading ob_type is an atomic
+            // field read. [unsafe-ok: G10 reads the returned handle's kind/payload]
+            let kind = unsafe {
+                ap_ce::state::kind_of_word((*h).ob_type.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            if kind == Some(ap_ce::state::CeKind::None) {
                 return Ok(Value::None);
             }
-            if kind == ap_ce::state::CeKind::Instance {
+            if kind == Some(ap_ce::state::CeKind::Instance) {
                 // SAFETY: same live-handle precondition; the guard is dropped
                 // before any bridge call below. [unsafe-ok: G10 handle payload read]
                 let adopted = unsafe {
@@ -455,6 +457,24 @@ pub fn call_ce_marker(full: &str, args: &[Value]) -> Option<Result<Value, Flow>>
                         }
                     }
                     return Ok(inst);
+                }
+            }
+            // G10 (main/T5 wave-p's independent port): CPython's type_call
+            // uses ANY OTHER tp_new return as the call result (running tp_init
+            // only when the result is an instance of the type). HEAD's arms
+            // above cover Py_None and an adopted Instance; this covers every
+            // other non-class return (a cached/substitute object). The
+            // `return cls` validate-and-hand-back shape falls through to the
+            // runtime allocation below, unchanged.
+            let rv = ap_ce::value_conv::to_value(r as CeHandle);
+            let is_cls_echo = matches!(
+                &rv,
+                Some(Value::Obj(o))
+                    if o.kind == ap_obj::ObjKind::UserClass || o.kind == ap_obj::ObjKind::Type
+            );
+            if !is_cls_echo {
+                if let Some(v) = rv {
+                    return Ok(v);
                 }
             }
             return alloc_ce_instance(spec_index);
@@ -818,9 +838,7 @@ fn ensure_loaded(name: &str) -> bool {
 /// The live Python frame chain as (qualname, filename, lineno, f_lasti)
 /// rows, OUTERMOST FIRST (interp.py_frames order). C ABI: fills the
 /// caller's FrameBuf; each row is written by value into the buffer.
-unsafe extern "C" fn runtime_frame_query(
-    buf: *mut ap_ce::exports_errtb::FrameBuf,
-) -> std::ffi::c_int {
+fn runtime_frame_query(rows_out: &mut Vec<ap_ce::exports_errtb::FrameRow>) -> std::ffi::c_int {
     let interp = crate::interp::current_interp_handle();
     let rows: Vec<ap_ce::exports_errtb::FrameRow> = {
         let st = interp.py_frames.lock().unwrap_or_else(|p| p.into_inner());
@@ -849,24 +867,13 @@ unsafe extern "C" fn runtime_frame_query(
             })
             .collect()
     };
-    let out = &mut *buf;
-    let n = rows.len().min(out.cap);
-    for (i, r) in rows.into_iter().take(n).enumerate() {
-        // G8 (bughunt 2026-11-28): the caller's buffer is Vec::with_capacity(N)
-        // spare capacity — UNINITIALISED (String, String, i64, i64) slots. The
-        // old `*out.rows.add(i) = r` was an ASSIGNMENT, so each store dropped
-        // the garbage slot it overwrote and called free() on an unallocated
-        // pointer ("malloc: pointer being freed was not allocated", rc 134).
-        // ptr::write moves the row in without dropping what was there; the
-        // caller then publishes the rows with set_len.
-        //
-        // SAFETY: columns [0, n) of out.rows are in-bounds spare capacity per
-        // the FrameBuf contract (cap elements, len 0) and were never
-        // initialised, so overwriting them without a drop is the correct move.
-        // [unsafe-ok: writing into the caller's uninitialised Vec spare capacity]
-        unsafe { std::ptr::write(out.rows.add(i), r) };
-    }
-    out.len = n;
+    // G8 (bughunt fixwave): fill via the spare-capacity append — never a
+    // raw-pointer store into uninitialized FrameRow slots (FrameRow carries
+    // String drop glue; the old `*out.rows.add(i) = r` assignment dropped the
+    // garbage slot and freed an unallocated pointer, rc 134). HEAD's fix used
+    // ptr::write; main's ap-ce helper is the same mechanism with the unsafe
+    // pushed into the owner crate, so the helper is kept (no unsafe here).
+    ap_ce::exports_errtb::fill_frame_buf(rows_out, rows);
     0
 }
 
@@ -1427,7 +1434,9 @@ unsafe extern "C" fn runtime_frame_eval_dispatch(
                 for (k, loc) in f.locals.borrow().iter() {
                     let v = match loc {
                         crate::frame::Loc::Slot(c) => c.borrow().clone(),
-                        crate::frame::Loc::CellSlot(c) => c.borrow().clone(),
+                        crate::frame::Loc::CellSlot(c) => {
+                            c.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     if let Some(v) = v {
                         let _ = snap.set(Value::Str(PyString::new(k.as_str())), v);

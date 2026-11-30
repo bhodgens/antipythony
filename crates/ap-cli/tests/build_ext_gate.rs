@@ -220,6 +220,42 @@ fn build_ext_geom_example_byte_exact_vs_cpython() {
 }
 
 #[test]
+// G1 (bughunt fixwave) pin: PyObject_VectorcallMethod must resolve the
+// method surface the interpreter sees — 0-arg (upper/lower), n-ary
+// (find with an argument), and a genuine miss keeping the CPython
+// AttributeError dialect. Byte-exact vs CPython 3.14 via the
+// dual-compile differential.
+fn build_ext_vectorcall_method_byte_exact_vs_cpython() {
+    let dir = scratch_dir("vcm");
+    let (ap_so, cpy_so, py) = build_both(&dir, "vectorcall_method.c");
+    assert_differential(&py, &dir, "vectorcall_method_probe.py", &ap_so, &cpy_so);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// G3 (bughunt fixwave) pin: an instance converted twice through two separate
+// C-API calls must yield the same value both times (the take-once bridge made
+// the second conversion NULL: SystemError "PyObject_GetAttr: NULL object").
+// Byte-exact vs CPython 3.14 via the dual-compile differential.
+#[test]
+fn build_ext_two_conversions_byte_exact_vs_cpython() {
+    let dir = scratch_dir("g3conv");
+    let (ap_so, cpy_so, py) = build_both(&dir, "g3conv.c");
+    assert_differential(&py, &dir, "g3conv_probe.py", &ap_so, &cpy_so);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// G10 (bughunt fixwave) pin: a tp_new that returns a substitute object
+// (Py_None / the ctor argument) must become the call result — CPython's
+// type_call honors the return. Byte-exact vs CPython 3.14.
+#[test]
+fn build_ext_tp_new_return_honored_byte_exact_vs_cpython() {
+    let dir = scratch_dir("g10new");
+    let (ap_so, cpy_so, py) = build_both(&dir, "g10new.c");
+    assert_differential(&py, &dir, "g10new_probe.py", &ap_so, &cpy_so);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn build_ext_spike_still_byte_exact_after_1003_shim_fixes() {
     let dir = scratch_dir("spike");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))

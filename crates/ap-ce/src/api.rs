@@ -136,13 +136,10 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
         ap_obj::value::Value::Str(ap_obj::value::PyString::new("__doc__")),
         ap_obj::value::Value::None,
     );
-    let h = new_handle(
-        CeKind::Module,
-        CePayload::Module {
-            name: name.clone(),
-            ns,
-        },
-    );
+    // T5 pyfunc round-2b: the C-face module token IS a PyModuleObject
+    // block (pybind's module_ ctor PyModule_Check walks ob_type as a
+    // pointer); the CeObject payload rides after the head.
+    let h = crate::exports_pyfunc::mint_layout_module(&name, ns);
     module_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -211,26 +208,43 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
 pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: PyCFunctionRaw) {
     // Find the module name from the handle.
     let mod_name = {
-        let o = &*module;
-        match o.payload.borrow().as_ref() {
-            Some(CePayload::Module {
-                name: mod_name_payload,
-                ns,
-            }) => {
-                let n = mod_name_payload.clone();
-                // Install the dotted marker callable in the ns under the
-                // METHOD name (the fn's `name` param — the payload's
-                // `name` field is the module name; the earlier shadowing
-                // bug installed every fn under the module name).
-                let _ = ns.set(
-                    ap_obj::value::Value::Str(ap_obj::value::PyString::new(name.to_string())),
-                    crate::state::marker_for(&n, name),
-                );
-                n
+        // T5 pyfunc round-2b: layout-backed module blocks ride the face.
+        if crate::exports_pyfunc::is_pymodule_block(module) {
+            match crate::exports_pyfunc::module_block_ns_arc(module) {
+                Some((n, ns)) => {
+                    let _ = ns.set(
+                        ap_obj::value::Value::Str(ap_obj::value::PyString::new(name.to_string())),
+                        crate::state::marker_for(&n, name),
+                    );
+                    n
+                }
+                None => {
+                    err_set("SystemError", "PyModule_AddFunctions: not a module");
+                    return;
+                }
             }
-            _ => {
-                err_set("SystemError", "PyModule_AddFunctions: not a module");
-                return;
+        } else {
+            let o = &*module;
+            match o.payload.borrow().as_ref() {
+                Some(CePayload::Module {
+                    name: mod_name_payload,
+                    ns,
+                }) => {
+                    let n = mod_name_payload.clone();
+                    // Install the dotted marker callable in the ns under the
+                    // METHOD name (the fn's `name` param — the payload's
+                    // `name` field is the module name; the earlier shadowing
+                    // bug installed every fn under the module name).
+                    let _ = ns.set(
+                        ap_obj::value::Value::Str(ap_obj::value::PyString::new(name.to_string())),
+                        crate::state::marker_for(&n, name),
+                    );
+                    n
+                }
+                _ => {
+                    err_set("SystemError", "PyModule_AddFunctions: not a module");
+                    return;
+                }
             }
         }
     };
@@ -257,6 +271,13 @@ pub fn find_method(module: &str, name: &str) -> Option<(i32, PyCFunctionRaw)> {
 pub fn module_ns(name: &str) -> Option<ap_obj::dict::PyDict> {
     let tab = module_registry().lock().unwrap_or_else(|p| p.into_inner());
     let rec = tab.iter().find(|m| m.name == name)?;
+    // T5 pyfunc round-2b: module_create now mints LAYOUT-BACKED module
+    // blocks (the CeObject rides after the PyModuleObject head) — read
+    // the ns through the block face; plain tokens keep the CeObject deref.
+    if crate::exports_pyfunc::is_pymodule_block(rec.handle as CeHandle) {
+        return crate::exports_pyfunc::module_block_ns(rec.handle as CeHandle)
+            .map(|(_, ns)| (*ns).clone());
+    }
     // SAFETY: rec.handle was minted by module_create (a Box::into_raw'd
     // CeObject that the ce layer never frees), so the deref is valid; the
     // payload borrow is short with no re-entrant borrow on this path.
@@ -387,6 +408,16 @@ pub fn module_install_class(mod_name: &str, bare: &str, class_value: &ap_obj::va
         None => return,
     };
     let h = rec.handle as CeHandle;
+    // T5 pyfunc round-2b: layout-backed module blocks ride the face.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        if let Some((_, ns)) = crate::exports_pyfunc::module_block_ns_arc(h) {
+            let _ = ns.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(bare.to_string())),
+                class_value.clone(),
+            );
+        }
+        return;
+    }
     // SAFETY: rec.handle was minted by module_create (Box::into_raw'd and
     // never freed), so the deref is valid; borrow_mut has no concurrent or
     // re-entrant borrow on this path (worker-serialization protocol).

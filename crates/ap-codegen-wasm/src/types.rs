@@ -1107,6 +1107,12 @@ pub const FT_BN_MUL10: u32 = 120;
 pub const FT_BN_CMP: u32 = 121;
 pub const FT_BN_SUB: u32 = 122;
 pub const FT_BN_COPY: u32 = 123;
+/// bh-wasm D10 (2026-11-29): (o int-obj, i64 positive-modulus) -> i64 —
+/// big-operand % fold (FN_BIG_MOD_SMI). APPENDED after the HEAD tail block
+/// (after FT_BN_COPY=123); ids never move. (Main's D9-residual host import
+/// FT_FLOAT_REPR=117 is NOT carried: HEAD's wasm FN_FLOAT_REPR driver lands
+/// the same semantics, so the import and its type are unnecessary.)
+pub const FT_O_L_O: u32 = 124;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1255,6 +1261,8 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     types.ty().function([i32v(), i32v()], []);
     // 123 FT_BN_COPY (leaf i43): (dst i32, src i32) -> ()
     types.ty().function([i32v(), i32v()], []);
+    // 124 FT_O_L_O (bh-wasm D10): (o int-obj, i64 modulus) -> i64
+    types.ty().function([o(), i64v()], [i64v()]);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).

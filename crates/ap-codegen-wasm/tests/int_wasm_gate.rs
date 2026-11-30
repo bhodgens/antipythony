@@ -7,10 +7,13 @@
 //! (tests/README.md). This gate is the integer-overflow slice: the corpus
 //! only grows — a mismatch is a REAL regression, never a pin edit.
 //!
-//! Honest scope (NEXT-WASM-BIGINT.md): INT02/INT05/INT06 (magnitudes
-//! needing >= 3 limbs: 2**64, 4*2**62, 23-digit literals) are NOT landed
-//! — the in-wasm decimal print truncates at 2 limbs in the ap-host
-//! engine. They join this family when the limb-wise walker lands.
+//! Honest scope (NEXT-WASM-BIGINT.md): the >= 3-limb MAGNITUDES are now
+//! landed (bh-wasm2, issue #31 tail): FN_BIG_DECSTR renders every limb
+//! CPython-exactly, so INT02 (2**64), INT05 (4*2**62), INT06 (23-digit
+//! literal), INT09 (-(2**70)), INT10 (2**64 % 1000), INT11 (2**100) and
+//! INT12 (mixed 3-limb arithmetic) pin the full-limb print path.
+//! Still fail-closed (unsupported): // DIV/FLOORDIV and bitwise/shift with
+//! a >i64 operand (loud aprt abort, no corpus case).
 
 use std::path::Path;
 
@@ -18,10 +21,17 @@ use std::path::Path;
 /// appear here; an empty reason means the case is expected to pass.
 const CASES: &[(&str, &str)] = &[
     ("INT01", ""),
+    ("INT02", ""),
     ("INT03", ""),
     ("INT04", ""),
+    ("INT05", ""),
+    ("INT06", ""),
     ("INT07", ""),
     ("INT08", ""),
+    ("INT09", ""),
+    ("INT10", ""),
+    ("INT11", ""),
+    ("INT12", ""),
 ];
 
 fn repo_root() -> std::path::PathBuf {

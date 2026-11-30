@@ -246,3 +246,83 @@ print("c5 ok")
 "#,
     );
 }
+
+// ===========================================================================
+// C1 REDO (bughunt 2026-11-28): the 2026-11-27 repair only covered the
+// WITH-collect path. The refcount-death path (del with NO gc.collect) never
+// flipped weakrefs dead: a NEW weakref created next round answered is-not-
+// None for a PREVIOUSLY-died target because the new T reuses the freed
+// payload address and liveness compared addresses alone. Two fixes pinned
+// here (probe = /tmp/bh11/C1c.py shape):
+// (1) registry-count-vs-external-refs liveness (weakref_alive): sc == 1
+//     means only the registry/ledger clone holds the object — refcount-dead
+//     NOW, flips dead without any collect;
+// (2) per-entry dead flag via the token's registration seq: once the sweep
+//     flipped (or pruned) the entry, a later address REUSE must not revive
+//     the old ref — the seq key is stable, the address is not.
+// ===========================================================================
+
+#[test]
+fn c1_weakref_dead_without_collect_addr_reuse() {
+    common::interpreter_gate();
+    check(
+        "c1-dead-no-collect-addr-reuse",
+        r#"
+import weakref
+class T: pass
+false_hits = 0
+w_old = None
+for i in range(50):
+    t = T()
+    if w_old is not None and w_old() is not None:
+        false_hits += 1
+    w_old = weakref.ref(t)
+    del t
+    # NO gc.collect: refcount-death path only (the audit's exact shape)
+    if i % 10 == 0:
+        gc.collect()
+print("false-alives:", false_hits)
+assert false_hits == 0
+"#,
+    );
+}
+
+#[test]
+fn c1_weakref_standard_semantics_hold() {
+    common::interpreter_gate();
+    check(
+        "c1-standard-semantics",
+        r#"
+import weakref, gc
+class T: pass
+results = []
+t = T()
+w = weakref.ref(t)
+results.append(w() is t)
+del t
+gc.collect()
+results.append(w() is None)
+class C: pass
+c = C()
+c.self = c
+wc = weakref.ref(c)
+del c
+results.append(wc() is not None)
+gc.collect()
+results.append(wc() is None)
+w2 = weakref.ref(T(), lambda r: fired.append(1))
+del t2_src[0]
+t3 = T()
+p = weakref.proxy(t3)
+del t3
+gc.collect()
+try:
+    p.x
+    results.append(False)
+except ReferenceError:
+    results.append(True)
+assert all(results), results
+print("semantics ok")
+"#,
+    );
+}

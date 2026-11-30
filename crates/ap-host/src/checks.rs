@@ -30,7 +30,13 @@ pub(crate) const VERSION_SECTION: &str = "aprt-version";
 /// format/repr helpers are deliberately NOT host imports (they are in-module
 /// prelude code — design §4 decision, recorded deviation from the
 /// orchestrator text). Everything the module may import from "aprt" is here.
-const KNOWN_APRT_IMPORTS: &[&str] = &["abort_msg", "now_ns", "wall_ns"];
+///
+/// bh-wasm2 amendment (2026-11-29, D9 residual): `float_repr` IS a host
+/// import — the runtime f64 shortest-roundtrip repr cannot be reproduced in
+/// wasm bytecode without a Ryu/Grisu port, so the module calls back into the
+/// host, which reuses ap-codegen-wasm's float_repr (the same algorithm the
+/// constant path uses). This is the one sanctioned repr host-call.
+const KNOWN_APRT_IMPORTS: &[&str] = &["abort_msg", "now_ns", "wall_ns", "float_repr"];
 
 /// The only non-aprt import namespace modules may carry. WASI p1 surface:
 /// stdio (fd_write/fd_read), proc_exit, args/env getters, and the WASI

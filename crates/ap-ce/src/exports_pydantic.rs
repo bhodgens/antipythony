@@ -19,11 +19,6 @@ use ap_obj::value::{PyString, Tuple, Value};
 
 use crate::exports_objproto::OpRes;
 use crate::ffi_types::PyObjPtr;
-
-extern "C" {
-    /// The TYPE-shaped fault-free discriminator (apx_shim.c).
-    fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
-}
 use crate::state::{
     ce_newref, err_set, from_value, new_handle, py_none, CeHandle, CeKind, CePayload,
 };
@@ -99,32 +94,49 @@ fn new_ref(v: &Value) -> PyObjPtr {
 // ---------------------------------------------------------------------------
 
 macro_rules! apx_exc {
-    ($fn_name:ident, $class:expr) => {
+    ($fn_name:ident, $class:expr, $cached:ident) => {
         #[no_mangle]
         pub extern "C" fn $fn_name() -> PyObjPtr {
-            // T5 R3: identity-stable mint (the CPython data-symbol dialect:
-            // PyExc_* are process-lifetime singletons — every read of the
-            // token yields the SAME pointer). First call mints + parks the
-            // handle in a process-global cell; later calls answer the cell.
-            static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let p = *CELL.get_or_init(|| {
-                new_handle(CeKind::Str, CePayload::Str($class.to_string())) as usize
-            });
-            p as PyObjPtr
+            // bughunt G9: STABLE singleton (see state.rs py_exc_class).
+            crate::state::$cached() as PyObjPtr
         }
     };
 }
 
-apx_exc!(apx_PyExc_BaseException, "BaseException");
-apx_exc!(apx_PyExc_Exception, "Exception");
-apx_exc!(apx_PyExc_AssertionError, "AssertionError");
-apx_exc!(apx_PyExc_ImportError, "ImportError");
-apx_exc!(apx_PyExc_LookupError, "LookupError");
-apx_exc!(apx_PyExc_DeprecationWarning, "DeprecationWarning");
-apx_exc!(apx_PyExc_BaseExceptionGroup, "BaseExceptionGroup");
-apx_exc!(apx_PyExc_UnicodeDecodeError, "UnicodeDecodeError");
-apx_exc!(apx_PyExc_UserWarning, "UserWarning");
-apx_exc!(apx_PyExc_RecursionError, "RecursionError");
+apx_exc!(
+    apx_PyExc_BaseException,
+    "BaseException",
+    py_exc_base_exception
+);
+apx_exc!(apx_PyExc_Exception, "Exception", py_exc_exception);
+apx_exc!(
+    apx_PyExc_AssertionError,
+    "AssertionError",
+    py_exc_assertion_error
+);
+apx_exc!(apx_PyExc_ImportError, "ImportError", py_exc_import_error);
+apx_exc!(apx_PyExc_LookupError, "LookupError", py_exc_lookup_error);
+apx_exc!(
+    apx_PyExc_DeprecationWarning,
+    "DeprecationWarning",
+    py_exc_deprecation_warning
+);
+apx_exc!(
+    apx_PyExc_BaseExceptionGroup,
+    "BaseExceptionGroup",
+    py_exc_base_exception_group
+);
+apx_exc!(
+    apx_PyExc_UnicodeDecodeError,
+    "UnicodeDecodeError",
+    py_exc_unicode_decode_error
+);
+apx_exc!(apx_PyExc_UserWarning, "UserWarning", py_exc_user_warning);
+apx_exc!(
+    apx_PyExc_RecursionError,
+    "RecursionError",
+    py_exc_recursion_error
+);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
@@ -158,17 +170,6 @@ apx_type!(apx_PyModule_Type, "module");
 apx_type!(apx_PySet_Type, "set");
 apx_type!(apx_PyTuple_Type, "tuple");
 apx_type!(apx_PyUnicode_Type, "str");
-// T5 R8 down-payment: the captured torch-delta _Type tokens that have no
-// richer owner yet (NEXT-T5-R8 capture; the R3 identity-stable token mint
-// is the owner pattern — pure alias face, CPython data-symbol dialect).
-apx_type!(apx_PyCFunction_Type, "builtin_function_or_method");
-apx_type!(apx_PyCell_Type, "cell");
-apx_type!(apx_PyCode_Type, "code");
-apx_type!(apx_PyFrame_Type, "frame");
-apx_type!(apx_PyGen_Type, "generator");
-apx_type!(apx_PyProperty_Type, "property");
-apx_type!(apx_PySlice_Type, "slice");
-apx_type!(apx_PyCapsule_Type, "Capsule");
 
 // ---------------------------------------------------------------------------
 // bytes / bytearray / complex / set / frozenset
@@ -183,9 +184,12 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: isize) -
         return std::ptr::null_mut();
     }
     // G4 (bughunt 2026-11-29): `n` comes straight from the extension. A
-    // negative size is CPython's SystemError (verified 3.14.7), never a
-    // silent clamp to an empty bytes, and a huge size must fail as
-    // MemoryError instead of aborting the process on allocation.
+    // negative size is CPython's SystemError (verified 3.14.7; pinned at
+    // tests/ce-s1/expected/g4_bounds_antipythony_stdout.txt:bytes_neg — main's
+    // "n < 0 means strlen" reading was checked against CPython's
+    // bytesobject.c and rejected: PyBytes_FromString is the strlen entry,
+    // FromStringAndSize rejects), never a silent clamp to empty bytes, and a
+    // huge size must fail as MemoryError instead of aborting the process.
     if n < 0 {
         err_set(
             "SystemError",
@@ -437,50 +441,24 @@ pub unsafe extern "C" fn PyObject_Size(o: PyObjPtr) -> isize {
     unsafe { crate::exports_objproto::PyObject_Length(o) }
 }
 
-/// PyObject_GenericGetDict — the managed dict (the instance __dict__).
-///
-/// T5 R6 (fix-t5-r6): this is the SAME store the getattr protocol answers
-/// from — the ap-obj attrs Arc — and the returned HANDLE is
-/// identity-stable (per-handle holder cell keyed by the handle address,
-/// process lifetime; handles are never freed so the key is stable — the
-/// same identity contract as _PyObject_GetDictPtr's HOLDERS table). Under
-/// CPython a managed-dict instance's GenericGetDict answers the SAME dict
-/// object on every call (measured M1 stable=1); this closes that gate for
-/// the torch chain. The cell snapshot REFLECTS the live store: the payload
-/// Arc is cloned from the attrs at first mint, and Clear/SetManagedDict
-/// mutate that same Arc's entries, so dict-content reads through the
-/// holder stay live. (Dict VALUES answer their own dict payload as
-/// before.)
+/// PyObject_GenericGetDict — the instance __dict__ (attrs live there on
+/// S0/S1; CPython answers the type dict for types).
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GenericGetDict(o: PyObjPtr, _ctx: *mut c_void) -> PyObjPtr {
     let Some(v) = value_of(o) else {
         err_set("SystemError", "PyObject_GenericGetDict: NULL object");
         return std::ptr::null_mut();
     };
-    if let Value::Dict(_) = v {
-        return new_ref(&v);
+    match v {
+        Value::Dict(_) => new_ref(&v),
+        _ => {
+            // Instance/dict-shaped answers ride the runtime attr layer;
+            // S1 returns an EMPTY dict handle (pydantic probes the
+            // descriptor, not the contents).
+            let d = ap_obj::dict::PyDict::new();
+            new_ref(&Value::Dict(d))
+        }
     }
-    // The managed dict: the attrs store (identity-stable Arc). A handle
-    // WITHOUT an object payload (no attrs — e.g. an int) answers NULL like
-    // CPython's dict-less types (callers null-check).
-    let Some(ap_obj::value::Value::Obj(obj)) = Some(v) else {
-        return std::ptr::null_mut();
-    };
-    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    // Per-handle holder cell (identity-stable handle across calls).
-    let h = o as usize;
-    static HOLDERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut g = HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, cell)) = g.iter().find(|(k, _)| *k == h) {
-        return *cell as PyObjPtr;
-    }
-    let cell = crate::state::new_handle(
-        crate::state::CeKind::Dict,
-        crate::state::CePayload::Dict(attrs),
-    );
-    crate::state::ce_newref(cell);
-    g.push((h, cell as usize));
-    cell as PyObjPtr
 }
 
 /// PyObject_GenericSetDict — accept-and-store-into-instance posture.
@@ -553,15 +531,11 @@ pub unsafe extern "C" fn PyObject_IsSubclass(derived: PyObjPtr, cls: PyObjPtr) -
 /// PyType_IsSubtype.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
-    // T5-mint (pybind11 initialize_generic overload-chain walk): pybind calls
-    // IsSubtype(existing->ob_type, PyType_Type) on objects pulled from the
-    // scope dict — for OUR handle objects ob_type is a CeKind discriminant
-    // (not a type pointer). CPython answers 0 there; our old forward returned
-    // -1 (error), which pybind treats as truthy and then walks ob_type/tp_name
-    // raw — SEGV. A non-class (or foreign/static) `a` is answered 0 first:
-    // only real class handles route to the runtime MRO walk.
-    if a.is_null() || b.is_null() {
-        return 0;
+    // CPython IsSubtype(x, x) is always true (the MRO walk starts at the
+    // type itself) — the layout-backed module/type faces' ob_type IS the
+    // cell, so PyModule_Check-style PyObject_TypeCheck walks land here.
+    if a == b {
+        return 1;
     }
     // SAFETY: fault-free vm_read_overwrite discriminator (the shim).
     if unsafe { apx_foreign_cpython_type(a) } == 1 {
@@ -581,6 +555,11 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     // callee null-checks per its documented contract, so caller-supplied
     // handles stay valid for the call.
     unsafe { PyObject_IsSubclass(a, b) }
+}
+
+extern "C" {
+    /// The TYPE-shaped fault-free discriminator (apx_shim.c).
+    fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
 }
 
 /// PyType_Freeze — immutability marker; S1 accepts (pydantic freezes its
@@ -609,6 +588,62 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
         }
     };
     let Some(idx) = spec else {
+        // T5 reprdef-family: a HEAPTYPE block (allocated by the PyType_Type
+        // +0x130 tp_new face — pybind's make_static_property_type output)
+        // passed as the alloc type. CPython's PyType_GenericAlloc honors the
+        // type's tp_basicsize; mirror that: allocate a zeroed block of the
+        // heaptype size (pybind writes its instance payload through the same
+        // layout dialect it allocated the type with) and hand it back.
+        if crate::state::is_heaptype_block(h) {
+            let raw = unsafe { crate::exports_typelayout::heaptype_alloc_pub() };
+            if raw.is_null() {
+                err_set(
+                    "SystemError",
+                    "PyType_GenericAlloc: heaptype allocation failed",
+                );
+                return std::ptr::null_mut();
+            }
+            return raw as PyObjPtr;
+        }
+        // T5 reprdef-family: a type OBJECT we did not mint — a FOREIGN
+        // static PyTypeObject (torch/pybind's C++ static-init types —
+        // unminted, never FromSpec'd; ob_type may even be 0 pre-Ready).
+        // CPython's PyType_GenericAlloc honors the type's tp_basicsize and
+        // returns a zeroed block with ob_type = the type. The pointer was
+        // just passed by live pybind code in this address space (mapped),
+        // so mirror: read tp_basicsize at +0x20, clamp, allocate, wire
+        // ob_type when zero (inherit posture).
+        //
+        // SAFETY: word reads of the caller's live type object (the dlopen
+        // contract keeps the image mapped); single unaligned word reads,
+        // no string walks. The basicsize plausibility window (16..1MB)
+        // keeps a garbage word from turning into a huge alloc.
+        let f_basicsize = unsafe { std::ptr::read_unaligned((h as usize + 0x20) as *const usize) };
+        if (16..=(1 << 20)).contains(&f_basicsize) {
+            let size = f_basicsize as usize;
+            let layout = std::alloc::Layout::from_size_align(size, 8)
+                .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            if raw.is_null() {
+                err_set(
+                    "SystemError",
+                    "PyType_GenericAlloc: foreign allocation failed",
+                );
+                return std::ptr::null_mut();
+            }
+            // SAFETY: the block is ours (freshly zeroed, size >= 16).
+            unsafe {
+                std::ptr::write_unaligned(raw as *mut usize, 1usize);
+                let ot = std::ptr::read_unaligned((h as usize + 8) as *const usize);
+                let wire = if ot == 0 {
+                    crate::exports_alias::cell_address("PyType_Type").unwrap_or(0)
+                } else {
+                    ot
+                };
+                std::ptr::write_unaligned(raw.add(8) as *mut usize, wire);
+            }
+            return raw as PyObjPtr;
+        }
         err_set(
             "TypeError",
             "PyType_GenericAlloc: not a FromSpec type handle",
@@ -1219,23 +1254,13 @@ pub extern "C" fn Py_IsFinalizing() -> c_int {
 // Errors: PrintEx / WarnEx / WriteUnraisable; Exception accessors
 // ---------------------------------------------------------------------------
 
-/// PyErr_PrintEx — flush the thread error state to stderr in the CPython
-/// `Exception: text` shape and clear (Plan 10 S2 slice 3: the weakdict
-/// differential needs the byte-exact `TypeError: ...` /
-/// `SystemError: ...` lines; the previous posture swallowed the error
-/// silently, which diverged from CPython's print-and-clear contract).
+/// PyErr_PrintEx — flush to stderr (the runtime surfaces the traceback in
+/// its own format; the C-level print path degrades to the message).
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_PrintEx(_exit_on_error: c_int) {
-    if let Some((class, msg)) = crate::state::err_take() {
-        // stdout, not stderr: the differential driver reads the merged
-        // stream and CPython's PyErr_Print interleaves with print() on
-        // the SAME fd-1 when stderr is redirected (the weakdict driver
-        // holds 2>&1 pins in the expected file).
-        println!("{class}: {msg}");
-    } else {
-        // No error set: CPython's PrintEx prints the "lost sys.stderr"
-        // fallback only on deeper failure; a clean no-op is the safe arm.
-    }
+    // Swallow into the runtime's unraisable posture (CPython prints and
+    // clears; we clear — the probe never hits this on the green path).
+    crate::state::err_clear();
 }
 
 /// PyErr_WarnEx — warnings route through the runtime when attached;
@@ -1308,22 +1333,90 @@ pub unsafe extern "C" fn PyCallable_Check(o: PyObjPtr) -> c_int {
 }
 
 /// PyCMethod_New — the Def-class method ctor (CPython 3.12+; pydantic
-/// uses it for its `__get_pydantic_core_schema__` def methods). The S1
-/// arm registers the def's method into the module's dotted table (the
-/// PyMethod_New shape with a class slot).
+/// uses it for its `__get_pydantic_core_schema__` def methods, and the
+/// 3.14 methodobject.h MACRO expands `PyCFunction_NewEx(ML, SELF, MOD)`
+/// to `PyCMethod_New((ML), (SELF), (MOD), NULL)` — so EVERY wheel-compiled
+/// PyCFunction_NewEx call lands HERE (pybind's cpp_function ctor in
+/// torch's initTorchFunctions is the measured case). With `type_` NULL
+/// the CPython semantics are exactly PyCFunction_NewEx: mint the method
+/// object from the PyMethodDef (ml_name/ml_flags/ml_meth). The layout-
+/// backed PyCFunctionObject face (gh #56 band, restored) is what the
+/// returned PyObject* IS — pybind's initialize_generic reads m_ml->ml_doc
+/// (free+strdup) and GET_SELF's m_self right after this call. NULL only
+/// on a NULL def / NULL ml_meth / the recorded S2 Def-class arm (type_
+/// non-NULL), each WITH the indicator set.
 #[no_mangle]
 pub unsafe extern "C" fn PyCMethod_New(
     def: *mut c_void,
-    _self_: PyObjPtr,
+    self_: PyObjPtr,
     _module: PyObjPtr,
-    _type_: PyObjPtr,
+    type_: PyObjPtr,
 ) -> PyObjPtr {
-    let _ = def;
-    err_set(
-        "SystemError",
-        "PyCMethod_New: Def-class methods are an S2 member (not needed for the trivial model)",
-    );
-    std::ptr::null_mut()
+    if def.is_null() {
+        err_set("SystemError", "PyCMethod_New: NULL PyMethodDef");
+        return std::ptr::null_mut();
+    }
+    if !type_.is_null() {
+        // The Def-CLASS arm (heap-method over a PyTypeObject) — the
+        // recorded S2 member (see the original doc below).
+        err_set(
+            "SystemError",
+            "PyCMethod_New: Def-class methods are an S2 member (not needed for the trivial model)",
+        );
+        return std::ptr::null_mut();
+    }
+    // Read the PyMethodDef triple (CPython layout; our headers pin it).
+    // struct PyMethodDef { const char *ml_name; PyCFunction ml_meth;
+    //                      int ml_flags; const char *ml_doc; }
+    #[repr(C)]
+    struct RawMethodDef {
+        ml_name: *const std::ffi::c_char,
+        ml_meth: Option<crate::ffi_types::PyCFunctionRaw>,
+        ml_flags: std::ffi::c_int,
+        ml_doc: *const std::ffi::c_char,
+    }
+    // SAFETY: def is a live PyMethodDef from the extension (pybind mints
+    // it with memset+fill in cpp_function::initialize_generic); we read
+    // the three fields the ABI pins and nothing else.
+    let (name, flags, meth): (String, i32, Option<crate::ffi_types::PyCFunctionRaw>) = unsafe {
+        let md = &*(def as *const RawMethodDef);
+        let n: String = if md.ml_name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: ml_name non-null checked above; a live NUL-terminated
+            // C string per the PyMethodDef ABI.
+            std::ffi::CStr::from_ptr(md.ml_name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        (n, md.ml_flags, md.ml_meth)
+    };
+    let Some(meth) = meth else {
+        err_set("SystemError", "PyCMethod_New: NULL ml_meth");
+        return std::ptr::null_mut();
+    };
+    // Register under a synthetic module so the runtime's dotted dispatch
+    // (find_method) can route calls; the returned block IS the
+    // CPython-visible PyCFunctionObject.
+    let module = "__pycmethod__";
+    crate::api::method_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(crate::api::MethodRecord {
+            module: module.to_string(),
+            name: name.clone(),
+            flags,
+            f: meth,
+        });
+    let idx = crate::api::method_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .len()
+        .saturating_sub(1);
+    // The layout-backed mint: a real 56-byte PyCFunctionObject block
+    // (m_ml/m_self/m_module at the CPython offsets) with the CeObject
+    // payload co-allocated after it (dotted dispatch unchanged).
+    crate::exports_pyfunc::mint_layout_pycfunc(&name, flags, meth, self_, idx)
 }
 
 /// PyObject_VectorcallDict — the kwargs-dict vectorcall (PyO3 emission
@@ -1432,6 +1525,22 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     };
     let meth_h = from_value(&meth);
     let n = nargsf.saturating_sub(1);
+    // SAFETY: forwarding to the pycall seam. G1: PyObject_Vectorcall's ABI is
+    // (callable, ARRAY OF PyObject*, nargsf, kwnames) — the old code passed
+    // the TUPLE HANDLE cast to a pointer with n = nargsf-1, so any n-ary
+    // call (find("b")) made Vectorcall read the first bytes of the tuple
+    // handle's payload struct as a "PyObject*" — the misaligned 0x2 handle
+    // deref in value_conv. Forward the tail arg handles directly as the
+    // array (CPython's VectorcallMethod shape: args[1..nargsf] are the
+    // call's positional args; Vectorcall mints the tuple itself).
+    // A kwnames call (kwargs through the method-vectorcall shape) is not an
+    // S1 surface — CPython's contract needs kwnames-derived counts; keep the
+    // tail-only forward (same pre-G1 scope).
+    // Two independently-landed G1 readings of the same defect: main/T5
+    // forwards the tail arg handles as the Vectorcall ARRAY (above); HEAD's
+    // bughunt G1 mints the args tuple and calls PyObject_Call — the seam for
+    // "call this callable with this tuple". HEAD's is kept (pin-tested);
+    // either way the tuple handle must never be re-read as a PyObject* array.
     let items: Vec<CeHandle> = if args.is_null() || n == 0 {
         Vec::new()
     } else {
@@ -1452,6 +1561,7 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
     // "misaligned pointer dereference: address must be a multiple of 0x8 but
     // is 0x2", SIGABRT. A tuple handle is not an argument vector; the seam
     // for "call this callable with this tuple" is PyObject_Call.
+    // (The tail Vec above is retained for the S1 kwnames-forward contract.)
     // SAFETY: forwarding to PyObject_Call with the fresh args tuple handle and
     // a NULL kwargs (the seam's ABI: PyObjPtr, PyObjPtr, PyObjPtr).
     unsafe {

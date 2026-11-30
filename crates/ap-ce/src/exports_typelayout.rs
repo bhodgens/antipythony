@@ -120,6 +120,11 @@ pub struct SuiteBlock {
     pub mapping: [AtomicU64; 3],
     pub async_: [AtomicU64; 4],
     pub buffer: [AtomicU64; 2],
+    /// T5-CPPFN round-3: the FULL 3.14 PyNumberMethods (36 slots, 288
+    /// bytes) zeroed — tp_as_number points here (nb_bool@+72 stays NULL =
+    /// "not implemented", the ABI-valid posture; pybind's bool caster
+    /// takes its clean cast-failure path instead of derefing NULL).
+    pub number_full: [AtomicU64; 36],
 }
 
 impl SuiteBlock {
@@ -130,6 +135,7 @@ impl SuiteBlock {
             mapping: [const { AtomicU64::new(0) }; 3],
             async_: [const { AtomicU64::new(0) }; 4],
             buffer: [const { AtomicU64::new(0) }; 2],
+            number_full: [const { AtomicU64::new(0) }; 36],
         }
     }
 }
@@ -277,15 +283,145 @@ pub unsafe fn populate(
         0
     });
     words[w(OFF_TP_VECTORCALL_OFFSET)] = AtomicU64::new((-1isize) as u64);
-    words[w(OFF_TP_FLAGS)] = AtomicU64::new(PY_TPFLAGS_DEFAULT);
+    // T5 pyfunc round-2: PyUnicode_Check (pybind string_caster) reads
+    // PyType_FastSubclass(tp_flags, Py_TPFLAGS_UNICODE_SUBCLASS) off the
+    // type cell — the layout-backed str face's ob_type points here, so
+    // the str cell must carry the subclass bit (1<<28; probed live:
+    // CPython 3.14.7 str tp_flags = 0x10401502).
+    words[w(OFF_TP_FLAGS)] = AtomicU64::new(if name == "PyUnicode_Type" {
+        PY_TPFLAGS_DEFAULT | (1u64 << 28)
+    } else {
+        PY_TPFLAGS_DEFAULT
+    });
     let sb = suite_block as usize;
     // number[20] | sequence[10] | mapping[3] | async[4] | buffer[2]
     words[w(OFF_TP_AS_SEQUENCE)] = AtomicU64::new((sb + 20 * 8) as u64);
     words[w(OFF_TP_AS_MAPPING)] = AtomicU64::new((sb + (20 + 10) * 8) as u64);
+    // T5-CPPFN round-3: tp_as_number@0x60 — pybind's type_caster<bool>
+    // load walks Py_TYPE(src)->tp_as_number->nb_bool for truthiness
+    // (offsetof-probed: nb_bool@72 in PyNumberMethods). The SUITE BLOCK
+    // header says number[20] — the 3.14 PyNumberMethods is 36 slots (288
+    // bytes); the sequence block starts at sb+20*8. Point tp_as_number at
+    // a dedicated zeroed 36-slot region at sb+0x400 (carved from the tail
+    // pad of the suite allocation — zeroed slots = "not implemented",
+    // ABI-valid). nb_bool@+72 stays NULL: pybind's res stays -1 and the
+    // bool caster falls through to `return false` (clean cast failure,
+    // no crash). The True/False identity fast-path (src.ptr()==Py_True)
+    // is the route pybind actually takes — see state.py_true/py_false.
+    words[w(0x60)] =
+        AtomicU64::new((sb as u64) + std::mem::offset_of!(SuiteBlock, number_full) as u64);
     words[w(OFF_OB_TYPE)] = AtomicU64::new(type_cell_ptr as u64);
     if name != "PyType_Type" {
         words[w(OFF_TP_BASE)] = AtomicU64::new(type_cell_ptr as u64);
     }
+    // T5 reprdef round-2: the PyType_Type metatype slot table must carry a
+    // WORKING allocator at +0x130 (tp_new in the 3.14 layout; probed live
+    // non-null on CPython 3.14.7). pybind's make_static_property_type —
+    // the FIRST thing pybind's internals init does — calls it; a zero slot
+    // is `blr x8` on NULL (the crash .ips: pc=0 inside
+    // make_static_property_type+64, under initialize_generic+992).
+    if name == "PyType_Type" {
+        // T5-CPPFN round-3 (offsetof-probed against the live 3.14.7
+        // headers): tp_alloc@0x130, tp_new@0x138 — pybind's
+        // make_default_metaclass calls PyType_Type.tp_alloc (@+0x130) and
+        // make_object_base_type calls metaclass->tp_alloc (@+0x130, the
+        // inherited slot our PyType_Ready face propagates). Seed BOTH the
+        // alloc and new slots with the same working allocator face (the
+        // tp_new signature (type, args, kwds) collapses to the alloc
+        // (type, nitems) pun at the ABI level: both take the type first
+        // and return a zeroed block; the extra ignored args are harmless).
+        words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as u64);
+        words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as u64);
+    }
+}
+
+/// The heap-type block size pybind's make_static_property_type writes into
+/// (its slot pokes reach +0x358; a PyHeapTypeObject tail included => 0x4A8
+/// covers every CPython 3.14 arm64 PyTypeObject + heap tail field).
+const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
+
+/// CPython 3.12+ immortal-shared refcnt encoding (probed live: static type
+/// ob_refcnt = 0x50000c0000000 — pybind's 32-bit immortality check sees the
+/// high tag and skips INCREF/DECREF pokes on the allocated type).
+const PY_IMMORTAL_SHARED_REFCNT: u64 = 0x5000_0c00_0000_0000;
+
+/// The tp_new/alloc slot pybind calls through PyType_Type (+0x130 in the
+/// 3.14 arm64 slot table, probed: live CPython non-null; ours was zero =>
+/// `blr x8` on NULL = the initialize_generic-family SIGSEGV at pc=0).
+/// Allocates a zeroed PyHeapTypeObject-sized block: ob_refcnt immortal,
+/// ob_type = the PyType_Type cell, tp_name = the caller's cell-derived
+/// static, tp_basicsize = the full alloc (so consumers sizing it see a
+/// real type), tp_flags = DEFAULT|HEAPTYPE.
+unsafe extern "C" fn pytype_type_tp_new(
+    _type_cell: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let layout = std::alloc::Layout::from_size_align(PYHEAPTYPE_ALLOC_BYTES, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(1200, 8).unwrap());
+    let raw = std::alloc::alloc_zeroed(layout);
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    // ob_refcnt@0: immortal-shared (pybind pokes are skipped).
+    std::ptr::write_unaligned(words.add(0), AtomicU64::new(PY_IMMORTAL_SHARED_REFCNT));
+    // ob_type@8: the PyType_Type cell itself (metatype).
+    let type_cell = cell_address_pub("PyType_Type") as u64;
+    std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
+    // tp_name@0x18: a leaked static string (pybind overwrites +0x18 with
+    // its own "pybind11_static_property" tp_name right after the alloc).
+    std::ptr::write_unaligned(words.add(3), AtomicU64::new(static_type_name() as u64));
+    // tp_basicsize@0x20: the full block.
+    std::ptr::write_unaligned(words.add(4), AtomicU64::new(PYHEAPTYPE_ALLOC_BYTES as u64));
+    // tp_flags@0xa8 (the 3.14 slot table; pybind rewrites it with
+    // Py_TPFLAGS_DEFAULT|HEAPTYPE bits right after — seed HEAPTYPE).
+    std::ptr::write_unaligned(
+        words.add(0xa8 / 8),
+        AtomicU64::new(PY_TPFLAGS_DEFAULT | (1u64 << 14)), // Py_TPFLAGS_HEAPTYPE
+    );
+    // Register in the minted-handle registry: to_value must answer a
+    // setattr-able class-ish Value, NOT synthesize a foreign repr.
+    crate::state::note_minted(raw as usize);
+    crate::state::note_heaptype_block(raw as usize);
+    raw as crate::ffi_types::PyObjPtr
+}
+
+/// Public heaptype-block allocator (the PyType_GenericAlloc heaptype arm;
+/// same shape as the tp_new slot face minus the type-cell seeding).
+///
+/// # Safety
+/// FFI allocator — no derefs of caller memory; the zeroed block is owned by
+/// the caller (pybind) after return.
+pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let layout = std::alloc::Layout::from_size_align(PYHEAPTYPE_ALLOC_BYTES, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(1200, 8).unwrap());
+    let raw = std::alloc::alloc_zeroed(layout);
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    // ob_refcnt@0: the immortal-shared encoding (pybind skips its pokes).
+    std::ptr::write_unaligned(words.add(0), AtomicU64::new(PY_IMMORTAL_SHARED_REFCNT));
+    // ob_type@8: the PyType_Type cell.
+    let type_cell = cell_address_pub("PyType_Type") as u64;
+    std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
+    crate::state::note_minted(raw as usize);
+    raw
+}
+
+fn static_type_name() -> *const std::ffi::c_char {
+    static NAME: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::ffi::CString::new("apx.heaptype").expect("static cstr"))
+        .as_ptr()
+}
+
+/// Pub shim over the private cell_address lookup (the allocator needs the
+/// PyType_Type cell address; exports_alias owns the table).
+fn cell_address_pub(name: &str) -> usize {
+    crate::exports_alias::cell_address(name).unwrap_or(0)
 }
 
 /// Populate every suite+layout pair. `cells` is the array of the 15

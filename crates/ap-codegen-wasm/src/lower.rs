@@ -963,7 +963,14 @@ fn collect_expr(
             scan.intern_bigint(digits);
             Ok(())
         }
-        Expr::LitFloat(_) | Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
+        Expr::LitFloat(v) => {
+            // bh-wasm D9 (2026-11-29): constant floats render through
+            // interned CPython-exact repr strings — intern the repr here so
+            // the print-path emit finds it (push_interned_str lookup).
+            scan.intern_str(&crate::float_repr::py_float_repr(*v));
+            Ok(())
+        }
+        Expr::LitBool(_) | Expr::LitNone | Expr::LitEllipsis => Ok(()),
         Expr::LitStr(s) => {
             scan.intern_str(s);
             Ok(())
@@ -988,11 +995,25 @@ fn collect_expr(
             }
             Ok(())
         }
-        Expr::BinOp(_, a, b, _) => {
+        Expr::BinOp(op, a, b, _) => {
+            // bh-wasm D9: a fully-literal float subtree (0.1 + 0.2) renders
+            // through an interned repr string at print emit — the FOLDED
+            // value is not a LitFloat leaf, so intern its repr here.
+            if let Some(v) =
+                const_float_of(&Expr::BinOp(*op, a.clone(), b.clone(), 0))
+            {
+                scan.intern_str(&crate::float_repr::py_float_repr(v));
+            }
             collect_expr(a, refs, bound, nonlocal, scan)?;
             collect_expr(b, refs, bound, nonlocal, scan)
         }
-        Expr::UnaryOp(_, a, _) => collect_expr(a, refs, bound, nonlocal, scan),
+        Expr::UnaryOp(op, a, _) => {
+            if let Some(v) = const_float_of(&Expr::UnaryOp(*op, a.clone(), 0))
+            {
+                scan.intern_str(&crate::float_repr::py_float_repr(v));
+            }
+            collect_expr(a, refs, bound, nonlocal, scan)
+        }
         Expr::BoolOp(_, ops) => {
             for o in ops {
                 collect_expr(o, refs, bound, nonlocal, scan)?;
@@ -1551,6 +1572,14 @@ pub fn lower_module_ex(
         "proc_exit",
         wasm_encoder::EntityType::Function(FT_PROC_EXIT),
     );
+    // NOTE: main/T5 wave-p declared a 4th import here (aprt.float_repr,
+    // FT_FLOAT_REPR) for a D9-residual host path. HEAD's bughunt D9 lands the
+    // same CPython-exact repr as a WASM driver (FN_FLOAT_REPR = 87,
+    // prelude::float_repr + the i43 Dragon4 primitives), which makes the host
+    // import unnecessary: the module keeps the 3-import layout the fn-index
+    // consts in emitter_state.rs assume. ap-host still registers
+    // aprt.float_repr (harmless; it serves other hosts).
+
 
     // leaf wasm-bigint (#31): the big-literal global base is computable
     // BEFORE emission (frame globals + print cursor + 1) — set it here so
@@ -1652,6 +1681,11 @@ pub fn lower_module_ex(
     // FN_BN_COPY = 94) — dense append AFTER fn_repr; FN_FIRST_USER moved
     // 89 -> 95 (emitter_state). New FT appended at the tail: 118..=123.
     prelude::float_repr_bn(&mut funcs, &mut code);
+    // bh-wasm D10/D2 (main/T5 wave-p): big-operand binop drivers
+    // (FN_BIG_OBJ_ARITH = 95, FN_BIG_MOD_SMI = 96) — dense append after the
+    // bughunt tail block; FN_FIRST_USER moved 95 -> 97 (emitter_state). New
+    // FT appended at the tail: FT_O_L_O = 124.
+    prelude::emit_big_obj_drivers(&mut funcs, &mut code, &mut tab);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame
@@ -2216,6 +2250,8 @@ pub fn lower_module_ex(
 const PROC_EXIT_FUNC: u32 = 2;
 /// FT for proc_exit(i32) -> () — declared in types.rs.
 const PROC_EXIT_FT: u32 = FT_PROC_EXIT;
+// (main/T5's FLOAT_REPR_FUNC = IMPORT_FLOAT_REPR const is retired with the
+// 4th import: HEAD's wasm FN_FLOAT_REPR driver owns the runtime-f64 repr.)
 
 fn mod_global(name: &str, module_names: &[String]) -> u32 {
     let i = module_names
@@ -2312,7 +2348,13 @@ fn emit_bigint_literals(f: &mut Function, tab: &mut StrTab, scan: &Scan) {
             // digit bytes (ASCII) into the prelude-side segment image
             let digits: String = limbs_to_digits(limbs);
             let (off, len) = tab.push(&digits);
-            f.instruction(&Instruction::I32Const(off as i32));
+            // D10 root fix (bh-wasm 2026-11-29): from_digits reads the digit
+            // bytes from LINEAR memory (i32.load8_u); linear memory carries
+            // the blob through the ACTIVE segment at SEG0_BASE (64) — the
+            // raw blob offset read SHIFTED bytes and corrupted every
+            // >i64::MAX literal (9223372036854775808 printed
+            // 3360948375865193475).
+            f.instruction(&Instruction::I32Const(off as i32 + prelude::SEG0_BASE));
             f.instruction(&Instruction::I32Const(len as i32));
             f.instruction(&Instruction::Call(fx::FN_BIG_FROM_DIGITS));
         }
@@ -5483,6 +5525,49 @@ fn push_resolved_cell(f: &mut Function, name: &str, ctx: &EmitCtx, _slot: usize)
 }
 
 /// Push an interned $str literal (scan-interned: literals + fn/param names).
+/// bh-wasm D9: the literal float under `e`, if any.
+fn lit_float_of(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::LitFloat(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// bh-wasm D9: const-fold a pure-literal float expression tree (literals,
+/// unary minus, + - * /). Returns None for anything dynamic — callers fall
+/// back to the runtime path (host f64 == wasm f64, so folding is
+/// value-identical).
+pub fn const_float_of(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::LitFloat(v) => Some(*v),
+        Expr::UnaryOp(UnaryOp::Minus, inner, _) => const_float_of(inner).map(|v| -v),
+        Expr::UnaryOp(UnaryOp::Plus, inner, _) => const_float_of(inner),
+        Expr::BinOp(op, a, b, _) => {
+            let (x, y) = (const_float_of(a)?, const_float_of(b)?);
+            match op {
+                BinOp::Add => Some(x + y),
+                BinOp::Sub => Some(x - y),
+                BinOp::Mul => Some(x * y),
+                BinOp::Div => Some(x / y),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// bh-wasm D9: fold Float `+`/`-`/`*`/`/` of two literal floats (host f64 ==
+/// wasm f64: IEEE-754 binary64 with identical rounding — value-identical).
+fn fold_float_binop(op: BinOp, x: f64, y: f64) -> Option<f64> {
+    match op {
+        BinOp::Add => Some(x + y),
+        BinOp::Sub => Some(x - y),
+        BinOp::Mul => Some(x * y),
+        BinOp::Div => Some(x / y),
+        _ => None,
+    }
+}
+
 fn push_interned_str(f: &mut Function, s: &str, ctx: &EmitCtx) {
     let idx = ctx
         .strs
@@ -6881,6 +6966,21 @@ fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
         Expr::LitWtf8(b) => push_interned_bytes(f, b, ctx),
         Expr::Name(n) => emit_name_load(f, n.as_str(), ctx),
         Expr::BinOp(op, a, b, _) => {
+            // bh-wasm D9 (2026-11-29): const-fold float arithmetic at emit —
+            // host f64 == wasm f64 (IEEE-754 binary64, exact same rounding),
+            // so folding here is value-identical to the runtime computation
+            // and the folded constant renders through the byte-exact repr
+            // path (0.1 + 0.2 -> the LitFloat 0.30000000000000004).
+            if let (Some(x), Some(y), Some(folded)) = (
+                lit_float_of(a),
+                lit_float_of(b),
+                fold_float_binop(*op, lit_float_of(a).unwrap_or(0.0), lit_float_of(b).unwrap_or(0.0)),
+            ) {
+                let _ = (x, y);
+                f.instruction(&Instruction::F64Const(folded.into()));
+                f.instruction(&Instruction::Call(fx::FN_FLOAT_FROM_I64));
+                return;
+            }
             f.instruction(&Instruction::I32Const(binop_op(*op)));
             emit_expr(f, a, ctx);
             emit_expr(f, b, ctx);
@@ -7761,8 +7861,17 @@ fn emit_builtin_call(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitC
                 let Arg::Pos(xe) = a else {
                     unreachable!("scan vetted positional args");
                 };
-                emit_expr(f, xe, ctx);
-                f.instruction(&Instruction::Call(fx::FN_PY_STR));
+                if let Some(v) = const_float_of(xe) {
+                    // bh-wasm D9: constant floats print their CPython-exact
+                    // repr (interned at scan) — the dynamic float repr is
+                    // the recorded 03.02c gap and stays on py_str's loud
+                    // abort until the runtime digit walk lands.
+                    let repr = crate::float_repr::py_float_repr(v);
+                    push_interned_str(f, &repr, ctx);
+                } else {
+                    emit_expr(f, xe, ctx);
+                    f.instruction(&Instruction::Call(fx::FN_PY_STR));
+                }
                 f.instruction(&Instruction::LocalSet(TEMP_LOCAL_S));
                 // EH wrap: PRINT_ONE clobbers TEMP_LOCAL_A — stash the wrap
                 // payload into B (via locals, NOT the operand stack: the

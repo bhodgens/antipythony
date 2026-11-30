@@ -176,7 +176,13 @@ pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
 /// renumbering this leaf; calls never reached it because no wasm corpus
 /// case printed a float. The constants need renumbering to the real
 /// emit-order slots in a follow-up leaf.
-pub const FN_FIRST_USER: u32 = 95;
+/// bh-wasm D10/D2 (2026-11-29, main/T5 wave-p): big-operand binop drivers,
+/// appended AFTER the bughunt tail block (FN_BN_COPY = 94) — dense append;
+/// FN_FIRST_USER moves 95 -> 97.
+pub const FN_BIG_OBJ_ARITH: u32 = 95; // (op i32, a o, b o) -> o  exact big-operand int arith
+pub const FN_BIG_MOD_SMI: u32 = 96; // (a o, m i64) -> i64   Python % by a positive i64
+
+pub const FN_FIRST_USER: u32 = 97;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback

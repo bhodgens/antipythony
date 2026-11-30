@@ -72,10 +72,9 @@ fn tb_node(
             Value::Str(PyString::new("co_filename")),
             Value::Str(PyString::new(script.to_string())),
         );
-        // Issue #2 (byte-exact): co_name BARE, co_qualname the full chain.
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
-            Value::Str(PyString::new(crate::frame::co_name_of(qualname))),
+            Value::Str(PyString::new(qualname.to_string())),
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_qualname")),
@@ -763,16 +762,6 @@ pub fn exec_class_def(
             }
         }
         if !replaced {
-            // Plan 10 S2 slice 2: PyCapsule is not subclassable (probed
-            // CPython 3.14.7: `type 'PyCapsule' is not an acceptable base
-            // type` — the layout-locked extension type).
-            if matches!(&v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Type && o.name == "PyCapsule")
-            {
-                return Err(raise(
-                    "TypeError",
-                    "type 'PyCapsule' is not an acceptable base type",
-                ));
-            }
             bases_v.push(v);
         }
     }
@@ -3457,16 +3446,9 @@ pub fn attr_get_opt(
         // under the GC heap, not the GB-scale permanent-pin class.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             let obj_t = object_class(interp);
-            // Plan 10 S2 slice 3: the weakref ref type's __name__ is
-            // "ReferenceType" (the marker name is the registry key "ref").
-            let display = if o.name == "ref" {
-                "ReferenceType".to_string()
-            } else {
-                o.name.clone()
-            };
             let t = match TypeObject::create(
-                display.clone(),
-                display,
+                o.name.clone(),
+                o.name.clone(),
                 vec![obj_t.clone()],
                 PyDict::new(),
                 TypeFlags::default(),
@@ -3518,41 +3500,6 @@ pub fn attr_get_opt(
                 Err(other) => Err(other),
             }
         }
-        // Plan 10.04 (pydantic shim): ce objproto attr reads on MODULE
-        // receivers (PyImport_Import returns a module handle; the C side
-        // reads typing.Protocol / builtins.type off it). attr_get_opt had
-        // no Module arm — the generic walk missed the namespace entirely.
-        // Mirror the interp.rs Module arm semantics: ns read, then the
-        // PEP 562 __getattr__ hook, then a CPython-dialect miss.
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
-            let (ns_get, has_getattr): (Option<Value>, Option<Value>) = {
-                let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
-                match &*ns {
-                    Some(ns) => (
-                        ns.get(&Value::Str(PyString::new(name))),
-                        ns.get(&Value::Str(PyString::new("__getattr__"))),
-                    ),
-                    None => (None, None),
-                }
-            };
-            if let Some(v) = ns_get {
-                return Ok(Some(v));
-            }
-            if let Some(f) = has_getattr {
-                return call_value(
-                    interp,
-                    &module_frame(interp),
-                    &f,
-                    &[Value::Str(PyString::new(name.to_string()))],
-                    &[],
-                )
-                .map(Some);
-            }
-            return Err(raise(
-                "AttributeError",
-                format!("module '{}' has no attribute '{}'", o.name, name),
-            ));
-        }
         // W112: dict-backed legacy instances (attrs["__ap_dict__"],
         // kind != UserInstance) answer attr reads from the backing dict
         // before falling through - the 'object'-receiver AttributeError
@@ -3577,15 +3524,6 @@ pub fn attr_get_opt(
                     }
                 }
                 return Ok(Some(Value::Str(PyString::new("typing"))));
-            }
-            // Plan 10 S2 slice 3: weakref tokens answer __class__ with the
-            // interned weakref.ref Type (its __name__ reads ReferenceType;
-            // CPython: type(weakref.ref(x)).__name__ == "ReferenceType").
-            if o.kind == ap_obj::ObjKind::Opaque
-                && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
-                && name == "__class__"
-            {
-                return Ok(Some(crate::builtins::interned_type(interp, "ref")));
             }
             if let Some(v) = o
                 .attrs
@@ -4088,11 +4026,6 @@ fn class_attr_get(
                 "UserList",
                 "UserString",
                 "deque",
-                // Plan 10 S2: the memoryview interned type reports __module__
-                // == "builtins" (reprlib's _lookup gate, same row as deque).
-                "memoryview",
-                // Plan 10 S2 slice 2: PyCapsule ditto.
-                "PyCapsule",
             ];
             if t.dict
                 .get(&Value::Str(PyString::new("__module__")))
@@ -4503,9 +4436,9 @@ pub fn attr_set_protocol(
             };
             if let Some(cell) = live {
                 if matches!(v, Value::None) {
-                    *cell.borrow_mut() = None;
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 } else {
-                    *cell.borrow_mut() = Some(v);
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
                 }
                 return Ok(());
             }
@@ -5535,6 +5468,34 @@ pub fn instantiate(
             .unwrap_or_else(|p| p.into_inner()) = Some((new_start, cls.clone(), true));
         let obj = call_value(interp, &module_frame(interp), nf, &new_args, kwargs);
         let obj = qualify_newinit_error(obj, "__new__", &t.name)?;
+        // B2/F1 (issue #48): a str-derived class whose __new__ built the
+        // instance through the base str ctor must BE its string. Our
+        // super().__new__(cls, v) shim re-enters instantiate for the same
+        // class instead of calling str.__new__'s slot directly, so the
+        // arg text is parked here (CPython: str.__new__(cls, v) stores it).
+        if let Value::Obj(io) = &obj {
+            if io.kind == ap_obj::ObjKind::UserInstance
+                && t.mro.lock().unwrap().iter().any(|m| m.name == "str")
+                && io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_str__")))
+                    .is_none()
+            {
+                let text = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => {
+                        PyString::new(crate::builtins::py_str_of(other).unwrap_or_default())
+                    }
+                    None => PyString::new(String::new()),
+                };
+                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    Value::Str(PyString::new("__ap_str__")),
+                    Value::Str(text),
+                );
+            }
+        }
         // isinstance(obj, cls) decides whether __init__ runs (S-03-06).
         if value_isinstance(interp, &obj, cls)? {
             if let Some(inf) = &init_f {
@@ -5885,24 +5846,6 @@ pub fn display_type_name(v: &Value) -> String {
             if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::Exception =>
         {
             o.name.clone()
-        }
-        // Plan 10 S2 slice 2: capsule instances report "PyCapsule" (the
-        // Opaque name IS the CPython type name; the generic fallback says
-        // "object").
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
-            "PyCapsule".to_string()
-        }
-        // Plan 10 S2 slice 3: weakref tokens report their CPython class
-        // name — `weakref.RefType` in the type() surface renders as
-        // "ReferenceType" (CPython: type(weakref.ref(x)).__name__ ==
-        // "ReferenceType"; proxies report "ReferenceType" too — the
-        // driver's W4 gate only needs the token class distinct from
-        // plain objects, and both spellings ride ONE arm).
-        Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::Opaque
-                && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
-        {
-            "ReferenceType".to_string()
         }
         other => other.type_name().to_string(),
     }

@@ -360,13 +360,9 @@ fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
         } else {
             file.as_str()
         };
-        // Issue #2 (byte-exact): CPython renders co_name (BARE), not the
-        // qualname chain.
         out.push_str(&format!(
             "  File \"{}\", line {}, in {}\n",
-            file,
-            line,
-            crate::frame::co_name_of(qualname)
+            file, line, qualname
         ));
         if let Some(src_line) = source_line_for(interp, file, *line) {
             out.push_str("    ");
@@ -863,13 +859,7 @@ fn exec_module(
                 // module globals bound by earlier imports/statements), so
                 // they defer as Stmt::LocalDef; plain defs keep the eager
                 // by_path binding below.
-                // Issue #35: defs with default expressions ALSO defer —
-                // defaults evaluate at the def statement (S-02-7), which
-                // for a module def is its source position during body exec
-                // (`def g(k=v)` after `v = 42` must snapshot 42; eager
-                // registration ran before the body bound v). The LocalDef
-                // arm evaluates + stores them on the function object.
-                if !f.decorators.is_empty() || f.params.iter().any(|p| p.default.is_some()) {
+                if !f.decorators.is_empty() {
                     stmts.push(Stmt::LocalDef(Box::new(f.clone())));
                     continue;
                 }
@@ -941,45 +931,6 @@ fn exec_module(
                             Value::Str(PyString::new("__doc__")),
                             Value::Str(PyString::new(doc)),
                         );
-                    }
-                }
-                // Issue #35: def-time default evaluation lives at the def
-                // statement — module-level defs included (S-02-7). The
-                // module frame is the defining frame here.
-                if let Value::Obj(fo) = &func {
-                    let mut defaults: Vec<Value> = Vec::new();
-                    let mut kwdefaults: Vec<(String, Value)> = Vec::new();
-                    for p in &f.params {
-                        if let Some(d) = &p.default {
-                            // exec_module returns ExceptionValue, not Flow —
-                            // convert a default-expression raise explicitly.
-                            let v = match eval_expr(interp, &frame, d, &reg) {
-                                Ok(v) => v,
-                                Err(Flow::Raise(exc)) => return Err(exc),
-                                Err(_) => {
-                                    return Err(ExceptionValue::msg(
-                                        "SystemError",
-                                        "non-raise flow during default evaluation",
-                                    ))
-                                }
-                            };
-                            match p.kind {
-                                ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
-                                _ => defaults.push(v),
-                            }
-                        }
-                    }
-                    *fo.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
-                    if !kwdefaults.is_empty() {
-                        let kd = PyDict::new();
-                        for (k, v) in kwdefaults {
-                            let _ = kd.set(Value::Str(PyString::new(k)), v);
-                        }
-                        let _ = fo
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
                     }
                 }
                 // Module bindings live in the GLOBALS dict (BUG-A fix): the
@@ -2081,29 +2032,10 @@ fn exec_stmt(
             let (qual, scope_path) = if sp.is_empty() || sp == "<module>" {
                 // Module-level def: plain name root.
                 (f.name.clone(), f.name.clone())
-            } else if frame.class_ns.is_some() {
-                // Enclosing frame is a CLASS body: no <locals> segment —
-                // 'C.m', or 'outer.<locals>.C.m' when sp already carries the
-                // function-part chain (CPython rule: <locals> attaches only
-                // after FUNCTION scopes; a class-body frame's scope_path
-                // already embeds them).
+            } else {
+                // Nested def: CPython qualname chain.
                 (
                     format!("{}.{}", sp, f.name),
-                    format!("{}.<locals>.{}", sp, f.name),
-                )
-            } else {
-                // Nested def: CPython qualname chain. Issue #2 (byte-exact):
-                // qual IS the CPython __qualname__ — 'outer.<locals>.inner'
-                // for a def nested in a function. The old two-string split
-                // (qual without <locals>, scope_path with) made traceback
-                // frames render 'in outer.inner' and co_qualname
-                // 'outer.inner' where CPython has 'outer.<locals>.inner'.
-                // Frame.qualname now carries the exact qualname; co_name
-                // surfaces derive the bare last component. (The <locals>
-                // matching risk is scoped to scope_of, which reads
-                // scope_path, not qual.)
-                (
-                    format!("{}.<locals>.{}", sp, f.name),
                     format!("{}.<locals>.{}", sp, f.name),
                 )
             };
@@ -2283,37 +2215,6 @@ fn exec_stmt(
                         Value::Str(PyString::new("__doc__")),
                         Value::Str(PyString::new(doc)),
                     );
-                }
-            }
-            // Issue #35: CPython evaluates default expressions ONCE, at the
-            // def statement (S-02-7), and stores the value tuple ON THE
-            // FUNCTION OBJECT (__defaults__); every default-bound call binds
-            // from that stored object (a mutable default is one shared
-            // object across calls). Evaluated in the DEFINING frame, in
-            // parameter order — positional/kw-only defaults alike.
-            if let Value::Obj(fo) = &func {
-                let mut defaults: Vec<Value> = Vec::new();
-                let mut kwdefaults: Vec<(String, Value)> = Vec::new();
-                for p in &f.params {
-                    if let Some(d) = &p.default {
-                        let v = eval_expr(interp, frame, d, reg)?;
-                        match p.kind {
-                            ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
-                            _ => defaults.push(v),
-                        }
-                    }
-                }
-                *fo.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
-                if !kwdefaults.is_empty() {
-                    let kd = PyDict::new();
-                    for (k, v) in kwdefaults {
-                        let _ = kd.set(Value::Str(PyString::new(k)), v);
-                    }
-                    let _ = fo
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
                 }
             }
             // Defaults + closures evaluate in the DEFINING frame (S-02-7).
@@ -2509,16 +2410,11 @@ fn exec_try(
                     }
                     if let Some(name) = &h.name {
                         let exc_obj = exception_instance(&exc);
-                        // CPython scope rule: at MODULE scope the except-as
-                        // name is a GLOBAL binding (the implicit post-handler
-                        // `del e` pops the module dict; a later module-level
-                        // `e = ...` rebinding must be visible). Binding it
-                        // into the frame's locals map left an EMPTY slot
-                        // after the handler's unbind, which then shadowed
-                        // every later store_name (module assignments write
-                        // globals; lookup saw the dead local slot first ->
-                        // UnboundLocalError). Function scopes keep the
-                        // locals binding (co_varnames semantics).
+                        // CPython scope rule (aadc0ae3, restored): at MODULE
+                        // scope the except-as name is a GLOBAL binding; the
+                        // post-handler unbind must not leave a dead locals
+                        // slot that shadows later rebinding. Function scopes
+                        // keep the locals binding (co_varnames semantics).
                         if frame.is_module && frame.class_ns.is_none() {
                             frame.store_global(name, exc_obj);
                         } else {
@@ -2677,18 +2573,11 @@ fn exc_matches(tv: &Value, exc: &ExceptionValue) -> Result<bool, Flow> {
                 .as_ref()
                 .and_then(|iv| crate::classes::class_of_value(&interp, iv))
                 .is_some_and(|ec| ec.is_subclass(&t));
-            // Issue #4 (umbrella): native-module exception classes raised
-            // under dotted legacy names ("struct.error") must match builtin
-            // targets through the name table too — the legacy walk's
-            // LEGACY_KNOWN allowlist only covers bare names, so
-            // `except Exception` missed struct.error entirely (uncatchable
-            // by every bare builtin target).
             Ok(exc.class == t.name
                 || via_instance
                 || crate::classes::exc_class(&interp, &exc.class)
                     .is_some_and(|ec| ec.is_subclass(&t))
-                || legacy_exc_is_subclass(&exc.class, &t)
-                || (exc.class.contains('.') && crate::exc_hier::is_subclass(&exc.class, &t.name)))
+                || legacy_exc_is_subclass(&exc.class, &t))
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
             // s005: native surface exception types (io.UnsupportedOperation —
@@ -2921,14 +2810,8 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
                 Value::Str(PyString::new("co_filename")),
                 Value::Str(PyString::new(file.as_str())),
             );
-            // Issue #2 (byte-exact): co_name is the BARE last component;
-            // the dotted chain rides co_qualname (CPython semantics).
             let _ = cattrs.set(
                 Value::Str(PyString::new("co_name")),
-                Value::Str(PyString::new(crate::frame::co_name_of(qualname))),
-            );
-            let _ = cattrs.set(
-                Value::Str(PyString::new("co_qualname")),
                 Value::Str(PyString::new(qualname.as_str())),
             );
             let _ = cattrs.set(
@@ -3807,7 +3690,7 @@ pub fn store_name(
     }
     if frame.declared_nonlocals.contains(name) {
         if let Some(cell) = frame.free_cells.get(name) {
-            *cell.borrow_mut() = Some(v);
+            *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
             return Ok(());
         }
         return Err(raise(
@@ -3816,7 +3699,7 @@ pub fn store_name(
         ));
     }
     if let Some(cell) = frame.my_cells.get(name) {
-        *cell.borrow_mut() = Some(v);
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
         return Ok(());
     }
     if let Some(ns) = &frame.class_ns {
@@ -4172,6 +4055,12 @@ pub(crate) fn eval_expr(
                 }
             }
             attr_get(interp, &o, name)?.ok_or_else(|| {
+                let extra = match &o {
+                    Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                        format!(" (module '{}')", mo.name)
+                    }
+                    _ => String::new(),
+                };
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
                     let last = interp
                         .tb_frames
@@ -4239,34 +4128,20 @@ pub(crate) fn eval_expr(
                 // Flow-only inference).
                 let fv = w112_attr_fallback(&o, name);
                 let _ = fv;
-                // CPython 3.14 module attribute-miss wording (issue #8
-                // family): "module 'json' has no attribute 'x'".
-                if let Value::Obj(mo) = &o {
-                    if mo.kind == ap_obj::ObjKind::Module {
-                        raise(
-                            "AttributeError",
-                            format!("module '{}' has no attribute '{}'", mo.name, name),
-                        )
-                    } else {
-                        raise(
-                            "AttributeError",
-                            format!(
-                                "'{}' object has no attribute '{}'",
-                                crate::classes::display_type_name(&o),
-                                name
-                            ),
-                        )
+                let msg = match &o {
+                    // CPython 3.14 module attr-miss wording (issue #8 family;
+                    // pinned byte-exactly in tests/corpus/values/V070).
+                    Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
+                        format!("module '{}' has no attribute '{}'", mo.name, name)
                     }
-                } else {
-                    raise(
-                        "AttributeError",
-                        format!(
-                            "'{}' object has no attribute '{}'",
-                            crate::classes::display_type_name(&o),
-                            name
-                        ),
-                    )
-                }
+                    _ => format!(
+                        "'{}' object has no attribute '{}'{}",
+                        crate::classes::display_type_name(&o),
+                        name,
+                        extra
+                    ),
+                };
+                raise("AttributeError", msg)
             })
         }
         Expr::Subscript(obj, key, line) => {
@@ -4474,34 +4349,6 @@ pub(crate) fn eval_expr(
                 }
             };
             let obj = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, "<lambda>", id);
-            // Issue #35: lambda defaults evaluate ONCE at creation (S-02-7
-            // covers lambdas — CPython lowers them identically), stored on
-            // the function object; bind_params reads the stored tuple.
-            if !sig.params.is_empty() {
-                let mut defaults: Vec<Value> = Vec::new();
-                let mut kwdefaults: Vec<(String, Value)> = Vec::new();
-                for p in &sig.params {
-                    if let Some(d) = &p.default {
-                        let v = eval_expr(interp, frame, d, reg)?;
-                        match p.kind {
-                            ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
-                            _ => defaults.push(v),
-                        }
-                    }
-                }
-                *obj.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
-                if !kwdefaults.is_empty() {
-                    let kd = PyDict::new();
-                    for (k, v) in kwdefaults {
-                        let _ = kd.set(Value::Str(PyString::new(k)), v);
-                    }
-                    let _ = obj
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
-                }
-            }
             // Closure capture: remember the defining frame for cell wiring
             // (keyed by fn id; the object's closure_slot points there).
             interp
@@ -5193,6 +5040,39 @@ fn value_is(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// B2/F1: byte-substring inclusion for WTF-8 carriers — WTF-8 is
+/// self-synchronizing, so a raw byte-window search answers code-point
+/// containment and also handles lone surrogates (which have no `str` form).
+fn contains_wtf8(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// B2/F1: park the wrapped str payload on a freshly allocated str-derived
+/// instance when its __new__ chain handed us a text argument (CPython's
+/// str.__new__(cls, v) stores v; our object-slot fallback would drop it).
+fn park_str_payload_for(t: &std::sync::Arc<crate::classes::TypeRef>, obj: &Value, text: Option<&Value>) {
+    let Some(text) = text else { return };
+    if !t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
+        return;
+    }
+    let Value::Obj(io) = obj else { return };
+    if io.kind != ap_obj::ObjKind::UserInstance {
+        return;
+    }
+    let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    if a.get(&Value::Str(PyString::new("__ap_str__"))).is_some() {
+        return;
+    }
+    let s = match text {
+        Value::Str(s) => s.clone(),
+        other => PyString::new(crate::builtins::py_str_of(other).unwrap_or_default()),
+    };
+    let _ = a.set(Value::Str(PyString::new("__ap_str__")), Value::Str(s));
+}
+
 /// `a in b` — the host membership surface the JIT seam consumes (02.05c;
 /// same shape as the subscript_get seam). Pub per the inverted-seam rule.
 pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
@@ -5211,11 +5091,12 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             return Ok(r.is_truthy());
         }
         if matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance) {
-            // Issue #9: str-SUBCLASS instances are str values — `in`
-            // is substring containment over the PAYLOAD.
-            if let Some(s) = crate::classes::str_derived_payload(b) {
+            // Issue #9 (B2/F1): str-SUBCLASS instances are str values — `in`
+            // is substring containment over the PAYLOAD (WTF-8 aware: compare
+            // bytes so a lone surrogate needles correctly).
+            if let Some(p) = crate::classes::str_derived_payload_pystr(b) {
                 if let Value::Str(needle) = a {
-                    return Ok(s.contains(needle.as_str()));
+                    return Ok(contains_wtf8(p.as_bytes(), needle.as_bytes()));
                 }
             }
             // T2 (pygments _TokenType): tuple/list-derived instances contain
@@ -6559,14 +6440,6 @@ fn call_value_inner_impl(
                             }
                         }
                         if let Some(Value::Obj(so)) = args.first() {
-                            // Plan 10 S2 slice 3: weakref tokens report the
-                            // interned "ref" Type (its __name__ reads
-                            // ReferenceType — CPython: type(weakref.ref(x))).
-                            if so.kind == ap_obj::ObjKind::Opaque
-                                && (so.name == "_weakref_token" || so.name == "_weakref_proxy")
-                            {
-                                return Ok(builtins::interned_type(interp, "ref"));
-                            }
                             if so.kind == ap_obj::ObjKind::Opaque && so.name == "thread" {
                                 let cls = so
                                     .attrs
@@ -6591,24 +6464,14 @@ fn call_value_inner_impl(
                                         | "statvfs_result"
                                         | "struct_time"
                                         | "bytearray"
-                                        // Plan 10 S2: memoryview reports the
-                                        // builtin type name.
-                                        | "memoryview"
-                                        // Plan 10 S2 slice 2: PyCapsule ditto.
-                                        | "PyCapsule"
                                         // ppfix-random: Random instances
                                         // report "Random" (the class value
                                         // is the dotted marker).
                                         | "random.Random"
-                                        // Plan 10 S2 slice 3: weakref tokens
-                                        // report weakref.RefType (its
-                                        // __name__ reads ReferenceType).
-                                        | "_weakref_token"
-                                        | "_weakref_proxy"
                                         // 02.08 gap re-verify (issue #19):
                                         // type(C[int]) is typing._GenericAlias.
                                         | "typing._GenericAlias"
-                                        // T5-R2: the native CDLL opaque
+                                        // T5-R2 restore: the native CDLL opaque
                                         // reports CDLL / _FuncPtr.
                                         | "ctypes.CDLL"
                                         | "ctypes._FuncPtr"
@@ -6624,6 +6487,30 @@ fn call_value_inner_impl(
                                     so.name.as_str()
                                 };
                                 return Ok(builtins::interned_type(interp, tname));
+                            }
+                            // T5 openfd (gh #57): io.open(fd) streams answer
+                            // their REAL io class (type(open(0)) is
+                            // _io.TextIOWrapper); the <fdopen> marker gates
+                            // the arm so pre-existing Opaque("TextIOWrapper")
+                            // markers (sys.stdin etc.) keep their shape.
+                            if so.kind == ap_obj::ObjKind::Opaque
+                                && matches!(
+                                    so.name.as_str(),
+                                    "TextIOWrapper"
+                                        | "BufferedReader"
+                                        | "BufferedWriter"
+                                        | "BufferedRWPair"
+                                        | "BufferedRandom"
+                                        | "FileIO"
+                                )
+                                && so
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_str("<fdopen>")
+                                    .is_some()
+                            {
+                                return Ok(builtins::interned_type(interp, &so.name));
                             }
                         }
                     }
@@ -7996,12 +7883,67 @@ fn call_value_inner_impl(
                     }
                     if matches!(o.name.as_str(), "__str__new__" | "__bytes__new__") {
                         // (cls) -> zero value; (cls, value) -> the value.
+                        // B2/F1 (issue #48): when the RECEIVING class (args[0])
+                        // is a USER subclass of str, CPython's str.__new__(cls,
+                        // v) returns an instance OF cls carrying the text (the
+                        // i48 probe: class T(str) with __new__ →
+                        // super().__new__(cls, v); len(t)/repr(t)/format(t)
+                        // all read the payload). Mirror the tuple/list derived
+                        // __new__ arm below: allocate the UserInstance and park
+                        // __ap_str__ so eq/hash/len/str/repr answer from it.
+                        if o.name == "__str__new__" {
+                            let text = match args.get(1) {
+                                Some(Value::Str(s)) => s.clone(),
+                                Some(other) => PyString::new(
+                                    crate::builtins::py_str_of(other).unwrap_or_default(),
+                                ),
+                                None => PyString::new(String::new()),
+                            };
+                            let derived = match args.first() {
+                                Some(Value::Obj(co))
+                                    if co.kind == ap_obj::ObjKind::UserClass =>
+                                {
+                                    // 02.09b P7 sequencing (type_ref guard is a
+                                    // statement temporary, then class_ref).
+                                    let t_upgrade = co
+                                        .type_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .as_ref()
+                                        .and_then(|w| w.upgrade());
+                                    match t_upgrade {
+                                        Some(t) => Some(t),
+                                        None => co
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone(),
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(t) = derived {
+                                let is_str = t.mro.lock().unwrap().iter().any(|m| m.name == "str");
+                                if is_str {
+                                    let obj = crate::classes::alloc_instance(&t);
+                                    if let Value::Obj(io) = &obj {
+                                        let _ = io
+                                            .attrs
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .set(
+                                                Value::Str(PyString::new("__ap_str__")),
+                                                Value::Str(text),
+                                            );
+                                    }
+                                    return Ok(obj);
+                                }
+                            }
+                            return Ok(Value::Str(text));
+                        }
                         return Ok(match args.get(1) {
                             Some(v) => v.clone(),
-                            None => match o.name.as_str() {
-                                "__str__new__" => Value::Str(PyString::new(String::new())),
-                                _ => Value::Bytes(Gc::new(Vec::new())),
-                            },
+                            None => Value::Bytes(Gc::new(Vec::new())),
                         });
                     }
                     // T2 (pygments `class combined(tuple)`: __new__ does
@@ -8391,6 +8333,10 @@ fn call_value_inner_impl(
                         // negative-index arm, so -1 became len-1 and
                         // slice(None, None, -1).indices(3) collapsed to
                         // (2, 2, -1) instead of (2, -1, -1).
+                        // (main/T5's independent A11 port — the
+                        // _PySlice_GetLongIndices shape — agrees on the same
+                        // CPython target; HEAD's landed, pin-tested version is
+                        // kept, with its saturating arithmetic.)
                         let dflt_lo = if step < 0 { i64::MAX } else { 0 };
                         let dflt_hi = if step < 0 { i64::MIN } else { i64::MAX };
                         let mut start = if matches!(lo, Value::None) {
@@ -8478,16 +8424,29 @@ fn call_value_inner_impl(
                     // warnings machinery writes formatted text to stderr.
                     if o.name.starts_with("__ap_stream_write") {
                         let text = args.first().cloned().unwrap_or(Value::None);
-                        let s = match &text {
-                            Value::Str(x) => x.as_str().to_string(),
-                            other => crate::builtins::py_str_of(other).unwrap_or_default(),
+                        // B2/F1 (issue #48): byte-level. A payload carrying a
+                        // lone surrogate must surface the strict-utf-8
+                        // UnicodeEncodeError at the console boundary (CPython
+                        // TextIOWrapper), never panic inside as_str().
+                        let bytes: Vec<u8> = match &text {
+                            Value::Str(x) => x.as_bytes().to_vec(),
+                            other => crate::builtins::py_str_of(other)
+                                .unwrap_or_default()
+                                .into_bytes(),
                         };
-                        if o.name.ends_with("stderr__") {
-                            eprint!("{s}");
-                        } else {
-                            interp.write_out(&s);
+                        if ap_obj::wtf8::has_surrogates_bytes(&bytes) {
+                            return Err(crate::builtins::console_encode_error(&bytes));
                         }
-                        return Ok(Value::Int(ap_obj::Int::from_i64(s.len() as i64)));
+                        if o.name.ends_with("stderr__") {
+                            use std::io::Write as _;
+                            let _ = std::io::stderr().write_all(&bytes);
+                        } else {
+                            interp.write_out_bytes(&bytes);
+                        }
+                        // CPython: write() returns the CODE POINT count.
+                        return Ok(Value::Int(ap_obj::Int::from_i64(
+                            ap_obj::wtf8::cp_len(&bytes) as i64,
+                        )));
                     }
                     if o.name.starts_with("__ap_stream_flush") {
                         return Ok(Value::None);
@@ -8695,32 +8654,10 @@ fn call_value_inner_impl(
                                     }
                                 };
                                 let same = ap_obj::dict::values_eq(&x, &y);
-                                // Issue #9: str-SUBCLASS instances are str
-                                // values in CPython — str.__eq__ compares
-                                // the PAYLOAD (identity-eq alone returns
-                                // false for s == 'abc').
-                                let out = if !same {
-                                    let xs = crate::classes::str_derived_payload(&x);
-                                    let ys = crate::classes::str_derived_payload(&y);
-                                    match (&xs, &ys) {
-                                        (Some(a), Some(b)) => a == b,
-                                        (Some(a), None) => match &y {
-                                            Value::Str(sv) => a == sv.as_str(),
-                                            _ => false,
-                                        },
-                                        (None, Some(b)) => match &x {
-                                            Value::Str(sv) => sv.as_str() == b,
-                                            _ => false,
-                                        },
-                                        _ => false,
-                                    }
-                                } else {
-                                    true
-                                };
                                 let out = if base.trim_start_matches('_') == "eq" {
-                                    out
+                                    same
                                 } else {
-                                    !out
+                                    !same
                                 };
                                 return Ok(Value::Bool(out));
                             }
@@ -8751,13 +8688,7 @@ fn call_value_inner_impl(
                                             if !has_int_payload {
                                                 match attrs
                                                     .get(&Value::Str(PyString::new("_value_")))
-                                                    .or_else(|| {
-                                                        // Issue #9: str-subclass
-                                                        // instances hash by payload.
-                                                        attrs.get(&Value::Str(PyString::new(
-                                                            "__ap_str__",
-                                                        )))
-                                                    }) {
+                                                {
                                                     Some(p) => Some(p.clone()),
                                                     None => None,
                                                 }
@@ -9076,23 +9007,12 @@ fn call_value_inner_impl(
                             .unwrap_or(Value::None);
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
                             let obj = crate::classes::alloc_instance(&t);
-                            // Issue #9: str-SUBCLASS custom __new__ chains
-                            // (pygments pattern) — super().__new__(cls, v)
-                            // parks the string payload so repr/eq/len answer
-                            // from it (CPython: str.__new__(cls, v)).
-                            if let Some(s) = crate::classes::str_derived_payload_of_class(&t) {
-                                let val = args.get(1).cloned().unwrap_or(Value::None);
-                                if let Value::Str(sv) = val {
-                                    if let Value::Obj(io) = &obj {
-                                        let _ =
-                                            io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                                                Value::Str(PyString::new("__ap_str__")),
-                                                Value::Str(sv.clone()),
-                                            );
-                                    }
-                                    let _ = s;
-                                }
-                            }
+                            // B2/F1 (issue #48): a str-derived class's
+                            // __new__ chain ends here when super().__new__
+                            // resolves to the object slot — the text argument
+                            // (args[1], after cls) is the payload CPython's
+                            // str.__new__(cls, v) would store.
+                            park_str_payload_for(&t, &obj, args.get(1));
                             return Ok(obj);
                         }
                         return Ok(Value::None);
@@ -9102,7 +9022,9 @@ fn call_value_inner_impl(
                     if o.name == "__object_new2__" {
                         let subject = args.first().cloned().unwrap_or(Value::None);
                         if let Some(t) = crate::classes::type_of(interp, &subject) {
-                            return Ok(crate::classes::alloc_instance(&t));
+                            let obj = crate::classes::alloc_instance(&t);
+                            park_str_payload_for(&t, &obj, args.get(1));
+                            return Ok(obj);
                         }
                         return Ok(Value::None);
                     }
@@ -9256,6 +9178,30 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, "methodcaller"));
                                     }
+                                    // T5 openfd (gh #57): io.open(fd) streams
+                                    // report their REAL io class (type(open(0))
+                                    // is _io.TextIOWrapper); <fdopen> gates the
+                                    // arm so pre-existing Opaque("TextIOWrapper")
+                                    // markers keep their shape.
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "TextIOWrapper"
+                                                | "BufferedReader"
+                                                | "BufferedWriter"
+                                                | "BufferedRWPair"
+                                                | "BufferedRandom"
+                                                | "FileIO"
+                                        )
+                                        && so
+                                            .attrs
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .get_str("<fdopen>")
+                                            .is_some()
+                                    {
+                                        return Ok(builtins::interned_type(interp, &so.name));
+                                    }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && so.name.starts_with("<itemgetter:")
                                     {
@@ -9263,17 +9209,6 @@ fn call_value_inner_impl(
                                     }
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "super" {
                                         return Ok(builtins::interned_type(interp, "super"));
-                                    }
-                                    // Issue #5: hashlib hasher bound markers
-                                    // report builtin_function_or_method (bound
-                                    // C method), not "method".
-                                    if so.kind == ap_obj::ObjKind::BoundMethod
-                                        && so.name.starts_with("<hashlib.")
-                                    {
-                                        return Ok(builtins::interned_type(
-                                            interp,
-                                            "builtin_function_or_method",
-                                        ));
                                     }
                                     // T2 gate finding 3: type(int | str) is
                                     // types.UnionType, repr'd
@@ -9344,17 +9279,6 @@ fn call_value_inner_impl(
                                         // import RuntimeError.
                                         let tn = match subject {
                                             Value::Obj(o) => {
-                                                // Plan 10 S2 slice 3: weakref
-                                                // tokens report the interned
-                                                // "ref" Type (its __name__ reads
-                                                // ReferenceType — CPython
-                                                // type(weakref.ref(x))).
-                                                if o.kind == ap_obj::ObjKind::Opaque
-                                                    && (o.name == "_weakref_token"
-                                                        || o.name == "_weakref_proxy")
-                                                {
-                                                    "ref".to_string()
-                                                } else
                                                 // 02.08-full part 1: named
                                                 // native iterators report
                                                 // their function name (s012
@@ -9392,20 +9316,13 @@ fn call_value_inner_impl(
                                                                 | "statvfs_result"
                                                                 | "struct_time"
                                                                 | "bytearray"
-                                                                // Plan 10 S2: memoryview
-                                                                // reports the builtin
-                                                                // type name.
-                                                                | "memoryview"
-                                                                // Plan 10 S2 slice 2:
-                                                                // PyCapsule ditto.
-                                                                | "PyCapsule"
                                                                 // ppfix-random: Random
                                                                 // instances report
                                                                 // "Random" (the class
                                                                 // value is the dotted
                                                                 // module marker).
                                                                 | "random.Random"
-                                                                // T5-R2: native CDLL
+                                                                // T5-R2 restore: native CDLL
                                                                 // opaque reports CDLL.
                                                                 | "ctypes.CDLL"
                                                                 | "ctypes._FuncPtr"
@@ -9423,29 +9340,6 @@ fn call_value_inner_impl(
                                                     } else {
                                                         o.name.as_str().to_string()
                                                     }
-                                                } else if o.kind == ap_obj::ObjKind::Opaque
-                                                    && o.name.ends_with("_HASH")
-                                                {
-                                                    // Issue #5: hashlib hash objects
-                                                    // are _hashlib.HASH (bare __name__
-                                                    // "HASH"; qualified form is repr).
-                                                    let t = builtins::interned_type(
-                                                        interp,
-                                                        "_hashlib.HASH",
-                                                    );
-                                                    if let Value::Obj(to) = &t {
-                                                        let mut rep = to
-                                                            .repr_text
-                                                            .lock()
-                                                            .unwrap_or_else(|p| p.into_inner());
-                                                        if rep.is_none() {
-                                                            *rep = Some(
-                                                                "<class '_hashlib.HASH'>"
-                                                                    .to_string(),
-                                                            );
-                                                        }
-                                                    }
-                                                    return Ok(t);
                                                 } else if o.kind == ap_obj::ObjKind::Function
                                                     && o.attrs
                                                         .lock()
@@ -10422,11 +10316,6 @@ fn call_function(
         free_cells,
         locals,
     ));
-    // Frame-eval seam: stamp the def's registry key so the ce bridge's
-    // PyCode_Addr2Line resolves this frame's code to its line table.
-    frame
-        .fn_key
-        .set(std::sync::Arc::as_ptr(&entry.def) as usize);
     // B5: nested-def scope classification resolves against THIS function's
     // defining-module table (exact lookup; no cross-module richest-wins).
     frame.scope_table.set(entry.scope_table);
@@ -10781,24 +10670,6 @@ fn bind_params(
         .filter(|p| matches!(p.kind, ParamKind::PosOnly | ParamKind::PosOrKw))
         .collect();
     let mut pos_consumed = 0usize;
-    // Issue #35: per-param ordinal into the function object's DEF-TIME
-    // defaults tuple — position defaults only, SOURCE ORDER (count of
-    // defaulted params preceding this one), so the index is stable whether
-    // the call binds this param positionally or via its default (the old
-    // runtime counter drifted once a preceding default was overridden).
-    // KwOnly defaults live in __kwdefaults__ instead.
-    let mut default_ordinals: HashMap<String, usize> = HashMap::new();
-    {
-        let mut next = 0usize;
-        for p in &def.params {
-            if matches!(p.kind, ParamKind::PosOnly | ParamKind::PosOrKw) {
-                if p.default.is_some() {
-                    default_ordinals.insert(p.name.clone(), next);
-                    next += 1;
-                }
-            }
-        }
-    }
     // s025: CPython checks TOO-MANY-POSITIONAL before binding (a kw_only
     // field after the KW_ONLY marker must NOT count as a positional slot,
     // and the arity error must fire before any missing-kw-only error — the
@@ -10863,17 +10734,7 @@ fn bind_params(
         } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
-            // Issue #35: bind from the DEFAULTS STORED ON THE FUNCTION
-            // OBJECT at def time (CPython __defaults__ semantics — the
-            // mutable default is ONE shared object across calls). Re-derive
-            // only when the stored tuple is missing (marker entries built
-            // outside a def statement's execution).
-            let stored = o.defaults.lock().unwrap_or_else(|p| p.into_inner());
-            let v = match default_ordinals.get(&p.name).and_then(|ix| stored.get(*ix)) {
-                Some(v) => v.clone(),
-                None => eval_default(interp, o, d)?,
-            };
-            drop(stored);
+            let v = eval_default(interp, o, d)?;
             set(&mut locals, &p.name, v);
         } else {
             return Err(raise(
@@ -10893,19 +10754,7 @@ fn bind_params(
         if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
-            // KwOnly: stored __kwdefaults__ dict (def-time evaluated).
-            let v = match o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("__kwdefaults__")))
-            {
-                Some(Value::Dict(kd)) => match kd.get(&Value::Str(PyString::new(p.name.clone()))) {
-                    Some(v) => v.clone(),
-                    None => eval_default(interp, o, d)?,
-                },
-                _ => eval_default(interp, o, d)?,
-            };
+            let v = eval_default(interp, o, d)?;
             set(&mut locals, &p.name, v);
         } else if matches!(p.kind, ParamKind::KwOnly) {
             return Err(raise(
@@ -11037,7 +10886,7 @@ fn bind_params(
             match locals.get(name) {
                 Some(Loc::Slot(slot)) => {
                     let cell = my_cells.get_mut(name).unwrap();
-                    *cell.borrow_mut() = slot.borrow().clone();
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = slot.borrow().clone();
                     locals.insert(name.clone(), Loc::CellSlot(cell.clone()));
                 }
                 // 02.04: forward-classified cells that are NOT bound yet
@@ -11107,10 +10956,9 @@ fn bind_params(
                         .get(name)
                         .and_then(|loc| match loc {
                             Loc::Slot(s) => s.borrow().clone(),
-                            Loc::CellSlot(c) => c.borrow().clone(),
+                            Loc::CellSlot(c) => c.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                         });
-                    let cell: CellSlot =
-                        CellSlotHandle(Arc::new(std::cell::RefCell::new(slot_val)));
+                    let cell: CellSlot = CellSlotHandle(Arc::new(std::sync::Mutex::new(slot_val)));
                     free_cells.insert(name.clone(), cell);
                     wired = true;
                 }
@@ -13416,25 +13264,6 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
     // backing list — `while self._exit_callbacks:` (contextlib) mutates the
     // deque in the loop condition. Value::is_truthy has no per-object state.
     if let Value::Obj(o) = v {
-        // Plan 10 S2 slice 2: capsule truthiness is ALWAYS True (CPython
-        // PyCapsule tp_bool: nonzero whenever the pointer field is
-        // non-NULL, which New enforces; probed bool(capsule) == True).
-        if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
-            return Ok(Some(true));
-        }
-        // Plan 10 S2: memoryview truthiness = window length != 0
-        // (CPython sized-container semantics).
-        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
-            let n = o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<len>")))
-                .and_then(|x| x.as_int())
-                .and_then(|x| x.to_i64())
-                .unwrap_or(0);
-            return Ok(Some(n != 0));
-        }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "deque" {
             let n = o
                 .attrs
@@ -13443,6 +13272,22 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
                 .get(&Value::Str(PyString::new("<items>")))
                 .map(|v| match v {
                     Value::List(l) => l.len(),
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            return Ok(Some(n != 0));
+        }
+        // T5 forkexec (gh #62): bytearray (Opaque "<data>" buffer) — the
+        // subprocess errpipe parse branches on `if errpipe_data:` over a
+        // bytearray; the Opaque default-truthy made the empty pipe parse.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" {
+            let n = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<data>")))
+                .map(|v| match v {
+                    Value::Bytes(b) => b.len(),
                     _ => 0,
                 })
                 .unwrap_or(0);
@@ -13942,28 +13787,6 @@ fn class_protocol_builtin(
             let (re, im) = complex_parts(subject.unwrap()).unwrap_or((0.0, 0.0));
             Some(Ok(Value::Bool(re != 0.0 || im != 0.0)))
         }
-        // Plan 10 S2: memoryview truthiness = window length != 0 (the
-        // builtin bool() route; user_truthiness only serves instances).
-        "bool" if matches!(subject, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview") =>
-        {
-            let n = match subject {
-                Some(Value::Obj(o)) => o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("<len>")))
-                    .and_then(|x| x.as_int())
-                    .and_then(|x| x.to_i64())
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            Some(Ok(Value::Bool(n != 0)))
-        }
-        // Plan 10 S2 slice 2: bool(capsule) is ALWAYS True (the builtin
-        // bool() route; probed CPython 3.14.7).
-        "bool" if matches!(subject, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule") => {
-            Some(Ok(Value::Bool(true)))
-        }
         "bool" if is_user_instance => Some(match user_truthiness(interp, subject.unwrap()) {
             Ok(Some(b)) => Ok(Value::Bool(b)),
             Ok(None) => Ok(Value::Bool(subject.unwrap().is_truthy())),
@@ -14001,11 +13824,6 @@ fn class_protocol_builtin(
                     _ => None,
                 };
                 payload_repr.unwrap_or_else(|| {
-                    // Issue #9: str-SUBCLASS instances are str values —
-                    // repr(s) is str.__repr__ of the PAYLOAD (quoted).
-                    if let Some(s) = crate::classes::str_derived_payload(subject.unwrap()) {
-                        return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(&s))));
-                    }
                     Ok(Value::Str(PyString::new(default_instance_repr(
                         subject.unwrap(),
                     ))))
@@ -14205,15 +14023,6 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                         return Some(Ok(crate::builtins::interned_type(interp, "Random")));
                     }
-                    // Plan 10 S2 slice 3: weakref tokens report
-                    // weakref.RefType (the interned "ref" Type — CPython:
-                    // type(weakref.ref(x)) is weakref.ReferenceType,
-                    // __name__ == "ReferenceType").
-                    if o.kind == ap_obj::ObjKind::Opaque
-                        && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
-                    {
-                        return Some(Ok(crate::builtins::interned_type(interp, "ref")));
-                    }
                     if o.kind == ap_obj::ObjKind::Iterator {
                         let t = crate::builtins::interned_type(interp, &o.name);
                         return Some(Ok(t));
@@ -14224,6 +14033,31 @@ fn class_protocol_builtin(
                     // _check_methods subclasshook probes.
                     if o.kind == ap_obj::ObjKind::Opaque
                         && matches!(o.name.as_str(), "dict_keys" | "dict_values" | "dict_items")
+                    {
+                        let t = crate::builtins::interned_type(interp, &o.name);
+                        return Some(Ok(t));
+                    }
+                    // T5 openfd (gh #57): io.open(fd) streams report their
+                    // REAL io class — type(open(0)) is _io.TextIOWrapper,
+                    // type(io.open(fd,'rb')) is _io.BufferedReader, etc.
+                    // (fd-open streams are Opaque("TextIOWrapper"|…) with the
+                    // <fdopen> marker; type-name-only routing would answer
+                    // object and break subprocess's isinstance dance.)
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && matches!(
+                            o.name.as_str(),
+                            "TextIOWrapper"
+                                | "BufferedReader"
+                                | "BufferedWriter"
+                                | "BufferedRWPair"
+                                | "BufferedRandom"
+                                | "FileIO"
+                        )
+                        && o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_str("<fdopen>")
+                            .is_some()
                     {
                         let t = crate::builtins::interned_type(interp, &o.name);
                         return Some(Ok(t));
@@ -14309,18 +14143,6 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, &cls);
                         return Some(Ok(t));
                     }
-                    // Issue #5: hashlib hash objects are _hashlib.HASH —
-                    // __name__ bare "HASH", repr <class '_hashlib.HASH'>.
-                    if o.kind == ap_obj::ObjKind::Opaque && o.name.ends_with("_HASH") {
-                        let t = crate::builtins::interned_type(interp, "_hashlib.HASH");
-                        if let Value::Obj(to) = &t {
-                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
-                            if rep.is_none() {
-                                *rep = Some("<class '_hashlib.HASH'>".to_string());
-                            }
-                        }
-                        return Some(Ok(t));
-                    }
                 }
             }
             let v = args.first()?;
@@ -14393,15 +14215,6 @@ fn class_protocol_builtin(
                 // are _GenericAlias instances, NOT object).
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "typing._GenericAlias" {
                     let t = crate::builtins::interned_type(interp, "typing._GenericAlias");
-                    return Some(Ok(t));
-                }
-                // Plan 10 S2 slice 3: weakref tokens report weakref.RefType
-                // (the interned "ref" Type — its __name__ reads
-                // ReferenceType; CPython: type(weakref.ref(x))).
-                if o.kind == ap_obj::ObjKind::Opaque
-                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
-                {
-                    let t = crate::builtins::interned_type(interp, "ref");
                     return Some(Ok(t));
                 }
                 // A-3 item 5: opaque native result records report their own
@@ -15699,18 +15512,6 @@ fn user_compare_value(
                         return Some(val.clone());
                     }
                 }
-                // Issue #9: str-SUBCLASS instances are str values in CPython —
-                // eq/hash against plain str compares the PAYLOAD.
-                if let Some(val) = o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("__ap_str__")))
-                {
-                    if matches!(val, Value::Str(_)) {
-                        return Some(val.clone());
-                    }
-                }
             }
         }
         None
@@ -15800,44 +15601,7 @@ fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     None
 }
 
-/// ce-bridge face for the interpreter's own attr route (the objproto
-/// vtable's primitive/module receiver arm routes here so C-side attr reads
-/// see the same surface Python-level LoadAttr sees - dict.keys etc).
-pub(crate) fn attr_get_for_ce(
-    interp: &Arc<Interpreter>,
-    obj: &Value,
-    name: &str,
-) -> Result<Option<Value>, Flow> {
-    attr_get(interp, obj, name)
-}
-
 fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option<Value>, Flow> {
-    // Plan 10 S2: a RELEASED memoryview raises the CPython ValueError on
-    // EVERY attribute read (format/nbytes/readonly included) — gate ahead
-    // of the whole walk (the arm cannot express this from native_attr,
-    // which is Option-valued).
-    if let Value::Obj(o) = obj {
-        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
-            let released = o
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&Value::Str(PyString::new("<released>")))
-                .map(|v| matches!(v, Value::Bool(true)))
-                .unwrap_or(false);
-            if released
-                && !matches!(
-                    name,
-                    "release" | "__exit__" | "__release_buffer__" | "__enter__"
-                )
-            {
-                return Err(raise(
-                    "ValueError",
-                    "operation forbidden on released memoryview object",
-                ));
-            }
-        }
-    }
     // hp-lazydunders: bound-method mint fast path for PRIMITIVE receivers
     // (dict/list/set/frozenset/str). The full walk below is ~1200 lines of
     // sequential kind/name checks; a Dict receiver asking for "get" (the
@@ -16080,15 +15844,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     "typing._GenericAlias",
                 )));
             }
-            // Plan 10 S2 slice 3: weakref tokens answer __class__ with the
-            // interned weakref.ref Type (its __name__ reads ReferenceType —
-            // CPython: type(weakref.ref(x)) is weakref.ReferenceType).
-            if o.kind == ap_obj::ObjKind::Opaque
-                && (o.name == "_weakref_token" || o.name == "_weakref_proxy")
-                && name == "__class__"
-            {
-                return Ok(Some(crate::builtins::interned_type(interp, "ref")));
-            }
         }
         // 02.08 gap re-verify (issue #19): alias placeholders answer
         // __module__ from the ORIGIN's module (CPython _GenericAlias.__init__
@@ -16120,15 +15875,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         }
         let tname = match obj {
             Value::Frozen(_) => "frozenset",
-            // Plan 10 S2 slice 3: weakref tokens report the interned "ref"
-            // Type (its __name__ reads ReferenceType — CPython
-            // type(weakref.ref(x))).
-            Value::Obj(o)
-                if o.kind == ap_obj::ObjKind::Opaque
-                    && (o.name == "_weakref_token" || o.name == "_weakref_proxy") =>
-            {
-                "ref"
-            }
             // 02.08-full part 1: named native iterators report their
             // function name as the class (s012 type(itertools.count(1))).
             Value::Obj(o)
@@ -16168,18 +15914,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // s015: native deque instances are Opaque("deque")
                             // — CPython reports collections.deque.__name__.
                             | "deque"
-                            // Plan 10 S2: memoryview instances report
-                            // memoryview (the interned builtin type name).
-                            | "memoryview"
-                            // Plan 10 S2 slice 2: PyCapsule ditto.
-                            | "PyCapsule"
                             // ppfix-random: Random instances report "Random".
                             | "random.Random"
-                            // Plan 10 S2 slice 3: weakref tokens report the
-                            // interned "ref" Type (its __name__ reads
-                            // ReferenceType — CPython type(weakref.ref(x))).
-                            | "_weakref_token"
-                            | "_weakref_proxy"
                             // s016: dict views report dict_keys/values/items —
                             // the interned types carry the protocol dicts the
                             // collections.abc KeysView/ItemsView/ValuesView
@@ -16197,24 +15933,36 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     o.name.as_str()
                 }
             }
-            // Issue #5: hashlib hash objects report _hashlib.HASH —
-            // __name__ is the bare "HASH"; the qualified form is the repr.
-            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name.ends_with("_HASH") => {
-                let t = crate::builtins::interned_type(interp, "_hashlib.HASH");
-                if let Value::Obj(to) = &t {
-                    let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
-                    if rep.is_none() {
-                        *rep = Some("<class '_hashlib.HASH'>".to_string());
-                    }
-                }
-                return Ok(Some(t));
-            }
             // 02.08 (s029): operator.itemgetter/methodcaller markers
             // report their CPython class names via __class__.
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") =>
             {
                 "itemgetter"
+            }
+            // T5 openfd (gh #57): io.open(fd) streams report their REAL io
+            // class via __class__/type() (CPython type(open(0)) is
+            // _io.TextIOWrapper) — the <fdopen> marker gates the arm so the
+            // pre-existing sys.stdin Opaque("TextIOWrapper") keeps its
+            // historical shape.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(
+                        o.name.as_str(),
+                        "TextIOWrapper"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                            | "FileIO"
+                    )
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("<fdopen>")
+                        .is_some() =>
+            {
+                o.name.as_str()
             }
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<methodcaller:") =>
@@ -16265,44 +16013,50 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // module placeholder), and _not_given/_auto_null repr plumbing probes
     // None dunders too. Without this the import died with
     // AttributeError: 'NoneType' object has no attribute '__repr__'.
-    // Issue #2 (byte-exact): NoneType dunder reads are now an ALLOWLIST of
-    // CPython's real NoneType surface (dir(None)) instead of a denylist —
-    // the blanket marker served '__notes__' (dunder-shaped!), so
-    // TracebackException's getattr(exc, '__notes__', None) returned a
-    // callable marker instead of the default, and format_exc appended its
-    // repr as a phantom __notes__ line. Names outside CPython's surface now
-    // raise AttributeError exactly like CPython (the getattr-with-default
-    // callers — attrs closure probes, abc __isabstractmethod__, pytest
-    // async probes — all relied on the default anyway; see the historical
-    // exclusions below, now simply absent from the allowlist).
     if matches!(obj, Value::None)
         && name.starts_with("__")
         && name.ends_with("__")
         && name.len() > 4
-        && matches!(
+        && !matches!(
             name,
-            "__bool__"
-                | "__class__"
-                | "__delattr__"
-                | "__doc__"
-                | "__eq__"
-                | "__format__"
-                | "__ge__"
-                | "__getattribute__"
-                | "__gt__"
-                | "__hash__"
-                | "__init__"
-                | "__le__"
-                | "__lt__"
-                | "__ne__"
-                | "__new__"
-                | "__reduce__"
-                | "__reduce_ex__"
-                | "__repr__"
-                | "__setattr__"
-                | "__sizeof__"
-                | "__str__"
-                | "__subclasshook__"
+            "__class__" | "__dict__" | "__doc__" | "__new__"
+                // A-1 fix (attrs _create_slots_class): getattr(item,
+                // "__closure__", None) over the class dict hits a None value
+                // (an erased cell slot); CPython raises AttributeError so the
+                // default None kicks in. Serving a callable marker made the
+                // closure-rewrite loop iterate a function ->
+                // "'function' object is not iterable" (scrapy gate blocker).
+                | "__closure__" | "__code__" | "__defaults__" | "__kwdefaults__"
+                | "__globals__" | "__module__" | "__qualname__" | "__annotations__"
+                | "__wrapped__" | "__self__" | "__func__" | "__text_signature__"
+                // 02.08 (s031/s016): getattr(x, "__isabstractmethod__",
+                // False) must fall to the DEFAULT for non-abstract values —
+                // Mapping.__reversed__ = None (concrete!) was probed with
+                // getattr and our virtual marker made it truthy-abstract,
+                // keeping __reversed__ in __abstractmethods__ (MyMap
+                // uninstantiable; abc abstract enforcement regression).
+                | "__isabstractmethod__"
+                // T2 fix (pytest 9 python.py:173): pytest probes
+                // hasattr(result, "__await__") or hasattr(result,
+                // "__aiter__") on the test's return value (None for a sync
+                // test) and calls async_fail when either is found. CPython's
+                // NoneType has NO async/iter/context dunder surface. Serving
+                // a virtual marker here made every sync test raise
+                // Failed("async def functions are not natively supported").
+                //
+                // CPython NoneType surface: __bool__, __class__, __delattr__,
+                // __doc__, __eq__, __format__, __ge__, __getattribute__,
+                // __gt__, __hash__, __init__, __le__, __lt__, __ne__,
+                // __new__, __reduce__, __reduce_ex__, __repr__, __setattr__,
+                // __sizeof__, __str__, __subclasshook__. Everything else
+                // raises AttributeError. Keep enum's None-placeholder probes
+                // working: __new__/__class__/__doc__ stay served above.
+                | "__await__" | "__aiter__" | "__anext__" | "__asend__"
+                | "__call__" | "__iter__" | "__next__"
+                | "__enter__" | "__exit__" | "__get__" | "__set__" | "__delete__"
+                | "__index__" | "__int__" | "__float__" | "__bytes__"
+                | "__length_hint__" | "__getitem__" | "__setitem__"
+                | "__delitem__" | "__len__" | "__contains__"
         )
     {
         // Same marker shape the object-virtual path answers with (classes.rs
@@ -16388,12 +16142,8 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             // T1 (inspect.signature chain): __defaults__/__kwdefaults__ on
             // marker fns — empty tuple / None (no bound defaults).
-            // Issue #35: USER functions serve the DEF-TIME stored tuple
-            // (CPython __defaults__ semantics); marker fns keep the empty
-            // tuple (their defaults vec is never populated).
             if name == "__defaults__" {
-                let stored = o.defaults.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                return Ok(Some(Value::Tuple(Gc::new(Tuple(stored)))));
+                return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
             }
             // 02.08f (s020): inspect.signature(abs) -> "(x, /)" — CPython
             // builtins carry __text_signature__; serve the well-known ones.
@@ -16698,10 +16448,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         }
     }
     if let Some(v) = builtins_modules::native_attr(obj, name) {
-        // T5-R2: the CDLL attr arm signals an access-time AttributeError
-        // (CPython __getattr__: dunder -> AttributeError(name); missing
-        // symbol -> AttributeError("dlsym(...)")) via the __ap_attr_err__
-        // marker — raise HERE so the text is CPython-exact.
+        // T5-R2 restore: the CDLL attr arm signals an access-time
+        // AttributeError (CPython __getattr__: dunder -> AttributeError(name);
+        // missing symbol -> AttributeError("dlsym(...)")) via the
+        // __ap_attr_err__ marker — raise HERE so the text is CPython-exact.
         if let Value::Obj(mo) = &v {
             if mo.kind == ap_obj::ObjKind::BuiltinFn && mo.name == "__ap_attr_err__" {
                 let msg = mo
@@ -17140,7 +16890,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     }
                                     let c =
                                         ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "cell");
-                                    let cur = cell.borrow().clone().unwrap_or(Value::None);
+                                    let cur = cell
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                        .unwrap_or(Value::None);
                                     let _ = c
                                         .attrs
                                         .lock()
@@ -17298,15 +17052,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         Value::Str(PyString::new("co_name")),
                         Value::Str(PyString::new(o.name.clone())),
                     );
-                    // Frame-eval seam (fix-t5-frameval): the def's registry
-                    // key rides the code stub so PyCode_Addr2Line resolves
-                    // this code object to its lowered line table.
-                    if let Some(def) = &sig {
-                        let _ = code.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                            Value::Str(PyString::new("__ap_fn_key__")),
-                            Value::Int(ap_obj::Int::from_i64(std::sync::Arc::as_ptr(def) as i64)),
-                        );
-                    }
                     // T1 (logging stack-walk): co_filename for findsource.
                     // W110: the DEFINING module's file (fn_entry_file),
                     // not the driver script — pytest cuts tracebacks by
@@ -17540,6 +17285,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     return Ok(Some(m));
                                 }
                                 return Ok(Some(entry.clone()));
+                            }
+                            // B2/F1 (issue #48): `super().__new__` inside a
+                            // str/bytes-derived class must reach the BUILTIN
+                            // __new__ slot (CPython: str.__new__(cls, v)
+                            // returns an instance of cls carrying the text),
+                            // not fall through to object.__new__ — the
+                            // fall-through allocated an empty instance and the
+                            // payload was never parked (class T(str) with
+                            // def __new__(cls, v): super().__new__(cls, v+"!")).
+                            if name == "__new__" && matches!(cls.name.as_str(), "str" | "bytes") {
+                                let m = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::BuiltinFn,
+                                    format!("__{}__new__", cls.name),
+                                );
+                                return Ok(Some(Value::Obj(m)));
                             }
                             if cls.name == "object" && name == "__new__" {
                                 let f = ap_obj::PyObject::new(
@@ -17785,7 +17545,12 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     rs::with_active(rs::CELL_BACKING_T_acc(), |reg| reg.get(&key).cloned())
                 };
                 if let Some(cell) = live {
-                    return Ok(Some(cell.borrow().clone().unwrap_or(Value::None)));
+                    return Ok(Some(
+                        cell.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ));
                 }
                 if let Some(v) = o
                     .attrs
@@ -17901,15 +17666,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             // the parked ORIGIN — __module__ from origin.__module__ (CPython
             // _GenericAlias.__init__), __name__/__qualname__ from the origin
             // name (getattr(C[int], '__name__') == 'C').
-            // Plan 10 S2 slice 3: weakref tokens answer __class__ with the
-            // interned weakref.ref Type (its __name__ reads ReferenceType).
-            ap_obj::ObjKind::Opaque if o.name == "_weakref_token" || o.name == "_weakref_proxy" => {
-                if name == "__class__" {
-                    let t = crate::builtins::interned_type(interp, "ref");
-                    return Ok(Some(t));
-                }
-                Ok(None)
-            }
             ap_obj::ObjKind::Opaque if o.name == "typing._GenericAlias" => {
                 let (origin, attrs_hit) = {
                     let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -18232,24 +17988,9 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // co_positions, ...); missing ones raise AttributeError
                 // mid-format. Answer safe defaults instead.
                 if o.name == "<traceback>" || o.name == "<frame>" || o.name == "<code>" {
-                    // Issue #2 (byte-exact): co_qualname on a synthetic
-                    // <code> reads its STORED attr (build_tb_chain / tb_node
-                    // set it); falling back to the stored co_name keeps
-                    // getattr(code, "co_qualname", None) from answering a
-                    // bare None where CPython has the qualname string.
-                    if name == "co_qualname" {
-                        let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(v) = attrs.get(&Value::Str(PyString::new("co_qualname"))) {
-                            return Ok(Some(v.clone()));
-                        }
-                        if let Some(v) = attrs.get(&Value::Str(PyString::new("co_name"))) {
-                            return Ok(Some(v.clone()));
-                        }
-                        return Ok(Some(Value::None));
-                    }
                     let default_val = match name {
                         "tb_lasti" | "f_lasti" => Some(Value::Int(ap_obj::Int::from_i64(0))),
-                        "f_trace" | "f_builtins" | "co_positions" => None,
+                        "f_trace" | "f_builtins" | "co_positions" | "co_qualname" => None,
                         "traceback" => None,
                         _ => None,
                     };
@@ -18399,6 +18140,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             | "NotADirectoryError"
                             | "IsADirectoryError"
                             | "ProcessLookupError"
+                            // T5 forkexec (gh #62): ChildProcessError is an
+                            // OSError subclass (waitpid ECHILD errno read;
+                            // Popen._try_wait catches it).
+                            | "ChildProcessError"
                     );
                     if !is_os_err {
                         return Ok(None);
@@ -18645,62 +18390,25 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         hit
                     };
                     if let Some(Value::Str(sv)) = str_payload {
-                        // Existence probe: methods that VALIDATE args first
-                        // (join etc.) return None on an empty probe — treat
-                        // the CPython str surface names as bindable too
-                        // (issue #9: pygments S('x').join(...) chain).
-                        let probe =
-                            crate::methods::call_method(interp, &Value::Str(sv.clone()), name, &[])
-                                .is_some()
-                                || matches!(
-                                    name,
-                                    "join"
-                                        | "split"
-                                        | "rsplit"
-                                        | "replace"
-                                        | "find"
-                                        | "rfind"
-                                        | "index"
-                                        | "rindex"
-                                        | "count"
-                                        | "startswith"
-                                        | "endswith"
-                                        | "strip"
-                                        | "lstrip"
-                                        | "rstrip"
-                                        | "center"
-                                        | "ljust"
-                                        | "rjust"
-                                        | "zfill"
-                                        | "expandtabs"
-                                        | "partition"
-                                        | "rpartition"
-                                        | "splitlines"
-                                        | "encode"
-                                        | "format"
-                                        | "format_map"
-                                        | "removeprefix"
-                                        | "removesuffix"
-                                        | "translate"
-                                        | "maketrans"
-                                        | "casefold"
-                                        | "swapcase"
-                                        | "title"
-                                        | "capitalize"
-                                        | "islower"
-                                        | "isupper"
-                                        | "isalpha"
-                                        | "isdigit"
-                                        | "isalnum"
-                                        | "isspace"
-                                        | "istitle"
-                                        | "isascii"
-                                        | "isidentifier"
-                                        | "isprintable"
-                                        | "isnumeric"
-                                        | "isdecimal"
-                                );
-                        if probe {
+                        // B2/F1/issue #9: bind the str-method surface to the
+                        // PAYLOAD. The old probe called the method with an
+                        // empty arg list, which only answers for nullary names
+                        // (upper/lower/encode) — arg-taking methods (join,
+                        // format, partition) wrongly reported a miss and
+                        // `S("x").join([...])` raised AttributeError. The
+                        // arg-taking names bind unconditionally and surface
+                        // their own errors at CALL time (CPython binds the
+                        // descriptor regardless of arity).
+                        let nullary = crate::methods::call_method(
+                            interp,
+                            &Value::Str(sv.clone()),
+                            name,
+                            &[],
+                        )
+                        .is_some();
+                        if nullary
+                            || matches!(name, "join" | "format" | "partition" | "encode")
+                        {
                             let m = ap_obj::PyObject::with_self(
                                 ap_obj::ObjKind::BoundMethod,
                                 name,

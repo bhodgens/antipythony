@@ -1,0 +1,310 @@
+{
+  "capture": "wave-p",
+  "generated_utc": "2026-11-30T20:07:57Z",
+  "tree": {
+    "branch": "main",
+    "commit": "b1abbb72"
+  },
+  "binary": {
+    "path": "target-wave-p/release/antipythony",
+    "sha256": "7d7453346126a8a0e02957348db32b3710b479afc35741f6a33aed2782d723c7",
+    "freshness": "fresh CARGO_TARGET_DIR build 2026-11-30 13:02 MST; mtime > all crates/ sources; -V smoke OK; sha re-verified before each gate leg"
+  },
+  "reference": {
+    "python": "/opt/homebrew/bin/python3.14 (CPython 3.14.7)",
+    "same_host": true
+  },
+  "tier_policy": "gate leg APX_TIER=bytecode (env-sanitized per brief 3.0.3); tree0 leg recorded for lineage honesty; NEVER compare rows across tiers/lineages",
+  "quiet_window": {
+    "exploratory_leg_load": 5.17,
+    "gate_legs_load_range": "2.07-3.69 (1-min avg, all < 4)",
+    "wait": "no wait needed; load dropped below 4 within ~2 min of first poll (30-min budget unused)"
+  },
+  "p08": {
+    "procedure": "exploratory leg (load 5.17) then 3 gate legs (bytecode) + 1 tree0 lineage leg, all in quiet window; row passes only if ALL 3 gate ratios >= 1.0x",
+    "rows": [
+      {
+        "primitive": "sorted(list[int])",
+        "size": "48KiB",
+        "ratios_gate_leg_bytecode": [
+          0.832,
+          0.862,
+          0.852
+        ],
+        "median_ratio": 0.852,
+        "exploratory_ratio_bytecode": 0.857,
+        "tree0_gate1_ratio": 0.839,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.0606,
+        "antipythony_gbs_gate1": 0.0504
+      },
+      {
+        "primitive": "list.sort",
+        "size": "48KiB",
+        "ratios_gate_leg_bytecode": [
+          0.849,
+          0.871,
+          0.827
+        ],
+        "median_ratio": 0.849,
+        "exploratory_ratio_bytecode": 0.864,
+        "tree0_gate1_ratio": 0.839,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.0603,
+        "antipythony_gbs_gate1": 0.0512
+      },
+      {
+        "primitive": "sorted(list[int])",
+        "size": "1MiB",
+        "ratios_gate_leg_bytecode": [
+          0.901,
+          0.952,
+          0.921
+        ],
+        "median_ratio": 0.921,
+        "exploratory_ratio_bytecode": 0.945,
+        "tree0_gate1_ratio": 0.941,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.0433,
+        "antipythony_gbs_gate1": 0.039
+      },
+      {
+        "primitive": "list.sort",
+        "size": "1MiB",
+        "ratios_gate_leg_bytecode": [
+          0.905,
+          0.937,
+          0.933
+        ],
+        "median_ratio": 0.933,
+        "exploratory_ratio_bytecode": 0.905,
+        "tree0_gate1_ratio": 0.933,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.0433,
+        "antipythony_gbs_gate1": 0.0392
+      },
+      {
+        "primitive": "sorted(list[int])_1M",
+        "size": "1MiB",
+        "ratios_gate_leg_bytecode": [
+          0.856,
+          0.888,
+          0.887
+        ],
+        "median_ratio": 0.887,
+        "exploratory_ratio_bytecode": 0.897,
+        "tree0_gate1_ratio": 0.896,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.0319,
+        "antipythony_gbs_gate1": 0.0273
+      },
+      {
+        "primitive": "list.sort_1M",
+        "size": "1MiB",
+        "ratios_gate_leg_bytecode": [
+          0.897,
+          0.903,
+          0.9
+        ],
+        "median_ratio": 0.9,
+        "exploratory_ratio_bytecode": 0.9,
+        "tree0_gate1_ratio": 0.866,
+        "verdict": "FAIL",
+        "cpython_gbs_gate1": 0.032,
+        "antipythony_gbs_gate1": 0.0287
+      }
+    ],
+    "rows_passed": 0,
+    "verdict": "FAIL 0/6 - prior committed 1.008x on list.sort 1MiB did NOT reproduce on b1abbb72 (medians 0.849-0.933x); sort family remains dispatch-floor bound; honest-stop: within 0.85-0.93 of parity, below the 0.95 median stop line for groups -> rows routed to lever leaves, no more measurement iterations"
+  },
+  "p06": {
+    "gate_rows": {
+      "str.split 48KiB": 0.446,
+      "str.join 48KiB": 0.535,
+      "str.split 1MiB": 0.532,
+      "str.join 1MiB": 0.722
+    },
+    "verdict": "FAIL 0/4 as expected (fp-integrate-main levers NOT merged; lineage-honest main ~0.20x per issue #39); measured record-only, join 0.535/0.722, split 0.446/0.532"
+  },
+  "p10": {
+    "gate_rows": {
+      "json.loads 48KiB": 0.487,
+      "json.loads 1MiB": 0.294
+    },
+    "verdict": "FAIL 0/2 as expected (registry-insert ~985ns floor; nursery lever PENDING); loads 0.487/0.294"
+  },
+  "p09": {
+    "gate_rows": {
+      "dict.build": 0.188,
+      "dict.get": 0.28,
+      "dict.getitem": 0.327,
+      "dict.iter": 0.259,
+      "dict.build_32k": 0.187,
+      "dict.get_32k": 0.282,
+      "dict.getitem_32k": 0.326,
+      "dict.iter_32k": 0.256
+    },
+    "verdict": "FAIL 0/6 as expected (registry-insert + BoundMethod mint levers unmerged); getitem 0.222/0.327/0.326, build 0.184/0.188/0.187"
+  },
+  "gate_table_18rows": [
+    {
+      "row": 1,
+      "row_identity": "dict.getitem @6144 elem (49152B)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.222,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 2,
+      "row_identity": "dict.getitem @32768 elem (262144B)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.327,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 3,
+      "row_identity": "dict.getitem_32k (32000 elem)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.326,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 4,
+      "row_identity": "dict.build @6144",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.184,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 5,
+      "row_identity": "dict.build @32768",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.188,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 6,
+      "row_identity": "dict.build_32k",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.187,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 7,
+      "row_identity": "list.sort 48KiB (49152B = 6144 int)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.849,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs; pass = all 3 >= 1.0x"
+    },
+    {
+      "row": 8,
+      "row_identity": "list.sort 1MiB (1048576B)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.933,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs"
+    },
+    {
+      "row": 9,
+      "row_identity": "list.sort_1M (8000000B = 1M int)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.9,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs"
+    },
+    {
+      "row": 10,
+      "row_identity": "sorted(list[int]) 48KiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.852,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs"
+    },
+    {
+      "row": 11,
+      "row_identity": "sorted(list[int]) 1MiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.921,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs"
+    },
+    {
+      "row": 12,
+      "row_identity": "sorted(list[int])_1M",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.887,
+      "verdict": "FAIL",
+      "note": "median of 3 bytecode gate legs"
+    },
+    {
+      "row": 13,
+      "row_identity": "str.join 48KiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.535,
+      "verdict": "FAIL",
+      "note": "single gate leg (record-only; fp-integrate-main NOT merged)"
+    },
+    {
+      "row": 14,
+      "row_identity": "str.join 1MiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.722,
+      "verdict": "FAIL",
+      "note": "single gate leg (record-only)"
+    },
+    {
+      "row": 15,
+      "row_identity": "str.split 48KiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.446,
+      "verdict": "FAIL",
+      "note": "single gate leg (record-only)"
+    },
+    {
+      "row": 16,
+      "row_identity": "str.split 1MiB",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.532,
+      "verdict": "FAIL",
+      "note": "single gate leg (record-only)"
+    },
+    {
+      "row": 17,
+      "row_identity": "json.loads 48KiB (~71558B bucketed)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.487,
+      "verdict": "FAIL",
+      "note": ""
+    },
+    {
+      "row": 18,
+      "row_identity": "json.loads 1MiB (~1.03MB bucketed)",
+      "tier": "bytecode",
+      "ratio_vs_cpython": 0.294,
+      "verdict": "FAIL",
+      "note": ""
+    }
+  ],
+  "gate_summary": {
+    "rows_passing": 0,
+    "total": 18
+  },
+  "honest_stop": "no probe/harness edits made; no levers implemented; P06/P09/P10 measured once for the record per brief 3.3",
+  "raw_runs": {
+    "p08_exploratory_bytecode": "/tmp/wave-p-exploratory-bytecode.json",
+    "p08_gate1_bytecode": "/tmp/wave-p-gate1-bytecode.json",
+    "p08_gate2_bytecode": "/tmp/wave-p-gate2-bytecode.json",
+    "p08_gate3_bytecode": "/tmp/wave-p-gate3-bytecode.json",
+    "p08_gate1_tree0": "/tmp/wave-p-gate1-tree0.json",
+    "p06_gate1_bytecode": "/tmp/wave-p-gate1-bytecode-P06.json",
+    "p10_gate1_bytecode": "/tmp/wave-p-gate1-bytecode-P10.json",
+    "p09_gate1_bytecode": "/tmp/wave-p-gate1-bytecode-P09.json"
+  }
+}

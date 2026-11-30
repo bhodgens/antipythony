@@ -389,12 +389,86 @@ pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) 
 /// OWNER array-form mint in exports_containers).
 // (No Rust fn here: see apx_shim.c — the C side owns the varargs alias.)
 
-/// long PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
-/// 2-arg CPython face; forwards to the shim's spec-walker (the ONE OWNER).
+/// PyObject *PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
+/// FLAT-NAMESPACE CPython face (the symbol binary wheels like
+/// libtorch_python.dylib import). The registration itself stays with the
+/// shim's spec-walker (apx_PyType_FromSpec — the ONE OWNER, whose
+/// header-macro consumers keep the `long` index contract), but the RETURN
+/// here is CPython's: a NON-NULL PyTypeObject-shaped token handle on
+/// success, NULL only on failure WITH the indicator set.
+///
+/// R10 (issue #54): the pre-R10 face returned the raw spec-table INDEX,
+/// which CPython-ABI callers read as a PyObject* — index 0 is NULL, so
+/// pybind's get_function_record_PyTypeObject saw FromSpec "fail" with no
+/// pending error and its error_already_set ctor fired the
+/// "error indicator not set" RuntimeError inside initTorchFunctions.
 #[no_mangle]
-pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long {
+pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> PyObjPtr {
     extern "C" {
         fn apx_PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long;
     }
-    apx_PyType_FromSpec(spec, slots)
+    // T5-CPPFN (gh #63 band): the pybind function_record spec (name
+    // "pybind11_builtins.pybind11_detail_function_record_*") demands a
+    // REAL CPython-layout type block, not a CeKind::Type token — the
+    // caller immediately PyObject_New()s against the returned pointer and
+    // writes cpp_func_rec past its 16-byte head; Py_TYPE/GetFlags readers
+    // and pointer-identity compares walk ob_type. Mint the layout-backed
+    // type block (the TypeLayoutCell populate-in-place posture) and
+    // register it in the funcrec face.
+    //
+    // SAFETY: spec is a live caller pointer (the PyType_FromSpec ABI);
+    // the +0 name word is a static NUL-terminated C string per the
+    // PyType_Spec contract; single word read, bounded CStr walk.
+    let name_raw = unsafe { std::ptr::read_unaligned(spec as *const usize) };
+    let spec_name = if name_raw >= 0x1000 {
+        // SAFETY: spec->name is a live NUL-terminated C string per the
+        // PyType_Spec ABI (bounded walk; type spec names are short).
+        let mut bytes = Vec::new();
+        unsafe {
+            let mut p = name_raw as *const u8;
+            for _ in 0..256 {
+                let b = *p;
+                if b == 0 {
+                    break;
+                }
+                bytes.push(b);
+                p = p.add(1);
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let is_funcrec = spec_name.contains("pybind11_detail_function_record");
+    if is_funcrec {
+        return crate::exports_pyfunc::mint_funcrec_type_block(&spec_name) as PyObjPtr;
+    }
+    // SAFETY: apx_PyType_FromSpec is the C ABI shim fn registered by
+    // ap-ce; spec/slots are live caller pointers across the call and its
+    // negative return (with the indicator set by apx_type_register's
+    // err_set) is handled below.
+    let idx = unsafe { apx_PyType_FromSpec(spec, slots) };
+    if idx < 0 {
+        // apx_type_register already err_set() the SystemError — the
+        // CPython-exact NULL-on-failure WITH indicator contract.
+        return std::ptr::null_mut();
+    }
+    // The identity-stable type token over the registered spec (the same
+    // mint from_handle uses for UserClass round-trips): a CeKind::Type
+    // handle whose payload pins the spec index. Non-NULL is the contract.
+    crate::state::new_handle(
+        crate::state::CeKind::Type,
+        crate::state::CePayload::Type {
+            spec_index: idx as usize,
+        },
+    ) as PyObjPtr
+}
+
+/// Reverse: the layout-cell NAME for an address (trace diagnostics).
+pub fn name_for_cell(addr: usize) -> Option<&'static str> {
+    let addrs = layout_cell_addrs();
+    addrs
+        .iter()
+        .position(|a| *a as usize == addr)
+        .and_then(|i| crate::exports_typelayout::LAYOUT_NAMES.get(i).copied())
 }

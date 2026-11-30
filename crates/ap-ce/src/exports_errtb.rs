@@ -169,15 +169,24 @@ pub fn errtb_peek() -> Option<(String, String)> {
 pub type FrameRow = (String, String, i64, i64);
 
 /// Resolve the live Python frame chain, OUTERMOST FIRST
-/// (interp.py_frames order; sys._getframe(0) = the LAST row).
-pub type FrameQueryFn = unsafe extern "C" fn(*mut FrameBuf) -> c_int;
+/// (interp.py_frames order; sys._getframe(0) = the LAST row). The callee
+/// APPENDS rows into the caller's spare capacity via [`fill_frame_buf`];
+/// it must never drop the (uninitialized / stale) destination slots.
+pub type FrameQueryFn = fn(rows: &mut Vec<FrameRow>) -> c_int;
 
-/// The C-visible frame buffer the query fills (fixed capacity).
-#[repr(C)]
-pub struct FrameBuf {
-    pub rows: *mut FrameRow,
-    pub cap: usize,
-    pub len: usize,
+/// Append `rows` into `buf`'s SPARE CAPACITY (the caller sizes `buf` with
+/// `Vec::with_capacity`). `Vec::extend` writes into spare capacity WITHOUT
+/// dropping the destination bytes, so this never runs drop glue on the
+/// uninitialized (or stale, post-`clear`) slot contents. G8 (bughunt
+/// fixwave): the old frame-buffer fill assigned through a raw pointer
+/// (`*out.rows.add(i) = r`) into uninitialized slots — FrameRow carries
+/// String drop glue, so that was UB (drop of garbage bytes -> invalid free).
+/// Returns the number of rows appended.
+pub fn fill_frame_buf(buf: &mut Vec<FrameRow>, rows: Vec<FrameRow>) -> usize {
+    let start = buf.len();
+    let room = buf.capacity().saturating_sub(buf.len());
+    buf.extend(rows.into_iter().take(room));
+    buf.len() - start
 }
 
 /// Exception-subclass predicate: (raised class name, target class name) ->
@@ -228,22 +237,13 @@ pub fn frame_rows() -> Option<Vec<FrameRow>> {
     // with std::ptr::write (ap-run's runtime_frame_query does); a plain
     // assignment would drop the garbage slot and free an unallocated pointer.
     let mut storage: Vec<FrameRow> = Vec::with_capacity(CAP);
-    let mut buf = FrameBuf {
-        rows: storage.as_mut_ptr(),
-        cap: CAP,
-        len: 0,
-    };
-    // SAFETY: f is ap-run's installed frame-query fn (FrameQueryFn ABI,
-    // OnceLock first-wins); it fills at most buf.cap rows into the CAP-slot
-    // storage behind buf.rows, so callee writes stay in-bounds.
-    unsafe { (f)(&mut buf) };
-    if buf.len > CAP {
-        buf.len = CAP;
+    // The callee appends into the spare capacity via fill_frame_buf, which
+    // writes WITHOUT dropping the (uninitialized) slots — never construct a
+    // &mut to uninit FrameRow bytes (G8). Clamp to CAP afterwards.
+    let _ = (f)(&mut storage);
+    if storage.len() > CAP {
+        storage.truncate(CAP);
     }
-    // SAFETY: storage backs CAP FrameRow slots and buf.len was clamped to
-    // CAP by the check above, so every element in [0, buf.len) was
-    // initialised by the callee and set_len is sound.
-    unsafe { storage.set_len(buf.len) };
     Some(storage)
 }
 
@@ -300,6 +300,20 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
         return "Exception".to_string();
     }
     let h = exc as CeHandle;
+    // T5-CPPFN round-2: the layout-backed exception-class blocks (the
+    // py_exc_class face) are NOT CeObjects — read the tp_name word directly.
+    if crate::state::is_funcrec_block(h) {
+        // SAFETY: a minted exc-class block: tp_name@0x18 is the leaked
+        // class-name C string (bounded scan).
+        let tp = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
+        if tp >= 0x1000 {
+            // SAFETY: tp_name is the mint's leaked NUL-terminated string.
+            return unsafe { std::ffi::CStr::from_ptr(tp as *const std::ffi::c_char) }
+                .to_string_lossy()
+                .into_owned();
+        }
+        return "Exception".to_string();
+    }
     let o = &*h;
     let decoded = match o.payload.borrow().as_ref() {
         Some(CePayload::Str(s)) => Some(s.clone()),
@@ -313,8 +327,10 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
     decoded.unwrap_or_else(|| {
         // Fall back to the payload kind name (a Type handle named the
         // class; an unrecognized shape degrades to Exception — recorded).
-        match o.ob_type {
-            CeKind::Str => "Exception".to_string(),
+        // T5-RELSGV: kind recovery via the payload (the ob_type word is a
+        // layout-cell address now).
+        match o.payload.borrow().as_ref() {
+            Some(CePayload::Str(_)) => "Exception".to_string(),
             _ => "Exception".to_string(),
         }
     })
@@ -412,7 +428,11 @@ pub unsafe extern "C" fn PyErr_Fetch(
     };
     // The class token (a Str handle carrying the class name — the same
     // shape PyExc_* tokens have, so Restore/Fetch round-trips).
-    let exc_h = new_handle(CeKind::Str, CePayload::Str(st.class.clone()));
+    // T5-CPPFN round-2: the CLASS slot is a real CLASS object to C
+    // consumers (pybind's obj_class_name walks Py_TYPE->tp_name right
+    // after Fetch) — the layout-backed exception-class block, not a
+    // CeKind::Str token (whose ob_type discriminant derefs as a pointer).
+    let exc_h = crate::exports_pyfunc::exc_class_block(&st.class.clone());
     // The value: prefer the raised instance; a class+msg error renders
     // str(exc) (the message) per CPython's val = str-shaped instance.
     let val_h = match &st.instance {
@@ -770,11 +790,12 @@ fn code_handle_for(row: &FrameRow) -> PyObjPtr {
     match v {
         Some(v) => {
             let h = crate::state::from_value(&v);
-            // Frame-eval seam (fix-t5-frameval): stamp the frame row's
-            // Arc<FnDef> registry key onto the code handle so
-            // PyCode_Addr2Line resolves the line table. The runtime_frame_query
-            // fill now carries the fn key in the row's f_lasti slot (row.3,
-            // previously a constant -1); >0 marks a function frame.
+            // Frame-eval seam (fix-t5-frameval, restored from the frameval
+            // leaf): stamp the frame row's Arc<FnDef> registry key onto the
+            // code handle so PyCode_Addr2Line resolves the line table. The
+            // runtime_frame_query fill carries the fn key in the row's
+            // f_lasti slot (row.3, previously a constant -1); >0 marks a
+            // function frame.
             if row.3 > 0 {
                 let key = ap_obj::Int::from_i64(row.3);
                 if let Some(CePayload::Opaque(o)) = unsafe {

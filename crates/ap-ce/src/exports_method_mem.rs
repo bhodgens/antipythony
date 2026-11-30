@@ -94,18 +94,8 @@ pub extern "C" fn apx_PyFunction_Type() -> PyObjPtr {
 }
 
 fn type_token(name: &str) -> PyObjPtr {
-    // T5 R3: identity-stable mint (the CPython data-symbol dialect — the
-    // _Type tokens are process-lifetime singletons). One cache keyed by
-    // the type name; first mint wins.
-    static CACHE: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, p)) = g.iter().find(|(n, _)| n == name) {
-        return *p as PyObjPtr;
-    }
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Type, name);
-    let p = new_handle(CeKind::Opaque, CePayload::Opaque(o)) as usize;
-    g.push((name.to_string(), p));
-    p as PyObjPtr
+    new_handle(CeKind::Opaque, CePayload::Opaque(o)) as PyObjPtr
 }
 
 /// The owned type NAME behind a handle (the objectproto vtable's
@@ -370,6 +360,9 @@ pub unsafe extern "C" fn PyMutex_Lock(m: *mut c_void) {
     }
     // Install the state on first use (CPython: static PyMutex m = {0}) and
     // immediately release the registry lock — the Arc keeps the state alive.
+    // Audit 2026-11-28 finding 6 (main/T5) found the same shape as G2: no
+    // registry guard may outlive the parking loop (it was a non-reentrant
+    // re-lock deadlock). mutex_state_or_install drops the guard before return.
     let st = mutex_state_or_install(m as usize);
     let mut guard = st.park.lock().unwrap_or_else(|p| p.into_inner());
     while st.locked.swap(true, std::sync::atomic::Ordering::Acquire) {
@@ -625,14 +618,6 @@ pub extern "C" fn PyGILState_Check() -> c_int {
         0
     }
 }
-
-// PyEval_SaveThread / PyEval_RestoreThread MOVED to exports_t5small.rs
-// (the threadstate band): CPython semantics — SaveThread detaches the
-// current state and answers it (non-NULL); RestoreThread re-attaches the
-// token (identity round-trips). The old body here minted a throwaway
-// counter token with no detach semantics; the band's CURRENT_TSTATE cell
-// is the one owner now. The header decls resolve flat to the t5small
-// exports (same crate, one #[no_mangle] each — the duplicate-symbol gate).
 
 /// PyEval_ThreadsInitialized — always 1 post-02.07 (threads exist).
 #[no_mangle]

@@ -95,7 +95,10 @@ pub struct Frame {
     pub declared_nonlocals: DeclaredNames,
     /// Qualname for traceback rendering.
     pub qualname: String,
-    /// Wave-58: the last executed statement's source line IN THIS
+    /// fix-t5-frameval: the frame's Arc<FnDef> registry key (0 for module
+    /// frames) — PyFrame_GetCode's mint stamps it as __ap_fn_key__ so
+    /// PyCode_Addr2Line can resolve the lowered line table.
+    pub fn_key: std::cell::Cell<usize>,
     /// frame. The old frame_stack-of-cells approach let a parent
     /// frame's touch_line overwrite a child's cell mid-unwind (shared
     /// fs.last() writes), so traceback entries recorded the caller's
@@ -115,11 +118,6 @@ pub struct Frame {
     /// Vec-of-Arc shape untouched for its readers.
     pub line_track: std::sync::Arc<Cell<usize>>,
     pub is_module: bool,
-    /// Frame-eval seam (fix-t5-frameval): the Arc<FnDef> registry key of the
-    /// function this frame executes (Arc::as_ptr of the def; 0 for module /
-    /// class / exec frames). The ce bridge's PyCode_Addr2Line resolves a
-    /// code object back to its lowered line table through this key.
-    pub fn_key: std::cell::Cell<usize>,
     /// Class-body frames: the dotted qualname prefix nested classes extend
     /// (S-03-04 `Outer.Inner`); empty elsewhere.
     pub class_qual_prefix: String,
@@ -173,11 +171,11 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: "<module>".to_string(),
+            fn_key: std::cell::Cell::new(0),
             is_module: true,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
-            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -212,11 +210,11 @@ impl Frame {
             declared_globals,
             declared_nonlocals,
             qualname: qualname.to_string(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
-            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -242,11 +240,11 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
-            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
@@ -284,11 +282,11 @@ impl Frame {
             declared_globals: empty_declared(),
             declared_nonlocals: empty_declared(),
             qualname: parent.qualname.clone(),
+            fn_key: std::cell::Cell::new(0),
             is_module: false,
             last_line: std::cell::Cell::new(0),
             def_line: std::cell::Cell::new(0),
             line_track: std::sync::Arc::new(std::cell::Cell::new(0)),
-            fn_key: std::cell::Cell::new(0),
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             exec_co_filename: std::cell::RefCell::new(None),
@@ -302,7 +300,7 @@ impl Frame {
         let mut locals = self.locals.borrow_mut();
         match locals.get(name) {
             Some(Loc::Slot(slot)) => *slot.borrow_mut() = Some(v),
-            Some(Loc::CellSlot(cell)) => *cell.borrow_mut() = Some(v),
+            Some(Loc::CellSlot(cell)) => *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(v),
             None => {
                 locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
             }
@@ -340,7 +338,7 @@ impl Frame {
                         Some(v) => Lookup::Found(v.clone()),
                         None => Lookup::UnboundLocal,
                     },
-                    Loc::CellSlot(cell) => match &*cell.borrow() {
+                    Loc::CellSlot(cell) => match &*cell.lock().unwrap_or_else(|p| p.into_inner()) {
                         Some(v) => Lookup::Found(v.clone()),
                         None => Lookup::UnboundLocal,
                     },
@@ -348,7 +346,7 @@ impl Frame {
             }
         }
         if let Some(cell) = self.free_cells.get(name) {
-            return match &*cell.borrow() {
+            return match &*cell.lock().unwrap_or_else(|p| p.into_inner()) {
                 Some(v) => Lookup::Found(v.clone()),
                 None => Lookup::UnboundLocal,
             };
@@ -375,7 +373,9 @@ impl Frame {
                 if let Some(loc) = locals.get(name) {
                     let found = match loc {
                         Loc::Slot(cell) => cell.borrow().clone(),
-                        Loc::CellSlot(cell) => cell.borrow().clone(),
+                        Loc::CellSlot(cell) => {
+                            cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        }
                     };
                     drop(locals);
                     if let Some(v) = found {
@@ -452,25 +452,12 @@ impl Frame {
                     // name classified local (co_varnames) and reads raise
                     // UnboundLocalError. The old locals.remove(name) let the
                     // read fall through to the module global (printed 1).
-                    // MODULE-scope exception (S2 leaf): the module frame has
-                    // no co_varnames classification — locals there are an
-                    // implementation artifact (except-as binds, comprehen-
-                    // sion seeds). An EMPTY slot at module scope must be
-                    // REMOVED, not retained: store_name writes module
-                    // assignments to globals, so a retained empty slot
-                    // shadowed every later rebinding of the name with
-                    // UnboundLocalError forever (repro: `except X as e: ...
-                    // then e = OSError(...)` at module level).
                     Loc::Slot(slot) => {
-                        if self.is_module && self.class_ns.is_none() {
-                            locals.remove(name);
-                        } else {
-                            *slot.borrow_mut() = None;
-                        }
+                        *slot.borrow_mut() = None;
                         return true;
                     }
                     Loc::CellSlot(cell) => {
-                        *cell.borrow_mut() = None;
+                        *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         // The cell survives del (other closures may read it);
                         // rebind as cleared.
                         return true;
@@ -888,8 +875,70 @@ impl Interpreter {
         }
     }
 
-    pub fn write_out(&self, s: &str) {
+    pub fn write_out(&self, s: &str) -> Result<(), crate::Flow> {
+        // B2/F1 (bughunt 2026-11-28): a payload carrying WTF-8 surrogate
+                                                       // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
+                                                       // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
+                                                       // with the position counted in code points across the written
+                                                       // string (probed vs 3.14.7: earlier buffered output stays flushed;
+                                                       // the failing write emits nothing). Mirror that here: flush the
+                                                       // buffered prefix first, then surface the exception instead of
+                                                       // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
+                                                       // UTF-8; release would mojibake).
+        if ap_obj::wtf8::has_surrogates(s) {
+            {
+                let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
+                if !buf.is_empty() {
+                    // Flush via the byte-stream write (std, no raw fd write
+                    // here — the G6 raw-fd write below stays the single one.
+                    // fd-1 byte order is preserved either way.
+                    use std::io::Write as _;
+                    let ok = std::io::stdout().write_all(&buf).is_ok();
+                    let _ = std::io::stdout().flush();
+                    if ok {
+                        if self.stdout_capture {
+                            self.stdout_flushed_prefix
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .extend_from_slice(&buf[..]);
+                        }
+                        buf.clear();
+                    }
+                }
+            }
+            let cps = ap_obj::wtf8::code_points(s);
+            // B2/F1: CPython reports the WHOLE consecutive bad run in the
+            // strict message (probed: two surrogates -> "position 0-1").
+            if let Some((start, _)) = cps
+                .iter()
+                .enumerate()
+                .find(|(_, &c)| ap_obj::wtf8::is_surrogate(c))
+            {
+                let mut end = start + 1;
+                while end < cps.len() && ap_obj::wtf8::is_surrogate(cps[end]) {
+                    end += 1;
+                }
+                let msg = if end == start + 1 {
+                    format!(
+                        "'utf-8' codec can't encode character '\\u{:04x}' in position {start}: surrogates not allowed",
+                        cps[start]
+                    )
+                } else {
+                    format!(
+                        "'utf-8' codec can't encode characters in position {start}-{}: surrogates not allowed",
+                        end - 1
+                    )
+                };
+                return Err(crate::Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                    "UnicodeEncodeError",
+                    msg,
+                )));
+            }
+            // Unreachable: has_surrogates true implies a surrogate exists.
+            return Ok(());
+        }
         self.write_out_bytes(s.as_bytes());
+        Ok(())
     }
 
     /// B2/F1 step 11: the byte-level console sink. `print` hands over the

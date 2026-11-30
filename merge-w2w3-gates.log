@@ -1,0 +1,583 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.229
+   Compiling libc v0.2.190
+   Compiling foldhash v0.2.0
+   Compiling cfg-if v1.0.5
+   Compiling serde v1.0.229
+   Compiling syn v3.0.9
+   Compiling syn v2.0.119
+   Compiling equivalent v1.0.3
+   Compiling hashbrown v0.17.1
+   Compiling log v0.4.34
+   Compiling libm v0.2.16
+   Compiling indexmap v2.14.2
+   Compiling memchr v2.8.3
+   Compiling bitflags v2.13.2
+   Compiling anyhow v1.0.104
+   Compiling heck v0.5.0
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling wasmtime-internal-core v47.0.4
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling jobserver v0.1.35
+   Compiling typenum v1.20.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling cc v1.10.0
+   Compiling itoa v1.0.18
+   Compiling thiserror v2.0.21
+   Compiling rustversion v1.0.23
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling synstructure v0.14.0
+   Compiling target-lexicon v0.13.5
+   Compiling digest v0.10.7
+   Compiling smallvec v1.16.3
+   Compiling semver v1.0.28
+   Compiling cpufeatures v0.2.17
+   Compiling cranelift-srcgen v0.134.4
+   Compiling cranelift-bitset v0.134.4
+   Compiling cranelift-assembler-x64-meta v0.134.4
+   Compiling sha2 v0.10.9
+   Compiling zerofrom-derive v0.1.8
+   Compiling rustc-hash v2.1.3
+   Compiling leb128fmt v0.1.0
+   Compiling yoke-derive v0.8.4
+   Compiling pulley-macros v47.0.4
+   Compiling hashbrown v0.16.1
+   Compiling zerofrom v0.1.8
+   Compiling allocator-api2 v0.2.21
+   Compiling fnv v1.0.7
+   Compiling stable_deref_trait v1.2.1
+   Compiling unicode-width v0.2.2
+   Compiling gimli v0.33.0
+   Compiling bumpalo v3.20.3
+   Compiling cranelift-entity v0.134.4
+   Compiling yoke v0.8.3
+   Compiling wasmparser v0.252.0
+   Compiling proc-macro-utils v0.10.0
+   Compiling cobs v0.3.0
+   Compiling wasmtime-internal-versioned-export-macros v47.0.4
+   Compiling cranelift-isle v0.134.4
+   Compiling rustix v1.1.6
+   Compiling zmij v1.0.23
+   Compiling crc32fast v1.5.3
+   Compiling postcard v1.1.3
+   Compiling cranelift-bforest v0.134.4
+   Compiling pulley-interpreter v47.0.4
+   Compiling zerovec-derive v0.11.6
+   Compiling errno v0.3.14
+   Compiling serde_json v1.0.154
+   Compiling zerocopy v0.8.63
+   Compiling either v1.19.0
+   Compiling object v0.39.1
+   Compiling cranelift-codegen-shared v0.134.4
+   Compiling zerovec v0.11.8
+   Compiling cranelift-codegen-meta v0.134.4
+   Compiling cranelift-assembler-x64 v0.134.4
+   Compiling displaydoc v0.2.7
+   Compiling cpp_demangle v0.5.1
+   Compiling termcolor v1.4.1
+   Compiling pkg-config v0.3.34
+   Compiling zstd-sys v2.1.2+zstd.1.5.7
+   Compiling cranelift-codegen v0.134.4
+   Compiling wasm-encoder v0.252.0
+   Compiling quote-use-macros v0.8.4
+   Compiling manyhow-macros v0.11.4
+   Compiling getrandom v0.2.17
+   Compiling wasmtime-internal-component-util v47.0.4
+   Compiling crossbeam-utils v0.8.23
+   Compiling arbitrary v1.5.0
+   Compiling siphasher v1.0.4
+   Compiling manyhow v0.11.4
+   Compiling cranelift-control v0.134.4
+   Compiling rand_core v0.6.4
+   Compiling ppv-lite86 v0.2.21
+   Compiling quote-use v0.8.4
+   Compiling wasmprinter v0.252.0
+   Compiling regalloc2 v0.15.2
+   Compiling collection_literals v1.0.3
+   Compiling crossbeam-epoch v0.9.21
+   Compiling interpolator v0.5.0
+   Compiling rustc-demangle v0.1.28
+   Compiling attribute-derive-macro v0.10.5
+   Compiling wasmtime-environ v47.0.4
+   Compiling rand_chacha v0.3.1
+   Compiling tinystr v0.8.4
+   Compiling wasm-encoder v0.263.0
+   Compiling derive-where v1.7.0
+   Compiling getrandom v0.4.3
+   Compiling litemap v0.8.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling id-arena v2.3.0
+   Compiling zstd-safe v7.3.0
+   Compiling writeable v0.6.4
+   Compiling pin-project-lite v0.2.17
+   Compiling rand_core v0.10.1
+   Compiling icu_locale_core v2.3.0
+   Compiling attribute-derive v0.10.5
+   Compiling rand v0.8.8
+   Compiling phf_shared v0.11.3
+   Compiling zerotrie v0.2.5
+   Compiling potential_utf v0.1.6
+   Compiling castaway v0.2.4
+   Compiling futures-sink v0.3.34
+   Compiling thiserror v1.0.69
+   Compiling ryu v1.0.23
+   Compiling icu_properties_data v2.3.0
+   Compiling utf8_iter v1.0.4
+   Compiling winnow v1.0.4
+   Compiling io-lifetimes v3.0.1
+   Compiling futures-core v0.3.34
+   Compiling once_cell v1.21.4
+   Compiling io-lifetimes v2.0.4
+   Compiling wasmtime-internal-unwinder v47.0.4
+   Compiling static_assertions v1.1.0
+   Compiling icu_normalizer_data v2.3.0
+   Compiling rayon-core v1.13.0
+   Compiling compact_str v0.9.0
+   Compiling futures-channel v0.3.34
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling icu_collections v2.3.0
+   Compiling wit-parser v0.252.0
+   Compiling icu_provider v2.3.1
+   Compiling phf_generator v0.11.3
+   Compiling get-size-derive2 v0.10.3
+   Compiling wast v263.0.0
+   Compiling wasmtime-internal-jit-debug v47.0.4
+   Compiling wasmtime-internal-fiber v47.0.4
+   Compiling encoding_rs v0.8.44
+   Compiling thiserror-impl v1.0.69
+   Compiling ordermap v1.2.2
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling serde_spanned v1.1.2
+   Compiling dirs-sys-next v0.1.2
+   Compiling leb128 v0.2.7
+   Compiling io-extras v0.19.0
+   Compiling futures-io v0.3.34
+   Compiling winnow v0.7.15
+   Compiling wasmtime-internal-cranelift v47.0.4
+   Compiling futures-task v0.3.34
+   Compiling wasmtime-internal-component-macro v47.0.4
+   Compiling fixedbitset v0.4.2
+   Compiling uuid v1.29.0
+   Compiling slab v0.4.12
+   Compiling thin-vec v0.2.21
+   Compiling wasmtime-internal-cache v47.0.4
+   Compiling toml_writer v1.1.3+spec-1.1.0
+   Compiling toml v0.9.12+spec-1.1.0
+   Compiling get-size2 v0.10.1
+   Compiling futures-util v0.3.34
+   Compiling debugid v0.8.0
+   Compiling petgraph v0.6.5
+   Compiling wast v35.0.2
+   Compiling wat v1.263.0
+   Compiling directories-next v2.0.0
+   Compiling cranelift-frontend v0.134.4
+   Compiling cranelift-native v0.134.4
+   Compiling wasmtime-internal-wit-bindgen v47.0.4
+   Compiling zstd v0.13.3
+   Compiling phf_codegen v0.11.3
+   Compiling itertools v0.14.0
+   Compiling wasmtime v47.0.4
+   Compiling getopts v0.2.24
+   Compiling fastrand v2.5.0
+   Compiling scopeguard v1.2.0
+   Compiling multiversion_no_op v1.0.0
+   Compiling simdutf8 v0.1.5
+   Compiling base64 v0.22.1
+   Compiling cap-primitives v4.0.3
+   Compiling tempfile v3.27.0
+   Compiling unicode_names2_generator v1.3.0
+   Compiling icu_normalizer v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling fs-set-times v0.20.3
+   Compiling rayon v1.12.0
+   Compiling witx v0.9.1
+   Compiling wasm-compose v0.252.0
+   Compiling futures v0.3.34
+   Compiling fxprof-processed-profile v0.8.1
+   Compiling ruff_text_size v0.0.4
+   Compiling tracing-core v0.1.36
+   Compiling addr2line v0.26.1
+   Compiling wasmtime-internal-jit-icache-coherence v47.0.4
+   Compiling async-trait v0.1.92
+   Compiling tracing-attributes v0.1.31
+   Compiling ambient-authority v0.0.2
+   Compiling maybe-owned v0.3.4
+   Compiling cap-std v4.0.3
+   Compiling wiggle-macro v47.0.4
+   Compiling ipnet v2.12.2
+   Compiling mach2 v0.6.0
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.0
+   Compiling tracing v0.1.44
+   Compiling ruff_source_file v0.0.4
+   Compiling wiggle-generate v47.0.4
+   Compiling idna_adapter v1.2.2
+   Compiling unicode_names2 v1.3.0
+   Compiling itertools v0.15.0
+   Compiling colorchoice v1.0.5
+   Compiling cap-fs-ext v4.0.3
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle v1.0.14
+   Compiling anstyle-query v1.1.5
+   Compiling percent-encoding v2.3.2
+   Compiling bytes v1.12.1
+   Compiling form_urlencoded v1.2.2
+   Compiling ruff_python_trivia v0.0.4
+   Compiling anstream v1.0.0
+   Compiling phf v0.11.3
+   Compiling idna v1.1.0
+   Compiling chacha20 v0.10.2
+   Compiling is-macro v0.3.8
+   Compiling aho-corasick v1.1.5
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.4
+   Compiling tinyvec v1.13.3
+   Compiling ap-ir v0.1.0 (/Users/caimlas/git/antipythony/crates/ap-ir)
+   Compiling clap_lex v1.1.1
+   Compiling regex-automata v0.4.18
+   Compiling strsim v0.11.1
+   Compiling arrayvec v0.7.8
+   Compiling ruff_python_ast v0.0.4
+   Compiling bstr v1.13.1
+   Compiling clap_builder v4.6.7
+   Compiling unicode-normalization v0.1.25
+   Compiling tokio v1.54.1
+   Compiling rand v0.10.3
+   Compiling wasmtime-wasi-io v47.0.4
+   Compiling wiggle v47.0.4
+   Compiling url v2.5.8
+   Compiling wasmparser v0.263.0
+   Compiling clap_derive v4.6.7
+   Compiling wasmtime-wasi v47.0.4
+   Compiling clap v4.6.7
+   Compiling ruff_python_parser v0.0.4
+   Compiling ap-codegen-wasm v0.1.0 (/Users/caimlas/git/antipythony/crates/ap-codegen-wasm)
+warning: variable does not need to be mutable
+    --> crates/ap-codegen-wasm/src/lower.rs:1067:17
+     |
+1067 |             let mut dummy = Expr::Tuple(vec![(*key.clone()), (*val.clone())]);
+     |                 ----^^^^^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `fi`
+    --> crates/ap-codegen-wasm/src/lower.rs:3173:13
+     |
+3173 |         let fi = self.push(SegKind::ForInit {
+     |             ^^ help: if this is intentional, prefix it with an underscore: `_fi`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates/ap-codegen-wasm/src/lower.rs:3437:13
+     |
+3437 |         let mut goto = move |f: &mut Function, target: usize| {
+     |             ----^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `wid`
+    --> crates/ap-codegen-wasm/src/lower.rs:3297:10
+     |
+3297 |     for (wid, w) in plan.wrappers.iter().enumerate() {
+     |          ^^^ help: if this is intentional, prefix it with an underscore: `_wid`
+
+warning: unused variable: `dead_tail`
+    --> crates/ap-codegen-wasm/src/lower.rs:3397:13
+     |
+3397 |         let dead_tail = loop_tails.contains(&k);
+     |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_dead_tail`
+
+warning: unused variable: `p`
+    --> crates/ap-codegen-wasm/src/lower.rs:4609:13
+     |
+4609 |     for (i, p) in uf.params.iter().enumerate() {
+     |             ^ help: if this is intentional, prefix it with an underscore: `_p`
+
+warning: unused variable: `slot`
+    --> crates/ap-codegen-wasm/src/lower.rs:4698:5
+     |
+4698 |     slot: usize,
+     |     ^^^^ help: if this is intentional, prefix it with an underscore: `_slot`
+
+warning: unused variable: `p`
+    --> crates/ap-codegen-wasm/src/lower.rs:5067:13
+     |
+5067 |     for (i, p) in uf.params.iter().enumerate() {
+     |             ^ help: if this is intentional, prefix it with an underscore: `_p`
+
+warning: unused variable: `q_off`
+    --> crates/ap-codegen-wasm/src/prelude.rs:2470:10
+     |
+2470 |     let (q_off, q_len) = strings.push("?");
+     |          ^^^^^ help: if this is intentional, prefix it with an underscore: `_q_off`
+
+warning: unused variable: `q_len`
+    --> crates/ap-codegen-wasm/src/prelude.rs:2470:17
+     |
+2470 |     let (q_off, q_len) = strings.push("?");
+     |                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_q_len`
+
+warning: unused variable: `f`
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1213:25
+     |
+1213 | fn inline_acc_repr_push(f: &mut Function, acc: u32, tmp_str: u32, tmp_arr: u32) {
+     |                         ^ help: if this is intentional, prefix it with an underscore: `_f`
+
+warning: unused variable: `acc`
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1213:43
+     |
+1213 | fn inline_acc_repr_push(f: &mut Function, acc: u32, tmp_str: u32, tmp_arr: u32) {
+     |                                           ^^^ help: if this is intentional, prefix it with an underscore: `_acc`
+
+warning: unused variable: `tmp_str`
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1213:53
+     |
+1213 | fn inline_acc_repr_push(f: &mut Function, acc: u32, tmp_str: u32, tmp_arr: u32) {
+     |                                                     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_tmp_str`
+
+warning: unused variable: `tmp_arr`
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1213:67
+     |
+1213 | fn inline_acc_repr_push(f: &mut Function, acc: u32, tmp_str: u32, tmp_arr: u32) {
+     |                                                                   ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_tmp_arr`
+
+warning: constant `PROC_EXIT_FT` is never used
+    --> crates/ap-codegen-wasm/src/lower.rs:2094:7
+     |
+2094 | const PROC_EXIT_FT: u32 = FT_PROC_EXIT;
+     |       ^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `i64v` is never read
+    --> crates/ap-codegen-wasm/src/lower.rs:2496:5
+     |
+2491 | struct GenScratch {
+     |        ---------- field in this struct
+...
+2496 |     i64v: u32,
+     |     ^^^^
+     |
+     = note: `GenScratch` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: field `park_value` is never read
+    --> crates/ap-codegen-wasm/src/lower.rs:2681:5
+     |
+2677 | struct HandlerPlan {
+     |        ----------- field in this struct
+...
+2681 |     park_value: Option<Expr>,
+     |     ^^^^^^^^^^
+
+warning: function `scratch_ab_swap` is never used
+    --> crates/ap-codegen-wasm/src/lower.rs:6357:4
+     |
+6357 | fn scratch_ab_swap(f: &mut Function, ctx: &EmitCtx) {
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `m2` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:137:4
+    |
+137 | fn m2() -> MemArg {
+    |    ^^
+
+warning: function `m0` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:147:4
+    |
+147 | fn m0() -> MemArg {
+    |    ^^
+
+warning: function `to_type` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:157:4
+    |
+157 | fn to_type(f: &mut Function, obj: u32, ty: u32) {
+    |    ^^^^^^^
+
+warning: function `to_dict` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:164:4
+    |
+164 | fn to_dict(f: &mut Function, obj: u32, d: u32) {
+    |    ^^^^^^^
+
+warning: function `to_str` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:171:4
+    |
+171 | fn to_str(f: &mut Function, obj: u32, s: u32) {
+    |    ^^^^^^
+
+warning: function `to_exc` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:178:4
+    |
+178 | fn to_exc(f: &mut Function, obj: u32, e: u32) {
+    |    ^^^^^^
+
+warning: function `to_instance` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:185:4
+    |
+185 | fn to_instance(f: &mut Function, obj: u32, i: u32) {
+    |    ^^^^^^^^^^^
+
+warning: function `str_eq_call` is never used
+   --> crates/ap-codegen-wasm/src/prelude_classes.rs:192:4
+    |
+192 | fn str_eq_call(f: &mut Function, a: u32, b: u32) {
+    |    ^^^^^^^^^^^
+
+warning: function `push_exc_args` is never used
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1102:4
+     |
+1102 | fn push_exc_args(f: &mut Function, exc_local: u32) {
+     |    ^^^^^^^^^^^^^
+
+warning: function `inline_acc_repr_push` is never used
+    --> crates/ap-codegen-wasm/src/prelude_classes.rs:1213:4
+     |
+1213 | fn inline_acc_repr_push(f: &mut Function, acc: u32, tmp_str: u32, tmp_arr: u32) {
+     |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: `ap-codegen-wasm` (lib) generated 28 warnings (run `cargo fix --lib -p ap-codegen-wasm` to apply 14 suggestions)
+   Compiling wasmprinter v0.263.0
+   Compiling ap-parse v0.1.0 (/Users/caimlas/git/antipythony/crates/ap-parse)
+   Compiling ap-host v0.1.0 (/Users/caimlas/git/antipythony/crates/ap-host)
+warning: type alias `CancelFuture` is never used
+  --> crates/ap-host/src/ttfb.rs:23:6
+   |
+23 | type CancelFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+   |      ^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-host` (lib) generated 1 warning
+warning: unreachable pattern
+  --> crates/ap-codegen-wasm/tests/classes_exceptions_wasm_gate.rs:53:13
+   |
+49 |             Err(ap_codegen_wasm::CodegenError::Unsupported(w)) => {
+   |             -------------------------------------------------- matches all the relevant values
+...
+53 |             Err(e) => {
+   |             ^^^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates/ap-codegen-wasm/tests/scan_vet_contract.rs:201:13
+    |
+197 |             Ok(Err(ap_codegen_wasm::CodegenError::Unsupported(w))) => {
+    |             ------------------------------------------------------ matches all the relevant values
+...
+201 |             Ok(Err(e)) => failures.push(format!(
+    |             ^^^^^^^^^^ no value can reach this
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+   --> crates/ap-codegen-wasm/tests/scan_vet_contract.rs:258:13
+    |
+243 |             Ok(Err(ap_codegen_wasm::CodegenError::Unsupported(w))) => {
+    |             ------------------------------------------------------ matches all the relevant values
+...
+258 |             Ok(Err(e)) => failures.push(format!(
+    |             ^^^^^^^^^^ no value can reach this
+
+warning: `ap-codegen-wasm` (test "scan_vet_contract") generated 2 warnings
+warning: unreachable pattern
+  --> crates/ap-codegen-wasm/tests/controlflow_wasm_gate.rs:92:13
+   |
+84 |             Err(ap_codegen_wasm::CodegenError::Unsupported(w)) => {
+   |             -------------------------------------------------- matches all the relevant values
+...
+92 |             Err(e) => {
+   |             ^^^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-codegen-wasm` (test "classes_exceptions_wasm_gate") generated 1 warning
+warning: `ap-codegen-wasm` (test "controlflow_wasm_gate") generated 1 warning
+warning: unreachable pattern
+   --> crates/ap-codegen-wasm/tests/probe_harden2_baselines.rs:133:13
+    |
+130 |             Ok(Err(ap_codegen_wasm::CodegenError::Unsupported(w))) => {
+    |             ------------------------------------------------------ matches all the relevant values
+...
+133 |             Ok(Err(e)) => println!("{name}: LOWER-ERR {e:?}"),
+    |             ^^^^^^^^^^ no value can reach this
+    |
+    = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-codegen-wasm` (test "probe_harden2_baselines") generated 1 warning
+warning: constant `T_SUB` is never used
+  --> crates/ap-codegen-wasm/tests/eh_probe.rs:15:7
+   |
+15 | const T_SUB: u32 = 2; // rec index 2
+   |       ^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `FT_PYN` is never used
+  --> crates/ap-codegen-wasm/tests/eh_probe.rs:20:7
+   |
+20 | const FT_PYN: u32 = 7; // (mut $pyobj array) -> (ref null $pyobj)
+   |       ^^^^^^
+
+warning: constant `FT_PY_RO` is never used
+  --> crates/ap-codegen-wasm/tests/eh_probe.rs:21:7
+   |
+21 | const FT_PY_RO: u32 = 8;
+   |       ^^^^^^^^
+
+error[E0308]: mismatched types
+    --> crates/ap-codegen-wasm/tests/bughunt_wasmfix.rs:104:57
+     |
+ 104 |         let bytes = match ap_codegen_wasm::lower_module(&module) {
+     |                           ----------------------------- ^^^^^^^ expected `&Module`, found `&(Module, ScopeInfoModule)`
+     |                           |
+     |                           arguments to this function are incorrect
+     |
+     = note: expected reference `&ap_ir::module::Module`
+                found reference `&(ap_ir::module::Module, ScopeInfoModule)`
+note: function defined here
+    --> crates/ap-codegen-wasm/src/lower.rs:1422:8
+     |
+1422 | pub fn lower_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
+     |        ^^^^^^^^^^^^
+
+error[E0277]: can't compare `i32` with `&i32`
+   --> crates/ap-codegen-wasm/tests/bughunt_wasmfix.rs:114:86
+    |
+114 |                     out.stdout.as_bytes() == want_stdout.as_bytes() && out.exit_code == want_exit;
+    |                                                                                      ^^ no implementation for `i32 == &i32`
+    |
+    = help: the trait `PartialEq<&i32>` is not implemented for `i32`
+help: consider dereferencing here
+    |
+114 |                     out.stdout.as_bytes() == want_stdout.as_bytes() && out.exit_code == *want_exit;
+    |                                                                                         +
+
+error[E0308]: mismatched types
+   --> crates/ap-codegen-wasm/tests/bughunt_wasmfix.rs:122:49
+    |
+122 |                         String::from_utf8_lossy(&out.stdout),
+    |                         ----------------------- ^^^^^^^^^^^ expected `&[u8]`, found `&String`
+    |                         |
+    |                         arguments to this function are incorrect
+    |
+    = note: expected reference `&[u8]`
+               found reference `&String`
+note: associated function defined here
+   --> library/alloc/src/string.rs:619:11
+
+Some errors have detailed explanations: E0277, E0308.
+For more information about an error, try `rustc --explain E0277`.
+error: could not compile `ap-codegen-wasm` (test "bughunt_wasmfix") due to 3 previous errors
+warning: build failed, waiting for other jobs to finish...
+warning: `ap-codegen-wasm` (test "eh_probe") generated 3 warnings
+EXIT=101

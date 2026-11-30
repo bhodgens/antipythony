@@ -27,6 +27,34 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if !is_plausible_handle(h) {
         return None;
     }
+    // T5 reprdef leaf: the membership gate. Foreign PyObject pointers (real
+    // libtorch objects arriving through pybind's repr/str walk) are NOT
+    // CeObjects; borrowing their words produced the garbage-payload SIGBUS
+    // family. Answer a repr-plausible token for them instead of borrowing.
+    if !crate::state::is_minted(h) {
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
+        }
+        return Some(Value::Str(PyString::new(format!(
+            "<foreign object at {:#x}>",
+            h as usize
+        ))));
+    }
+    // T5-CPPFN (gh #63 band): the pybind function_record blocks (type +
+    // instance faces) are NOT CeObjects — they are 16/24-byte CPython
+    // PyObject_HEAD blocks whose +0x10 word is pybind's cpp_func_rec
+    // pointer (C++-side state, written by pybind after PyObject_New).
+    // Payload-borrowing them would read the caller's raw pointer as a
+    // RefCell flag. CPython semantics for to_value here: pybind never
+    // asks the runtime for the record's Value — answer an opaque token
+    // (identity rides the block address; from_value re-mints only for
+    // BuiltinFn markers, never for these).
+    if crate::state::is_funcrec_block(h) {
+        return Some(Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            "pybind11_detail_function_record",
+        )));
+    }
     // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
     // Value alive for the process lifetime (handles are never freed), and
     // for Opaque payloads that Value is a strong Gc clone. Holding one
@@ -42,6 +70,60 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
     // never freed), so the deref is valid; the payload RefCell borrow is
     // short (worker-serialization protocol, the markers.rs claim).
+    // T5 pyfunc band (gh #56): CFunction tokens minted by PyCMethod_New
+    // are LAYOUT-BACKED blocks — the m_ml word is a def address the
+    // runtime owns, and the payload rides after the 56-byte block.
+    // T5 reprdef round-2: the PyType_Type tp_new slot's heap-type blocks
+    // (pybind static_property). Restore a UserClass Value with a real attrs
+    // dict so PyObject_SetAttrString on them succeeds (pybind internals
+    // step 2 sets __module__ on the type).
+    if crate::state::is_heaptype_block(h) {
+        let name =
+            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "heaptype".to_string());
+        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name);
+        return Some(Value::Obj(io));
+    }
+    // T5 reprdef leaf: a FOREIGN PyTypeObject (ob_type = the PyType_Type
+    // layout cell) is not a CeObject — borrowing its +0x10 as a RefCell flag
+    // read tp_name and produced the garbage-CFunction-payload SIGBUS at
+    // pybind's initialize_generic+568 (repr of a default-arg torch type).
+    // Restore the runtime class Value (repr: "<class 'name'>" CPython-exact).
+    // T5-RELSGV: plain CeObject Type mints carry the SAME cell word now —
+    // exclude them (their payload borrows as Type).
+    if crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h) {
+        let name =
+            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
+        }
+        return Some(Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::UserClass,
+            name,
+        )));
+    }
+    if crate::exports_pyfunc::is_pyfunc_block(h) {
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            let pl = crate::exports_pyfunc::block_payload(h);
+            eprintln!(
+                "[t5repr] to_value pyfunc_block h={:#x} payload={:?}",
+                h as usize, pl
+            );
+        }
+        return crate::exports_pyfunc::block_payload(h)
+            .map(|(module, name, _idx)| crate::state::marker_for(&module, &name));
+    }
+    // T5 pyfunc round-2: layout-backed str blocks restore the text Value.
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return crate::exports_pyfunc::str_block_value(h).map(|s| Value::Str(PyString::new(s)));
+    }
+    // T5 pyfunc round-2b: layout-backed module blocks restore the Module.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return crate::exports_pyfunc::module_block_ns(h).map(|(name, ns)| {
+            let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, name);
+            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(ns);
+            Value::Obj(m)
+        });
+    }
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();
@@ -49,7 +131,10 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             CePayload::Int(i) => Some(Value::Int(i.clone())),
             CePayload::Float(x) => Some(Value::Float(*x)),
             CePayload::Bool(b) => {
-                if o.ob_type == CeKind::None {
+                // T5-RELSGV: the None identity rides the py_none() ADDRESS
+                // (the ob_type word is a layout-cell address now, not a
+                // CeKind discriminant).
+                if h as usize == crate::state::py_none() as usize {
                     Some(Value::None)
                 } else {
                     Some(Value::Bool(*b))
@@ -114,7 +199,6 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 // Leaf 10.04: OUR tp_new-route instance — the runtime-side
                 // UserInstance lives in the ce->runtime value map under the
                 // payload key (attached by ap-run's ce_bridge at alloc time).
-                //
                 // G3 (2026-11-28): READ the entry, never remove it. This arm
                 // used to call `take_runtime_value`, which REMOVED the
                 // mapping, so the SECOND conversion of the same C handle
@@ -170,7 +254,16 @@ fn is_plausible_handle(h: crate::state::CeHandle) -> bool {
 /// The runtime-object address behind a handle's Opaque payload (0 when
 /// the payload is not an Opaque) — the transient-note key.
 fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
-    if !is_plausible_handle(h) {
+    // T5-CPPFN: the funcrec/str/pystr BLOCK faces are NOT CeObjects — the
+    // CeObject deref below would read pybind's cpp_func_rec word (or the
+    // str length word) as a payload guard (the gh #63 band discriminators).
+    // G1/G5 (bughunt): plus the plausibility gate — a non-handle never derefs.
+    if !is_plausible_handle(h)
+        || crate::state::is_funcrec_block(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+    {
         return 0;
     }
     // SAFETY: caller precondition — h is a live minted ce handle.
@@ -213,7 +306,17 @@ pub fn as_i64(h: crate::state::CeHandle) -> Option<i64> {
 
 /// The deref lives in a private helper (issue #27, same shape as to_value_impl).
 fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
-    if !is_plausible_handle(h) {
+    // T5-CPPFN round-3: BLOCK faces (str/pyfunc/module/funcrec) are NOT
+    // CeObjects — the deref below would read the caller's data word as a
+    // payload guard (the gp18 SIGBUS: add3(1,2,"x") passes a str handle and
+    // PyLong_AsLong's error path type_name_of'd it). G1/G5 (bughunt): plus the
+    // plausibility gate — a non-handle never derefs.
+    if !is_plausible_handle(h)
+        || crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pyfunc_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::state::is_funcrec_block(h)
+    {
         return None;
     }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers

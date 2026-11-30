@@ -20,8 +20,11 @@
 //! object dies. ap-obj's PyObject drop calls the injected free hook
 //! ([`install_free_hook`] -> ap_obj::gc_gate), which frees the address-keyed
 //! block AND drops the parked runtime Value in value_map — the two halves of
-//! the old unbounded leak. A re-alloc for a key that still has a block frees
-//! the replaced one (address recycling).
+//! the old unbounded leak. A re-alloc for a key that still has a block also
+//! detaches and frees the replaced one under the lock (address recycling),
+//! and counts it in STALE_FREED: the pre-G12 code's plain `insert` dropped
+//! only the `PayloadSlot` (a usize, no Drop) and leaked the previous malloc.
+//! Both routes are live; neither is a follow-up.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -56,17 +59,51 @@ pub fn install_free_hook() {
     ap_obj::gc_gate::set_free_hook(ce_object_freed);
 }
 
+/// G12 diagnostic observable (main/T5 wave-p): how many stale payload blocks
+/// have been freed by a re-attach. The address-reuse proof (free then
+/// same-size malloc returns the same pointer) depended on allocator LIFO
+/// behavior, which the C standard does not guarantee — it was flaky across
+/// build states. This counter is the deterministic witness that re-attach
+/// actually frees.
+static STALE_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of stale payload blocks freed on re-attach (G12 witness).
+pub fn payload_stale_free_count() -> u64 {
+    STALE_FREED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Allocate (zeroed) the C payload block for a runtime object. Called by
 /// ap-run's ce_bridge right after instance allocation when the spec's
-/// tp_basicsize > 0. Re-attachment for the same key re-initialises the entry;
-/// the block it replaces is freed here (the old object is gone — addresses are
-/// recycled — so the block has no live owner; leaking it was the G12 leak).
+/// tp_basicsize > 0. Re-attachment for the same key FREES the stale block
+/// before installing the replacement (G12): detach it under the lock, count
+/// it (STALE_FREED), then malloc. The pre-fix code used a plain `insert`,
+/// which dropped only the `PayloadSlot` (a usize — no Drop) and leaked the
+/// previous malloc block on the address-recycling path. The object-death
+/// route (ap-obj drop -> ce_object_freed -> payload_take) is installed first
+/// so no block can be orphaned while this alloc runs.
 pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
     install_free_hook();
+    // Detach any stale block for this key FIRST, under the lock, so the
+    // registry owns exactly one live block per key.
+    let stale: usize = {
+        let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        g.get_or_insert_with(HashMap::new)
+            .remove(&key)
+            .map(|s| s.data)
+            .unwrap_or(0)
+    };
     // SAFETY: the libc allocator has no preconditions beyond a non-zero
-    // size (the .max(1) guard pins that); the returned block is owned by the
-    // ce payload registry and released only through the matching free seam.
-    let data = unsafe { libc::malloc(basicsize.max(1)) };
+    // size (the .max(1) guard pins that). `stale` (when non-zero) came from
+    // a previous payload_alloc malloc and its slot was just removed under
+    // the lock, so no alias remains — the free is single. The returned block
+    // is owned by the ce payload registry and released via payload_take.
+    let data = unsafe {
+        if stale != 0 {
+            libc::free(stale as *mut c_void);
+            STALE_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        libc::malloc(basicsize.max(1))
+    };
     if !data.is_null() {
         // SAFETY: data was just allocated with exactly basicsize.max(1) bytes
         unsafe {
@@ -139,7 +176,12 @@ pub fn payload_is_spec(key: usize, spec: usize) -> bool {
 }
 
 /// Detach + free the block for `key` (the instance-teardown route: called from
-/// the ap-obj PyObject drop hook via `ce_object_freed`, and exposed for tests).
+/// the ap-obj PyObject drop hook via `ce_object_freed`, and the tp_dealloc
+/// route used by tests and the S1 dealloc wiring). G12: also releases the
+/// runtime-side Value the bridge parked for this key, so the two registries
+/// (SLOTS + value_map) stay in lockstep and a freed ce instance stops pinning
+/// its object. `ce_object_freed` additionally calls value_map::forget; the
+/// take is harmless when no entry remains.
 pub fn payload_take(key: usize) {
     let mut g = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(m) = g.as_mut() {
@@ -149,4 +191,7 @@ pub fn payload_take(key: usize) {
             unsafe { libc::free(s.data as *mut c_void) };
         }
     }
+    // Release the runtime-side Value for this key (drop the strong Arc the
+    // G3 peek-store left in value_map). Harmless when no entry exists.
+    let _ = crate::value_map::take_runtime_value(key);
 }

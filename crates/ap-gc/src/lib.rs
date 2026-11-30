@@ -49,7 +49,7 @@ pub use gcmod::{
     get_count, get_object_by_addr, get_objects, get_threshold, is_enabled, is_tracked,
     reset_for_test, set_threshold, stats, unfreeze, weakref_add, weakref_alive, weakref_count_for,
     weakref_entry_count, weakref_is_dead, weakref_mark_dead, weakref_next_seq, weakref_prune_fired,
-    weakref_take_dead, weakref_tokens_for, GcStats, WeakEntry,
+    weakref_seq_dead, weakref_take_dead, weakref_tokens_for, GcStats, WeakEntry,
 };
 pub use gcmod::{transient_ce_clear, transient_ce_note};
 

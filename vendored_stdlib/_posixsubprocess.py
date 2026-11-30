@@ -1,13 +1,21 @@
-"""Stub of the _posixsubprocess C module (subprocess.py import-surface only).
+"""T5 forkexec (gh #62): bridge the native _posixsubprocess face.
 
-The vendored subprocess.py imports fork_exec lazily inside `_use_posix_spawn`
-detection; the v1 runtime never spawns child processes through the Python
-subprocess module (the corpus gates don't exercise Popen), so the stub
-fail-louds on use.
+The Rust registry builds `_posixsubprocess` natively (build__posixsubprocess
+in builtins_modules.rs); this vendored module is the fallback for the
+embedded-stdlib store when the native face is unreachable. It re-exports the
+native surface — import behavior identical to CPython's `from
+_posixsubprocess import fork_exec` in vendored subprocess.py.
 """
 
-
-def fork_exec(*args, **kwargs):
-    raise NotImplementedError(
-        "_posixsubprocess.fork_exec is not part of the v1 runtime surface"
-    )
+from _posixsubprocess import (
+    fork_exec,
+    waitpid,
+    WIFEXITED,
+    WIFSIGNALED,
+    WIFCONTINUED,
+    WCOREDUMP,
+    WTERMSIG,
+    WEXITSTATUS,
+    WIFSTOPPED,
+    WSTOPSIG,
+)

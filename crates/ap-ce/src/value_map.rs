@@ -51,7 +51,10 @@ pub fn set_runtime_value(key: usize, v: Value) {
 
 /// Resolve the runtime Value for a ce instance payload key (None when the
 /// bridge never attached one — e.g. a handle minted by C alone — or when the
-/// object has already died).
+/// object has already died). CLONES/upgrades out of the map, so the entry
+/// survives: a CeInstance handle converted twice resolves to the SAME runtime
+/// object (G3, bughunt fixwave — the old CeInstance arm used
+/// take_runtime_value and lost the entry on the first conversion).
 pub fn get_runtime_value(key: usize) -> Option<Value> {
     let g = MAP.lock().unwrap_or_else(|p| p.into_inner());
     match g.as_ref().and_then(|m| m.get(&key)) {
@@ -72,8 +75,9 @@ pub fn forget(key: usize) {
 }
 
 /// to_value arm: resolve + REMOVE the entry. Kept for the one-shot hand-off
-/// shape (PyErr_NewException's class value); instance identity reads go
-/// through [`get_runtime_value`].
+/// shape (PyErr_NewException's class value — exports_errtb parks a class under
+/// a callback key and the C side consumes it exactly once); instance identity
+/// reads go through [`get_runtime_value`] (peek) instead — G3.
 pub fn take_runtime_value(key: usize) -> Option<Value> {
     let removed = {
         let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());

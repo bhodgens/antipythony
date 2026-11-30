@@ -266,13 +266,10 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
         ap_obj::value::Value::Str(ap_obj::value::PyString::new("__doc__")),
         ap_obj::value::Value::Str(ap_obj::value::PyString::new(m_doc.unwrap_or_default())),
     );
-    let h = crate::state::new_handle(
-        CeKind::Module,
-        crate::state::CePayload::Module {
-            name: name.clone(),
-            ns,
-        },
-    );
+    // T5 pyfunc round-2b: the C-face module token IS a PyModuleObject
+    // block (pybind's module_ ctor PyModule_Check walks ob_type as a
+    // pointer); the CeObject payload rides after the head.
+    let h = crate::exports_pyfunc::mint_layout_module(&name, ns);
     crate::api::module_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -391,6 +388,11 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
 
 /// The registry name behind a minted module handle (payload read).
 fn registry_name_of_handle(h: CeHandle) -> Option<String> {
+    // T5 pyfunc round-2b: layout-backed module blocks (module_create /
+    // module_from_cpython_def mints) ride the block face.
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return crate::exports_pyfunc::module_block_ns(h).map(|(name, _)| name);
+    }
     // SAFETY: h is a handle minted by new_handle/module_create in THIS
     // process (gated by is_own_handle upstream); the payload borrow is
     // short with no re-entrant borrow.

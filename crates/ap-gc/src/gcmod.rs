@@ -2101,6 +2101,13 @@ pub fn transient_ce_clear() {
 }
 
 /// Is this weakref (by target address + registration order) dead?
+/// C1 (bughunt fixwave): the serial-stamped dead-flip read — entry lookup
+/// by weakref SERIAL (the <target_seq> attr key) instead of (addr, nth).
+pub fn weakref_seq_dead(seq: u64) -> Option<bool> {
+    let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+    st.entries.iter().find(|e| e.seq == seq).map(|e| e.dead)
+}
+
 pub fn weakref_is_dead(target_addr: usize, nth: usize) -> Option<bool> {
     let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
     st.index

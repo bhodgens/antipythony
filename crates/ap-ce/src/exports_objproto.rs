@@ -352,6 +352,28 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
     let Some(attr) = name_string(name, "PyObject_SetAttr") else {
         return -1;
     };
+    // T5-CPPFN round-2: the HEAPTYPE-BLOCK face (pybind's
+    // make_static_property_type output — setattr "__module__" lands here
+    // straight after PyType_Ready) and the funcrec type block are NOT
+    // CeObjects. CPython's type setattr lands in the type's tp_dict; ours:
+    // register the attr on the runtime-side class Value the to_value
+    // face answers, and answer success (pybind treats failure as fatal).
+    if crate::state::is_heaptype_block(o as CeHandle)
+        || crate::state::is_funcrec_block(o as CeHandle)
+    {
+        if let Some(cv) = crate::value_conv::to_value(o as CeHandle) {
+            if let Value::Obj(io) = &cv {
+                let _ = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(ap_obj::value::PyString::new(attr)), {
+                        crate::value_conv::to_value(v as CeHandle).unwrap_or(Value::None)
+                    });
+            }
+        }
+        return 0;
+    }
     let Some(obj) = value_of(o) else {
         err_set("SystemError", "PyObject_SetAttr: NULL object");
         return -1;
@@ -376,24 +398,6 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
     }
 }
 
-/// The foreign-type attr side table (issue #42 torch chain): a CPython-
-/// layout STATIC type object (torch's THPDtypeType and friends) is not a
-/// minted CeObject, so attr writes on it cannot ride the runtime object
-/// model. CPython would write the type's __dict__; we record the write so
-/// PyObject_GetAttrString on the same address can consult it.
-pub fn foreign_type_attrs(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String), usize>> {
-    static R: OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, String), usize>>> =
-        OnceLock::new();
-    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-extern "C" {
-    /// The C shim probe (apx_shim.c): fault-free CPython-layout-object
-    /// discriminator (see apx_foreign_cpython_object).
-    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
-}
-
 /// PyObject_SetAttrString.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_SetAttrString(
@@ -408,20 +412,6 @@ pub unsafe extern "C" fn PyObject_SetAttrString(
     let owned = std::ffi::CStr::from_ptr(name)
         .to_string_lossy()
         .into_owned();
-    // Issue #42 torch chain: THPDtype_init sets "__module__" on the RAW
-    // static &THPDtypeType — a CPython-layout image, NOT a minted handle.
-    // A value_of deref here faults ([NULL+0x10] — the pre-fix crash).
-    // The fault-free shim probe routes foreign objects to the side table.
-    // SAFETY: the shim reads with vm_read_overwrite (never faults).
-    if !o.is_null() && unsafe { apx_foreign_cpython_object(o) } == 1 {
-        let key = (o as usize, owned);
-        let vp = if v.is_null() { 0 } else { v as usize };
-        foreign_type_attrs()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key, vp);
-        return 0;
-    }
     let s = new_handle(CeKind::Str, CePayload::Str(owned));
     ce_newref(s);
     PyObject_SetAttr(o, s as PyObjPtr, v)
