@@ -88,7 +88,7 @@ fn unknown_handler(errors: &str) -> Flow {
 /// surrogatepass is NOT a valid handler shape — CPython raises the
 /// strict error for surrogates there (probed: ascii+surrogatepass on a
 /// surrogate raises UnicodeEncodeError, not LookupError).
-fn replace_bytes(cp: u32, errors: &str, codec: &str) -> Result<Vec<u8>, Flow> {
+fn replace_bytes(cp: u32, errors: &str, codec: &str, orig: &[u8]) -> Result<Vec<u8>, Flow> {
     match errors {
         "ignore" => Ok(Vec::new()),
         "replace" => Ok(b"?".to_vec()),
@@ -102,45 +102,78 @@ fn replace_bytes(cp: u32, errors: &str, codec: &str) -> Result<Vec<u8>, Flow> {
                 Ok(t)
             } else {
                 // ascii/latin-1: surrogatepass does not rescue surrogates.
-                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed"))
+                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed", orig))
             }
         }
         "surrogateescape" => {
             if (0xDC80..=0xDCFF).contains(&cp) {
                 Ok(vec![(cp - 0xDC00) as u8])
             } else {
-                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed"))
+                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed", orig))
             }
         }
         _ => Err(unknown_handler(errors)),
     }
 }
 
-/// Build the exact strict message given the bad run.
-fn strict_msg(codec: &str, cps: &[u32], start: usize, end: usize, reason: &str) -> Flow {
-    if end == start + 1 {
-        raise(
-            "UnicodeEncodeError",
-            format!(
-                "'{}' codec can't encode character '{}' in position {}: {}",
-                codec,
-                msg_escape(cps[start]),
-                start,
-                reason
-            ),
+/// Build the exact strict message given the bad run. Issue #60: `orig` is
+/// the FULL offending string, carried into the exception payload as
+/// `.object` (CPython reports the whole object, not the bad run).
+fn strict_msg(
+    codec: &str,
+    cps: &[u32],
+    start: usize,
+    end: usize,
+    reason: &str,
+    orig: &[u8],
+) -> Flow {
+    let msg = if end == start + 1 {
+        format!(
+            "'{}' codec can't encode character '{}' in position {}: {}",
+            codec,
+            msg_escape(cps[start]),
+            start,
+            reason
         )
     } else {
-        raise(
-            "UnicodeEncodeError",
-            format!(
-                "'{}' codec can't encode characters in position {}-{}: {}",
-                codec,
-                start,
-                end - 1,
-                reason
-            ),
+        format!(
+            "'{}' codec can't encode characters in position {}-{}: {}",
+            codec,
+            start,
+            end - 1,
+            reason
         )
-    }
+    };
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeEncodeError",
+        msg,
+        codec,
+        Value::Str(ap_obj::PyString::from_wtf8(orig.to_vec())),
+        start as i64,
+        end as i64,
+        reason,
+    )
+}
+
+/// Issue #60: structure-carrying decode error — `.object` is the whole
+/// input bytes object, exactly like CPython.
+fn decode_err(
+    codec: &str,
+    orig: &[u8],
+    msg: String,
+    start: usize,
+    end: usize,
+    reason: &str,
+) -> Flow {
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeDecodeError",
+        msg,
+        codec,
+        Value::Bytes(Gc::new(orig.to_vec())),
+        start as i64,
+        end as i64,
+        reason,
+    )
 }
 
 /// Encode a WTF-8 str under utf-8/ascii/latin-1 with an error handler.
@@ -188,7 +221,7 @@ pub fn encode_bytes(s: &[u8], codec: &str, errors: &str) -> Result<Vec<u8>, Flow
                 "ascii" => "ordinal not in range(128)",
                 _ => "ordinal not in range(256)",
             };
-            return Err(strict_msg(codec, &cps, i, j, reason));
+            return Err(strict_msg(codec, &cps, i, j, reason, s));
         }
         if !handler_known(errors) {
             return Err(unknown_handler(errors));
@@ -196,7 +229,7 @@ pub fn encode_bytes(s: &[u8], codec: &str, errors: &str) -> Result<Vec<u8>, Flow
         // Per-code-point handler application (replace emits one '?' per
         // bad code point even inside a run — probed).
         for k in i..j {
-            out.extend_from_slice(&replace_bytes(cps[k], errors, codec)?);
+            out.extend_from_slice(&replace_bytes(cps[k], errors, codec, s)?);
         }
         i = j;
     }
@@ -264,7 +297,7 @@ pub fn encode_utfn(
         // "character ... position 0" for utf-8 but utf-16 pairs raise at
         // the first; keep single-cp reporting here).
         if errors == "strict" {
-            return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed"));
+            return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed", s));
         }
         if !handler_known(errors) {
             return Err(unknown_handler(errors));
@@ -274,7 +307,7 @@ pub fn encode_utfn(
             "ignore" => {}
             "surrogateescape" => {
                 // utf-16/32 surrogateescape does NOT rescue (probed).
-                return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed"));
+                return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed", s));
             }
             _ => {
                 // replace/backslashreplace/xmlcharrefreplace/namereplace:
@@ -414,12 +447,16 @@ pub fn decode_utf8(b: &[u8], errors: &str) -> Result<Wtf8Bytes, Flow> {
             } else {
                 "invalid start byte"
             };
-            return Err(raise(
-                "UnicodeDecodeError",
+            return Err(decode_err(
+                "utf-8",
+                b,
                 format!(
                     "'utf-8' codec can't decode byte 0x{:02x} in position {}: {}",
                     x, i, reason
                 ),
+                i,
+                i + 1,
+                reason,
             ));
         }
         if !handler_known(errors) {
@@ -434,12 +471,16 @@ pub fn decode_utf8(b: &[u8], errors: &str) -> Result<Wtf8Bytes, Flow> {
                 // V016 probed: surrogatepass on a TRUNCATED surrogate
                 // sequence (b"\xed\xa0\x80\xed\xb0") raises the strict
                 // text at the ED byte — it never FFFD-replaces.
-                return Err(raise(
-                    "UnicodeDecodeError",
+                return Err(decode_err(
+                    "utf-8",
+                    b,
                     format!(
                         "'utf-8' codec can't decode byte 0xed in position {}: invalid continuation byte",
                         i
                     ),
+                    i,
+                    i + 1,
+                    "invalid continuation byte",
                 ));
             }
             "surrogatepass" => {
@@ -493,14 +534,18 @@ pub fn decode_utf16_off(
         if i + 2 > b.len() {
             // Odd trailing byte.
             if errors == "strict" {
-                return Err(raise(
-                    "UnicodeDecodeError",
+                return Err(decode_err(
+                    codec,
+                    b,
                     format!(
                         "'{}' codec can't decode byte 0x{:02x} in position {}: truncated data",
                         codec,
                         b[i],
                         i + pos_base
                     ),
+                    i + pos_base,
+                    i + pos_base + 1,
+                    "truncated data",
                 ));
             }
             if !handler_known(errors) {
@@ -536,14 +581,18 @@ pub fn decode_utf16_off(
             }
             if errors == "strict" {
                 let end = if i + 4 <= b.len() { i + 2 } else { b.len() };
-                return Err(raise(
-                    "UnicodeDecodeError",
+                return Err(decode_err(
+                    codec,
+                    b,
                     format!(
                         "'{}' codec can't decode bytes in position {}-{}: unexpected end of data",
                         codec,
                         i + pos_base,
                         end - 1 + pos_base
                     ),
+                    i + pos_base,
+                    end + pos_base,
+                    "unexpected end of data",
                 ));
             }
             if !handler_known(errors) {
@@ -570,14 +619,18 @@ pub fn decode_utf16_off(
                 continue;
             }
             if errors == "strict" {
-                return Err(raise(
-                    "UnicodeDecodeError",
+                return Err(decode_err(
+                    codec,
+                    b,
                     format!(
                         "'{}' codec can't decode bytes in position {}-{}: unexpected end of data",
                         codec,
                         i + pos_base,
                         i + 1 + pos_base
                     ),
+                    i + pos_base,
+                    i + 2 + pos_base,
+                    "unexpected end of data",
                 ));
             }
             if !handler_known(errors) {
@@ -663,8 +716,9 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Wtf
             } else {
                 "code point not in range(0x110000)"
             };
-            return Err(raise(
-                "UnicodeDecodeError",
+            return Err(decode_err(
+                codec,
+                b,
                 format!(
                     "'{}' codec can't decode bytes in position {}-{}: {}",
                     codec,
@@ -672,6 +726,9 @@ pub fn decode_utf32(b: &[u8], codec: &str, errors: &str, le: bool) -> Result<Wtf
                     i + 3,
                     reason
                 ),
+                i,
+                i + 4,
+                reason,
             ));
         }
         if !handler_known(errors) {

@@ -140,6 +140,22 @@ fn is_subclass_table(class: &str, of: &str) -> bool {
     }
 }
 
+/// Structured payload of a `UnicodeEncodeError` / `UnicodeDecodeError`:
+/// CPython's five constructor fields. Issue #60: the raise path carries the
+/// REAL object instead of the old re-parse of the formatted message (which
+/// could never recover `.object` and left it `b''`).
+#[derive(Debug, Clone)]
+pub struct UnicodeErrorValue {
+    pub encoding: String,
+    pub object: ap_obj::value::Value,
+    pub start: i64,
+    pub end: i64,
+    pub reason: String,
+    /// CPython's exact formatted message (str(e)). Carried because
+    /// `str()` of these classes overrides BaseException's args join.
+    pub message: String,
+}
+
 /// A raised exception in flight: class name, args tuple, and chaining
 /// slots. Traceback frames accumulate on the interpreter's current
 /// exception while it propagates (C-25).
@@ -147,6 +163,10 @@ fn is_subclass_table(class: &str, of: &str) -> bool {
 pub struct ExceptionValue {
     pub class: String,
     pub args: Vec<ap_obj::value::Value>,
+    /// Issue #60: structured (encoding, object, start, end, reason) for the
+    /// Unicode codec errors. `args` also carries the five values (CPython
+    /// shape); this field is what the materializer hands to `.object` etc.
+    pub unicode_error: Option<UnicodeErrorValue>,
     /// `raise X from Y` — cause chain.
     pub cause: Option<Box<ExceptionValue>>,
     /// Implicit context: the exception being handled when this one raised.
@@ -203,6 +223,7 @@ impl ExceptionValue {
         ExceptionValue {
             class: class.to_string(),
             args,
+            unicode_error: None,
             cause: None,
             context: None,
             instance: None,
@@ -234,11 +255,58 @@ impl ExceptionValue {
         )
     }
 
+    /// Issue #60: CPython's UnicodeEncodeError/UnicodeDecodeError carry the
+    /// five constructor fields as `args`. The offending `object` is plumbed
+    /// through from the raise site (never re-parsed from the message).
+    pub fn unicode_error(
+        class: &str,
+        msg: impl Into<String>,
+        encoding: &str,
+        object: ap_obj::value::Value,
+        start: i64,
+        end: i64,
+        reason: &str,
+    ) -> Self {
+        let message: String = msg.into();
+        let mut ev = ExceptionValue::msg(class, message.clone());
+        ev.args = vec![
+            ap_obj::Value::Str(ap_obj::PyString::new(encoding)),
+            object.clone(),
+            ap_obj::Value::Int(ap_obj::Int::from_i64(start)),
+            ap_obj::Value::Int(ap_obj::Int::from_i64(end)),
+            ap_obj::Value::Str(ap_obj::PyString::new(reason)),
+        ];
+        ev.unicode_error = Some(UnicodeErrorValue {
+            encoding: encoding.to_string(),
+            object,
+            start,
+            end,
+            reason: reason.to_string(),
+            message,
+        });
+        ev
+    }
+
     /// `str(exc)` (S-06-7: `ExceptionType: str(exc)` last line uses this).
     /// - zero args → ""
     /// - one arg → str(arg) (KeyError special: repr(arg))
     /// - multi-arg → "arg1, arg2" joined with ", " (str of each)
     pub fn py_str(&self) -> Result<String, ap_obj::exc::PyException> {
+        // Issue #60: Unicode codec errors override BaseException.__str__ —
+        // CPython renders them from the five (encoding, object, start, end,
+        // reason) fields. The raise path already produced that exact text;
+        // the reconstruction below covers instances rebuilt from `.args`.
+        if matches!(
+            self.class.as_str(),
+            "UnicodeEncodeError" | "UnicodeDecodeError"
+        ) {
+            if let Some(u) = &self.unicode_error {
+                return Ok(u.message.clone());
+            }
+            if let Some(s) = unicode_error_str(&self.class, &self.args) {
+                return Ok(s);
+            }
+        }
         // A-3 item 3: OSError(errno, strerror) formats as
         // "[Errno <errno>] <strerror>" in CPython (BaseException.__str__
         // special case for OSError with a 2-int-first args tuple).
@@ -303,6 +371,91 @@ impl ExceptionValue {
             }
         }
     }
+}
+
+/// Issue #60: CPython's escape of an offending code point inside a codec
+/// error message (0x80..0xFF -> \xNN, BMP -> \uNNNN, astral -> \UNNNNNNNN).
+fn unicode_msg_escape(cp: u32) -> String {
+    if (0x80..0x100).contains(&cp) {
+        format!("\\x{:02x}", cp)
+    } else if cp <= 0xFFFF {
+        format!("\\u{:04x}", cp)
+    } else {
+        format!("\\U{:08x}", cp)
+    }
+}
+
+/// Issue #60: `str(e)` of a UnicodeEncodeError/UnicodeDecodeError built from
+/// CPython's five fields — `args` is (encoding, object, start, end, reason).
+/// Returns None when the tuple is not the five-field shape (e.g. a plain
+/// `raise("UnicodeEncodeError", msg)` from an unconverted site keeps the
+/// one-message form and must render it as such).
+pub fn unicode_error_str(class: &str, args: &[ap_obj::value::Value]) -> Option<String> {
+    use ap_obj::value::Value;
+    if args.len() != 5 {
+        return None;
+    }
+    let encoding = match &args[0] {
+        Value::Str(x) => x.as_str_opt()?,
+        _ => return None,
+    };
+    let start = args[2].as_int()?.to_i64()?;
+    let end = args[3].as_int()?.to_i64()?;
+    let reason = match &args[4] {
+        Value::Str(x) => x.as_str_opt()?,
+        _ => return None,
+    };
+    let mut out = format!("'{}' codec can't ", encoding);
+    if class == "UnicodeEncodeError" {
+        let obj = match &args[1] {
+            Value::Str(x) => x,
+            _ => return None,
+        };
+        let cps = obj.code_points();
+        out.push_str("encode ");
+        if end == start + 1 {
+            let cp = *cps.get(usize::try_from(start).ok()?)?;
+            out.push_str(&format!(
+                "character '{}' in position {}",
+                unicode_msg_escape(cp),
+                start
+            ));
+        } else {
+            out.push_str(&format!("characters in position {}-{}", start, end - 1));
+        }
+    } else {
+        let obj = match &args[1] {
+            Value::Bytes(b) => b,
+            _ => return None,
+        };
+        out.push_str("decode ");
+        if end == start + 1 {
+            let byte = *obj.get(usize::try_from(start).ok()?)?;
+            out.push_str(&format!("byte 0x{:02x} in position {}", byte, start));
+        } else {
+            out.push_str(&format!("bytes in position {}-{}", start, end - 1));
+        }
+    }
+    out.push_str(": ");
+    out.push_str(reason);
+    Some(out)
+}
+
+/// Issue #60: the raise-side entry. Call sites pass the message they
+/// already format (byte-exact) PLUS the real offending value, so `.object`
+/// is the actual object rather than a re-parse failure.
+pub fn unicode_error_flow(
+    class: &str,
+    msg: impl Into<String>,
+    encoding: &str,
+    object: ap_obj::value::Value,
+    start: i64,
+    end: i64,
+    reason: &str,
+) -> crate::Flow {
+    crate::Flow::Raise(ExceptionValue::unicode_error(
+        class, msg, encoding, object, start, end, reason,
+    ))
 }
 
 #[cfg(test)]
