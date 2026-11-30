@@ -26,8 +26,12 @@ Design choices that define the project:
   bytes, and exit code. "Close enough" is a failure.
 - **uv-based dependency resolution at build time** (Plan 04; wheel-fetch +
   purity gate landed).
-- **No C extensions in v1.** An import that resolves to a C extension
-  produces a compile-time error naming the module. C-API support is Plan 10.
+- **C extensions are a staged stretch tier (Plan 10).** v1 refuses an import
+  that resolves to a C extension with a compile-time error naming the
+  module. Plan 10 band S1 (the CPython C-API wrapper: containers, object
+  protocol, error/traceback, hard members — ~250 surfaces) has landed, and
+  pydantic-core imports GREEN; the S2 buffer-protocol tier and the T5
+  structural C-API delta remain.
 
 License: Apache-2.0 WITH LLVM-exception. See `LICENSE`,
 `THIRD_PARTY_NOTICES`, and `docs/attribution.md`.
@@ -57,20 +61,43 @@ Cranelift/wasmtime; MMTk; CPython stdlib vendored files (PSF-2.0,
 specs (design reference only). Nuitka (AGPL) is a subprocess tool only —
 never vendored or linked.
 
-## Status (as of 2026-11-20, trunk `68fbb17`)
+## Status (as of 2026-11-29, trunk `50aaf65b`)
 
 The project is mid-build, executing a hierarchical plan tree
-(`plans/antipythony/`). Current state:
+(`plans/antipythony/`). The top-level plan is functionally complete: Plans
+00-04 and Plan 10 staged band S1 have landed, terminated by the T3
+pydantic/pydantic_core import GREEN. Remaining work is depth (Plan 02.08
+surface gaps, Plan 05 T4/T5 walls, Plan 10 S2 buffer protocol) and the
+2026-11-27..29 hardening waves described below. Current state:
 
 | Plan | Scope | Status |
 | --- | --- | --- |
 | 00 Foundation | workspace scaffold, license gates, compat contract, spec pack, conformance harness | COMPLETE |
 | 01 Frontend/IR | parser (ruff wrapper), IR, lowering, verifier | COMPLETE |
-| 02 Native backend | object model, executor, classes, GC, stdlib modules, threading, tier-1 JIT, no-GIL, AoT binary, scheduler | LANDED through 02.09 + 02.08f (stdlib slice 48/48) + T121c (scaling re-baseline: release 1.05x on a sized 1.4s serial leg; lock-free line bookkeeping = measured ~3.9x path, filed). REMAINING: per-instrument lineno extension to non-call opcodes (in flight), 02.10 scheduler stages 2b/2c (impl design landed: docs/02-10-scheduler-impl-2b2c.md), T121 >=3x release (blocked on that lock-free leaf) |
+| 02 Native backend | object model, executor, classes, GC, stdlib modules, threading, tier-1 JIT, no-GIL, AoT binary, scheduler | **COMPLETE through 02.09** — tier-1 JIT bench gate PASS (2.07x conservative geomean, floor 1.5x); AoT native binary verified (macOS aarch64); the GIL is deleted (no-GIL swap landed); 02.08 stdlib slice green; 02.10 scheduler stages 2b/2c landed. REMAINING (depth): 02.08-full per the coverage-audit gap list (iter(<genexpr>) wedge, OUT-face spec amendment, ~16 named surface gaps), T121 release re-verify in a quiet window |
 | 03 WASM backend | ap-ir to WasmGC, wasmtime host | **COMPLETE** - 51/51 corpus cases byte-exact (stdout/stderr/rc) through the ap-host CLI in both build profiles; generators/comprehensions/match/try-raise-inside-generators all land via a br_table segment-machine emitter; resumable genexpr fibers; A-3/D6 byte-exactness tolerance WITHDRAWN for the wasm-lowered surface (docs/03-wasm-backend/03.07-report.md) |
 | 04 Packaging | uv integration, CLI, release/install | **COMPLETE** - 04.01/02 (uv fetch + purity + cache), 04.03 (release CI matrix + checksums + install script + fresh-machine smoke), 04.04 (`build --wasm` + `host` verb + docs/run-wasm-anywhere.md), 04.05 (hybrid artifact: native binary with embedded wasm payload, `--emit-wasm` extraction, embedded-host execution) |
-| 05 Ecosystem T2 | pytest gate, tier-2 fixtures | T1 GREEN, T2 GREEN; T3/T4/T5 pending Plan 10 (10.01 C-API surface survey: wheel-symbol measurement data collected, report pending) |
-| 10 C extensions (stretch) | CPython C-API subset | 10.01 survey IN FLIGHT (wheel symbol scans measured across the top PyPI native extensions incl. pydantic-core; report pending) |
+| 05 Ecosystem T2 | pytest gate, tier-2 fixtures | T1 (scrapy) GREEN, T2 (pytest) GREEN; **T3 (hermes-agent) REACH — pydantic + pydantic_core import GREEN**; T4 (fastapi) walls mapped; T5 (comfyui) blocked on full Plan 10 (priced) |
+| 10 C extensions (stretch) | CPython C-API subset | **staged band S1 LANDED** (~250 container/object-protocol/error-tb/hard-member surfaces; pydantic-core probe GREEN, 110-symbol residual landed). REMAINING: S2 buffer-protocol tier (first structural wall), the 47 S2/S4 structural C-API delta for T5, 15 recorded CPython-arm differential divergences |
+
+### Recent hardening (2026-11-27 .. 2026-11-29)
+
+- **Unsafe-Rust soundness audit** (`.hermes/audits/unsafe-soundness/`):
+  per-site review of all 796 unsafe sites. All 7 UNSOUND findings fixed
+  (select negative-fd stack write, PyMutex_Lock self-deadlock, three
+  exports.rs null/negative guards, capture-point unwind leak); 23 staged
+  `unsafe impl Send/Sync` markers retired to compiler-proven auto traits
+  (the 02.09b flip had already converted the interiors to Mutex/RwLock/
+  atomics); the AoT manifest walk is now alignment-proof.
+- **Bughunt fix waves** (`.hermes/audits/2026-11-29-bughunt-fixall.md`):
+  every open finding from the 2026-11-26/27 bughunt dispositioned — A2/A11
+  (rjust MemoryError, negative-step slice.indices), B2/F1 (lone-surrogate
+  WTF-8 walkers — no more UB abort), C1 (weakref dead-flip on
+  refcount-death), I5 (dotted native-module imports), G1/G3/G8/G10/G12
+  (C-API correctness; G8 removed unsafe), and the wasm residuals (D9
+  dynamic-float repr, D10/D2 bigint limb arithmetic + 3+-limb print, all
+  byte-exact). These land on the integration branch
+  `fixwave-unsafe-soundness`; see that branch's `NEXT-UNSAFE-FIXWAVE.md`.
 
 ### What works today
 
