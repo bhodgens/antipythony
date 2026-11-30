@@ -61,8 +61,8 @@ const CASES: &[(&str, &str, &str, i32)] = &[
     // D9: print(1.5) must print 1.5 (was: truncated to 1 — the py_str
     // float arm went through int_to_str(trunc(v))). FN_FLOAT_REPR (87).
     ("d9_print_float", "print(1.5)\n", "1.5\n", 0),
-    // D9: the rest of the pinned float slice — integer-part + trimmed
-    // fixed-decimal fraction is CPython repr byte-exact for these.
+    // D9: the rest of the pinned float slice (kept green by leaf i43, which
+    // replaced the fixed-decimal driver with shortest-round-trip Dragon4).
     ("d9_float_two", "print(2.0)\n", "2.0\n", 0),
     ("d9_float_half", "print(0.5)\n", "0.5\n", 0),
     ("d9_float_negative", "print(-3.25)\n", "-3.25\n", 0),
@@ -72,9 +72,8 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "0.25\n-0.125\n0.0625\n",
         0,
     ),
-    // D9: 17-SIGNIFICANT-digit cap (not 17 fraction digits) keeps the
-    // literal-shaped class CPython-exact — 123.456 and 1.1 print their
-    // shortest repr, not the double's long exact expansion.
+    // D9/i43: shortest-round-trip repr (Dragon4 shortest mode) — 123.456 and
+    // 1.1 print their shortest repr, not the double's long exact expansion.
     (
         "d9_float_shortest_literal",
         "print(123.456)\nprint(1.1)\nprint(1234567890.0)\n",
@@ -93,6 +92,58 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "d9_float_div",
         "print(1.0 / 3.0)\nprint(7.0 / 2.0)\n",
         "0.3333333333333333\n3.5\n",
+        0,
+    ),
+    // ---- leaf i43 (issue #43): shortest round-trip + CPython notation ----
+    // Plain notation (no exponent): the class that a fixed-decimal expansion
+    // gets wrong (1.2 -> 1.1999999999999999 before this leaf).
+    (
+        "i43_float_plain_shortest",
+        "print(1.2)\nprint(2.2)\nprint(2.675)\nprint(3.14159)\nprint(0.1)\nprint(0.2)\nprint(0.3)\nprint(0.30000000000000004)\nprint(1.0000000000000002)\n",
+        "1.2\n2.2\n2.675\n3.14159\n0.1\n0.2\n0.3\n0.30000000000000004\n1.0000000000000002\n",
+        0,
+    ),
+    // Plain notation at the top/bottom of CPython's plain range: k <= 16 keeps
+    // 1e15 plain ("1000000000000000.0") and -4 < k keeps 1e-4 plain.
+    (
+        "i43_float_plain_range",
+        "print(1e15)\nprint(1e-4)\nprint(0.0001234)\nprint(123456789012345.0)\nprint(9007199254740993.0)\nprint(2.220446049250313e-16)\n",
+        "1000000000000000.0\n0.0001\n0.0001234\n123456789012345.0\n9007199254740992.0\n2.220446049250313e-16\n",
+        0,
+    ),
+    // e-notation, positive exponent: k > 16 -> d[.ddd]e+NN with >= 2 digits.
+    (
+        "i43_float_enotation_pos",
+        "print(1e16)\nprint(1e300)\nprint(1.5e300)\nprint(1.7976931348623157e308)\nprint(123456789012345678.0)\n",
+        "1e+16\n1e+300\n1.5e+300\n1.7976931348623157e+308\n1.2345678901234568e+17\n",
+        0,
+    ),
+    // e-notation, negative exponent: k <= -4 -> d[.ddd]e-NN (zero-padded).
+    (
+        "i43_float_enotation_neg",
+        "print(1e-5)\nprint(1e-300)\nprint(-1e-7)\n",
+        "1e-05\n1e-300\n-1e-07\n",
+        0,
+    ),
+    // Subnormals (binary exponent pinned at -1074; exact bignum path).
+    (
+        "i43_float_subnormal",
+        "print(5e-324)\nprint(1e-323)\nprint(4.9406564584124654e-324)\nprint(1e-320)\n",
+        "5e-324\n1e-323\n5e-324\n1e-320\n",
+        0,
+    ),
+    // Signed zero keeps the sign (both spellings), and the smallest normal.
+    (
+        "i43_float_signed_zero",
+        "print(-0.0)\nprint(0.0)\nprint(0.0 - 0.0)\nprint(-1.0 * 0.0)\n",
+        "-0.0\n0.0\n0.0\n-0.0\n",
+        0,
+    ),
+    // Specials through the bit-pattern arms (NaN/Inf never reach the digits).
+    (
+        "i43_float_specials",
+        "print(1e400)\nprint(-1e400)\nprint(0.0 * 1e400)\n",
+        "inf\n-inf\nnan\n",
         0,
     ),
     // D10: int precision beyond 2^53 must compare exactly.

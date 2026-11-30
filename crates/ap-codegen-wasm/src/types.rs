@@ -1099,6 +1099,14 @@ pub const FT_F_STR: u32 = 116;
 /// (`<function A.m at 0x1f>`). APPENDED at the true tail (after
 /// FT_F_STR=116); ids never move.
 pub const FT_FN_REPR: u32 = 117;
+// leaf i43 (issue #43): Dragon4 bignum primitives, appended after FT_FN_REPR
+// (the float repr driver's six helpers, FN_BN_* 89..=94).
+pub const FT_BN_SET64: u32 = 118;
+pub const FT_BN_SHL: u32 = 119;
+pub const FT_BN_MUL10: u32 = 120;
+pub const FT_BN_CMP: u32 = 121;
+pub const FT_BN_SUB: u32 = 122;
+pub const FT_BN_COPY: u32 = 123;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1235,6 +1243,18 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     //     (FN_FN_REPR, appended at the emit tail of the prelude after
     //     FN_FLOAT_REPR)
     types.ty().function([o()], [sg()]);
+    // 118 FT_BN_SET64 (leaf i43): (ptr i32, v i64) -> ()
+    types.ty().function([i32v(), i64v()], []);
+    // 119 FT_BN_SHL (leaf i43): (ptr i32, bits i32) -> ()
+    types.ty().function([i32v(), i32v()], []);
+    // 120 FT_BN_MUL10 (leaf i43): (ptr i32) -> ()
+    types.ty().function([i32v()], []);
+    // 121 FT_BN_CMP (leaf i43): (a i32, b i32) -> i32
+    types.ty().function([i32v(), i32v()], [i32v()]);
+    // 122 FT_BN_SUB (leaf i43): (a i32, b i32) -> ()
+    types.ty().function([i32v(), i32v()], []);
+    // 123 FT_BN_COPY (leaf i43): (dst i32, src i32) -> ()
+    types.ty().function([i32v(), i32v()], []);
 }
 
 /// The `$tag_pyexc` wasm tag index (declared once, payload FT_TAG).
