@@ -338,6 +338,8 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "i44_continue_outer_try",
         "try:\n    for i in range(3):\n        if i == 1:\n            continue\n        print('body', i)\nfinally:\n    print('outer')\nprint('after')\n",
         "body 0\nbody 2\nouter\nafter\n",
+        0,
+    ),
     // ---- leaf i61 (issue #61): the `float` builtin on the wasm slice ----
     // The headline defect: `float('inf')` aborted with a host error inside
     // the first user function (the `float` name was never a supported
