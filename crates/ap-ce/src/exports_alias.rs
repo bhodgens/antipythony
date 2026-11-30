@@ -389,12 +389,41 @@ pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) 
 /// OWNER array-form mint in exports_containers).
 // (No Rust fn here: see apx_shim.c — the C side owns the varargs alias.)
 
-/// long PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
-/// 2-arg CPython face; forwards to the shim's spec-walker (the ONE OWNER).
+/// PyObject *PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
+/// FLAT-NAMESPACE CPython face (the symbol binary wheels like
+/// libtorch_python.dylib import). The registration itself stays with the
+/// shim's spec-walker (apx_PyType_FromSpec — the ONE OWNER, whose
+/// header-macro consumers keep the `long` index contract), but the RETURN
+/// here is CPython's: a NON-NULL PyTypeObject-shaped token handle on
+/// success, NULL only on failure WITH the indicator set.
+///
+/// R10 (issue #54): the pre-R10 face returned the raw spec-table INDEX,
+/// which CPython-ABI callers read as a PyObject* — index 0 is NULL, so
+/// pybind's get_function_record_PyTypeObject saw FromSpec "fail" with no
+/// pending error and its error_already_set ctor fired the
+/// "error indicator not set" RuntimeError inside initTorchFunctions.
 #[no_mangle]
-pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long {
+pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> PyObjPtr {
     extern "C" {
         fn apx_PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long;
     }
-    apx_PyType_FromSpec(spec, slots)
+    // SAFETY: apx_PyType_FromSpec is the C ABI shim fn registered by
+    // ap-ce; spec/slots are live caller pointers across the call and its
+    // negative return (with the indicator set by apx_type_register's
+    // err_set) is handled below.
+    let idx = unsafe { apx_PyType_FromSpec(spec, slots) };
+    if idx < 0 {
+        // apx_type_register already err_set() the SystemError — the
+        // CPython-exact NULL-on-failure WITH indicator contract.
+        return std::ptr::null_mut();
+    }
+    // The identity-stable type token over the registered spec (the same
+    // mint from_handle uses for UserClass round-trips): a CeKind::Type
+    // handle whose payload pins the spec index. Non-NULL is the contract.
+    crate::state::new_handle(
+        crate::state::CeKind::Type,
+        crate::state::CePayload::Type {
+            spec_index: idx as usize,
+        },
+    ) as PyObjPtr
 }
