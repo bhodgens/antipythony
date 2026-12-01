@@ -663,6 +663,21 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "-18446744073709551615\n1\n",
         0,
     ),
+    // ---- AUDIT (wasm big-int sign canonicalization; issue #73 follow-up):
+    // a -0 (sign=1, zero magnitude) must compare EQUAL to 0, never rank
+    // BEFORE it. big_norm now collapses every zero to sign 0 and big_cmp
+    // early-returns 0 for two empty magnitudes (belt) — prelude.rs. A live
+    // -0 is UNREACHABLE through the wasm constructors on this backend
+    // (verified by probe: pre-fix and post-fix observable output is
+    // byte-identical for every neg-zero shape below), so these rows guard
+    // the canonical-zero invariant BEHAVIORALLY; the RED face is the
+    // big_norm/big_cmp code itself. CPython 3.14.7 rows.
+    (
+        "audit_bigint_neg_zero_compare",
+        "print(-(2 ** 64 - 2 ** 64) < 0)\nprint(-(2 ** 64 - 2 ** 64) == 0)\nz = 2 ** 64 - 2 ** 64\nprint(-z <= 0)\nprint((0 - 2 ** 64) + 2 ** 64 == 0)\nprint(-(2 ** 64) + 2 ** 64 == 0)\nprint(-(2 ** 64 - 2 ** 64) == (2 ** 64 - 2 ** 64))\n",
+        "False\nTrue\nTrue\nTrue\nTrue\nTrue\n",
+        0,
+    ),
 ];
 
 /// Replace every `0x<hex>` run with the literal `0xADDR` — the masking

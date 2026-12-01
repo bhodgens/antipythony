@@ -376,10 +376,24 @@ fn big_norm(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::
                 array_type_index_dst: T_LIMB_ARRAY,
                 array_type_index_src: T_LIMB_ARRAY,
             });
+            // AUDIT (wasm big-int sign canonicalization): a ZERO magnitude
+            // ALWAYS gets sign 0. Without this, big_neg on a zero bigint
+            // rebuilt sign=1 with limbs trimmed to length 0, and big_cmp's
+            // sign-first short-circuit then ranked that stray -0 BEFORE a
+            // canonical 0 (big_cmp(sign1-empty, sign0-empty) == -1). The
+            // zero-collapse makes every zero a single representation, so the
+            // sign comparison in big_cmp is exact for it (belt: big_cmp also
+            // early-returns 0 when both magnitudes are empty).
+            // new_sign = if trimmed_len == 0 { 0 } else { old_sign }
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::Else);
             f.instruction(&Instruction::LocalGet(0));
-
             f.instruction(&Instruction::RefCastNullable(hc(T_BIGINT)));
             sget(f, T_BIGINT, F_BIG_SIGN);
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::StructNew(T_BIGINT));
         },
@@ -5577,6 +5591,30 @@ fn big_cmp(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::LocalSet(2));
             f.instruction(&Instruction::LocalGet(1));
             f.instruction(&Instruction::LocalSet(3));
+            // AUDIT (sign canonicalization boundary): two ZERO magnitudes are
+            // EQUAL regardless of sign. Check this BEFORE the sign
+            // short-circuit, so a stray -0 (sign=1, empty limbs — big_norm
+            // now collapses it too, this is the belt) can never rank before a
+            // canonical 0. na/nb are recomputed by the length block below
+            // (harmless double read).
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::RefCastNullable(hc(T_BIGINT)));
+            sget(f, T_BIGINT, F_BIG_LIMBS);
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::LocalSet(6));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::RefCastNullable(hc(T_BIGINT)));
+            sget(f, T_BIGINT, F_BIG_LIMBS);
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Or);
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(2));
 
             f.instruction(&Instruction::RefCastNullable(hc(T_BIGINT)));
