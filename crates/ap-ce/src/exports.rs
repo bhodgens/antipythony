@@ -759,6 +759,25 @@ unsafe fn type_name_of(h: CeHandle) -> String {
     if h.is_null() {
         return "<null>".to_string();
     }
+    // MED-5: the block faces (funcrec / heaptype+FromSpec / layout str /
+    // pyfunc / module) are NOT CeObjects — derefing `(*h).payload` would
+    // read a foreign C field as an RwLock state (the garbage-payload SIGBUS
+    // family). Only the str block was special-cased at the call sites
+    // (PyLong_AsLong/AsDouble); this fatal path is reachable via
+    // apx_TypeName too. Mirror the exact block-kind guard bump_refcnt uses
+    // and answer a safe static name instead of borrowing the payload.
+    if crate::exports_pyfunc::is_pystr_block(h) {
+        return "str".to_string();
+    }
+    if crate::exports_pyfunc::is_pyfunc_block(h) {
+        return "builtin_function_or_method".to_string();
+    }
+    if crate::exports_pyfunc::is_pymodule_block(h) {
+        return "module".to_string();
+    }
+    if crate::state::is_heaptype_block(h) || crate::exports_pyfunc::is_funcrec_block(h) {
+        return "type".to_string();
+    }
     let o = &*h;
     match o.payload.borrow().as_ref() {
         Some(CePayload::Type { spec_index }) => crate::slots::record_clone(*spec_index)

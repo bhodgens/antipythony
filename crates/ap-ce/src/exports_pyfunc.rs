@@ -656,7 +656,7 @@ pub fn mint_funcrec_type_block(qualname: &str) -> CeHandle {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: the immortal-shared encoding (a type object is
         // never deallocated by pybind; the emulation owns the word).
-        std::ptr::write_unaligned(words, 0x5000_0c00_0000_0000u64);
+        std::ptr::write_unaligned(words, crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT);
         // ob_type@0x8: &PyType_Type layout cell (the metatype).
         let type_cell = crate::exports_alias::cell_address("PyType_Type")
             .expect("PyType_Type must be a layout-backed cell (R14 table)");
@@ -770,8 +770,11 @@ pub fn mint_exc_class_block(name: &str) -> CeHandle {
     let words = raw as *mut AtomicU64;
     unsafe {
         // ob_refcnt@0x0: the immortal-shared encoding (PyExc_* are
-        // immortal singletons; pybind skips its pokes on the high tag).
-        std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+        // immortal singletons; the negative low word skips pybind's pokes).
+        std::ptr::write_unaligned(
+            words.add(0),
+            AtomicU64::new(crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
+        );
         // ob_type@0x8: the PyType_Type layout cell (PyType_CheckExact +
         // Py_TYPE walks).
         let type_cell = crate::exports_alias::cell_address("PyType_Type")
@@ -968,7 +971,9 @@ mod t5cppfn_roundtrip3 {
 //   FromSpec returns a REAL PyTypeObject block: ob_refcnt=4,
 //   ob_type=&PyType_Type ("type"), tp_name="ht.HT" (the spec's full name),
 //   tp_basicsize=spec.basicsize, tp_flags=0x1200
-//   (DEFAULT 0x1000 | HEAPTYPE 0x200 — spec.flags=0 yields the same),
+//   (READY 0x1000 | HEAPTYPE 0x200 — spec.flags=0 yields the same; the
+//   READY bit appears because FromSpec calls PyType_Ready internally; note
+//   Py_TPFLAGS_DEFAULT itself is 0 in 3.10+),
 //   tp_base=object, and tp_dealloc/tp_init/tp_alloc/tp_new/tp_free ALL
 //   non-null. Instantiation through PyObject_Call answers an instance of
 //   the type; a spec WITHOUT tp_new raises "X() takes no arguments".
@@ -1009,6 +1014,16 @@ pub mod ht_off {
 }
 
 /// Py_TPFLAGS bits (3.14).
+///
+/// LOW-11: this value 0x1000 is actually `Py_TPFLAGS_READY` (1<<12); the
+/// real `Py_TPFLAGS_DEFAULT == 0` in 3.10+. The name is a historical
+/// misnomer, but the RAW VALUE IS LOAD-BEARING and kept: CPython's
+/// `PyType_FromSpec` internally calls `PyType_Ready`, so a probed live
+/// FromSpec type carries `tp_flags = 0x1200 == READY(0x1000) | HEAPTYPE
+/// (0x200)`. Emitting 0x1000 keeps our minted tp_flags byte-compatible with
+/// that post-FromSpec shape. (Verified: no test pins the raw value; the
+/// bit is consumed only by pybind's flag-byte probe for TYPE_SUBCLASS,
+/// which is unaffected.) Label corrected here; value deliberately unchanged.
 pub const HT_TPFLAGS_DEFAULT: u64 = 0x1000;
 pub const HT_TPFLAGS_HEAPTYPE: u64 = 0x200;
 pub const HT_TPFLAGS_TYPE_SUBCLASS: u64 = 0x8000_0000;
@@ -1026,17 +1041,27 @@ pub fn heaptype_block_for_spec(spec_index: usize) -> Option<CeHandle> {
 }
 
 /// The registered spec for a minted FromSpec heaptype block.
+/// LOW-9: this is a hot-path lookup (to_value / opaque_payload_addr /
+/// as_i64_impl). The former O(n) full-map scan is replaced by a directly
+/// maintained reverse index (block addr -> spec_index), kept in lockstep
+/// with `spec_heaptype_map` at the single insert site.
 pub fn spec_of_heaptype_block(h: CeHandle) -> Option<usize> {
-    let addr = h as usize;
-    spec_heaptype_map()
+    spec_heaptype_rev()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .find(|(_, &a)| a == addr)
-        .map(|(s, _)| *s)
+        .get(&(h as usize))
+        .copied()
 }
 
 fn spec_heaptype_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// LOW-9: the reverse index (block addr -> spec_index); written at the same
+/// site that writes `spec_heaptype_map` (identity: one block per spec).
+fn spec_heaptype_rev() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1151,7 +1176,10 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
     let words = raw as *mut AtomicU64;
     unsafe {
         // ob_refcnt@0x0: the immortal-shared encoding (pybind skips pokes).
-        std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+        std::ptr::write_unaligned(
+            words.add(0),
+            AtomicU64::new(crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT),
+        );
         // ob_type@0x8: &PyType_Type layout cell (metatype).
         let type_cell = crate::exports_alias::cell_address("PyType_Type")
             .expect("PyType_Type must be a layout-backed cell (R14 table)");
@@ -1184,6 +1212,27 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
                 AtomicU64::new(base_cell as u64),
             );
         }
+        // MED-3 (gh #82): tp_bases@0x150 + tp_mro@0x158. pybind's
+        // all_type_info_populate walks `t->tp_bases` as a TUPLE on the
+        // first instance allocation (allocate_layout); a NULL word faults
+        // at +0x8 (the ob_size read). A FromSpec type that is NOT followed
+        // by PyType_Ready therefore must still carry a non-NULL tp_bases —
+        // the gh #82 fault class. Seed the EXACT (object,) 1-tuple the
+        // PyType_Ready NULL-tp_bases backstop (exports.rs) mints.
+        // Residual divergence from CPython: a real FromSpec type's tp_mro
+        // is the multi-element (type, object) 2-tuple; we seed the minimal
+        // non-NULL 1-tuple (object,) for both tp_bases and tp_mro (the
+        // pybind walk only needs a non-NULL iterable tuple).
+        if let Some(tup) = crate::exports_typelayout::object_bases_tuple_pub() {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(0x150) as *mut AtomicU64,
+                AtomicU64::new(tup as u64),
+            );
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(0x158) as *mut AtomicU64,
+                AtomicU64::new(tup as u64),
+            );
+        }
         // THE WORKING SLOT FAMILY (the gh #82 fix): alloc/new seed the
         // generalized allocator; init/free/dealloc the safe-noop (init's
         // int(0)-success pun covered by NULL).
@@ -1214,5 +1263,10 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(spec_index, raw as usize);
+    // LOW-9: keep the reverse index in lockstep (the single insert site).
+    spec_heaptype_rev()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, spec_index);
     raw as CeHandle
 }

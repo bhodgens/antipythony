@@ -38,6 +38,11 @@ pub enum CeKind {
     /// — call-backs (PyObject_Call) and payload attachment need the exact
     /// object back, not a repr pin.
     Opaque,
+    /// MED-4: a bytes handle (CePayload::BytesMarker). Its ob_type word
+    /// points at the PyBytes_Type layout cell so C-side `PyUnicode_Check`
+    /// answers false (a bytes handle is NOT a text str). Appended at the
+    /// end to keep the discriminants of the pre-existing variants stable.
+    Bytes,
 }
 
 /// The heap payload for reference-valued kinds.
@@ -498,6 +503,7 @@ pub fn kind_cell_word(kind: CeKind) -> u64 {
         CeKind::Int => "PyLong_Type",
         CeKind::Float => "PyFloat_Type",
         CeKind::Str => "PyUnicode_Type",
+        CeKind::Bytes => "PyBytes_Type", // MED-4: bytes != str face
         CeKind::Tuple => "PyTuple_Type",
         CeKind::List => "PyList_Type",
         CeKind::Dict => "PyDict_Type",
@@ -519,11 +525,12 @@ pub fn kind_of_word(word: u64) -> Option<CeKind> {
     static REV: OnceLock<std::collections::HashMap<u64, CeKind>> = OnceLock::new();
     let m = REV.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
-        let pairs: [(CeKind, &str); 11] = [
+        let pairs: [(CeKind, &str); 12] = [
             (CeKind::Bool, "PyBool_Type"),
             (CeKind::Int, "PyLong_Type"),
             (CeKind::Float, "PyFloat_Type"),
             (CeKind::Str, "PyUnicode_Type"),
+            (CeKind::Bytes, "PyBytes_Type"), // MED-4
             (CeKind::Tuple, "PyTuple_Type"),
             (CeKind::List, "PyList_Type"),
             (CeKind::Dict, "PyDict_Type"),
@@ -738,7 +745,9 @@ pub fn from_value(v: &Value) -> CeHandle {
                 }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
             } else if let Value::Bytes(b) = other {
-                new_handle(CeKind::Str, CePayload::BytesMarker(b.clone()))
+                // MED-4: a distinct bytes kind cell (PyBytes_Type) so a
+                // C-side PyUnicode_Check(bytes_handle) answers FALSE.
+                new_handle(CeKind::Bytes, CePayload::BytesMarker(b.clone()))
             } else if let Value::Set(st) = other {
                 new_handle(CeKind::Str, CePayload::SetMarker(st.clone(), false))
             } else if let Value::Frozen(st) = other {
@@ -810,7 +819,8 @@ fn bump_refcnt(h: CeHandle) {
     // T5-CPPFN round-2: layout-BLOCK faces (funcrec type/instance blocks,
     // exception-class blocks, pyfunc/str/module blocks) are NOT CeObjects —
     // the deref below would read the caller's raw word as the refcount.
-    // Their immortal encoding (refcnt word 1 or the 0x5000_0c00... tag)
+    // Their immortal encoding (refcnt word 1 or the 0x0005_0000_C000_0000
+    // static-immortal tag — HIGH-2, matching include/python3.14/refcount.h)
     // never drives reclamation; INCREF is a no-op for them.
     if crate::exports_pyfunc::is_funcrec_block(h)
         || crate::exports_pyfunc::is_pystr_block(h)
@@ -841,10 +851,15 @@ fn bump_refcnt(h: CeHandle) {
 /// DECREF: drop the emulation. NEVER frees (tracing GC owns memory).
 pub fn ce_xdecref(h: CeHandle) {
     // T5-CPPFN round-2: block faces (see bump_refcnt) — DECREF is a no-op.
+    // HIGH-1: is_heaptype_block is included to mirror bump_refcnt EXACTLY;
+    // without it, Py_DECREF on a heaptype/FromSpec block fell through to
+    // drop_refcnt and mutated the block's immortal refcount word (a foreign
+    // C field), while Py_INCREF already no-op'd on the same handle.
     if crate::exports_pyfunc::is_funcrec_block(h)
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        || is_heaptype_block(h)
     {
         return;
     }
@@ -983,10 +998,14 @@ pub fn refcnt(h: CeHandle) -> isize {
 fn read_refcnt(h: CeHandle) -> isize {
     // T5-CPPFN round-2: block faces are NOT CeObjects — answer the immortal
     // sentinel (their word is a caller-owned C field, not our counter).
+    // HIGH-1: is_heaptype_block mirrors bump_refcnt exactly; without it,
+    // read_refcnt read the heaptype block's raw immortal word as a live
+    // count, so is_immortal() reported false and DECREF mutated the word.
     if crate::exports_pyfunc::is_funcrec_block(h)
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        || is_heaptype_block(h)
     {
         return isize::MAX;
     }
@@ -1093,6 +1112,7 @@ impl CeObject {
             Some(CeKind::Int) => "int",
             Some(CeKind::Float) => "float",
             Some(CeKind::Str) => "str",
+            Some(CeKind::Bytes) => "bytes",
             Some(CeKind::Tuple) => "tuple",
             Some(CeKind::List) => "list",
             Some(CeKind::Dict) => "dict",
@@ -1114,3 +1134,41 @@ pub fn marker_for(module: &str, name: &str) -> Value {
 
 // Re-export Arc for value_conv's Instance reconstruction.
 pub use std::sync::Arc as CeArc;
+
+#[cfg(test)]
+mod high1_immortal_block_refcnt {
+    use super::*;
+
+    /// HIGH-1: on a heaptype / FromSpec block, Py_INCREF is a no-op AND
+    /// Py_DECREF must not mutate the block's immortal refcount word. Before
+    /// the fix, bump_refcnt skipped these blocks but ce_xdecref and
+    /// read_refcnt did NOT: read_refcnt read the raw immortal word as a live
+    /// count, so is_immortal() reported false and DECREF decremented the
+    /// foreign word (making an immortal object look collectible).
+    #[test]
+    fn decref_and_incref_leave_heaptype_block_refcnt_unchanged() {
+        crate::exports_alias::resolve_all();
+        // A spec index that cannot collide with a real registration.
+        let h = crate::exports_pyfunc::mint_fromspec_heaptype_block(usize::MAX - 7, "hi1.HT", 24);
+        assert!(is_heaptype_block(h), "minted block is heaptype-registered");
+        let word = |h: CeHandle| -> u64 { unsafe { std::ptr::read_unaligned(h as *const u64) } };
+        let before = word(h);
+        assert_eq!(
+            before,
+            crate::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
+            "mint wrote the authoritative 3.14.7 immortal encoding"
+        );
+        crate::state::ce_newref(h); // Py_INCREF
+        crate::state::ce_xdecref(h); // Py_DECREF
+        assert_eq!(
+            word(h),
+            before,
+            "Py_INCREF/Py_DECREF left the heaptype block's ob_refcnt word unchanged"
+        );
+        assert_eq!(
+            refcnt(h),
+            isize::MAX,
+            "read_refcnt reports the immortal sentinel for a heaptype block (is_immortal stays true)"
+        );
+    }
+}

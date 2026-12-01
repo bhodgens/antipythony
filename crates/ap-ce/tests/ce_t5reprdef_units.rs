@@ -36,7 +36,17 @@ fn tp_new_slot_allocates_a_registered_heaptype_block() {
     };
     assert_ne!(blk, 0, "allocator must hand back a block");
     let refcnt = unsafe { std::ptr::read_unaligned(blk as *const u64) };
-    assert_eq!(refcnt, 0x5000_0c00_0000_0000, "immortal-shared refcnt");
+    // HIGH-2: the authoritative 3.14.7 static-immortal encoding (refcount.h):
+    // 0xC0000000 | (_Py_STATIC_FLAG_BITS(5) << 48) = 0x0005_0000_C000_0000.
+    assert_eq!(
+        refcnt,
+        ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
+        "immortal-shared refcnt"
+    );
+    assert_eq!(
+        refcnt, 0x0005_0000_C000_0000,
+        "matches the shipped 3.14.7 header"
+    );
     let ob_type = unsafe { std::ptr::read_unaligned((blk + 8) as *const u64) };
     assert_eq!(ob_type as usize, cell, "ob_type = the metatype cell");
     assert!(

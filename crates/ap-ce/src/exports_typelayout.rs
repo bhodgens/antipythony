@@ -325,15 +325,28 @@ pub unsafe fn populate(
     // pybind's all_type_info_populate walks `t->tp_bases` as a TUPLE on ANY
     // type whose instances it allocates (including the metatype itself when
     // a mis-typed allocation walks Py_TYPE(inst) = this cell). NULL faults
-    // at +0x8. The 1-tuple holds the PyType_Type cell (the metatype
-    // relation); the heap-type face uses the object tuple instead.
+    // at +0x8. LOW-12: the ternary arms were previously identical (both
+    // minted a (PyType_Type,)-shaped 1-tuple). The intended split: the
+    // METATYPE cell (PyType_Type) keeps the metatype relation (a 1-tuple of
+    // itself, non-NULL so the pybind walk has a tuple to iterate); every
+    // OTHER static cell gets the (object,)-shaped base per CPython
+    // (`int.__bases__ == (object,)` etc., probed live 3.14.7). Residual
+    // divergence: CPython's `object.__bases__` is the EMPTY tuple `()`,
+    // whereas this cell still receives a (object,) 1-tuple — non-NULL is
+    // the contract pybind's walk needs, and object's own tp_bases word is
+    // not consumed by the allocation path (documented, not byte-exact).
     {
-        let metatype_tuple = if name == "PyType_Type" {
+        let base_cell = if name == "PyType_Type" {
             type_cell_ptr as usize
         } else {
-            type_cell_ptr as usize
+            let b = cell_address_pub("PyBaseObject_Type");
+            if b != 0 {
+                b
+            } else {
+                type_cell_ptr as usize
+            }
         };
-        let tup = unsafe { tuple_of_one(metatype_tuple) };
+        let tup = unsafe { tuple_of_one(base_cell) };
         words[w(0x150)] = AtomicU64::new(tup as u64);
         words[w(0x158)] = AtomicU64::new(tup as u64);
     }
@@ -419,7 +432,7 @@ unsafe fn tuple_of_one(value: usize) -> *mut u8 {
     let raw = std::alloc::alloc_zeroed(layout);
     assert!(!raw.is_null(), "bases tuple mint: alloc failed");
     let words = raw as *mut AtomicU64;
-    std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+    std::ptr::write_unaligned(words.add(0), AtomicU64::new(PY_IMMORTAL_SHARED_REFCNT));
     let cell = cell_address_pub("PyTuple_Type");
     if cell != 0 {
         std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
@@ -449,10 +462,20 @@ unsafe extern "C" fn heaptype_slot_noop(
     std::ptr::null_mut()
 }
 
-/// CPython 3.12+ immortal-shared refcnt encoding (probed live: static type
-/// ob_refcnt = 0x50000c0000000 — pybind's 32-bit immortality check sees the
-/// high tag and skips INCREF/DECREF pokes on the allocated type).
-const PY_IMMORTAL_SHARED_REFCNT: u64 = 0x5000_0c00_0000_0000;
+/// CPython 3.12+ static-immortal refcnt encoding, authoritative from the
+/// shipped 3.14.7 header (`include/python3.14/refcount.h`):
+///   `_Py_STATIC_IMMORTAL_INITIAL_REFCNT = _Py_IMMORTAL_INITIAL_REFCNT
+///    | (_Py_STATIC_FLAG_BITS << 48)`, where
+///   `_Py_IMMORTAL_INITIAL_REFCNT = (3ULL << 30) = 0xC0000000` and
+///   `_Py_STATIC_FLAG_BITS = _Py_STATICALLY_ALLOCATED_FLAG(4)
+///    | _Py_IMMORTAL_FLAGS(1) = 5`.
+/// => `0xC0000000 | (5 << 48) = 0x0005_0000_C000_0000`.
+/// The immortality predicate `_Py_IsImmortal(op)` keys on the LOW 32 bits
+/// (`(int32_t)ob_refcnt < 0`): 0xC0000000 reads negative => immortal. (The
+/// prior 0x5000_0c00_0000_0000 literal had a zero low word — it was never
+/// the header shape.) pybind's own `_Py_IsImmortal`-equivalent check sees
+/// the same negative low word and skips INCREF/DECREF pokes.
+pub const PY_IMMORTAL_SHARED_REFCNT: u64 = 0x0005_0000_C000_0000;
 
 /// The tp_new/alloc slot pybind calls through PyType_Type (+0x130 in the
 /// 3.14 arm64 slot table, probed: live CPython non-null; ours was zero =>
@@ -495,9 +518,12 @@ unsafe extern "C" fn pytype_type_tp_new(
     std::ptr::write_unaligned(words.add(4), AtomicU64::new(PYHEAPTYPE_ALLOC_BYTES as u64));
     // tp_flags@0xa8 (the 3.14 slot table; pybind rewrites it with
     // Py_TPFLAGS_DEFAULT|HEAPTYPE bits right after — seed HEAPTYPE).
+    // MED-6: Py_TPFLAGS_HEAPTYPE is 1<<9 == 0x200 (the prior `1<<14` was
+    // Py_TPFLAGS_HAVE_GC — illegal here: this block has NULL tp_traverse/
+    // tp_clear, so a GC flag would send the cyclic GC into a NULL slot).
     std::ptr::write_unaligned(
         words.add(0xa8 / 8),
-        AtomicU64::new(PY_TPFLAGS_DEFAULT | (1u64 << 14)), // Py_TPFLAGS_HEAPTYPE
+        AtomicU64::new(PY_TPFLAGS_DEFAULT | crate::exports_pyfunc::HT_TPFLAGS_HEAPTYPE),
     );
     // T5 HEAPTYPE (gh #82): the WORKING slot family — pybind's caster calls
     // type->tp_alloc on blocks allocated here.

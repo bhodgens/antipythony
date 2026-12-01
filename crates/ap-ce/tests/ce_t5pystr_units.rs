@@ -114,20 +114,53 @@ fn str_block_value_round_trips_byte_exact() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "stale vs reprdef/rtld rework: unified payload faces now give BytesMarker a str face; re-pin against the block-face contract (gh #81 routing)"]
 fn bytes_marker_str_tokens_keep_plain_face() {
+    // MED-4: BytesMarker now mints CeKind::Bytes, so its ob_type@0x8 is the
+    // PyBytes_Type layout cell (NOT PyUnicode_Type) — a C-side
+    // PyUnicode_Check(bytes_handle) answers FALSE, and the bytes face is
+    // distinct from the text-str face. to_value still round-trips the bytes
+    // payload byte-exact.
+    ap_ce::exports_alias::resolve_all();
     let h = ap_ce::state::from_value(&ap_obj::value::Value::Bytes(std::sync::Arc::new(vec![
         1u8, 2, 3,
     ])));
-    let cell = ap_ce::exports_alias::cell_address("PyUnicode_Type").unwrap();
+    let str_cell = ap_ce::exports_alias::cell_address("PyUnicode_Type").unwrap();
+    let bytes_cell = ap_ce::exports_alias::cell_address("PyBytes_Type").unwrap();
     assert_ne!(
         rd(h as *mut c_void, 0x8),
-        cell as u64,
-        "BytesMarker tokens are NOT text str — no PyUnicode layout"
+        str_cell as u64,
+        "BytesMarker ob_type must NOT be &PyUnicode_Type (PyUnicode_Check false)"
+    );
+    assert_eq!(
+        rd(h as *mut c_void, 0x8),
+        bytes_cell as u64,
+        "BytesMarker ob_type must BE &PyBytes_Type"
     );
     let v = ap_ce::value_conv::to_value(h).expect("bytes marker round-trip");
     assert!(
         matches!(v, ap_obj::value::Value::Bytes(_)),
         "BytesMarker round-trips as bytes"
     );
+}
+
+// ---------------------------------------------------------------------------
+// (6) MED-5: apx_TypeName must not payload-deref block faces
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apx_typename_on_block_faces_does_not_deref_payload() {
+    // MED-5: type_name_of derefed (*h).payload with no block guard. Reached
+    // via apx_TypeName on a layout str / heaptype / funcrec block, that read
+    // a foreign C field as an RwLock state. The guard must answer a safe
+    // static name instead. (Pre-fix this panicked/segfaulted.)
+    ap_ce::exports_alias::resolve_all();
+    let s = ap_ce::exports_pyfunc::mint_layout_str("probe");
+    let p = unsafe { ap_ce::exports::apx_TypeName(s as *mut c_void) };
+    assert!(!p.is_null(), "apx_TypeName on a layout str block");
+    let ht = ap_ce::exports_pyfunc::mint_fromspec_heaptype_block(usize::MAX - 11, "tm.HT", 16);
+    let p2 = unsafe { ap_ce::exports::apx_TypeName(ht as *mut c_void) };
+    assert!(!p2.is_null(), "apx_TypeName on a FromSpec heaptype block");
+    let fr = ap_ce::exports_pyfunc::mint_funcrec_type_block("tm.fr");
+    let p3 = unsafe { ap_ce::exports::apx_TypeName(fr as *mut c_void) };
+    assert!(!p3.is_null(), "apx_TypeName on a funcrec type block");
 }

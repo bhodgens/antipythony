@@ -642,13 +642,12 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
                 };
                 std::ptr::write_unaligned(raw.add(8) as *mut usize, wire);
             }
-            // T5 HEAPTYPE (gh #82): instance blocks walk their type's
-            // tp_bases via all_type_info — the TYPE itself must carry the
-            // seed family + bases when it is a block we minted (heaptype
-            // registry); static foreign images keep their own layout.
-            if crate::state::is_heaptype_block(h) {
-                unsafe { crate::exports_typelayout::seed_heaptype_slot_family(h as *mut u8) };
-            }
+            // MED-10: a heaptype block was already handled + returned
+            // ABOVE (the is_heaptype_block(h) branch at the top of this
+            // else-arm), so `h` here is a FOREIGN static type — never one
+            // of our minted heaptype blocks. The former re-check (+ its
+            // seed_heaptype_slot_family call) was dead code; removed.
+            // (Static foreign images keep their own layout.)
             return raw as PyObjPtr;
         }
         err_set(
