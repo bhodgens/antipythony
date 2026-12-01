@@ -72,6 +72,113 @@ fn msg_char_escape(ch: char) -> String {
 
 use mbc_iso2022_spec::{spec_for, Cs, Iso2022Spec, MultibyteKind};
 
+/// gh #70: CPython's decode-error text is derived from the SAME (start, end)
+/// span that rides into `.args` — a one-byte span names the byte hex, a
+/// longer span renders the range. Kept byte-identical to
+/// `exc_hier::unicode_error_str` so an instance rebuilt from `.args` renders
+/// the text the raise site produced.
+fn decode_err_msg(canon: &str, b: &[u8], start: usize, end: usize, reason: &str) -> String {
+    if end == start + 1 {
+        format!(
+            "'{}' codec can't decode byte 0x{:02x} in position {}: {}",
+            canon,
+            b.get(start).copied().unwrap_or(0),
+            start,
+            reason
+        )
+    } else {
+        format!(
+            "'{}' codec can't decode bytes in position {}-{}: {}",
+            canon,
+            start,
+            end.saturating_sub(1),
+            reason
+        )
+    }
+}
+
+/// gh #70: decode-error raise with the FULL input bytes as `.object` (what
+/// CPython reports) plus the (start, end) span and reason that CPython's
+/// five-field tuple carries.
+fn decode_err(t: &CodecTables, b: &[u8], start: usize, end: usize, reason: &str) -> crate::Flow {
+    let msg = decode_err_msg(t.canon, b, start, end, reason);
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeDecodeError",
+        msg,
+        t.canon,
+        Value::Bytes(Gc::new(b.to_vec())),
+        start as i64,
+        end as i64,
+        reason,
+    )
+}
+
+/// gh #70: encode-error raise with the FULL source string as `.object`
+/// (CPython reports the whole str, not the failing run) and the
+/// character-indexed span — multibytecodec raises per character, so `.end`
+/// is `start + 1`, never the WTF-8 byte length.
+fn encode_err(t: &CodecTables, text: &[u8], cp: u32, start: usize) -> crate::Flow {
+    let msg = format!(
+        // CPython escape rule for the offending char in the message:
+        // U+007F..U+00FF -> \\xNN; everything else non-ASCII -> \\uNNNN
+        // (astral chars -> \\UNNNNNNNN).
+        "'{}' codec can't encode character '{}' in position {}: illegal multibyte sequence",
+        t.canon,
+        msg_char_escape_cp(cp),
+        start
+    );
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeEncodeError",
+        msg,
+        t.canon,
+        Value::Str(ap_obj::PyString::from_wtf8(text.to_vec())),
+        start as i64,
+        (start + 1) as i64,
+        "illegal multibyte sequence",
+    )
+}
+
+/// gh #70: CPython's decoders demand the full sequence LENGTH before they
+/// validate the lead byte (only the shift_jis family validates first), so a
+/// non-ASCII tail that cannot complete its sequence reports "incomplete
+/// multibyte sequence" spanning everything consumed — even for a byte that
+/// can never lead (probed: big5 b"\x80"/b"\xff", gbk b"\xff" and gb18030
+/// b"\x81\x30\x81" are all "incomplete"). Returns CPython's `end`, or None
+/// when the attempt had enough bytes and is simply illegal.
+fn tail_incomplete_end(t: &CodecTables, b: &[u8], i: usize) -> Option<usize> {
+    let b0 = b[i];
+    if b0 < 0x80 {
+        return None;
+    }
+    let remaining = b.len() - i;
+    // Longest sequence this byte could begin: gb18030's 4-byte digit shape,
+    // else the longest multi-byte table row with this first byte.
+    let mut need = 2usize;
+    if t.gb4 && (0x81..=0xFE).contains(&b0) && i + 1 < b.len() && (0x30..=0x39).contains(&b[i + 1])
+    {
+        need = 4;
+    } else {
+        let hex = format!("{:02x}", b0);
+        for k in t.dec.keys() {
+            if k.len() > 4 && k.starts_with(&hex) {
+                need = need.max(k.len() / 2);
+            }
+        }
+    }
+    if remaining >= need {
+        return None;
+    }
+    if matches!(
+        t.canon,
+        "shift_jis" | "cp932" | "shift_jisx0213" | "shift_jis_2004"
+    ) && !is_lead_byte(t, b0)
+    {
+        // shift_jis rejects a non-lead byte before looking at the length.
+        return None;
+    }
+    Some(b.len())
+}
+
 // ===========================================================================
 // Codec table registry
 // ===========================================================================
@@ -450,18 +557,11 @@ pub fn mbc_encode(t: &CodecTables, text: &[u8], errors: &str) -> Result<Vec<u8>,
         // CPython raises UnicodeEncodeError with the standard message text;
         // the exception CLASS is UnicodeEncodeError (subclass of
         // UnicodeError/ValueError wired in exc_hier).
-        return Err(raise(
-            "UnicodeEncodeError",
-            format!(
-                // CPython escape rule for the offending char in the message:
-                // U+007F..U+00FF -> \\xNN; everything else non-ASCII -> \\uNNNN
-                // (astral chars -> \\UNNNNNNNN).
-                "'{}' codec can't encode character '{}' in position {}: illegal multibyte sequence",
-                t.canon,
-                msg_char_escape_cp(bad_cp),
-                start
-            ),
-        ));
+        // gh #70: the payload carries the FULL source string as `.object`
+        // (CPython reports the whole str, not the failing run) and the
+        // character-indexed span — multibytecodec raises per character, so
+        // `.end` is `start + 1`, never the WTF-8 byte length.
+        return Err(encode_err(t, text, bad_cp, start));
     }
     Ok(out)
 }
@@ -514,10 +614,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                 // trailing lone tilde: CPython errors "incomplete multibyte sequence"
                 match handler {
                     DecHandler::Strict => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!("'hz' codec can't decode byte 0x7e in position {}: incomplete multibyte sequence", i),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
                     }
                     DecHandler::Replace => {
                         wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
@@ -525,10 +622,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                     }
                     DecHandler::Ignore => i += 1,
                     DecHandler::Other => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!("'hz' codec can't decode byte 0x7e in position {}: incomplete multibyte sequence", i),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
                     }
                 }
                 continue;
@@ -554,14 +648,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                     // ~ followed by other char in GB mode: CPython raises
                     match handler {
                         DecHandler::Strict => {
-                            return Err(raise(
-                                "UnicodeDecodeError",
-                                format!(
-                                    "'hz' codec can't decode byte 0x{:02x} in position {}: illegal multibyte sequence",
-                                    b[i + 1],
-                                    i + 1
-                                ),
-                            ))
+                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                         }
                         DecHandler::Replace => {
                             wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
@@ -569,14 +656,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                         }
                         DecHandler::Ignore => i += 2,
                         DecHandler::Other => {
-                            return Err(raise(
-                                "UnicodeDecodeError",
-                                format!(
-                                    "'hz' codec can't decode byte 0x{:02x} in position {}: illegal multibyte sequence",
-                                    b[i + 1],
-                                    i + 1
-                                ),
-                            ))
+                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                         }
                     }
                 }
@@ -587,10 +667,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
             if i + 1 >= n {
                 match handler {
                     DecHandler::Strict => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!("'hz' codec can't decode byte 0x{:02x} in position {}: incomplete multibyte sequence", b[i], i),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
                     }
                     DecHandler::Replace => {
                         wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
@@ -598,10 +675,26 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                     }
                     DecHandler::Ignore => i += 1,
                     DecHandler::Other => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!("'hz' codec can't decode byte 0x{:02x} in position {}: incomplete multibyte sequence", b[i], i),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
+                    }
+                }
+                continue;
+            }
+            // gh #70 probe: HZ payload is 7-bit only — a high byte anywhere in
+            // the pair is an error reported at the PAIR START (CPython:
+            // b"~{}\xa1\xa1~}" -> illegal 2-3 at byte 0xa1).
+            if b[i] >= 0x80 || b[i + 1] >= 0x80 {
+                match handler {
+                    DecHandler::Strict => {
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                    }
+                    DecHandler::Replace => {
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
+                        i += 1;
+                    }
+                    DecHandler::Ignore => i += 1,
+                    DecHandler::Other => {
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                     }
                 }
                 continue;
@@ -617,13 +710,7 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                 }
                 None => match handler {
                     DecHandler::Strict => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!(
-                                "'hz' codec can't decode byte 0x{:02x} in position {}: illegal multibyte sequence",
-                                b[i], i
-                            ),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                     }
                     DecHandler::Replace => {
                         wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
@@ -631,18 +718,29 @@ fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wt
                     }
                     DecHandler::Ignore => i += 2,
                     DecHandler::Other => {
-                        return Err(raise(
-                            "UnicodeDecodeError",
-                            format!(
-                                "'hz' codec can't decode byte 0x{:02x} in position {}: illegal multibyte sequence",
-                                b[i], i
-                            ),
-                        ))
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                     }
                 },
             }
         } else {
-            // ASCII mode
+            // ASCII mode: HZ is 7-bit, so a high byte is illegal (probed:
+            // b"\x80" / b"a\x80b" -> illegal at the byte's own position).
+            if b[i] >= 0x80 {
+                match handler {
+                    DecHandler::Strict => {
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                    }
+                    DecHandler::Replace => {
+                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
+                        i += 1;
+                    }
+                    DecHandler::Ignore => i += 1,
+                    DecHandler::Other => {
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                    }
+                }
+                continue;
+            }
             wtf8::push_cp(&mut out, (b[i] as char) as u32);
             i += 1;
         }
@@ -688,14 +786,7 @@ fn hz_encode(t: &CodecTables, text: &[u8], _errors: &str) -> Result<Vec<u8>, cra
                 .iter()
                 .position(|&c| c == cp)
                 .unwrap_or(0);
-            return Err(raise(
-                "UnicodeEncodeError",
-                format!(
-                    "'hz' codec can't encode character '{}' in position {}: illegal multibyte sequence",
-                    msg_char_escape_cp(cp),
-                    pos
-                ),
-            ));
+            return Err(encode_err(t, text, cp, pos));
         }
     }
     if gb {
@@ -739,10 +830,24 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::W
                 matched = true;
             }
             if !matched {
-                // unknown escape: CPython errors on the ESC itself
+                // gh #70: CPython's ISO-2022 decoder swallows bytes after an
+                // ESC until it meets a designator FINAL byte (0x40..=0x5A) —
+                // running out is "incomplete" (ESC, ESC(, ESC$, ESC$(), a
+                // final byte that no designation accepts is "illegal" over
+                // the whole consumed run. Probed against 3.14.7 across the
+                // jp/kr families (b"\x1b(!A" -> illegal 0-4).
+                let mut j = i + 1;
+                while j < n && !(0x40..=0x5A).contains(&b[j]) {
+                    j += 1;
+                }
+                let (end, kind) = if j >= n {
+                    (n, "incomplete")
+                } else {
+                    (j + 1, "illegal")
+                };
                 match handler {
                     DecHandler::Strict => {
-                        err_at = Some((i, i + 1, "illegal".to_string()));
+                        err_at = Some((i, end, kind.to_string()));
                         break;
                     }
                     DecHandler::Replace => {
@@ -751,7 +856,7 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::W
                     }
                     DecHandler::Ignore => i += 1,
                     DecHandler::Other => {
-                        err_at = Some((i, i + 1, "illegal".to_string()));
+                        err_at = Some((i, end, kind.to_string()));
                         break;
                     }
                 }
@@ -887,26 +992,14 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::W
         }
     }
     if let Some((start, end, kind)) = err_at {
-        let msg = if kind == "incomplete" {
-            "incomplete multibyte sequence".to_string()
+        let reason = if kind == "incomplete" {
+            "incomplete multibyte sequence"
         } else {
-            "illegal multibyte sequence".to_string()
+            "illegal multibyte sequence"
         };
-        // B7: incomplete sequences report "position N" (single), not a
-        // range; the old code always rendered "N-M" with end-1, which was
-        // off by one for truncated utf-8 tails.
-        let pos_spec = if kind == "incomplete" {
-            format!("{}", start)
-        } else {
-            format!("{}-{}", start, end.saturating_sub(1))
-        };
-        return Err(raise(
-            "UnicodeDecodeError",
-            format!(
-                "'{}' codec can't decode bytes in position {}: {}",
-                t.canon, pos_spec, msg
-            ),
-        ));
+        // gh #70: the text and the five-field payload come from the SAME
+        // (start, end) span; `.object` is the whole input, as in CPython.
+        return Err(decode_err(t, b, start, end, reason));
     }
     Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
@@ -918,7 +1011,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8:
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0usize;
     let n = b.len();
-    let mut err: Option<(usize, usize, bool)> = None; // (start, end, incomplete?)
+    let mut err: Option<(usize, usize, &'static str)> = None; // (start, end, reason)
     while i < n {
         let mut matched = false;
         // gb18030 four-byte first (they may collide with 2-byte table rows
@@ -973,7 +1066,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8:
                         // 4-byte shape but unmapped: illegal at i
                         match handler {
                             DecHandler::Strict => {
-                                err = Some((i, i + 1, false));
+                                err = Some((i, i + 1, "illegal multibyte sequence"));
                                 break;
                             }
                             DecHandler::Replace => {
@@ -982,7 +1075,7 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8:
                             }
                             DecHandler::Ignore => i += 1,
                             DecHandler::Other => {
-                                err = Some((i, i + 1, false));
+                                err = Some((i, i + 1, "illegal multibyte sequence"));
                                 break;
                             }
                         }
@@ -1011,11 +1104,21 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8:
             }
         }
         if !matched {
-            // determine incomplete vs illegal: a multi-byte LEAD at the tail
-            let incomplete = t.max_len > 1 && i + 1 == n && is_lead_byte(t, b[i]);
+            // gh #70: CPython's decoders demand the full sequence LENGTH
+            // before they validate the lead byte, so a non-ASCII tail that
+            // cannot complete its sequence reports "incomplete multibyte
+            // sequence" spanning everything consumed (gb18030 b"\x81\x30\x81"
+            // is (0, 3)); only a complete-but-unmapped attempt is "illegal".
+            let tail = tail_incomplete_end(t, b, i);
+            let end = tail.unwrap_or(i + 1);
+            let reason = if tail.is_some() {
+                "incomplete multibyte sequence"
+            } else {
+                "illegal multibyte sequence"
+            };
             match handler {
                 DecHandler::Strict => {
-                    err = Some((i, i + 1, incomplete));
+                    err = Some((i, end, reason));
                     break;
                 }
                 DecHandler::Replace => {
@@ -1024,25 +1127,14 @@ fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8:
                 }
                 DecHandler::Ignore => i += 1,
                 DecHandler::Other => {
-                    err = Some((i, i + 1, incomplete));
+                    err = Some((i, end, reason));
                     break;
                 }
             }
         }
     }
-    if let Some((start, _end, incomplete)) = err {
-        let msg = if incomplete {
-            "incomplete multibyte sequence"
-        } else {
-            "illegal multibyte sequence"
-        };
-        return Err(raise(
-            "UnicodeDecodeError",
-            format!(
-                "'{}' codec can't decode byte 0x{:02x} in position {}: {}",
-                t.canon, b[start], start, msg
-            ),
-        ));
+    if let Some((start, end, reason)) = err {
+        return Err(decode_err(t, b, start, end, reason));
     }
     Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
@@ -1326,15 +1418,7 @@ fn iso_encode(t: &CodecTables, text: &[u8], errors: &str) -> Result<Vec<u8>, cra
         }
         if !placed {
             match handler {
-                EncHandler::Strict => {
-                    return Err(raise(
-                        "UnicodeEncodeError",
-                        format!(
-                            "'{}' codec can't encode character '{}' in position {}: illegal multibyte sequence",
-                            t.canon, msg_char_escape_cp(ch_cp), ci
-                        ),
-                    ))
-                }
+                EncHandler::Strict => return Err(encode_err(t, text, ch_cp, ci)),
                 EncHandler::Replace => out.push(b'?'),
                 EncHandler::Ignore => {}
                 EncHandler::BackslashReplace => {
@@ -1345,15 +1429,7 @@ fn iso_encode(t: &CodecTables, text: &[u8], errors: &str) -> Result<Vec<u8>, cra
                     let s = format!("&#{};", ch_cp);
                     out.extend_from_slice(s.as_bytes());
                 }
-                EncHandler::Other => {
-                    return Err(raise(
-                        "UnicodeEncodeError",
-                        format!(
-                            "'{}' codec can't encode character '{}' in position {}: illegal multibyte sequence",
-                            t.canon, msg_char_escape_cp(ch_cp), ci
-                        ),
-                    ))
-                }
+                EncHandler::Other => return Err(encode_err(t, text, ch_cp, ci)),
             }
         }
     }
