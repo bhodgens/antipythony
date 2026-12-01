@@ -473,6 +473,31 @@ impl Frame {
         // mutation can only RAISE the epoch, so a stored (ptr, epoch, name,
         // value) row is served only while the dict is unmodified since the
         // fill — the answer is exactly what the live probe would give.
+        //
+        // 02.09 no-GIL review (perf-66 MED-2): the hit path reads the epoch
+        // with a Relaxed load and takes NO dict lock. Decision: this is a
+        // linearization-validity nuance, NOT a data-race/UB hazard, so the
+        // hot path is left as-is. Evidence:
+        //   - The cache is per-Frame and `glob_cache` is a `RefCell`;
+        //     `Frame` holds `RefCell`s and so is `!Sync`, which makes
+        //     `Arc<Frame>` `!Send` — a frame (and its cache + stored epoch)
+        //     can only ever be touched by its OWNING worker thread. No
+        //     cross-thread access to `c.epoch`/`c.value` at all.
+        //   - The only cross-thread datum read here is the dict's epoch
+        //     `AtomicU64`; a Relaxed atomic load is well-defined (never UB).
+        //   - The worst case is observing a STALE epoch (not yet seeing a
+        //     concurrent `globals[name] = v`): the hit then serves the value
+        //     the dict held BEFORE that write. That is exactly a valid
+        //     linearization — the read is ordered before the concurrent
+        //     set/pop — and the free-threading contract for an unsynchronized
+        //     racy read permits returning the older of the racing values. The
+        //     returned `Value` is a whole `Gc` handle (no torn read); the
+        //     dict's own content is never touched on the hit path (the
+        //     fallback `try_get` reads it under the dict `Mutex`).
+        //   - The epoch REMAINS a pure cache-invalidation token: any change
+        //     in the observed epoch invalidates the slot, and both orderings
+        //     of (bump, read) yield a value the live probe could legally
+        //     return. See `bump_epoch`/`mutation_epoch` for the token contract.
         let g_epoch_pre = self.globals.mutation_epoch();
         let g_ptr = std::sync::Arc::as_ptr(&self.globals) as usize;
         if let Some(c) = self.glob_cache.borrow().as_ref() {

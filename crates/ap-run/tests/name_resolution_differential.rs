@@ -238,6 +238,46 @@ fn bug_b_factory_loop_closure_captures_cell() {
 }
 
 // ===========================================================================
+// perf-66 MED-1: a globals dict holding a lone-surrogate str key must not
+// panic a Name read whose probe chain reaches the surrogate slot.
+// ===========================================================================
+
+#[test]
+fn med1_surrogate_global_key_name_read_no_panic() {
+    common::interpreter_gate();
+    // Inject a lone-surrogate str key into the module globals, then read a
+    // large set of distinct global Names. For some of them the `&str` probe
+    // chain walks through the surrogate-stored slot; pre-fix that hit
+    // `PyString::as_str()` and PANICKED (value.rs B2/F1), aborting the
+    // process (rc 134) where CPython raises NameError (rc 1).
+    let mut src = String::from("globals()['\\ud800'] = 1\n");
+    src.push_str("globals()['med1_present'] = 41\n");
+    for i in 0..2000 {
+        src.push_str(&format!("try:\n    med1_{i}\nexcept NameError:\n    pass\n"));
+    }
+    // And the present global still resolves to its value.
+    src.push_str("print(med1_present)\n");
+    assert_differential("surrogate global key: name reads", &src);
+}
+
+#[test]
+fn med1_surrogate_global_key_membership_no_panic() {
+    common::interpreter_gate();
+    // The related `&str` fast paths (contains_str via `in`, used by the
+    // bytecode tier) must not panic on the same surrogate-stored dict.
+    assert_differential(
+        "surrogate global key: membership + get",
+        concat!(
+            "globals()['\\ud800'] = 1\n",
+            "print('\\ud800' in globals())\n",
+            "print(globals().get('not_there'))\n",
+            "print(globals().get('\\ud800'))\n",
+            "print(len(globals()) >= 1)\n",
+        ),
+    );
+}
+
+// ===========================================================================
 // BUG-C: yield from delegation
 // ===========================================================================
 

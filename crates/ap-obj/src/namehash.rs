@@ -2,19 +2,22 @@
 //!
 //! Frame `locals`/`my_cells`/`free_cells`, the declared-names sets, and the
 //! interned-name table are keyed by `String` but NEVER cross a process
-//! boundary, NEVER appear in Python-visible output, and are iterated only
-//! where order was ALREADY random per-process (the `f_locals` dict build —
-//! the default `RandomState` re-seeds SipHash every process, so no
-//! differential pins map order today). SipHash-1-3 was the #1 leaf cost in
-//! the P09 profile (~15% of interpreter samples: every Name read and local
-//! store hashes an identifier). This is the rustc FxHash multiply/rotate
-//! family: deterministic, ~10x faster on identifier-length keys, and
-//! collision behavior is irrelevant for maps of a few dozen program names
-//! (worst case: one extra memcmp).
+//! boundary and NEVER feed `hash()`/set membership. One surface IS
+//! Python-observable: `f_locals` is built by iterating the frame `locals`
+//! (`builtins.rs`/`ce_bridge.rs`), so its key ORDER is Fx-driven. That is
+//! acceptable because the order was already non-insertion and per-process
+//! under the previous default `RandomState` (SipHash re-seeded every
+//! process), so no differential can pin it — nothing regresses, the order
+//! simply becomes deterministic instead of random. SipHash-1-3 was the #1
+//! leaf cost in the P09 profile (~15% of interpreter samples: every Name
+//! read and local store hashes an identifier). This is the rustc FxHash
+//! multiply/rotate family: deterministic, ~10x faster on identifier-length
+//! keys, and collision behavior is irrelevant for maps of a few dozen
+//! program names (worst case: one extra memcmp).
 //!
-//! NOT used for anything Python-observable (dict membership order, hash(),
-//! set iteration, PYTHONHASHSEED behavior): the PyDict probe path keeps
-//! CPython's siphash13 content hash untouched.
+//! NOT used for dict membership order, `hash()`, set iteration, or
+//! PYTHONHASHSEED behavior: the PyDict probe path keeps CPython's siphash13
+//! content hash untouched.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -42,14 +45,18 @@ impl Hasher for FxHasher {
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
-            // Tail: pack up to 7 bytes little-endian with the length mixed
-            // into the top byte so "ab" and any longer key never alias.
+            // Tail: pack up to 7 bytes little-endian. No length bit is needed
+            // here — the explicit length TERMINATOR below disambiguates.
             let mut buf = [0u8; 8];
             buf[..rem.len()].copy_from_slice(rem);
-            let mut w = u64::from_le_bytes(buf);
-            w |= (rem.len() as u64) << 56;
-            self.add(w);
+            self.add(u64::from_le_bytes(buf));
         }
+        // Terminator: mix the TOTAL byte length in as its own word so a short
+        // tail and a full 8-byte chunk that pack to the same low word cannot
+        // alias. Without this the previous shape added a full chunk unmarked,
+        // so e.g. b"A" (tail: 0x41 | 1<<56) and b"A\0\0\0\0\0\0\x01" (full
+        // chunk 0x0100000000000041) fed the SAME word to `add`.
+        self.add(bytes.len() as u64);
     }
     #[inline]
     fn write_u8(&mut self, i: u8) {
@@ -134,5 +141,35 @@ mod unit_tests {
         let mut d = DefaultHasher::new();
         "x".hash(&mut d);
         let _ = d.finish();
+    }
+
+    fn raw(bytes: &[u8]) -> u64 {
+        let mut a = FxHasher::default();
+        a.write(bytes);
+        a.finish()
+    }
+
+    #[test]
+    fn no_alias_partial_tail_vs_full_chunk() {
+        // perf-66 LOW: before the length terminator, a 1-byte tail packed to
+        // the same word as a full 8-byte chunk (b"A" == b"A\0\0\0\0\0\0\x01").
+        assert_ne!(raw(b"A"), raw(b"A\0\0\0\0\0\0\x01"));
+        // same low word, different length: the terminator keeps them distinct.
+        assert_ne!(raw(b"ab"), raw(b"ab\0\0\0\0\0\0"));
+        // equal bytes still hash equal.
+        assert_eq!(raw(b"hello"), raw(b"hello"));
+    }
+
+    #[test]
+    fn full_length_content_roundtrips_and_distinct() {
+        let mut m: NameMap<usize> = NameMap::default();
+        // A batch whose byte strings differ only where the old shape aliased.
+        let keys = ["A", "A\0\0\0\0\0\0\x01", "ab", "ab\0\0\0\0\0\0", "abcdefgh"];
+        for (i, k) in keys.iter().enumerate() {
+            m.insert((*k).to_string(), i);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(m.get(*k), Some(&i), "lookup {k:?}");
+        }
     }
 }
