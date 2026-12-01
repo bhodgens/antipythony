@@ -604,9 +604,7 @@ pub fn to_str(v: &Value) -> Result<String, PyException> {
 pub fn to_wtf8(v: &Value) -> Result<crate::wtf8::Wtf8Bytes, PyException> {
     match v {
         Value::Str(s) => Ok(crate::wtf8::Wtf8Bytes::new(s.as_bytes().into())),
-        other => Ok(crate::wtf8::Wtf8Bytes::from(
-            repr(other)?.into_bytes(),
-        )),
+        other => Ok(crate::wtf8::Wtf8Bytes::from(repr(other)?.into_bytes())),
     }
 }
 

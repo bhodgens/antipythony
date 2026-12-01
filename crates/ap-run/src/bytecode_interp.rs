@@ -674,7 +674,7 @@ fn raise_op(
                     // JIT helper (ap-codegen-native h_reraise) and the wasm
                     // backend (EXW011) already use this exact text.
                     "No active exception to reraise",
-                ))
+                ));
             }
         };
         e.raise_line = frame.last_line.get();

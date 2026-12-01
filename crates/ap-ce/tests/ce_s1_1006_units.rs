@@ -141,7 +141,10 @@ fn pyfloat_as_double_null_is_error_value_not_crash() {
     ap_ce::state::err_clear();
     // SAFETY: test FFI call — NULL is the case under test (issue #27 SAFETY wave).
     let v = unsafe { ap_ce::exports::PyFloat_AsDouble(std::ptr::null_mut()) };
-    assert_eq!(v, -1.0, "PyFloat_AsDouble(NULL) must be the -1.0 error value");
+    assert_eq!(
+        v, -1.0,
+        "PyFloat_AsDouble(NULL) must be the -1.0 error value"
+    );
     let (class, msg) = ap_ce::state::err_take().expect("SystemError must be set");
     assert_eq!(class, "SystemError");
     assert_eq!(msg, "PyFloat_AsDouble: NULL argument");

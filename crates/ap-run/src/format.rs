@@ -163,7 +163,12 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
     // width (digits only)
     let wend = digit_run_len(rest);
     if wend > 0 {
-        p.width = Some(std::str::from_utf8(&rest[..wend]).unwrap_or("0").parse().unwrap_or(0));
+        p.width = Some(
+            std::str::from_utf8(&rest[..wend])
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0),
+        );
         rest = &rest[wend..];
     }
     // grouping (',' or '_')
@@ -181,7 +186,12 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
                 "Format specifier missing precision",
             ));
         }
-        p.precision = Some(std::str::from_utf8(&rest[..dlen]).unwrap_or("0").parse().unwrap_or(0));
+        p.precision = Some(
+            std::str::from_utf8(&rest[..dlen])
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0),
+        );
         rest = &rest[dlen..];
     }
     // type: one code point (may be non-ASCII; a surrogate is legal here
@@ -211,7 +221,9 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
 
 /// Byte length of the leading ASCII-digit run in `s`.
 fn digit_run_len(s: &[u8]) -> usize {
-    s.iter().position(|b| !b.is_ascii_digit()).unwrap_or(s.len())
+    s.iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len())
 }
 
 // ---------------------------------------------------------------------------

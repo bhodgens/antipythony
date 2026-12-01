@@ -502,7 +502,11 @@ fn hex_decode(hex: &str) -> Vec<u8> {
 }
 
 /// HZ decode: ~{ ... ~} switches between ASCII and GB2312 modes; ~~ -> ~.
-fn hz_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+fn hz_decode(
+    t: &CodecTables,
+    b: &[u8],
+    errors: &str,
+) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let handler = dec_handler_of(errors);
     let mut out: Vec<u8> = Vec::new();
     let mut gb = false;
@@ -706,7 +710,11 @@ fn hz_encode(t: &CodecTables, text: &[u8], _errors: &str) -> Result<Vec<u8>, cra
 
 /// ISO-2022 decode: ESC designations switch the G0 charset; payload bytes
 /// resolve through the ACTIVE charset's table (2 bytes for CJK sets).
-fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+fn iso_decode(
+    t: &CodecTables,
+    b: &[u8],
+    errors: &str,
+) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let spec = t.iso.expect("iso tables");
     let handler = dec_handler_of(errors);
     let mut out: Vec<u8> = Vec::new();
@@ -776,7 +784,11 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::W
             Cs::JisX0201Kana => {
                 // halfwidth kana: single bytes 0x21..0x5F -> U+FF61..
                 if (0x21..=0x5F).contains(&b[i]) {
-                    wtf8::push_cp(&mut out, (char::from_u32(0xFF61 + (b[i] as u32 - 0x21)).unwrap_or('\u{fffd}')) as u32);
+                    wtf8::push_cp(
+                        &mut out,
+                        (char::from_u32(0xFF61 + (b[i] as u32 - 0x21)).unwrap_or('\u{fffd}'))
+                            as u32,
+                    );
                     i += 1;
                 } else {
                     match handler {
@@ -913,7 +925,11 @@ fn iso_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::W
 
 /// Plain (stateless) decode: longest-match over the byte-sequence table +
 /// gb18030 4-byte linear ranges.
-fn plain_decode(t: &CodecTables, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+fn plain_decode(
+    t: &CodecTables,
+    b: &[u8],
+    errors: &str,
+) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let handler = dec_handler_of(errors);
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0usize;
@@ -1500,7 +1516,11 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                 Some(Value::Bytes(bb)) => bb.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            Ok(crate::builtins_modules::s_wtf8(decode(&codec_name, &b, &errors)?))
+            Ok(crate::builtins_modules::s_wtf8(decode(
+                &codec_name,
+                &b,
+                &errors,
+            )?))
         }
         "decode_bridge_prefix" => {
             // Decode the longest clean prefix; return (str, pending_bytes).
@@ -1521,7 +1541,10 @@ pub fn call_bridge(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
             }
             let txt = decode(&codec_name, &b[..best], "strict").unwrap_or_default();
             let rest: Vec<u8> = b[best..].to_vec();
-            Ok(tuple(vec![crate::builtins_modules::s_wtf8(txt), Value::Bytes(Gc::new(rest))]))
+            Ok(tuple(vec![
+                crate::builtins_modules::s_wtf8(txt),
+                Value::Bytes(Gc::new(rest)),
+            ]))
         }
         _ => {
             let _ = errors;
@@ -1762,7 +1785,10 @@ pub fn call_mbc(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 }
             };
             let txt = decode(codec, &b, &errors)?;
-            Ok(tuple(vec![crate::builtins_modules::s_wtf8(txt), i(b.len() as i64)]))
+            Ok(tuple(vec![
+                crate::builtins_modules::s_wtf8(txt),
+                i(b.len() as i64),
+            ]))
         }
     })();
     Some(r)

@@ -303,13 +303,17 @@ pub fn print(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -
             "sep" => {
                 sep = match v {
                     Value::Str(s) => s.as_bytes().to_vec(),
-                    other => ap_obj::ops::to_str(other).map_err(Flow::from_py)?.into_bytes(),
+                    other => ap_obj::ops::to_str(other)
+                        .map_err(Flow::from_py)?
+                        .into_bytes(),
                 }
             }
             "end" => {
                 end = match v {
                     Value::Str(s) => s.as_bytes().to_vec(),
-                    other => ap_obj::ops::to_str(other).map_err(Flow::from_py)?.into_bytes(),
+                    other => ap_obj::ops::to_str(other)
+                        .map_err(Flow::from_py)?
+                        .into_bytes(),
                 }
             }
             "file" => file_kw = Some(v.clone()),

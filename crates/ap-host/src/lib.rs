@@ -342,25 +342,30 @@ fn link_aprt(linker: &mut Linker<WasiP1Ctx>) -> Result<(), HostError> {
         [wasmtime::ValType::I32],
     );
     linker
-        .func_new("aprt", "float_repr", fr_ty, |mut caller, params, results| {
-            let x = match params.first() {
-                Some(Val::F64(bits)) => f64::from_bits(*bits),
-                _ => f64::NAN,
-            };
-            let ptr = match params.get(1) {
-                Some(Val::I32(p)) => *p as usize,
-                _ => 0usize,
-            };
-            let repr = ap_codegen_wasm::float_repr::py_float_repr(x);
-            let bytes = repr.as_bytes();
-            if let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") {
-                mem.write(&mut caller, ptr, bytes).map_err(|e| {
-                    wasmtime::Error::msg(format!("aprt.float_repr: memory write failed: {e}"))
-                })?;
-            }
-            results[0] = Val::I32(bytes.len() as i32);
-            Ok(())
-        })
+        .func_new(
+            "aprt",
+            "float_repr",
+            fr_ty,
+            |mut caller, params, results| {
+                let x = match params.first() {
+                    Some(Val::F64(bits)) => f64::from_bits(*bits),
+                    _ => f64::NAN,
+                };
+                let ptr = match params.get(1) {
+                    Some(Val::I32(p)) => *p as usize,
+                    _ => 0usize,
+                };
+                let repr = ap_codegen_wasm::float_repr::py_float_repr(x);
+                let bytes = repr.as_bytes();
+                if let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") {
+                    mem.write(&mut caller, ptr, bytes).map_err(|e| {
+                        wasmtime::Error::msg(format!("aprt.float_repr: memory write failed: {e}"))
+                    })?;
+                }
+                results[0] = Val::I32(bytes.len() as i32);
+                Ok(())
+            },
+        )
         .map_err(|e| HostError::Wasm(e.to_string()))?;
 
     Ok(())

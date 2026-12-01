@@ -999,17 +999,14 @@ fn collect_expr(
             // bh-wasm D9: a fully-literal float subtree (0.1 + 0.2) renders
             // through an interned repr string at print emit — the FOLDED
             // value is not a LitFloat leaf, so intern its repr here.
-            if let Some(v) =
-                const_float_of(&Expr::BinOp(*op, a.clone(), b.clone(), 0))
-            {
+            if let Some(v) = const_float_of(&Expr::BinOp(*op, a.clone(), b.clone(), 0)) {
                 scan.intern_str(&crate::float_repr::py_float_repr(v));
             }
             collect_expr(a, refs, bound, nonlocal, scan)?;
             collect_expr(b, refs, bound, nonlocal, scan)
         }
         Expr::UnaryOp(op, a, _) => {
-            if let Some(v) = const_float_of(&Expr::UnaryOp(*op, a.clone(), 0))
-            {
+            if let Some(v) = const_float_of(&Expr::UnaryOp(*op, a.clone(), 0)) {
                 scan.intern_str(&crate::float_repr::py_float_repr(v));
             }
             collect_expr(a, refs, bound, nonlocal, scan)
@@ -1592,7 +1589,6 @@ pub fn lower_module_ex(
     // consts in emitter_state.rs assume. ap-host still registers
     // aprt.float_repr (harmless; it serves other hosts).
 
-
     // leaf wasm-bigint (#31): the big-literal global base is computable
     // BEFORE emission (frame globals + print cursor + 1) — set it here so
     // rt_init's GlobalSet targets the right slots (the GlobalSection
@@ -2021,7 +2017,7 @@ pub fn lower_module_ex(
         )); // 57: range snapshot
         locals.push((1, ValType::I32)); // 58: spare i32 (padding to 59)
         locals.push((1, ValType::I32)); // 59: range loop i
-        // Issue #72: nesting grid (extra iterator slots + finalbody flags).
+                                        // Issue #72: nesting grid (extra iterator slots + finalbody flags).
         locals.extend(frame_extra_locals(mod_for_depth, mod_fin_depth));
         funcs.function(FT_VOID); // _start entry
         let mut f = Function::new(locals);
@@ -7299,7 +7295,11 @@ fn emit_expr(f: &mut Function, e: &Expr, ctx: &mut EmitCtx) {
             if let (Some(x), Some(y), Some(folded)) = (
                 lit_float_of(a),
                 lit_float_of(b),
-                fold_float_binop(*op, lit_float_of(a).unwrap_or(0.0), lit_float_of(b).unwrap_or(0.0)),
+                fold_float_binop(
+                    *op,
+                    lit_float_of(a).unwrap_or(0.0),
+                    lit_float_of(b).unwrap_or(0.0),
+                ),
             ) {
                 let _ = (x, y);
                 f.instruction(&Instruction::F64Const(folded.into()));

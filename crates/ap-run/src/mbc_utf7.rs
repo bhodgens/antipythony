@@ -25,7 +25,17 @@ pub fn utf_7_encode(text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> 
             && ((c as u8).is_ascii_alphanumeric()
                 || matches!(
                     c,
-                    0x28 | 0x29 | 0x2C | 0x2E | 0x2F | 0x3A | 0x3F | 0x20 | 0x09 | 0x0D | 0x0A | 0x27
+                    0x28 | 0x29
+                        | 0x2C
+                        | 0x2E
+                        | 0x2F
+                        | 0x3A
+                        | 0x3F
+                        | 0x20
+                        | 0x09
+                        | 0x0D
+                        | 0x0A
+                        | 0x27
                 ))
     };
     let mut out = Vec::new();

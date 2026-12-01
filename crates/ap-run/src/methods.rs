@@ -1830,16 +1830,20 @@ pub fn call_method(
             })
         }
         (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
-                Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                None => vec![cp],
-            }),
+            s.code_points()
+                .into_iter()
+                .flat_map(|cp| match char::from_u32(cp) {
+                    Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                    None => vec![cp],
+                }),
         )))),
         (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
-                Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                None => vec![cp],
-            }),
+            s.code_points()
+                .into_iter()
+                .flat_map(|cp| match char::from_u32(cp) {
+                    Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                    None => vec![cp],
+                }),
         )))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
@@ -2749,7 +2753,8 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // engine — strict rejects surrogate sequences, surrogatepass keeps
     // them, surrogateescape maps bad bytes to U+DCnn, exact CPython texts.
     if matches!(codec_l.as_str(), "utf-8" | "utf8" | "utf_8") {
-        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::from_wtf8(t)));
+        return crate::surr_codec::decode_utf8(b, errors)
+            .map(|t| Value::Str(PyString::from_wtf8(t)));
     }
     // V016: utf-16/32 (+le/be) decode with surrogate handling.
     match codec_l.as_str() {

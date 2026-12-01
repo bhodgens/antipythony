@@ -5541,10 +5541,11 @@ pub fn instantiate(
                     }
                     None => PyString::new(String::new()),
                 };
-                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
-                    Value::Str(PyString::new("__ap_str__")),
-                    Value::Str(text),
-                );
+                let _ = io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(Value::Str(PyString::new("__ap_str__")), Value::Str(text));
             }
         }
         // isinstance(obj, cls) decides whether __init__ runs (S-03-06).

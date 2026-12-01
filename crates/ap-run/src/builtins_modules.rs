@@ -2785,7 +2785,11 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
         // (1 byte == 1 code point) so the code-point engine matches byte
         // values; group text renders as str — callers that need bytes
         // re-encode (vendored tokenize.py find_cookie handles this).
-        Value::Bytes(b) => Ok(b.iter().map(|&c| c as char).collect::<String>().into_bytes()),
+        Value::Bytes(b) => Ok(b
+            .iter()
+            .map(|&c| c as char)
+            .collect::<String>()
+            .into_bytes()),
         other => {
             let _ = fname;
             Err(raise(
@@ -6547,7 +6551,10 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                     .transpose()?
                     .unwrap_or(70);
                 let mut out: Vec<u8> = Vec::new();
-                for (i, ln) in wrap_text_bytes(&text, width as usize).into_iter().enumerate() {
+                for (i, ln) in wrap_text_bytes(&text, width as usize)
+                    .into_iter()
+                    .enumerate()
+                {
                     if i > 0 {
                         out.push(b'\n');
                     }
@@ -12992,8 +12999,7 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
             Some(b'M') => out.extend_from_slice(format!("{:02}", f9[4]).as_bytes()),
             Some(b'S') => out.extend_from_slice(format!("{:02}", f9[5]).as_bytes()),
             Some(b'a') => out.extend_from_slice(
-                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                    [(f9[6].rem_euclid(7)) as usize]
+                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(f9[6].rem_euclid(7)) as usize]
                     .as_bytes(),
             ),
             Some(b'A') => out.extend_from_slice(
@@ -20392,11 +20398,7 @@ fn attr_lookup_value(v: &Value, name: &str) -> Result<Value, Flow> {
                 Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
                     format!("module '{}' has no attribute '{}'", mo.name, name)
                 }
-                _ => format!(
-                    "'{}' object has no attribute '{}'",
-                    v.type_name(),
-                    name
-                ),
+                _ => format!("'{}' object has no attribute '{}'", v.type_name(), name),
             };
             Err(raise("AttributeError", msg))
         }
@@ -21044,7 +21046,9 @@ pub fn call_builtin_values(
                                 rest.contains(&c)
                             }
                         }
-                        None => char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false),
+                        None => char::from_u32(c)
+                            .map(|ch| ch.is_whitespace())
+                            .unwrap_or(false),
                     }
                 };
                 let mut lo = 0usize;
@@ -21087,8 +21091,11 @@ pub fn call_builtin_values(
                     _ => None,
                 };
                 let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
-                let is_ws =
-                    |c: u32| char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false);
+                let is_ws = |c: u32| {
+                    char::from_u32(c)
+                        .map(|ch| ch.is_whitespace())
+                        .unwrap_or(false)
+                };
                 let n = cps.len();
                 let mut parts: Vec<Vec<u32>> = Vec::new();
                 match sep {
@@ -21394,9 +21401,7 @@ pub fn call_builtin_values(
                     // a string ending ON a terminator leaves nothing here
                     // ("" -> [], "a\n" -> ['a'] / ['a\n']).
                     if line_start < src.len() {
-                        out.push(Value::Str(PyString::from_wtf8(
-                            src[line_start..].to_vec(),
-                        )));
+                        out.push(Value::Str(PyString::from_wtf8(src[line_start..].to_vec())));
                     }
                     return Ok(list(out));
                 }
@@ -22055,7 +22060,9 @@ pub fn call_builtin_values(
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // B2/F1: the fill is a CODE POINT (may be a surrogate).
                     let fill: u32 = match a(2) {
-                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        Some(Value::Str(f)) => {
+                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                        }
                         _ => b' ' as u32,
                     };
                     let len = x.len();
@@ -22137,7 +22144,9 @@ pub fn call_builtin_values(
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // B2/F1: the fill is a CODE POINT (may be a surrogate).
                     let fill: u32 = match a(2) {
-                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        Some(Value::Str(f)) => {
+                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                        }
                         _ => b' ' as u32,
                     };
                     let len = x.len();
@@ -23893,15 +23902,19 @@ pub fn call_builtin_values(
                         // field = name[!conv][:spec]
                         let bang = field.iter().position(|&b| b == b'!');
                         let colon = field.iter().position(|&b| b == b':');
-                        let (name_bytes, conv, spec): (&[u8], Vec<u8>, Vec<u8>) = match (bang, colon)
-                        {
-                            (Some(p), Some(q)) if q > p => {
-                                (&field[..p], field[p + 1..q].to_vec(), field[q + 1..].to_vec())
-                            }
-                            (Some(p), _) => (&field[..p], field[p + 1..].to_vec(), Vec::new()),
-                            (None, Some(q)) => (&field[..q], Vec::new(), field[q + 1..].to_vec()),
-                            (None, None) => (&field[..], Vec::new(), Vec::new()),
-                        };
+                        let (name_bytes, conv, spec): (&[u8], Vec<u8>, Vec<u8>) =
+                            match (bang, colon) {
+                                (Some(p), Some(q)) if q > p => (
+                                    &field[..p],
+                                    field[p + 1..q].to_vec(),
+                                    field[q + 1..].to_vec(),
+                                ),
+                                (Some(p), _) => (&field[..p], field[p + 1..].to_vec(), Vec::new()),
+                                (None, Some(q)) => {
+                                    (&field[..q], Vec::new(), field[q + 1..].to_vec())
+                                }
+                                (None, None) => (&field[..], Vec::new(), Vec::new()),
+                            };
                         let name_str = String::from_utf8_lossy(name_bytes).into_owned();
                         let conv = String::from_utf8_lossy(&conv).into_owned();
                         let value: Value = if name_str.is_empty() {
