@@ -4207,6 +4207,19 @@ pub(crate) fn eval_expr(
                         extra
                     ),
                 };
+                // T5 opaque-__name__ diagnosis: name the exact object that
+                // misses (kind + PyObject name) — the torch chain's
+                // 'object'-receiver __name__ walk.
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    if let Value::Obj(to) = &o {
+                        eprintln!(
+                            "[t5on] ATTR-MISS kind={:?} obj_name={} attr={}",
+                            to.kind,
+                            to.name,
+                            name
+                        );
+                    }
+                }
                 raise("AttributeError", msg)
             })
         }
@@ -9913,6 +9926,14 @@ fn call_value_inner_impl(
                         && f.type_name() == "NoneType"
                     {
                         eprintln!("[NONECALL] callee=None");
+                    }
+                    // T5 opaque-__name__ round-2 diagnosis: name the non-
+                    // callable callee (the torch chain's str-not-callable).
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        let r_ = ap_obj::ops::repr(f)
+                            .map(|s| s.as_str().chars().take(120).collect::<String>())
+                            .unwrap_or_default();
+                        eprintln!("[t5on] NOT-CALLABLE type={} repr={}", f.type_name(), r_);
                     }
                     Err(raise(
                         "TypeError",
@@ -17789,6 +17810,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             // _GenericAlias.__init__), __name__/__qualname__ from the origin
             // name (getattr(C[int], '__name__') == 'C').
             ap_obj::ObjKind::Opaque if o.name == "typing._GenericAlias" => {
+                // T5 opaque-__name__ diagnosis: name WHICH object misses.
+                if std::env::var_os("APX_CE_TRACE").is_some()
+                    && matches!(name, "__name__" | "__qualname__")
+                {
+                    eprintln!(
+                        "[t5on] _GenericAlias attr_get name={} hit? attrs={}",
+                        name,
+                        o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains_key(&Value::Str(PyString::new(name)))
+                    );
+                }
                 let (origin, attrs_hit) = {
                     let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     (
@@ -18574,6 +18608,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             },
                         )));
                     return Ok(Some(Value::Obj(m)));
+                }
+                Ok(None)
+            }
+            ap_obj::ObjKind::Descriptor => {
+                // T5 opaque-__name__ (gh #63 band follow-on): pybind reads
+                // __name__/__qualname__ off the method descriptors it mints
+                // (PyInstanceMethod_New etc) while building function-record
+                // signatures; CPython method objects delegate to __func__.
+                if matches!(name, "__name__" | "__qualname__") {
+                    let f = o.func.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    if let Some(v) = f {
+                        if let Ok(Some(nm)) = attr_get(interp, &v, "__name__") {
+                            return Ok(Some(nm));
+                        }
+                    }
+                    return Ok(Some(Value::Str(PyString::new(o.name.clone()))));
                 }
                 Ok(None)
             }

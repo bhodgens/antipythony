@@ -99,7 +99,20 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     }
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),
-        Ok(None) => ap_ce::exports_objproto::OpRes::missing_with_text(attr_miss_text(obj, name)),
+        Ok(None) => {
+            // T5 opaque-__name__ diagnosis: name the C-face receiver.
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                if let Value::Obj(to) = obj {
+                    eprintln!(
+                        "[t5on] C-FACE-ATTR-MISS kind={:?} obj_name={} attr={}",
+                        to.kind,
+                        to.name,
+                        name
+                    );
+                }
+            }
+            ap_ce::exports_objproto::OpRes::missing_with_text(attr_miss_text(obj, name))
+        }
         Err(flow) => match flow {
             Flow::Raise(e) if e.class == "AttributeError" => {
                 let msg = e

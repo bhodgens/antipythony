@@ -3284,10 +3284,23 @@ pub fn attr_get_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             }
             Ok(Value::Obj(code))
         }
-        None => Err(raise(
-            "AttributeError",
-            format!("'{}' object has no attribute '{}'", type_name_of(obj), name),
-        )),
+        None => {
+            // T5 opaque-__name__ diagnosis: name the exact object that misses.
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                if let Value::Obj(to) = obj {
+                    eprintln!(
+                        "[t5on] CLASSES-ATTR-MISS kind={:?} obj_name={} attr={}",
+                        to.kind,
+                        to.name,
+                        name
+                    );
+                }
+            }
+            Err(raise(
+                "AttributeError",
+                format!("'{}' object has no attribute '{}'", type_name_of(obj), name),
+            ))
+        }
     }
 }
 
