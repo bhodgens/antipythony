@@ -460,6 +460,18 @@ fn print_encode_error(bytes: &[u8]) -> Flow {
     )
 }
 
+/// exec/eval source must be UTF-8 encodable: CPython encodes the source text
+/// before compiling it, so a lone surrogate is a `UnicodeEncodeError`, not a
+/// panic. Reuses the strict-utf-8 error builder (CPython-exact args:
+/// ('utf-8', src, start, end, 'surrogates not allowed'), position in code
+/// points). Fixes the as_str() panic on a surrogate-carrying source.
+fn source_to_string(s: &PyString) -> Result<String, Flow> {
+    match s.as_str_opt() {
+        Some(t) => Ok(t.to_string()),
+        None => Err(print_encode_error(s.as_bytes())),
+    }
+}
+
 /// print(file=...): write through any object with .write() (wave-107).
 /// sys.stdout/ns-stdout goes to the interpreter console; other writers get
 /// write() calls via method dispatch (scrapy logging does print(file=sys.stderr)).
@@ -6610,7 +6622,10 @@ pub fn builtin_eval(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
         return builtin_exec(interp, args);
     }
     let src = match args.first() {
-        Some(Value::Str(s)) => s.as_str().to_string(),
+        Some(Value::Str(s)) => match source_to_string(s) {
+            Ok(t) => t,
+            Err(f) => return Err(f),
+        },
         Some(other) => {
             return Err(raise(
                 "TypeError",
@@ -6700,7 +6715,12 @@ pub fn builtin_exec(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
         Some(Value::Str(s)) => {
             // CPython: exec(str) compiles with filename "<string>".
             exec_co_filename = Some("<string>".to_string());
-            s.as_str().to_string()
+            // A surrogate-carrying source is a UnicodeEncodeError in CPython
+            // (it encodes the source to UTF-8 before compiling).
+            match source_to_string(s) {
+                Ok(t) => t,
+                Err(f) => return Err(f),
+            }
         }
         Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
             if let Some(Value::Str(f)) = o
