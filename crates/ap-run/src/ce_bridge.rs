@@ -58,6 +58,68 @@ fn make_property_ctor_value(args: &[Value]) -> Value {
     Value::Obj(o)
 }
 
+/// MED-7: what the cell-as-callable branch is permitted to do for a layout
+/// cell. The branch is RESTRICTED to the cells it is meant for: only the
+/// property cell takes property semantics; only the dict cell takes the
+/// empty-dict ctor (a separate, measured builtin-container consumer). Any
+/// OTHER of the 28 layout cells falls through to normal dispatch — the
+/// pre-fix code fabricated a "cannot create '<X>' instances" TypeError for
+/// every cell, bypassing dispatch entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellCtor {
+    Property,
+    Dict,
+    None,
+}
+
+/// MED-7: classify a layout-cell name for the cell-as-callable branch.
+fn cell_ctor_kind(cell: Option<&str>) -> CellCtor {
+    match cell {
+        Some("PyProperty_Type") => CellCtor::Property,
+        Some("PyDict_Type") => CellCtor::Dict,
+        _ => CellCtor::None,
+    }
+}
+
+/// Read the positional arg values from an args-tuple handle.
+///
+/// MED-7: `args` is NULL/kinds-checked before the CeObject deref — the old
+/// property branches cast `args` straight to a `CeHandle` and borrowed its
+/// payload with no NULL or minted-handle guard (any non-tuple `args` was a
+/// raw deref). A NULL or unminted handle yields no positional args.
+fn tuple_arg_values(args: PyObjPtr) -> Vec<Value> {
+    if args.is_null() || !ap_ce::state::is_minted(args as CeHandle) {
+        return Vec::new();
+    }
+    // SAFETY: args is non-null and passed the minted-handle gate above — a
+    // Box::into_raw'd CeObject that is never freed, so the deref is valid;
+    // the payload RefCell borrow is short and non-re-entrant here.
+    let arg_handles: Vec<CeHandle> =
+        match unsafe { (&*(args as CeHandle)).payload.borrow().as_ref() } {
+            Some(CePayload::Tuple(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+    arg_handles
+        .iter()
+        .filter_map(|h| ap_ce::value_conv::to_value(*h))
+        .collect()
+}
+
+/// Build the CPython `property(...)` Descriptor handle from a (possibly NULL
+/// or non-tuple) args handle.
+///
+/// LOW-13: `from_value` already mints a handle at CPython's NEW-REFERENCE
+/// refcount (1); the pre-fix code added a `ce_newref` (making it 2), which
+/// CPython's `property(...)` — and every constructor — never does. The extra
+/// incref is dropped: the emulation never reclaims handles (the tracing GC
+/// owns memory), so the counter is advisory and a C caller's single
+/// `Py_DECREF` lands on the value CPython would show.
+fn property_ctor_handle(args: PyObjPtr) -> PyObjPtr {
+    let arg_vals = tuple_arg_values(args);
+    let prop = make_property_ctor_value(&arg_vals);
+    from_value(&prop) as PyObjPtr
+}
+
 /// C ABI: (callable, args tuple, kwargs dict-or-NULL) -> result handle.
 unsafe extern "C" fn runtime_pycall(
     callable: PyObjPtr,
@@ -72,83 +134,41 @@ unsafe extern "C" fn runtime_pycall(
     // it). CPython property(fget[, fset[, fdel[, doc]]]) semantics: build the
     // runtime Descriptor (make_property contract: fget in self_value, fset
     // in func, fdel in dunders, __doc__ attr).
-    if let Some(cell_name) = ap_ce::exports_alias::name_for_cell(callable as usize) {
-        if cell_name == "PyProperty_Type" {
-            let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref()
-            {
-                Some(CePayload::Tuple(items)) => items.clone(),
-                _ => Vec::new(),
-            };
-            let arg_vals: Vec<Value> = arg_handles
-                .iter()
-                .filter_map(|h| ap_ce::value_conv::to_value(*h))
-                .collect();
-            let prop = make_property_ctor_value(&arg_vals);
-            let h = from_value(&prop);
-            ce_newref(h);
-            return h as PyObjPtr;
+    //
+    // MED-7: the branch is now RESTRICTED via [`cell_ctor_kind`] to the
+    // property cell (property semantics) and the dict cell (empty-dict
+    // ctor). EVERY other layout cell — and every non-cell callable — falls
+    // through to the normal dispatch below; the old catch-all manufactured a
+    // "cannot create '<X>' instances" TypeError for any of the 28 cells,
+    // which bypassed dispatch (and deref'd `args` unguarded).
+    match cell_ctor_kind(ap_ce::exports_alias::name_for_cell(callable as usize)) {
+        CellCtor::Property => {
+            return property_ctor_handle(args);
         }
-        // T5 ENTRIES round-2 (the named post-#84 stop): libtorch's
-        // initONNXBindings calls dict() (the PyDict_Type cell as a
-        // constructor — pybind's py::dict() kwargs-builder face). CPython:
-        // dict() == {}. Only the builtin container cells with working
-        // runtime ctors take this arm; everything else keeps the
-        // "cannot create 'X' instances" refusal (probed CPython dialect).
-        if cell_name == "PyDict_Type" {
+        CellCtor::Dict => {
+            // T5 ENTRIES round-2: libtorch's initONNXBindings calls dict()
+            // (the PyDict_Type cell as a constructor — pybind's py::dict()
+            // kwargs-builder face). CPython: dict() == {}. New-reference
+            // refcount (1): no extra ce_newref (LOW-13).
             let empty = ap_obj::dict::PyDict::new();
-            let h = from_value(&Value::Dict(empty));
-            ce_newref(h);
-            return h as PyObjPtr;
+            return from_value(&Value::Dict(empty)) as PyObjPtr;
         }
-        // Other static type cells called as constructors: CPython's
-        // "cannot create 'X' instances" TypeError (the ABI-plausible
-        // refusal; the chain has no other cell-ctor consumer measured).
-        if std::env::var_os("APX_CE_TRACE").is_some() {
-            let bt = std::backtrace::Backtrace::force_capture().to_string();
-            let frames: Vec<&str> = bt
-                .lines()
-                .filter(|l| l.contains("ap_ce::") || l.contains("torch") || l.contains("apx"))
-                .take(12)
-                .collect();
-            eprintln!(
-                "[t5dict] cell-ctor refuse {} bt: {}",
-                cell_name,
-                frames.join(" | ")
-            );
+        CellCtor::None => {
+            // Not a cell ctor we serve: fall through to normal dispatch.
         }
-        ap_ce::state::err_set(
-            "TypeError",
-            &format!(
-                "cannot create '{}' instances",
-                cell_name.trim_end_matches("_Type")
-            ),
-        );
-        return std::ptr::null_mut();
     }
     // T5 descfunc (gh #75) round 2: the pybind static_property HEAP TYPE
     // (make_static_property_type → PyType_Type.tp_alloc → a minted heaptype
     // block named "pybind11_static_property") is CALLED the same way:
     // `static_property(cpp_function(fget), none(), none(), "")`. Same
     // property ctor semantics (its tp_descr_get differs — static_get — but
-    // the ctor face is identical property(fget, fset, fdel, doc)).
-    if ap_ce::state::is_heaptype_block(callable as CeHandle) {
-        if ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle).as_deref()
+    // the ctor face is identical property(fget, fset, fdel, doc)). `args` is
+    // NULL/kinds-checked inside [`property_ctor_handle`] (MED-7).
+    if ap_ce::state::is_heaptype_block(callable as CeHandle)
+        && ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle).as_deref()
             == Some("pybind11_static_property")
-        {
-            let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref()
-            {
-                Some(CePayload::Tuple(items)) => items.clone(),
-                _ => Vec::new(),
-            };
-            let arg_vals: Vec<Value> = arg_handles
-                .iter()
-                .filter_map(|h| ap_ce::value_conv::to_value(*h))
-                .collect();
-            let prop = make_property_ctor_value(&arg_vals);
-            let h = from_value(&prop);
-            ce_newref(h);
-            return h as PyObjPtr;
-        }
+    {
+        return property_ctor_handle(args);
     }
     // T5 descfunc (gh #75): a foreign (unminted) callable arriving through
     // PyObject_Call — name the C++ caller (full backtrace, libtorch frames
@@ -648,6 +668,48 @@ fn args_beyond_first(_cls: &Value) -> bool {
     false
 }
 
+/// `_PyCFunctionFast` (METH_FASTCALL WITHOUT METH_KEYWORDS):
+/// (self, args vector, nargs) -> PyObject* | NULL.
+///
+/// LOW-14: CPython casts `ml_meth` to the flags-selected prototype. For a
+/// FASTCALL-only def that is this 3-arg shape; the 4-arg
+/// [`ap_ce::ffi_types::FastcallRaw`] includes a `kwnames` register a
+/// FASTCALL-only def never reads. arm64 tolerates the extra register (the
+/// callee ignores it), but selecting the correct prototype is the
+/// ABI-faithful face on every target.
+type FastcallRawNoKw =
+    unsafe extern "C" fn(slf: PyObjPtr, args: *const PyObjPtr, nargs: isize) -> PyObjPtr;
+
+/// LOW-14: the METH_* flag → `ml_meth` prototype selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastcallAbi {
+    /// METH_FASTCALL alone → `_PyCFunctionFast` (self, args, nargs).
+    FastNoKw,
+    /// METH_FASTCALL | METH_KEYWORDS → `_PyCFunctionFastWithKeywords`
+    /// (self, args, nargs, kwnames).
+    FastWithKw,
+    /// METH_METHOD (0x200) → PyCMethod (self, defining_class, args, nargs,
+    /// kwnames) — NOT implemented on this backend.
+    MethodUnsupported,
+}
+
+/// LOW-14: select the `ml_meth` prototype from a def's flags.
+///
+/// CPython constants: METH_KEYWORDS = 0x0002, METH_FASTCALL = 0x0080,
+/// METH_METHOD = 0x0200. METH_METHOD is checked first (it is
+/// FASTCALL|KEYWORDS|METHOD in practice and shifts every argument by one).
+fn fastcall_abi(flags: i32) -> FastcallAbi {
+    const METH_KEYWORDS: i32 = 0x0002;
+    const METH_METHOD: i32 = 0x0200;
+    if flags & METH_METHOD != 0 {
+        FastcallAbi::MethodUnsupported
+    } else if flags & METH_KEYWORDS != 0 {
+        FastcallAbi::FastWithKw
+    } else {
+        FastcallAbi::FastNoKw
+    }
+}
+
 /// Route 2: dotted `mod.name` for registered module functions.
 pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Result<Value, Flow>> {
     // Leaf 10.04: call-back registration (module fns may call back too).
@@ -667,7 +729,7 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             .rsplit_once('.')
             .and_then(|(prefix, leaf)| ap_ce::api::find_method(&format!("{module}.{prefix}"), leaf))
     })?;
-    let _ = flags; // METH_* collapse to the tuple form on S0
+    // `flags` drives the ml_meth prototype selection below (LOW-14).
     Some((|| {
         // pydantic-probe band: pass the REAL module handle as self (the
         // CPython PyCFunction contract — ml_self is the module for
@@ -683,34 +745,57 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             .unwrap_or(Value::None);
         let self_h = from_value(&self_v);
         let args_h = args_to_handle(args);
-        // T5 descfunc (gh #75): a METH_FASTCALL (0x80) def — the pybind
-        // dispatcher ABI — must be called through the flags-selected
-        // prototype (self, args vector, nargs, kwnames); the tuple-form
-        // call handed the dispatcher a tuple handle as its args VECTOR and
-        // the fn misread the vector (the descfunc differential TypeError).
-        // KEYWORDS (0x2) with kwargs: the S0 posture folds kwargs away
-        // (kwnames NULL); positional-only call shapes stay exact.
+        // T5 descfunc (gh #75) + AUDIT LOW-14: a METH_FASTCALL (0x80) def —
+        // the pybind dispatcher ABI — is called through the FLAGS-SELECTED
+        // prototype. FASTCALL|KEYWORDS → _PyCFunctionFastWithKeywords
+        // (self, args, nargs, kwnames); FASTCALL alone → _PyCFunctionFast
+        // (self, args, nargs). The pre-fix code ALWAYS transmuted to the
+        // 4-arg WithKeywords shape (harmless on arm64 — the callee ignores
+        // the extra register — but it reads a `kwnames` a FASTCALL-only def
+        // never declares, and is not the CPython-faithful face on a strict ABI).
+        // METH_METHOD (0x200, PyCMethod) prepends defining_class and shifts
+        // every argument: NOT implemented — fail loudly, never mis-call.
+        // KEYWORDS with kwargs folds kwnames to NULL (the S0 posture);
+        // positional-only call shapes stay exact.
         if flags & 0x80 != 0 {
+            let abi = fastcall_abi(flags);
+            if abi == FastcallAbi::MethodUnsupported {
+                return Err(raise(
+                    "NotImplementedError",
+                    "METH_METHOD (PyCMethod) module functions are not supported on this backend",
+                ));
+            }
             let vec: Vec<ap_ce::ffi_types::PyObjPtr> = args
                 .iter()
                 .map(|v| from_value(v) as ap_ce::ffi_types::PyObjPtr)
                 .collect();
             // SAFETY: f is a registered C fn pointer whose def flags carry
-            // METH_FASTCALL — CPython casts ml_meth to _PyCFunctionFast
-            // (WithKeywords) for exactly this shape; the vector outlives
-            // the call and kwnames is NULL (no-kwargs call shape).
-            let fast: ap_ce::ffi_types::FastcallRaw = unsafe {
-                std::mem::transmute::<ap_ce::ffi_types::PyCFunctionRaw, ap_ce::ffi_types::FastcallRaw>(
-                    f,
-                )
-            };
+            // METH_FASTCALL; CPython casts ml_meth to the flags-selected
+            // prototype (WithKeywords for KEYWORDS, _PyCFunctionFast
+            // otherwise). The vector outlives the call and kwnames is NULL
+            // (no-kwargs call shape / folded-away kwargs).
             let r = unsafe {
-                fast(
-                    self_h as PyObjPtr,
-                    vec.as_ptr(),
-                    vec.len() as isize,
-                    std::ptr::null_mut(),
-                )
+                match abi {
+                    FastcallAbi::FastWithKw => {
+                        let fast: ap_ce::ffi_types::FastcallRaw = std::mem::transmute::<
+                            ap_ce::ffi_types::PyCFunctionRaw,
+                            ap_ce::ffi_types::FastcallRaw,
+                        >(f);
+                        fast(
+                            self_h as PyObjPtr,
+                            vec.as_ptr(),
+                            vec.len() as isize,
+                            std::ptr::null_mut(),
+                        )
+                    }
+                    _ => {
+                        let fast: FastcallRawNoKw = std::mem::transmute::<
+                            ap_ce::ffi_types::PyCFunctionRaw,
+                            FastcallRawNoKw,
+                        >(f);
+                        fast(self_h as PyObjPtr, vec.as_ptr(), vec.len() as isize)
+                    }
+                }
             };
             let label = format!(
                 "<built-in function {}>",
@@ -1634,4 +1719,119 @@ unsafe extern "C" fn runtime_frame_eval_dispatch(
         }
     }
     0
+}
+
+#[cfg(test)]
+mod audit_pins {
+    use super::*;
+    use ap_obj::value::{PyString, Tuple};
+
+    /// MED-7: the cell-as-callable branch is RESTRICTED to the cells it is
+    /// meant for. A genuinely non-ctor layout cell (PyList_Type / PyType_Type)
+    /// must NOT be intercepted — it falls through to normal dispatch: no
+    /// property semantics, and (unlike the pre-fix code) no fabricated
+    /// "cannot create '<X>' instances" TypeError.
+    #[test]
+    fn non_property_layout_cell_falls_through_to_normal_dispatch() {
+        // A real layout cell address resolves to its name...
+        let list_addr = ap_ce::exports_alias::cell_address("PyList_Type")
+            .expect("PyList_Type layout cell registered");
+        assert_eq!(
+            ap_ce::exports_alias::name_for_cell(list_addr),
+            Some("PyList_Type")
+        );
+        // ...but the branch refuses to serve it: fall-through (CellCtor::None).
+        assert_eq!(
+            cell_ctor_kind(ap_ce::exports_alias::name_for_cell(list_addr)),
+            CellCtor::None,
+            "a non-property/non-dict layout cell must dispatch normally"
+        );
+        let type_addr =
+            ap_ce::exports_alias::cell_address("PyType_Type").expect("PyType_Type layout cell");
+        assert_eq!(
+            cell_ctor_kind(ap_ce::exports_alias::name_for_cell(type_addr)),
+            CellCtor::None
+        );
+        // The property cell keeps property semantics; the dict cell its ctor.
+        let prop_addr = ap_ce::exports_alias::cell_address("PyProperty_Type")
+            .expect("PyProperty_Type layout cell");
+        assert_eq!(
+            cell_ctor_kind(ap_ce::exports_alias::name_for_cell(prop_addr)),
+            CellCtor::Property
+        );
+        assert_eq!(cell_ctor_kind(Some("PyDict_Type")), CellCtor::Dict);
+        assert_eq!(cell_ctor_kind(None), CellCtor::None);
+    }
+
+    /// MED-7 + LOW-13: the property ctor never derefs NULL/non-tuple args and
+    /// returns a NEW-REFERENCE handle (refcount 1) — CPython's `property(...)`
+    /// semantics (the pre-fix code added a ce_newref, making it 2).
+    #[test]
+    fn property_ctor_guards_args_and_returns_new_ref() {
+        // NULL args: no deref, empty property, refcount 1.
+        let h_null = property_ctor_handle(std::ptr::null_mut());
+        assert!(!h_null.is_null());
+        assert_eq!(ap_ce::state::refcnt(h_null as CeHandle), 1);
+
+        // A non-null, UNMINTED pointer must NOT be dereferenced (the pre-fix
+        // property branches cast straight to CeHandle and borrowed it).
+        let bogus = 0x1000usize as *mut std::ffi::c_void;
+        assert!(!ap_ce::state::is_minted(bogus as CeHandle));
+        let h_bogus = property_ctor_handle(bogus);
+        assert!(!h_bogus.is_null());
+        assert_eq!(ap_ce::state::refcnt(h_bogus as CeHandle), 1);
+
+        // A real args tuple: fget binds, refcount still 1.
+        let tup = Value::Tuple(Gc::new(Tuple(vec![Value::Str(PyString::new(
+            "fget_fn".to_string(),
+        ))])));
+        let tup_h = from_value(&tup);
+        let h = property_ctor_handle(tup_h as PyObjPtr);
+        assert!(!h.is_null());
+        assert_eq!(
+            ap_ce::state::refcnt(h as CeHandle),
+            1,
+            "CPython property(...) returns a new reference (refcount 1)"
+        );
+        // The property Descriptor carries fget in self_value (make_property
+        // contract — unchanged by this fix).
+        match ap_ce::value_conv::to_value(h as CeHandle) {
+            Some(Value::Obj(o)) => {
+                assert_eq!(
+                    o.descr_kind
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_deref(),
+                    Some("property")
+                );
+                let sv = o
+                    .self_value
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match sv {
+                    Some(Value::Str(s)) => assert_eq!(s.as_str(), "fget_fn"),
+                    other => panic!("fget not bound in self_value: {other:?}"),
+                }
+            }
+            other => panic!("property handle did not round-trip to a Descriptor: {other:?}"),
+        }
+    }
+
+    /// LOW-14: the METH_* flag selects the ml_meth prototype. FASTCALL
+    /// alone → the 3-arg `_PyCFunctionFast`; FASTCALL|KEYWORDS → the 4-arg
+    /// `_PyCFunctionFastWithKeywords`; METH_METHOD (PyCMethod) → refused
+    /// (never mis-called through either prototype).
+    #[test]
+    fn meth_fastcall_prototype_selection() {
+        // METH_FASTCALL only.
+        assert_eq!(fastcall_abi(0x0080), FastcallAbi::FastNoKw);
+        // METH_FASTCALL | METH_KEYWORDS.
+        assert_eq!(fastcall_abi(0x0082), FastcallAbi::FastWithKw);
+        // METH_METHOD | METH_FASTCALL | METH_KEYWORDS (the pybind PyCMethod
+        // shape) → unsupported.
+        assert_eq!(fastcall_abi(0x0282), FastcallAbi::MethodUnsupported);
+        // METH_METHOD alone → still unsupported (its ABI is incompatible).
+        assert_eq!(fastcall_abi(0x0200), FastcallAbi::MethodUnsupported);
+    }
 }

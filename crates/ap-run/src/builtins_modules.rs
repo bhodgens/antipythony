@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
-use crate::exc_hier::ExceptionValue;
+use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
@@ -11096,39 +11096,14 @@ fn os_environ() -> Result<Value, Flow> {
 
 /// A-1 item 5/6: raw-errno io::Error -> OSError Flow.
 fn io_flow(e: std::io::Error) -> Flow {
-    // Map the raw errno to CPython's OSError subclass taxonomy (same
-    // mapping os_error uses for io::ErrorKind, plus the fd-level errnos
-    // pipe/kill paths produce).
-    let class = match e.raw_os_error() {
-        Some(2) => "FileNotFoundError",
-        // A-2 residual (kill PermissionError taxonomy): EPERM maps to
-        // PermissionError like CPython (os.kill(1, 0) probes PermissionError).
-        Some(1) | Some(13) => "PermissionError",
-        Some(17) => "FileExistsError",
-        Some(20) => "NotADirectoryError",
-        Some(21) => "IsADirectoryError",
-        Some(3) => "ProcessLookupError",
-        // T5 forkexec (gh #62): ECHILD -> ChildProcessError (os.waitpid on a
-        // reaped/unknown pid; Popen._try_wait catches exactly this class).
-        Some(10) => "ChildProcessError",
-        Some(4) => "InterruptedError",
-        // gh #41: complete the table to CPython 3.14.7's exceptions.c
-        // OSError.__new__ mapping (ground-truthed via OSError(N) probes on
-        // the reference; darwin numbers). EPIPE(32)/ESHUTDOWN(58) ->
-        // BrokenPipeError, ECONNABORTED(53)/ECONNRESET(54)/ECONNREFUSED(61)
-        // -> the ConnectionError family, ETIMEDOUT(60) -> TimeoutError,
-        // EAGAIN/EINPROGRESS/EALREADY -> BlockingIOError, ENOTCAPABLE(107)
-        // -> PermissionError. Unlisted errnos (EBADF 9 included) stay
-        // plain OSError exactly like the reference.
-        Some(32) | Some(58) => "BrokenPipeError",
-        Some(53) => "ConnectionAbortedError",
-        Some(54) => "ConnectionResetError",
-        Some(61) => "ConnectionRefusedError",
-        Some(60) => "TimeoutError",
-        Some(35) | Some(36) | Some(37) => "BlockingIOError",
-        Some(107) => "PermissionError",
-        _ => "OSError",
-    };
+    // Map the raw errno to CPython's OSError subclass taxonomy via the ONE
+    // shared table (gh #41; darwin numbers — see
+    // `exc_hier::os_error_subclass_for_errno`). Unlisted errnos (EBADF 9
+    // included) stay plain OSError exactly like the reference.
+    let class = e
+        .raw_os_error()
+        .and_then(|n| os_error_subclass_for_errno(n as i64))
+        .unwrap_or("OSError");
     // CPython OSError args: (errno, strerror) — OSError.errno reads args[0]
     // (interp.rs native-attr arm), so the raw errno rides first.
     let eno = e.raw_os_error().unwrap_or(0) as i64;

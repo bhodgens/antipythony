@@ -379,15 +379,53 @@ impl ExceptionValue {
 }
 
 /// Issue #60: CPython's escape of an offending code point inside a codec
-/// error message (0x80..0xFF -> \xNN, BMP -> \uNNNN, astral -> \UNNNNNNNN).
+/// error message. CPython renders EVERY code point <= 0xFF as \xNN (so
+/// 0x00..0x7F too, e.g. \x7f), BMP as \uNNNN, astral as \UNNNNNNNN.
+/// Kept byte-identical to mbc.rs `msg_char_escape_cp`/`msg_char_escape`.
 fn unicode_msg_escape(cp: u32) -> String {
-    if (0x80..0x100).contains(&cp) {
+    if cp <= 0xFF {
         format!("\\x{:02x}", cp)
     } else if cp <= 0xFFFF {
         format!("\\u{:04x}", cp)
     } else {
         format!("\\U{:08x}", cp)
     }
+}
+
+/// gh #41 / OSError taxonomy: map an errno to the OSError subclass CPython
+/// 3.14's `OSError.__new__` (exceptions.c) would select, or `None` for a
+/// plain `OSError`. ONE table, shared by every raise/mint site
+/// (`builtins_modules::io_flow`, `classes::instantiate`,
+/// `interp::call_type_ctor`) so they can never drift.
+///
+/// !!! DARWIN-SPECIFIC errno NUMBERS !!! These are the macOS/BSD values
+/// (EPERM=1, EACCES=13, EAGAIN=35, EINPROGRESS=36, EALREADY=37, EPIPE=32,
+/// ESHUTDOWN=58, ECONNABORTED=53, ECONNRESET=54, ETIMEDOUT=60,
+/// ECONNREFUSED=61, ENOTCAPABLE=107). Linux differs (EAGAIN=11,
+/// ECONNABORTED=103, ENOTCAPABLE has no Linux equivalent, ...) and must be
+/// re-derived from that platform's errno.h before this is trusted there.
+///
+/// Takes `i64` (not `i32`) so an out-of-range OSError(errno) is classified
+/// exactly like CPython, which compares against 64-bit C `long` without
+/// truncation — casting to i32 could turn e.g. 0x1_0000_0001 into EPERM.
+pub(crate) fn os_error_subclass_for_errno(errno: i64) -> Option<&'static str> {
+    Some(match errno {
+        1 | 13 | 107 => "PermissionError",
+        2 => "FileNotFoundError",
+        3 => "ProcessLookupError",
+        4 => "InterruptedError",
+        10 => "ChildProcessError",
+        17 => "FileExistsError",
+        20 => "NotADirectoryError",
+        21 => "IsADirectoryError",
+        32 | 58 => "BrokenPipeError",
+        35 | 36 | 37 => "BlockingIOError",
+        53 => "ConnectionAbortedError",
+        54 => "ConnectionResetError",
+        60 => "TimeoutError",
+        61 => "ConnectionRefusedError",
+        _ => return None,
+    })
 }
 
 /// Issue #60: `str(e)` of a UnicodeEncodeError/UnicodeDecodeError built from
@@ -482,6 +520,59 @@ mod tests {
         assert!(!is_subclass("SystemExit", "Exception"));
         assert!(is_subclass("UnicodeDecodeError", "ValueError"));
         assert!(!is_subclass("ValueError", "TypeError"));
+    }
+
+    /// CPython renders every cp <= 0xFF as \xNN (incl. 0x00..0x7F), not just
+    /// 0x80..0xFF — the pre-fix `(0x80..0x100)` range wrongly emitted \u00NN.
+    #[test]
+    fn unicode_msg_escape_low_range() {
+        assert_eq!(unicode_msg_escape(0x00), "\\x00");
+        assert_eq!(unicode_msg_escape(0x1f), "\\x1f");
+        assert_eq!(unicode_msg_escape(0x7f), "\\x7f");
+        assert_eq!(unicode_msg_escape(0x80), "\\x80");
+        assert_eq!(unicode_msg_escape(0xff), "\\xff");
+        // Boundaries above stay \uNNNN / \UNNNNNNNN.
+        assert_eq!(unicode_msg_escape(0x100), "\\u0100");
+        assert_eq!(unicode_msg_escape(0xffff), "\\uffff");
+        assert_eq!(unicode_msg_escape(0x10000), "\\U00010000");
+    }
+
+    /// The shared errno table must be byte-identical to the pre-extraction
+    /// darwin mapping (gh #41) for every mapped class and plain OSError.
+    #[test]
+    fn errno_subclass_table_darwin() {
+        let cases = [
+            (1, Some("PermissionError")),
+            (13, Some("PermissionError")),
+            (107, Some("PermissionError")),
+            (2, Some("FileNotFoundError")),
+            (3, Some("ProcessLookupError")),
+            (4, Some("InterruptedError")),
+            (10, Some("ChildProcessError")),
+            (17, Some("FileExistsError")),
+            (20, Some("NotADirectoryError")),
+            (21, Some("IsADirectoryError")),
+            (32, Some("BrokenPipeError")),
+            (58, Some("BrokenPipeError")),
+            (35, Some("BlockingIOError")),
+            (36, Some("BlockingIOError")),
+            (37, Some("BlockingIOError")),
+            (53, Some("ConnectionAbortedError")),
+            (54, Some("ConnectionResetError")),
+            (60, Some("TimeoutError")),
+            (61, Some("ConnectionRefusedError")),
+            (9, None),           // EBADF stays plain OSError
+            (0, None),           // no mapping
+            (-1, None),          // nonsense errno
+            (1 << 32 | 1, None), // out-of-range: NOT truncated to EPERM
+        ];
+        for (errno, want) in cases {
+            assert_eq!(
+                os_error_subclass_for_errno(errno),
+                want,
+                "errno {errno} mapping"
+            );
+        }
     }
 
     #[test]

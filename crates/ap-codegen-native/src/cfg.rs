@@ -865,9 +865,30 @@ impl<'a> Lowerer<'a> {
             // Normal exit edge: PopExcInfo (VERIFIER RULE: every exit
             // edge of a protected region pops its record), then to exit
             // (through the finally body if present).
-            self.push_inst(Inst::PopExcInfo(region));
-            if has_finally {
-                self.lower_stmts(&t.finalbody)?;
+            //
+            // AUDIT (#74 dead-code bloat): the body may have physically
+            // ended in the fresh continuation `return_now` opens after a
+            // `return` (region tag None, no predecessor — nothing falls
+            // into it). `lower_return` already emitted this scope's
+            // PopExcInfo and ran the owed finalbody on its way out, so
+            // re-emitting them here is unreachable dead code (the exact
+            // "duplicate PopExcInfo emission" the audit named). Distinguish
+            // this tail from the dead continuation a `raise` opens, which
+            // DOES carry the region tag (created while the region stack was
+            // live) and therefore still needs its PopExcInfo to satisfy
+            // [`verify_pop_exc_coverage`]. So skip only a region-None,
+            // predecessor-less tail; every other block keeps the normal
+            // exit edge. The dead tail still gets a terminator below so
+            // `finish` accepts it.
+            let b = self.cur;
+            let dead_return_tail = b != body_b
+                && self.func.blocks[b.0 as usize].region.is_none()
+                && !self.block_has_pred(b);
+            if !dead_return_tail {
+                self.push_inst(Inst::PopExcInfo(region));
+                if has_finally {
+                    self.lower_stmts(&t.finalbody)?;
+                }
             }
             if self.func.blocks[self.cur.0 as usize].term.is_none() {
                 self.set_term(Terminator::Goto(exit_b));
@@ -936,10 +957,26 @@ impl<'a> Lowerer<'a> {
                     // `try: ... except: pass finally: raise` is
                     // RuntimeError, not a re-raise of the handled
                     // exception (probe vs CPython 3.14.7).
-                    self.push_inst(Inst::ClearExc);
-                    self.inflight_slot = saved;
-                    if has_finally {
-                        self.lower_stmts(&t.finalbody)?;
+                    //
+                    // AUDIT (#74 dead-code bloat): the handler body may have
+                    // physically ended in the fresh continuation `return_now`
+                    // opens after a `return` (region tag None, no
+                    // predecessor). `lower_return` already emitted this
+                    // scope's ClearExc and ran the owed finalbody (its record
+                    // was popped at handler entry, so pop=false → ClearExc).
+                    // Re-emitting them into that dead tail is pure bloat.
+                    // Skip only a region-None, predecessor-less tail (any
+                    // other block keeps the handler-completion edge); a dead
+                    // tail still gets a terminator below.
+                    let hb = self.cur;
+                    let dead_return_tail = self.func.blocks[hb.0 as usize].region.is_none()
+                        && !self.block_has_pred(hb);
+                    if !dead_return_tail {
+                        self.push_inst(Inst::ClearExc);
+                        self.inflight_slot = saved;
+                        if has_finally {
+                            self.lower_stmts(&t.finalbody)?;
+                        }
                     }
                     if self.func.blocks[self.cur.0 as usize].term.is_none() {
                         self.set_term(Terminator::Goto(exit_b));
@@ -990,6 +1027,27 @@ impl<'a> Lowerer<'a> {
 
     fn cur_region(&self) -> Option<ExceptionRegionId> {
         self.regions.last().map(|(r, _)| *r)
+    }
+
+    /// AUDIT (#74 dead-code bloat): is `b` a target of any terminator?
+    ///
+    /// Successor edges are explicit (Goto/Branch/Raise); there is no
+    /// implicit fall-through. So a reachable block (other than the frame
+    /// entry and a try body's `body_b`, both of which have an explicit
+    /// predecessor) is always some terminator's target. A block with NO
+    /// predecessor is unreachable — the fresh continuation `return_now`
+    /// opens after a `return`, or the one `raise` opens after leaving the
+    /// region. `lower_try`/`lower_try`'s handler-completion edge uses this
+    /// to avoid re-emitting a PopExcInfo/ClearExc + finalbody into dead
+    /// code (issue #74 bloat; no runtime effect pre-fix, the block simply
+    /// never executed).
+    fn block_has_pred(&self, b: BlockId) -> bool {
+        self.func.blocks.iter().any(|bb| match &bb.term {
+            Some(Terminator::Goto(t)) => *t == b,
+            Some(Terminator::Branch(_, x, y)) => *x == b || *y == b,
+            Some(Terminator::Raise(_, Some(t))) => *t == b,
+            _ => false,
+        })
     }
 
     fn assign_target(&mut self, target: &Target, v: TempId) -> Result<(), CodegenError> {

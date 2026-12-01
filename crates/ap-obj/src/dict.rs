@@ -235,6 +235,13 @@ impl PyDict {
     /// identical to the grow-on-demand path — the resize that WOULD have
     /// happened at load 2/3 is simply paid now. No epoch bump (content
     /// unchanged; the C3 seed cache rides content, not capacity).
+    ///
+    /// NAMING NOTE (perf-66): this is NOT Rust's `Vec::reserve` contract —
+    /// there is no fallible `try_reserve` path and allocation failure aborts
+    /// (as everywhere in this runtime). It is a one-shot eager PRE-GROWTH
+    /// hint; a full `resize_to` rebuild happens only when the table would
+    /// otherwise grow. Kept under this name (callers read it as "make room
+    /// for `additional` inserts without a mid-build resize").
     pub fn reserve(&self, additional: usize) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // find_or_claim grows when (used + dummies + 1) * 3 > cap * 2; for
@@ -399,7 +406,13 @@ impl PyDict {
                 ix if ix >= 0 => {
                     if let Some(Some(entry)) = state.entries.get(ix as usize) {
                         if let Value::Str(s) = &entry.key {
-                            if s.as_str() == name {
+                            // perf-66 MED-1: a stored key carrying a lone
+                            // surrogate is WTF-8; `as_str()` PANICS on it
+                            // (value.rs B2/F1). A surrogate-carrying key can
+                            // never equal a valid `&str` query, so a None
+                            // (surrogate) comparison is simply not-equal —
+                            // keep probing.
+                            if s.as_str_opt() == Some(name) {
                                 return Some(entry.value.clone());
                             }
                         }
@@ -435,8 +448,19 @@ impl PyDict {
                     if let Some(Some(entry)) = state.entries.get(ix as usize) {
                         match &entry.key {
                             Value::Str(s) => {
-                                if s.as_str() == name {
-                                    return Some(Some(entry.value.clone()));
+                                match s.as_str_opt() {
+                                    Some(sv) if sv == name => {
+                                        return Some(Some(entry.value.clone()));
+                                    }
+                                    // perf-66 MED-1: the stored key carries
+                                    // a lone surrogate (WTF-8) — `as_str()`
+                                    // PANICS here (value.rs B2/F1). A
+                                    // surrogate str can never equal a valid
+                                    // `&str` query, but ABSTAIN anyway so the
+                                    // caller replays the byte-exact generic
+                                    // probe instead of trusting fast-path eq.
+                                    None => return None,
+                                    _ => {}
                                 }
                             }
                             Value::Obj(_) => return None,
@@ -478,7 +502,11 @@ impl PyDict {
                 ix if ix >= 0 => {
                     if let Some(Some(entry)) = state.entries.get(ix as usize) {
                         if let Value::Str(s) = &entry.key {
-                            if s.as_str() == name {
+                            // perf-66 MED-1: `as_str()` panics on a
+                            // surrogate-carrying stored key (value.rs B2/F1);
+                            // such a key never equals a valid `&str` query,
+                            // so a surrogate comparison is not-a-match.
+                            if s.as_str_opt() == Some(name) {
                                 return true;
                             }
                         }
@@ -652,13 +680,30 @@ thread_local! {
 }
 
 fn str_key_hash_raw(name: &str) -> i64 {
-    if name.is_ascii() {
+    let h = if name.is_ascii() {
         crate::hash::hash_bytes(name.as_bytes())
     } else if name.chars().all(|c| (c as u32) <= 0xFF) {
         let latin1: Vec<u8> = name.chars().map(|c| c as u8).collect();
         crate::hash::hash_bytes(&latin1)
     } else {
         crate::hash::hash_bytes(name.as_bytes())
+    };
+    // CPython parity: -1 is the error/sentinel slot, mapped to -2. Mirrors
+    // PyString::py_hash (value.rs) EXACTLY — without this remap a name whose
+    // siphash13 output is u64::MAX (the one value reinterpreting to -1) would
+    // hash to -1 here but -2 as the STORED key, so the `&str` probe would
+    // start at a different slot than the key's own and miss.
+    py_hash_sentinel_remap(h)
+}
+
+/// The `-1 -> -2` remap CPython applies to every hash (`unicodeobject.c`:
+/// `if (x == -1) x = -2`). Shared shape with `PyString::py_hash` so the
+/// `&str` probe starts on the stored key's own slot (perf-66 LOW).
+fn py_hash_sentinel_remap(h: i64) -> i64 {
+    if h == -1 {
+        -2
+    } else {
+        h
     }
 }
 
@@ -1296,5 +1341,84 @@ impl PySet {
     /// `hash(frozenset([1,2])) == hash(frozenset([2,1]))` requirement).
     pub fn element_hashes(&self) -> Result<Vec<i64>, PyException> {
         self.elements_snapshot().iter().map(hash::py_hash).collect()
+    }
+}
+
+/// perf-66 correctness pins (MED-1 surrogate-key abstention, LOW -1 remap).
+#[cfg(test)]
+mod perf66_regressions {
+    use super::*;
+    use crate::int::Int;
+
+    /// A name whose probe HOME slot (cap 8, mask 7) equals the surrogate
+    /// key's home slot, so the probe reaches the surrogate entry first.
+    fn colliding_name(surrogate_hash: u64) -> String {
+        let home = surrogate_hash & 7;
+        for i in 0..1_000_000u32 {
+            let cand = format!("nm{i}");
+            if (str_key_hash(&cand) as u64) & 7 == home {
+                return cand;
+            }
+        }
+        panic!("no colliding name found (hash space exhausted)");
+    }
+
+    // MED-1: a globals/class-ns dict holding a lone-surrogate str key must
+    // NOT panic a `&str` fast-path probe whose chain reaches that slot.
+    #[test]
+    fn probe_str_decidable_abstains_on_surrogate_key_no_panic() {
+        let d = PyDict::new(); // empty fresh dict: cap 8, mask 7
+        let skey = Value::Str(crate::PyString::from_code_points([0xD800u32]));
+        let h = hash::py_hash(&skey).expect("surrogate str is hashable") as u64;
+        d.set(skey, Value::Int(Int::from_i64(1))).expect("set");
+        let name = colliding_name(h);
+        // Pre-fix: `s.as_str()` PANICS here (value.rs B2/F1). Post-fix:
+        // ABSTAIN -> None (caller replays the generic probe).
+        assert!(
+            d.get_str_decidable(&name).is_none(),
+            "surrogate-stored key must ABSTAIN, not panic"
+        );
+        // The two related `&str` fast paths must also not panic and must not
+        // report a spurious match.
+        assert!(d.get_str(&name).is_none());
+        assert!(!d.contains_str(&name));
+        // And a genuine str key in the same dict still resolves exactly.
+        let real = Value::Str(crate::PyString::new("present"));
+        d.set(real, Value::Int(Int::from_i64(7))).expect("set");
+        assert!(matches!(
+            d.get_str_decidable("present"),
+            Some(Some(Value::Int(_)))
+        ));
+    }
+
+    // LOW: the `&str` probe hash must equal the stored PyString key's hash
+    // for the same content (same probe start slot).
+    #[test]
+    fn str_key_hash_matches_pystring_py_hash() {
+        for name in [
+            "x",
+            "_KEYS",
+            "workload_getitem",
+            "n",
+            "a_variable_name_42",
+            "\u{e9}caf\u{e9}",
+        ] {
+            assert_eq!(
+                str_key_hash_raw(name),
+                crate::PyString::new(name).py_hash(),
+                "hash parity for {name:?}"
+            );
+        }
+    }
+
+    // LOW: CPython maps a hash of -1 to -2 on every hash; the raw name hash
+    // must do the same or a name hashing to -1 would probe-miss its stored
+    // key (the stored PyString key already remaps).
+    #[test]
+    fn hash_sentinel_remap_is_applied() {
+        assert_eq!(py_hash_sentinel_remap(-1), -2);
+        assert_eq!(py_hash_sentinel_remap(5), 5);
+        assert_eq!(py_hash_sentinel_remap(0), 0);
+        assert_eq!(py_hash_sentinel_remap(i64::MIN), i64::MIN);
     }
 }

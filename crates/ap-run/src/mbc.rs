@@ -46,11 +46,13 @@ pub(crate) mod mbc_utf7;
 
 use mbc_gb18030_4::{Gb4Run, ASTRAL_ANCHOR_CP, ASTRAL_ANCHOR_SEQ, GB18030_4_BMP_RUNS};
 
-/// CPython's escape for the offending char in codec error messages:
-/// U+007F..U+00FF -> \xNN; other BMP non-ASCII -> \uNNNN; astral -> \UNNNNNNNN.
+/// CPython's escape for the offending char in codec error messages: EVERY
+/// code point <= 0xFF -> \\xNN (so 0x00..0x7F too, e.g. \\x7f); other BMP ->
+/// \\uNNNN; astral -> \\UNNNNNNNN. Kept byte-identical to
+/// `exc_hier::unicode_msg_escape`.
 /// V016: cp-based variant (surrogates have no char).
 fn msg_char_escape_cp(cp: u32) -> String {
-    if (0x80..0x100).contains(&cp) {
+    if cp <= 0xFF {
         format!("\\x{:02x}", cp)
     } else if cp <= 0xFFFF {
         format!("\\u{:04x}", cp)
@@ -61,7 +63,7 @@ fn msg_char_escape_cp(cp: u32) -> String {
 
 fn msg_char_escape(ch: char) -> String {
     let cp = ch as u32;
-    if (0x80..0x100).contains(&cp) {
+    if cp <= 0xFF {
         format!("\\x{:02x}", cp)
     } else if cp <= 0xFFFF {
         format!("\\u{:04x}", cp)
@@ -145,6 +147,14 @@ fn encode_err(t: &CodecTables, text: &[u8], cp: u32, start: usize) -> crate::Flo
 /// can never lead (probed: big5 b"\x80"/b"\xff", gbk b"\xff" and gb18030
 /// b"\x81\x30\x81" are all "incomplete"). Returns CPython's `end`, or None
 /// when the attempt had enough bytes and is simply illegal.
+///
+/// gb18030 4-byte mode is committed on ANY byte >= 0x80 followed by a DIGIT
+/// (0x30..=0x39) — the digit can never be a 2-byte trail, so CPython fixes
+/// the needed length at 4 BEFORE validating the lead. That matters for the
+/// invalid leads 0x80 and 0xFF: e.g. b"\x80\x30" and b"\xff\x30" report
+/// "incomplete" spanning the input, NOT "illegal" at (i, i+1) (probed vs
+/// CPython 3.14.7). The pre-fix `(0x81..=0xFE)` lead guard rejected those
+/// two leads here and mis-classified the shape as illegal at one byte.
 fn tail_incomplete_end(t: &CodecTables, b: &[u8], i: usize) -> Option<usize> {
     let b0 = b[i];
     if b0 < 0x80 {
@@ -154,8 +164,7 @@ fn tail_incomplete_end(t: &CodecTables, b: &[u8], i: usize) -> Option<usize> {
     // Longest sequence this byte could begin: gb18030's 4-byte digit shape,
     // else the longest multi-byte table row with this first byte.
     let mut need = 2usize;
-    if t.gb4 && (0x81..=0xFE).contains(&b0) && i + 1 < b.len() && (0x30..=0x39).contains(&b[i + 1])
-    {
+    if t.gb4 && i + 1 < b.len() && (0x30..=0x39).contains(&b[i + 1]) {
         need = 4;
     } else {
         let hex = format!("{:02x}", b0);
@@ -2098,4 +2107,50 @@ fn incr_errors(recv: &Value) -> &'static str {
 fn incr_reset(recv: &Value) {
     incr_attr_set(recv, "<buf>", Value::Bytes(Gc::new(Vec::new())));
     incr_attr_set(recv, "<sbuf>", s(String::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CPython renders every cp <= 0xFF as \xNN (incl. the control range
+    /// 0x00..0x7F); the pre-fix `(0x80..0x100)` range wrongly emitted \u00NN
+    /// for < 0x80. Must match `exc_hier::unicode_msg_escape` byte-for-byte.
+    #[test]
+    fn msg_char_escape_cp_low_range() {
+        assert_eq!(msg_char_escape_cp(0x00), "\\x00");
+        assert_eq!(msg_char_escape_cp(0x1f), "\\x1f");
+        assert_eq!(msg_char_escape_cp(0x7f), "\\x7f");
+        assert_eq!(msg_char_escape_cp(0x80), "\\x80");
+        assert_eq!(msg_char_escape_cp(0xff), "\\xff");
+        assert_eq!(msg_char_escape_cp(0x100), "\\u0100");
+        assert_eq!(msg_char_escape_cp(0xffff), "\\uffff");
+        assert_eq!(msg_char_escape_cp(0x10000), "\\U00010000");
+        // The char variant must agree for scalars.
+        assert_eq!(msg_char_escape('\u{7f}'), "\\x7f");
+        assert_eq!(msg_char_escape('\u{9f}'), "\\x9f");
+        assert_eq!(msg_char_escape('\u{e9}'), "\\xe9");
+        assert_eq!(msg_char_escape('\u{100}'), "\\u0100");
+    }
+
+    /// gb18030 commits to 4-byte mode on ANY byte >= 0x80 followed by a
+    /// DIGIT (0x30..=0x39) — including the invalid leads 0x80/0xFF — so the
+    /// "incomplete" span reaches the input end; a non-digit tail with enough
+    /// bytes is illegal (None). Probed vs CPython 3.14.7.
+    #[test]
+    fn gb18030_digit_tail_incomplete_span() {
+        let t = tables_for("gb18030").expect("gb18030 tables");
+        assert_eq!(tail_incomplete_end(t, b"\x81\x30", 0), Some(2)); // lead+digit
+        assert_eq!(tail_incomplete_end(t, b"\x80\x30", 0), Some(2)); // invalid lead
+        assert_eq!(tail_incomplete_end(t, b"\xff\x30", 0), Some(2));
+        assert_eq!(tail_incomplete_end(t, b"\x80\x30\x00", 0), Some(3));
+        assert_eq!(tail_incomplete_end(t, b"\x00\x80\x30\x00", 1), Some(4));
+        assert_eq!(tail_incomplete_end(t, b"\x81\x30\x81", 0), Some(3));
+        // non-digit tail with enough bytes -> illegal.
+        assert_eq!(tail_incomplete_end(t, b"\x81\x20", 0), None);
+        assert_eq!(tail_incomplete_end(t, b"\x80\x20", 0), None);
+        // single trailing lead -> incomplete to input end.
+        assert_eq!(tail_incomplete_end(t, b"\x81", 0), Some(1));
+        assert_eq!(tail_incomplete_end(t, b"\xff", 0), Some(1));
+    }
 }

@@ -886,6 +886,17 @@ dec('euckr-illegal', b'\xa1\x20', 'euc_kr',
     ('euc_kr', b'\xa1\x20', 0, 1, 'illegal multibyte sequence'))
 dec('gb18030-trunc4', b'\x81\x30\x81', 'gb18030',
     ('gb18030', b'\x81\x30\x81', 0, 3, 'incomplete multibyte sequence'))
+# gb18030 lead + non-digit tail with enough bytes is ILLEGAL at one byte
+# (matches the gbk pin above; the pre-fix gb18030 span was over-classified).
+dec('gb18030-illegal-trail', b'\x81\x20', 'gb18030',
+    ('gb18030', b'\x81\x20', 0, 1, 'illegal multibyte sequence'))
+# A byte >= 0x80 followed by a DIGIT commits gb18030 to 4-byte mode BEFORE
+# the lead is validated, so the invalid leads 0x80/0xFF report INCOMPLETE
+# spanning the input (not illegal at one byte).
+dec('gb18030-80-digit-trunc', b'\x80\x30', 'gb18030',
+    ('gb18030', b'\x80\x30', 0, 2, 'incomplete multibyte sequence'))
+dec('gb18030-ff-digit-trunc', b'\xff\x30', 'gb18030',
+    ('gb18030', b'\xff\x30', 0, 2, 'incomplete multibyte sequence'))
 dec('gbk-mid-trunc', b'a\x81', 'gbk',
     ('gbk', b'a\x81', 1, 2, 'incomplete multibyte sequence'))
 dec('sjis-nonlead', b'\x80', 'shift_jis',
