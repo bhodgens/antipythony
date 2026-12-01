@@ -167,23 +167,23 @@ fn workspace_root() -> PathBuf {
 }
 
 fn eval_binary() -> PathBuf {
-    // Same path math as re_differential.rs: repo-level target/, debug build.
-    // Debug-only by default: `cargo test` rebuilds the debug bin against the
-    // current engine source, while a stale target/release bin (from an older
-    // checkout) would silently fuzz an outdated engine. Nightly 04.03 builds
-    // release for throughput and can point this suite at it explicitly:
-    // AP_FUZZ_EVAL_BIN=/path/to/ap-run-eval.
+    // ONE shared resolver (gh #71): existence + freshness asserted, SETUP
+    // panic naming the build command. Debug-only by default: `cargo test`
+    // rebuilds the debug bin against the current engine source, while a stale
+    // release bin would silently fuzz an outdated engine. Nightly 04.03 builds
+    // release for throughput and points this suite at it explicitly with
+    // AP_FUZZ_EVAL_BIN=/path/to/ap-run-eval (that explicit path is still
+    // existence- and freshness-checked).
     if let Ok(p) = std::env::var("AP_FUZZ_EVAL_BIN") {
         if !p.trim().is_empty() {
-            return PathBuf::from(p);
+            return common::helper_bin::require_explicit(
+                &common::helper_bin::EVAL,
+                Path::new(&p),
+                "AP_FUZZ_EVAL_BIN",
+            );
         }
     }
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
-        // .cargo/config.toml redirects builds to target-0304c (cargo does
-        // not export the redirect; CI ENOENT fix 2026-11-25).
-        Err(_) => workspace_root().join("target-0304c/debug/ap-run-eval"),
-    }
+    common::ap_run_eval_bin()
 }
 
 fn seeds_path() -> PathBuf {

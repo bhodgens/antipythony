@@ -19,6 +19,7 @@
 
 pub mod diagnostic_env;
 mod gate_watchdog;
+pub mod helper_bin;
 
 use std::os::fd::AsFd as _;
 use std::os::fd::AsRawFd as _;
@@ -262,32 +263,36 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
     child.wait_with_output().expect("collect fenced output")
 }
 
-/// Resolve the `ap-run-probe` bin path: `CARGO_BIN_EXE_ap-run-probe` when
-/// cargo provides it (integration tests of the package that owns the bin —
-/// bin-fresh by construction), else the shared target dir's debug path
-/// (for suites that reference the bin from another package or a manual
-/// `cargo test` with a prebuilt binary).
+/// Resolve a helper binary through the ONE shared resolver (gh #71):
+/// `CARGO_BIN_EXE_*` first, then the absolute target-dir ladder, with an
+/// existence AND freshness check and a SETUP panic naming the build command.
+///
+/// The per-suite copies this replaces silently ran a stale binary (gh #41:
+/// 10/12 phantom failures) or a nowhere-resolving relative one (bughunt_surrogate_repr:
+/// 24/24 in 0.12 s with `No such file or directory`).
 fn ap_run_probe_bin() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("CARGO_BIN_EXE_ap-run-probe") {
-        return p.into();
-    }
-    // Fall back to the shared target dir (respects CARGO_TARGET_DIR for
-    // shared-target builds — same discipline as re_differential.rs).
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("mod.rs:267")
-        .parent()
-        .expect("workspace root above crate dir")
-        .to_path_buf();
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-probe"),
-        // The workspace .cargo/config.toml redirects all builds into
-        // target-0304c; cargo does NOT export that redirect to test
-        // processes, so the hardcoded fallback must name it (the old
-        // target/ path ENOENT'd every ap-run differential suite on CI
-        // when CARGO_BIN_EXE was absent, 2026-11-25 fix_pass gate).
-        Err(_) => root.join("target-0304c/debug/ap-run-probe"),
-    }
+    helper_bin::probe()
+}
+
+/// `ap-run-probe` path for suites that spawn it directly (public form of the
+/// resolver above; same caching, same SETUP contract).
+pub fn probe_bin_path() -> std::path::PathBuf {
+    helper_bin::probe()
+}
+
+/// `ap-run-eval` (debug) path for suites that spawn it directly.
+pub fn ap_run_eval_bin() -> std::path::PathBuf {
+    helper_bin::eval()
+}
+
+/// `antipythony` (debug) path for suites that spawn it directly.
+pub fn antipythony_bin() -> std::path::PathBuf {
+    helper_bin::antipythony()
+}
+
+/// `antipythony` (release) path — tier-stats gates need an optimised build.
+pub fn antipythony_release_bin() -> std::path::PathBuf {
+    helper_bin::antipythony_release()
 }
 
 /// Preflight memory-pressure gate (2026-11-06 mitigation 5): refuse to start

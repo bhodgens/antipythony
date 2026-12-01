@@ -295,15 +295,13 @@ fn run_probe(tier: &str, src: &str) -> (String, String, i32) {
     let path = dir.join("probe.py");
     std::fs::write(&path, src).expect("write probe");
 
-    // Resolve the binary through CARGO_TARGET_DIR like the other gate
-    // suites: a hardcoded leaf target dir fails on trunk (and after a
-    // merge into any checkout using a different target dir).
-    let bin = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::PathBuf::from(d),
-        Err(_) => root_dir().join("target-0304c"), // .cargo/config.toml redirect
-    }
-    .join("release")
-    .join("antipythony");
+    // Resolve the release `antipythony` through the ONE shared helper resolver
+    // (gh #71): `CARGO_BIN_EXE_antipythony` first, else the ABSOLUTE target
+    // root's release dir, with an existence + freshness check and a SETUP
+    // panic naming `cargo build --release -p ap-cli --bin antipythony`. The
+    // old hand-rolled ladder silently ran whatever release build happened to
+    // be lying around, which is exactly the phantom-regression class.
+    let bin = common::antipythony_release_bin();
     // ap-cli's `run` verb forwards no --tier flag of its own; the tier
     // resolves from APX_TIER (jit_hook's env fallback). Strip ANY inherited
     // APX_* diagnostic env first (a leaked APX_TIER_STATS/APX_TIER in the

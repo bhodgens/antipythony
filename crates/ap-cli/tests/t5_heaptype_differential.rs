@@ -15,14 +15,11 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn antipythony() -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("release").join("antipythony"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
-            .join("antipythony"),
-    };
-    p.to_string_lossy().into_owned()
+/// `antipythony` release, resolved by the ONE shared helper resolver (gh #71):
+/// `CARGO_BIN_EXE_antipythony` first, else the ABSOLUTE target root's release
+/// dir, with existence + freshness and a SETUP panic naming the build command.
+fn antipythony() -> std::path::PathBuf {
+    common::antipythony_release_bin()
 }
 
 fn scratch_dir(tag: &str) -> PathBuf {

@@ -20,15 +20,31 @@ mod common;
 #[test]
 fn t5_release_chain_completes_non_silently() {
     common::interpreter_gate();
-    let bin = std::env::var("APX_RELEASE_BIN").unwrap_or_else(|_| {
-        match std::env::var("CARGO_TARGET_DIR") {
-            Ok(dir) => format!("{dir}/release/ap-run-eval"),
-            Err(_) => "target/release/ap-run-eval".to_string(),
+    let bin = if let Ok(p) = std::env::var("APX_RELEASE_BIN") {
+        common::helper_bin::require_explicit(
+            &common::helper_bin::EVAL,
+            std::path::Path::new(&p),
+            "APX_RELEASE_BIN",
+        )
+    } else {
+        // ONE shared ladder (gh #71): the old code hardcoded the RELATIVE
+        // `target/release/ap-run-eval`, which resolves against whatever cwd
+        // the suite happens to run in. A release helper that IS present is
+        // still existence + freshness checked by `require_explicit`.
+        let p = common::helper_bin::Inputs::from_env(&common::helper_bin::EVAL)
+            .target_root()
+            .join("release")
+            .join(common::helper_bin::EVAL.name);
+        if !p.exists() {
+            eprintln!(
+                "SKIP: release helper not built at {}; build it with `cargo build --release -p \
+                 ap-cli --bin ap-run-eval`",
+                p.display()
+            );
+            return;
         }
-    });
-    if !std::path::Path::new(&bin).exists() {
-        return; // release binary not built — skip silently (suite convention)
-    }
+        common::helper_bin::require_explicit(&common::helper_bin::EVAL, &p, "release ladder")
+    };
     let src = r#"
 import sys
 sys.path.insert(0, "/opt/homebrew/lib/python3.14/site-packages")
