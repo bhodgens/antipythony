@@ -175,6 +175,28 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             }
             CePayload::Type { spec_index } => {
                 let v = crate::slots::class_value_for_spec(*spec_index)?;
+                // T5 opaque-__name__: the token's PYTHON face must answer
+                // __name__/__qualname__ (typing.py _BaseGenericAlias walks
+                // origin.__name__; the torch chain dies exactly there).
+                // The token is a REAL class (UserClass); seed the dunder
+                // attrs from the spec name's last dot component so the
+                // runtime attr walk answers without a per-kind arm.
+                if let Some(Value::Obj(io)) = Some(&v) {
+                    if io.kind == ap_obj::ObjKind::UserClass {
+                        let bare = crate::exports_pyfunc::foreign_type_name(h)
+                            .and_then(|full| full.rsplit_once('.').map(|(_, b)| b.to_string()));
+                        if let Some(bare) = bare {
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                ap_obj::value::interned_key("__name__"),
+                                Value::Str(ap_obj::value::PyString::new(bare.clone())),
+                            );
+                            let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                ap_obj::value::interned_key("__qualname__"),
+                                Value::Str(ap_obj::value::PyString::new(bare)),
+                            );
+                        }
+                    }
+                }
                 Some(v)
             }
             CePayload::Instance { class_spec, state } => {

@@ -288,11 +288,18 @@ pub unsafe fn populate(
     // type cell — the layout-backed str face's ob_type points here, so
     // the str cell must carry the subclass bit (1<<28; probed live:
     // CPython 3.14.7 str tp_flags = 0x10401502).
-    words[w(OFF_TP_FLAGS)] = AtomicU64::new(if name == "PyUnicode_Type" {
-        PY_TPFLAGS_DEFAULT | (1u64 << 28)
-    } else {
+    // T5 opaque-__name__: MANAGED_DICT (1<<4; CPython 3.14 object.__flags__
+    // 0x1502 probed live — the heap-type face is dict-managed) so pybind's
+    // static_property type accepts the setattr face its ctor probes.
+    words[w(OFF_TP_FLAGS)] = AtomicU64::new(
         PY_TPFLAGS_DEFAULT
-    });
+            | (1u64 << 4)
+            | if name == "PyUnicode_Type" {
+                1u64 << 28
+            } else {
+                0
+            },
+    );
     let sb = suite_block as usize;
     // number[20] | sequence[10] | mapping[3] | async[4] | buffer[2]
     words[w(OFF_TP_AS_SEQUENCE)] = AtomicU64::new((sb + 20 * 8) as u64);
