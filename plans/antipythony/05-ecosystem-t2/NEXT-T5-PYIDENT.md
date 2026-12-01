@@ -169,3 +169,12 @@ mtime-verified Dec 1 11:47/11:53 builds; final tree rebuilt + chain re-run 3/3 p
 - crates/ap-run/src/interp.rs — the pybind-class __qualname__/__name__ face.
 - crates/ap-cli/tests/t5_release_chain_smoke.rs — the updated named-stop pin.
 - This record.
+
+## 9. Post-commit re-verify (9faaa667)
+
+- Release binary rebuilt from the committed tree (13:32 MST, mtime-verified).
+- torch chain 3/3 at the named rc=138 stop.
+- t5_release_chain_smoke 1/0, forkexec 10/0, ctypes 7/0, openfd 2/0, cppfn 2/0,
+  descfunc 2/0, entries 1/0, heaptype 1/0, tier_mode 3/0, stdlib 52/0 — GREEN.
+- build_ext_gate 8/0 (solo roll on the gh #87 die).
+- t5pyident pins 2/0 (ap-ce lib tests).
