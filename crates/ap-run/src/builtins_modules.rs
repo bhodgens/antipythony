@@ -5111,7 +5111,12 @@ fn container_contains(c: &Value, v: &Value) -> Result<bool, Flow> {
         Value::List(l) => Ok(l.items().iter().any(|x| py_eq(x, v))),
         Value::Tuple(t) => Ok(t.0.iter().any(|x| py_eq(x, v))),
         Value::Set(x) | Value::Frozen(x) => Ok(x.contains(v).map_err(Flow::from_py)?),
-        Value::Dict(d) => Ok(d.get(v).is_some()),
+        // Issue #83: route the dict arm through the SAME membership engine
+        // as the `k in d` op (interp::contains: strict zero-mint probes +
+        // the exact unhashable dict-key TypeError). The old d.get(v)
+        // cloned the value handle per probe and answered False for
+        // unhashable queries where CPython raises.
+        Value::Dict(_) => crate::interp::contains(v, c),
         Value::Bytes(b) => Ok((**b).contains(&(as_int_i64(v)? as u8))),
         other => {
             let items = snapshot(other)?;
