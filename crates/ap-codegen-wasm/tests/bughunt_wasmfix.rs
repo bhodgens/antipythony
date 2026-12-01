@@ -340,6 +340,146 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "body 0\nbody 2\nouter\nafter\n",
         0,
     ),
+    // ---- issue #72 part 1: nested `for` loops each take their OWN iterator
+    // slot (TEMP_LOCAL_IT is depth 0 only; deeper levels get NEST_ITER_BASE +
+    // (d-1), declared per frame from the body's static `for` nesting). Before
+    // the fix the inner loop's iter_of overwrote the outer cursor, so the
+    // outer next() pulled across the wrong iterator (silent truncation) and
+    // nested-for + break HUNG. CPython 3.14.7 rows, verified on
+    // /opt/homebrew/bin/python3.14.
+    (
+        "i72_nested_for",
+        "for i in range(2):\n    for j in range(2):\n        print('b', i, j)\n",
+        "b 0 0\nb 0 1\nb 1 0\nb 1 1\n",
+        0,
+    ),
+    // the hang shape: break out of the inner loop must exit normally, and the
+    // OUTER loop must keep producing rows.
+    (
+        "i72_nested_for_break",
+        "for i in range(3):\n    for j in range(3):\n        print('b', i, j)\n        if j == 1:\n            break\n    print('o', i)\nprint('end')\n",
+        "b 0 0\nb 0 1\no 0\nb 1 0\nb 1 1\no 1\nb 2 0\nb 2 1\no 2\nend\n",
+        0,
+    ),
+    // continue in the inner loop: the outer loop still advances.
+    (
+        "i72_nested_for_continue",
+        "for i in range(3):\n    for j in range(3):\n        if j == 1:\n            continue\n        print('b', i, j)\n    print('o', i)\nprint('end')\n",
+        "b 0 0\nb 0 2\no 0\nb 1 0\nb 1 2\no 1\nb 2 0\nb 2 2\no 2\nend\n",
+        0,
+    ),
+    // three levels: d = 0,1,2 must all hold distinct iterators.
+    (
+        "i72_nested_for_3deep",
+        "for i in range(2):\n    for j in range(2):\n        for k in range(2):\n            print('c', i, j, k)\n",
+        "c 0 0 0\nc 0 0 1\nc 0 1 0\nc 0 1 1\nc 1 0 0\nc 1 0 1\nc 1 1 0\nc 1 1 1\n",
+        0,
+    ),
+    // inner `for ... else`: the else runs on inner exhaustion, per outer row.
+    (
+        "i72_nested_for_else",
+        "for i in range(3):\n    for j in range(2):\n        print('b', i, j)\n    else:\n        print('inner-else', i)\nelse:\n    print('outer-else')\n",
+        "b 0 0\nb 0 1\ninner-else 0\nb 1 0\nb 1 1\ninner-else 1\nb 2 0\nb 2 1\ninner-else 2\nouter-else\n",
+        0,
+    ),
+    // a return out of the inner loop (function frame, not the module frame).
+    (
+        "i72_nested_for_return",
+        "def f(n):\n    for i in range(3):\n        for j in range(3):\n            if i * 3 + j == n:\n                return i * 10 + j\n    return -1\nprint(f(0))\nprint(f(4))\nprint(f(8))\nprint(f(99))\n",
+        "0\n11\n22\n-1\n",
+        0,
+    ),
+    // nested loop inside a class body (emitted INLINE in the enclosing frame).
+    (
+        "i72_nested_for_class_body",
+        "class C:\n    for i in range(2):\n        for j in range(2):\n            print('c', i, j)\nprint('after')\n",
+        "c 0 0\nc 0 1\nc 1 0\nc 1 1\nafter\n",
+        0,
+    ),
+    // nested loop inside a try/finally (both grids live at once).
+    (
+        "i72_nested_for_finally",
+        "for i in range(2):\n    for j in range(2):\n        try:\n            print('b', i, j)\n        finally:\n            print('f', i, j)\n",
+        "b 0 0\nf 0 0\nb 0 1\nf 0 1\nb 1 0\nf 1 0\nb 1 1\nf 1 1\n",
+        0,
+    ),
+    // ---- issue #72 part 2: a finalbody that RAISES runs exactly once. The
+    // inline copy at a return/break/continue jump sits INSIDE the region's own
+    // try_table; before the fix the copy's raise was caught there and the
+    // finalbody re-ran on the unwind path (twice the side effects). Now the
+    // copy arms a per-region "finalbody entered" flag and the unwind path
+    // rethrows instead of re-running. CPython 3.14.7 rows.
+    // The issue's own repro, made observable (print before the raise): ONE
+    // `fin`, then a single propagated ValueError.
+    (
+        "i72_fin_raise_on_return",
+        "def f():\n    for i in range(3):\n        try:\n            return i\n        finally:\n            print('fin')\n            raise ValueError('x')\ntry:\n    f()\nexcept ValueError as e:\n    print('caught', e)\n",
+        "fin\ncaught x\n",
+        0,
+    ),
+    // same on break: the ValueError replaces the break and propagates once
+    // (the finalbody's own print is the SINGLE-EXECUTION evidence).
+    (
+        "i72_fin_raise_on_break",
+        "for i in range(3):\n    try:\n        break\n    finally:\n        print('fin', i)\n        raise ValueError('x')\nprint('after')\n",
+        "fin 0\n",
+        1,
+    ),
+    // same on continue.
+    (
+        "i72_fin_raise_on_continue",
+        "for i in range(2):\n    try:\n        continue\n    finally:\n        print('fin', i)\n        raise ValueError('x')\nprint('after')\n",
+        "fin 0\n",
+        1,
+    ),
+    // three nested regions: the raising innermost runs once, then b and a run
+    // once each on the way out.
+    (
+        "i72_fin_raise_3deep",
+        "def f():\n    try:\n        try:\n            try:\n                return 1\n            finally:\n                print('c')\n                raise ValueError('x')\n        finally:\n            print('b')\n    finally:\n        print('a')\ntry:\n    f()\nexcept ValueError as e:\n    print('caught', e)\n",
+        "c\nb\na\ncaught x\n",
+        0,
+    ),
+    // inner finally raising on continue: inner once, outer once, per row.
+    (
+        "i72_fin_raise_in_loop",
+        "for i in range(3):\n    try:\n        try:\n            continue\n        finally:\n            print('inner', i)\n            if i == 1:\n                raise ValueError('x')\n    finally:\n        print('outer', i)\n",
+        "inner 0\nouter 0\ninner 1\nouter 1\n",
+        1,
+    ),
+    // a raising finalbody beats a `return` and a handled-exception path still
+    // runs the finally once.
+    (
+        "i72_fin_raise_after_handler",
+        "def f():\n    try:\n        raise KeyError('k')\n    except KeyError:\n        print('handled')\n        return 5\n    finally:\n        print('fin')\n        raise ValueError('x')\ntry:\n    f()\nexcept ValueError as e:\n    print('caught', e)\n",
+        "handled\nfin\ncaught x\n",
+        0,
+    ),
+    // a finalbody that RETURNS still overrides, once.
+    (
+        "i72_fin_return_override",
+        "def f():\n    try:\n        return 1\n    finally:\n        print('fin')\n        return 2\nprint(f())\n",
+        "fin\n2\n",
+        0,
+    ),
+    // a try/finally INSIDE a finalbody: the outer finally's inline copy runs at
+    // the outer region's own depth, so the inner region needs a slot deeper
+    // than the outer flag (the aliasing shape the two-pass grid sizing covers).
+    (
+        "i72_fin_try_in_finalbody",
+        "def f():\n    try:\n        return 1\n    finally:\n        try:\n            return 2\n        finally:\n            print('inner-fin')\nprint(f())\n",
+        "inner-fin\n2\n",
+        0,
+    ),
+    // the raising finalbody's exception is CAUGHT inside the loop: the region
+    // is re-entered next iteration and its flag reset, so both rows run their
+    // finally once and the loop still finishes normally.
+    (
+        "i72_fin_raise_caught_in_loop",
+        "def f():\n    for i in range(2):\n        try:\n            try:\n                return i\n            finally:\n                print('f', i)\n                raise ValueError('x')\n        except ValueError:\n            print('caught', i)\n    return -1\nprint(f())\n",
+        "f 0\ncaught 0\nf 1\ncaught 1\n-1\n",
+        0,
+    ),
     // ---- leaf i61 (issue #61): the `float` builtin on the wasm slice ----
     // The headline defect: `float('inf')` aborted with a host error inside
     // the first user function (the `float` name was never a supported
