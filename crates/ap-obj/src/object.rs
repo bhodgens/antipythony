@@ -238,6 +238,8 @@ impl PyObject {
             defaults: Mutex::new(Vec::new()),
             class_ref: RwLock::new(None),
             type_ref: RwLock::new(None),
+            kind_override: std::sync::atomic::AtomicU8::new(0),
+            native_state: Mutex::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
         });

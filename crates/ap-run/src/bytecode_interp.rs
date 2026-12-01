@@ -1078,7 +1078,35 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
         Value::Set(_) | Value::Frozen(_) => format!("pyset.{name}"),
         _ => name.to_string(),
     };
-    let m = ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone());
+    let m = if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Nursery) {
+        // hp-nursery round 2 (APX_NURSERY=1): the List/Dict/Set families
+        // mint with the BARE name (a static table key — see
+        // interp::static_method_name); route those through the proxy
+        // mint, which skips the two empty payload dicts + heap name the
+        // full mint allocates. The str/bytes/int/float/tuple families
+        // mint DOTTED marker names (runtime format!) — those keep the
+        // byte-exact full mint. Identity pin preserved either way: a
+        // FRESH object per read, never memoized.
+        match obj {
+            Value::List(_) | Value::Dict(_) | Value::Set(_) | Value::Frozen(_) => {
+                match crate::interp::static_method_name(name) {
+                    Some(sn) => ap_obj::PyObject::with_self_proxy(
+                        ap_obj::ObjKind::BoundMethod,
+                        sn,
+                        obj.clone(),
+                    ),
+                    None => ap_obj::PyObject::with_self(
+                        ap_obj::ObjKind::BoundMethod,
+                        mint_name,
+                        obj.clone(),
+                    ),
+                }
+            }
+            _ => ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone()),
+        }
+    } else {
+        ap_obj::PyObject::with_self(ap_obj::ObjKind::BoundMethod, mint_name, obj.clone())
+    };
     // gh #389: the dotted families MUST carry the dispatch marker in func —
     // the tree tier's native_attr mint (builtins_modules.rs pystr/pybytes/
     // pyint/pyfloat/pytuple arm) wires func = Some(marker(name)) and the
@@ -1092,6 +1120,9 @@ fn fast_bound_mint(obj: &Value, name: &str) -> Option<Value> {
     // setup=..., init=...)). Hoisted first-class reads diverged too: the
     // v0 positional route rendered f("a","b") on the WRONG receiver ("a"
     // not "a-b"). Same marker the walk mint stores — one dispatch shape.
+    // (Applies to the proxy mint too: the proxy resolves the marker at
+    // call time from the same static table, so the two dispatch shapes stay
+    // identical under APX_NURSERY.)
     if dotted {
         *m.func.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(crate::builtins_modules::marker_pub(&m.name));
