@@ -102,14 +102,28 @@ fn replace_bytes(cp: u32, errors: &str, codec: &str, orig: &[u8]) -> Result<Vec<
                 Ok(t)
             } else {
                 // ascii/latin-1: surrogatepass does not rescue surrogates.
-                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed", orig))
+                Err(strict_msg(
+                    codec,
+                    &[cp],
+                    0,
+                    1,
+                    "surrogates not allowed",
+                    orig,
+                ))
             }
         }
         "surrogateescape" => {
             if (0xDC80..=0xDCFF).contains(&cp) {
                 Ok(vec![(cp - 0xDC00) as u8])
             } else {
-                Err(strict_msg(codec, &[cp], 0, 1, "surrogates not allowed", orig))
+                Err(strict_msg(
+                    codec,
+                    &[cp],
+                    0,
+                    1,
+                    "surrogates not allowed",
+                    orig,
+                ))
             }
         }
         _ => Err(unknown_handler(errors)),
@@ -297,7 +311,14 @@ pub fn encode_utfn(
         // "character ... position 0" for utf-8 but utf-16 pairs raise at
         // the first; keep single-cp reporting here).
         if errors == "strict" {
-            return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed", s));
+            return Err(strict_msg(
+                codec,
+                &cps,
+                i,
+                i + 1,
+                "surrogates not allowed",
+                s,
+            ));
         }
         if !handler_known(errors) {
             return Err(unknown_handler(errors));
@@ -307,7 +328,14 @@ pub fn encode_utfn(
             "ignore" => {}
             "surrogateescape" => {
                 // utf-16/32 surrogateescape does NOT rescue (probed).
-                return Err(strict_msg(codec, &cps, i, i + 1, "surrogates not allowed", s));
+                return Err(strict_msg(
+                    codec,
+                    &cps,
+                    i,
+                    i + 1,
+                    "surrogates not allowed",
+                    s,
+                ));
             }
             _ => {
                 // replace/backslashreplace/xmlcharrefreplace/namereplace:
@@ -601,7 +629,9 @@ pub fn decode_utf16_off(
             match errors {
                 "ignore" => {}
                 "replace" => wtf8::push_cp(&mut out, 0xFFFD),
-                "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes()),
+                "backslashreplace" => {
+                    out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes())
+                }
                 "surrogateescape" => {
                     wtf8::push_cp(&mut out, 0xDC00 + b[i] as u32);
                     wtf8::push_cp(&mut out, 0xDC00 + b[i + 1] as u32);
@@ -639,7 +669,9 @@ pub fn decode_utf16_off(
             match errors {
                 "ignore" => {}
                 "replace" => wtf8::push_cp(&mut out, 0xFFFD),
-                "backslashreplace" => out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes()),
+                "backslashreplace" => {
+                    out.extend_from_slice(format!("\\x{:02x}\\x{:02x}", b[i], b[i + 1]).as_bytes())
+                }
                 "surrogateescape" => {
                     wtf8::push_cp(&mut out, 0xDC00 + b[i] as u32);
                     wtf8::push_cp(&mut out, 0xDC00 + b[i + 1] as u32);
@@ -761,7 +793,10 @@ pub fn enc_tuple(bytes: Vec<u8>, n: usize) -> Value {
 
 /// _codecs marker tuple shape: (str, consumed_bytes).
 pub fn dec_tuple(text: Wtf8Bytes, n: usize) -> Value {
-    tuple(vec![Value::Str(ap_obj::value::PyString::from_wtf8(text.into_boxed())), i(n as i64)])
+    tuple(vec![
+        Value::Str(ap_obj::value::PyString::from_wtf8(text.into_boxed())),
+        i(n as i64),
+    ])
 }
 
 #[cfg(test)]
@@ -773,12 +808,31 @@ mod tests {
         Wtf8Bytes::from(s.as_bytes().to_vec())
     }
 
+    /// gh #76: UnicodeEncodeError/UnicodeDecodeError args are CPython's
+    /// structured 5-tuple (encoding, object, start, end, reason) since
+    /// 005d9990 — the plain message is NOT args.first(). Read the
+    /// structured fields (exact message carried at raise time, or
+    /// reconstructed from the tuple), falling back to args.first() for
+    /// the ordinary one-arg LookupError shape.
     fn fmsg(f: Flow) -> String {
         match f {
-            Flow::Raise(e) => match e.args.first() {
-                Some(Value::Str(s)) => s.as_str().to_string(),
-                _ => String::new(),
-            },
+            Flow::Raise(e) => {
+                if matches!(
+                    e.class.as_str(),
+                    "UnicodeEncodeError" | "UnicodeDecodeError"
+                ) {
+                    if let Some(u) = &e.unicode_error {
+                        return u.message.clone();
+                    }
+                    if let Some(s) = crate::exc_hier::unicode_error_str(&e.class, &e.args) {
+                        return s;
+                    }
+                }
+                match e.args.first() {
+                    Some(Value::Str(s)) => s.as_str().to_string(),
+                    _ => String::new(),
+                }
+            }
             _ => String::new(),
         }
     }
