@@ -822,3 +822,96 @@ print(repr(textwrap.fill('plain ascii text', width=8)))
 "#,
     );
 }
+
+/// Issue #70 (remainder of #60): the native multibyte CJK raise sites must
+/// carry the REAL offending input in `.object` — CPython reports the whole
+/// bytes object (decode) or str (encode), never `b''`. `.args` is CPython's
+/// five-field tuple and `.start`/`.end`/`.reason` must match it, including
+/// big5's "incomplete multibyte sequence" for a truncated lead byte (ours
+/// used to say "illegal") and gb18030's multi-byte incomplete span.
+///
+/// The source pins the expected tuples itself, so the literals are asserted
+/// (not just diffed against the live reference).
+#[test]
+fn i70_cjk_codec_error_object_bytes() {
+    common::interpreter_gate();
+    check(
+        "i70-cjk-error-object",
+        r#"
+def dec(tag, b, codec, want):
+    try:
+        b.decode(codec)
+        print(tag, 'NO-ERROR')
+        return
+    except UnicodeDecodeError as exc:
+        e = exc
+    got = (e.encoding, e.object, e.start, e.end, e.reason)
+    print(tag, 'args-match' if e.args == got else ('ARGS-DIVERGE', e.args))
+    print('  tuple:', ascii(got))
+    print('  object:', ascii(e.object))
+    print('  str:', ascii(str(e)))
+    print('  repr:', ascii(repr(e)))
+    print('  cpython-exact:', got == want)
+
+
+def enc(tag, s, codec, want):
+    try:
+        s.encode(codec)
+        print(tag, 'NO-ERROR')
+        return
+    except UnicodeEncodeError as exc:
+        e = exc
+    got = (e.encoding, e.object, e.start, e.end, e.reason)
+    print(tag, 'args-match' if e.args == got else ('ARGS-DIVERGE', e.args))
+    print('  tuple:', ascii(got))
+    print('  object:', ascii(e.object))
+    print('  str:', ascii(str(e)))
+    print('  cpython-exact:', got == want)
+
+
+# --- decode: truncated / illegal CJK leads and trails -----------------------
+dec('gbk-trunc-lead', b'\x81', 'gbk',
+    ('gbk', b'\x81', 0, 1, 'incomplete multibyte sequence'))
+dec('gbk-illegal-trail', b'\x81\x20', 'gbk',
+    ('gbk', b'\x81\x20', 0, 1, 'illegal multibyte sequence'))
+dec('big5-trunc-lead', b'\xff', 'big5',
+    ('big5', b'\xff', 0, 1, 'incomplete multibyte sequence'))
+dec('big5-illegal-pair', b'\xa4\x20', 'big5',
+    ('big5', b'\xa4\x20', 0, 1, 'illegal multibyte sequence'))
+dec('sjis-trunc', b'\x81', 'shift_jis',
+    ('shift_jis', b'\x81', 0, 1, 'incomplete multibyte sequence'))
+dec('eucjp-trunc', b'\xa4', 'euc_jp',
+    ('euc_jp', b'\xa4', 0, 1, 'incomplete multibyte sequence'))
+dec('euckr-illegal', b'\xa1\x20', 'euc_kr',
+    ('euc_kr', b'\xa1\x20', 0, 1, 'illegal multibyte sequence'))
+dec('gb18030-trunc4', b'\x81\x30\x81', 'gb18030',
+    ('gb18030', b'\x81\x30\x81', 0, 3, 'incomplete multibyte sequence'))
+dec('gbk-mid-trunc', b'a\x81', 'gbk',
+    ('gbk', b'a\x81', 1, 2, 'incomplete multibyte sequence'))
+dec('sjis-nonlead', b'\x80', 'shift_jis',
+    ('shift_jis', b'\x80', 0, 1, 'illegal multibyte sequence'))
+dec('utf8-control', b'abc\xff', 'utf-8',
+    ('utf-8', b'abc\xff', 3, 4, 'invalid start byte'))
+dec('hz-lone-tilde', b'~', 'hz',
+    ('hz', b'~', 0, 1, 'incomplete multibyte sequence'))
+dec('hz-high-byte', b'a\x80b', 'hz',
+    ('hz', b'a\x80b', 1, 2, 'illegal multibyte sequence'))
+dec('iso2022jp-trunc-esc', b'\x1b(', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b(', 0, 2, 'incomplete multibyte sequence'))
+dec('iso2022jp-bad-esc', b'\x1b(A', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b(A', 0, 3, 'illegal multibyte sequence'))
+
+# --- encode: `.object` is the whole STRING, span is char-indexed ------------
+enc('gbk-enc-unmapped', '\u0628', 'gbk',
+    ('gbk', '\u0628', 0, 1, 'illegal multibyte sequence'))
+enc('gbk-enc-mid', 'a\u0628b', 'gbk',
+    ('gbk', 'a\u0628b', 1, 2, 'illegal multibyte sequence'))
+enc('gbk-enc-surrogate', '\ud800', 'gbk',
+    ('gbk', '\ud800', 0, 1, 'illegal multibyte sequence'))
+enc('iso2022jp-enc-unmapped', '\u00e9', 'iso2022_jp',
+    ('iso2022_jp', '\u00e9', 0, 1, 'illegal multibyte sequence'))
+enc('hz-enc-unmapped', '\u0628', 'hz',
+    ('hz', '\u0628', 0, 1, 'illegal multibyte sequence'))
+"#,
+    );
+}
