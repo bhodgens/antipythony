@@ -10308,23 +10308,11 @@ fn call_type_ctor(
                 .and_then(|v| v.as_int())
                 .and_then(|n| n.to_i64())
             {
-                let mapped = match eno {
-                    1 | 13 | 107 => "PermissionError",
-                    2 => "FileNotFoundError",
-                    3 => "ProcessLookupError",
-                    4 => "InterruptedError",
-                    10 => "ChildProcessError",
-                    17 => "FileExistsError",
-                    20 => "NotADirectoryError",
-                    21 => "IsADirectoryError",
-                    32 | 58 => "BrokenPipeError",
-                    35 | 36 | 37 => "BlockingIOError",
-                    53 => "ConnectionAbortedError",
-                    54 => "ConnectionResetError",
-                    60 => "TimeoutError",
-                    61 => "ConnectionRefusedError",
-                    _ => "",
-                };
+                // gh #41: ONE shared darwin errno table (see
+                // exc_hier::os_error_subclass_for_errno), used here and by
+                // io_flow / instantiate so the three sites can never drift
+                // (`""` == plain OSError, no mapping).
+                let mapped = crate::exc_hier::os_error_subclass_for_errno(eno).unwrap_or("");
                 if !mapped.is_empty() {
                     let o2 = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, mapped);
                     *o2.args.lock().unwrap_or_else(|p| p.into_inner()) = args.to_vec();
