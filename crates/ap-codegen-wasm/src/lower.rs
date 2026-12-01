@@ -1930,6 +1930,20 @@ pub fn lower_module_ex(
 
     // ---- _start: rt_init, module-def function objects, module body ----
     {
+        // Issue #72: the module frame's nesting grid. Every module item is
+        // emitted with a FRESH EmitCtx (below), so the per-item depth counters
+        // start at 0 — the frame just has to declare the deepest grid any
+        // single item needs. (A class body is emitted inline, so it counts.)
+        let (mut mod_for_depth, mut mod_fin_depth) = (0u32, 0u32);
+        for item in &module.items {
+            let nest = match item {
+                Item::Stmt(s) => frame_nest_max(std::slice::from_ref(s)),
+                Item::ClassDef(cd) => frame_nest_max(&cd.body),
+                Item::FnDef(_) => continue, // own frame (emit_user_fn)
+            };
+            mod_for_depth = mod_for_depth.max(nest.0);
+            mod_fin_depth = mod_fin_depth.max(nest.1);
+        }
         // (eh_wrap hoisted to lower_module_ex scope)
         let mut locals: Vec<(u32, ValType)> = Vec::new();
         // filler to index 40, then the shared temp block (mirrors 03.02b)
@@ -1989,6 +2003,8 @@ pub fn lower_module_ex(
         )); // 57: range snapshot
         locals.push((1, ValType::I32)); // 58: spare i32 (padding to 59)
         locals.push((1, ValType::I32)); // 59: range loop i
+        // Issue #72: nesting grid (extra iterator slots + finalbody flags).
+        locals.extend(frame_extra_locals(mod_for_depth, mod_fin_depth));
         funcs.function(FT_VOID); // _start entry
         let mut f = Function::new(locals);
         f.instruction(&Instruction::Call(fx::FN_RT_INIT));
@@ -2015,6 +2031,11 @@ pub fn lower_module_ex(
             let mut ctx = EmitCtx {
                 comp_emit_cursor: 0,
                 fin_bodies: Vec::new(),
+                for_depth: 0,
+                fin_depth: 0,
+                fin_flag_base: frame_fin_flag_base(mod_for_depth),
+                max_for_depth: mod_for_depth,
+                max_fin_depth: mod_fin_depth,
                 scan: &scan,
                 res_maps: &res_maps,
                 tab: &tab,
@@ -2124,6 +2145,11 @@ pub fn lower_module_ex(
             let mut ctx = EmitCtx {
                 comp_emit_cursor: comp_cursor,
                 fin_bodies: Vec::new(),
+                for_depth: 0,
+                fin_depth: 0,
+                fin_flag_base: frame_fin_flag_base(mod_for_depth),
+                max_for_depth: mod_for_depth,
+                max_fin_depth: mod_fin_depth,
                 scan: &scan,
                 res_maps: &res_maps,
                 tab: &tab,
@@ -2738,7 +2764,30 @@ struct EmitCtx<'a> {
     /// pending body (the function is leaving), while a loop jump runs only
     /// the bodies whose region label sits DEEPER than its jump target — the
     /// ones the Br actually leaves.
-    fin_bodies: Vec<(u32, Vec<ap_ir::item::Stmt>)>,
+    ///
+    /// Issue #72 part 2: the second field is that region's "finalbody already
+    /// entered" flag local. The inline copy here is emitted INSIDE the
+    /// region's own try_table, so a finalbody that RAISES would be caught by
+    /// that same catch and re-run on the unwind path (the double-run defect).
+    /// The copy sets its flag first; the unwind path rethrows instead of
+    /// re-running when the flag is set.
+    fin_bodies: Vec<(u32, u32, Vec<ap_ir::item::Stmt>)>,
+    /// Issue #72 part 1: `for` loops currently open in THIS frame. Depth 0
+    /// uses TEMP_LOCAL_IT; depth d >= 1 uses NEST_ITER_BASE + (d - 1), so a
+    /// nested loop never overwrites an enclosing loop's iterator.
+    for_depth: u32,
+    /// Issue #72 part 2: try/finally regions currently open in this frame,
+    /// i.e. the index of the next finalbody flag. Every lexically enclosing
+    /// region holds a DISTINCT index < fin_depth, including across inline
+    /// copies (a copy is emitted at its region's own depth, so a try/finally
+    /// inside a copied body takes fin_depth — never a still-live slot).
+    fin_depth: u32,
+    /// First local of this frame's flag run (= NEST_ITER_BASE + the frame's
+    /// extra iterator slots); per frame because the iter count varies.
+    fin_flag_base: u32,
+    /// Declared extra-local bounds for this frame (asserted at take time).
+    max_for_depth: u32,
+    max_fin_depth: u32,
 }
 
 /// Shared temp locals (valid in `_start` AND user-function frames; user
@@ -2757,7 +2806,110 @@ const TEMP_LOCAL_FN: u32 = 49; // $function stash (reserved)
 const TEMP_LOCAL_OBJARR2: u32 = 50; // second mut $obj_arr stash (param_names)
 /// leaf 03.04c: iterator stash (the $generator iterator object across the
 /// For/generator resume paths). _start and every user frame reserve 52.
+///
+/// Issue #72 part 1: this is the OUTERMOST `for` loop's iterator slot only.
+/// A nested `for` must not reuse it — the inner loop's `iter_of` would
+/// overwrite the outer cursor, the outer `next()` would pull across the wrong
+/// array (usually a silent truncation, and a HANG for nested-for + break).
+/// Depth d >= 1 therefore takes `NEST_ITER_BASE + (d - 1)`, declared per
+/// frame by `frame_extra_locals` from the body's static `for` nesting depth.
 const TEMP_LOCAL_IT: u32 = 52;
+/// Issue #72 part 1: first of the extra iterator slots (depth >= 1).
+const NEST_ITER_BASE: u32 = 60;
+/// Issue #72 part 2: first finalbody-entered flag (i32) of a frame sits right
+/// after that frame's extra iterator slots; see `EmitCtx::fin_flag_base`.
+fn frame_fin_flag_base(max_for_depth: u32) -> u32 {
+    NEST_ITER_BASE + max_for_depth.saturating_sub(1)
+}
+
+/// Issue #72: the extra locals a frame must declare past the shared temp
+/// window (40..59). Iterators first (one oref per `for` level deeper than
+/// the outermost), then one i32 "finalbody already entered" flag per
+/// try/finally nesting level. Both counts come from `stmt_nest_max`, which
+/// walks exactly the statement lists the frame emits INLINE.
+fn frame_extra_locals(max_for_depth: u32, max_fin_depth: u32) -> Vec<(u32, ValType)> {
+    let mut v = Vec::new();
+    let iter_extra = max_for_depth.saturating_sub(1);
+    if iter_extra > 0 {
+        v.push((iter_extra, pyobj_ref()));
+    }
+    if max_fin_depth > 0 {
+        v.push((max_fin_depth, ValType::I32));
+    }
+    v
+}
+
+/// Issue #72: deepest `for` nesting and deepest try/finally nesting in a
+/// statement list emitted into ONE frame (`f`/`t` = the depths already
+/// entered by the enclosing constructs). A `for`'s iterator slot is taken at
+/// the depth of the ENCLOSING `for` loops; a try/finally's flag at the depth
+/// of the enclosing try/finally REGIONS. Nested `def`s get their own frame
+/// (`emit_user_fn` computes their own maxima); a class body is emitted inline,
+/// so it is walked here. Over-counting costs one dropped local; under-counting
+/// would alias two live slots, so every statement list carrying statements is
+/// walked.
+fn stmt_nest_max(stmts: &[Stmt], f: u32, t: u32, cap: u32, out: &mut (u32, u32)) {
+    out.0 = out.0.max(f);
+    out.1 = out.1.max(t);
+    for s in stmts {
+        match s {
+            Stmt::For(_, _, body, els) => {
+                stmt_nest_max(body, f + 1, t, cap, out);
+                stmt_nest_max(els, f + 1, t, cap, out);
+            }
+            Stmt::While(_, body, els) => {
+                stmt_nest_max(body, f, t, cap, out);
+                stmt_nest_max(els, f, t, cap, out);
+            }
+            Stmt::If(_, then, els) => {
+                stmt_nest_max(then, f, t, cap, out);
+                stmt_nest_max(els, f, t, cap, out);
+            }
+            Stmt::With(_, body) => stmt_nest_max(body, f, t, cap, out),
+            Stmt::Try(ts) => {
+                // body/handlers/else all run INSIDE the region (one more
+                // level when this try owns a finalbody). The finalbody's
+                // exception-path and normal-path copies run at the ENCLOSING
+                // depth, but its INLINE copy (a return/break/continue leaving
+                // the region) runs at the region's own depth — and a
+                // try/finally inside THAT copy takes that deeper slot. The
+                // worst inline-copy depth in a frame is the frame's static max
+                // nesting `cap`, so sizing the finalbody walk at
+                // `inner.max(cap)` covers every copy (a spare flag at worst).
+                let inner = if ts.finalbody.is_empty() { t } else { t + 1 };
+                stmt_nest_max(&ts.body, f, inner, cap, out);
+                for h in &ts.handlers {
+                    stmt_nest_max(&h.body, f, inner, cap, out);
+                }
+                stmt_nest_max(&ts.orelse, f, inner, cap, out);
+                stmt_nest_max(&ts.finalbody, f, inner.max(cap), cap, out);
+            }
+            Stmt::Match(_, cases) => {
+                for c in cases {
+                    stmt_nest_max(&c.body, f, t, cap, out);
+                }
+            }
+            Stmt::LocalClass(cd) => stmt_nest_max(&cd.body, f, t, cap, out),
+            // LocalDef bodies are separate frames (their own local grid).
+            _ => {}
+        }
+    }
+}
+
+/// Issue #72: the nesting grid a frame must declare. Two passes: the first
+/// measures the frame's static try/finally nesting (the worst depth an
+/// inline finalbody copy can be emitted at — the copy runs at the depth of
+/// the region leaving it, never deeper), the second sizes the grid with that
+/// cap in force so a try/finally INSIDE a copied finalbody gets its own slot
+/// instead of aliasing a still-live one.
+fn frame_nest_max(stmts: &[Stmt]) -> (u32, u32) {
+    let mut probe = (0u32, 0u32);
+    stmt_nest_max(stmts, 0, 0, 0, &mut probe);
+    let cap = probe.1;
+    let mut out = (0u32, 0u32);
+    stmt_nest_max(stmts, 0, 0, cap, &mut out);
+    out
+}
 
 // ===========================================================================
 // Generator lowering (leaf 03.04d): step-fn CFG flattener + call-site builds
@@ -5197,6 +5349,10 @@ fn emit_user_fn(
         order.push((1, ValType::I32)); // 58
         order.push((1, ValType::I32)); // 59
     }
+    // Issue #72: the nesting grid (extra iterator slots, then the
+    // finalbody-entered flags) — see `frame_extra_locals`.
+    let (max_for_depth, max_fin_depth) = frame_nest_max(&uf.body);
+    order.extend(frame_extra_locals(max_for_depth, max_fin_depth));
 
     let mut f = Function::new(order);
     // prologue: allocate OWN cells fresh per call (recursion reentrancy)
@@ -5337,6 +5493,11 @@ fn emit_user_fn(
     let mut ctx = EmitCtx {
         comp_emit_cursor: 0,
         fin_bodies: Vec::new(),
+        for_depth: 0,
+        fin_depth: 0,
+        fin_flag_base: frame_fin_flag_base(max_for_depth),
+        max_for_depth,
+        max_fin_depth,
         scan,
         res_maps: &[],
         tab,
@@ -5733,8 +5894,13 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             // first (innermost first; mirrors c633a0b bytecode mode). The
             // fin stack is DISABLED while emitting them (a return inside a
             // finally overrides the pending ones — CPython semantics).
+            // Issue #72 part 2: each copy arms its region's "finalbody
+            // entered" flag FIRST, so a finalbody that raises here is not
+            // run a second time by that region's catch.
             let saved_fin = std::mem::take(&mut ctx.fin_bodies);
-            for (_, fin) in saved_fin.iter().rev() {
+            for (_, flag, fin) in saved_fin.iter().rev() {
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::LocalSet(*flag));
                 for s in fin {
                     emit_stmt(f, s, ctx);
                 }
@@ -5747,7 +5913,9 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
         }
         Stmt::Return(None) => {
             let saved_fin = std::mem::take(&mut ctx.fin_bodies);
-            for (_, fin) in saved_fin.iter().rev() {
+            for (_, flag, fin) in saved_fin.iter().rev() {
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::LocalSet(*flag));
                 for s in fin {
                     emit_stmt(f, s, ctx);
                 }
@@ -5876,6 +6044,20 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             let ap_ir::item::Target::Name(tname) = target else {
                 unreachable!("scan vetted For targets");
             };
+            // Issue #72 part 1: the iterator slot is PER NESTING LEVEL. The
+            // outermost loop keeps the historical TEMP_LOCAL_IT; every deeper
+            // one takes its own declared slot, so an inner `iter_of` can no
+            // longer overwrite an enclosing loop's cursor.
+            assert!(
+                ctx.for_depth < ctx.max_for_depth.max(1),
+                "issue #72: for-nesting grid too small (codegen bug)"
+            );
+            let it_slot = if ctx.for_depth == 0 {
+                TEMP_LOCAL_IT
+            } else {
+                NEST_ITER_BASE + (ctx.for_depth - 1)
+            };
+            ctx.for_depth += 1;
             f.instruction(&Instruction::Block(BlockType::Empty)); // $exit
             ctx.depth += 1;
             let exit_depth = ctx.depth;
@@ -5885,7 +6067,7 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             // it = iter_of(e)
             emit_expr(f, iter, ctx);
             f.instruction(&Instruction::Call(fx::FN_ITER_OF));
-            f.instruction(&Instruction::LocalSet(TEMP_LOCAL_IT));
+            f.instruction(&Instruction::LocalSet(it_slot));
             f.instruction(&Instruction::Loop(BlockType::Empty)); // $head
             ctx.depth += 1;
             let head_depth = ctx.depth;
@@ -5907,7 +6089,7 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
                     std::borrow::Cow::Owned(catches.to_vec()),
                 ));
                 ctx.depth += 1;
-                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_IT));
+                f.instruction(&Instruction::LocalGet(it_slot));
                 f.instruction(&Instruction::Call(fx::FN_ITER_NEXT));
                 emit_name_store(f, tname.as_str(), ctx);
                 ctx.depth -= 1;
@@ -5970,6 +6152,7 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             }
             ctx.depth -= 1;
             f.instruction(&Instruction::End); // $exit
+            ctx.for_depth -= 1; // issue #72: release this loop's iterator slot
         }
         // `global`/`nonlocal` are compile-time declarations: the name
         // resolution (scan/resolution_map) already routes reads/writes to
@@ -6583,6 +6766,18 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
         },
     )))); // $fin-catch
     ctx.depth += 1;
+    // Issue #72 part 2: this region's "finalbody already entered" flag.
+    // Reset below (inside the region, on every dynamic entry — a loop that
+    // re-enters the region must not inherit the previous iteration's set
+    // flag) and set by every inline copy of this finalbody. The flag slot is
+    // per OPEN-REGION depth: all lexically enclosing regions hold distinct
+    // slots, and an inline copy runs at its region's own depth, so a
+    // try/finally emitted inside a copy can never alias a still-live flag.
+    assert!(
+        ctx.fin_depth < ctx.max_fin_depth,
+        "issue #72: try/finally flag grid too small (codegen bug)"
+    );
+    let flag = ctx.fin_flag_base + ctx.fin_depth;
     {
         // Catch::One on TAG_PYEXC (NOT Catch::All: a catch_all label must
         // have NO result types, and this block carries the exc-ref payload;
@@ -6599,11 +6794,14 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
             std::borrow::Cow::Owned(catches.to_vec()),
         ));
         ctx.depth += 1;
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(flag));
         // finalbody open for Return/Break/Continue inlining (innermost LAST
         // on the stack; a non-local exit emits rev() = innermost first). The
         // recorded depth is this try_table's label, so a loop jump runs only
         // the regions it actually leaves (issue #44).
-        ctx.fin_bodies.push((ctx.depth, ts.finalbody.clone()));
+        ctx.fin_bodies.push((ctx.depth, flag, ts.finalbody.clone()));
+        ctx.fin_depth += 1;
         if ts.handlers.is_empty() {
             for s in &ts.body {
                 emit_stmt(f, s, ctx);
@@ -6611,6 +6809,7 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
         } else {
             emit_try_handlers(f, ts, ctx, false);
         }
+        ctx.fin_depth -= 1;
         ctx.fin_bodies.pop();
         ctx.depth -= 1;
         f.instruction(&Instruction::End); // try_table
@@ -6627,6 +6826,20 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
     // $fin-catch already closed above, mirroring emit_try_handlers where
     // the success Br(1) targets $out)
     f.instruction(&Instruction::Br(1));
+    f.instruction(&Instruction::End);
+    // Issue #72 part 2: if this region's finalbody ALREADY ran at an inline
+    // copy (a `return`/`break`/`continue` leaving the region) and that copy
+    // raised, the payload here IS the exception it raised: the finally has
+    // run its once, so rethrow instead of re-running it. CPython runs the
+    // finally once and propagates that single exception (it replaces the
+    // pending return/break/continue).
+    f.instruction(&Instruction::LocalGet(flag));
+    f.instruction(&Instruction::If(BlockType::Empty));
+    ctx.depth += 1;
+    f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
+    f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
+    f.instruction(&Instruction::Throw(TAG_PYEXC));
+    ctx.depth -= 1;
     f.instruction(&Instruction::End);
     // exception path: the payload IS the in-flight exception again (a bare
     // raise inside the finally must re-raise it, not hit the no-active
@@ -6691,10 +6904,16 @@ fn emit_fin_bodies_for_jump(f: &mut Function, ctx: &mut EmitCtx, target: u32) {
     let saved_fin = std::mem::take(&mut ctx.fin_bodies);
     let split = saved_fin
         .iter()
-        .position(|(d, _)| *d > target)
+        .position(|(d, _, _)| *d > target)
         .unwrap_or(saved_fin.len());
     ctx.fin_bodies = saved_fin[..split].to_vec();
-    for (_, fin) in saved_fin[split..].iter().rev() {
+    for (_, flag, fin) in saved_fin[split..].iter().rev() {
+        // Issue #72 part 2: arm this region's "finalbody entered" flag before
+        // its inlined copy — the copy sits INSIDE the region's try_table, so
+        // a finalbody that raises would otherwise be caught there and run a
+        // second time on the unwind path.
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(*flag));
         for s in fin {
             emit_stmt(f, s, ctx);
         }
