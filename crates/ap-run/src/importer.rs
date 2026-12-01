@@ -49,7 +49,13 @@ pub(crate) fn ap_trace(msg: impl FnOnce() -> String) {
 }
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
-    Flow::Raise(ExceptionValue::msg(class, msg.into()))
+    let m = msg.into();
+    // T5-modattr (gh #94 round 2): record ImportError-family messages so
+    // exception_attr can serve exc.msg (numpy reads `.msg` in handlers).
+    if class == "ImportError" || class == "ModuleNotFoundError" {
+        LAST_IMPORT_MSG.with(|c| *c.borrow_mut() = Some(m.clone()));
+    }
+    Flow::Raise(ExceptionValue::msg(class, m))
 }
 
 thread_local! {
@@ -58,12 +64,23 @@ thread_local! {
     /// `exc.name` for its backwards-compat fromlist path).
     static LAST_MNF_NAME: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// T5-modattr (gh #94 round 2): the message of the most recent
+    /// ImportError-family raise (exception_attr serves `exc.msg` from it —
+    /// numpy reads `.msg` in its ImportError handlers).
+    static LAST_IMPORT_MSG: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Record + raise a ModuleNotFoundError carrying the module name.
 fn raise_mnf(name: &str, msg: String) -> Flow {
     LAST_MNF_NAME.with(|c| *c.borrow_mut() = Some(name.to_string()));
+    LAST_IMPORT_MSG.with(|c| *c.borrow_mut() = Some(msg.clone()));
     Flow::Raise(ExceptionValue::msg("ModuleNotFoundError", msg))
+}
+
+/// The message text of the most recent importer ImportError-family raise.
+pub fn last_import_msg() -> Option<String> {
+    LAST_IMPORT_MSG.with(|c| c.borrow().clone())
 }
 
 /// The module name of the most recent importer ModuleNotFoundError.

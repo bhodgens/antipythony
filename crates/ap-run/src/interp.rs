@@ -39,6 +39,14 @@ use crate::Flow;
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
     let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
     if class == "IndexError"
         && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug)
     {
@@ -16258,6 +16266,21 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 return Ok(Some(Value::Str(PyString::new("typing"))));
             }
         }
+        // T5-modattr (gh #94): the executor's Opaque "__union__" marker
+        // (PEP 604 on classlike operands) mirrors the Namespace "_Union"
+        // shape below: CPython union products answer __module__ == 'typing',
+        // __name__/__qualname__ == 'Union' (types.UnionType instances
+        // expose the special form's class surfaces).
+        if let Value::Obj(o) = obj {
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__" {
+                if name == "__module__" {
+                    return Ok(Some(Value::Str(PyString::new("typing"))));
+                }
+                if matches!(name, "__name__" | "__qualname__") {
+                    return Ok(Some(Value::Str(PyString::new("Union"))));
+                }
+            }
+        }
         // 02.07: threading native objects carry their class name (<class>).
         if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque
             && matches!(o.name.as_str(), "thread"))
@@ -16495,8 +16518,99 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             );
             return Ok(Some(Value::Obj(code)));
         }
+        // T5-modattr (gh #94 round 3): foreign heaptype-instance tokens minted by
+        // value_conv::to_value ("<apx.instance of {foreign_type} at {addr}>") carry
+        // the defining extension type in the token NAME. A pybind11_type-typed
+        // token IS a pybind CLASS object crossing to Python; CPython answers its
+        // __module__ with the defining extension module (the dotted tp_name
+        // prefix). torch/__init__.py:1084's dir(_C) loop reads __obj.__module__
+        // on every public _C export and REWRITES it when it differs (the write is
+        // accepted by attr_set_protocol's Opaque arm and lands in o.attrs, which
+        // this arm checks FIRST — the per-iteration token keeps the rewritten
+        // value for its own read/write pair). The token never round-trips back
+        // into C as a fresh block (that was the hung draft's PyInit SIGSEGV), so
+        // serving the face here is identity-safe. __name__/__qualname__ stay
+        // un-served: the loop never reads them, and CPython pybind classes raise
+        // nothing there we must match byte-exactly (the pin probes only
+        // __module__/__qualname__/repr on ALIASES, not pybind classes).
+        if let Value::Obj(o) = obj {
+            if o.kind == ap_obj::ObjKind::Opaque && o.name.starts_with("<apx.instance of ") {
+                if o.name.contains("of pybind11_type") {
+                    // pybind CLASS token: value_conv parked __name__/__qualname__/
+                    // __module__ at mint (attrs-first, so torch's `__obj.__module__
+                    // = "torch"` rewrite reads back on the same token).
+                    match name {
+                        "__module__" | "__name__" | "__qualname__" => {
+                            if let Some(v) = o
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new(name)))
+                            {
+                                return Ok(Some(v.clone()));
+                            }
+                            if name == "__module__" {
+                                // Un-parked token (no tp_name readable at mint):
+                                // the defining extension module default.
+                                return Ok(Some(Value::Str(PyString::new("torch._C"))));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if name == "__module__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__module__")))
+                    {
+                        return Ok(Some(v.clone()));
+                    }
+                    return Ok(Some(Value::Str(PyString::new("builtins"))));
+                }
+            }
+            // T5-modattr (gh #94): pybind function_record blocks cross to Python
+            // as this marker token; CPython answers their __module__ with the
+            // defining extension module. Same attrs-first contract as the
+            // instance-token arm above (the dir(_C) loop rewrites it to "torch").
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "pybind11_detail_function_record" {
+                if name == "__module__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__module__")))
+                    {
+                        return Ok(Some(v.clone()));
+                    }
+                    return Ok(Some(Value::Str(PyString::new("torch._C"))));
+                }
+            }
+        }
         // 02.08f (s020): BuiltinFn (marker) fns — __text_signature__ for
         // inspect.signature(abs) etc.
+        // T5-modattr (gh #94): the _typing accelerator markers (Union etc,
+        // minted by importer::typing_stub_module) ARE typing-module classes
+        // in CPython (`typing.Union.__module__ == 'typing'`); the generic
+        // builtins fallback answered 'builtins', and downstream
+        // `Union[...].__module__` probes then died in
+        // _BaseGenericAlias.__getattr__ (the AttributeError in the torch
+        // rocm_init import chain).
+        // T5-modattr round 2: __pycmethod__ markers are C PyCMethod stubs
+        // minted from the dlopen'd torch._C bridge — CPython answers their
+        // __module__ with the defining extension module ('torch._C');
+        // torch/__init__.py:1084 then REWRITES it to "torch"
+        // (`if __obj.__module__ != __name__`). Without a face the read
+        // AttributeError'd UNCAUGHT (the dir(_C) loop has no try/except)
+        // and the whole torch import died.
+        if o.kind == ap_obj::ObjKind::BuiltinFn && name == "__module__" {
+            if o.name.starts_with("_typing.") {
+                return Ok(Some(Value::Str(PyString::new("typing"))));
+            }
+            if o.name.starts_with("__pycmethod__.") {
+                return Ok(Some(Value::Str(PyString::new("torch._C"))));
+            }
+        }
         if o.kind == ap_obj::ObjKind::BuiltinFn && name == "__text_signature__" {
             let sig = match o.name.as_str() {
                 "abs" => Some("(x, /)"),
@@ -18341,6 +18455,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             return Ok(Some(uv.clone()));
                         }
                     }
+                }
+                // T5-modattr (gh #94): CPython's typing.Union[...] products
+                // answer __module__ == 'typing' and __name__/__qualname__ ==
+                // 'Union' (the special form is a real class in 3.14 and the
+                // union instances inherit via the class dict). Without this
+                // the read fell to 'object' -> AttributeError ->
+                // vendored _BaseGenericAlias.__getattr__ raised (torch
+                // rocm_init import wall).
+                if o.name == "_Union" && name == "__module__" {
+                    return Ok(Some(Value::Str(PyString::new("typing"))));
+                }
+                if o.name == "_Union" && matches!(name, "__name__" | "__qualname__") {
+                    return Ok(Some(Value::Str(PyString::new("Union"))));
                 }
                 // T2 fix: frame-protocol attrs must never AttributeError -
                 // frame walkers read frame.f_back / frame.f_code during

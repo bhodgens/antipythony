@@ -304,7 +304,16 @@ pub fn dynamic_type(
 }
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
-    Flow::Raise(ExceptionValue::msg(class, msg.into()))
+    let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
+    Flow::Raise(ExceptionValue::msg(class, m))
 }
 
 // ===========================================================================
@@ -3544,6 +3553,19 @@ pub fn attr_get_opt(
                 }
                 return Ok(Some(Value::Str(PyString::new("typing"))));
             }
+            // T5-modattr (gh #94): union products answer the typing.Union
+            // class surfaces (CPython 3.14: (int|str).__module__ == 'typing',
+            // __name__/__qualname__ == 'Union') on BOTH marker shapes.
+            if (o.kind == ap_obj::ObjKind::Opaque && o.name == "__union__")
+                || (o.kind == ap_obj::ObjKind::Namespace && o.name == "_Union")
+            {
+                if name == "__module__" {
+                    return Ok(Some(Value::Str(PyString::new("typing"))));
+                }
+                if matches!(name, "__name__" | "__qualname__") {
+                    return Ok(Some(Value::Str(PyString::new("Union"))));
+                }
+            }
             if let Some(v) = o
                 .attrs
                 .lock()
@@ -4783,6 +4805,19 @@ pub fn attr_set_protocol(
         // objects must accept attribute writes into their attrs (CPython:
         // ModuleSpec is a plain class with instance __dict__).
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace => o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new(name)), v)
+            .map_err(Flow::from_py),
+        // T5-modattr (gh #94 round 2): CPython functions/builtin methods and
+        // Opaque markers all carry a __dict__ and accept arbitrary attr
+        // writes (torch/__init__.py:1091 `__obj.__module__ = "torch"` over
+        // the dir(_C) loop; CPython Opaque-equivalents — pybind11 objects —
+        // are attribute-writeable too). The old catch-all raised on any
+        // non-Function receiver, and the __pycmethod__/Opaque mints from
+        // the dlopen bridge hit it, killing the whole torch import.
+        Value::Obj(o) => o
             .attrs
             .lock()
             .unwrap_or_else(|p| p.into_inner())

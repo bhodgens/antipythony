@@ -1022,11 +1022,20 @@ thread_local! {
 }
 
 pub fn err_set(class: &str, msg: impl Into<String>) {
+    let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(12).collect();
+        eprintln!("[t5errset] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
     ERR.with(|e| {
         *e.borrow_mut() = ErrState {
             set: true,
             class: class.to_string(),
-            msg: msg.into(),
+            msg: m,
         };
     });
 }

@@ -14,6 +14,14 @@ pub type MResult = Result<Value, Flow>;
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
     let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
     if class == "IndexError"
         && ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug)
     {

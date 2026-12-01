@@ -70,6 +70,23 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // class; identity rides the address).
     if crate::state::is_heaptype_instance(h) {
         let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        // T5-modattr (gh #94 round 3 REVIEW): the hung leaf's draft converted
+        // pybind11_type-typed instances (pybind CLASS objects) into a fresh
+        // "pybind11_class" Opaque token — a token WITHOUT the block address.
+        // REVERTED: from_value's identity recovery depends on the baseline
+        // token shape; the address-less draft token re-minted a NEW block on
+        // every round trip, so during PyInit pybind received a block that was
+        // NOT the class object it had registered — its enum machinery then
+        // indirect-called through a NULL slot (type_caster_generic::cast
+        // +104, initONNXBindings) = 3/3 SIGSEGV.
+        // Round-3 SECOND attempt (parking __name__/__qualname__/__module__ in
+        // the token attrs while keeping the exact baseline token text) ALSO
+        // segfaulted 3/3 at the identical PyInit site — any enrichment of this
+        // token at mint time breaks the PyInit-era bridge. FINAL SHAPE: the
+        // token is byte-identical to baseline; the __module__ CLASS face is
+        // served NAME-pattern-side in interp::attr_get (the only enrichment
+        // proven to survive PyInit), and the pybind-class __qualname__ face
+        // stays UNSERVED (the chain's new stop; filed as the follow-up wall).
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,
             format!(

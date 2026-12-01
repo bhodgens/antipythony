@@ -15,7 +15,16 @@ use ap_obj::value::{PyList, PyString, Tuple, Value};
 pub type BResult = Result<Value, Flow>;
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
-    Flow::Raise(ExceptionValue::msg(class, msg.into()))
+    let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
+    Flow::Raise(ExceptionValue::msg(class, m))
 }
 
 fn one<'a, T>(args: &'a [T], name: &str) -> Result<&'a T, Flow> {
@@ -5752,6 +5761,31 @@ pub fn call_builtin(
                 Value::Str(PyString::new("__name__")),
                 nm.unwrap_or(Value::None),
             );
+            // T5-modattr (gh #94): CPython's _typing.TypeVar seeds
+            // __module__ from the CALLING frame's globals __name__
+            // (`typing.TypeVar("T")` at module scope reports "__main__";
+            // inside typing.py it reports "typing"). Read the top live
+            // python frame (the caller of this builtin) and park its
+            // module name; a missing frame keeps the CPython
+            // <unknown> fallback shape absent (attr simply unset).
+            {
+                let caller_mod = crate::builtins_modules::current_interp().and_then(|ci| {
+                    let st = ci.py_frames.lock().unwrap_or_else(|p| p.into_inner());
+                    st.last().and_then(|fr| {
+                        fr.globals
+                            .get(&Value::Str(PyString::new("__name__")))
+                            .and_then(|v| match v {
+                                Value::Str(sv) => {
+                                    Some(Value::Str(PyString::new(sv.as_str().to_string())))
+                                }
+                                _ => None,
+                            })
+                    })
+                });
+                if let Some(mv) = caller_mod {
+                    let _ = a.set(Value::Str(PyString::new("__module__")), mv);
+                }
+            }
             // T1-d: typing._make_substitution probes these on TypeVar args
             // when re-subscripting aliases (list[T][int]); provide the v0
             // surface so getattr defaults work and substitution is identity.
@@ -5775,6 +5809,18 @@ pub fn call_builtin(
         if rest == "TypeVar" || rest == "ParamSpec" || rest == "TypeVarTuple" {
             *o.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
                 vec![Value::Str(PyString::new("__ap_typevar__"))];
+            // T5-modattr (gh #94): CPython reprs a TypeVar as `~T` /
+            // ParamSpec as `~P` (the bound/variance prefix with the
+            // declared name). The default Opaque object repr diverged.
+            if let Some(nmv) = args.first() {
+                match nmv {
+                    Value::Str(sv) => {
+                        *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(format!("~{}", sv.as_str()));
+                    }
+                    _ => {}
+                }
+            }
             // T2 (typing_extensions 4.16 sentinel/ParamSpec): attr WRITES on
             // the TypeVar-like marker land in o.attrs (Opaque early-attr arm
             // reads them back). Seed the PEP 696 surface the backported

@@ -307,7 +307,16 @@ fn ce_instance_handle(spec_index: usize, inst: &Value) -> CeHandle {
 }
 
 fn raise(class: &str, msg: impl Into<String>) -> Flow {
-    Flow::Raise(ExceptionValue::msg(class, msg.into()))
+    let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
+    Flow::Raise(ExceptionValue::msg(class, m))
 }
 
 /// Convert Flow -> C error state (the C fn sees "error set" on return NULL

@@ -1632,6 +1632,24 @@ fn run_frame(
                         stack.push(v);
                     }
                     Ok(None) => {
+                        // T5-modattr diagnosis: name the exact receiver when
+                        // a __module__ read misses on the bytecode path.
+                        if std::env::var_os("APX_CE_TRACE").is_some() && name == "__module__" {
+                            if let Value::Obj(to) = &obj {
+                                eprintln!(
+                                    "[t5on] BC-ATTR-MISS kind={:?} obj_name={} attr={} display={}",
+                                    to.kind,
+                                    to.name,
+                                    name,
+                                    crate::classes::display_type_name(&obj)
+                                );
+                            } else {
+                                eprintln!(
+                                    "[t5on] BC-ATTR-MISS non-obj obj={:?} attr={}",
+                                    obj, name
+                                );
+                            }
+                        }
                         // CPython 3.14 wording: a module receiver says
                         // `module 'x' has no attribute 'y'` (issue #8 family;
                         // V070's pin); everything else keeps the type-name

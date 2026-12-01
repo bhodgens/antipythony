@@ -39,7 +39,16 @@ use ap_obj::PyObject;
 pub type BResult = Result<Value, Flow>;
 
 pub(crate) fn raise(class: &str, msg: impl Into<String>) -> Flow {
-    Flow::Raise(ExceptionValue::msg(class, msg.into()))
+    let m = msg.into();
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && class == "AttributeError"
+        && m.contains("__module__")
+    {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt.lines().filter(|l| l.contains("ap_")).take(10).collect();
+        eprintln!("[t5raise] {} {}\nbt:{}", class, m, frames.join("\n"));
+    }
+    Flow::Raise(ExceptionValue::msg(class, m))
 }
 
 // ---------------------------------------------------------------------------
@@ -20617,6 +20626,22 @@ pub fn exception_attr(class: &str, name: &str) -> Option<Value> {
     // (jmespath/shibboleth-style submodule imports hit this).
     if class == "ModuleNotFoundError" && name == "name" {
         return crate::importer::last_mnf_name().map(s);
+    }
+    // T5-modattr (gh #94 round 2): CPython ImportError carries
+    // .msg (args[0]), .name (args[1], None default) and .path (args[2],
+    // None default). numpy/__init__ catches ImportError and reads `.msg`
+    // (`except ImportError as e: if e.msg ...`) — without the face the
+    // except-arm itself AttributeErrored and the torch import chain
+    // died inside numpy. ModuleNotFoundError.name keeps the LAST_MNF_NAME
+    // fallback above (constructor args carry no name slot in our raiser).
+    if class == "ImportError" || class == "ModuleNotFoundError" {
+        match name {
+            "msg" => {
+                return Some(s(crate::importer::last_import_msg().unwrap_or_default()));
+            }
+            "path" => return Some(Value::None),
+            _ => {}
+        }
     }
     if class != "JSONDecodeError" {
         return None;

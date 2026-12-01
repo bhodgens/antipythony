@@ -119,6 +119,11 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
                         "[t5on] C-FACE-ATTR-MISS kind={:?} obj_name={} attr={}",
                         to.kind, to.name, name
                     );
+                } else {
+                    eprintln!(
+                        "[t5on] C-FACE-ATTR-MISS non-obj obj={:?} attr={}",
+                        obj, name
+                    );
                 }
             }
             ap_ce::exports_objproto::OpRes::missing_with_text(attr_miss_text(obj, name))
