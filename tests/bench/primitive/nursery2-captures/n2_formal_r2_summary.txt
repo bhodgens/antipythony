@@ -1,0 +1,16 @@
+P09 dict.build_32k|256000	off=0.156 on=0.160 on/off=1.028
+P09 dict.build|262144	off=0.161 on=0.161 on/off=0.997
+P09 dict.build|49152	off=0.159 on=0.160 on/off=1.006
+P09 dict.get_32k|256000	off=0.234 on=0.245 on/off=1.047
+P09 dict.getitem_32k|256000	off=0.288 on=0.315 on/off=1.096
+P09 dict.getitem|262144	off=0.288 on=0.301 on/off=1.043
+P09 dict.getitem|49152	off=0.216 on=0.217 on/off=1.008
+P09 dict.get|262144	off=0.229 on=0.244 on/off=1.066
+P09 dict.get|49152	off=0.222 on=0.231 on/off=1.037
+P09 dict.iter_32k|256000	off=0.263 on=0.255 on/off=0.967
+P09 dict.iter|262144	off=0.249 on=0.255 on/off=1.024
+P09 dict.iter|49152	off=0.257 on=0.254 on/off=0.990
+P10 json.dumps|1080957	off=1.187 on=1.213 on/off=1.022
+P10 json.dumps|71558	off=1.107 on=1.123 on/off=1.015
+P10 json.loads|1080957	off=0.272 on=0.264 on/off=0.971
+P10 json.loads|71558	off=0.448 on=0.426 on/off=0.951
