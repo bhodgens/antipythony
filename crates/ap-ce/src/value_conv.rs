@@ -126,10 +126,45 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 return Some(v);
             }
         }
+        // T5 ENTRIES (gh #84): identity-stable class Value per BLOCK ADDRESS.
+        // pybind class_ types (torch's enum classes) are minted through the
+        // PyType_Type.tp_new face — no spec table entry — so the pre-fix
+        // fallback minted a FRESH UserClass per to_value call and pybind's
+        // enum_base::init wrote __entries into a throwaway clone while the
+        // read-back (and every later attr walk) saw a different one. Cache
+        // one class Value per block address; every face (setattr, getattr,
+        // the interp walk) resolves to the SAME object from here on.
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "heaptype".to_string());
-        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name);
-        return Some(Value::Obj(io));
+        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name.clone());
+        // Seed the identity surface the FromSpec face guarantees (the
+        // pybind signature walk reads __module__/__qualname__ uncaught).
+        if let Some(full) = crate::exports_pyfunc::foreign_type_name(h) {
+            if let Some(bare) = full.rsplit_once('.').map(|(_, b)| b.to_string()) {
+                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    ap_obj::value::interned_key("__name__"),
+                    Value::Str(ap_obj::value::PyString::new(bare.clone())),
+                );
+                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                    ap_obj::value::interned_key("__qualname__"),
+                    Value::Str(ap_obj::value::PyString::new(bare)),
+                );
+            }
+        }
+        let v = Value::Obj(io);
+        crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(h as usize, v.clone());
+        return Some(v);
     }
     // T5 reprdef leaf: a FOREIGN PyTypeObject (ob_type = the PyType_Type
     // layout cell) is not a CeObject — borrowing its +0x10 as a RefCell flag
@@ -139,15 +174,38 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // T5-RELSGV: plain CeObject Type mints carry the SAME cell word now —
     // exclude them (their payload borrows as Type).
     if crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h) {
+        // gh #84 round-3 (the flake killer): a minted CeObject whose ob_type
+        // word is the PyType_Type cell but whose side-registry token entry is
+        // missing (the intermittent t5_entries pin failure) is OUR Type-token
+        // shape — the payload says so EXACTLY. Borrow the payload before any
+        // foreign-type synthesis: CePayload::Type{spec_index} resolves to the
+        // registered class Value, so the C-face handle and the module-ns
+        // class Value stay ONE object regardless of side-registry state.
+        if let Some(v) = crate::value_map::take_or_get_type_payload(h) {
+            return Some(v);
+        }
+        // T5 ENTRIES (gh #84): same identity discipline as the heaptype arm —
+        // one class Value per foreign-type address (the flake population:
+        // per-call throwaways dropped class-dict writes between set and get).
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] foreign_type h={:#x} name={:?}", h as usize, name);
         }
-        return Some(Value::Obj(ap_obj::PyObject::new(
-            ap_obj::ObjKind::UserClass,
-            name,
-        )));
+        let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
+        crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(h as usize, v.clone());
+        return Some(v);
     }
     if crate::exports_pyfunc::is_pyfunc_block(h) {
         if std::env::var_os("APX_CE_TRACE").is_some() {

@@ -74,6 +74,26 @@ pub fn forget(key: usize) {
     drop(removed);
 }
 
+/// gh #84 round-3: payload-exact resolution for a minted CeKind::Type token
+/// whose side-registry (type_tokens) entry went missing — the intermittent
+/// t5_entries pin failure. The payload word is IN the block: when it reads
+/// as CePayload::Type{spec_index}, the registered class Value IS the answer
+/// (identity with what the module ns holds), no foreign-type synthesis.
+/// Peek semantics (no take): the token stays live for its owner.
+pub fn take_or_get_type_payload(h: crate::state::CeHandle) -> Option<Value> {
+    // SAFETY: caller precondition — h passed is_minted (a genuine CeObject
+    // pointer), so the payload borrow is a live short read.
+    let borrowed = unsafe { (*(h as *mut crate::state::CeObject)).payload.borrow() };
+    match borrowed.as_ref() {
+        Some(crate::state::CePayload::Type { spec_index }) => {
+            let idx = *spec_index;
+            drop(borrowed);
+            crate::slots::class_value_for_spec(idx)
+        }
+        _ => None,
+    }
+}
+
 /// to_value arm: resolve + REMOVE the entry. Kept for the one-shot hand-off
 /// shape (PyErr_NewException's class value — exports_errtb parks a class under
 /// a callback key and the C side consumes it exactly once); instance identity
