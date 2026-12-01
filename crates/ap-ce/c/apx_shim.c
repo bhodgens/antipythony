@@ -297,22 +297,30 @@ long apx_PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) {
 /* Leaf 1005a: PyTuple_Pack varargs route (n PyObject* -> new tuple).  */
 /* ------------------------------------------------------------------ */
 
-PyObject *apx_PyTuple_PackV(Py_ssize_t n, ...) {
-    va_list ap;
-    va_start(ap, n);
+/* The ONE worker: walks an ALREADY-STARTED va_list. CE-03: the variadic
+   faces used to re-enter apx_PyTuple_PackV(n) forwarding only `n`, so the
+   walk read varargs that were never passed. Each face now starts its OWN
+   va_list and hands it here; only the starting face va_end()s it. */
+static PyObject *apx_PyTuple_PackV_va(Py_ssize_t n, va_list ap) {
     PyObject *items[64];
     if (n < 0 || n > 64) {
         PyErr_SetString(PyExc_SystemError,
                         "Objects/tupleobject.c:207: bad argument to internal function");
-        va_end(ap);
         return 0;
     }
     for (Py_ssize_t i = 0; i < n; i++) {
         items[i] = va_arg(ap, PyObject *);
     }
-    va_end(ap);
     extern PyObject *apx_PyTuple_Pack(Py_ssize_t n, PyObject *const *args);
     return apx_PyTuple_Pack(n, items);
+}
+
+PyObject *apx_PyTuple_PackV(Py_ssize_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    PyObject *r = apx_PyTuple_PackV_va(n, ap);
+    va_end(ap);
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -322,7 +330,11 @@ PyObject *apx_PyTuple_PackV(Py_ssize_t n, ...) {
 /* ------------------------------------------------------------------ */
 
 PyObject *apx_tuple_pack_trampoline(Py_ssize_t n, ...) {
-    return apx_PyTuple_PackV(n);
+    va_list ap;
+    va_start(ap, n);
+    PyObject *r = apx_PyTuple_PackV_va(n, ap);
+    va_end(ap);
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -337,7 +349,11 @@ PyObject *apx_tuple_pack_trampoline(Py_ssize_t n, ...) {
 #undef PyTuple_Pack
 
 PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
-    return apx_PyTuple_PackV(n);
+    va_list ap;
+    va_start(ap, n);
+    PyObject *r = apx_PyTuple_PackV_va(n, ap);
+    va_end(ap);
+    return r;
 }
 
 /* ------------------------------------------------------------------ */

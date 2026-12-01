@@ -617,6 +617,13 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
         return Err("usage: antipythony build <file.py> [-o out] [--target <triple>]\n       antipythony build --wasm <file.py> [-o out.wasm]\n       antipythony build --hybrid <file.py> [-o out]".to_string());
     };
 
+    // --wasm and --hybrid select one artifact type per invocation. Reject the
+    // combination BEFORE either branch runs: the wasm branch returns early, so
+    // a guard placed inside the hybrid branch below is unreachable.
+    if wasm && hybrid {
+        return Err("antipythony: build: --hybrid and --wasm are mutually exclusive".to_string());
+    }
+
     // ---- 04.04: the wasm distribution shape ----
     if wasm {
         let source = std::fs::read_to_string(&path)
@@ -634,11 +641,6 @@ fn cmd_build(rest: &[&str]) -> Result<i32, String> {
     if hybrid {
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("antipythony: cannot read {path}: {e}"))?;
-        if wasm {
-            return Err(
-                "antipythony: build: --hybrid and --wasm are mutually exclusive".to_string(),
-            );
-        }
         let out_path = out.unwrap_or_else(|| {
             Path::new(&path)
                 .file_stem()

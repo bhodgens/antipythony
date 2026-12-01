@@ -182,13 +182,24 @@ def _cli_cmd() -> list:
 _BUILD_DIR = None
 _TRACKED_TMP_DIRS: list[Path] = []
 
+# Owner stamp for every temp dir this suite creates: conftest's backstop reaper
+# reads it to skip dirs still owned by a live invocation (this process, or a
+# concurrent sibling sharing $TMPDIR). Falls back to the bare pid if conftest
+# did not export a stamp (e.g. module imported without it).
+_OWNER_ID = os.environ.get("T09_OWNER_ID") or str(os.getpid())
+
 
 def _mkdtemp_tracked(prefix: str) -> Path:
     """mkdtemp with registered cleanup. Plain mkdtemp never auto-deletes and
     leaked ~43.8 GB of t09_* dirs in $TMPDIR across killed runs (2026-11-27
     audit); every temp dir this suite makes goes through here so atexit rmtree
-    covers crash/`pytest -x`/Ctrl-C exits."""
+    covers crash/`pytest -x`/Ctrl-C exits. A `.t09_owner` stamp is written so
+    conftest's reaper leaves this live dir alone while the suite runs."""
     d = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        (d / ".t09_owner").write_text(_OWNER_ID, encoding="utf-8")
+    except OSError:
+        pass
     _TRACKED_TMP_DIRS.append(d)
     return d
 

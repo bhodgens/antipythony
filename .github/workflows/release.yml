@@ -41,6 +41,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 4     # machine load policy honoured inside runners too
+  # .cargo/config.toml redirects local builds to a machine-specific target
+  # dir; CI must not inherit that. Pin cargo's conventional target dir here so
+  # the build step and scripts/package-release.sh (which reads
+  # target/<triple>/release) agree on one root.
+  CARGO_TARGET_DIR: target
 
 permissions:
   contents: write         # needed only for the softprops release upload step

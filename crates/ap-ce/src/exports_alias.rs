@@ -389,7 +389,7 @@ pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) 
 /// OWNER array-form mint in exports_containers).
 // (No Rust fn here: see apx_shim.c — the C side owns the varargs alias.)
 
-/// PyObject *PyType_FromSpec(PyType_Spec *spec, PyType_Slot *slots) — the
+/// PyObject *PyType_FromSpec(PyType_Spec *spec) — the
 /// FLAT-NAMESPACE CPython face (the symbol binary wheels like
 /// libtorch_python.dylib import). The registration itself stays with the
 /// shim's spec-walker (apx_PyType_FromSpec — the ONE OWNER, whose
@@ -397,13 +397,19 @@ pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) 
 /// here is CPython's: a NON-NULL PyTypeObject-shaped token handle on
 /// success, NULL only on failure WITH the indicator set.
 ///
+/// CE-02 ABI: CPython's PyType_FromSpec takes ONE argument (PyType_Spec*).
+/// The two-argument (spec, slots) shape is the header-macro DIALECT symbol
+/// apx_PyType_FromSpec — reached only through the `#define` in
+/// apx_python.h — never this unprefixed export. A wheel's one-register call
+/// therefore recovers `slots` from the spec struct itself (below).
+///
 /// R10 (issue #54): the pre-R10 face returned the raw spec-table INDEX,
 /// which CPython-ABI callers read as a PyObject* — index 0 is NULL, so
 /// pybind's get_function_record_PyTypeObject saw FromSpec "fail" with no
 /// pending error and its error_already_set ctor fired the
 /// "error indicator not set" RuntimeError inside initTorchFunctions.
 #[no_mangle]
-pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> PyObjPtr {
+pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void) -> PyObjPtr {
     extern "C" {
         fn apx_PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) -> c_long;
     }
@@ -443,9 +449,18 @@ pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) 
     if is_funcrec {
         return crate::exports_pyfunc::mint_funcrec_type_block(&spec_name) as PyObjPtr;
     }
+    // CPython ABI (object.h): PyType_FromSpec takes ONE argument; the slot
+    // array is the SPEC's trailing member (name@0, basicsize@8, itemsize@12,
+    // flags@16, slots@24 — 8-byte aligned after three 4-byte ints). The
+    // two-argument shape belongs only to the dialect symbol
+    // apx_PyType_FromSpec, reached through the apx_python.h macro; a
+    // one-register wheel call must read the slots member instead.
+    // SAFETY: spec is a live caller PyType_Spec*; word 3 (byte +24) is its
+    // `slots` member per the CPython layout.
+    let slots = unsafe { std::ptr::read_unaligned((spec as *const usize).add(3)) } as *mut c_void;
     // SAFETY: apx_PyType_FromSpec is the C ABI shim fn registered by
-    // ap-ce; spec/slots are live caller pointers across the call and its
-    // negative return (with the indicator set by apx_type_register's
+    // ap-ce; spec is a live caller pointer and slots its embedded member;
+    // the negative return (with the indicator set by apx_type_register's
     // err_set) is handled below.
     let idx = unsafe { apx_PyType_FromSpec(spec, slots) };
     if idx < 0 {

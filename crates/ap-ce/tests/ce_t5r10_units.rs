@@ -31,6 +31,7 @@ struct Spec {
     basicsize: std::ffi::c_int,
     itemsize: std::ffi::c_int,
     flags: std::ffi::c_uint,
+    slots: *mut Slot, // CPython PyType_Spec.slots at byte +24; the export reads this
 }
 #[repr(C)]
 struct Slot {
@@ -38,8 +39,12 @@ struct Slot {
     pfunc: *mut std::ffi::c_void,
 }
 
+// CE-02: the exported PyType_FromSpec takes ONE argument (CPython's ABI). It
+// recovers the slot array from the spec's embedded `slots` member. The
+// two-argument shape belongs only to the internal dialect symbol
+// apx_PyType_FromSpec, never to this flat-namespace export.
 unsafe extern "C" {
-    fn PyType_FromSpec(spec: *mut Spec, slots: *mut Slot) -> PyObjPtr;
+    fn PyType_FromSpec(spec: *mut Spec) -> PyObjPtr;
 }
 
 /// Py_tp_dealloc per CPython typeslots.h (52).
@@ -61,12 +66,13 @@ unsafe extern "C" fn dummy_init(
     0
 }
 
-fn spec_with_name(name: &std::ffi::CStr) -> Spec {
+fn spec_with_name(name: &std::ffi::CStr, slots: *mut Slot) -> Spec {
     Spec {
         name: name.as_ptr(),
         basicsize: std::mem::size_of::<usize>() as std::ffi::c_int * 4,
         itemsize: 0,
         flags: 0,
+        slots,
     }
 }
 
@@ -95,10 +101,10 @@ fn pytype_fromspec_returns_non_null_token() {
         },
     ];
     let name = std::ffi::CString::new("apx_r10_probe_type").unwrap();
-    let mut spec = spec_with_name(&name);
-    // SAFETY: spec/slots are live across the call; the token is only
-    // checked for NULL (no derefs — the S0 token dialect).
-    let tok = unsafe { PyType_FromSpec(&mut spec, slots.as_mut_ptr()) };
+    let mut spec = spec_with_name(&name, slots.as_mut_ptr());
+    // SAFETY: spec (with its embedded slots) is live across the call; the
+    // token is only checked for NULL (no derefs — the S0 token dialect).
+    let tok = unsafe { PyType_FromSpec(&mut spec) };
     assert!(
         !tok.is_null(),
         "PyType_FromSpec must return a NON-NULL type token on success \
@@ -119,9 +125,10 @@ fn pytype_fromspec_null_only_on_failure_with_indicator() {
         basicsize: 0,
         itemsize: 0,
         flags: 0,
+        slots: slots.as_mut_ptr(),
     };
     // SAFETY: same shape as above; the NULL-name failure path is the pin.
-    let tok = unsafe { PyType_FromSpec(&mut spec, slots.as_mut_ptr()) };
+    let tok = unsafe { PyType_FromSpec(&mut spec) };
     assert!(
         tok.is_null(),
         "PyType_FromSpec must return NULL when the spec is invalid"
@@ -153,11 +160,11 @@ fn pytype_fromspec_tokens_are_distinct_per_registration() {
     ];
     let name_a = std::ffi::CString::new("apx_r10_probe_a").unwrap();
     let name_b = std::ffi::CString::new("apx_r10_probe_b").unwrap();
-    let mut spec_a = spec_with_name(&name_a);
-    let mut spec_b = spec_with_name(&name_b);
+    let mut spec_a = spec_with_name(&name_a, slots.as_mut_ptr());
+    let mut spec_b = spec_with_name(&name_b, slots.as_mut_ptr());
     // SAFETY: live spec/slots across each call; tokens only compared.
-    let ta = unsafe { PyType_FromSpec(&mut spec_a, slots.as_mut_ptr()) };
-    let tb = unsafe { PyType_FromSpec(&mut spec_b, slots.as_mut_ptr()) };
+    let ta = unsafe { PyType_FromSpec(&mut spec_a) };
+    let tb = unsafe { PyType_FromSpec(&mut spec_b) };
     assert!(!ta.is_null() && !tb.is_null());
     assert_ne!(
         ta, tb,
