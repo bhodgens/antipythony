@@ -166,7 +166,12 @@ pub struct ExceptionValue {
     /// Issue #60: structured (encoding, object, start, end, reason) for the
     /// Unicode codec errors. `args` also carries the five values (CPython
     /// shape); this field is what the materializer hands to `.object` etc.
-    pub unicode_error: Option<UnicodeErrorValue>,
+    /// Boxed: ExceptionValue rides in every Flow/Result across the whole
+    /// recursive evaluator — an inline payload here (~100B) inflates EVERY
+    /// eval frame and deep-recursion probes overflow the interpreter thread
+    /// stack (gh #79 bisect root cause, commit 005d9990). Box keeps the
+    /// field at one word.
+    pub unicode_error: Option<Box<UnicodeErrorValue>>,
     /// `raise X from Y` — cause chain.
     pub cause: Option<Box<ExceptionValue>>,
     /// Implicit context: the exception being handled when this one raised.
@@ -276,14 +281,14 @@ impl ExceptionValue {
             ap_obj::Value::Int(ap_obj::Int::from_i64(end)),
             ap_obj::Value::Str(ap_obj::PyString::new(reason)),
         ];
-        ev.unicode_error = Some(UnicodeErrorValue {
+        ev.unicode_error = Some(Box::new(UnicodeErrorValue {
             encoding: encoding.to_string(),
             object,
             start,
             end,
             reason: reason.to_string(),
             message,
-        });
+        }));
         ev
     }
 
