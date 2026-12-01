@@ -192,6 +192,23 @@ pub struct Block {
     pub line: Option<usize>,
     /// Exception region this block belongs to, if any.
     pub region: Option<ExceptionRegionId>,
+    /// Issue #69: the exception-table dispatch block a HELPER FAILURE in this
+    /// block must jump to — the dispatch of the exception region that was OPEN
+    /// on the lowerer's semantic region stack when this block's first
+    /// instruction was lowered (`Terminator::Raise` already carries its target
+    /// explicitly; helper calls have no terminator of their own).
+    ///
+    /// This is NOT the same thing as [`Block::region`]: a block inside a
+    /// handler body is tagged with the region it just ENTERED (it holds that
+    /// region's `PopExcInfo`), but an exception raised there belongs to the
+    /// ENCLOSING region's dispatch — routing it at its own tag would re-enter
+    /// the same handler (a re-match loop). The lowering stack has exactly the
+    /// right answer at both points, so it is stamped here instead of being
+    /// re-derived from tags at emit time.
+    ///
+    /// `None` = the block is not enclosed by any exception region: a helper
+    /// failure there exits the frame carrying `ctx.pending_exc`.
+    pub raise_dispatch: Option<BlockId>,
 }
 
 /// A lowered function (pon `IrFunction` analogue).
@@ -254,6 +271,7 @@ impl Func {
             term: None,
             line: None,
             region: None,
+            raise_dispatch: None,
         });
         id
     }
@@ -356,7 +374,17 @@ impl<'a> Lowerer<'a> {
     }
 
     fn push_inst(&mut self, inst: Inst) {
-        self.func.blocks[self.cur.0 as usize].insts.push(inst);
+        let b = &mut self.func.blocks[self.cur.0 as usize];
+        // Issue #69: the FIRST instruction lowered into a block fixes the
+        // block's helper-failure dispatch, from the semantic region stack
+        // open right here (see `Block::raise_dispatch`). First-wins on
+        // purpose: the tail of a protected body is lowered after the region
+        // is popped (`PopExcInfo`), and that must not downgrade the block's
+        // failure edge to the enclosing region.
+        if b.insts.is_empty() {
+            b.raise_dispatch = self.regions.last().map(|(_, d)| *d);
+        }
+        b.insts.push(inst);
     }
 
     fn set_term(&mut self, term: Terminator) {

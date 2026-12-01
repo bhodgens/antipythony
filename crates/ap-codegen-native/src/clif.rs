@@ -975,17 +975,21 @@ fn emit_cfg_with_osr<M: Module>(
             // via the normal path (rebind blocks[0] so internal CFG edges
             // to block 0 land in that same block).
         }
-        // The block's raise edge (helper-failure route): the block's own
-        // terminator's raise target if it is a Raise, else function exit
-        // (None → return 1). Computed once per block.
+        // The block's raise edge (helper-failure route). An explicit
+        // `raise` carries its target on the terminator; a HELPER failure has
+        // no terminator of its own, so it takes the dispatch the cfg stage
+        // stamped from the semantic region stack (`Block::raise_dispatch`,
+        // issue #69 — deriving this from the terminator made every
+        // `try: x = 1/0` skip its handler and return status 1 out of the
+        // frame). None → function exit (return 1). Computed once per block.
         let raise_target: Option<Block> = match &block.term {
             Some(Terminator::Raise(_, Some(t))) => Some(blocks[t.0 as usize]),
             Some(Terminator::Raise(_, None)) => None,
             Some(Terminator::Goto(next)) => match &func.blocks[next.0 as usize].term {
                 Some(Terminator::Raise(_, Some(t))) => Some(blocks[t.0 as usize]),
-                _ => None,
+                _ => block.raise_dispatch.map(|d| blocks[d.0 as usize]),
             },
-            _ => None,
+            _ => block.raise_dispatch.map(|d| blocks[d.0 as usize]),
         };
         for inst in &block.insts {
             match inst {
