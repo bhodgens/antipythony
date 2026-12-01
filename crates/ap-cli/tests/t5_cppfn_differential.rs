@@ -69,10 +69,7 @@ fn t5_cppfn_torch_c_direct_import_past_alloc_stop() {
     common::interpreter_gate();
     let torch_site = "/opt/homebrew/lib/python3.14/site-packages";
     if !std::path::Path::new(&format!("{torch_site}/torch/_C")).exists()
-        && !std::path::Path::new(&format!(
-            "{torch_site}/torch/_C.cpython-314-darwin.so"
-        ))
-        .exists()
+        && !std::path::Path::new(&format!("{torch_site}/torch/_C.cpython-314-darwin.so")).exists()
     {
         return;
     }

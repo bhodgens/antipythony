@@ -172,11 +172,7 @@ pub fn decode_at(b: &[u8], i: usize) -> Option<(u32, usize)> {
     let cp = match n {
         1 => x as u32,
         2 => ((x as u32 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F),
-        3 => {
-            ((x as u32 & 0x0F) << 12)
-                | ((b[i + 1] as u32 & 0x3F) << 6)
-                | (b[i + 2] as u32 & 0x3F)
-        }
+        3 => ((x as u32 & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F),
         _ => {
             ((x as u32 & 0x07) << 18)
                 | ((b[i + 1] as u32 & 0x3F) << 12)

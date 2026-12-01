@@ -376,17 +376,23 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             // Unhashable lookup keys raise the dict-key phrasing (V043):
             // outer key type + the offending member type (CPython scans
             // tuples for the first unhashable element).
-            if ap_obj::ops::hash(key).is_err() {
-                let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
-                return Err(raise(
-                    "TypeError",
-                    format!(
-                        "cannot use '{}' as a dict key (unhashable type: '{}')",
-                        key_type_name(key),
-                        inner
-                    ),
-                ));
-            }
+            // Issue #66: hash ONCE — the old path paid py_hash here for the
+            // unhashable check AND again inside d.get() (hash_int's 2^61-1
+            // modulo was a visible leaf in the P09 getitem profile).
+            let h = match ap_obj::ops::hash(key) {
+                Ok(h) => h as u64,
+                Err(_) => {
+                    let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                            key_type_name(key),
+                            inner
+                        ),
+                    ));
+                }
+            };
             // Identity-before-equality for NaN keys (V053): floats are
             // inline copies in our Value repr, so object identity is
             // unobservable — any stored NaN key answers a NaN lookup.
@@ -398,7 +404,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
             }
-            match d.get(key) {
+            match d.get_hashed(key, h) {
                 Some(v) => Ok(v),
                 None => {
                     // KeyError: str is the repr of the key (handled in
@@ -1824,16 +1830,20 @@ pub fn call_method(
             })
         }
         (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
-                Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                None => vec![cp],
-            }),
+            s.code_points()
+                .into_iter()
+                .flat_map(|cp| match char::from_u32(cp) {
+                    Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                    None => vec![cp],
+                }),
         )))),
         (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points().into_iter().flat_map(|cp| match char::from_u32(cp) {
-                Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                None => vec![cp],
-            }),
+            s.code_points()
+                .into_iter()
+                .flat_map(|cp| match char::from_u32(cp) {
+                    Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                    None => vec![cp],
+                }),
         )))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
@@ -2743,7 +2753,8 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
     // engine — strict rejects surrogate sequences, surrogatepass keeps
     // them, surrogateescape maps bad bytes to U+DCnn, exact CPython texts.
     if matches!(codec_l.as_str(), "utf-8" | "utf8" | "utf_8") {
-        return crate::surr_codec::decode_utf8(b, errors).map(|t| Value::Str(PyString::from_wtf8(t)));
+        return crate::surr_codec::decode_utf8(b, errors)
+            .map(|t| Value::Str(PyString::from_wtf8(t)));
     }
     // V016: utf-16/32 (+le/be) decode with surrogate handling.
     match codec_l.as_str() {

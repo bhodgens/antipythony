@@ -20,11 +20,11 @@ pub mod ast_bridge;
 pub mod builtins;
 pub mod builtins_modules;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).
-pub mod bz2_lzma;
 pub mod buffers;
+pub mod bz2_lzma;
+pub mod capsules;
 /// Unwind guard for the 02.05g GC capture point (audit 2026-11-28 finding 7).
 pub mod capture_guard;
-pub mod capsules;
 pub mod ce_bridge;
 pub mod ce_objproto;
 pub mod cell_slot;
@@ -32,7 +32,6 @@ pub mod classes;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
-pub mod weakrefs;
 /// Leaf tier1-linecache: the embedded vendored_stdlib source store (the
 /// importer's standalone-binary fallback face; read side only).
 pub mod embedded_stdlib;
@@ -62,6 +61,7 @@ pub mod structmod;
 pub mod surr_codec;
 pub mod threading;
 pub mod threading_call;
+pub mod weakrefs;
 // fast-path leaf 00-infra/02: the flat-bytecode dispatch loop (toggle
 // --tier bytecode / APX_TIER=bytecode; default OFF = never entered).
 pub mod bytecode_interp;

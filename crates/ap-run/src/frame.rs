@@ -22,10 +22,17 @@ pub type CellSlot = crate::cell_slot::CellSlotHandle;
 /// registered (from the scope classification) and shared by every frame
 /// built from it — building a function frame is an Arc clone, not a
 /// HashSet<String> rebuild, per call.
-pub type DeclaredNames = std::sync::Arc<std::collections::HashSet<String>>;
+/// Issue #66: Fx-hashed (name sets are private runtime state; no
+/// Python-visible order depends on them).
+pub type DeclaredNames =
+    std::sync::Arc<std::collections::HashSet<String, ap_obj::namehash::FxBuildHasher>>;
+
+/// Issue #66: fast-hasher name map (frame locals/cells — see
+/// ap_obj::namehash for the byte-exactness argument).
+pub type NameMap<V> = ap_obj::namehash::NameMap<V>;
 
 pub fn empty_declared() -> DeclaredNames {
-    std::sync::Arc::new(std::collections::HashSet::new())
+    std::sync::Arc::new(Default::default())
 }
 
 thread_local! {
@@ -53,7 +60,7 @@ pub fn co_name_of(qualname: &str) -> &str {
 /// A single execution frame.
 pub struct Frame {
     /// Locals (module frames keep this empty and use `globals` directly).
-    pub locals: RefCell<HashMap<String, Loc>>,
+    pub locals: RefCell<crate::frame::NameMap<Loc>>,
     /// A6 (memperf audit 2026-11-06): the ENCLOSING frame for
     /// comprehension/genexpr child scopes. The old run_comp snapshotted
     /// ALL of the parent's bound locals (one Value clone per name) into
@@ -77,9 +84,9 @@ pub struct Frame {
     /// Scope path for classification lookup ("" for module).
     pub scope_path: String,
     /// Cells THIS function owns (its `cells` classification).
-    pub my_cells: HashMap<String, CellSlot>,
+    pub my_cells: crate::frame::NameMap<CellSlot>,
     /// Cells captured from enclosing scopes (its `frees`).
-    pub free_cells: HashMap<String, CellSlot>,
+    pub free_cells: crate::frame::NameMap<CellSlot>,
     /// B5 (memperf audit): the DEFINING module's registered scope table,
     /// plumbed from FnEntry.scope_table. Nested-def/lambda scope-path
     /// classification prefers THIS table (exact, no cross-module
@@ -145,6 +152,41 @@ pub struct Frame {
     /// stacklevel walk attributed exec-frame warnings to the CALLER's file.
     /// None everywhere except exec frames.
     pub exec_co_filename: std::cell::RefCell<Option<String>>,
+    /// Issue #66: single-slot GLOBALS read cache (the tree-tier twin of the
+    /// bytecode tier's fp-inlinecache global entry). Hot loops re-read the
+    /// same 1-2 globals (the dict, the iterable) per step; the full probe
+    /// costs a state Mutex lock + hash + probe chain per read. The cache is
+    /// VALIDATED by the dict's mutation epoch — bumped by every PyDict
+    /// set/pop/popitem — so a hit can only serve a value the dict still
+    /// holds for that key. Hit check compares the name by CONTENT against
+    /// the stored key (exact; no hash-aliasing hazard), and only caches a
+    /// POSITIVE globals answer on frames WITHOUT class_ns (class frames
+    /// consult the ns before globals; the chain order must stay exact).
+    /// Unsound directions are covered by construction:
+    /// - globals mutated (any key) => epoch bump => miss.
+    /// - a local/cell PREDENCED the cached name? impossible: a cache probe
+    ///   only runs AFTER locals/free/parent-chain all missed for this name,
+    ///   and a later binding to that name in locals makes the locals probe
+    ///   HIT first (the cache is never consulted).
+    /// - a name moving INTO globals between epochs — bump => miss.
+    /// - parent-frame locals churn does NOT invalidate — the cache answers
+    ///   only globals-sourced hits; a parent binding the same name is
+    ///   checked BEFORE the cache arm (the parent walk is not skipped
+    ///   until the hit check runs? NO — it IS skipped on hit; safe ONLY
+    ///   because a comp/child frame with a parent chain still consults the
+    ///   parents FIRST; the cache arm sits AFTER the parent walk).
+    pub glob_cache: RefCell<Option<GlobCache>>,
+}
+
+/// Issue #66: the cached (globals dict ptr, name, epoch, value) — see
+/// Frame::glob_cache. The dict pointer guards a `frame.globals` re-assignment
+/// (the field is pub); the epoch guards every content mutation (PyDict bumps
+/// it on set/pop/popitem — the C3 invariant).
+pub struct GlobCache {
+    pub dict_ptr: usize,
+    pub name: String,
+    pub epoch: u64,
+    pub value: Value,
 }
 
 /// Where a local name lives.
@@ -159,13 +201,13 @@ pub enum Loc {
 impl Frame {
     pub fn new_module(globals: Gc<PyDict>) -> Frame {
         Frame {
-            locals: RefCell::new(HashMap::new()),
+            locals: RefCell::new(crate::frame::NameMap::default()),
             parent: None,
             frame_id: next_frame_id(),
             globals,
             scope_path: String::new(),
-            my_cells: HashMap::new(),
-            free_cells: HashMap::new(),
+            my_cells: crate::frame::NameMap::default(),
+            free_cells: crate::frame::NameMap::default(),
             scope_table: std::cell::Cell::new(None),
             has_frame_cells: std::cell::Cell::new(false),
             declared_globals: empty_declared(),
@@ -182,6 +224,7 @@ impl Frame {
             class_ns_inst: None,
             is_comp: false,
             exec_co_filename: std::cell::RefCell::new(None),
+            glob_cache: RefCell::new(None),
         }
     }
 
@@ -193,9 +236,9 @@ impl Frame {
         qualname: &str,
         declared_globals: DeclaredNames,
         declared_nonlocals: DeclaredNames,
-        my_cells: HashMap<String, CellSlot>,
-        free_cells: HashMap<String, CellSlot>,
-        locals: HashMap<String, Loc>,
+        my_cells: crate::frame::NameMap<CellSlot>,
+        free_cells: crate::frame::NameMap<CellSlot>,
+        locals: crate::frame::NameMap<Loc>,
     ) -> Frame {
         Frame {
             locals: RefCell::new(locals),
@@ -220,6 +263,7 @@ impl Frame {
             class_ns: None,
             class_ns_inst: None,
             exec_co_filename: std::cell::RefCell::new(None),
+            glob_cache: RefCell::new(None),
             is_comp: false,
         }
     }
@@ -228,12 +272,12 @@ impl Frame {
     /// child shares the parent's globals; comp locals are isolated here).
     pub fn new_child(parent: &Arc<Frame>) -> Frame {
         Frame {
-            locals: RefCell::new(HashMap::new()),
+            locals: RefCell::new(crate::frame::NameMap::default()),
             parent: Some(parent.clone()),
             frame_id: next_frame_id(),
             globals: parent.globals.clone(),
             scope_path: parent.scope_path.clone(),
-            my_cells: HashMap::new(),
+            my_cells: crate::frame::NameMap::default(),
             free_cells: parent.my_cells.clone(),
             scope_table: std::cell::Cell::new(parent.scope_table.get()),
             has_frame_cells: std::cell::Cell::new(false),
@@ -249,6 +293,7 @@ impl Frame {
             class_cell: std::cell::RefCell::new(None),
             class_ns: None,
             exec_co_filename: std::cell::RefCell::new(None),
+            glob_cache: RefCell::new(None),
             class_ns_inst: None,
             is_comp: true,
         }
@@ -260,7 +305,7 @@ impl Frame {
     /// scope" rule, and CPython class-body semantics).
     pub fn new_class(parent: &Arc<Frame>, ns: Gc<PyDict>) -> Frame {
         Frame {
-            locals: RefCell::new(HashMap::new()),
+            locals: RefCell::new(crate::frame::NameMap::default()),
             // s013/s024: the class body executes inside a FUNCTION that has
             // its own locals (closure vars, params). CPython's class body
             // reads enclosing-function names through the runtime dynamic
@@ -275,7 +320,7 @@ impl Frame {
             frame_id: next_frame_id(),
             globals: parent.globals.clone(),
             scope_path: parent.scope_path.clone(),
-            my_cells: HashMap::new(),
+            my_cells: crate::frame::NameMap::default(),
             free_cells: parent.my_cells.clone(),
             scope_table: std::cell::Cell::new(parent.scope_table.get()),
             has_frame_cells: std::cell::Cell::new(false),
@@ -290,6 +335,7 @@ impl Frame {
             class_qual_prefix: String::new(),
             class_cell: std::cell::RefCell::new(None),
             exec_co_filename: std::cell::RefCell::new(None),
+            glob_cache: RefCell::new(None),
             class_ns: Some(ns),
             class_ns_inst: None,
             is_comp: false,
@@ -396,28 +442,63 @@ impl Frame {
         // CPython: class-body name resolution sees the class namespace
         // before module globals (the body executes with the ns as locals).
         if let Some(ns) = &self.class_ns {
-            // L12 (memperf M3): interned key — one Arc bump + the handle's
-            // CACHED hash instead of a fresh Gc<PyString> + full siphash
-            // per class-ns probe.
-            if let Some(v) = ns.get(&Value::Str(interned_str_ref(name))) {
-                return Lookup::Found(v);
+            // Issue #66: str fast path — the old shape minted a fresh
+            // PyString (String alloc + Gc alloc + siphash) on EVERY Name
+            // read that reached this arm (the profiled hot spot for
+            // global-name loops). The strict probe answers directly when
+            // every key it met is statically str-decidable (the `ns.get`
+            // below and `get_str` agree bit-for-bit on that set); an Obj
+            // key (str-payload instance — values_eq CAN match a str) makes
+            // it abstain and we replay the EXACT generic probe.
+            // Merge (L12): the replay uses the INTERNED key (one Arc bump
+            // + cached hash instead of a fresh mint), preserving both.
+            match ns.get_str_decidable(name) {
+                Some(Some(v)) => return Lookup::Found(v),
+                Some(None) => {}
+                None => {
+                    if let Some(v) = ns.get(&Value::Str(interned_str_ref(name))) {
+                        return Lookup::Found(v);
+                    }
+                }
+            }
+        }
+        // Issue #66: single-slot globals read cache (tree-tier twin of the
+        // bytecode tier's fp-inlinecache global entry; same epoch-validation
+        // contract). Placement is EXACTLY at globals precedence: the locals,
+        // free-cell, parent-chain, and class_ns probes above all run first,
+        // so a cache hit can only answer what the globals probe would.
+        // Validation: globals dict identity + mutation epoch (bumped by
+        // every set/pop/popitem, the C3 invariant ap-gc's seed cache also
+        // rides) + content-equal name. Between the two epoch reads a
+        // mutation can only RAISE the epoch, so a stored (ptr, epoch, name,
+        // value) row is served only while the dict is unmodified since the
+        // fill — the answer is exactly what the live probe would give.
+        let g_epoch_pre = self.globals.mutation_epoch();
+        let g_ptr = std::sync::Arc::as_ptr(&self.globals) as usize;
+        if let Some(c) = self.glob_cache.borrow().as_ref() {
+            if c.dict_ptr == g_ptr && c.epoch == g_epoch_pre && c.name == name {
+                return Lookup::Found(c.value.clone());
             }
         }
         // 02.07: globals may be momentarily borrowed by the sibling thread
         // (store in flight when the GIL rotated). Retry — writes are
         // statement-atomic. L09 (memperf wave M2): the old shape was an
-        // UNBOUNDED `loop { try_get; None => sleep(50us) }` — a name that is
-        // genuinely absent spins forever (~13M try_locks/sec pinning a core
-        // + the name-minted key per retry). Now: a generous retry window for
-        // the genuine in-flight-store race, with brief backoff, then MISS.
-        // A contended store completes in microseconds; 1000 x ~200us of
-        // total backoff (~0.2s) is orders of magnitude past any real store.
-        // L12 (memperf M3): the retry-loop key is interned ONCE outside the
-        // loop (the old shape re-minted a fresh Gc<PyString> per retry —
-        // up to 1000 allocs + siphashes for a genuinely absent name).
+        // UNBOUNDED `loop { try_get; None => sleep(50us) }` — a name that
+        // is genuinely absent spins forever; now a generous bounded window
+        // (1000 x ~200us backoff) then MISS. L12: the retry-loop key is
+        // interned ONCE outside the loop (no per-retry mint).
+        // Issue #66: strict str fast path first (same zero-mint argument as
+        // class_ns above); outer None = contention OR abstain (an Obj key
+        // in the probe chain) — both fall through to the EXACT generic
+        // retry below (02.07 semantics unchanged), so the answer is
+        // bit-identical while the uncontended decidable hit/miss pays zero
+        // PyString mint.
         let gkey = Value::Str(interned_str_ref(name));
         let mut retries = 0usize;
         let v = loop {
+            if let Some(r) = self.globals.try_get_str_decidable(name) {
+                break r;
+            }
             match self.globals.try_get(&gkey) {
                 Some(v) => break v,
                 None => {
@@ -435,8 +516,36 @@ impl Frame {
                 }
             }
         };
-        if let Some(v) = v {
-            return Lookup::Found(v);
+        if let Some(v) = &v {
+            // Fill policy (no thrash): overwrite in place when the SAME
+            // name is cached; fill an empty slot; leave a FRESH slot bound
+            // to a DIFFERENT name alone (replacing every step would add a
+            // String alloc to alternating-global loops, a net regression —
+            // those loops keep the exact pre-cache probe cost). Stale slots
+            // (epoch moved) are always replaceable.
+            let mut slot = self.glob_cache.borrow_mut();
+            match slot.as_mut() {
+                Some(c) if c.dict_ptr == g_ptr && c.name == name => {
+                    c.epoch = g_epoch_pre;
+                    c.value = v.clone();
+                }
+                Some(c) if c.dict_ptr == g_ptr && c.epoch != g_epoch_pre => {
+                    c.name.clear();
+                    c.name.push_str(name);
+                    c.epoch = g_epoch_pre;
+                    c.value = v.clone();
+                }
+                None => {
+                    *slot = Some(GlobCache {
+                        dict_ptr: g_ptr,
+                        name: name.to_string(),
+                        epoch: g_epoch_pre,
+                        value: v.clone(),
+                    });
+                }
+                _ => {}
+            }
+            return Lookup::Found(v.clone());
         }
         Lookup::Miss
     }
@@ -585,8 +694,9 @@ pub struct Interpreter {
     pub nested_functions: Mutex<Vec<FnEntry>>,
     /// 02.09b P7 (decision 2): Mutex — every worker's for-loops register
     /// iterators here (the GIL-era try_borrow/sleep retry loops dissolve).
-    pub iterators: Mutex<HashMap<u64, Gc<crate::iter::PyIterator>>>,
-    pub generators: Mutex<HashMap<u64, crate::interp::GenFrame>>,
+    pub iterators:
+        Mutex<HashMap<u64, Gc<crate::iter::PyIterator>, ap_obj::namehash::FxBuildHasher>>,
+    pub generators: Mutex<HashMap<u64, crate::interp::GenFrame, ap_obj::namehash::FxBuildHasher>>,
     /// Iterator ids are EVEN, generator ids ODD (both share the iterators
     /// table; disjoint namespaces prevent key collisions).
     /// 02.09b P7: atomics — two workers minting ids concurrently must never
@@ -810,8 +920,8 @@ impl Interpreter {
             builtins: builtins_d,
             functions: Mutex::new(Vec::new()),
             nested_functions: Mutex::new(Vec::new()),
-            iterators: Mutex::new(HashMap::new()),
-            generators: Mutex::new(HashMap::new()),
+            iterators: Mutex::new(Default::default()),
+            generators: Mutex::new(Default::default()),
             next_iter_id: std::sync::atomic::AtomicU64::new(2),
             next_gen_id: std::sync::atomic::AtomicU64::new(1),
             stdout: Mutex::new(Vec::new()),
@@ -877,14 +987,14 @@ impl Interpreter {
 
     pub fn write_out(&self, s: &str) -> Result<(), crate::Flow> {
         // B2/F1 (bughunt 2026-11-28): a payload carrying WTF-8 surrogate
-                                                       // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
-                                                       // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
-                                                       // with the position counted in code points across the written
-                                                       // string (probed vs 3.14.7: earlier buffered output stays flushed;
-                                                       // the failing write emits nothing). Mirror that here: flush the
-                                                       // buffered prefix first, then surface the exception instead of
-                                                       // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
-                                                       // UTF-8; release would mojibake).
+        // triplets is not valid UTF-8 — CPython's stdout TextIOWrapper is a
+        // strict utf-8 encoder and raises UnicodeEncodeError AT THE WRITE,
+        // with the position counted in code points across the written
+        // string (probed vs 3.14.7: earlier buffered output stays flushed;
+        // the failing write emits nothing). Mirror that here: flush the
+        // buffered prefix first, then surface the exception instead of
+        // pushing raw WTF-8 bytes at fd 1 (debug UB check aborts on invalid
+        // UTF-8; release would mojibake).
         if ap_obj::wtf8::has_surrogates(s) {
             {
                 let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());

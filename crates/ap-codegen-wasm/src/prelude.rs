@@ -4687,7 +4687,11 @@ fn binop(
             // fail-closed, never silently wrong (the smi path would wrap).
             f.instruction(&Instruction::LocalGet(15));
             f.instruction(&Instruction::If(BlockType::Empty));
-            abort_bigint_unsupported(f, strings, "wasm bigint unsupported: floordiv/div/bitwise/shift with a >i64 operand");
+            abort_bigint_unsupported(
+                f,
+                strings,
+                "wasm bigint unsupported: floordiv/div/bitwise/shift with a >i64 operand",
+            );
             f.instruction(&Instruction::End);
             // va
             f.instruction(&Instruction::LocalGet(3));
@@ -5149,7 +5153,12 @@ fn unary(
         funcs,
         code,
         FT_U_O,
-        &[(1, ValType::I32), (1, oref()), (1, ValType::I64), (1, bref())],
+        &[
+            (1, ValType::I32),
+            (1, oref()),
+            (1, ValType::I64),
+            (1, bref()),
+        ],
         |f| {
             // 2=op 3=x 4=v
             f.instruction(&Instruction::LocalGet(0));
@@ -6228,15 +6237,11 @@ pub fn emit_big_obj_drivers(
 /// Push the abort message $str for `msg` (registered in the segment image)
 /// and call aprt.abort_msg (import 1) — loud, non-recoverable, host renders
 /// the message and fails the run.
-fn abort_bigint_unsupported(
-    f: &mut Function,
-    strings: &mut StrTab,
-    msg: &str,
-) {
+fn abort_bigint_unsupported(f: &mut Function, strings: &mut StrTab, msg: &str) {
     let (off, len) = strings.push(msg);
     push_str_literal_seg(f, off, len);
     f.instruction(&Instruction::Call(1)); // aprt.abort_msg (import idx 1)
-    // abort never returns; keep the validator happy with an unreachable
+                                          // abort never returns; keep the validator happy with an unreachable
     f.instruction(&Instruction::Unreachable);
 }
 
@@ -6279,11 +6284,11 @@ fn big_obj_arith(
         code,
         FT_IOP_O,
         &[
-            (2, oref()),  // 3,4
+            (2, oref()),       // 3,4
             (4, ValType::I32), // 5=op 6=ka 7=kb 8=flip
-            (2, bref()),  // 9=A 10=B
+            (2, bref()),       // 9=A 10=B
             (2, ValType::I32), // 11=sa 12=sb
-            (1, bref()),  // 13=res
+            (1, bref()),       // 13=res
             (1, ValType::I32), // 14=scratch
         ],
         |f| {
@@ -6311,7 +6316,11 @@ fn big_obj_arith(
             f.instruction(&Instruction::I64Const(0));
             f.instruction(&Instruction::I64LeS);
             f.instruction(&Instruction::If(BlockType::Empty));
-            abort_bigint_unsupported(f, strings, "wasm bigint unsupported: % by a non-positive divisor");
+            abort_bigint_unsupported(
+                f,
+                strings,
+                "wasm bigint unsupported: % by a non-positive divisor",
+            );
             f.instruction(&Instruction::End);
             // r = FN_BIG_MOD_SMI(a, vb); box via INT_FROM_I64; Return
             f.instruction(&Instruction::LocalGet(3));
@@ -6337,7 +6346,11 @@ fn big_obj_arith(
             lget_cast(f, 4, T_INT);
             sget(f, T_INT, F_INT_KIND);
             f.instruction(&Instruction::If(BlockType::Empty));
-            abort_bigint_unsupported(f, strings, "wasm bigint unsupported: ** with a >i64 exponent");
+            abort_bigint_unsupported(
+                f,
+                strings,
+                "wasm bigint unsupported: ** with a >i64 exponent",
+            );
             f.instruction(&Instruction::End);
             push_big_of_int_obj(f, 3, 6);
             lget_cast(f, 4, T_INT);
@@ -6522,7 +6535,6 @@ fn big_mod_smi(
             f.instruction(&Instruction::LocalGet(8));
         },
     );
-
 }
 
 // ---------------------------------------------------------------------------
@@ -8222,9 +8234,8 @@ pub fn int_parse(
     let (ve_off, ve_len) = strings.push("invalid literal for int() with base 10: ");
     let (sq_off, sq_len) = strings.push("'");
     let (dq_off, dq_len) = strings.push("\"");
-    let (te_off, te_len) = strings.push(
-        "int() argument must be a string, a bytes-like object or a real number, not '",
-    );
+    let (te_off, te_len) = strings
+        .push("int() argument must be a string, a bytes-like object or a real number, not '");
     let (lim_a_off, lim_a_len) =
         strings.push("Exceeds the limit (4300 digits) for integer string conversion: value has ");
     let (lim_b_off, lim_b_len) =
@@ -8309,11 +8320,7 @@ pub fn int_parse(
     /// the text carries a single quote and no double quote. Reads L_TMP
     /// (has ') and L_T2 (has "); the segment offsets are passed in because a
     /// nested `fn` cannot capture them.
-    fn push_quote(
-        f: &mut Function,
-        dq: (u32, u32),
-        sq: (u32, u32),
-    ) {
+    fn push_quote(f: &mut Function, dq: (u32, u32), sq: (u32, u32)) {
         f.instruction(&Instruction::LocalGet(L_TMP));
         f.instruction(&Instruction::LocalGet(L_T2));
         f.instruction(&Instruction::I32Eqz);

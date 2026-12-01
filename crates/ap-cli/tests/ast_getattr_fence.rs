@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 // target-dir ladder and the debug calibration for every ap-cli fence suite.
 #[path = "common/probe_bin.rs"]
 mod probe_bin;
-use probe_bin::{ProbeProfile, DEBUG_DEADLINE_MULTIPLIER, RELEASE_BUILD_CMD, RELEASE_DEADLINE_SECS};
+use probe_bin::{
+    ProbeProfile, DEBUG_DEADLINE_MULTIPLIER, RELEASE_BUILD_CMD, RELEASE_DEADLINE_SECS,
+};
 
 // 2026-11-06 harness review: single-tenancy + memory-pressure preflight
 // for this suite (same lock file / metrics as the other suites' common
