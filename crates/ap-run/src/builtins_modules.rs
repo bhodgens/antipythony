@@ -2785,7 +2785,11 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
         // (1 byte == 1 code point) so the code-point engine matches byte
         // values; group text renders as str — callers that need bytes
         // re-encode (vendored tokenize.py find_cookie handles this).
-        Value::Bytes(b) => Ok(b.iter().map(|&c| c as char).collect::<String>().into_bytes()),
+        Value::Bytes(b) => Ok(b
+            .iter()
+            .map(|&c| c as char)
+            .collect::<String>()
+            .into_bytes()),
         other => {
             let _ = fname;
             Err(raise(
@@ -6547,7 +6551,10 @@ pub fn call_textwrap(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                     .transpose()?
                     .unwrap_or(70);
                 let mut out: Vec<u8> = Vec::new();
-                for (i, ln) in wrap_text_bytes(&text, width as usize).into_iter().enumerate() {
+                for (i, ln) in wrap_text_bytes(&text, width as usize)
+                    .into_iter()
+                    .enumerate()
+                {
                     if i > 0 {
                         out.push(b'\n');
                     }
@@ -12992,8 +12999,7 @@ fn strftime_fmt_b(fmt: &[u8], f9: &[i64; 9]) -> Vec<u8> {
             Some(b'M') => out.extend_from_slice(format!("{:02}", f9[4]).as_bytes()),
             Some(b'S') => out.extend_from_slice(format!("{:02}", f9[5]).as_bytes()),
             Some(b'a') => out.extend_from_slice(
-                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                    [(f9[6].rem_euclid(7)) as usize]
+                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(f9[6].rem_euclid(7)) as usize]
                     .as_bytes(),
             ),
             Some(b'A') => out.extend_from_slice(
@@ -14401,12 +14407,15 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
                 let data = bytes_arg(required(args, name)?)?;
-                let hex = hex_digest_of(name, &data);
+                // Issue #5: REAL hasher object model — the accumulated data
+                // rides <data> (like the shake XOF arm) so update()/copy()
+                // are live; digest/hexdigest COMPUTE per call instead of
+                // reading precomputed attrs.
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("hexdigest"), s(hex.clone()));
-                    let _ = attrs.set(s("digest"), Value::Bytes(Gc::new(hex_bytes(&hex))));
+                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    let _ = attrs.set(s("<alg>"), s(name));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(
                         s("block_size"),
@@ -14547,12 +14556,17 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                         ));
                     }
                 }
-                let hex = blake2_variable_hex(name, &data, ds, &key, &salt, &person);
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("hexdigest"), s(hex.clone()));
-                    let _ = attrs.set(s("digest"), Value::Bytes(Gc::new(hex_bytes(&hex))));
+                    // Issue #5: live-hasher shape — data + algorithm ride
+                    // <data>/<alg>; digest/hexdigest compute per call.
+                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    let _ = attrs.set(s("<alg>"), s(name));
+                    let _ = attrs.set(s("<blake_ds>"), i(ds as i64));
+                    let _ = attrs.set(s("<blake_key>"), Value::Bytes(Gc::new(key)));
+                    let _ = attrs.set(s("<blake_salt>"), Value::Bytes(Gc::new(salt)));
+                    let _ = attrs.set(s("<blake_person>"), Value::Bytes(Gc::new(person)));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(s("block_size"), i(if name == "blake2b" { 128 } else { 64 }));
                     let _ = attrs.set(s("digest_size"), i(ds as i64));
@@ -18979,6 +18993,177 @@ fn builtins_modules_stream_bytesio_alias(wrapper: &Value) -> Value {
     wrapper.clone()
 }
 
+/// Issue #5: does this _HASH object's <alg> start with "shake"? (shake XOF
+/// digest/hexdigest take a REQUIRED length; fixed-size hashers take none.)
+fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
+    match attrs.get(&s("<alg>")) {
+        Some(Value::Str(a)) => a.as_str().starts_with("shake"),
+        _ => false,
+    }
+}
+
+/// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
+/// marker dispatch reads/mutates the receiver's live <data> buffer).
+fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
+    let full = format!("<hashlib.hasher.{op}>");
+    let bm = PyObject::with_self(
+        ap_obj::ObjKind::BoundMethod,
+        full.as_str(),
+        Value::Obj(recv.clone()),
+    );
+    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&full));
+    Value::Obj(bm)
+}
+
+/// Issue #5: hasher ops over the live <data> buffer — args[0] is the hash
+/// object (BoundMethod self). Returns None when the shape doesn't match so
+/// the generic marker router keeps looking.
+pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>> {
+    let op = full.strip_prefix("<hashlib.hasher.")?.strip_suffix('>')?;
+    let recv = match args.first() {
+        Some(Value::Obj(o)) if o.name.ends_with("_HASH") => o.clone(),
+        _ => return Some(Some(Err(raise("TypeError", "missing self")))),
+    };
+    let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let alg = match attrs.get(&s("<alg>")) {
+        Some(Value::Str(a)) => a.as_str().to_string(),
+        _ => return Some(Some(Err(raise("SystemError", "hasher state lost")))),
+    };
+    let is_blake = attrs.get(&s("<blake_ds>")).is_some();
+    let ds: usize = if is_blake {
+        attrs
+            .get(&s("<blake_ds>"))
+            .and_then(|v| v.as_int())
+            .and_then(|n| n.to_i64())
+            .unwrap_or(64) as usize
+    } else {
+        0
+    };
+    let key: Vec<u8> = if is_blake {
+        match attrs.get(&s("<blake_key>")) {
+            Some(Value::Bytes(b)) => b.as_ref().clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let salt: Vec<u8> = if is_blake {
+        match attrs.get(&s("<blake_salt>")) {
+            Some(Value::Bytes(b)) => b.as_ref().clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let person: Vec<u8> = if is_blake {
+        match attrs.get(&s("<blake_person>")) {
+            Some(Value::Bytes(b)) => b.as_ref().clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    drop(attrs);
+    let data_of = || -> Result<Vec<u8>, Flow> {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&s("<data>")) {
+            Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
+            _ => Err(raise("SystemError", "hasher state lost")),
+        }
+    };
+    let set_data = |new: Vec<u8>| {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(new)));
+    };
+    let compute_hex = |data: &[u8]| -> String {
+        if is_blake {
+            blake2_variable_hex(&alg, data, ds, &key, &salt, &person)
+        } else {
+            hex_digest_of(&alg, data)
+        }
+    };
+    let r: BResult = (|| -> BResult {
+        match op {
+            "hexdigest" => {
+                let data = data_of()?;
+                Ok(s(compute_hex(&data)))
+            }
+            "digest" => {
+                let data = data_of()?;
+                Ok(Value::Bytes(Gc::new(hex_bytes(&compute_hex(&data)))))
+            }
+            "update" => {
+                let mut data = data_of()?;
+                let chunk = match args.get(1) {
+                    Some(Value::Bytes(b)) => b.as_ref().clone(),
+                    // CPython 3.14 update(str): "Strings must be encoded
+                    // before hashing" (probed live; differs from the ctor
+                    // message kept in bytes_arg).
+                    Some(Value::Str(_)) => {
+                        return Err(raise("TypeError", "Strings must be encoded before hashing"))
+                    }
+                    // CPython 3.14 update(non-buffer): "object supporting the
+                    // buffer API required" (probed live).
+                    Some(_) => {
+                        return Err(raise(
+                            "TypeError",
+                            "object supporting the buffer API required",
+                        ))
+                    }
+                    // CPython 3.14 update(): "HASH.update() takes exactly one
+                    // argument (0 given)" (probed live).
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "HASH.update() takes exactly one argument (0 given)",
+                        ))
+                    }
+                };
+                data.extend_from_slice(&chunk);
+                set_data(data);
+                Ok(Value::None)
+            }
+            "copy" => {
+                // CPython copy(): a NEW hash object with the SAME state.
+                let data = data_of()?;
+                let fresh = PyObject::new(ap_obj::ObjKind::Opaque, recv.name.as_str());
+                {
+                    let fa = fresh.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    for k in [
+                        "<data>",
+                        "<alg>",
+                        "name",
+                        "block_size",
+                        "digest_size",
+                        "<blake_ds>",
+                        "<blake_key>",
+                        "<blake_salt>",
+                        "<blake_person>",
+                    ] {
+                        if let Some(v) = {
+                            let ra = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            ra.get(&s(k)).map(|v| v.clone())
+                        } {
+                            let _ = fa.set(s(k), v);
+                        }
+                    }
+                }
+                *fresh.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = recv
+                    .repr_text
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                Ok(Value::Obj(fresh))
+            }
+            _ => Err(raise("SystemError", format!("hasher fn {op} unbound"))),
+        }
+    })();
+    Some(match r {
+        Err(Flow::Next) => None,
+        other => Some(other),
+    })
+}
+
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
         // Issue #16: `with select.epoll() as ep:` — special_call consults
@@ -19664,9 +19849,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     match name {
                         // A-2 item 1: shake XOF objects carry <data> and
-                        // require a length argument on digest/hexdigest;
-                        // fixed-size hashes carry precomputed hex/digest.
-                        "hexdigest" if attrs.get(&s("<data>")).is_some() => {
+                        // require a length argument on digest/hexdigest
+                        // (alg starts with "shake") — the OLD marker shape.
+                        "hexdigest"
+                            if attrs.get(&s("<data>")).is_some() && alg_is_shake(&attrs) =>
+                        {
                             let data = attrs.get(&s("<data>")).unwrap();
                             let alg = match attrs.get(&s("<alg>")) {
                                 Some(Value::Str(a)) => a.as_str().to_string(),
@@ -19681,7 +19868,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 Some(marker(&format!("<hashlib.shake_hexdigest.{alg}>")));
                             Some(Value::Obj(bm))
                         }
-                        "digest" if attrs.get(&s("<data>")).is_some() => {
+                        "digest" if attrs.get(&s("<data>")).is_some() && alg_is_shake(&attrs) => {
                             let data = attrs.get(&s("<data>")).unwrap();
                             let alg = match attrs.get(&s("<alg>")) {
                                 Some(Value::Str(a)) => a.as_str().to_string(),
@@ -19696,26 +19883,44 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 Some(marker(&format!("<hashlib.shake_digest.{alg}>")));
                             Some(Value::Obj(bm))
                         }
-                        "hexdigest" => attrs.get(&s("hexdigest")).map(|v| {
-                            let bm = PyObject::with_self(
-                                ap_obj::ObjKind::BoundMethod,
-                                "<hashlib.hexdigest>",
-                                v.clone(),
-                            );
-                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(marker("<hashlib.hexdigest>"));
-                            Value::Obj(bm)
-                        }),
-                        "digest" => attrs.get(&s("digest")).map(|v| {
-                            let bm = PyObject::with_self(
-                                ap_obj::ObjKind::BoundMethod,
-                                "<hashlib.digest>",
-                                v.clone(),
-                            );
-                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(marker("<hashlib.digest>"));
-                            Value::Obj(bm)
-                        }),
+                        // Issue #5: fixed-size hashers — digest/hexdigest/
+                        // update/copy are live methods over the <data> buffer.
+                        "hexdigest" if attrs.get(&s("<data>")).is_some() => {
+                            Some(bound_hasher_marker(o, "hexdigest"))
+                        }
+                        "digest" if attrs.get(&s("<data>")).is_some() => {
+                            Some(bound_hasher_marker(o, "digest"))
+                        }
+                        "update" if attrs.get(&s("<data>")).is_some() => {
+                            Some(bound_hasher_marker(o, "update"))
+                        }
+                        "copy" if attrs.get(&s("<data>")).is_some() => {
+                            Some(bound_hasher_marker(o, "copy"))
+                        }
+                        "hexdigest" if attrs.get(&s("<data>")).is_none() => {
+                            attrs.get(&s("hexdigest")).map(|v| {
+                                let bm = PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    "<hashlib.hexdigest>",
+                                    v.clone(),
+                                );
+                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(marker("<hashlib.hexdigest>"));
+                                Value::Obj(bm)
+                            })
+                        }
+                        "digest" if attrs.get(&s("<data>")).is_none() => {
+                            attrs.get(&s("digest")).map(|v| {
+                                let bm = PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    "<hashlib.digest>",
+                                    v.clone(),
+                                );
+                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(marker("<hashlib.digest>"));
+                                Value::Obj(bm)
+                            })
+                        }
                         "name" | "block_size" | "digest_size" => attrs.get(&s(name)),
                         _ => None,
                     }
@@ -19994,6 +20199,11 @@ pub fn call_native_marker_impl(
     // over the getcodec namespace receiver riding args[0]).
     if let Some(rest) = full.strip_prefix("_mbc.") {
         return crate::mbc::call_mbc(rest, args, &[]);
+    }
+    // Issue #5: hashlib hasher ops over the live <data> buffer — the hash
+    // object rides args[0] (BoundMethod self); update() mutates it.
+    if full.starts_with("<hashlib.hasher.") {
+        return call_hashlib_hasher(full, args).flatten();
     }
     // Issue #13: the mbc mixin method markers (`__ap_mbc__.encode` over the
     // wrapper instance riding args[0]); the codec name comes from the
@@ -20392,11 +20602,7 @@ fn attr_lookup_value(v: &Value, name: &str) -> Result<Value, Flow> {
                 Value::Obj(mo) if mo.kind == ap_obj::ObjKind::Module => {
                     format!("module '{}' has no attribute '{}'", mo.name, name)
                 }
-                _ => format!(
-                    "'{}' object has no attribute '{}'",
-                    v.type_name(),
-                    name
-                ),
+                _ => format!("'{}' object has no attribute '{}'", v.type_name(), name),
             };
             Err(raise("AttributeError", msg))
         }
@@ -21044,7 +21250,9 @@ pub fn call_builtin_values(
                                 rest.contains(&c)
                             }
                         }
-                        None => char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false),
+                        None => char::from_u32(c)
+                            .map(|ch| ch.is_whitespace())
+                            .unwrap_or(false),
                     }
                 };
                 let mut lo = 0usize;
@@ -21087,8 +21295,11 @@ pub fn call_builtin_values(
                     _ => None,
                 };
                 let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
-                let is_ws =
-                    |c: u32| char::from_u32(c).map(|ch| ch.is_whitespace()).unwrap_or(false);
+                let is_ws = |c: u32| {
+                    char::from_u32(c)
+                        .map(|ch| ch.is_whitespace())
+                        .unwrap_or(false)
+                };
                 let n = cps.len();
                 let mut parts: Vec<Vec<u32>> = Vec::new();
                 match sep {
@@ -21394,9 +21605,7 @@ pub fn call_builtin_values(
                     // a string ending ON a terminator leaves nothing here
                     // ("" -> [], "a\n" -> ['a'] / ['a\n']).
                     if line_start < src.len() {
-                        out.push(Value::Str(PyString::from_wtf8(
-                            src[line_start..].to_vec(),
-                        )));
+                        out.push(Value::Str(PyString::from_wtf8(src[line_start..].to_vec())));
                     }
                     return Ok(list(out));
                 }
@@ -22055,7 +22264,9 @@ pub fn call_builtin_values(
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // B2/F1: the fill is a CODE POINT (may be a surrogate).
                     let fill: u32 = match a(2) {
-                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        Some(Value::Str(f)) => {
+                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                        }
                         _ => b' ' as u32,
                     };
                     let len = x.len();
@@ -22137,7 +22348,9 @@ pub fn call_builtin_values(
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
                     // B2/F1: the fill is a CODE POINT (may be a surrogate).
                     let fill: u32 = match a(2) {
-                        Some(Value::Str(f)) => f.code_points().first().copied().unwrap_or(b' ' as u32),
+                        Some(Value::Str(f)) => {
+                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                        }
                         _ => b' ' as u32,
                     };
                     let len = x.len();
@@ -23893,15 +24106,19 @@ pub fn call_builtin_values(
                         // field = name[!conv][:spec]
                         let bang = field.iter().position(|&b| b == b'!');
                         let colon = field.iter().position(|&b| b == b':');
-                        let (name_bytes, conv, spec): (&[u8], Vec<u8>, Vec<u8>) = match (bang, colon)
-                        {
-                            (Some(p), Some(q)) if q > p => {
-                                (&field[..p], field[p + 1..q].to_vec(), field[q + 1..].to_vec())
-                            }
-                            (Some(p), _) => (&field[..p], field[p + 1..].to_vec(), Vec::new()),
-                            (None, Some(q)) => (&field[..q], Vec::new(), field[q + 1..].to_vec()),
-                            (None, None) => (&field[..], Vec::new(), Vec::new()),
-                        };
+                        let (name_bytes, conv, spec): (&[u8], Vec<u8>, Vec<u8>) =
+                            match (bang, colon) {
+                                (Some(p), Some(q)) if q > p => (
+                                    &field[..p],
+                                    field[p + 1..q].to_vec(),
+                                    field[q + 1..].to_vec(),
+                                ),
+                                (Some(p), _) => (&field[..p], field[p + 1..].to_vec(), Vec::new()),
+                                (None, Some(q)) => {
+                                    (&field[..q], Vec::new(), field[q + 1..].to_vec())
+                                }
+                                (None, None) => (&field[..], Vec::new(), Vec::new()),
+                            };
                         let name_str = String::from_utf8_lossy(name_bytes).into_owned();
                         let conv = String::from_utf8_lossy(&conv).into_owned();
                         let value: Value = if name_str.is_empty() {

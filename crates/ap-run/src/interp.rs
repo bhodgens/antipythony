@@ -6591,6 +6591,30 @@ fn call_value_inner_impl(
                             {
                                 return Ok(builtins::interned_type(interp, &so.name));
                             }
+                            // Issue #5: hashlib hash objects report
+                            // _hashlib.HASH (bare "HASH" __name__; the
+                            // qualified form is the repr), and their bound
+                            // method markers report CPython's
+                            // builtin_function_or_method.
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name.ends_with("_HASH") {
+                                let t = builtins::interned_type(interp, "_hashlib.HASH");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class '_hashlib.HASH'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
+                            if so.kind == ap_obj::ObjKind::BoundMethod
+                                && so.name.starts_with("<hashlib.")
+                            {
+                                return Ok(builtins::interned_type(
+                                    interp,
+                                    "builtin_function_or_method",
+                                ));
+                            }
                         }
                     }
                     // Class-statement keyword marker (lowering): the class-creation
@@ -9281,6 +9305,35 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, &so.name));
                                     }
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name.ends_with("_HASH")
+                                    {
+                                        // Issue #5: hashlib hash objects report
+                                        // _hashlib.HASH — bare "HASH" __name__,
+                                        // the qualified form is the repr.
+                                        let t = builtins::interned_type(interp, "_hashlib.HASH");
+                                        if let Value::Obj(to) = &t {
+                                            let mut rep = to
+                                                .repr_text
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if rep.is_none() {
+                                                *rep = Some("<class '_hashlib.HASH'>".to_string());
+                                            }
+                                        }
+                                        return Ok(t);
+                                    }
+                                    // Issue #5: hashlib hasher bound markers
+                                    // report builtin_function_or_method (bound
+                                    // C method), not "method".
+                                    if so.kind == ap_obj::ObjKind::BoundMethod
+                                        && so.name.starts_with("<hashlib.")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "builtin_function_or_method",
+                                        ));
+                                    }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && so.name.starts_with("<itemgetter:")
                                     {
@@ -9419,6 +9472,29 @@ fn call_value_inner_impl(
                                                     } else {
                                                         o.name.as_str().to_string()
                                                     }
+                                                } else if o.kind == ap_obj::ObjKind::Opaque
+                                                    && o.name.ends_with("_HASH")
+                                                {
+                                                    // Issue #5: hashlib hash objects
+                                                    // are _hashlib.HASH (bare __name__
+                                                    // "HASH"; qualified form is repr).
+                                                    let t = builtins::interned_type(
+                                                        interp,
+                                                        "_hashlib.HASH",
+                                                    );
+                                                    if let Value::Obj(to) = &t {
+                                                        let mut rep = to
+                                                            .repr_text
+                                                            .lock()
+                                                            .unwrap_or_else(|p| p.into_inner());
+                                                        if rep.is_none() {
+                                                            *rep = Some(
+                                                                "<class '_hashlib.HASH'>"
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    return Ok(t);
                                                 } else if o.kind == ap_obj::ObjKind::Function
                                                     && o.attrs
                                                         .lock()
@@ -14283,6 +14359,25 @@ fn class_protocol_builtin(
                             })
                             .unwrap_or_else(|| "Thread".to_string());
                         let t = crate::builtins::interned_type(interp, &cls);
+                        return Some(Ok(t));
+                    }
+                    // Issue #5: hashlib hash objects are _hashlib.HASH —
+                    // __name__ bare "HASH", repr <class '_hashlib.HASH'>.
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name.ends_with("_HASH") {
+                        let t = crate::builtins::interned_type(interp, "_hashlib.HASH");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_hashlib.HASH'>".to_string());
+                            }
+                        }
+                        return Some(Ok(t));
+                    }
+                    // Issue #5: hashlib hasher bound markers report CPython's
+                    // builtin_function_or_method (bound C method), not "method".
+                    if o.kind == ap_obj::ObjKind::BoundMethod && o.name.starts_with("<hashlib.") {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
                         return Some(Ok(t));
                     }
                 }

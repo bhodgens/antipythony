@@ -2328,6 +2328,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "itemgetter".to_string()
                 }
+                // Issue #5: hashlib hasher bound markers report CPython's
+                // builtin_function_or_method (bound C method), not "method".
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BoundMethod
+                        && o.name.starts_with("<hashlib.") =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
             };
@@ -4834,7 +4843,26 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             .insert(name.to_string(), v.clone());
         return v;
     }
-    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, name));
+    // Issue #38: interned BUILTIN types whose stored name carries a module
+    // path ('_hashlib.HASH') mint with the BARE last component as the
+    // object name — type(h).__name__/__qualname__ are the post-final-dot
+    // component (CPython: 'HASH'), while the class repr keeps the full
+    // path via repr_text ('<class '_hashlib.HASH'>').
+    // typing._GenericAlias stays DOTTED: io19 pins type(C[int]).__module__
+    // == "typing" off this object's name, and its repr override below
+    // already carries the full path (issue #19).
+    let obj_name = if name == "typing._GenericAlias" {
+        name.to_string()
+    } else {
+        name.rsplit('.').next().unwrap_or(name).to_string()
+    };
+    let t = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::Type, &obj_name));
+    if obj_name != name {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class '{name}'>"));
+        }
+    }
     // 02.08 gap re-verify (issue #19): the typing._GenericAlias interned
     // type reprs `<class 'typing._GenericAlias'>` (CPython: the class lives
     // in typing; the bare-name default would render <class '_GenericAlias'>).
@@ -4842,6 +4870,15 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         if let Value::Obj(to) = &t {
             *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some("<class 'typing._GenericAlias'>".to_string());
+        }
+    }
+    // Plan 10 S2 slice 3: the weakref ref type is the interned "ref"
+    // Type whose __name__ reads "ReferenceType" (CPython: the class
+    // object IS weakref.RefType with __name__ "ReferenceType").
+    if name == "ref" {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 'ReferenceType'>".to_string());
         }
     }
     interp
