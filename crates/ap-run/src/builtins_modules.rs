@@ -21372,6 +21372,117 @@ pub fn call_builtin_values(
                 // (was: both copied in full before splitting).
                 // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
                 // one character (and never whitespace).
+                // issue #98: ASCII receiver (+ ASCII separator when given) —
+                // byte == code-point, so the pre-B2 borrowed-&str split
+                // (FP-SPLIT-FUSE: one allocation per piece) is exact; the
+                // cps walk below paid Vec<u32> receiver + Vec<Vec<u32>>
+                // pieces + per-piece re-encode.
+                let sep_v_probe = a(1);
+                let ascii_shape = matches!(&recv, Value::Str(x) if x.is_ascii())
+                    && match &sep_v_probe {
+                        Some(Value::Str(sp)) => sp.is_ascii(),
+                        _ => true,
+                    };
+                if ascii_shape {
+                    let Value::Str(x) = &recv else {
+                        unreachable!("ascii_shape checked the receiver");
+                    };
+                    let v: &str = x.as_str();
+                    let sep: Option<&str> = match &sep_v_probe {
+                        Some(Value::Str(sp)) => Some(sp.as_str()),
+                        _ => None,
+                    };
+                    let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
+                    let parts: Vec<Value> = match (sep, fname) {
+                        (None, "split") => {
+                            let mut out: Vec<Value> = Vec::new();
+                            let mut rest = v;
+                            let mut left = maxsplit;
+                            loop {
+                                rest = rest.trim_start();
+                                if rest.is_empty() {
+                                    break;
+                                }
+                                if left == 0 {
+                                    out.push(Value::Str(PyString::new(rest)));
+                                    break;
+                                }
+                                match rest.find(char::is_whitespace) {
+                                    Some(p) => {
+                                        out.push(Value::Str(PyString::new(&rest[..p])));
+                                        rest = &rest[p..];
+                                        left -= 1;
+                                    }
+                                    None => {
+                                        out.push(Value::Str(PyString::new(rest)));
+                                        break;
+                                    }
+                                }
+                            }
+                            out
+                        }
+                        (None, "rsplit") => {
+                            let mut out: Vec<Value> = Vec::new();
+                            let mut rest = v;
+                            let mut left = maxsplit;
+                            loop {
+                                rest = rest.trim_end();
+                                if rest.is_empty() {
+                                    break;
+                                }
+                                if left == 0 {
+                                    out.push(Value::Str(PyString::new(rest)));
+                                    break;
+                                }
+                                match rest.rfind(char::is_whitespace) {
+                                    Some(p) => {
+                                        out.push(Value::Str(PyString::new(&rest[p + 1..])));
+                                        rest = &rest[..=p];
+                                        left -= 1;
+                                    }
+                                    None => {
+                                        out.push(Value::Str(PyString::new(rest)));
+                                        break;
+                                    }
+                                }
+                            }
+                            out.reverse();
+                            out
+                        }
+                        (Some(sp), "split") => {
+                            if sp.is_empty() {
+                                return Err(raise("ValueError", "empty separator"));
+                            }
+                            if maxsplit < 0 {
+                                v.split(sp)
+                                    .map(|piece| Value::Str(PyString::new(piece)))
+                                    .collect()
+                            } else {
+                                v.splitn(maxsplit as usize + 1, sp)
+                                    .map(|piece| Value::Str(PyString::new(piece)))
+                                    .collect()
+                            }
+                        }
+                        (Some(sp), "rsplit") => {
+                            if sp.is_empty() {
+                                return Err(raise("ValueError", "empty separator"));
+                            }
+                            let mut out: Vec<Value> = if maxsplit < 0 {
+                                v.rsplit(sp)
+                                    .map(|piece| Value::Str(PyString::new(piece)))
+                                    .collect()
+                            } else {
+                                v.rsplitn(maxsplit as usize + 1, sp)
+                                    .map(|piece| Value::Str(PyString::new(piece)))
+                                    .collect()
+                            };
+                            out.reverse();
+                            out
+                        }
+                        _ => return Err(raise("ValueError", "empty separator")),
+                    };
+                    return Ok(list(parts));
+                }
                 let cps: Vec<u32> = match &recv {
                     Value::Str(x) => x.code_points(),
                     _ => {
@@ -21515,6 +21626,22 @@ pub fn call_builtin_values(
                     None => -1,
                 };
                 if let Value::Str(x) = &recv {
+                    // issue #98: all-ASCII shapes (receiver, old, new) —
+                    // byte matching equals code-point matching, and Rust's
+                    // str::replace/replacen are the pre-B2 memchr-backed
+                    // paths. CPython's count semantics match replacen.
+                    if x.is_ascii() && old_b.is_ascii() && new_b.is_ascii() {
+                        let src = x.as_str();
+                        let old_s =
+                            std::str::from_utf8(&old_b).expect("ascii-checked old is utf-8");
+                        let new_s =
+                            std::str::from_utf8(&new_b).expect("ascii-checked new is utf-8");
+                        return Ok(Value::Str(PyString::new(if count < 0 {
+                            src.replace(old_s, new_s)
+                        } else {
+                            src.replacen(old_s, new_s, count as usize)
+                        })));
+                    }
                     return Ok(Value::Str(PyString::from_wtf8(replace_bytes(
                         x.as_bytes(),
                         &old_b,
@@ -21547,6 +21674,49 @@ pub fn call_builtin_values(
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // issue #98: ASCII receiver + ASCII needle — byte
+                    // indices ARE code-point indices, so the pre-B2 slice
+                    // arithmetic and the memchr-backed str::find/rfind are
+                    // exact here (the B2/F1 byte walk below re-derived the
+                    // same answer at ~10x the cost via cp_byte_offset).
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        let window = &src[lo..hi];
+                        let pos = if fname == "rfind" || fname == "rindex" {
+                            window.rfind(sub_s)
+                        } else {
+                            window.find(sub_s)
+                        };
+                        return Ok(match pos {
+                            Some(p) => i((lo + p) as i64),
+                            None => {
+                                if fname == "index" || fname == "rindex" {
+                                    return Err(raise("ValueError", "substring not found"));
+                                }
+                                i(-1)
+                            }
+                        });
+                    }
                     // CPython slice semantics for the optional [start[, end]]
                     // bounds (negative -> from the end, clamped). The bounds
                     // and the answer are CODE-POINT indices.
@@ -21606,6 +21776,32 @@ pub fn call_builtin_values(
                 };
                 if let Value::Str(x) = &recv {
                     // Optional [start[, end]] slice bounds, same shape as find.
+                    // issue #98: ASCII receiver + ASCII needle — byte ==
+                    // code-point arithmetic, pre-B2 str::matches path.
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        return Ok(i(src[lo..hi].matches(sub_s).count() as i64));
+                    }
                     let src = x.as_bytes();
                     let n = x.len() as i64;
                     let bound = |v: Option<i64>, dflt: i64| -> usize {

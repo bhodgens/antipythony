@@ -1829,22 +1829,33 @@ pub fn call_method(
                 }
             })
         }
-        (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
-        (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
+        // issue #98: the B2/F1 leaf-B rewrite made upper/lower walk
+        // code_points() -> Vec<u32> -> from_code_points (three heap buffers
+        // per call). Surrogate-free receivers (every PyString whose repr is
+        // Ascii/Unicode — see as_str_opt) take the pre-leaf-B `str` case-map
+        // path back; a lone-surrogate receiver keeps the exact WTF-8 walk.
+        (Value::Str(s), "upper") => Some(Ok(match s.as_str_opt() {
+            Some(text) => Value::Str(PyString::new(text.to_uppercase())),
+            None => Value::Str(PyString::from_code_points(
+                s.code_points()
+                    .into_iter()
+                    .flat_map(|cp| match char::from_u32(cp) {
+                        Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                        None => vec![cp],
+                    }),
+            )),
+        })),
+        (Value::Str(s), "lower") => Some(Ok(match s.as_str_opt() {
+            Some(text) => Value::Str(PyString::new(text.to_lowercase())),
+            None => Value::Str(PyString::from_code_points(
+                s.code_points()
+                    .into_iter()
+                    .flat_map(|cp| match char::from_u32(cp) {
+                        Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+                        None => vec![cp],
+                    }),
+            )),
+        })),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
             // join input and needs none of the iterable protocol — read
@@ -2670,8 +2681,28 @@ pub fn call_method(
 /// same borrowed pieces, so output bytes cannot diverge between them.
 fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
     // B2/F1 step 11: pieces are WTF-8 BYTES (a piece may carry a lone
-    // surrogate; a `&str` cannot). Every non-surrogate piece lands
+    // surrogate; a `str` cannot). Every non-surrogate piece lands
     // byte-identical to the old writer.
+    // issue #98: all-ASCII shape (separator + every piece) — no surrogate is
+    // constructible, so skip the full-buffer UTF-8 validation that
+    // from_wtf8 pays per join and use the pre-B2 String writer directly.
+    if sep.is_ascii()
+        && parts
+            .iter()
+            .all(|p| matches!(p, Value::Str(x) if x.is_ascii()))
+    {
+        let sep_s = sep.as_str();
+        let mut out = String::with_capacity(total + sep_s.len() * parts.len().saturating_sub(1));
+        for (n, piece) in parts.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        return Value::Str(PyString::new(out));
+    }
     let sep = sep.as_bytes();
     let mut out = Vec::with_capacity(total + sep.len() * parts.len().saturating_sub(1));
     for (n, piece) in parts.iter().enumerate() {
