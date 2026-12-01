@@ -116,3 +116,24 @@ Pre-fix verified RED: `PY __entries FAIL 'type' object has no attribute
   before landing; only the payload-exact fix remains.
 - The workspace gate fresh-dir protocol stays blocked by gh #87/#91
   (documented-excluded; the named differentials were run explicitly).
+
+## Post-commit re-verify (main @ c0ed7462, CARGO_TARGET_DIR pinned)
+
+NOTE the harness gotcha this session hit: `cargo test` without
+CARGO_TARGET_DIR exported resolves suites' antipythony() to
+`target/release/antipythony` (the config.toml target-dir redirect does
+NOT set the env var) — a STALE binary that answered the OLD face. With
+the env pinned to target-0304c (fresh 04:28 build):
+
+- t5_entries_differential 1/0 GREEN (x2), t5_heaptype 1/0 GREEN
+- t5_forkexec 10/0, t5_ctypes 7/0, t5_openfd 2/0, t5_cppfn 2/0,
+  t5_descfunc 2/0 — GREEN
+- tier_mode 3/0, stdlib 52/0, build_ext_gate 8/0 (solo; 1 concurrent-
+  lane flake, gh #87 class) — GREEN
+- t5_release_chain_smoke RED at the new wall (see the gate section)
+
+Issues: gh #84 commented (landing evidence), gh #87 commented
+(amplification + suspect-write-site audit list), gh #93 FILED
+(build-ext FromSpec extensions never get the block face — the header
+macro maps PyType_FromSpec to the flat shim, so the token fallback is
+the only identity; durable fix shape inside).
