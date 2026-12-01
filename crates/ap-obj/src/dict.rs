@@ -526,6 +526,64 @@ impl PyDict {
         self.contains_key(key)
     }
 
+    /// Issue #83: pre-hashed containment (the twin of `get_hashed`). The
+    /// tree-tier `k in d` path hashed the query TWICE per step — once for
+    /// the unhashable TypeError check (ops::hash) and again inside
+    /// `contains_key`. For Int/Str queries both hashes are cheap (Smi
+    /// hash_i64, cached str hash); for Tuple queries the second hash
+    /// re-walked every element, and for Frozen queries it re-snapshotted
+    /// AND re-hashed every element a second time. Bit-identical to
+    /// `contains_key` for the same (key, h) pair: `contains_key`'s
+    /// unhashable-key answer (hash_of Err -> false) must be replicated by
+    /// the caller only when it did NOT compute `h` (Err = not present).
+    pub fn contains_hashed(&self, key: &Value, h: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::probe(&state, key, h).slot.is_some()
+    }
+
+    /// Issue #83: STRICT pre-hashed three-state containment — the general
+    /// (any-value-key) twin of `probe_str_decidable`, consuming the
+    /// caller's already-computed hash so a Tuple/Frozen query hashes once
+    /// per step, not twice. `Some(hit)` is definitive; `None` = ABSTAIN:
+    /// the probe chain met an `Obj` key, whose `values_eq` arm against a
+    /// builtin query (int-payload, str-payload, bytes/memoryview buffer,
+    /// NamedTuple `<values>`, weakref-token) is not statically decidable
+    /// inside ap-obj. Callers MUST replay the generic probe (or the
+    /// interpreter-level path) on abstain, making the answer
+    /// bit-identical by construction: every non-Obj key arm vs a non-Obj
+    /// query is exactly `values_eq` (the generic probe's own terminal).
+    fn probe_hashed_decidable(state: &DictState, key: &Value, h: u64) -> Option<bool> {
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Some(false),
+                ix if ix >= 0 => {
+                    if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        match &entry.key {
+                            Value::Obj(_) => return None,
+                            other => {
+                                if values_eq(other, key) {
+                                    return Some(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// Blocking variant of `probe_hashed_decidable` (same lock posture as
+    /// `contains_key`; no user code runs inside the borrow).
+    pub fn contains_hashed_decidable(&self, key: &Value, h: u64) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::probe_hashed_decidable(&state, key, h)
+    }
+
     /// `d.pop(key)` — remove and return the value; `None` when absent.
     pub fn pop(&self, key: &Value) -> Option<Value> {
         let h = Self::hash_of(key).ok()? as u64;
@@ -1339,8 +1397,19 @@ impl PySet {
 
     /// Element hashes for `hash::hash_frozenset_lanes` (S-01-26's
     /// `hash(frozenset([1,2])) == hash(frozenset([2,1]))` requirement).
+    /// Issue #83: borrowed scan (foreach_ref posture) — the old shape
+    /// snapshot-cloned every element (`elements_snapshot`) before hashing.
+    /// The fold is order-INdependent (XOR), and py_hash is a pure function,
+    /// so the multiset of hashes is identical either way: bit-identical.
     pub fn element_hashes(&self) -> Result<Vec<i64>, PyException> {
-        self.elements_snapshot().iter().map(hash::py_hash).collect()
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(state.size);
+        for bucket in state.elements.values() {
+            for e in bucket.iter() {
+                out.push(hash::py_hash(e)?);
+            }
+        }
+        Ok(out)
     }
 }
 
