@@ -710,10 +710,9 @@ const OPEN_CASES: &[(&str, &str)] = &[
         "d2_big_literal",
         "D2: owned by leaf fix-wasm-bigint (issue #31)",
     ),
-    (
-        "d10_int_precision",
-        "D10: owned by leaf fix-wasm-bigint (issue #31)",
-    ),
+    // d10_int_precision was flipped out of OPEN_CASES by issue #73: the
+    // equality row (9007199254740993 == 9007199254740992) was FN_BIG_CMP's
+    // inverted equal-limb branch, not an f64 promotion, and now passes.
 ];
 
 /// Emit-order proof (leaf i61, issue #61): function indices ARE emit order, so
