@@ -5622,8 +5622,14 @@ fn big_cmp(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::LocalSet(9));
             f.instruction(&Instruction::Block(BlockType::Empty));
             f.instruction(&Instruction::Loop(BlockType::Empty));
+            // issue #73: leave the walk the moment a DIFFERING limb decides
+            // the comparison (mc != 0). The old shape put an `I32Eqz` in
+            // front of this BrIf, so mc == 0 (the INITIAL state — "equal so
+            // far") exited the block on the FIRST iteration: big_cmp
+            // returned 0 for every equal-length pair, and the opposite-sign
+            // ADD arm in FN_BIG_ADDSIG (cmp == 0 -> zero int) turned
+            // `-9 + 1` into 0.
             f.instruction(&Instruction::LocalGet(9));
-            f.instruction(&Instruction::I32Eqz);
             f.instruction(&Instruction::BrIf(1));
             f.instruction(&Instruction::LocalGet(8));
             f.instruction(&Instruction::I32Eqz);

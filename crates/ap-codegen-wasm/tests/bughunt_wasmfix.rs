@@ -620,6 +620,49 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "17\n2\nValueError: invalid literal for int() with base 10: 'zz'\n12\n5\n2\n",
         0,
     ),
+    // ---- issue #73: `a + b` with a NEGATIVE operand printed 0 ----
+    // Root cause: FN_BIG_CMP's equal-length limb walk exited on the FIRST
+    // iteration (an `I32Eqz` sat in front of the BrIf meant to leave the loop
+    // once a differing limb had decided the comparison), so cmp == 0 for
+    // EVERY equal-length magnitude pair. Opposite-sign ADD with both
+    // magnitudes nonzero takes FN_BIG_ADDSIG's cmp==0 arm, which returns a
+    // zero int. Negatives always materialize as kind=1 (FN_INT_FROM_I64's
+    // smi test covers [0, 2^32-1] only), so any `+` touching a negative hit
+    // this path. Full sign table, literal + variable + loop-var + function.
+    (
+        "i73_neg_add_signs",
+        "print(-9 + 1)\nprint(5 + -9)\nprint(-9 + -1)\nprint(-1 + -1)\nprint(0 + -9)\nprint(-9 + 0)\nprint(-9 - 1)\nprint(-9 * 2)\nprint(-(9) + 1)\n",
+        "-8\n-4\n-10\n-2\n-9\n-9\n-10\n-18\n-8\n",
+        0,
+    ),
+    (
+        "i73_neg_add_vars_fn_loop",
+        "a = -9\nb = 1\nprint(a + b)\nbase = -9\nfor i in range(2):\n    print(base + i)\ndef f(x, y):\n    return x + y\nprint(f(-9, 1))\nprint(f(5, -9))\n",
+        "-8\n-9\n-8\n-8\n-4\n",
+        0,
+    ),
+    // the positive shapes must stay byte-exact.
+    (
+        "i73_pos_add_still_ok",
+        "print(3 + 4)\nprint(1000000 + 1)\n",
+        "7\n1000001\n",
+        0,
+    ),
+    // same root cause, comparison face: two ints of EQUAL limb count that
+    // differ were reported equal (`-9 == -1` -> True).
+    (
+        "i73_big_cmp_equal_limbs",
+        "print(-9 == -1)\nprint(-9 == -9)\nprint(-9 > -1)\nprint(-9 < -1)\nprint((2 ** 64 - 1) == (2 ** 64 - 2))\nprint(2 ** 64 == 2 ** 64)\n",
+        "False\nTrue\nFalse\nTrue\nFalse\nTrue\n",
+        0,
+    ),
+    // and the multi-limb opposite-sign ADD it unblocks.
+    (
+        "i73_big_opposite_sign_add",
+        "print(-(2 ** 64) + 1)\nprint(2 ** 64 - (2 ** 64 - 1))\n",
+        "-18446744073709551615\n1\n",
+        0,
+    ),
 ];
 
 /// Replace every `0x<hex>` run with the literal `0xADDR` — the masking
