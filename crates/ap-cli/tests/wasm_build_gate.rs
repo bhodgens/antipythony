@@ -66,13 +66,19 @@ fn assert_binary_magic(path: &Path) {
 }
 
 fn cli_bin(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("test exe path");
-    // <target>/<profile>/deps/<test-binary> → <target>/<profile>/<name>
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("profile dir")
-        .to_path_buf();
+    // Resolve the CLI/host binaries via the workspace ladder
+    // (tests/common/probe_bin.rs::target_root, same as build_ext_gate.rs):
+    // cargo may place THIS integration-test binary under
+    // build/ap-cli/<hash>/out/, so current_exe()-relative math is unreliable.
+    // CARGO_TARGET_DIR first, else the .cargo/config.toml redirect target-0304c
+    // (cargo does NOT export that redirect to test processes).
+    let profile_dir = match std::env::var("CARGO_TARGET_DIR") {
+        Ok(d) => std::path::PathBuf::from(d).join("debug"),
+        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target-0304c")
+            .join("debug"),
+    };
     let cand = profile_dir.join(name);
     assert!(
         cand.exists(),
