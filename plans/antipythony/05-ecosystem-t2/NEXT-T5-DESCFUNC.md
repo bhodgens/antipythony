@@ -2,8 +2,9 @@
 # PAST the 'str' object is not callable TypeError AND the __module__
 # AttributeError; new stop = the pybind enum-instance caster SIGSEGV (gh #82)
 
-Leaf T5-DESCFUNC (main checkout, base main @ 5e5af56f; 2 rounds used,
-honest-stop per the leaf contract).
+Leaf T5-DESCFUNC (main checkout, base main @ 5e5af56f + sibling restore
+d8cf0e5b in-tree; 2 rounds used, honest-stop per the leaf contract).
+Landed as commit aee02252 on main.
 
 ## (1) Reproduce
 
@@ -142,12 +143,13 @@ CPython 3.14 die at shutdown GC); the CPython-arm cc needs
 
 - Round budget: 2/2 consumed. The gh #82 wall (FromSpec heaptype BLOCK +
   enum-instance casting) is the filed remainder — LANDABLE, one leaf.
-- The workspace `cargo test --workspace` green gate: the sibling
-  target-wsfix lane (7:12PM) was running with 8 pre-existing failures
-  visible mid-run (hybrid_gate 6, a3_utime 1 — the OPAQUENAME record's
-  known RED set family) and never printed GATE-DONE; this leaf's own
-  fresh-dir workspace run landed in target-gate (result recorded in the
-  parent verify step).
+- Workspace gate (fresh-dir target-gate, this leaf's own lane): 156
+  suites, **1045 passed / 1 failed / 21 ignored** — the 1 failure is
+  t5_release_chain_smoke at the gh #82 wall (see SMOKE PIN NOTE). Every
+  other suite 0 failed. The sibling 7:12PM target-wsfix lane's mid-run
+  failures (hybrid 6 + a3_utime) were repaired by the sibling's own
+  wsfix-restore wave (d8cf0e5b, in-tree before this leaf's commit) and
+  did not reproduce in this lane.
 - FUZZ_SEEDS.txt (+55 lines) and .hermes/audits/2026-11-30-workspace-red-fixes.md
   are sibling-session edits left untouched.
 - The probe /tmp/t5_torch2.py, /tmp/t5df_repro.py and /tmp/apdf scratch
