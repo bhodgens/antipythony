@@ -346,9 +346,16 @@ struct Lowerer<'a> {
 struct LoopCtx {
     cont: BlockId,
     brk: BlockId,
+    /// Issue #85 (a): `Lowerer::cleanups.len()` at loop entry, i.e. the
+    /// exception scopes that ENCLOSE the loop. A break/continue leaves
+    /// exactly the scopes opened after this depth (a `break` out of an inner
+    /// loop must not pop an outer `try`'s record, and a `continue` whose
+    /// `try` wraps the loop runs that `finally` ONCE, on the region's own
+    /// normal-exit copy, not at the jump).
+    cleanups: usize,
 }
 
-/// One exception scope a `return` must unwind (issue #74).
+/// One exception scope an exit must unwind (issue #74, extended by #85).
 #[derive(Debug, Clone)]
 struct Cleanup {
     /// The region whose record / `finally` this scope owns.
@@ -362,6 +369,14 @@ struct Cleanup {
     /// time: the statement borrow inside `lower_try` is shorter than the
     /// lifetime the block-lowering loop would need.
     finalbody: Vec<Stmt>,
+    /// Issue #85 (b): for a HANDLER body, the unwind trampoline a HELPER
+    /// FAILURE (or an explicit `raise`) in the body must jump to — it stages
+    /// the in-flight exception, runs the try's owed `finally`, then re-raises
+    /// outward. `None` for a protected body (its failures go to its own
+    /// dispatch, which already runs the `finally` on the unwind path, #69)
+    /// and for a handler body with no `finally` (nothing is owed, so the
+    /// enclosing dispatch is the right target — issue #69 pin 14).
+    unwind: Option<BlockId>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -397,17 +412,43 @@ impl<'a> Lowerer<'a> {
     }
 
     fn push_inst(&mut self, inst: Inst) {
-        let b = &mut self.func.blocks[self.cur.0 as usize];
+        let cur = self.cur.0 as usize;
+        let first = self.func.blocks[cur].insts.is_empty();
+        let target = if first { self.failure_target() } else { None };
+        let b = &mut self.func.blocks[cur];
         // Issue #69: the FIRST instruction lowered into a block fixes the
         // block's helper-failure dispatch, from the semantic region stack
         // open right here (see `Block::raise_dispatch`). First-wins on
         // purpose: the tail of a protected body is lowered after the region
         // is popped (`PopExcInfo`), and that must not downgrade the block's
         // failure edge to the enclosing region.
-        if b.insts.is_empty() {
-            b.raise_dispatch = self.regions.last().map(|(_, d)| *d);
+        //
+        // Issue #85 (b): inside a HANDLER body that owes a `finally` the
+        // answer is the handler's unwind trampoline, not the enclosing
+        // dispatch — a helper failure there must run the `finally` before
+        // the exception leaves the frame.
+        if first {
+            b.raise_dispatch = target;
         }
         b.insts.push(inst);
+    }
+
+    /// The block a HELPER FAILURE (or an explicit `raise`) in the block being
+    /// lowered must jump to — issue #69's `Block::raise_dispatch`, refined by
+    /// #85 (b).
+    ///
+    /// Innermost scope first: a protected body's own dispatch already runs
+    /// that region's `finally` on its unwind path, so it stays the target. A
+    /// handler body has no dispatch of its own (its record is popped at
+    /// entry, and routing there would re-enter the same handler — a re-match
+    /// loop), so a failure belongs to the enclosing scope — UNLESS the
+    /// handler still owes this try's `finally`, in which case it must run
+    /// first, via the trampoline the cleanups entry carries.
+    fn failure_target(&self) -> Option<BlockId> {
+        match self.cleanups.last() {
+            Some(c) if !c.pop && c.unwind.is_some() => c.unwind,
+            _ => self.regions.last().map(|(_, d)| *d),
+        }
     }
 
     fn set_term(&mut self, term: Terminator) {
@@ -550,6 +591,7 @@ impl<'a> Lowerer<'a> {
                 self.loops.push(LoopCtx {
                     cont: cond_b,
                     brk: brk_b,
+                    cleanups: self.cleanups.len(),
                 });
                 self.lower_stmts(body)?;
                 self.loops.pop();
@@ -588,7 +630,24 @@ impl<'a> Lowerer<'a> {
                 } else {
                     ctx.cont
                 };
-                self.set_term(Terminator::Goto(target));
+                // Issue #85 (a): the jump is a frame-block-stack exit, not a
+                // bare Goto. Every exception scope opened INSIDE this loop
+                // body is left by the edge, so its `PushExcInfo` record must
+                // be popped and its owed `finally` run — otherwise (i) the
+                // edge leaves the region live and the cfg verifier rejects
+                // the whole body ("region N: block M exits protected region
+                // without PopExcInfo" → tier-0 fallback, the issue's
+                // symptom) and (ii) a `break` inside `try/finally` silently
+                // skips the `finally` (the wrong-answer half). Scopes that
+                // ENCLOSE the loop (`ctx.cleanups`) are untouched: the jump
+                // lands inside them, and a `try` wrapping the loop rides to
+                // its own normal-exit copy.
+                if !self.unwind_cleanups(ctx.cleanups)? {
+                    self.set_term(Terminator::Goto(target));
+                }
+                // A `finally` that raised or returned already terminated the
+                // path (and discarded the pending jump); the continuation
+                // block below is then dead code, exactly like `return`.
                 let b = self.func.new_block();
                 self.cur = b;
                 self.func.blocks[b.0 as usize].region = self.cur_region();
@@ -633,6 +692,7 @@ impl<'a> Lowerer<'a> {
                 self.loops.push(LoopCtx {
                     cont: head_b,
                     brk: brk_b,
+                    cleanups: self.cleanups.len(),
                 });
                 self.lower_stmts(body)?;
                 self.loops.pop();
@@ -748,12 +808,39 @@ impl<'a> Lowerer<'a> {
     /// A return inside a HANDLER body did lower (the handler entry pops the
     /// record) but silently skipped the try's `finally`.
     fn lower_return(&mut self, value: TempId) -> Result<(), CodegenError> {
-        if self.cleanups.is_empty() {
-            self.return_now(value);
+        // A `finally` on the way out may have raised or returned: the parked
+        // value is then dropped, like CPython's RETURN_VALUE never reached.
+        if self.unwind_cleanups(0)? {
             return Ok(());
         }
+        self.return_now(value);
+        Ok(())
+    }
+
+    /// Unwind the open exception scopes down to `keep` (innermost last in
+    /// `self.cleanups`), popping each live record and running each owed
+    /// `finally` body — the shared shape of every non-local transfer out of a
+    /// protected region: `return` (#74) and `break`/`continue` (#85a).
+    ///
+    /// Order is CPython's block-stack unwind: innermost scope first, and a
+    /// scope's `finally` runs AFTER that scope's record is popped, because
+    /// the `finally` is no longer protected BY the region it belongs to (a
+    /// raise or helper failure inside it belongs to the enclosing scope —
+    /// which is why the region stack is truncated to the surviving `pop`
+    /// scopes before the body is lowered, and `Block::raise_dispatch` stamped
+    /// in the fresh block derives from that prefix).
+    ///
+    /// Returns `Ok(true)` when a `finally` terminated the current block (it
+    /// raised, returned or broke out again), i.e. the CALLER must not emit
+    /// its own edge: the pending transfer is dead, exactly like CPython's
+    /// unwinding being overridden.
+    fn unwind_cleanups(&mut self, keep: usize) -> Result<bool, CodegenError> {
+        if self.cleanups.len() <= keep {
+            return Ok(false);
+        }
         let saved_regions = self.regions.clone();
-        for i in (0..self.cleanups.len()).rev() {
+        let mut terminated = false;
+        for i in (keep..self.cleanups.len()).rev() {
             let (id, pop, finalbody) = {
                 let c = &self.cleanups[i];
                 (c.id, c.pop, c.finalbody.clone())
@@ -763,14 +850,14 @@ impl<'a> Lowerer<'a> {
             // ENCLOSING scope. `self.regions` mirrors the `pop` cleanups in
             // order, so truncating to their prefix is the enclosing stack
             // that `raise_to_enclosing` and the block tag must see.
-            let keep = self.cleanups[..i].iter().filter(|c| c.pop).count();
-            self.regions.truncate(keep);
+            let keep_regions = self.cleanups[..i].iter().filter(|c| c.pop).count();
+            self.regions.truncate(keep_regions);
             if pop {
                 self.push_inst(Inst::PopExcInfo(id));
             } else {
-                // Leaving a handler body by returning completes the handler:
-                // POP_EXCEPT, so a bare `raise` in a following `finally` is
-                // RuntimeError rather than a re-raise (CPython 3.14 probe).
+                // Leaving a handler body completes the handler: POP_EXCEPT,
+                // so a bare `raise` in a following `finally` is RuntimeError
+                // rather than a re-raise (CPython 3.14 probe).
                 self.push_inst(Inst::ClearExc);
             }
             if finalbody.is_empty() {
@@ -794,16 +881,12 @@ impl<'a> Lowerer<'a> {
             self.cleanups.extend(hidden);
             self.inflight_slot = saved_inflight;
             if self.func.blocks[self.cur.0 as usize].term.is_some() {
-                // The finally overrode the pending return (or raised): the
-                // parked value is dropped, like CPython's RETURN_VALUE never
-                // reached.
-                self.regions = saved_regions;
-                return Ok(());
+                terminated = true;
+                break;
             }
         }
         self.regions = saved_regions;
-        self.return_now(value);
-        Ok(())
+        Ok(terminated)
     }
 
     /// Terminate the current block with `return value` and open the (dead)
@@ -857,6 +940,7 @@ impl<'a> Lowerer<'a> {
             id: region,
             pop: true,
             finalbody: t.finalbody.clone(),
+            unwind: None,
         });
         self.lower_stmts(&t.body)?;
         self.cleanups.pop();
@@ -937,17 +1021,35 @@ impl<'a> Lowerer<'a> {
 
                 self.cur = h_b;
                 self.func.blocks[h_b.0 as usize].region = Some(region);
-                self.push_inst(Inst::PopExcInfo(region));
                 let saved = self.inflight_slot;
                 self.inflight_slot = Some(exc_slot);
+                // Issue #85 (b): the handler body owes the try's `finally` on
+                // a HELPER FAILURE (or an explicit `raise`) too, not only on a
+                // `return`. Reserve the unwind trampoline now — its block id
+                // must exist before the body is lowered so `raise_dispatch`
+                // can point at it — and fill it below.
+                let unwind_b = if has_finally {
+                    Some(self.func.new_block())
+                } else {
+                    None
+                };
                 // The handler body still owes the try's `finally` on a
                 // `return` (issue #74); its record is already popped above, so
                 // the cleanup must not pop it again.
+                //
+                // PUSH ORDER MATTERS (#85b): `push_inst` stamps the block's
+                // helper-failure dispatch FIRST-WINS, and the handler block's
+                // first instruction is the entry `PopExcInfo` below — stamping
+                // it from the enclosing stack (before this cleanup exists)
+                // would send every helper failure in the body PAST the owed
+                // finally, which is exactly gap (b).
                 self.cleanups.push(Cleanup {
                     id: region,
                     pop: false,
                     finalbody: t.finalbody.clone(),
+                    unwind: unwind_b,
                 });
+                self.push_inst(Inst::PopExcInfo(region));
                 self.lower_stmts(&h.body)?;
                 self.cleanups.pop();
                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
@@ -980,6 +1082,27 @@ impl<'a> Lowerer<'a> {
                     }
                     if self.func.blocks[self.cur.0 as usize].term.is_none() {
                         self.set_term(Terminator::Goto(exit_b));
+                    }
+                }
+                if let Some(unwind_b) = unwind_b {
+                    // The unwind path out of the handler body: reached ONLY by
+                    // an exception edge (a helper failure at status 1, or an
+                    // explicit `raise`; both land here via `raise_dispatch` /
+                    // `Terminator::Raise`). Stage the in-flight exception so a
+                    // bare `raise` in the finally forwards it, run the try's
+                    // owed finally with that exception riding, then re-raise
+                    // outward — CPython unwinds the same way, which is why the
+                    // finally sees the NEW exception and not the handled one.
+                    self.cur = unwind_b;
+                    self.func.blocks[unwind_b.0 as usize].region = self.cur_region();
+                    let unwind_slot = self.temp();
+                    self.push_inst(Inst::StageExc(unwind_slot));
+                    let saved = self.inflight_slot;
+                    self.inflight_slot = Some(unwind_slot);
+                    self.lower_stmts(&t.finalbody)?;
+                    self.inflight_slot = saved;
+                    if self.func.blocks[self.cur.0 as usize].term.is_none() {
+                        self.raise_to_enclosing(unwind_slot);
                     }
                 }
                 self.inflight_slot = saved;
@@ -1020,8 +1143,15 @@ impl<'a> Lowerer<'a> {
     /// a re-match loop. The block tag also drives the clif helper-failure
     /// edge through `Terminator::Raise(_, Some(t))`, so helper failures in a
     /// handler body land on the enclosing handler for the same reason.
+    ///
+    /// Issue #85 (b): "the enclosing handler's dispatch" is only right while
+    /// nothing is owed. A `raise` out of a handler body that still owes the
+    /// try's `finally` must unwind that scope first (CPython pops the
+    /// exception state, runs the `finally`, propagates) — [`Self::failure_target`]
+    /// returns the handler's unwind trampoline in exactly that case, so the
+    /// explicit-raise edge and the helper-failure edge agree.
     fn raise_to_enclosing(&mut self, v: TempId) {
-        let target = self.regions.last().map(|(_, d)| *d);
+        let target = self.failure_target();
         self.set_term(Terminator::Raise(v, target));
     }
 
