@@ -2,6 +2,8 @@
 # allocation slots (gh #82); torch chain PAST the enum-instance caster SIGSEGV
 
 Leaf T5-HEAPTYPE (main checkout, base main @ 6211ad8a).
+Landed as commit a56470f8 on main. Post-commit rebuild (23:49 MST) re-verified:
+torch chain 3/3 at the new stop, t5_heaptype 2/0, smoke 1/0, descfunc 1/0.
 
 ## (1) Reproduce
 
