@@ -273,6 +273,7 @@ dependencies = [
  "libm",
  "lzma-rs",
  "md-5",
+ "memchr",
  "num-bigint",
  "num-integer",
  "num-traits",
