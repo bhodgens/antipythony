@@ -173,6 +173,8 @@ pub const FN_BN_COPY: u32 = 94; // (dst i32, src i32) -> ()  dst = src
 /// fn_repr — FN_FIRST_USER 89 -> 95.
 /// leaf i61 (issue #61): FN_FLOAT_PARSE(97) appended after the D10/D2 block
 /// — FN_FIRST_USER 97 -> 98.
+/// leaf i72c (issue #72 part 3): FN_INT_PARSE(98) appended after the float
+/// driver — FN_FIRST_USER 98 -> 99.
 /// NOTE: main's FN_APPEND_F64(76)/FN_FLOAT_TO_STR(77)/FN_WIDEN_128(78)
 /// constants are PHANTOM — those three helpers are emitted inside emit()
 /// at indices ~35-37 (emit runs first), so their const values are wrong on
@@ -190,7 +192,18 @@ pub const FN_BIG_MOD_SMI: u32 = 96; // (a o, m i64) -> i64   Python % by a posit
 /// AFTER the D10/D2 block — dense append; FN_FIRST_USER moves 97 -> 98.
 pub const FN_FLOAT_PARSE: u32 = 97; // (o) -> o  float(...) constructor
 
-pub const FN_FIRST_USER: u32 = 98;
+/// leaf i72c (issue #72 part 3): the `int` BUILTIN CONSTRUCTOR driver,
+/// appended AFTER FN_FLOAT_PARSE — its emit call sits last in lower.rs's
+/// prelude chain (emit order IS index assignment), so 98 is the first free
+/// slot. FN_FIRST_USER moves 98 -> 99 in this same change; FT_INT_PARSE=126
+/// appends at the types.rs tail. Signature (o) -> o: $int identity (smi and
+/// $bigint payload), bool -> 0/1, $float truncation toward zero, and the
+/// CPython base-10 $str grammar (whitespace, sign, digits with '_' only
+/// between digits, the 4300-digit conversion limit), with ValueError /
+/// TypeError / OverflowError on CPython's exact messages.
+pub const FN_INT_PARSE: u32 = 98; // (o) -> o  int(...) constructor
+
+pub const FN_FIRST_USER: u32 = 99;
 
 /// rt_init is index 3 (03.03 layout: 0 fd_write, 1 abort_msg, 2 proc_exit,
 /// 3 rt_init — proc_exit joined the imports for the uncaught-traceback
@@ -232,6 +245,19 @@ pub const FXS_BN_MP: i32 = 41600;
 pub const FXS_BN_MM: i32 = 41856;
 pub const FXS_BN_T1: i32 = 42112;
 pub const FXS_BN_DIGITS: i32 = 42624;
+/// leaf i72c (issue #72 part 3): the `int(str)` digit staging buffer.
+/// FN_INT_PARSE copies the ASCII digit run of a base-10 string here (skipping
+/// the legal '_' separators) so a >i64 magnitude can be folded by the existing
+/// FN_BIG_FROM_DIGITS(ptr, len) driver, which reads LINEAR memory. 4352 bytes
+/// covers CPython's 4300-digit str->int conversion limit plus slack; the
+/// writer is bounded (it drops digits past the cap, and the limit check raises
+/// before any of them are consumed). Placed above every other scratch block
+/// (FXS_BN_* ends at 42880) and well below the 128 KiB memory minimum.
+pub const INT_DIGITS: i32 = 45056;
+/// Cap on how many digits FN_INT_PARSE stages in INT_DIGITS: one more than the
+/// 4300-digit conversion limit, so every digit the bigint path can consume is
+/// present while the store stays bounded for arbitrarily long inputs.
+pub const INT_DIGITS_CAP: i32 = 4301;
 
 // ---------------------------------------------------------------------------
 // $binop / $unop / $compare opcode encoding (spec S-07-45 prelude op table).

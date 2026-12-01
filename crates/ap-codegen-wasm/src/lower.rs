@@ -1040,6 +1040,18 @@ fn collect_expr(
             collect_expr(obj, refs, bound, nonlocal, scan)
         }
         Expr::Call(f, args, _) => {
+            // leaf i72c (issue #72 part 3): the explicit-base form of int()
+            // raises a typed NotImplementedError at emit, and that message is
+            // an interned literal — register it here (the scan interns every
+            // string emit will look up; the D12d attribute suffix does the
+            // same).
+            if let Expr::Name(n) = f.as_ref() {
+                if n.as_str() == "int" && args.len() > 1 {
+                    scan.intern_str(
+                        "wasm int(): the explicit base argument is not supported on this backend",
+                    );
+                }
+            }
             // 03.03d: type(x) as a CALLEE (1 positional arg) is lowered — the
             // raw type-field read. 3-arg metaclass form stays rejected.
             if let Expr::Name(n) = f.as_ref() {
@@ -1691,6 +1703,12 @@ pub fn lower_module_ex(
     // FN_FIRST_USER moves 97 -> 98 (emitter_state). New FT appended at the
     // tail: FT_FLOAT_PARSE = 125.
     prelude::float_parse(&mut funcs, &mut code, &mut tab);
+    // leaf i72c (issue #72 part 3): the `int` BUILTIN constructor driver
+    // (FN_INT_PARSE = 98) — dense append AFTER the float driver; emit order
+    // IS index assignment, so it lands on the next free slot 98.
+    // FN_FIRST_USER moves 98 -> 99 (emitter_state). New FT appended at the
+    // tail: FT_INT_PARSE = 126.
+    prelude::int_parse(&mut funcs, &mut code, &mut tab);
     // ---- 03.03b: the top-level EH wrap is ON BY DEFAULT. The parked
     // "operators remaining / values remaining on stack" rejection was NOT a
     // try_table shape problem — the wrap-off path built the module-frame
@@ -4885,6 +4903,35 @@ fn gen_emit_builtin(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitCt
                 f.instruction(&Instruction::Call(fx::FN_FLOAT_PARSE));
             }
         }
+        // leaf i72c (issue #72 part 3): int(x) inside a generator body — the
+        // same constructor driver as the plain path (it needs no frame temps).
+        "int" => match pos.len() {
+            0 => {
+                f.instruction(&Instruction::I64Const(0));
+                f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            }
+            1 => {
+                gen_emit_expr(f, pos[0], ctx, gen);
+                f.instruction(&Instruction::Call(fx::FN_INT_PARSE));
+            }
+            _ => {
+                f.instruction(&Instruction::GlobalGet(
+                    crate::types::exc_type_global("NotImplementedError").unwrap_or(0),
+                ));
+                push_interned_str(
+                    f,
+                    "wasm int(): the explicit base argument is not supported on this backend",
+                    ctx,
+                );
+                f.instruction(&Instruction::ArrayNewFixed {
+                    array_type_index: T_OBJ_ARR_RO,
+                    array_size: 1,
+                });
+                f.instruction(&Instruction::Call(fx::FN_EXC_NEW));
+                f.instruction(&Instruction::Call(fx::FN_EXC_RAISE));
+                // leave the (never-reached) $pyobj as the arm's value
+            }
+        },
         "isinstance" => {
             for a in &pos {
                 gen_emit_expr(f, a, ctx, gen);
@@ -7852,6 +7899,7 @@ fn is_supported_builtin(n: &str) -> bool {
             | "iter"
             | "tuple"
             | "float"
+            | "int"
     )
 }
 
@@ -8013,6 +8061,41 @@ fn emit_builtin_call(f: &mut Function, name: &str, args: &[Arg], ctx: &mut EmitC
                 f.instruction(&Instruction::Call(fx::FN_FLOAT_PARSE));
             }
             _ => unreachable!("scan vetted float() arity (0 or 1)"),
+        },
+        // leaf i72c (issue #72 part 3): int(x) — the constructor driver.
+        // int() is 0; int(x) coerces numbers / parses base-10 strings in
+        // FN_INT_PARSE (CPython's grammar; ValueError / TypeError /
+        // OverflowError on the CPython messages). The explicit-base form is
+        // out of slice and raises a TYPED NotImplementedError instead of
+        // falling through to the generic path (which trapped).
+        "int" => match args.len() {
+            0 => {
+                f.instruction(&Instruction::I64Const(0));
+                f.instruction(&Instruction::Call(fx::FN_INT_FROM_I64));
+            }
+            1 => {
+                emit_args(f, args, ctx);
+                f.instruction(&Instruction::Call(fx::FN_INT_PARSE));
+            }
+            _ => {
+                f.instruction(&Instruction::GlobalGet(
+                    crate::types::exc_type_global("NotImplementedError").unwrap_or(0),
+                ));
+                push_interned_str(
+                    f,
+                    "wasm int(): the explicit base argument is not supported on this backend",
+                    ctx,
+                );
+                f.instruction(&Instruction::ArrayNewFixed {
+                    array_type_index: T_OBJ_ARR_RO,
+                    array_size: 1,
+                });
+                f.instruction(&Instruction::Call(fx::FN_EXC_NEW));
+                f.instruction(&Instruction::Call(fx::FN_EXC_RAISE));
+                // FN_EXC_RAISE returns the (never-reached) $pyobj: leaving it
+                // on the stack keeps this arm an EXPRESSION of the right type
+                // (the enclosing print/py_str still type-checks statically).
+            }
         },
         // 03.03: isinstance/issubclass (S-03-31) — bool-object result.
         "isinstance" => {

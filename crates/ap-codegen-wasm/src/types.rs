@@ -313,7 +313,7 @@ pub const GLOBAL_COUNT: u32 = G_TYPE_BASE + TYPE_ORDER.len() as u32 + EXC_TREE.l
 
 /// (name, base) rows for the exception tree rt_init builds. Names/spellings
 /// match ap-run exc_hier.rs (S-03-32's observed 3.14 tree, corpus slice).
-pub const EXC_TREE: [(&str, &str); 25] = [
+pub const EXC_TREE: [(&str, &str); 26] = [
     ("BaseException", "object"),
     ("Exception", "BaseException"),
     ("TypeError", "Exception"),
@@ -339,6 +339,12 @@ pub const EXC_TREE: [(&str, &str); 25] = [
     ("Warning", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
+    // leaf i72c (issue #72 part 3): int(+-inf) raises OverflowError in CPython
+    // ("cannot convert float infinity to integer"). The class was missing from
+    // the wasm exception tree, so FN_INT_PARSE could not name it. APPENDED at
+    // the tail (bases precede users: ArithmeticError is above) — every global
+    // slot derives from EXC_TREE.len(), so no existing index moves.
+    ("OverflowError", "ArithmeticError"),
 ];
 
 /// Total $type globals after rt_init: TYPE_ORDER + the exception tree.
@@ -1116,6 +1122,9 @@ pub const FT_O_L_O: u32 = 124;
 /// leaf i61 (issue #61): the float builtin constructor driver, appended after
 /// FT_O_L_O; ids never move.
 pub const FT_FLOAT_PARSE: u32 = 125;
+/// leaf i72c (issue #72 part 3): the int builtin constructor driver, appended
+/// after FT_FLOAT_PARSE; ids never move.
+pub const FT_INT_PARSE: u32 = 126;
 
 pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     let big = || nullable_concrete(T_BIGINT);
@@ -1272,6 +1281,15 @@ pub fn append_class_exc_fts(types: &mut wasm_encoder::TypeSection) {
     //     (identity), an int/bool/bigint (numeric coercion), or a $str
     //     (CPython decimal / inf / infinity / nan grammar); raises
     //     ValueError/TypeError with CPython's exact messages otherwise.
+    types.ty().function([o()], [o()]);
+    // 126 FT_INT_PARSE (leaf i72c, issue #72 part 3): (o) -> o — the `int`
+    //     builtin constructor driver (FN_INT_PARSE, appended at the emit tail
+    //     of the prelude after FN_FLOAT_PARSE). $int identity (smi and
+    //     $bigint payload), bool -> 0/1, $float truncation (NaN -> ValueError,
+    //     +-inf -> OverflowError), or the CPython base-10 $str grammar
+    //     (whitespace, sign, digits with '_' only between digits, the
+    //     4300-digit conversion limit); raises CPython's ValueError /
+    //     TypeError / OverflowError texts otherwise.
     types.ty().function([o()], [o()]);
 }
 

@@ -401,6 +401,85 @@ const CASES: &[(&str, &str, &str, i32)] = &[
         "float() argument must be a string or a real number, not 'list'\nfloat() argument must be a string or a real number, not 'NoneType'\n",
         0,
     ),
+    // =====================================================================
+    // issue #72 part 3 (leaf i72c): the `int` builtin moved from the generic
+    // call path (which trapped) to the FN_INT_PARSE prelude driver. Every
+    // row below is CPython 3.14.7 stdout, byte-exact.
+    // =====================================================================
+    // base-10 grammar: optional surrounding ASCII whitespace, optional sign,
+    // digits with '_' only BETWEEN digits (0x/0o/0b prefixes are NOT accepted
+    // without a base, and neither is a trailing/leading separator).
+    (
+        "i72c_int_str_basic",
+        "print(int('42'))\nprint(int('-0'))\nprint(int(' 7 '))\nprint(int('1_000'))\nprint(int('+5'))\nprint(int('-0007'))\nprint(int('0_0'))\nprint(int('12_34'))\n",
+        "42\n0\n7\n1000\n5\n-7\n0\n1234\n",
+        0,
+    ),
+    // numeric coercion: float truncates toward zero, bool becomes a plain
+    // int, the 0-arg form is 0, int(x) is x for an $int (the 2**63 $bigint
+    // payload comes back unchanged), -0.0 is 0.
+    (
+        "i72c_int_number",
+        "print(int(2.9))\nprint(int(-2.9))\nprint(int(True))\nprint(int(False))\nprint(int())\nprint(int(2 ** 63))\nprint(int(7))\nprint(int(-0.0))\n",
+        "2\n-2\n1\n0\n0\n9223372036854775808\n7\n0\n",
+        0,
+    ),
+    // > i64 magnitudes: the staged digit run folds through FN_BIG_FROM_DIGITS
+    // (25 digits, a signed 23-digit value, the 18/19-digit boundary and a
+    // leading-zero run that must still print as the small value).
+    (
+        "i72c_int_str_big",
+        "print(int('1' * 25))\nprint(int('-12345678901234567890123'))\nprint(int('9' * 18))\nprint(int('9' * 19))\nprint(int('0' * 30 + '5'))\n",
+        "1111111111111111111111111\n-12345678901234567890123\n999999999999999999\n9999999999999999999\n5\n",
+        0,
+    ),
+    // ValueError with CPython's exact message and the WHOLE original string.
+    (
+        "i72c_int_valueerror",
+        "try:\n    int('')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('abc')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('0x10')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('0b101')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('   ')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('3.0')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('1e3')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('_1')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('1__0')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('1_')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('-  5')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('5 5')\nexcept ValueError as e:\n    print(e)\ntry:\n    int('+')\nexcept ValueError as e:\n    print(e)\n",
+        "invalid literal for int() with base 10: ''\ninvalid literal for int() with base 10: 'abc'\ninvalid literal for int() with base 10: '0x10'\ninvalid literal for int() with base 10: '0b101'\ninvalid literal for int() with base 10: '   '\ninvalid literal for int() with base 10: '3.0'\ninvalid literal for int() with base 10: '1e3'\ninvalid literal for int() with base 10: '_1'\ninvalid literal for int() with base 10: '1__0'\ninvalid literal for int() with base 10: '1_'\ninvalid literal for int() with base 10: '-  5'\ninvalid literal for int() with base 10: '5 5'\ninvalid literal for int() with base 10: '+'\n",
+        0,
+    ),
+    // the repr quote rule: double quotes when the text carries ' and no ".
+    (
+        "i72c_int_repr_quote",
+        "try:\n    int(\"a'b\")\nexcept ValueError as e:\n    print(e)\ntry:\n    int('a\"b')\nexcept ValueError as e:\n    print(e)\n",
+        "invalid literal for int() with base 10: \"a'b\"\ninvalid literal for int() with base 10: 'a\"b'\n",
+        0,
+    ),
+    // TypeError for a non-string / non-number argument, CPython's message.
+    (
+        "i72c_int_typeerror",
+        "try:\n    int(None)\nexcept TypeError as e:\n    print(e)\ntry:\n    int([1])\nexcept TypeError as e:\n    print(e)\n",
+        "int() argument must be a string, a bytes-like object or a real number, not 'NoneType'\nint() argument must be a string, a bytes-like object or a real number, not 'list'\n",
+        0,
+    ),
+    // float -> int failures: NaN is ValueError, +-inf is OverflowError (the
+    // class is APPENDED to EXC_TREE by this leaf, so `except OverflowError`
+    // resolves).
+    (
+        "i72c_int_float_errors",
+        "try:\n    int(float('nan'))\nexcept ValueError as e:\n    print('ValueError:', e)\ntry:\n    int(float('inf'))\nexcept OverflowError as e:\n    print('OverflowError:', e)\ntry:\n    int(float('-inf'))\nexcept OverflowError as e:\n    print('OverflowError:', e)\n",
+        "ValueError: cannot convert float NaN to integer\nOverflowError: cannot convert float infinity to integer\nOverflowError: cannot convert float infinity to integer\n",
+        0,
+    ),
+    // CPython's 4300-digit str->int conversion limit, verbatim, counting the
+    // DIGITS only (separators excluded) and INCLUDING leading zeros.
+    (
+        "i72c_int_limit",
+        "try:\n    int('1' * 4301)\nexcept ValueError as e:\n    print(e)\ntry:\n    int('0' * 5001)\nexcept ValueError as e:\n    print(e)\ntry:\n    int('1_1' * 2151)\nexcept ValueError as e:\n    print(e)\n",
+        "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit\nExceeds the limit (4300 digits) for integer string conversion: value has 5001 digits; use sys.set_int_max_str_digits() to increase the limit\nExceeds the limit (4300 digits) for integer string conversion: value has 4302 digits; use sys.set_int_max_str_digits() to increase the limit\n",
+        0,
+    ),
+    // the driver is reachable from a user FUNCTION body (free-name
+    // resolution) and from a GENERATOR body (the gen_emit_builtin arm);
+    // the ValueError stays catchable inside a function.
+    (
+        "i72c_int_in_fn",
+        "def f(s):\n    return int(s)\nprint(f('17'))\ndef g(n):\n    return int(n)\nprint(g(2.9))\ndef h(x):\n    try:\n        return int(x)\n    except ValueError as e:\n        return type(e).__name__ + ': ' + str(e)\nprint(h('zz'))\nprint(h(' 12 '))\ndef gen():\n    yield int('5')\n    yield int(2.7)\nfor v in gen():\n    print(v)\n",
+        "17\n2\nValueError: invalid literal for int() with base 10: 'zz'\n12\n5\n2\n",
+        0,
+    ),
 ];
 
 /// Replace every `0x<hex>` run with the literal `0xADDR` — the masking
@@ -544,6 +623,158 @@ fn i61_emit_order_float_parse_index() {
         "one user function: prelude + 1 body + _start"
     );
     assert_eq!(start_export2, Some(fx::FN_FIRST_USER + 1));
+}
+
+/// Emit-order proof (leaf i72c, issue #72 part 3): the `int` driver is
+/// APPENDED at the prelude tail, so its function index must equal
+/// `FN_INT_PARSE` in the emitted module (function indices ARE emit order),
+/// it must be typed `FT_INT_PARSE`, the driver it follows
+/// (`FN_FLOAT_PARSE`) and the Dragon4 block before that must still sit on
+/// their constants, and `_start` must land exactly at `FN_FIRST_USER`. This
+/// is the guard for the phantom-index class (main's FN_APPEND_F64 /
+/// FN_FLOAT_TO_STR / FN_WIDEN_128 constants point at nothing) — a driver
+/// appended WITHOUT the constant move still compiles and then ref-casts a
+/// module slot nobody wrote.
+#[test]
+fn i72c_emit_order_int_parse_index() {
+    use ap_codegen_wasm::emitter_state as fx;
+    use ap_codegen_wasm::types;
+    // fd_write, abort_msg, proc_exit — the three imports precede rt_init(3).
+    const N_IMPORTS: u32 = 3;
+
+    fn scan(src: &str) -> (Vec<u32>, usize, Option<u32>) {
+        let (module, _scope) = ap_parse::lower_source(src).expect("parse");
+        let bytes = ap_codegen_wasm::lower_module(&module).expect("lower");
+        let mut fn_types: Vec<u32> = Vec::new();
+        let mut n_types = 0usize;
+        let mut start_export: Option<u32> = None;
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            match payload.expect("payload") {
+                wasmparser::Payload::TypeSection(ts) => {
+                    // the type section is rec-GROUP encoded: type indices are
+                    // the FLATTENED entries across groups.
+                    n_types = ts
+                        .into_iter()
+                        .map(|g| g.expect("rec group").types().count())
+                        .sum();
+                }
+                wasmparser::Payload::FunctionSection(fs) => {
+                    for t in fs {
+                        fn_types.push(t.expect("functype idx"));
+                    }
+                }
+                wasmparser::Payload::ExportSection(es) => {
+                    for e in es {
+                        let e = e.expect("export");
+                        if e.name == "_start" {
+                            start_export = Some(e.index);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fn_types, n_types, start_export)
+    }
+
+    // The constants themselves must be dense: the driver directly follows the
+    // float driver, and the user-function base directly follows the driver.
+    assert_eq!(
+        fx::FN_INT_PARSE,
+        fx::FN_FLOAT_PARSE + 1,
+        "FN_INT_PARSE must be the slot right after the float driver"
+    );
+    assert_eq!(
+        fx::FN_FIRST_USER,
+        fx::FN_INT_PARSE + 1,
+        "FN_FIRST_USER must move with the appended driver"
+    );
+    assert_eq!(
+        types::FT_INT_PARSE,
+        types::FT_FLOAT_PARSE + 1,
+        "FT_INT_PARSE must append at the type-section tail"
+    );
+
+    // (a) module-level source: no user functions, only prelude + _start.
+    let (fn_types, n_types, start_export) = scan("print(int('42'))\n");
+    assert!(
+        (n_types as u32) > types::FT_INT_PARSE,
+        "type section carries FT_INT_PARSE={} but has only {} entries",
+        types::FT_INT_PARSE,
+        n_types
+    );
+    let at = |abs: u32| fn_types[(abs - N_IMPORTS) as usize];
+    // The new driver sits at its constant, typed FT_INT_PARSE (o) -> o.
+    assert_eq!(
+        at(fx::FN_INT_PARSE),
+        types::FT_INT_PARSE,
+        "function {} must be the int-parse driver",
+        fx::FN_INT_PARSE
+    );
+    // The float driver and the Dragon4 block it follows did not move.
+    assert_eq!(
+        at(fx::FN_FLOAT_PARSE),
+        types::FT_FLOAT_PARSE,
+        "FN_FLOAT_PARSE moved — the dense append order broke"
+    );
+    assert_eq!(
+        at(fx::FN_BN_COPY),
+        types::FT_BN_COPY,
+        "FN_BN_COPY moved — the Dragon4 block broke"
+    );
+    assert_eq!(
+        fn_types.len() as u32 + N_IMPORTS,
+        fx::FN_FIRST_USER + 1,
+        "prelude must end exactly at FN_FIRST_USER with _start after it"
+    );
+    assert_eq!(start_export, Some(fx::FN_FIRST_USER));
+
+    // (b) one user function: FN_FIRST_USER is that function's FT_PY_RO body
+    // and _start shifts with it.
+    let user_src = "def f(x):\n    return int(x)\nprint(f('7'))\n";
+    let (fn_types2, _, start_export2) = scan(user_src);
+    let at2 = |abs: u32| fn_types2[(abs - N_IMPORTS) as usize];
+    assert_eq!(at2(fx::FN_FIRST_USER), types::FT_PY_RO);
+    assert_eq!(
+        fn_types2.len() as u32 + N_IMPORTS,
+        fx::FN_FIRST_USER + 2,
+        "one user function: prelude + 1 body + _start"
+    );
+    assert_eq!(start_export2, Some(fx::FN_FIRST_USER + 1));
+}
+
+/// issue #72 part 3: the DELIBERATELY unsupported `int` shapes raise a TYPED,
+/// catchable error instead of trapping. This is a divergence pin, not a
+/// CPython-byte pin: CPython returns 66 for int('42', 16), raises TypeError
+/// ("int() can't convert non-string with explicit base") for int(42, 16), and
+/// returns a 31-digit int for int(1e30). The wasm slice names the gap loudly
+/// and lets the program catch it.
+#[test]
+fn i72c_int_unsupported_shapes_typed() {
+    const CASE_MSG: &[(&str, &str, &str)] = &[
+        (
+            "explicit-base",
+            "try:\n    int('42', 16)\nexcept NotImplementedError as e:\n    print(e)\n",
+            "wasm int(): the explicit base argument is not supported on this backend\n",
+        ),
+        (
+            "explicit-base-nonstr",
+            "try:\n    int(42, 16)\nexcept NotImplementedError as e:\n    print(e)\n",
+            "wasm int(): the explicit base argument is not supported on this backend\n",
+        ),
+        (
+            "float-over-i64",
+            "try:\n    int(1e30)\nexcept NotImplementedError as e:\n    print(e)\n",
+            "wasm int(): a float magnitude of 2**63 or more is not supported on this backend\n",
+        ),
+    ];
+    for (name, src, want) in CASE_MSG {
+        let (module, _scope) = ap_parse::lower_source(src).expect("parse");
+        let bytes = ap_codegen_wasm::lower_module(&module).expect("lower");
+        let out = ap_host::run(&bytes, 256 * 1024).expect("host run");
+        assert_eq!(out.stdout, *want, "{name}: typed message");
+        assert_eq!(out.exit_code, 0, "{name}: caught by its handler");
+    }
 }
 
 #[test]
