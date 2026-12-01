@@ -19,7 +19,7 @@ fn antipythony() -> String {
     let p = match std::env::var("CARGO_TARGET_DIR") {
         Ok(d) => std::path::Path::new(&d).join("release").join("antipythony"),
         Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
+            .join("../../target-0304c/release")
             .join("antipythony"),
     };
     p.to_string_lossy().into_owned()
