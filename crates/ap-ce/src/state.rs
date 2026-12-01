@@ -440,6 +440,36 @@ pub fn block_class_values(
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// T5-PYIDENT: the REVERSE bridge — the block whose cached class Value is
+/// exactly this object (Arc identity, not a clone). from_value answers the
+/// SAME PyObject* pybind recorded on every Value->handle crossing.
+pub fn heaptype_block_for_class_value(
+    o: &std::sync::Arc<ap_obj::object::PyObject>,
+) -> Option<CeHandle> {
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find_map(|&block| {
+            let hit = block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&block)
+                .and_then(|v| match v {
+                    ap_obj::value::Value::Obj(io) => {
+                        Some(std::sync::Arc::as_ptr(io) as *const u8 as usize == me)
+                    }
+                    _ => None,
+                });
+            if hit == Some(true) {
+                Some(block as CeHandle)
+            } else {
+                None
+            }
+        })
+}
+
 /// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
 /// ob_type WORD is the PyType_Type cell — visually identical to a foreign
 /// PyTypeObject. The to_value foreign-type sniff must not borrow these as
@@ -619,6 +649,14 @@ pub fn from_value(v: &Value) -> CeHandle {
             new_handle(CeKind::Module, CePayload::Module { name, ns })
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // T5-PYIDENT (gh #87/95 bridge): a heaptype-block class Value
+            // round-trips to ITS OWN BLOCK (the identity economy — the
+            // PyObject pybind registered at PyInit is the SAME address on
+            // every crossing). Reverse-lookup by Arc identity in the
+            // block_class_values cache (the to_value heaptype arm's cache).
+            if let Some(block) = heaptype_block_for_class_value(o) {
+                return block;
+            }
             // Class Values round-trip as Type handles (spec reverse lookup
             // by class name; single-spec-per-name is the S0 contract).
             // 1005c: PyErr_NewException classes have NO registered spec —

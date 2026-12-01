@@ -317,6 +317,19 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             CePayload::CFunction { module, name, .. } => {
                 // Round-trips as the dotted marker the runtime dispatches
                 // (spike.add_two etc.) — equality by marker name.
+                // T5-PYIDENT diagnosis: a clobbered payload produced the
+                // 560GB String reserve (GuardMalloc trap) — trace the handle
+                // + payload on the suspicious sizes.
+                if std::env::var_os("APX_CE_TRACE").is_some()
+                    && (module.len() > 128 || name.len() > 128)
+                {
+                    eprintln!(
+                        "[t5pyid] SUSPECT CFunction payload h={:#x} module_len={} name_len={}",
+                        h as usize,
+                        module.len(),
+                        name.len()
+                    );
+                }
                 Some(crate::state::marker_for(module, name))
             }
             CePayload::Type { spec_index } => {
@@ -426,11 +439,15 @@ fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
     // CeObject deref below would read pybind's cpp_func_rec word (or the
     // str length word) as a payload guard (the gh #63 band discriminators).
     // G1/G5 (bughunt): plus the plausibility gate — a non-handle never derefs.
+    // T5-PYIDENT: ALL heaptype blocks (spec-keyed AND the metaclass-route
+    // type blocks) are layout-backed PyTypeObjects — +0x10 is tp_name, not
+    // a RefCell flag; a deref reads a C-string pointer as payload state.
     if !is_plausible_handle(h)
         || crate::state::is_funcrec_block(h)
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::state::is_heaptype_block(h)
         || crate::exports_pyfunc::spec_of_heaptype_block(h).is_some()
     {
         return 0;
@@ -453,7 +470,11 @@ pub fn instance_state(h: crate::state::CeHandle) -> Option<Gc<PyDict>> {
 
 /// The deref lives in a private helper (issue #27, same shape as to_value_impl).
 fn instance_state_impl(h: crate::state::CeHandle) -> Option<Gc<PyDict>> {
-    if !is_plausible_handle(h) {
+    if !is_plausible_handle(h)
+        // T5-PYIDENT: heaptype blocks are layout-backed PyTypeObjects — no
+        // CeObject payload; the deref below would read tp_name as a flag.
+        || crate::state::is_heaptype_block(h)
+    {
         return None;
     }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
@@ -485,6 +506,9 @@ fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
         || crate::state::is_funcrec_block(h)
+        // T5-PYIDENT: heaptype blocks (spec-keyed or metaclass-route) are
+        // layout-backed PyTypeObjects — +0x10 is tp_name, never a RefCell flag.
+        || crate::state::is_heaptype_block(h)
         || crate::exports_pyfunc::spec_of_heaptype_block(h).is_some()
     {
         return None;

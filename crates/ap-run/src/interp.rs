@@ -16554,6 +16554,41 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                 // the defining extension module default.
                                 return Ok(Some(Value::Str(PyString::new("torch._C"))));
                             }
+                            // T5-PYIDENT (gh #95 face, landed with the identity
+                            // bridge): the __qualname__/__name__ face. The token
+                            // TEXT carries the defining block's raw address
+                            // ("<apx.instance of pybind11_type at 0x…>"); read
+                            // tp_name@0x18 behind it and serve the BARE tail —
+                            // CPython 3.14.7 ground truth: pybind classes answer
+                            // __qualname__ == __name__ == the bare tp_name tail
+                            // (probed on torch._C pybind classes). Zero mint-time
+                            // work (the mint-time enrichment variants both
+                            // SIGSEGV'd at PyInit — gh #95 rounds 1-3).
+                            let addr_part = o
+                                .name
+                                .rsplit_once(" at 0x")
+                                .map(|(_, tail)| tail.trim_end_matches('>'));
+                            if let Some(hex) = addr_part {
+                                if let Ok(addr) = usize::from_str_radix(hex, 16) {
+                                    if addr >= 0x1000 {
+                                        if let Some(full) = ap_ce::exports_pyfunc::foreign_type_name(
+                                            addr as ap_ce::state::CeHandle,
+                                        ) {
+                                            if let Some((_, bare)) = full.rsplit_once('.') {
+                                                return Ok(Some(Value::Str(PyString::new(
+                                                    bare.to_string(),
+                                                ))));
+                                            }
+                                            return Ok(Some(Value::Str(PyString::new(full))));
+                                        }
+                                    }
+                                }
+                            }
+                            // tp_name unreadable: CPython's pybind classes still
+                            // answer the static_property-ish default bare name.
+                            if name == "__name__" {
+                                return Ok(Some(Value::Str(PyString::new("pybind11_type"))));
+                            }
                         }
                         _ => {}
                     }

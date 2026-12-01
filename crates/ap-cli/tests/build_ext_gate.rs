@@ -192,8 +192,10 @@ fn assert_differential(py: &str, dir: &Path, probe_name: &str, ap_so: &Path, _cp
     assert_eq!(
         ap_out.stdout,
         cpy.stdout,
-        "{probe_name} stdout diverges (antipythony vs CPython 3.14)\n--- antipythony ---\n{}",
-        String::from_utf8_lossy(&ap_out.stdout)
+        "{probe_name} stdout diverges (antipythony vs CPython 3.14)\n--- antipythony ---\n{}\n--- AP stderr ---\n{}\n--- AP rc: {:?} ---\n",
+        String::from_utf8_lossy(&ap_out.stdout),
+        String::from_utf8_lossy(&ap_out.stderr),
+        ap_out.status.code()
     );
     assert_eq!(
         ap_out.stderr,

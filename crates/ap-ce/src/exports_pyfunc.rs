@@ -1084,11 +1084,147 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
         words.add(1),
         std::sync::atomic::AtomicU64::new(type_cell as u64),
     );
+    // T5-PYIDENT (gh #87/95 caster wall, round 4): the METACLASS-ROUTE
+    // discriminator. pybind's make_new_python_type allocates every pybind
+    // CLASS/enum type object through `metaclass->tp_alloc(metaclass, 0)`
+    // — THIS face (the metaclass is itself a heaptype-shaped block minted
+    // by pytype_type_tp_new, so its +0x130 is heaptype_tp_alloc). CPython's
+    // GenericAlloc on a metaclass call yields the zeroed PyHeapTypeObject;
+    // pybind then fills tp_name/tp_base/flags/protos itself and calls
+    // PyType_Ready. The caster LATER instance-creates through the same
+    // block's +0x130 (`tinfo->type->tp_alloc` in make_new_instance) —
+    // a zero slot is `blr` through NULL: the type_caster_generic::cast
+    // pc=0 SIGSEGV during enum VALUE casting (cast+0x64, disassembly:
+    // `ldr x8,[x0,#0x130]; blr x8` in libtorch_python). DISCRIMINATOR:
+    // the CALLER is itself a type (its ob_type is the PyType_Type cell —
+    // live-verified: caller ob_type == PyType_Type == 0x104b42440 in the
+    // torch chain trace) and the allocation size is the PyHeapTypeObject
+    // window. Those allocations are TYPE blocks, not instances: seed the
+    // working slot family + heaptype flags + bases BEFORE pybind's own
+    // pokes (pybind overwrites tp_name/tp_init/tp_flags/protos right
+    // after; Ready inherits the rest), keep ob_type = the caller's type
+    // (the GenericAlloc contract), and register as a heaptype BLOCK (the
+    // class-Value face) instead of a heaptype INSTANCE (the token face).
+    // Identity: the block pybind registered in its caster registry IS this
+    // address; every later to_value/from_value crossing answers the same
+    // PyObject* (the bridge — no side table needed beyond the existing
+    // heaptype_blocks registry).
+    let caller_is_metatype = {
+        let ob_type = std::ptr::read_unaligned((type_cell as usize + 0x8) as *const usize);
+        let pytype_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+        pytype_cell != 0 && ob_type == pytype_cell
+    };
+    if caller_is_metatype && total >= 0x160 {
+        use std::sync::atomic::AtomicU64;
+        // The tp_init slot: pybind writes pybind11_object_init right after
+        // the alloc — seed the no-op only as the Ready-inheritance donor,
+        // it will be overwritten where it matters.
+        let alloc_fn = heaptype_tp_alloc as *const () as u64;
+        let new_fn = heaptype_tp_new as *const () as u64;
+        let noop_fn = heaptype_tp_noop as *const () as u64;
+        for (off, v) in [
+            (0x128usize, noop_fn), // tp_init (pybind overwrites)
+            (0x130, alloc_fn),     // tp_alloc — THE caster's slot
+            (0x138, new_fn),       // tp_new (the alloc pun)
+            (0x140, noop_fn),      // tp_free
+            (48, noop_fn),         // tp_dealloc
+        ] {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(off) as *mut AtomicU64,
+                AtomicU64::new(v),
+            );
+        }
+        // tp_flags@0xa8: DEFAULT|HEAPTYPE|TYPE_SUBCLASS|MANAGED_DICT —
+        // pybind ORs its own bits in afterwards (type->tp_flags |= ...).
+        std::ptr::write_unaligned(
+            (raw as *mut u8).add(0xa8) as *mut AtomicU64,
+            AtomicU64::new(
+                HT_TPFLAGS_DEFAULT
+                    | HT_TPFLAGS_HEAPTYPE
+                    | HT_TPFLAGS_TYPE_SUBCLASS
+                    | HT_TPFLAGS_MANAGED_DICT,
+            ),
+        );
+        // tp_base@0x100 + tp_bases/tp_mro@0x150/0x158: pybind writes tp_base
+        // itself (instance_base); bases/ mro stay for the Ready face and the
+        // caster's all_type_info_populate walk. Only seed when zero (the
+        // caller block may already carry bases — the metaclass does).
+        let base_cell = crate::exports_alias::cell_address("PyBaseObject_Type").unwrap_or(0);
+        if base_cell != 0 {
+            let tb = std::ptr::read_unaligned((raw as usize + 0x100) as *const u64);
+            if tb == 0 {
+                std::ptr::write_unaligned(
+                    (raw as *mut u8).add(0x100) as *mut AtomicU64,
+                    AtomicU64::new(base_cell as u64),
+                );
+            }
+        }
+        let bases = std::ptr::read_unaligned((raw as usize + 0x150) as *const u64);
+        if bases == 0 {
+            if base_cell != 0 {
+                let tup = crate::exports_typelayout::object_bases_tuple_pub();
+                if let Some(tup) = tup {
+                    std::ptr::write_unaligned(
+                        (raw as *mut u8).add(0x150) as *mut AtomicU64,
+                        AtomicU64::new(tup as u64),
+                    );
+                    std::ptr::write_unaligned(
+                        (raw as *mut u8).add(0x158) as *mut AtomicU64,
+                        AtomicU64::new(tup as u64),
+                    );
+                }
+            }
+        }
+        // tp_name@0x18: a placeholder static (pybind overwrites with the
+        // qualified rec.name immediately after the alloc; the caster's
+        // foreign_type_name path must never read a garbage word).
+        std::ptr::write_unaligned(
+            words.add(3),
+            AtomicU64::new(leak_heaptype_cstr("apx.heaptype.pending") as u64),
+        );
+        // Register as a heaptype BLOCK (class-Value face) — NOT an instance.
+        // The block address is pybind's tinfo->type: the SAME PyObject* on
+        // every crossing (the identity bridge). note_minted is REQUIRED —
+        // the early return skips the tail registration, and an unminted
+        // block makes to_value answer the "<foreign object>" synthetic STR
+        // (the setattr('__module__') receiver became a str: the
+        // "'str' object has no attribute '__module__' and no __dict__" stop).
+        crate::state::note_minted(raw as usize);
+        crate::state::note_heaptype_block(raw as usize);
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[t5pyid] METACLASS-TYPE mint out={:#x} caller={:#x} basicsize={raw_bs}",
+                raw as usize, type_cell as usize
+            );
+        }
+        return raw as crate::ffi_types::PyObjPtr;
+    }
     if std::env::var_os("APX_CE_TRACE").is_some() {
         let bases = std::ptr::read_unaligned((type_cell as usize + 0x150) as *const usize);
+        // t5-pyident DIAGNOSIS: read the CALLER's ob_type + tp_name — the
+        // metaclass->tp_alloc route (pybind make_new_python_type) allocates
+        // TYPE blocks through here with a zeroed slot family.
+        let caller_ob_type = std::ptr::read_unaligned((type_cell as usize + 0x8) as *const usize);
+        let caller_tn = std::ptr::read_unaligned((type_cell as usize + 0x18) as *const usize);
+        let caller_name = if (0x1000..(1 << 62)).contains(&caller_tn) {
+            let mut bytes = Vec::new();
+            let mut q = caller_tn as *const u8;
+            for _ in 0..64 {
+                let b = *q;
+                if b == 0 {
+                    break;
+                }
+                bytes.push(b);
+                q = q.add(1);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            "?".to_string()
+        };
+        let pytype_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
         eprintln!(
-            "[t5ht] alloc type={:#x} basicsize={raw_bs} tp_bases={:#x}",
-            type_cell as usize, bases
+            "[t5pyid] alloc out={:#x} caller={:#x} name={caller_name:?} ob_type={caller_ob_type:#x} (PyType_Type={pytype_cell:#x}) basicsize={raw_bs} tp_bases={bases:#x}",
+            raw as usize, type_cell as usize
         );
     }
     // t5-heapaudit: the allocation is foreign-shaped the moment pybind
@@ -1215,4 +1351,130 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
         .unwrap_or_else(|p| p.into_inner())
         .insert(spec_index, raw as usize);
     raw as CeHandle
+}
+
+// ---------------------------------------------------------------------------
+// T5-PYIDENT (gh #87/95): the identity-preserving handle<->Value bridge pins.
+//
+// RED-first evidence: on the base tree the metaclass-route allocation left
+// the minted TYPE block with a zeroed tp_alloc@0x130 — pybind's
+// type_caster_generic::cast then `blr`s through NULL (pc=0, the pcimg
+// SIGSEGV during enum VALUE casting). These pins lock the bridge: the
+// metaclass-route discriminator mints a WORKING type block, registered in
+// the heaptype-BLOCK registry (the class-Value face), and the same block
+// address is the identity every to_value crossing answers.
+#[cfg(test)]
+mod t5pyident_bridge {
+    use std::sync::atomic::AtomicU64;
+
+    /// A synthetic metaclass caller: ob_type = the PyType_Type layout cell,
+    /// tp_basicsize = the PyHeapTypeObject window, tp_bases = a real tuple.
+    /// Mirrors the pybind11_type default_metaclass block the torch chain
+    /// actually allocates through (live-traced: basicsize 1192).
+    unsafe fn mint_synthetic_metaclass() -> crate::ffi_types::PyObjPtr {
+        crate::exports_alias::resolve_all();
+        let total = 1192usize;
+        let layout = std::alloc::Layout::from_size_align(total, 8).unwrap();
+        let raw = std::alloc::alloc_zeroed(layout);
+        assert!(!raw.is_null());
+        let words = raw as *mut AtomicU64;
+        let pytype_cell = crate::exports_alias::cell_address("PyType_Type").unwrap();
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(pytype_cell as u64));
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(total as u64));
+        // tp_name: a plausible C string (the discriminator's trace reads it).
+        let name = Box::leak(Box::new(std::ffi::CString::new("pybind11_type").unwrap()));
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(name.as_ptr() as u64));
+        // tp_bases: a leaked (object,)-style 1-tuple.
+        let base_cell = crate::exports_alias::cell_address("PyBaseObject_Type").unwrap();
+        let tup = crate::exports_typelayout::object_bases_tuple_pub().unwrap();
+        std::ptr::write_unaligned(raw.add(0x150) as *mut AtomicU64, AtomicU64::new(tup as u64));
+        let _ = base_cell;
+        raw as crate::ffi_types::PyObjPtr
+    }
+
+    #[test]
+    fn metaclass_route_mints_working_type_block() {
+        crate::exports_alias::resolve_all();
+        // SAFETY: the synthetic caller is our own live allocation.
+        let caller = unsafe { mint_synthetic_metaclass() };
+        // SAFETY: FFI slot under test with a live caller block.
+        let out = unsafe { crate::exports_pyfunc::heaptype_tp_alloc(caller, 0) };
+        assert!(!out.is_null(), "metaclass-route alloc returned NULL");
+        let out_addr = out as usize;
+        // THE BRIDGE: tp_alloc@0x130 must be NON-NULL and be our allocator —
+        // the caster's make_new_instance `blr x8` on this slot was the pc=0
+        // SIGSEGV on the base tree (RED-first evidence).
+        let tp_alloc = unsafe { std::ptr::read_unaligned((out_addr + 0x130) as *const u64) };
+        let expected = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
+        assert_eq!(
+            tp_alloc, expected,
+            "metaclass-route mint left tp_alloc@0x130 unwired: {tp_alloc:#x}"
+        );
+        let tp_new = unsafe { std::ptr::read_unaligned((out_addr + 0x138) as *const u64) };
+        assert_ne!(
+            tp_new, 0,
+            "tp_new@0x138 unwired on the metaclass-route mint"
+        );
+        // Registered as a heaptype BLOCK (class-Value face), NOT an instance
+        // (the token face) — the identity economy:
+        let h = out_addr as crate::state::CeHandle;
+        assert!(
+            crate::state::is_heaptype_block(h),
+            "metaclass-route mint not registered as a heaptype block"
+        );
+        assert!(
+            !crate::state::is_heaptype_instance(h),
+            "metaclass-route mint wrongly registered as a heaptype instance"
+        );
+        assert!(
+            crate::state::is_minted(h),
+            "metaclass-route mint not in the minted set"
+        );
+        // ob_type = the CALLER's type (the GenericAlloc contract) — pybind
+        // fixes up the block as its own class object through this word.
+        let ob_type = unsafe { std::ptr::read_unaligned((out_addr + 0x8) as *const usize) };
+        assert_eq!(
+            ob_type, caller as usize,
+            "metaclass-route mint ob_type != caller type (GenericAlloc contract)"
+        );
+        // Heaptype flags seeded (pybind ORs its own bits after the alloc).
+        let flags = unsafe { std::ptr::read_unaligned((out_addr + 0xa8) as *const u64) };
+        assert_ne!(flags & 0x200, 0, "HEAPTYPE flag missing on the mint");
+        // Bases seeded for the caster's all_type_info_populate walk.
+        let bases = unsafe { std::ptr::read_unaligned((out_addr + 0x150) as *const u64) };
+        assert_ne!(
+            bases, 0,
+            "tp_bases@0x150 NULL on the mint (populate walk faults)"
+        );
+    }
+
+    #[test]
+    fn bridge_crossing_identity_is_stable() {
+        crate::exports_alias::resolve_all();
+        // SAFETY: synthetic caller (same shape as above).
+        let caller = unsafe { mint_synthetic_metaclass() };
+        let out = unsafe { crate::exports_pyfunc::heaptype_tp_alloc(caller, 0) };
+        let h = out as crate::state::CeHandle;
+        // The bridge contract: EVERY handle->Value crossing answers the SAME
+        // Value (one class object), i.e. the same PyObject* pybind recorded
+        // at registration comes back on every round trip.
+        let v1 = crate::value_conv::to_value(h);
+        assert!(v1.is_some(), "to_value on the bridged block answered None");
+        let v2 = crate::value_conv::to_value(h);
+        assert!(v2.is_some(), "second to_value crossing answered None");
+        let same = match (&v1, &v2) {
+            (Some(ap_obj::value::Value::Obj(a)), Some(ap_obj::value::Value::Obj(b))) => {
+                std::sync::Arc::as_ptr(a) as *const u8 as usize
+                    == std::sync::Arc::as_ptr(b) as *const u8 as usize
+            }
+            _ => false,
+        };
+        assert!(same, "bridge crossings returned DIFFERENT class objects");
+        // And from_value of that Value answers the SAME block address back.
+        let back = crate::state::from_value(&v1.unwrap().clone());
+        assert_eq!(
+            back as usize, h as usize,
+            "from_value(class Value) != the original block address (identity broken)"
+        );
+    }
 }
