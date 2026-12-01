@@ -2919,10 +2919,7 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
 /// formatted message (CPython overrides BaseException.__str__ there), not a
 /// join of the five args. The materializer records it as `__ap_msg__`.
 pub(crate) fn unicode_error_instance_msg(o: &ap_obj::PyObject) -> Option<String> {
-    if !matches!(
-        o.name.as_str(),
-        "UnicodeEncodeError" | "UnicodeDecodeError"
-    ) {
+    if !matches!(o.name.as_str(), "UnicodeEncodeError" | "UnicodeDecodeError") {
         return None;
     }
     match o
@@ -2970,7 +2967,13 @@ pub(crate) fn unicode_error_parts(
         let a: i64 = spec.trim().parse().ok()?;
         (a, a + 1)
     };
-    Some((encoding, Value::Bytes(Gc::new(Vec::new())), start, end, reason))
+    Some((
+        encoding,
+        Value::Bytes(Gc::new(Vec::new())),
+        start,
+        end,
+        reason,
+    ))
 }
 
 fn exception_instance(exc: &ExceptionValue) -> Value {
@@ -5132,7 +5135,11 @@ fn contains_wtf8(hay: &[u8], needle: &[u8]) -> bool {
 /// B2/F1: park the wrapped str payload on a freshly allocated str-derived
 /// instance when its __new__ chain handed us a text argument (CPython's
 /// str.__new__(cls, v) stores v; our object-slot fallback would drop it).
-fn park_str_payload_for(t: &std::sync::Arc<crate::classes::TypeRef>, obj: &Value, text: Option<&Value>) {
+fn park_str_payload_for(
+    t: &std::sync::Arc<crate::classes::TypeRef>,
+    obj: &Value,
+    text: Option<&Value>,
+) {
     let Some(text) = text else { return };
     if !t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
         return;
@@ -7540,13 +7547,12 @@ fn call_value_inner_impl(
                             Ok(x) => x,
                             Err(e) => return Err(Flow::from_py(e)),
                         };
-                        let out = match crate::format::format_value(
-                            &Value::Str(PyString::new(s)),
-                            &spec,
-                        ) {
-                            Ok(x) => x,
-                            Err(e) => return Err(Flow::from_py(e)),
-                        };
+                        let out =
+                            match crate::format::format_value(&Value::Str(PyString::new(s)), &spec)
+                            {
+                                Ok(x) => x,
+                                Err(e) => return Err(Flow::from_py(e)),
+                            };
                         return Ok(Value::Str(out));
                     }
                     if o.name == "__subclasses__" {
@@ -8003,9 +8009,7 @@ fn call_value_inner_impl(
                                 None => PyString::new(String::new()),
                             };
                             let derived = match args.first() {
-                                Some(Value::Obj(co))
-                                    if co.kind == ap_obj::ObjKind::UserClass =>
-                                {
+                                Some(Value::Obj(co)) if co.kind == ap_obj::ObjKind::UserClass => {
                                     // 02.09b P7 sequencing (type_ref guard is a
                                     // statement temporary, then class_ref).
                                     let t_upgrade = co
@@ -8030,11 +8034,8 @@ fn call_value_inner_impl(
                                 if is_str {
                                     let obj = crate::classes::alloc_instance(&t);
                                     if let Value::Obj(io) = &obj {
-                                        let _ = io
-                                            .attrs
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .set(
+                                        let _ =
+                                            io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                                                 Value::Str(PyString::new("__ap_str__")),
                                                 Value::Str(text),
                                             );
@@ -13065,7 +13066,9 @@ fn render_interp_value(
                         match &sv {
                             Value::Str(s) => spec_bytes.extend_from_slice(s.as_bytes()),
                             other => spec_bytes.extend_from_slice(
-                                ap_obj::ops::to_str(other).map_err(Flow::from_py)?.as_bytes(),
+                                ap_obj::ops::to_str(other)
+                                    .map_err(Flow::from_py)?
+                                    .as_bytes(),
                             ),
                         }
                     }
@@ -18650,16 +18653,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // arg-taking names bind unconditionally and surface
                         // their own errors at CALL time (CPython binds the
                         // descriptor regardless of arity).
-                        let nullary = crate::methods::call_method(
-                            interp,
-                            &Value::Str(sv.clone()),
-                            name,
-                            &[],
-                        )
-                        .is_some();
-                        if nullary
-                            || matches!(name, "join" | "format" | "partition" | "encode")
-                        {
+                        let nullary =
+                            crate::methods::call_method(interp, &Value::Str(sv.clone()), name, &[])
+                                .is_some();
+                        if nullary || matches!(name, "join" | "format" | "partition" | "encode") {
                             let m = ap_obj::PyObject::with_self(
                                 ap_obj::ObjKind::BoundMethod,
                                 name,
