@@ -6759,7 +6759,22 @@ pub fn builtin_exec(interp: &Interpreter, args: &[Value]) -> crate::EvalResult {
                 for it in items.iter() {
                     if let ap_ir::Item::FnDef(f) = it {
                         if let Some(id) = reg2.by_path_lookup(&f.name) {
-                            let df = crate::frame::Frame::new_module(globals.clone());
+                            // gh #77: the pin frame must resolve default-expr
+                            // NAMES the way the exec'd module stmts do —
+                            // LOAD_NAME(l-first). Park the exec locals dict in
+                            // the pin frame's class_ns slot (Frame.lookup reads
+                            // class_ns before globals); the dict is shared with
+                            // the live exec frame, so bindings made by earlier
+                            // exec stmts (imports) are visible at default-eval
+                            // time. Without this, timeit.Timer's
+                            // `def inner(_it, _timer=default_timer)` NameErrors
+                            // (default_timer binds into LOCALS).
+                            let mut df = crate::frame::Frame::new_module(globals.clone());
+                            if let Some(loc) = &locals {
+                                if !Gc::ptr_eq(loc, &globals) {
+                                    df.class_ns = Some(loc.clone());
+                                }
+                            }
                             rc_interp
                                 .defining_frames
                                 .lock()

@@ -19679,7 +19679,13 @@ pub fn exec_stmts_in_ns_named(
     locals: Option<Gc<PyDict>>,
     co_filename: Option<String>,
 ) -> EResult {
-    let frame = Arc::new(Frame::new_module(globals.clone()));
+    let mut frame_proto = Frame::new_module(globals.clone());
+    if let Some(loc) = &locals {
+        if !Gc::ptr_eq(loc, &globals) {
+            frame_proto.class_ns = Some(loc.clone());
+        }
+    }
+    let frame = Arc::new(frame_proto);
     if let Some(fname) = &co_filename {
         *frame.exec_co_filename.borrow_mut() = Some(fname.clone());
         // CPython exec frames sit on the live stack: sys._getframe /
@@ -19699,12 +19705,6 @@ pub fn exec_stmts_in_ns_named(
     // mirror by writing defs into BOTH when they differ — v0 approximation
     // that preserves twisted's `exec(code, f_globals, f_locals)` def-binding).
     let reg = current_registry(interp);
-    // Bind module-level names defined by these stmts into locals too: the
-    // LocalDef/LocalClass stmts bind through the frame, so when locals is
-    // Some and distinct, exec then copy the global keys CPython would have
-    // written there. Simplest correct-shape v0: run with globals=locals dict
-    // merged view is unavailable, so when locals is Some we ALSO write each
-    // stmt-level def name into it after execution.
     let result = exec_block(interp, &frame, stmts, &reg);
     if co_filename.is_some() {
         for _ in 0..2000 {
@@ -19718,13 +19718,6 @@ pub fn exec_stmts_in_ns_named(
         }
     }
     result?;
-    if let Some(loc) = locals {
-        // Copy the exec's global writes into locals (twisted reads them from
-        // f_locals). Only keys not already present.
-        for (k, v) in globals.items() {
-            let _ = loc.set(k, v);
-        }
-    }
     Ok(Value::None)
 }
 
