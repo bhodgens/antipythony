@@ -23,7 +23,7 @@
 //! rather than only in an end-to-end probe (harness shape from the E1 leaf,
 //! `bughunt_jitfix.rs`).
 
-use ap_codegen_native::cfg::{lower_fn, Func};
+use ap_codegen_native::cfg::{lower_fn, verify_pop_exc_coverage, Func};
 use ap_codegen_native::clif::{compile_baseline, CallOutcome};
 use ap_codegen_native::infer::max_temp;
 use ap_codegen_native::runtime::{ExecCtx, HostCallbacks};
@@ -851,4 +851,402 @@ fn typed_handler_helper_failure_fails_closed_to_tier0() {
         Err(CodegenError::Unsupported(what)) => assert_eq!(what, "typed except handler"),
         other => panic!("typed handler must fail closed before emit, got {other:?}"),
     }
+}
+
+// ===========================================================================
+// Issue #74 — `try: return f(...)` inside a protected region.
+//
+// `Stmt::Return` set `Terminator::Return` in place, so a return inside a
+// protected body left the region's `PushExcInfo` record live: the cfg
+// verifier rejected the body (`region N: block M exits protected region
+// without PopExcInfo`) and EVERY `try: return f(x)` silently fell back to
+// tier-0. The same gap in a HANDLER body was worse than a fallback — the
+// handler entry already pops the record, so the body lowered and simply
+// skipped the try's `finally` (wrong answer, no diagnostic).
+//
+// The fix routes a return through `Lowerer::lower_return`: the value is
+// lowered first (still inside the region, so a raising call reaches the
+// handler), then each open scope is unwound innermost-first — `PopExcInfo`
+// (or `ClearExc` when leaving a handler body), the owed `finally` in a fresh
+// block, and a `finally` that returns/raises discards the pending value.
+//
+// The pins assert the FAST PATH three ways: `lower_fn` succeeds, the region
+// verifier accepts the cfg, and the compiled body's own host seam records the
+// call trace (a shape that had fallen back to the tree-walker would never
+// touch it).
+// ===========================================================================
+
+/// Ordered callee names the compiled body's `Call` sites resolved through the
+/// host seam. `finally` pins assert the exact trace, which proves the owed
+/// finally was lowered onto the return path (not skipped, not tree-walked).
+static CALL_TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Serializes the trace-asserting pins: `CALL_TRACE` is process-global (the
+/// host seam is a plain fn pointer) and cargo runs the pins in parallel.
+static TRACE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn trace_begin() -> std::sync::MutexGuard<'static, ()> {
+    let guard = TRACE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    CALL_TRACE.lock().unwrap().clear();
+    guard
+}
+
+fn trace() -> Vec<String> {
+    CALL_TRACE.lock().unwrap().clone()
+}
+
+/// Host seam that records every call by callee name and yields `7`, with a
+/// working attribute load (so a method-call shape lowers) — the value is
+/// irrelevant to the region discipline under test.
+fn host_traced() -> HostCallbacks {
+    HostCallbacks {
+        load_global: |ctx, _slot, name_idx, dst| {
+            let name = ctx
+                .names
+                .get(name_idx as usize)
+                .cloned()
+                .unwrap_or_default();
+            ctx.slots[dst as usize] = ap_obj::value::Value::Str(ap_obj::PyString::new(name));
+            Ok(())
+        },
+        call: |ctx, _slot, callee, _arg_start, _argc, dst| {
+            let name = ap_obj::ops::to_str(&ctx.slots[callee as usize]).unwrap_or_default();
+            CALL_TRACE.lock().unwrap().push(name);
+            ctx.slots[dst as usize] = ap_obj::value::Value::Int(ap_obj::Int::from_i64(7));
+            Ok(())
+        },
+        load_attr: |ctx, _slot, _obj, name_idx, dst| {
+            let name = ctx
+                .names
+                .get(name_idx as usize)
+                .cloned()
+                .unwrap_or_default();
+            ctx.slots[dst as usize] = ap_obj::value::Value::Str(ap_obj::PyString::new(name));
+            Ok(())
+        },
+        store_attr: |_c, _s, _n, _v| Err(ap_obj::PyException::new("SystemError", "no host")),
+    }
+}
+
+/// Lower and demand the fast path: the cfg must lower AND satisfy the region
+/// verifier. Pre-fix a `return` inside a protected region panics here with the
+/// exact message the issue reported.
+fn lower_fast(name: &str, body: Vec<Stmt>) -> Func {
+    let cfg = match lower_fn(&fn_def(name, body)) {
+        Ok(f) => f,
+        Err(CodegenError::Verify(m)) => {
+            panic!("issue #74: fast path rejected by the cfg verifier: {m}")
+        }
+        Err(e) => panic!("lowering failed: {e}"),
+    };
+    verify_pop_exc_coverage(&cfg).expect("region verifier must accept the body");
+    cfg
+}
+
+/// `<name>()` — a call with no arguments (the shape's value expression).
+fn call_of(name: &str) -> Expr {
+    Expr::Call(Box::new(Expr::Name(name.to_string())), Vec::new(), 0)
+}
+
+/// `return <expr>`
+fn ret(e: Expr) -> Stmt {
+    Stmt::Return(Some(e))
+}
+
+/// `h()` as a statement — the `finally` bodies' observable side effect.
+fn call_stmt(name: &str) -> Stmt {
+    Stmt::ExprStmt(call_of(name))
+}
+
+/// Run a fast-path pin's cfg and require a normal return of `want`.
+fn run_expect_completed(cfg: &Func, host: HostCallbacks, want: &str) {
+    let (ctx, outcome) = run_jit_with(cfg, host);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), want),
+        CallOutcome::Raised => panic!("raised {} where {want} was expected", ret_str(&ctx)),
+        CallOutcome::Parked(e) => {
+            panic!("parked {}:{} where {want} was expected", e.class, e.message)
+        }
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 21 — the issue's exact shape: `try: return g()` / `except: return -1`.
+// RED pre-fix: lower_fn → Verify("region 0: block 2 exits protected region
+// without PopExcInfo"), i.e. a tier-0 fallback in the real driver.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_call_in_try_except_lowers_and_returns() {
+    let _trace = trace_begin();
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(
+            vec![ret(call_of("g"))],
+            vec![ret(Expr::LitInt(-1))],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(trace(), vec!["g"], "the body call must run in the JIT");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 22 — `try: return g()` / `finally: h()`: the finally runs on the return
+// path, after the value is computed.
+// RED pre-fix: verifier reject (same message).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_call_in_try_finally_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast(
+        "f",
+        vec![try_finally(vec![ret(call_of("g"))], vec![call_stmt("fin")])],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(
+        trace(),
+        vec!["g", "fin"],
+        "finally must run after the value"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 23 — `try: return g()` / `except: return -1` / `finally: h()`.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_call_in_try_except_finally_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast(
+        "f",
+        vec![try_except_finally(
+            vec![ret(call_of("g"))],
+            vec![ret(Expr::LitInt(-1))],
+            vec![call_stmt("fin")],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(trace(), vec!["g", "fin"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 24 — `try: return g()` where the callee raises: the exception must
+// reach the try's own handler (the value expression stays inside the region;
+// the helper-failure edge is the region dispatch).
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_raising_return_call_reaches_handler() {
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(
+            vec![ret(call_of("g"))],
+            vec![ret(Expr::LitInt(-1))],
+        )],
+    );
+    let (ctx, outcome) = run_jit_with(&cfg, host_failing_call());
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "-1"),
+        CallOutcome::Raised => panic!("the call's exception left the frame"),
+        CallOutcome::Parked(e) => panic!("parked {}:{}", e.class, e.message),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 25 — `try: return a + b`: not call-specific; any return value in a
+// protected region was rejected.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_binop_in_try_except() {
+    let sum = Expr::BinOp(
+        ap_ir::expr::BinOp::Add,
+        Box::new(Expr::LitInt(1)),
+        Box::new(Expr::LitInt(2)),
+        1,
+    );
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(vec![ret(sum)], vec![ret(Expr::LitInt(-1))])],
+    );
+    run_expect_completed(&cfg, host_traced(), "3");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 26 — `try: return len(x)`: a builtin call in value position.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_len_call_in_try_except() {
+    let _trace = trace_begin();
+    let len_x = Expr::Call(
+        Box::new(Expr::Name("len".to_string())),
+        vec![Arg::Pos(lit_str("abcd"))],
+        0,
+    );
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(vec![ret(len_x)], vec![ret(Expr::LitInt(-1))])],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(trace(), vec!["len"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 27 — `try: return obj.m()`: the method call goes LoadLocal/Attribute/
+// Call inside the region.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_method_call_in_try_except() {
+    let _trace = trace_begin();
+    let method = Expr::Call(
+        Box::new(Expr::Attribute(
+            Box::new(Expr::Name("obj".to_string())),
+            "m".to_string(),
+            0,
+        )),
+        Vec::new(),
+        0,
+    );
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(vec![ret(method)], vec![ret(Expr::LitInt(-1))])],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(trace(), vec!["m"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 28 — the nested shape from the issue:
+//     try: try: return g() finally: pass except: return -1
+// RED pre-fix: verifier reject at region 1 (the INNER region's block).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_nested_try_return_call() {
+    let _trace = trace_begin();
+    let inner = try_finally(vec![ret(call_of("g"))], vec![Stmt::Pass]);
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(vec![inner], vec![ret(Expr::LitInt(-1))])],
+    );
+    run_expect_completed(&cfg, host_traced(), "7");
+    assert_eq!(trace(), vec!["g"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 29 — `try: return 1`: a non-call return was rejected by the same rule
+// (the issue names the call shape, but the leak was value-independent).
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_return_const_in_try_except() {
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(
+            vec![ret(Expr::LitInt(1))],
+            vec![ret(Expr::LitInt(-1))],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "1");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 30 — `except: return v` with a `finally`: the handler body DID lower
+// pre-fix (its record is popped at handler entry) but returned WITHOUT running
+// the finally — a silent wrong answer, not a fallback.
+// RED pre-fix: FIN never called (trace empty, output missing the finally).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_handler_return_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast(
+        "f",
+        vec![try_except_finally(
+            vec![raise_value_error()],
+            vec![ret(lit_str("handler"))],
+            vec![call_stmt("fin")],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "handler");
+    assert_eq!(
+        trace(),
+        vec!["ValueError", "fin"],
+        "returning out of the handler must still run the try's finally"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 31 — `except: return v` with NO finally: already lowered pre-fix; the
+// return path now also mirrors POP_EXCEPT (`ClearExc`) — this pin keeps that
+// from regressing the value or the lowering.
+// GREEN pre-fix by design (regression guard).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_handler_return_without_finally_still_lowers() {
+    let _trace = trace_begin();
+    let cfg = lower_fast(
+        "f",
+        vec![try_bare(
+            vec![raise_value_error()],
+            vec![ret(lit_str("handler"))],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "handler");
+    assert_eq!(trace(), vec!["ValueError"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 32 — a raising `finally` overrides the pending return.
+// RED pre-fix: verifier reject on the body return.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_raising_finally_overrides_return() {
+    let cfg = lower_fast(
+        "f",
+        vec![try_finally(
+            vec![ret(lit_str("body"))],
+            vec![raise_value_error()],
+        )],
+    );
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Raised => assert_eq!(ret_str(&ctx), RAISED_VALUE),
+        CallOutcome::Completed => panic!("the finally's raise was swallowed"),
+        CallOutcome::Parked(e) => panic!("parked {}:{}", e.class, e.message),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 33 — a `finally` that returns overrides the pending return.
+// RED pre-fix: verifier reject on the body return.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_returning_finally_overrides_pending_return() {
+    let cfg = lower_fast(
+        "f",
+        vec![try_finally(
+            vec![ret(lit_str("body"))],
+            vec![ret(lit_str("override"))],
+        )],
+    );
+    run_expect_completed(&cfg, host_traced(), "override");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 34 — nested cleanups run innermost-first on the return path.
+// RED pre-fix: verifier reject at the inner region.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_74_nested_cleanups_run_innermost_first() {
+    let _trace = trace_begin();
+    let inner = try_finally(vec![ret(lit_str("v"))], vec![call_stmt("fin_inner")]);
+    let cfg = lower_fast(
+        "f",
+        vec![try_finally(vec![inner], vec![call_stmt("fin_outer")])],
+    );
+    run_expect_completed(&cfg, host_traced(), "v");
+    assert_eq!(trace(), vec!["fin_inner", "fin_outer"]);
 }
