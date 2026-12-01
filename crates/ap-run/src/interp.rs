@@ -1454,6 +1454,8 @@ fn exec_stmt(
             }
             let id = register_iter(interp, &iterable)?;
             let mut broke = false;
+            // Issue #66: per-loop iterator handle cache (see pull_iter_cached).
+            let mut it_handle: Option<Gc<crate::iter::PyIterator>> = None;
             // G1 (oom-bughunt 2026-11-06 static audit): a break/exception out
             // of the loop used to leave the registered iterator id in
             // interp.iterators FOREVER — the only prune lived in pull_iter's
@@ -1462,7 +1464,7 @@ fn exec_stmt(
             // IterState::Seq snapshot, the WHOLE container clone) for process
             // life. Drop the entry on both non-exhaustion exits below.
             let r = loop {
-                let next = match pull_iter(interp, id)? {
+                let next = match pull_iter_cached(interp, id, &mut it_handle)? {
                     Some(v) => v,
                     None => break Ok(()),
                 };
@@ -2919,10 +2921,7 @@ pub fn build_tb_chain(script: &str, entries: &[(String, usize, String)]) -> Valu
 /// formatted message (CPython overrides BaseException.__str__ there), not a
 /// join of the five args. The materializer records it as `__ap_msg__`.
 pub(crate) fn unicode_error_instance_msg(o: &ap_obj::PyObject) -> Option<String> {
-    if !matches!(
-        o.name.as_str(),
-        "UnicodeEncodeError" | "UnicodeDecodeError"
-    ) {
+    if !matches!(o.name.as_str(), "UnicodeEncodeError" | "UnicodeDecodeError") {
         return None;
     }
     match o
@@ -2970,7 +2969,13 @@ pub(crate) fn unicode_error_parts(
         let a: i64 = spec.trim().parse().ok()?;
         (a, a + 1)
     };
-    Some((encoding, Value::Bytes(Gc::new(Vec::new())), start, end, reason))
+    Some((
+        encoding,
+        Value::Bytes(Gc::new(Vec::new())),
+        start,
+        end,
+        reason,
+    ))
 }
 
 fn exception_instance(exc: &ExceptionValue) -> Value {
@@ -5119,7 +5124,11 @@ fn contains_wtf8(hay: &[u8], needle: &[u8]) -> bool {
 /// B2/F1: park the wrapped str payload on a freshly allocated str-derived
 /// instance when its __new__ chain handed us a text argument (CPython's
 /// str.__new__(cls, v) stores v; our object-slot fallback would drop it).
-fn park_str_payload_for(t: &std::sync::Arc<crate::classes::TypeRef>, obj: &Value, text: Option<&Value>) {
+fn park_str_payload_for(
+    t: &std::sync::Arc<crate::classes::TypeRef>,
+    obj: &Value,
+    text: Option<&Value>,
+) {
     let Some(text) = text else { return };
     if !t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
         return;
@@ -5279,11 +5288,29 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
         Value::Dict(d) => {
             // Identity-before-equality probe (S-01-33: nan in {nan} finds
             // the SAME object even though nan != nan).
-            for (k, _) in d.items() {
-                if value_is(&k, a)
-                    || matches!((&k, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
-                {
-                    return Ok(true);
+            // Issue #66: the old path took d.items() — a FULL snapshot
+            // (clone of every key AND value pair) on EVERY `in` probe,
+            // making `k in d` O(n) per step (measured ~235µs/step on a 32k
+            // dict vs ~50ns for d[k]). The snapshot is only NEEDED when the
+            // identity scan can answer TRUE while the hash probe would
+            // answer FALSE — exactly two shapes: a NaN float (NaN != NaN
+            // falls out of values_eq, ptr-eq catches it) and a user Obj
+            // (identity semantics: two ptr-equal Objs are values_eq-equal
+            // too, but a key Obj EQUAL-by-payload to none is still found
+            // ptr-first, matching CPython's dict.c identity-before-equal
+            // order for any key type). For every other query arm, every
+            // value_is hit implies a values_eq-or-ptr hit the hash probe
+            // already reaches (Int small-cache: equality follows; Str/
+            // List/Dict/Set/Tuple/Bytes ptr_eq implies content-eq), so the
+            // probe answers the SAME bool. Scan runs iff the scan could
+            // matter; the fast arm skips it entirely.
+            if matches!(a, Value::Float(f) if f.is_nan()) || matches!(a, Value::Obj(_)) {
+                for (k, _) in d.items() {
+                    if value_is(&k, a)
+                        || matches!((&k, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
+                    {
+                        return Ok(true);
+                    }
                 }
             }
             ap_obj::ops::hash(a).map_err(Flow::from_py)?;
@@ -7503,13 +7530,12 @@ fn call_value_inner_impl(
                             Ok(x) => x,
                             Err(e) => return Err(Flow::from_py(e)),
                         };
-                        let out = match crate::format::format_value(
-                            &Value::Str(PyString::new(s)),
-                            &spec,
-                        ) {
-                            Ok(x) => x,
-                            Err(e) => return Err(Flow::from_py(e)),
-                        };
+                        let out =
+                            match crate::format::format_value(&Value::Str(PyString::new(s)), &spec)
+                            {
+                                Ok(x) => x,
+                                Err(e) => return Err(Flow::from_py(e)),
+                            };
                         return Ok(Value::Str(out));
                     }
                     if o.name == "__subclasses__" {
@@ -7966,9 +7992,7 @@ fn call_value_inner_impl(
                                 None => PyString::new(String::new()),
                             };
                             let derived = match args.first() {
-                                Some(Value::Obj(co))
-                                    if co.kind == ap_obj::ObjKind::UserClass =>
-                                {
+                                Some(Value::Obj(co)) if co.kind == ap_obj::ObjKind::UserClass => {
                                     // 02.09b P7 sequencing (type_ref guard is a
                                     // statement temporary, then class_ref).
                                     let t_upgrade = co
@@ -7993,11 +8017,8 @@ fn call_value_inner_impl(
                                 if is_str {
                                     let obj = crate::classes::alloc_instance(&t);
                                     if let Value::Obj(io) = &obj {
-                                        let _ = io
-                                            .attrs
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .set(
+                                        let _ =
+                                            io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
                                                 Value::Str(PyString::new("__ap_str__")),
                                                 Value::Str(text),
                                             );
@@ -10754,14 +10775,14 @@ fn bind_params(
     kwargs: &[(String, Value)],
 ) -> Result<
     (
-        HashMap<String, Loc>,
-        HashMap<String, CellSlot>,
-        HashMap<String, CellSlot>,
+        crate::frame::NameMap<Loc>,
+        crate::frame::NameMap<CellSlot>,
+        crate::frame::NameMap<CellSlot>,
     ),
     Flow,
 > {
-    let mut locals: HashMap<String, Loc> = HashMap::new();
-    let set = |locals: &mut HashMap<String, Loc>, name: &str, v: Value| {
+    let mut locals: crate::frame::NameMap<Loc> = Default::default();
+    let set = |locals: &mut crate::frame::NameMap<Loc>, name: &str, v: Value| {
         locals.insert(name.to_string(), Loc::Slot(Arc::new(RefCell::new(Some(v)))));
     };
 
@@ -10971,8 +10992,8 @@ fn bind_params(
 
     // Closure cells: cells this scope owns + frees captured from the
     // defining frame (S-02-12/13).
-    let mut my_cells: HashMap<String, CellSlot> = HashMap::new();
-    let mut free_cells: HashMap<String, CellSlot> = HashMap::new();
+    let mut my_cells: crate::frame::NameMap<CellSlot> = Default::default();
+    let mut free_cells: crate::frame::NameMap<CellSlot> = Default::default();
     let reg = current_registry(interp);
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ClosureDebug) {
         eprintln!(
@@ -11274,9 +11295,9 @@ pub(crate) fn bind_params_for_generator(
     kwargs: &[(String, Value)],
 ) -> Result<
     (
-        HashMap<String, Loc>,
-        HashMap<String, CellSlot>,
-        HashMap<String, CellSlot>,
+        crate::frame::NameMap<Loc>,
+        crate::frame::NameMap<CellSlot>,
+        crate::frame::NameMap<CellSlot>,
     ),
     Flow,
 > {
@@ -12140,6 +12161,23 @@ fn run_comp_clauses_into(
     Ok(())
 }
 
+/// Issue #66: the BUILTIN size of a comp source for pre-sizing (reserve).
+/// NEVER calls user code or reads the range state layout: only the plain
+/// container arms report a length. A range/user iterable returns None and
+/// skips the hint entirely. The value is only a capacity hint — no
+/// Python-visible behavior depends on it.
+fn source_len(v: &Value) -> Option<usize> {
+    match v {
+        Value::List(l) => Some(l.len()),
+        Value::Tuple(t) => Some(t.0.len()),
+        Value::Dict(d) => Some(d.len()),
+        Value::Set(s) | Value::Frozen(s) => Some(s.len()),
+        Value::Str(s) => Some(s.len()),
+        Value::Bytes(b) => Some(b.len()),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_comp_clauses(
     interp: &Arc<Interpreter>,
@@ -12196,6 +12234,17 @@ fn run_comp_clauses(
             Some(pid) => pid,
             None => {
                 let iterable = eval_expr(interp, outer, &clause.iter, reg)?;
+                // Issue #66: dict-comp build — pre-grow the output table to
+                // the source size (CPython dictcomp merges through the same
+                // sized-merge path). Capacity-only (see PyDict::reserve):
+                // content/order/epochs are untouched, and a filtered comp
+                // just ends with spare capacity like CPython's grow-on-
+                // demand would. Sized sources only; anything else skips.
+                if matches!(kind, CompKind::Dict) {
+                    if let Some(n) = source_len(&iterable) {
+                        dict_out.reserve(n);
+                    }
+                }
                 register_iter(interp, &iterable)?
             }
         }
@@ -12203,8 +12252,10 @@ fn run_comp_clauses(
         let iterable = eval_expr(interp, cf, &clause.iter, reg)?;
         register_iter(interp, &iterable)?
     };
+    // Issue #66: per-clause iterator handle cache (see pull_iter_cached).
+    let mut comp_it_handle: Option<Gc<crate::iter::PyIterator>> = None;
     loop {
-        let next = match pull_iter(interp, id)? {
+        let next = match pull_iter_cached(interp, id, &mut comp_it_handle)? {
             Some(v) => v,
             None => break,
         };
@@ -12710,6 +12761,69 @@ pub fn register_iter_pub(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Fl
 }
 
 fn pull_iter(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, Flow> {
+    pull_iter_inner(interp, id)
+}
+
+/// Issue #66: handle-cached pull for the tree-walker's loop sites
+/// (Stmt::For / comprehension clauses). The full `pull_iter` path takes the
+/// process-global iterators-table Mutex + an Fx probe + an Arc clone on
+/// EVERY step; the table exists to map ids for cross-call pulls, but a
+/// lexical loop owns its iterator exclusively (ids are monotone — never
+/// recycled; generator ids are odd and excluded from caching). Passing a
+/// `&mut` slot lets the loop site pull through the CLONED HANDLE after the
+/// first step: one state Mutex, zero table traffic. Exhaustion (None)
+/// falls through to the full path ONCE so its table-removal bookkeeping
+/// runs exactly as before, and the odd-id generator routing stays intact.
+fn pull_iter_cached(
+    interp: &Arc<Interpreter>,
+    id: u64,
+    cached: &mut Option<Gc<crate::iter::PyIterator>>,
+) -> Result<Option<Value>, Flow> {
+    // Fast path is only for the plain table states the full path pulls via
+    // it.next() with NO interp routing (Seq/SharedList/SharedTuple/Range/
+    // DictKeys/Native answer from it.next(); CallFn/Enumerate/Zip need the
+    // interp special-cases and never cache — see the capture gate below).
+    // The F5 prune still runs on the full path; to bound DEAD_ITER_IDS
+    // growth under a hot cached loop, the cache is REFRESHED through the
+    // full path whenever a prune is pending (the flag is a relaxed atomic —
+    // no TLS/lock on the hot step).
+    if cached.is_some() && !crate::iter::dead_iter_ids_pending() {
+        if let Some(it) = cached.as_ref() {
+            if let Some(v) = it.next() {
+                return Ok(Some(v));
+            }
+            // exhausted: clear the cache and run the full path once for the
+            // exhaustion bookkeeping (dead-id queue + table removal).
+            *cached = None;
+        }
+    } else if cached.is_some() {
+        // prune pending: drop the cache so THIS pull goes full-path (which
+        // prunes), then the capture below re-seeds it.
+        *cached = None;
+    }
+    let r = pull_iter_inner(interp, id)?;
+    if r.is_some() && id % 2 == 0 {
+        // capture the handle for subsequent steps (even = table id space)
+        let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(it) = its.get(&id) {
+            let cachable = matches!(
+                &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
+                crate::iter::IterState::Seq(..)
+                    | crate::iter::IterState::SharedList(..)
+                    | crate::iter::IterState::SharedTuple(..)
+                    | crate::iter::IterState::Range { .. }
+                    | crate::iter::IterState::DictKeys(..)
+                    | crate::iter::IterState::Native(..)
+            );
+            if cachable {
+                *cached = Some(it.clone());
+            }
+        }
+    }
+    Ok(r)
+}
+
+fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, Flow> {
     // 02.08f (s020): iter(callable, sentinel) — CallFn state needs interp
     // to invoke the callable; handle BEFORE the table .next() (which answers
     // None for this state).
@@ -12789,11 +12903,19 @@ fn pull_iter(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, Flow> 
     // F5: prune dropped iterators' registry entries first (the Drop list is
     // usually empty — one Vec take, one HashMap miss per dead id).
     prune_dropped_iters(interp);
-    if interp
-        .generators
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(&id)
+    // Issue #66: the generator registry keys come ONLY from `next_gen_id`
+    // (starts 1, fetch_add(2) — odd) and register_iter's odd-id passthroughs;
+    // the iterator table keys come ONLY from `next_iter_id` (starts 2,
+    // fetch_add(2) — even). An even pull id can therefore never be a
+    // generator — skip the `generators` Mutex lock + probe on the entire
+    // for-loop/comprehension hot path (this was 2 of the ~4 lock acquisitions
+    // per iterator step in the P09 profile). Odd ids keep the exact check.
+    if id % 2 != 0
+        && interp
+            .generators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&id)
     {
         return gen_pull(interp, id);
     }
@@ -12968,7 +13090,9 @@ fn render_interp_value(
                         match &sv {
                             Value::Str(s) => spec_bytes.extend_from_slice(s.as_bytes()),
                             other => spec_bytes.extend_from_slice(
-                                ap_obj::ops::to_str(other).map_err(Flow::from_py)?.as_bytes(),
+                                ap_obj::ops::to_str(other)
+                                    .map_err(Flow::from_py)?
+                                    .as_bytes(),
                             ),
                         }
                     }
@@ -13381,6 +13505,13 @@ pub fn seed_class_cell(interp: &Arc<Interpreter>, class_frame: &Arc<Frame>, clas
 /// User-protocol truthiness: __bool__ then __len__ then default (S-01-27
 /// + S-03-26). Returns None when no protocol applies.
 fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>, Flow> {
+    // Issue #66: EVERY arm below (deque/views special cases, __bool__/
+    // __len__ special_lookup, user_len's backing arms) is Value::Obj-only;
+    // a non-Obj operand can only answer None. Gate at the top — identical
+    // behavior, no locks/RwLocks for the builtin hot loop.
+    if !matches!(v, Value::Obj(_)) {
+        return Ok(None);
+    }
     // collections.deque (native opaque): live truthiness from the <items>
     // backing list — `while self._exit_callbacks:` (contextlib) mutates the
     // deque in the loop condition. Value::is_truthy has no per-object state.
@@ -13497,6 +13628,13 @@ pub(crate) fn truthy(interp: &Arc<Interpreter>, v: &Value) -> Result<bool, Flow>
 
 /// User-protocol len(): __len__ via the type (S-03-22), exact error text.
 fn user_len(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<i64>, Flow> {
+    // Issue #66: all arms below are Obj-only (str/list/tuple/dict-derived
+    // backing + special_lookup __len__); non-Obj answers None. See
+    // user_truthiness. (Merge of #9 + #66: the str-subclass arm beneath
+    // matches Value::Obj only, so it runs after this gate unchanged.)
+    if !matches!(v, Value::Obj(_)) {
+        return Ok(None);
+    }
     // Issue #9: str-SUBCLASS instances park their string under __ap_str__ —
     // len(s) is the payload length in CODE POINTS (CPython: s IS a str).
     if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
@@ -13631,11 +13769,11 @@ fn user_binop(
         ))
     };
     // Rule 1: proper-subclass reflected first (S-03-25).
-    let b_subclass_a = matches!(
-        (crate::classes::special_lookup(interp, b, "__init__"), a_slot.clone()),
-        _ if false
-    );
-    let _ = b_subclass_a;
+    // Issue #66: the dead `b_subclass_a` matches!-with-`_ if false` guard
+    // REMOVED — the tuple expression (a full special_lookup("__init__")
+    // dispatch + an a_slot Arc clone) EVALUATED on every single user_binop
+    // call, then fed a match arm that can never fire. Pure waste, on the
+    // hot loop's every `hit += 1`.
     let b_is_proper_sub = value_is_proper_subclass_of(interp, b, a);
     if b_is_proper_sub {
         if let Some((rf, _)) = &b_slot {
@@ -13716,6 +13854,12 @@ fn is_not_implemented_value(v: &Value) -> bool {
 }
 
 fn value_is_proper_subclass_of(interp: &Arc<Interpreter>, b: &Value, a: &Value) -> bool {
+    // Issue #66: class_of_value ONLY answers for Value::Obj operands (all
+    // arms match Obj; `_ => None`), so an all-non-Obj pair — the plain int
+    // loop's every `hit += 1` — cannot be a subclass relation. Gate first.
+    if !matches!(a, Value::Obj(_)) || !matches!(b, Value::Obj(_)) {
+        return false;
+    }
     let (Some(bc), Some(ac)) = (
         crate::classes::class_of_value(interp, b),
         crate::classes::class_of_value(interp, a),
@@ -18521,16 +18665,10 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // arg-taking names bind unconditionally and surface
                         // their own errors at CALL time (CPython binds the
                         // descriptor regardless of arity).
-                        let nullary = crate::methods::call_method(
-                            interp,
-                            &Value::Str(sv.clone()),
-                            name,
-                            &[],
-                        )
-                        .is_some();
-                        if nullary
-                            || matches!(name, "join" | "format" | "partition" | "encode")
-                        {
+                        let nullary =
+                            crate::methods::call_method(interp, &Value::Str(sv.clone()), name, &[])
+                                .is_some();
+                        if nullary || matches!(name, "join" | "format" | "partition" | "encode") {
                             let m = ap_obj::PyObject::with_self(
                                 ap_obj::ObjKind::BoundMethod,
                                 name,
