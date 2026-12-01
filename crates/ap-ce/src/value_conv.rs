@@ -34,6 +34,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if !crate::state::is_minted(h) {
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
+            // T5 descfunc: name the caller of the unminted conversion.
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = bt
+                .lines()
+                .filter(|l| l.contains("ap_ce::") || l.contains("ap_run::"))
+                .take(10)
+                .collect();
+            eprintln!("[t5repr] UNMINTED-BT {}", frames.join(" | "));
         }
         return Some(Value::Str(PyString::new(format!(
             "<foreign object at {:#x}>",
@@ -54,6 +62,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             ap_obj::ObjKind::Opaque,
             "pybind11_detail_function_record",
         )));
+    }
+    // T5 descfunc (gh #75): a PyInstanceMethodObject BLOCK restores the
+    // wrapped fn's callable marker (CPython instancemethod delegates
+    // everything to im_func; the runtime dispatches the dotted __pycmethod__
+    // marker straight to the registered C fn).
+    if crate::exports_pyfunc::is_instancemethod_block(h) {
+        let f = crate::exports_pyfunc::instancemethod_func(h);
+        return to_value(f);
     }
     // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
     // Value alive for the process lifetime (handles are never freed), and

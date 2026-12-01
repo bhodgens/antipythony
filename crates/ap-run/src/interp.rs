@@ -10024,6 +10024,18 @@ fn call_value_inner_impl(
                 let ln = last_executed_line(interp);
                 eprintln!("[NONECALL-OUTER] type={:?} line={}", f.type_name(), ln);
             }
+            // T5 descfunc (gh #75): name the exact non-callable callee
+            // (the torch chain's str-not-callable site).
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                let r_ = ap_obj::ops::repr(f)
+                    .map(|s| s.as_str().chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[t5on] NOT-CALLABLE-OUTER type={} repr={}",
+                    f.type_name(),
+                    r_
+                );
+            }
             Err(raise(
                 "TypeError",
                 format!("'{}' object is not callable", f.type_name()),
@@ -18665,6 +18677,34 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             return Ok(Some(Value::Obj(m)));
                         }
                     }
+                }
+                // T5 descfunc (gh #75 round 2): FromSpec-minted classes (the
+                // pybind enum_/class_ tokens — o.name is the FULL dotted spec
+                // name) must answer the module/qualname identity surface.
+                // pybind's signature generator reads scope.__module__ and
+                // registered-type .attr("__module__")/attr("__qualname__")
+                // UNCAUGHT (pybind11.h:169-178); the old arm returned
+                // Ok(None) here and the miss reached C as AttributeError.
+                // Stored/MRO attrs already answered above (attr_get_opt);
+                // this is the identity fallback only.
+                if o.kind == ap_obj::ObjKind::UserClass
+                    && matches!(name, "__module__" | "__qualname__" | "__name__")
+                {
+                    if name == "__module__" {
+                        return Ok(Some(crate::classes::userclass_module(obj).unwrap_or_else(
+                            || match o.name.rsplit_once('.') {
+                                Some((prefix, _)) => Value::Str(PyString::new(prefix.to_string())),
+                                None => Value::Str(PyString::new("builtins")),
+                            },
+                        )));
+                    }
+                    // __name__/__qualname__: the bare last-dot component
+                    // (CPython type __name__ is never dotted).
+                    let bare = match o.name.rsplit_once('.') {
+                        Some((_, b)) => b.to_string(),
+                        None => o.name.clone(),
+                    };
+                    return Ok(Some(Value::Str(PyString::new(bare))));
                 }
                 Ok(None)
             }

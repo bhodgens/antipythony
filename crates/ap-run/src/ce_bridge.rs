@@ -29,12 +29,115 @@ use ap_obj::value::{PyList, PyString, Tuple, Value};
 
 static PYCALL_INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
+/// T5 descfunc (gh #75): the CPython property(fget[, fset[, fdel[, doc]]])
+/// ctor VALUE (the runtime Descriptor, make_property contract: fget in
+/// self_value, fset in func, fdel in dunders["fdel"], doc in __doc__).
+fn make_property_ctor_value(args: &[Value]) -> Value {
+    let o = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
+    *o.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+    *o.self_value.lock().unwrap_or_else(|p| p.into_inner()) = args.first().cloned(); // fget
+    *o.func.lock().unwrap_or_else(|p| p.into_inner()) = args.get(1).cloned(); // fset
+    if let Some(fd) = args.get(2) {
+        if !matches!(fd, Value::None) {
+            let _ = o
+                .dunders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("fdel")), fd.clone());
+        }
+    }
+    if let Some(doc) = args.get(3) {
+        if !matches!(doc, Value::None) {
+            let _ = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("__doc__")), doc.clone());
+        }
+    }
+    Value::Obj(o)
+}
+
 /// C ABI: (callable, args tuple, kwargs dict-or-NULL) -> result handle.
 unsafe extern "C" fn runtime_pycall(
     callable: PyObjPtr,
     args: PyObjPtr,
     kwds: PyObjPtr,
 ) -> PyObjPtr {
+    // T5 descfunc (gh #75, round 1): a LAYOUT-CELL callable — pybind's
+    // enum_base::init calls `property(cpp_function(...))` i.e. it CALLS the
+    // exported PyProperty_Type cell as a constructor (the measured
+    // NOT-CALLABLE-OUTER '<foreign object>' stop: the cell address is not a
+    // minted handle, so the old to_value path synthesized a Str and CALLED
+    // it). CPython property(fget[, fset[, fdel[, doc]]]) semantics: build the
+    // runtime Descriptor (make_property contract: fget in self_value, fset
+    // in func, fdel in dunders, __doc__ attr).
+    if let Some(cell_name) = ap_ce::exports_alias::name_for_cell(callable as usize) {
+        if cell_name == "PyProperty_Type" {
+            let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref()
+            {
+                Some(CePayload::Tuple(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            let arg_vals: Vec<Value> = arg_handles
+                .iter()
+                .filter_map(|h| ap_ce::value_conv::to_value(*h))
+                .collect();
+            let prop = make_property_ctor_value(&arg_vals);
+            let h = from_value(&prop);
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
+        // Other static type cells called as constructors: CPython's
+        // "cannot create 'X' instances" TypeError (the ABI-plausible
+        // refusal; the chain has no other cell-ctor consumer measured).
+        ap_ce::state::err_set(
+            "TypeError",
+            &format!(
+                "cannot create '{}' instances",
+                cell_name.trim_end_matches("_Type")
+            ),
+        );
+        return std::ptr::null_mut();
+    }
+    // T5 descfunc (gh #75) round 2: the pybind static_property HEAP TYPE
+    // (make_static_property_type → PyType_Type.tp_alloc → a minted heaptype
+    // block named "pybind11_static_property") is CALLED the same way:
+    // `static_property(cpp_function(fget), none(), none(), "")`. Same
+    // property ctor semantics (its tp_descr_get differs — static_get — but
+    // the ctor face is identical property(fget, fset, fdel, doc)).
+    if ap_ce::state::is_heaptype_block(callable as CeHandle) {
+        if ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle).as_deref()
+            == Some("pybind11_static_property")
+        {
+            let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref()
+            {
+                Some(CePayload::Tuple(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            let arg_vals: Vec<Value> = arg_handles
+                .iter()
+                .filter_map(|h| ap_ce::value_conv::to_value(*h))
+                .collect();
+            let prop = make_property_ctor_value(&arg_vals);
+            let h = from_value(&prop);
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
+    }
+    // T5 descfunc (gh #75): a foreign (unminted) callable arriving through
+    // PyObject_Call — name the C++ caller (full backtrace, libtorch frames
+    // included) before the conversion synthesizes a Str.
+    if std::env::var_os("APX_CE_TRACE").is_some()
+        && !callable.is_null()
+        && !ap_ce::state::is_minted(callable as CeHandle)
+    {
+        eprintln!("[t5df] PYCALL-UNMINTED callable={:#x}", callable as usize);
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        for l in bt.lines().skip(1).take(30) {
+            eprintln!("[t5df]   {}", l.trim());
+        }
+    }
     // 1. Handles -> runtime values (faithful: Opaque arms carry clones).
     let cv = ap_ce::value_conv::to_value(callable as CeHandle);
     let Some(cv) = cv else {
@@ -546,6 +649,50 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             .unwrap_or(Value::None);
         let self_h = from_value(&self_v);
         let args_h = args_to_handle(args);
+        // T5 descfunc (gh #75): a METH_FASTCALL (0x80) def — the pybind
+        // dispatcher ABI — must be called through the flags-selected
+        // prototype (self, args vector, nargs, kwnames); the tuple-form
+        // call handed the dispatcher a tuple handle as its args VECTOR and
+        // the fn misread the vector (the descfunc differential TypeError).
+        // KEYWORDS (0x2) with kwargs: the S0 posture folds kwargs away
+        // (kwnames NULL); positional-only call shapes stay exact.
+        if flags & 0x80 != 0 {
+            let vec: Vec<ap_ce::ffi_types::PyObjPtr> = args
+                .iter()
+                .map(|v| from_value(v) as ap_ce::ffi_types::PyObjPtr)
+                .collect();
+            // SAFETY: f is a registered C fn pointer whose def flags carry
+            // METH_FASTCALL — CPython casts ml_meth to _PyCFunctionFast
+            // (WithKeywords) for exactly this shape; the vector outlives
+            // the call and kwnames is NULL (no-kwargs call shape).
+            let fast: ap_ce::ffi_types::FastcallRaw = unsafe {
+                std::mem::transmute::<ap_ce::ffi_types::PyCFunctionRaw, ap_ce::ffi_types::FastcallRaw>(
+                    f,
+                )
+            };
+            let r = unsafe {
+                fast(
+                    self_h as PyObjPtr,
+                    vec.as_ptr(),
+                    vec.len() as isize,
+                    std::ptr::null_mut(),
+                )
+            };
+            let label = format!(
+                "<built-in function {}>",
+                fname.rsplit('.').next().unwrap_or(fname)
+            );
+            if r.is_null() {
+                if let Some((class, msg)) = err_take() {
+                    return Err(raise(&class, msg));
+                }
+                return Err(raise(
+                    "SystemError",
+                    format!("{label} returned NULL without setting an exception"),
+                ));
+            }
+            return handle_to_result(r as CeHandle, &label);
+        }
         // SAFETY: f is a C function pointer from a registered ap_ce module spec with the
         // METH_FASTCALL-shaped (self, args) handle ABI; both handle args were just minted
         // by from_value/args_to_handle and outlive the call; the NULL return is handled.

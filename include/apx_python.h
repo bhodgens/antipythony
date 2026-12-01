@@ -510,6 +510,10 @@ PyObject *PyStaticMethod_New(PyObject *callable);
 PyObject *PyInstanceMethod_New(PyObject *callable);
 PyObject *apx_PyMethod_Function(PyObject *m); /* m.__func__ (new ref) */
 PyObject *apx_PyMethod_Self(PyObject *m);     /* m.__self__ (new ref) */
+/* T5 descfunc (gh #75): the instancemethod GET_FUNCTION face (the raw +0x10
+   word pybind's overload-chain sibling walk reads). Returns the wrapped
+   callable (new reference); NULL on a non-instancemethod arg. */
+PyObject *apx_PyInstanceMethod_Function(PyObject *im);
 
 /* Type tokens (function-like on the source-shim model). The _name
    accessors answer the token's type NAME (the "method"/"function"/...

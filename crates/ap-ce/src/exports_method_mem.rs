@@ -103,6 +103,11 @@ fn type_token(name: &str) -> PyObjPtr {
 // SAFETY: callers pass h as a live minted ce handle (Box::into_raw'd, never freed); the
 // payload/descr_kind borrows are short (worker-serialization protocol, markers.rs claim).
 unsafe fn type_name_owned(h: CeHandle) -> String {
+    // T5 descfunc (gh #75): the instancemethod BLOCK face (the block IS the
+    // CPython PyInstanceMethodObject; its type name is the differential pin).
+    if crate::exports_pyfunc::is_instancemethod_block(h) {
+        return "instancemethod".to_string();
+    }
     let o = &*h;
     match o.payload.borrow().as_ref() {
         Some(CePayload::Opaque(v)) => match v.kind {
@@ -221,12 +226,33 @@ pub extern "C" fn apx_PyClassMethod_Type() -> PyObjPtr {
     type_token("classmethod")
 }
 
-/// PyInstanceMethod_New(callable) — NEW 'instancemethod' descriptor.
+/// PyInstanceMethod_New(callable) — NEW 'instancemethod' object.
+///
+/// T5 descfunc (gh #75): when `callable` is a layout-backed PyCFunctionObject
+/// block (the pybind cpp_function mint — the torch chain's shape), mint a
+/// REAL PyInstanceMethodObject block with func@0x10 = that block. CPython's
+/// instancemethod IS that 24-byte block; pybind's overload-chain sibling walk
+/// (PYBIND11_INSTANCE_METHOD_GET_FUNCTION) loads +0x10 raw, and the runtime's
+/// own to_value answers the wrapped fn's callable marker. Non-block callables
+/// (runtime function values through the methodmem differential route) keep
+/// the legacy Descriptor-token face (make_descr contract).
 #[no_mangle]
 pub unsafe extern "C" fn PyInstanceMethod_New(callable: PyObjPtr) -> PyObjPtr {
     if callable.is_null() {
         err_set("SystemError", "PyInstanceMethod_New: NULL callable");
         return std::ptr::null_mut();
+    }
+    if crate::exports_pyfunc::is_pyfunc_block(callable as CeHandle) {
+        return crate::exports_pyfunc::mint_instancemethod_block(callable as CeHandle) as PyObjPtr;
+    }
+    // T5 descfunc diagnosis (gh #75 round-1): name the callable face.
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        let is_block = crate::exports_pyfunc::is_pyfunc_block(callable as CeHandle);
+        let minted = crate::state::is_minted(callable as CeHandle);
+        eprintln!(
+            "[t5df] PyInstanceMethod_New h={:#x} pyfunc_block={} minted={}",
+            callable as usize, is_block, minted
+        );
     }
     make_descr_value("instancemethod", callable as CeHandle) as PyObjPtr
 }
@@ -242,6 +268,42 @@ pub extern "C" fn apx_PyInstanceMethod_Type() -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn apx_PyMethod_Function(m: PyObjPtr) -> PyObjPtr {
     method_part(m, true)
+}
+
+/// T5 descfunc (gh #75): the PyInstanceMethod_GET_FUNCTION face — the +0x10
+/// word pybind's overload-chain sibling walk loads raw. The block face
+/// stores the wrapped pycfunc block there; the legacy Descriptor token face
+/// answers its func slot. New reference.
+#[no_mangle]
+pub unsafe extern "C" fn apx_PyInstanceMethod_Function(im: PyObjPtr) -> PyObjPtr {
+    let h = im as CeHandle;
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    if crate::exports_pyfunc::is_instancemethod_block(h) {
+        let f = crate::exports_pyfunc::instancemethod_func(h);
+        ce_newref(f);
+        return f as PyObjPtr;
+    }
+    // Legacy Descriptor-token face (the methodmem route): func slot.
+    let o = &*h;
+    let f = {
+        let payload_borrow = o.payload.borrow();
+        let Some(CePayload::Opaque(v)) = payload_borrow.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        if v.kind != ap_obj::ObjKind::Descriptor {
+            return std::ptr::null_mut();
+        }
+        let slot = v.func.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        slot
+    };
+    let Some(f) = f else {
+        return std::ptr::null_mut();
+    };
+    let fh = crate::state::from_value(&f);
+    ce_newref(fh);
+    fh as PyObjPtr
 }
 
 /// __self__ accessor.

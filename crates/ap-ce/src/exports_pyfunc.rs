@@ -748,6 +748,79 @@ pub fn exc_class_block(name: &str) -> CeHandle {
     h
 }
 
+// ---------------------------------------------------------------------------
+// The layout-backed PyInstanceMethodObject face (gh #75, T5 descfunc leaf).
+//
+// pybind's PYBIND11_INSTANCE_METHOD_NEW wraps every `is_method` cpp_function:
+// `m_ptr = PyInstanceMethod_New(pycfunc_block)`. CPython's instancemethod is
+// a REAL 24-byte block { refcnt@0x0, ob_type=&PyInstanceMethod_Type@0x8,
+// func@0x10 } — pybind's overload-chain sibling walk does
+// PYBIND11_INSTANCE_METHOD_GET_FUNCTION(sibling) = a RAW +0x10 load, and
+// PyObject_Vectorcall on the object must dispatch to the func. The previous
+// face returned a CeObject Descriptor token: the +0x10 read hit the payload
+// RefCell flag (garbage pointer), and the runtime Descriptor's func marker
+// rode only the Python attr face. The fix (the #75 path): mint a REAL block
+// reusing the EXISTING PyCFunctionObject block machinery — func@0x10 is the
+// pycfunc block PyInstanceMethod_New received, so GET_FUNCTION answers the
+// block pybind's walk and GET_SELF expect, and to_value restores the func's
+// dotted marker (callable) as the Python face.
+// ---------------------------------------------------------------------------
+
+/// sizeof(PyInstanceMethodObject) arm64 3.14: PyObject_HEAD (16) + func (8).
+pub const INSTANCEMETHOD_BLOCK_BYTES: usize = 24;
+
+/// The registry of minted instancemethod blocks (leaked allocations —
+/// addresses stable for the process lifetime).
+fn instancemethod_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// True iff `h` is a minted instancemethod block.
+pub fn is_instancemethod_block(h: CeHandle) -> bool {
+    instancemethod_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// The func (PyCFunctionObject block) behind an instancemethod block.
+pub fn instancemethod_func(h: CeHandle) -> CeHandle {
+    // SAFETY: h passed is_instancemethod_block (a live minted 24-byte
+    // block); the func word is at the pinned +0x10 offset.
+    unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const CeHandle) }
+}
+
+/// Mint a layout-backed PyInstanceMethodObject wrapping `func_block` (the
+/// PyCFunctionObject block the caller passed to PyInstanceMethod_New).
+pub fn mint_instancemethod_block(func_block: CeHandle) -> CeHandle {
+    let total = INSTANCEMETHOD_BLOCK_BYTES + 64; // TAIL_PAD — foreign speculative reads see 0
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "instancemethod mint: alloc_zeroed failed");
+    unsafe {
+        let words = raw as *mut u64;
+        // refcnt@0x0: 1 (PyInstanceMethod_New returns a NEW reference).
+        std::ptr::write_unaligned(words, 1);
+        // ob_type@0x8: &PyInstanceMethod_Type layout cell (PyInstanceMethod_
+        // Check's Py_IS_TYPE pointer-compare fires).
+        let cell = crate::exports_alias::cell_address("PyInstanceMethod_Type")
+            .expect("PyInstanceMethod_Type must be a layout-backed cell (R14 table)");
+        std::ptr::write_unaligned(words.add(1), cell as u64);
+        // func@0x10: the wrapped PyCFunctionObject block (GET_FUNCTION /
+        // overload-chain walks read this word raw).
+        std::ptr::write_unaligned(words.add(2), func_block as usize as u64);
+    }
+    instancemethod_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    crate::state::note_minted(raw as usize);
+    raw as CeHandle
+}
+
 #[cfg(test)]
 mod t5cppfn_roundtrip {
     #[test]

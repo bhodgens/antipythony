@@ -8,6 +8,18 @@ pub type PyObjPtr = *mut c_void;
 /// `PyCFunction`: (self, args tuple) -> PyObject* | NULL on error.
 pub type PyCFunctionRaw = unsafe extern "C" fn(slf: PyObjPtr, args: PyObjPtr) -> PyObjPtr;
 
+/// `_PyCFunctionFastWithKeywords` (METH_FASTCALL|METH_KEYWORDS — the pybind
+/// dispatcher ABI): (self, args vector, nargs, kwnames) -> PyObject* | NULL.
+/// T5 descfunc (gh #75): the ml_meth pointer is cast to this shape when the
+/// def's flags carry METH_FASTCALL (0x80) — CPython itself casts ml_meth to
+/// the flags-selected prototype.
+pub type FastcallRaw = unsafe extern "C" fn(
+    slf: PyObjPtr,
+    args: *const PyObjPtr,
+    nargs: isize,
+    kwnames: PyObjPtr,
+) -> PyObjPtr;
+
 /// Getter/setter: (self, closure) -> PyObject* | NULL.
 pub type GetterRaw = unsafe extern "C" fn(slf: PyObjPtr, closure: PyObjPtr) -> PyObjPtr;
 pub type SetterRaw =
