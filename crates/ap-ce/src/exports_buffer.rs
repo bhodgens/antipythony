@@ -195,7 +195,12 @@ fn fill_view(view: *mut ApxPyBuffer, exp: &BufExport, exporter: CeHandle, flags:
         // CPython: format is filled ONLY when PyBUF_FORMAT is requested
         // (PyBUF_SIMPLE leaves it NULL — the C consumer prints it raw).
         if flags & PyBUF_FORMAT != 0 {
-            let fmt: &'static [u8] = Box::leak(format.as_bytes().to_vec().into_boxed_slice());
+            // gh #87 class: the typestring is strcmp()-consumed by C — it
+            // must be NUL-terminated INSIDE the allocation (the old
+            // exact-fit leak ran scanners past the block).
+            let mut fmt_bytes = format.as_bytes().to_vec();
+            fmt_bytes.push(0);
+            let fmt: &'static [u8] = Box::leak(fmt_bytes.into_boxed_slice());
             (*view).format = fmt.as_ptr() as *mut c_char;
         } else {
             (*view).format = std::ptr::null_mut();
@@ -425,7 +430,8 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
     (*view).itemsize = 1;
     (*view).readonly = readonly;
     (*view).ndim = 1;
-    let fmt: &'static [u8] = Box::leak(b"B".to_vec().into_boxed_slice());
+    // gh #87 class: NUL-terminate the typestring (strcmp contract).
+    let fmt: &'static [u8] = Box::leak(b"B\0".to_vec().into_boxed_slice());
     (*view).format = fmt.as_ptr() as *mut c_char;
     if flags & (PyBUF_ND | PyBUF_STRIDES) != 0 {
         let shape: &'static mut [isize] = Box::leak(Box::new([len]));
@@ -840,4 +846,16 @@ pub unsafe extern "C" fn PyStructSequence_NewType(desc: *mut ApxPyStructSequence
         );
     }
     new_handle(CeKind::Opaque, CePayload::Opaque(type_obj)) as PyObjPtr
+}
+
+/// t5-heapaudit audit face: the Py_buffer.format typestring mint (the same
+/// leak route the GetBuffer faces carried pre-fix — the RED pin for the
+/// gh #87 NUL-terminator class). The PRODUCTION fix terminates; this face
+/// keeps the old shape until the pin drives it (kept as the pre-fix
+/// demonstrator only).
+pub fn format_cstr_audit(fmt: &str) -> *const std::ffi::c_char {
+    let mut bytes = fmt.as_bytes().to_vec();
+    bytes.push(0);
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    leaked.as_ptr() as *const std::ffi::c_char
 }

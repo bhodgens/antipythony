@@ -377,12 +377,18 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// the safe-noop (tp_init's int-0-success pun: NULL == 0 == success).
 pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     use std::sync::atomic::AtomicU64;
-    let alloc_fn = pytype_type_tp_new as *const () as u64;
+    // t5-heapaudit: the INSTANCE face — allocations through a heaptype
+    // block's own slots are pybind make_new_instance calls; they must go
+    // through heaptype_tp_alloc/tp_new (the generic-alloc pair, registered
+    // as foreign-shaped instances), NOT pytype_type_tp_new (the
+    // make_static_property_type TYPE face — mints type blocks that to_value
+    // answers with a class Value).
+    let alloc_fn = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
     let noop_fn = heaptype_slot_noop as *const () as u64;
     for (off, v) in [
         (0x128usize, noop_fn), // tp_init
         (0x130, alloc_fn),     // tp_alloc — THE gh #82 slot
-        (0x138, alloc_fn),     // tp_new
+        (0x138, alloc_fn),     // tp_new (the alloc pun)
         (0x140, noop_fn),      // tp_free
         (48, noop_fn),         // tp_dealloc
     ] {
@@ -496,6 +502,10 @@ unsafe extern "C" fn pytype_type_tp_new(
     // T5 HEAPTYPE (gh #82): the WORKING slot family — pybind's caster calls
     // type->tp_alloc on blocks allocated here.
     unsafe { seed_heaptype_slot_family(raw) };
+    // t5-heapaudit: NOTE — this is the PyType_Type.tp_new face (pybind's
+    // make_static_property_type route): the mint is a TYPE OBJECT and must
+    // keep the heaptype-BLOCK class-Value face (to_value's heaptype arm).
+    // It is deliberately NOT registered as a heaptype instance.
     if std::env::var_os("APX_CE_TRACE").is_some() {
         let tn = std::ptr::read_unaligned(_type_cell as usize as *const usize);
         let tname = if (0x1000..(1 << 62)).contains(&tn) {
@@ -554,6 +564,9 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // T5 HEAPTYPE (gh #82): the WORKING slot family (the caster's
     // make_new_instance calls type->tp_alloc through +0x130).
     unsafe { seed_heaptype_slot_family(raw) };
+    // t5-heapaudit: foreign-shaped the moment pybind writes its C++ value —
+    // NEVER a CeObject.
+    crate::state::note_heaptype_instance(raw as usize);
     crate::state::note_minted(raw as usize);
     raw
 }

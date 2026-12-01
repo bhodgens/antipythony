@@ -57,6 +57,29 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // asks the runtime for the record's Value — answer an opaque token
     // (identity rides the block address; from_value re-mints only for
     // BuiltinFn markers, never for these).
+    // t5-heapaudit round-1 (gh #87 round 2): minted handles whose memory is
+    // FOREIGN-LAYOUT (tp_alloc'd instances pybind wrote its own shape into —
+    // a C++ enum backing int, a PyCFunctionObject tail — at +0x10..) must
+    // never payload-borrow: their +0x10 word is not a RwLock state, and the
+    // garbage "payload" produced pointer-valued Strings (the gmalloc
+    // "excessively large allocation 0x827f423ff0" trap = a pointer consumed
+    // as a length inside marker_for's format!). Deterministic discriminator:
+    // the tp_alloc-family allocators register their outputs as
+    // heaptype INSTANCES (state::note_heaptype_instance) — those answer an
+    // opaque instance token (CPython semantics: an opaque object of its
+    // class; identity rides the address).
+    if crate::state::is_heaptype_instance(h) {
+        let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+        return Some(Value::Obj(ap_obj::PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            format!(
+                "<apx.instance of {} at {:#x}>",
+                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
+                    .unwrap_or_else(|| "object".to_string()),
+                h as usize
+            ),
+        )));
+    }
     if crate::state::is_funcrec_block(h) {
         return Some(Value::Obj(ap_obj::PyObject::new(
             ap_obj::ObjKind::Opaque,

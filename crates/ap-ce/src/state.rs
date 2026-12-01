@@ -398,6 +398,31 @@ pub fn is_heaptype_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// t5-heapaudit (gh #87 round 2): the tp_alloc-family allocations
+/// (`heaptype_tp_alloc`, `pytype_type_tp_new`, `heaptype_alloc_pub`) mint
+/// blocks that FOREIGN code (pybind's make_new_instance) immediately
+/// rewrites into ITS OWN instance layout (the C++ enum value at +0x10..).
+/// These are NEVER CeObjects — to_value must answer the opaque-instance
+/// token instead of payload-borrowing. Registered at every alloc site.
+pub fn heaptype_instances() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static T: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn note_heaptype_instance(addr: usize) {
+    heaptype_instances()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr);
+}
+
+pub fn is_heaptype_instance(h: CeHandle) -> bool {
+    heaptype_instances()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
 /// T5 ENTRIES (gh #84): identity-stable class Values for heaptype blocks
 /// minted OUTSIDE the spec table (pybind class_ types created through the
 /// PyType_Type.tp_new face — torch's TensorProtoDataType population). The

@@ -694,7 +694,19 @@ pub unsafe extern "C" fn PyModule_GetName(m: PyObjPtr) -> *const c_char {
     let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match name {
         Some(n) => {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            // gh #87 ROOT FIX (t5-heapaudit, 2026-12-01): pybind's
+            // module_::def_submodule strlen()s this char* (the libgmalloc
+            // crash is EXACTLY `_platform_strlen <- def_submodule`). The
+            // old `Box::leak(n.into_boxed_str())` allocated EXACTLY len
+            // bytes with NO terminator — for "torch._C" (8 bytes) strlen
+            // ran off the end of the block (guard-malloc fault AT the
+            // read; plain runs scanned adjacent heap residue, corrupting
+            // nothing but nondeterministically answering garbage module
+            // names). Hand out a leaked NUL-terminated copy instead (the
+            // same ownership shape AsUTF8AndSize uses).
+            let mut term = n.into_bytes();
+            term.push(0);
+            let leaked = term.leak();
             leaked.as_ptr() as *const c_char
         }
         None => {

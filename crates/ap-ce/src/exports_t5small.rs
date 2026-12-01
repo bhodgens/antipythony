@@ -1685,3 +1685,17 @@ pub unsafe extern "C" fn _PyEval_SliceIndex(v: PyObjPtr, pi: *mut isize) -> c_in
 pub extern "C" fn apx_eval_frame_hook_cell() -> usize {
     EVAL_FRAME_HOOK.load(Ordering::SeqCst)
 }
+
+/// t5-heapaudit audit face: the C string `PyModule_GetName` hands C for a
+/// module handle (the same leak route as the #[no_mangle] face — the RED
+/// pin for the gh #87 NUL-terminator class).
+pub fn module_get_name_cstr_audit(h: crate::state::CeHandle) -> *const std::ffi::c_char {
+    let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
+    match name {
+        Some(n) => {
+            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            leaked.as_ptr() as *const std::ffi::c_char
+        }
+        None => std::ptr::null(),
+    }
+}

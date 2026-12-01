@@ -637,12 +637,17 @@ pub fn is_funcrec_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
-/// Mint the function_record TYPE block: a 16-byte PyObject_HEAD with
-/// ob_type = the PyType_Type layout cell (the CPython "the type object's
-/// ob_type is its metatype" contract; Py_TYPE checks and FromSpec-type
-/// identity compares walk it).
+/// Mint the function_record TYPE block: a FULL PyTypeObject-shaped block
+/// (ob_type = the PyType_Type layout cell, tp_name = the versioned qualname,
+/// tp_flags carrying TYPE_SUBCLASS — pybind's is_function_record_PyObject
+/// reads tp_flags@0xa8 and, on a miss, tp_name@0x18 via strcmp; the old
+/// 16-byte mint left both reads outside the allocation — the second
+/// t5-heapaudit wall, faulted AT the tp_flags byte under guard malloc).
 pub fn mint_funcrec_type_block(qualname: &str) -> CeHandle {
-    let total = FUNCREC_TYPE_BLOCK_BYTES + 64; // TAIL_PAD — foreign speculative reads see 0
+    // The heaptype-block size: covers every CPython 3.14 arm64 PyTypeObject
+    // offset pybind's versioned-name walk touches (tp_flags@0xa8,
+    // tp_name@0x18, tp_base@0x100, slot family 0x128..0x140).
+    let total = crate::exports_pyfunc::ht_off::BLOCK_BYTES + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -651,15 +656,71 @@ pub fn mint_funcrec_type_block(qualname: &str) -> CeHandle {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: the immortal-shared encoding (a type object is
         // never deallocated by pybind; the emulation owns the word).
-        std::ptr::write_unaligned(words, 1);
+        std::ptr::write_unaligned(words, 0x5000_0c00_0000_0000u64);
         // ob_type@0x8: &PyType_Type layout cell (the metatype).
         let type_cell = crate::exports_alias::cell_address("PyType_Type")
             .expect("PyType_Type must be a layout-backed cell (R14 table)");
         std::ptr::write_unaligned(words.add(1), type_cell as u64);
+        // tp_name@0x18: the versioned qualname (pybind's strcmp fallback
+        // compares EXACTLY this against its compiled-in tp_qualname_impl /
+        // tp_plainname_impl — the pointer-compare fast path answers first,
+        // but the name must be present and NUL-terminated for the walk).
+        let name_c = leak_funcrec_cstr(qualname);
+        std::ptr::write_unaligned(words.add(3), name_c as u64);
+        // tp_flags@0xa8: DEFAULT|HEAPTYPE|TYPE_SUBCLASS — TYPE_SUBCLASS is
+        // what PyType_Check's +0xab byte-probe fires on; a type whose flag
+        // byte reads 0 makes is_function_record_PyObject fall THROUGH to
+        // the strcmp walk (the pre-fix fault shape) instead of taking the
+        // clean not-a-type early-out.
+        std::ptr::write_unaligned(
+            (raw as *mut u8).add(0xa8) as *mut std::sync::atomic::AtomicU64,
+            std::sync::atomic::AtomicU64::new(
+                HT_TPFLAGS_DEFAULT | HT_TPFLAGS_HEAPTYPE | HT_TPFLAGS_TYPE_SUBCLASS,
+            ),
+        );
+        // tp_base@0x100: the PyBaseObject_Type cell (tp_base walks).
+        if let Some(base_cell) = crate::exports_alias::cell_address("PyBaseObject_Type") {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(crate::exports_pyfunc::ht_off::TP_BASE)
+                    as *mut std::sync::atomic::AtomicU64,
+                std::sync::atomic::AtomicU64::new(base_cell as u64),
+            );
+        }
+        // THE WORKING SLOT FAMILY (the gh #82 posture): pybind's FromSpec
+        // slots carry its own C impls, but consumers probing tp_init/alloc/
+        // new/free/dealloc must not read into the guard page.
+        let alloc_fn = heaptype_tp_alloc as *const () as usize;
+        let new_fn = heaptype_tp_new as *const () as usize;
+        let noop_fn = heaptype_tp_noop as *const () as usize;
+        for off in [
+            crate::exports_pyfunc::ht_off::TP_INIT,
+            crate::exports_pyfunc::ht_off::TP_ALLOC,
+            crate::exports_pyfunc::ht_off::TP_NEW,
+            crate::exports_pyfunc::ht_off::TP_FREE,
+            crate::exports_pyfunc::ht_off::TP_DEALLOC,
+        ] {
+            let v = match off {
+                crate::exports_pyfunc::ht_off::TP_ALLOC => alloc_fn,
+                crate::exports_pyfunc::ht_off::TP_NEW => new_fn,
+                _ => noop_fn,
+            };
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(off) as *mut std::sync::atomic::AtomicU64,
+                std::sync::atomic::AtomicU64::new(v as u64),
+            );
+        }
     }
-    let _ = qualname; // the spec name rides the caller's static memory; the block face does not need it
     note_funcrec_block(raw as usize);
     raw as CeHandle
+}
+
+/// The versioned qualname as a leaked NUL-terminated C string.
+fn leak_funcrec_cstr(s: &str) -> *const std::ffi::c_char {
+    let b: &'static std::ffi::CString = Box::leak(Box::new(
+        std::ffi::CString::new(s.replace('\0', "?"))
+            .unwrap_or_else(|_| std::ffi::CString::new("?").unwrap()),
+    ));
+    b.as_ptr()
 }
 
 /// Mint a function_record INSTANCE block: 24 bytes zeroed (16-byte head
@@ -995,7 +1056,7 @@ fn leak_heaptype_cstr(s: &str) -> *const std::ffi::c_char {
 /// ob_type=type. Returns NULL only on impossible allocs.
 /// # Safety
 /// FFI slot — `type_cell` is the caller's live type block pointer.
-unsafe extern "C" fn heaptype_tp_alloc(
+pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
     type_cell: crate::ffi_types::PyObjPtr,
     nitems: isize,
 ) -> crate::ffi_types::PyObjPtr {
@@ -1030,6 +1091,10 @@ unsafe extern "C" fn heaptype_tp_alloc(
             type_cell as usize, bases
         );
     }
+    // t5-heapaudit: the allocation is foreign-shaped the moment pybind
+    // writes its C++ value into it — NEVER a CeObject (see state::
+    // heaptype_instances).
+    crate::state::note_heaptype_instance(raw as usize);
     crate::state::note_minted(raw as usize);
     raw as crate::ffi_types::PyObjPtr
 }

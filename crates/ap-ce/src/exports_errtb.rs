@@ -1206,6 +1206,18 @@ unsafe fn frame_index_of(frame: PyObjPtr) -> Option<usize> {
 /// str(o) or repr(o) resolved through the runtime (CPython protocol —
 /// user __str__/__repr__ dispatch). Process-lifetime stable pointer into
 /// a leaked allocation (the same ownership the S0 UTF8 views use).
+/// t5-heapaudit audit face: the C string `apx_errtb_obj_text` hands
+/// PyErr_Format's %s (the same leak route as the #[no_mangle] face — the
+/// RED pin for the gh #87 NUL-terminator class).
+pub fn obj_text_cstr_audit(
+    h: crate::state::CeHandle,
+    use_repr: std::ffi::c_int,
+) -> *const std::ffi::c_char {
+    unsafe { apx_errtb_obj_text(h as crate::ffi_types::PyObjPtr, use_repr) }
+}
+
+/// The str()/repr() text of `o` as a C string for PyErr_Format's %s/%S
+/// conversions. Process-lifetime stable pointer into a leaked allocation.
 #[no_mangle]
 pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *const c_char {
     let h = o as CeHandle;
@@ -1222,7 +1234,12 @@ pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *co
     };
     match text {
         Ok(s) => {
-            let leaked = Box::leak(s.into_boxed_str());
+            // gh #87 class fix (t5-heapaudit): the consumed face is
+            // snprintf("%s") — the leaked pointer must carry its own NUL
+            // (the old exact-fit Box<str> leak ran the scan past the block).
+            let mut term = s.into_bytes();
+            term.push(0);
+            let leaked = term.leak();
             leaked.as_ptr() as *const c_char
         }
         Err(_) => b"<str failed>\0".as_ptr() as *const c_char,
