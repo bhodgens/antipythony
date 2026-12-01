@@ -366,6 +366,12 @@ static unsigned long apx_faultfree_read(const void *addr, void *dst,
     return (kr == KERN_SUCCESS) ? (unsigned long)got : 0;
 }
 #else
+/* _GNU_SOURCE: glibc hides the process_vm_readv prototype behind this
+ * feature test — without it the Linux build fails with
+ * -Werror=implicit-function-declaration (CI run 46714226634). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 static unsigned long apx_faultfree_read(const void *addr, void *dst,
@@ -574,8 +580,13 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
     }
 }
 
-/* The shared fmt walk (PyArg_ParseTuple family). Returns 1 ok / 0 err. */
-static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
+/* The shared fmt walk (PyArg_ParseTuple family). Returns 1 ok / 0 err.
+ * Takes va_list BY POINTER: on glibc/x86-64 va_list is an array type, so a
+ * by-value parameter silently decays (the callee's copy detaches from the
+ * caller's frame and -Wincompatible-pointer-types on &ap was a hard ERROR
+ * on Linux; macOS passes it as an opaque struct). CPython's own parse
+ * code uses the same va_list* convention. */
+static int apx_parse_fmt(PyObject *args, const char *fmt, va_list *ap) {
     Py_ssize_t n = PyTuple_Size(args);
     if (n < 0) return 0;
     Py_ssize_t want = (Py_ssize_t)strlen(fmt);
@@ -593,7 +604,7 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
         /* apx_parse_one consumes from the va_list via pointer. */
-        if (!apx_parse_one(c, item, &ap)) return 0;
+        if (!apx_parse_one(c, item, ap)) return 0;
     }
     return 1;
 }
@@ -606,7 +617,7 @@ PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
     /* Positional-only parse over the args tuple (kw merging is the S2
        kwds surface — the torch demand passes positionals through this
        face). */
-    int rc = apx_parse_fmt(args, fmt, ap);
+    int rc = apx_parse_fmt(args, fmt, &ap);
     va_end(ap);
     (void)kw;
     return rc ? Py_None /* dummy non-NULL success marker */ : NULL;
