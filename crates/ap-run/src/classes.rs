@@ -3298,9 +3298,7 @@ pub fn attr_get_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 if let Value::Obj(to) = obj {
                     eprintln!(
                         "[t5on] CLASSES-ATTR-MISS kind={:?} obj_name={} attr={}",
-                        to.kind,
-                        to.name,
-                        name
+                        to.kind, to.name, name
                     );
                 }
             }
@@ -4416,7 +4414,11 @@ fn class_attr_get(
     }
     Err(raise(
         "AttributeError",
-        format!("type object '{}' has no attribute '{}'", t.name, name),
+        format!(
+            "type object '{}' has no attribute '{}'",
+            type_miss_name(&t.name),
+            name
+        ),
     ))
 }
 
@@ -4528,6 +4530,39 @@ pub fn attr_set_protocol(
                         .as_ref()
                         .and_then(|w| w.upgrade())
                 });
+            // T5 ENTRIES (gh #84): class-attr writes on class Values with NO
+            // payload (the C-face class-attr face: pybind's enum_base::init
+            // writes __entries + member attrs on the class handle; the
+            // typelayout-minted population carries no TypeObject yet).
+            // Synthesize the object-derived payload (the Type-arm pattern,
+            // cached in class_ref) so the write lands in a walk-visible
+            // class dict instead of evaporating on the PyObject attrs of a
+            // throwaway conversion.
+            let t = match t {
+                Some(t) => Some(t),
+                None => {
+                    let flags = TypeFlags {
+                        slots: None,
+                        is_exception: false,
+                        builtin_exc: false,
+                    };
+                    match TypeObject::create(
+                        o.name.clone(),
+                        o.name.clone(),
+                        vec![object_class(interp)],
+                        PyDict::new(),
+                        flags,
+                        None,
+                    ) {
+                        Ok(t) => {
+                            *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                Some(t.clone());
+                            Some(t)
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
             if let Some(t) = t {
                 let _ = t.dict.set(Value::Str(PyString::new(name.to_string())), v);
                 t.bump_class_versions();
@@ -4872,7 +4907,11 @@ pub fn attr_del_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
             if t.dict.pop(&Value::Str(PyString::new(name))).is_none() {
                 return Err(raise(
                     "AttributeError",
-                    format!("type object '{}' has no attribute '{}'", t.name, name),
+                    format!(
+                        "type object '{}' has no attribute '{}'",
+                        type_miss_name(&t.name),
+                        name
+                    ),
                 ));
             }
             // 02.05b (audit row 16): delattr-on-class is the remove half of
@@ -5914,6 +5953,17 @@ pub fn display_type_name(v: &Value) -> String {
         }
         other => other.type_name().to_string(),
     }
+}
+
+/// T5 ENTRIES (gh #84): the type-miss name dialect — CPython prints tp_name,
+/// which for C-created types is the FULL dotted spec name ("collections.
+/// OrderedDict") and bare for Python user classes. Resolve the registered
+/// FromSpec full name when one exists (ap-run side twin of ce_objproto's).
+fn type_miss_name(t_name: &str) -> String {
+    ap_ce::slots::spec_index_for_class_name(t_name)
+        .and_then(|idx| ap_ce::slots::record_clone(idx))
+        .map(|r| r.name)
+        .unwrap_or_else(|| t_name.to_string())
 }
 
 /// A handle to the instance's LIVE attribute dict (vars(x) mutations must

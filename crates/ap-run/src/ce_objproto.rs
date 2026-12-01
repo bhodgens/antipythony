@@ -54,6 +54,18 @@ fn attr_miss_text(obj: &Value, name: &str) -> String {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
             format!("module '{}' has no attribute '{}'", o.name, name)
         }
+        // T5 ENTRIES (gh #84): class receivers report the tp_name dialect.
+        // CPython 3.14.7 probed: user classes print the bare name
+        // ("type object 'A'"), C-created types print the FULL dotted tp_name
+        // ("type object 'collections.OrderedDict'"). A FromSpec-registered
+        // class carries a dotted spec name — use it.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            let full = ap_ce::slots::spec_index_for_class_name(&o.name)
+                .and_then(|idx| ap_ce::slots::record_clone(idx))
+                .map(|r| r.name)
+                .unwrap_or_else(|| o.name.clone());
+            format!("type object '{}' has no attribute '{}'", full, name)
+        }
         other => format!(
             "'{}' object has no attribute '{}'",
             crate::classes::display_type_name(other),
@@ -105,9 +117,7 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
                 if let Value::Obj(to) = obj {
                     eprintln!(
                         "[t5on] C-FACE-ATTR-MISS kind={:?} obj_name={} attr={}",
-                        to.kind,
-                        to.name,
-                        name
+                        to.kind, to.name, name
                     );
                 }
             }

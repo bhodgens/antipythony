@@ -398,6 +398,23 @@ pub fn is_heaptype_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
+/// T5 ENTRIES (gh #84): identity-stable class Values for heaptype blocks
+/// minted OUTSIDE the spec table (pybind class_ types created through the
+/// PyType_Type.tp_new face — torch's TensorProtoDataType population). The
+/// pre-fix face minted a FRESH UserClass per to_value call, so pybind's
+/// enum_base::init wrote __entries (and each member attr) into a throwaway
+/// clone and the read-back miss raised AttributeError. Identity contract:
+/// one block address maps to ONE class Value for the process lifetime
+/// (CPython's economy — the PyObject C holds and the Value the runtime
+/// holds are the same object).
+pub fn block_class_values(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, ap_obj::value::Value>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, ap_obj::value::Value>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
 /// ob_type WORD is the PyType_Type cell — visually identical to a foreign
 /// PyTypeObject. The to_value foreign-type sniff must not borrow these as

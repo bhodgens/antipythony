@@ -358,9 +358,17 @@ pub unsafe extern "C" fn PyObject_SetAttr(o: PyObjPtr, name: PyObjPtr, v: PyObjP
     // CeObjects. CPython's type setattr lands in the type's tp_dict; ours:
     // register the attr on the runtime-side class Value the to_value
     // face answers, and answer success (pybind treats failure as fatal).
-    if crate::state::is_heaptype_block(o as CeHandle)
-        || crate::state::is_funcrec_block(o as CeHandle)
-    {
+    // T5 ENTRIES (gh #84): heaptype blocks (FromSpec mints AND the
+    // PyType_Type.tp_new face pybind class_ types ride) restore to a real
+    // class Value — route the write through the runtime's class-attr
+    // protocol (the vtable below) instead of parking it on the restored
+    // Value's PyObject attrs. pybind's enum_base::init writes __entries on
+    // the class and reads it back through the interp class walk, which
+    // answers from the class TypeObject dict; the pre-fix early-return
+    // dropped the write into attrs of a per-call conversion and the chain
+    // died on the AttributeError. funcrec blocks keep the attrs parking
+    // (they carry no class-dict semantics).
+    if crate::state::is_funcrec_block(o as CeHandle) {
         if let Some(cv) = crate::value_conv::to_value(o as CeHandle) {
             if let Value::Obj(io) = &cv {
                 let _ = io

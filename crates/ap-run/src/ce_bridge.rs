@@ -88,9 +88,34 @@ unsafe extern "C" fn runtime_pycall(
             ce_newref(h);
             return h as PyObjPtr;
         }
+        // T5 ENTRIES round-2 (the named post-#84 stop): libtorch's
+        // initONNXBindings calls dict() (the PyDict_Type cell as a
+        // constructor — pybind's py::dict() kwargs-builder face). CPython:
+        // dict() == {}. Only the builtin container cells with working
+        // runtime ctors take this arm; everything else keeps the
+        // "cannot create 'X' instances" refusal (probed CPython dialect).
+        if cell_name == "PyDict_Type" {
+            let empty = ap_obj::dict::PyDict::new();
+            let h = from_value(&Value::Dict(empty));
+            ce_newref(h);
+            return h as PyObjPtr;
+        }
         // Other static type cells called as constructors: CPython's
         // "cannot create 'X' instances" TypeError (the ABI-plausible
         // refusal; the chain has no other cell-ctor consumer measured).
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = bt
+                .lines()
+                .filter(|l| l.contains("ap_ce::") || l.contains("torch") || l.contains("apx"))
+                .take(12)
+                .collect();
+            eprintln!(
+                "[t5dict] cell-ctor refuse {} bt: {}",
+                cell_name,
+                frames.join(" | ")
+            );
+        }
         ap_ce::state::err_set(
             "TypeError",
             &format!(
