@@ -180,3 +180,27 @@ Still open after this wave, all characterised with repros: #44's nested-`for`
 twice, `int(str)` trapping on wasm, #69 helper-raised exceptions bypassing the
 JIT dispatch, #70 mbc/CJK `.object` payloads, #71 the test-helper resolution
 class, and the D10/3-limb bigint gap owned by fix-wasm-bigint.
+
+## Wave 3 (issues #69, #70, #72, #73, #74)
+
+| issue | fix | commit |
+|---|---|---|
+| #72 p1 | nested `for` takes an iterator slot per loop depth; local grid sized by a static walk | b15b6ab5 |
+| #72 p2 | a raising finalbody arms a per-region flag so inline and unwind copies cannot both run | b15b6ab5 |
+| #72 p3 | wasm `int` builtin as `FN_INT_PARSE=98` with an emit-order guard test | e245ed7f |
+| #69 | blocks record the semantic region's dispatch (`Block::raise_dispatch`), so helper failures reach handlers | 7105bebd |
+| #73 | `FN_BIG_CMP`'s inverted equal-limb branch made every equal-length pair compare equal (`-9 + 1` was 0) | a825386b |
+| #74 | `return` of a call inside a protected region unwinds `PopExcInfo`/finalies instead of leaking and falling to tier-0 | 36283d75 |
+| #70 | all 14 CJK codec raise sites carry the offending bytes; big5/gb18030/ISO-2022 spans and the HZ high-byte error corrected | 113bab06 |
+
+D10 consequence: the equality row was #73's big-int compare bug, not an f64
+promotion, so `d10_int_precision` is now a real assertion (bughunt_wasmfix 84 of
+86; the two remaining skips are the D2 literal/mul rows). Recorded on #31.
+
+Wave-3 lessons worth keeping: two leaves disproved their issue's stated
+mechanism by measuring first, which is what kept both fixes one-liners. A merged
+tree can also leave a binary built in the same minute as the merge (cargo
+fingerprint granularity), so a probe that suddenly regresses right after a merge
+should be re-run after `touch`ing the source — the "CJK: DIFF" in this session
+was exactly that, not a code regression.
+
