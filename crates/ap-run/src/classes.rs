@@ -3298,9 +3298,7 @@ pub fn attr_get_protocol(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> 
                 if let Value::Obj(to) = obj {
                     eprintln!(
                         "[t5on] CLASSES-ATTR-MISS kind={:?} obj_name={} attr={}",
-                        to.kind,
-                        to.name,
-                        name
+                        to.kind, to.name, name
                     );
                 }
             }
