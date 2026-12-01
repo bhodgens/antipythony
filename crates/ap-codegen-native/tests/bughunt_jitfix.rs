@@ -29,7 +29,7 @@ use ap_codegen_native::infer::max_temp;
 use ap_codegen_native::runtime::{ExecCtx, HostCallbacks};
 use ap_codegen_native::CodegenError;
 use ap_ir::expr::{Arg, Expr};
-use ap_ir::item::{ExceptHandler, FnBody, FnDef, Stmt, TryStmt};
+use ap_ir::item::{ExceptHandler, FnBody, FnDef, Stmt, Target, TryStmt};
 use ap_ir::types::TypeLattice;
 
 /// The stand-in exception instance the host `call` callback produces for
@@ -480,6 +480,369 @@ fn typed_as_handler_bare_reraise_is_refused_by_jit_lowering() {
             ty: Some(Expr::Name("ValueError".to_string())),
             name: Some("e".to_string()),
             body: vec![bare_raise()],
+        }],
+        orelse: Vec::new(),
+        finalbody: Vec::new(),
+    })];
+    match lower_fn(&fn_def("typed", body)) {
+        Err(CodegenError::Unsupported(what)) => assert_eq!(what, "typed except handler"),
+        other => panic!("typed handler must fail closed before emit, got {other:?}"),
+    }
+}
+
+// ===========================================================================
+// Issue #69 — helper-raised exceptions bypass the exception-table dispatch.
+//
+// `try: x = 1 / 0` / `except:` must catch, exactly like an explicit `raise`
+// does. Mechanically: the block's helper-failure edge (`check_status`'s
+// status-1 branch) took the `raise_target` the emit stage derived from the
+// block TERMINATOR — `Terminator::Raise(_, Some(t))` or one Goto hop to such
+// a term. A helper call sitting in a protected body is in a block whose
+// terminator is `Goto`/`Return`, so that target was `None` and status 1
+// returned straight out of the compiled frame: the handler never ran.
+//
+// The pins below drive the same path the JIT runs (`cfg::lower_fn` →
+// `compile_baseline` → emitted machine code) with a REAL `h_binop`
+// ZeroDivisionError (no host seam) wherever the shape allows it.
+// ===========================================================================
+
+/// `1 / 0` — lowers to Const/Const/BinOp(Div); `h_binop` parks
+/// `ZeroDivisionError: division by zero` and returns status 1.
+fn div_by_zero() -> Expr {
+    Expr::BinOp(
+        ap_ir::expr::BinOp::Div,
+        Box::new(Expr::LitInt(1)),
+        Box::new(Expr::LitInt(0)),
+        1,
+    )
+}
+
+/// `name = 1 / 0`
+fn assign_div(name: &str) -> Stmt {
+    Stmt::Assign(vec![Target::Name(name.to_string())], div_by_zero())
+}
+
+fn lit_str(s: &str) -> Expr {
+    Expr::LitStr(s.to_string())
+}
+
+/// Read a local slot back out of the frame by NAME (locals are flat slots;
+/// `local_names` is indexed by LocalId).
+fn local_str(ctx: &ExecCtx, func: &Func, name: &str) -> Option<String> {
+    let slot = func.local_names.iter().position(|n| n == name)?;
+    ap_obj::ops::to_str(&ctx.slots[slot]).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Pin 11 — the issue's core shape: a helper-raised ZeroDivisionError in a
+// protected body must reach the bare handler.
+// RED pre-fix: Parked(ZeroDivisionError) leaving the frame, handler skipped.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_zerodivision_in_try_body_reaches_handler() {
+    // def f():
+    //     try: x = 1 / 0
+    //     except: return 'caught'
+    let cfg = lower(
+        "f",
+        vec![try_bare(
+            vec![assign_div("x")],
+            vec![Stmt::Return(Some(lit_str("caught")))],
+        )],
+    );
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "caught"),
+        CallOutcome::Parked(e) => panic!(
+            "helper-raised {}:{} bypassed the handler (status-1 left the frame)",
+            e.class, e.message
+        ),
+        CallOutcome::Raised => panic!("helper failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 12 — the callee's exception crossing the frame boundary: the failure is
+// parked by the CALL helper (ap-run's call host returns Err for a callee that
+// raised), in the same protected body shape.
+// RED pre-fix: Parked(ZeroDivisionError) leaving the frame.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_call_failure_in_try_body_reaches_handler() {
+    // def f():
+    //     try: x = boom()
+    //     except: return 'caught'
+    let call = Stmt::Assign(
+        vec![Target::Name("x".to_string())],
+        Expr::Call(Box::new(Expr::Name("boom".to_string())), Vec::new(), 0),
+    );
+    let cfg = lower(
+        "f",
+        vec![try_bare(
+            vec![call],
+            vec![Stmt::Return(Some(lit_str("caught")))],
+        )],
+    );
+    let (ctx, outcome) = run_jit_with(&cfg, host_failing_call());
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "caught"),
+        CallOutcome::Parked(e) => panic!(
+            "callee-raised {}:{} bypassed the handler",
+            e.class, e.message
+        ),
+        CallOutcome::Raised => panic!("callee failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 13 — helper-raised exception inside try/finally: the finally runs on
+// the error path, THEN the exception propagates (CPython semantics).
+// RED pre-fix: finally skipped entirely (status-1 returned out of the frame).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_failure_in_try_finally_runs_finally_then_propagates() {
+    // def f():
+    //     y = 'unset'
+    //     try: x = 1 / 0
+    //     finally: y = 'fin'
+    let cfg = lower(
+        "f",
+        vec![
+            Stmt::Assign(vec![Target::Name("y".to_string())], lit_str("unset")),
+            try_finally(
+                vec![assign_div("x")],
+                vec![Stmt::Assign(
+                    vec![Target::Name("y".to_string())],
+                    lit_str("fin"),
+                )],
+            ),
+        ],
+    );
+    let (ctx, outcome) = run_jit(&cfg);
+    assert_eq!(
+        local_str(&ctx, &cfg, "y").as_deref(),
+        Some("fin"),
+        "finally body must run on the helper-failure path"
+    );
+    match outcome {
+        CallOutcome::Parked(e) => {
+            assert_eq!(e.class, "ZeroDivisionError");
+            assert_eq!(e.message, "division by zero");
+        }
+        CallOutcome::Completed => panic!("try/finally swallowed the helper exception"),
+        CallOutcome::Raised => panic!("helper failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 14 — helper-raised exception in a NESTED handler body belongs to the
+// ENCLOSING region's dispatch (a handler body is not protected by the region
+// it handles).
+// RED pre-fix: the failure left the frame; the outer handler never ran.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_failure_in_handler_body_reaches_enclosing_handler() {
+    // def f():
+    //     try:
+    //         try: x = 1 / 0
+    //         except: y = 1 / 0
+    //     except: return 'outer'
+    let inner = try_bare(vec![assign_div("x")], vec![assign_div("y")]);
+    let outer = try_bare(vec![inner], vec![Stmt::Return(Some(lit_str("outer")))]);
+    let cfg = lower("f", vec![outer]);
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "outer"),
+        CallOutcome::Parked(e) => panic!(
+            "handler-body {}:{} bypassed the enclosing handler",
+            e.class, e.message
+        ),
+        CallOutcome::Raised => panic!("handler-body failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 15 — helper-raised exception in a nested try BODY reaches the INNER
+// handler (the innermost region open at the failing block).
+// RED pre-fix: Parked(ZeroDivisionError) leaving the frame.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_failure_in_nested_try_body_reaches_inner_handler() {
+    // def f():
+    //     try:
+    //         try: x = 1 / 0
+    //         except: return 'inner'
+    //     except: return 'outer'
+    let inner = try_bare(
+        vec![assign_div("x")],
+        vec![Stmt::Return(Some(lit_str("inner")))],
+    );
+    let outer = try_bare(vec![inner], vec![Stmt::Return(Some(lit_str("outer")))]);
+    let cfg = lower("f", vec![outer]);
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "inner"),
+        CallOutcome::Parked(e) => {
+            panic!("nested-body {}:{} reached no handler", e.class, e.message)
+        }
+        CallOutcome::Raised => panic!("nested-body failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 16 — unhandled helper-raised exception propagates out of the frame with
+// the CPython class/message (status 1 + parked exception, never `Malformed`).
+// This pin is GREEN pre-fix (the bypass still propagated) — it guards the
+// exit edge the fix must keep, and the class/message bytes CPython prints.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unhandled_helper_failure_propagates_as_parked_exception() {
+    // def f():
+    //     x = 1 / 0
+    let cfg = lower("f", vec![assign_div("x")]);
+    let (_ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Parked(e) => {
+            assert_eq!(e.class, "ZeroDivisionError");
+            assert_eq!(e.message, "division by zero");
+        }
+        CallOutcome::Completed => panic!("helper failure reported success"),
+        CallOutcome::Raised => panic!("helper failure lost its parked representation"),
+        CallOutcome::Malformed => panic!("helper failure parked nothing"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 17 — a helper failure inside a for-loop body nested in a protected
+// region takes that region's dispatch (the loop's back-edge/poll blocks are
+// inside the region too).
+// RED pre-fix: Parked(ZeroDivisionError) leaving the frame.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_failure_in_loop_body_inside_try_reaches_handler() {
+    // def f():
+    //     try:
+    //         for i in it: x = 1 / 0
+    //     except: return 'caught'
+    let for_loop = Stmt::For(
+        Target::Name("i".to_string()),
+        Expr::Name("it".to_string()),
+        vec![assign_div("x")],
+        Vec::new(),
+    );
+    let cfg = lower(
+        "f",
+        vec![try_bare(
+            vec![for_loop],
+            vec![Stmt::Return(Some(lit_str("caught")))],
+        )],
+    );
+    ap_codegen_native::runtime::set_iter_new_fn(Some(test_iter_new));
+    ap_codegen_native::runtime::set_iter_next_fn(Some(test_iter_next));
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "caught"),
+        CallOutcome::Parked(e) => {
+            panic!("loop-body {}:{} bypassed the handler", e.class, e.message)
+        }
+        CallOutcome::Raised => panic!("loop-body failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 18 — a helper failure raised BY THE FINALLY body propagates to the
+// enclosing handler (the finally on the normal path is lowered inside the
+// enclosing region, not inside the region it belongs to).
+// RED pre-fix: Parked(ZeroDivisionError) leaving the frame.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn helper_failure_in_finally_reaches_enclosing_handler() {
+    // def f():
+    //     try:
+    //         try: pass
+    //         finally: x = 1 / 0
+    //     except: return 'outer'
+    let inner = try_finally(vec![Stmt::Pass], vec![assign_div("x")]);
+    let outer = try_bare(vec![inner], vec![Stmt::Return(Some(lit_str("outer")))]);
+    let cfg = lower("f", vec![outer]);
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Completed => assert_eq!(ret_str(&ctx), "outer"),
+        CallOutcome::Parked(e) => panic!(
+            "finally-body {}:{} bypassed the enclosing handler",
+            e.class, e.message
+        ),
+        CallOutcome::Raised => panic!("finally-body failure resurfaced as a raise value"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 19 — a handler that catches the helper failure and bare-re-raises
+// forwards the SAME parked exception (#45's representation rule, now reached
+// through the helper-failure dispatch instead of an explicit raise).
+// RED pre-fix: the handler never ran, so the outcome came from the body exit.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn handler_catches_helper_failure_then_bare_reraise_forwards() {
+    // def f():
+    //     try: x = 1 / 0
+    //     except: y = 'handler'; raise
+    let handler = vec![
+        Stmt::Assign(vec![Target::Name("y".to_string())], lit_str("handler")),
+        bare_raise(),
+    ];
+    let cfg = lower("f", vec![try_bare(vec![assign_div("x")], handler)]);
+    let (ctx, outcome) = run_jit(&cfg);
+    assert_eq!(
+        local_str(&ctx, &cfg, "y").as_deref(),
+        Some("handler"),
+        "the handler body must run on the helper-failure path"
+    );
+    match outcome {
+        CallOutcome::Parked(e) => {
+            assert_eq!(e.class, "ZeroDivisionError");
+            assert_eq!(e.message, "division by zero");
+        }
+        CallOutcome::Raised => {
+            assert_eq!(ret_str(&ctx), RAISED_VALUE, "forwarded the wrong exception")
+        }
+        CallOutcome::Completed => panic!("helper failure was swallowed"),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 20 — a TYPED handler around a helper failure still fails closed at cfg
+// lowering (typed-match is host-owned in the JIT slice); the function routes
+// through tier-0, which catches CPython-identically. GREEN pre-fix by design:
+// pinned so a typed-handler JIT landing cannot silently start mis-routing
+// helper failures.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_handler_helper_failure_fails_closed_to_tier0() {
+    let body = vec![Stmt::Try(TryStmt {
+        body: vec![assign_div("x")],
+        handlers: vec![ExceptHandler {
+            ty: Some(Expr::Name("ZeroDivisionError".to_string())),
+            name: None,
+            body: vec![Stmt::Return(Some(lit_str("caught")))],
         }],
         orelse: Vec::new(),
         finalbody: Vec::new(),
