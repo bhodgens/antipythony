@@ -699,6 +699,9 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
             // METH_FASTCALL — CPython casts ml_meth to _PyCFunctionFast
             // (WithKeywords) for exactly this shape; the vector outlives
             // the call and kwnames is NULL (no-kwargs call shape).
+            // SAFETY: ml_meth was registered METH_FASTCALL (the flag is the
+            // dispatch gate above), so the PyCFunctionRaw -> FastcallRaw
+            // transmute restores the C-ABI signature the extension used.
             let fast: ap_ce::ffi_types::FastcallRaw = unsafe {
                 std::mem::transmute::<ap_ce::ffi_types::PyCFunctionRaw, ap_ce::ffi_types::FastcallRaw>(
                     f,

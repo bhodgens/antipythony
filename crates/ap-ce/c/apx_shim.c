@@ -349,8 +349,35 @@ PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
 /* vm_read_overwrite answers KERN_INVALID_ADDRESS instead of faulting.  */
 /* Returns 1 when addr holds a printable NUL-terminated C string within */
 /* 256 bytes, 0 otherwise (unreadable page or non-printable bytes).     */
+/* Issue #89: mach/* is macOS-only and broke the Linux CI build        */
+/* (fatal error: mach/mach.h). The fault-free read is now a helper:    */
+/* vm_read_overwrite on Apple platforms, process_vm_readv(self) on     */
+/* Linux — both return short/error on unmapped addresses instead of    */
+/* faulting the caller, so the probe semantics are identical on both.  */
 /* ------------------------------------------------------------------ */
+#ifdef __APPLE__
 #include <mach/mach.h>
+static unsigned long apx_faultfree_read(const void *addr, void *dst,
+                                        unsigned long len) {
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)addr,
+        (vm_size_t)len, (vm_address_t)(uintptr_t)dst, &got);
+    return (kr == KERN_SUCCESS) ? (unsigned long)got : 0;
+}
+#else
+#include <sys/uio.h>
+#include <unistd.h>
+static unsigned long apx_faultfree_read(const void *addr, void *dst,
+                                        unsigned long len) {
+    struct iovec local_iov = { dst, (size_t)len };
+    struct iovec remote_iov = { (void *)(uintptr_t)addr, (size_t)len };
+    /* Self-read: unmapped remote bytes yield -1/short count, never a
+     * fault in the caller (Linux >= 3.2; glibc wrapper in sys/uio.h). */
+    ssize_t n = process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0);
+    return n > 0 ? (unsigned long)n : 0;
+}
+#endif
 
 /* Issue #42 follow-on: is `obj` a CPython-layout STATIC type object
  * (a foreign image laid out with the real CPython ABI) rather than one of
@@ -364,11 +391,8 @@ int apx_foreign_cpython_object(const void *obj) {
         return 0;
     }
     unsigned char buf[32];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)obj,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got < 32) {
+    unsigned long got = apx_faultfree_read(obj, buf, sizeof(buf));
+    if (got < 32) {
         return 0;
     }
     unsigned long refcnt, ob_type;
@@ -408,11 +432,8 @@ int apx_foreign_cpython_type(const void *obj) {
         return 1;
     }
     unsigned char buf[296];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)obj,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got < sizeof(buf)) {
+    unsigned long got = apx_faultfree_read(obj, buf, sizeof(buf));
+    if (got < sizeof(buf)) {
         return 0;
     }
     unsigned long tp_name;
@@ -431,18 +452,15 @@ int apx_cstr_plausible(const void *addr) {
         return 0;
     }
     unsigned char buf[256];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)addr,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got == 0) {
+    unsigned long got = apx_faultfree_read(addr, buf, sizeof(buf));
+    if (got == 0) {
         return 0;
     }
     unsigned char first = buf[0];
     if (first < 0x20 || first > 0x7E) {
         return 0;
     }
-    for (vm_size_t i = 0; i < got && i < 255; i++) {
+    for (unsigned long i = 0; i < got && i < 255; i++) {
         unsigned char b = buf[i];
         if (b == 0) {
             return 1;

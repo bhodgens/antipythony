@@ -5120,7 +5120,12 @@ fn container_contains(c: &Value, v: &Value) -> Result<bool, Flow> {
         Value::List(l) => Ok(l.items().iter().any(|x| py_eq(x, v))),
         Value::Tuple(t) => Ok(t.0.iter().any(|x| py_eq(x, v))),
         Value::Set(x) | Value::Frozen(x) => Ok(x.contains(v).map_err(Flow::from_py)?),
-        Value::Dict(d) => Ok(d.get(v).is_some()),
+        // Issue #83: route the dict arm through the SAME membership engine
+        // as the `k in d` op (interp::contains: strict zero-mint probes +
+        // the exact unhashable dict-key TypeError). The old d.get(v)
+        // cloned the value handle per probe and answered False for
+        // unhashable queries where CPython raises.
+        Value::Dict(_) => crate::interp::contains(v, c),
         Value::Bytes(b) => Ok((**b).contains(&(as_int_i64(v)? as u8))),
         other => {
             let items = snapshot(other)?;
@@ -8078,8 +8083,33 @@ struct JsonParser<'a> {
     /// per record); re-serving the SAME PyString handle keeps its
     /// cached_hash warm and dict probes hit the identical-Arc eq fast
     /// path instead of siphash-per-key.
-    key_memo: std::collections::HashMap<Vec<u8>, Value>,
+    /// issue #67: object-key memo served through a non-cryptographic Fx
+    /// hasher (the default SipHash cost ~50ns/key dominates memo hits on
+    /// key-heavy docs). Purely internal (capacity memo), so key VALUES and
+    /// parse output are unaffected.
+    key_memo: std::collections::HashMap<Vec<u8>, Value, FxBuildHasher>,
 }
+
+/// issue #67: FxHash (multiply-xor, the RustPython/rustc-internal family)
+/// for the json key memo only.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(FX_SEED);
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 
 // ---------------------------------------------------------------------------
 // ppfix-json (W6b): static byte-classifier table, no-dep.
@@ -8108,20 +8138,103 @@ fn is_json_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 
+/// issue #67: SWAR helper — advance `p` past the run of ASCII digits at
+/// `bytes[p..]` eight bytes per word. Per lane: c = b ^ 0x30 is a digit
+/// iff its high nibble is 0 and its low nibble <= 9 (low+6 stays inside
+/// the nibble, no cross-lane carry); the two failure bits are lifted to
+/// the lane's high bit with pure OR/AND/shift (no borrow). Byte-identical
+/// to `while p < len && bytes[p].is_ascii_digit()`.
+#[inline]
+fn digit_run_end(bytes: &[u8], mut p: usize) -> usize {
+    while p + 8 <= bytes.len() {
+        let x = u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap());
+        let c = x ^ 0x3030_3030_3030_3030;
+        // low nibble + 6 overflows the nibble iff the low nibble was > 9
+        let lo6 = (c & 0x0F0F_0F0F_0F0F_0F0F).wrapping_add(0x0606_0606_0606_0606);
+        // any high-nibble bit, folded toward the lane's top bits
+        let hi80 = (c & 0xC0C0_C0C0_C0C0_C0C0)
+            | ((c & 0x2020_2020_2020_2020) << 2)
+            | ((c & 0x1010_1010_1010_1010) << 3);
+        let stop = hi80 | ((lo6 & 0x1010_1010_1010_1010) << 3);
+        if stop != 0 {
+            return p + (stop.trailing_zeros() as usize >> 3);
+        }
+        p += 8;
+    }
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    p
+}
+
+/// issue #67: SWAR helper — first control byte (< 0x20) in `s`, if any.
+/// Eight bytes per word via the Hacker's-Digit "any byte < k" trick:
+/// `(x - 0x2020..) & !x & 0x8080..` has the high bit set exactly in each
+/// byte lane whose value is < 0x20. Used by the string scanners: memchr2
+/// finds the next quote/backslash in bulk; this verifies the span carries
+/// no control byte (the third stop class), keeping the stop-set of the
+/// old byte-at-a-time loop byte-identical.
+#[inline]
+fn first_control(s: &[u8]) -> Option<usize> {
+    let mut chunks = s.chunks_exact(8);
+    for (k, ch) in chunks.by_ref().enumerate() {
+        let x = u64::from_le_bytes(ch.try_into().ok()?);
+        let t = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if t != 0 {
+            return Some(k * 8 + (t.trailing_zeros() as usize >> 3));
+        }
+    }
+    let tail = chunks.remainder();
+    let base = s.len() - tail.len();
+    for (j, &b) in tail.iter().enumerate() {
+        if b < 0x20 {
+            return Some(base + j);
+        }
+    }
+    None
+}
+
 impl<'a> JsonParser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-    /// ppfix-json: bulk whitespace skip — slice-memchr-free plain u8 scan
-    /// with a ptr-advance (same shape as CPython's py_skip_whitespace).
+    /// issue #67: whitespace skip. Byte-identical to the old loop. A
+    /// scalar walk (memchr has no public "not-in-set" free fn; the SWAR
+    /// eq trick has adjacent-lane false positives — a ws byte followed by
+    /// byte^1 e.g. ' ' '!' would wrongly skip the '!'). Compact JSON —
+    /// the hot P10 shape — takes the immediate early-exit; the walk cost
+    /// only materializes on deliberately-indented documents.
     fn skip_ws(&mut self) {
-        let bytes = self.bytes;
-        let mut p = self.pos;
-        // SAFETY: p < bytes.len() is guaranteed by the short-circuit && guard preceding this read; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-        while p < bytes.len() && is_json_ws(unsafe { *bytes.get_unchecked(p) }) {
-            p += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !is_json_ws(b) {
+                break;
+            }
+            self.pos += 1;
         }
-        self.pos = p;
+    }
+    /// issue #67: find the first byte at/after `from` that stops a
+    /// string-content scan: a quote (sig 1), a backslash (sig 2), or an
+    /// unescaped control byte < 0x20 (sig 3) — WHICHEVER comes first,
+    /// exactly the stop set of the old byte-at-a-time loop. memchr2 does
+    /// the quote/backslash bulk search; first_control (SWAR, fuzz-verified
+    /// identical) checks the pre-stop span for a control byte. Measured
+    /// (microbench on the P10 token shapes): memchr2 beats a scalar walk
+    /// even at the 40-byte blob tokens. Returns (absolute index, sig)
+    /// with sig 0 = no stop before EOF.
+    #[inline]
+    fn next_string_stop(&self, from: usize) -> (usize, u8) {
+        let rest = &self.bytes[from..];
+        let qb = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
+        // A control byte is never itself a quote/backslash, so only the
+        // strictly-pre-stop span can yield an earlier (sig 3) stop.
+        if let Some(j) = first_control(&rest[..qb]) {
+            return (from + j, 3);
+        }
+        if qb < rest.len() {
+            (from + qb, if rest[qb] == b'"' { 1 } else { 2 })
+        } else {
+            (from + rest.len(), 0)
+        }
     }
     fn expect(&mut self, b: u8, msg: &str) -> Result<(), Flow> {
         self.skip_ws();
@@ -8184,9 +8297,8 @@ impl<'a> JsonParser<'a> {
         if p < bytes.len() && bytes[p] == b'0' {
             p += 1;
         } else {
-            while p < bytes.len() && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
+            // issue #67: SWAR digit-run scan (byte-identical stop position)
+            p = digit_run_end(bytes, p);
         }
         // '-' alone / '-' followed by non-digit: CPython "Expecting value"
         // at the minus (G.err.9 shape); no digits scanned at all.
@@ -8200,10 +8312,7 @@ impl<'a> JsonParser<'a> {
             // value=1, then Extra data at the dot)
             if p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
                 is_float = true;
-                p += 2;
-                while p < bytes.len() && bytes[p].is_ascii_digit() {
-                    p += 1;
-                }
+                p = digit_run_end(bytes, p + 2);
             } else {
                 let text = num_span(doc, start, int_end);
                 return self.finish_int(&text, neg, start, int_end);
@@ -8216,10 +8325,8 @@ impl<'a> JsonParser<'a> {
             }
             if q < bytes.len() && bytes[q].is_ascii_digit() {
                 is_float = true;
-                q += 1;
-                while q < bytes.len() && bytes[q].is_ascii_digit() {
-                    q += 1;
-                }
+                // issue #67: SWAR digit-run scan (byte-identical stop position)
+                q = digit_run_end(bytes, q + 1);
                 p = q;
             } else {
                 // '1e'/'1e+' with no exponent digits: CPython scans only
@@ -8326,50 +8433,26 @@ impl<'a> JsonParser<'a> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
-        // ppfix-json fast path: escape-free string = scan to the closing
-        // quote and return the doc slice directly (zero intermediate
-        // buffer; one alloc when the caller owns it via PyString::new).
+        // issue #67 fast path: escape-free string = memchr2 bulk scan to the
+        // closing quote (control-validated via SWAR) and return the doc slice
+        // directly (zero intermediate buffer; one alloc when the caller owns
+        // it via PyString::new).
         {
-            let mut p = self.pos;
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b == b'"' {
-                    let text = bytes[self.pos..p].to_vec();
-                    self.pos = p + 1;
-                    return Ok(text);
-                }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                p += 1;
+            let (p, sig) = self.next_string_stop(self.pos);
+            if sig == 1 {
+                let text = bytes[self.pos..p].to_vec();
+                self.pos = p + 1;
+                return Ok(text);
             }
         }
         // slow path: escapes / control chars / unterminated
         let mut out: Vec<u8> = Vec::new();
         loop {
-            // --- bulk scan for the next significant byte
+            // --- issue #67: bulk scan for the next significant byte
+            // (memchr2 + SWAR control check; same stop set as the old
+            // byte-at-a-time classifier loop)
             let span_start = self.pos;
-            let mut p = self.pos;
-            let mut sig = 0u8; // 0=end, 1=quote, 2=backslash, 3=control
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b >= 0x20 {
-                    if b == b'"' {
-                        sig = 1;
-                        break;
-                    }
-                    if b == b'\\' {
-                        sig = 2;
-                        break;
-                    }
-                    p += 1;
-                } else {
-                    sig = 3;
-                    break;
-                }
-            }
+            let (p, sig) = self.next_string_stop(self.pos);
             if sig == 0 {
                 // unterminated: CPython reports the opening quote
                 return Err(json_error2(
@@ -8600,6 +8683,10 @@ impl<'a> JsonParser<'a> {
     /// common case: it stops at the FIRST `term` at nesting level 0 and
     /// bails out (returning the count so far) past a scan window or on
     /// quote/escape complexity; wrong hints are harmless — capacity only).
+    /// issue #67 tuning note: a memchr-jump variant of this loop was
+    /// MEASURED SLOWER on the P10 corpus (two memchr3 setups per ~10-byte
+    /// structural gap, and the top-level precount walks the whole 1MiB doc
+    /// regardless) — the original byte-walk shape is kept unchanged.
     fn precount(&self, sep: u8, term: u8) -> usize {
         let bytes = self.bytes;
         let mut p = self.pos;
@@ -8628,7 +8715,16 @@ impl<'a> JsonParser<'a> {
                         }
                         depth -= 1;
                     }
-                    _ if b == sep && depth == 0 => count += 1,
+                    _ if b == sep && depth == 0 => {
+                        count += 1;
+                        // issue #67: the hint saturates at 4096, so once the
+                        // cap is reached the walk can stop early — the
+                        // returned hint is 4096 for ANY continuation. Kills
+                        // the residual top-level walk on big arrays.
+                        if count >= 4096 {
+                            return 4096;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -8691,7 +8787,7 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
         pos: 0,
         parse_float,
         object_pairs_hook,
-        key_memo: std::collections::HashMap::new(),
+        key_memo: std::collections::HashMap::default(),
     };
     let out = p.parse_value()?;
     p.skip_ws();

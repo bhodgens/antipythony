@@ -2645,9 +2645,16 @@ pub fn call_method(
                 None => Some(Err(raise("KeyError", format!("{k:?}")))),
             }
         }
-        (Value::Dict(d), "__contains__") => {
+        (Value::Dict(_), "__contains__") => {
             let k = one_arg(args)?;
-            Some(Ok(Value::Bool(d.get(k).is_some())))
+            // Issue #83: route through the SAME membership engine as the
+            // `k in d` op (interp::contains Dict arm: hash-once, strict
+            // zero-mint probes, borrowed identity scan, CPython's exact
+            // dict-key TypeError text — the old arm called d.get(k),
+            // cloning the whole value handle per probe AND silently
+            // swallowing unhashable keys CPython raises for; parity with
+            // the `in` operator is now by construction).
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
         (Value::Tuple(t), "__len__") => {
@@ -3075,7 +3082,7 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
 }
 /// The type name of the first unhashable element reachable in a tuple/list
 /// (CPython's dict-key error scans members; V043 pins tuple-with-list).
-fn first_unhashable_type(key: &Value) -> Option<String> {
+pub(crate) fn first_unhashable_type(key: &Value) -> Option<String> {
     match key {
         Value::Tuple(t) => {
             for e in &t.0 {

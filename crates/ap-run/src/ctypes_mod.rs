@@ -301,6 +301,9 @@ fn dlsym_py(args: &[Value]) -> crate::builtins_modules::BResult {
     // read once immediately after.
     let fnp = unsafe { libc::dlsym(ptr, csym.as_ptr()) };
     if fnp.is_null() {
+        // SAFETY: dlerror() is the libc thread-local error string, valid to
+        // read immediately after the failing dlsym above; CString copy is
+        // taken before any other libc call could clear it.
         let msg = unsafe {
             let p = libc::dlerror();
             match p.is_null() {
@@ -396,6 +399,9 @@ pub(crate) fn cdll_attr(o: &PyObject, name: &str) -> Option<Value> {
     // dlerror() read once immediately after.
     let fnp = unsafe { libc::dlsym(ptr, csym.as_ptr()) };
     if fnp.is_null() {
+        // SAFETY: dlerror() is the libc thread-local error string, valid to
+        // read immediately after the failing dlsym above; CString copy is
+        // taken before any other libc call could clear it.
         let msg = unsafe {
             let p = libc::dlerror();
             match p.is_null() {
