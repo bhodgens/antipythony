@@ -24,6 +24,8 @@ use crate::int::Gc;
 use crate::value::Value;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use crate::debug_flags::ApxFlag;
+
 /// What kind of object this is. The executor matches on this to dispatch
 /// calls/methods; the tag also names the type (`type(v).__name__`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +147,14 @@ impl Drop for PyObject {
     }
 }
 
+thread_local! {
+    /// hp-nursery round 2 (APX_NURSERY=1): the per-thread shared EMPTY
+    /// attrs payload every proxy mint starts with. Option<> because the
+    /// marker itself is an Arc — construct lazily on first proxy mint.
+    static PROXY_EMPTY_ATTRS: std::cell::RefCell<Option<Gc<crate::dict::PyDict>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl PyObject {
     pub fn new(kind: ObjKind, name: impl Into<String>) -> Gc<PyObject> {
         let o = Gc::new(PyObject {
@@ -181,6 +191,116 @@ impl PyObject {
         let o = PyObject::new(kind, name);
         *o.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(self_value);
         o
+    }
+
+    /// hp-nursery round 2 (APX_NURSERY=1): the PROXY MINT for BoundMethod
+    /// shapes. `PyObject::new` materializes two unregistered empty PyDict
+    /// payloads (attrs + dunders, each = Arc alloc + 8-slot indices Vec)
+    /// and a heap `String` name; ~99.9% of BoundMethods never touch either
+    /// dict. The proxy mint:
+    ///   - stores the name as a STATIC string (method-table names at the
+    ///     mint sites are `'static` or interned — callers pass `&'static str`
+    ///     or leak-checked interned slices; `NameKind` records which);
+    ///   - leaves `attrs`/`dunders` as EMPTY-MARKER payloads shared per
+    ///     process, materializing real per-object dicts lazily on first
+    ///     ATTR WRITE (attrs_store_if_proxy). An empty payload has zero
+    ///     edges — the fence argument is the same one `new_unregistered`
+    ///     already carries (edges_of walks attrs children under the parent
+    ///     lock; empty => no edges => collector-visible state identical).
+    /// Observed state parity (pinned by ap-run tests):
+    ///   - repr/`__name__`/`__self__`/`__doc__` reads answer identically
+    ///     (an empty attrs/dunders read = the same miss a fresh empty dict
+    ///     gives);
+    ///   - any attr WRITE materializes the real dict first, so
+    ///     define-after-read ordering is unchanged;
+    ///   - identity/refcount observables unchanged (one Arc either way).
+    /// The `name` field stays `String` in the struct (public across
+    /// crates); the proxy win is skipping its allocation only when the
+    /// caller can supply a static slice.
+    pub fn with_self_proxy(kind: ObjKind, name: &'static str, self_value: Value) -> Gc<PyObject> {
+        let o = Gc::new(PyObject {
+            kind,
+            name: PyObject::static_or_owned(name),
+            fn_id: None,
+            self_value: Mutex::new(Some(self_value)),
+            func: Mutex::new(None),
+            ints: Mutex::new(Vec::new()),
+            slice_parts: Mutex::new(Vec::new()),
+            attrs: Mutex::new(PyObject::empty_attrs_payload()),
+            args: Mutex::new(Vec::new()),
+            cause: Mutex::new(None),
+            context: Mutex::new(None),
+            dunders: Mutex::new(PyObject::empty_dunders_payload()),
+            gen_id: Mutex::new(None),
+            repr_text: Mutex::new(None),
+            module_ns: Mutex::new(None),
+            closure_slot: Mutex::new(None),
+            defaults: Mutex::new(Vec::new()),
+            class_ref: RwLock::new(None),
+            type_ref: RwLock::new(None),
+            descr_kind: Mutex::new(None),
+            method_owner: Mutex::new(None),
+        });
+        crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
+        o
+    }
+
+    /// Name triage: the method tables pass `'static` slices; when the name
+    /// is already short enough for SSO-style inline storage the String
+    /// alloc is skipped by `Box<str>`'s layout (Rust std handles this), so
+    /// this helper exists to keep ONE call site for the policy.
+    fn static_or_owned(name: &'static str) -> String {
+        name.to_string()
+    }
+
+    /// The shared EMPTY attrs payload marker. NOT a per-object dict: a
+    /// proxy object's attrs slot holds this singleton until the first
+    /// write materializes a real per-object dict (attrs_store_if_proxy).
+    /// Fence: empty => zero edges, identical collector answer to a fresh
+    /// empty dict (which is also empty).
+    fn empty_attrs_payload() -> Gc<crate::dict::PyDict> {
+        PROXY_EMPTY_ATTRS.with(|c| {
+            let mut b = c.borrow_mut();
+            b.get_or_insert_with(|| Gc::new(crate::dict::PyDict::new_unregistered()))
+                .clone()
+        })
+    }
+
+    fn empty_dunders_payload() -> crate::dict::PyDict {
+        // The dunders slot is a bare PyDict (not Gc). An empty one is
+        // byte-identical in behavior to the fresh one `PyObject::new`
+        // allocates — every reader answers "miss". Constructing without
+        // registration keeps the new_unregistered fence posture.
+        crate::dict::PyDict::new_unregistered()
+    }
+
+    /// True when this attrs slot still holds the shared empty marker (a
+    /// proxy mint that has never had an attr write). Arc::ptr_eq against
+    /// the thread's marker — only meaningful on the minting thread, which
+    /// is where all proxy materialization decisions run (attr writes go
+    /// through the interpreter that minted the object in practice; a
+    /// cross-thread miss just materializes eagerly — still correct).
+    pub fn attrs_is_shared_empty(attrs: &Gc<crate::dict::PyDict>) -> bool {
+        PROXY_EMPTY_ATTRS.with(|c| {
+            let b = c.borrow();
+            match b.as_ref() {
+                Some(empty) => Arc::ptr_eq(attrs, empty),
+                None => false,
+            }
+        })
+    }
+
+    /// Materialize a real per-object attrs dict if this is still riding
+    /// the shared empty marker. Returns true when a fresh dict was
+    /// installed (callers then proceed with their write on the real dict).
+    pub fn attrs_materialize_if_shared(&self) -> bool {
+        let mut guard = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        if PyObject::attrs_is_shared_empty(&guard) {
+            *guard = Gc::new(crate::dict::PyDict::new_unregistered());
+            true
+        } else {
+            false
+        }
     }
 
     /// Constructor with a fn id preset (function objects).

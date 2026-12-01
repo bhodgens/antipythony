@@ -51,6 +51,11 @@ pub enum ApxFlag {
     GcStats,
     SreDebug,
     ImportTrace,
+    /// hp-nursery round 2: APX_NURSERY=1 arms the proxy BoundMethod mint
+    /// (PyObject::with_self_proxy at the family-gated mint sites) and the
+    /// extended LoadAttrCall direct-dispatch table. Default OFF: the mint
+    /// sites take the byte-exact round-1 route unchanged.
+    Nursery,
 }
 
 impl ApxFlag {
@@ -90,6 +95,7 @@ const FLAG_NAMES: &[(&str, ApxFlag)] = &[
     ("GCSTATS", ApxFlag::GcStats),
     ("AP_SRE_DEBUG", ApxFlag::SreDebug),
     ("AP_IMPORT_TRACE", ApxFlag::ImportTrace),
+    ("APX_NURSERY", ApxFlag::Nursery),
 ];
 
 /// Read every debug flag from the environment once, cache the bitset.
