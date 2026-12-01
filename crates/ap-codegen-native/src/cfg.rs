@@ -333,6 +333,12 @@ struct Lowerer<'a> {
     /// an else: the break edge skips the else body, the exhaustion edge
     /// falls into it — S-02-16/S-02-17).
     loops: Vec<LoopCtx>,
+    /// Issue #74: exception scopes a `return` must unwind on its way out,
+    /// innermost last. `lower_try` pushes one for the protected body (the
+    /// `PushExcInfo` record is live there) and one per handler body (the
+    /// record was already popped at handler entry, but the try's `finally`
+    /// still owes a run). See [`Lowerer::lower_return`].
+    cleanups: Vec<Cleanup>,
 }
 
 /// One open loop's break/continue landing blocks.
@@ -340,6 +346,22 @@ struct Lowerer<'a> {
 struct LoopCtx {
     cont: BlockId,
     brk: BlockId,
+}
+
+/// One exception scope a `return` must unwind (issue #74).
+#[derive(Debug, Clone)]
+struct Cleanup {
+    /// The region whose record / `finally` this scope owns.
+    id: ExceptionRegionId,
+    /// Whether the region's `PushExcInfo` record is still live here.
+    /// Protected body: yes — the return emits `PopExcInfo`. Handler body:
+    /// no — the handler entry already popped it, and a return there
+    /// completes the handler (CPython's POP_EXCEPT).
+    pop: bool,
+    /// The try's `finally` body (empty when there is none). Cloned at push
+    /// time: the statement borrow inside `lower_try` is shorter than the
+    /// lifetime the block-lowering loop would need.
+    finalbody: Vec<Stmt>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -353,6 +375,7 @@ impl<'a> Lowerer<'a> {
             regions: Vec::new(),
             inflight_slot: None,
             loops: Vec::new(),
+            cleanups: Vec::new(),
         }
     }
 
@@ -456,17 +479,17 @@ impl<'a> Lowerer<'a> {
                 self.assign_target(&targets[0], v)?;
             }
             Stmt::Return(Some(e)) => {
+                // The value lowers FIRST, still inside every open protected
+                // region: a raising call there must reach the enclosing
+                // handler. `lower_return` then unwinds the region records and
+                // runs the owed `finally` bodies (issue #74).
                 let v = self.lower_expr(e)?;
-                self.set_term(Terminator::Return(v));
-                let b = self.func.new_block();
-                self.cur = b;
+                self.lower_return(v)?;
             }
             Stmt::Return(None) => {
                 let t = self.temp();
                 self.push_inst(Inst::Const(ConstValue::None, t));
-                self.set_term(Terminator::Return(t));
-                let b = self.func.new_block();
-                self.cur = b;
+                self.lower_return(t)?;
             }
             Stmt::If(cond, body, orelse) => {
                 let c = self.lower_expr(cond)?;
@@ -709,6 +732,88 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Lower `return <value>` — issue #74.
+    ///
+    /// The value is already computed (in the enclosing protected region, so a
+    /// raising call in value position routes to that region's dispatch), and
+    /// this walks the open exception scopes innermost-first, exactly CPython's
+    /// RETURN_VALUE against an unwinding block stack: pop each
+    /// `PushExcInfo` record, run each owed `finally`, and let a `finally` that
+    /// itself returns or raises discard the pending return.
+    ///
+    /// Before this, `Stmt::Return` set `Terminator::Return` in place, so a
+    /// return inside a protected body left its record live and the cfg
+    /// verifier rejected the body ("exits protected region without
+    /// PopExcInfo") — every `try: return f(x)` silently lost the fast path.
+    /// A return inside a HANDLER body did lower (the handler entry pops the
+    /// record) but silently skipped the try's `finally`.
+    fn lower_return(&mut self, value: TempId) -> Result<(), CodegenError> {
+        if self.cleanups.is_empty() {
+            self.return_now(value);
+            return Ok(());
+        }
+        let saved_regions = self.regions.clone();
+        for i in (0..self.cleanups.len()).rev() {
+            let (id, pop, finalbody) = {
+                let c = &self.cleanups[i];
+                (c.id, c.pop, c.finalbody.clone())
+            };
+            // The scope being unwound is gone once its record is popped: a
+            // raise or a helper failure inside its `finally` belongs to the
+            // ENCLOSING scope. `self.regions` mirrors the `pop` cleanups in
+            // order, so truncating to their prefix is the enclosing stack
+            // that `raise_to_enclosing` and the block tag must see.
+            let keep = self.cleanups[..i].iter().filter(|c| c.pop).count();
+            self.regions.truncate(keep);
+            if pop {
+                self.push_inst(Inst::PopExcInfo(id));
+            } else {
+                // Leaving a handler body by returning completes the handler:
+                // POP_EXCEPT, so a bare `raise` in a following `finally` is
+                // RuntimeError rather than a re-raise (CPython 3.14 probe).
+                self.push_inst(Inst::ClearExc);
+            }
+            if finalbody.is_empty() {
+                continue;
+            }
+            // Fresh block for the finally: `Block::raise_dispatch` is stamped
+            // first-wins from the region stack, so its helper-failure edge
+            // must be derived here, not inherited from the body block.
+            let fb = self.func.new_block();
+            self.set_term(Terminator::Goto(fb));
+            self.cur = fb;
+            self.func.blocks[fb.0 as usize].region = self.cur_region();
+            let saved_inflight = self.inflight_slot;
+            if !pop {
+                self.inflight_slot = None;
+            }
+            // A return/raise inside the finally unwinds only the OUTER
+            // scopes: this scope's record is already taken.
+            let hidden = self.cleanups.split_off(i);
+            self.lower_stmts(&finalbody)?;
+            self.cleanups.extend(hidden);
+            self.inflight_slot = saved_inflight;
+            if self.func.blocks[self.cur.0 as usize].term.is_some() {
+                // The finally overrode the pending return (or raised): the
+                // parked value is dropped, like CPython's RETURN_VALUE never
+                // reached.
+                self.regions = saved_regions;
+                return Ok(());
+            }
+        }
+        self.regions = saved_regions;
+        self.return_now(value);
+        Ok(())
+    }
+
+    /// Terminate the current block with `return value` and open the (dead)
+    /// continuation block, so the caller's `cur` invariant still holds.
+    fn return_now(&mut self, value: TempId) {
+        self.set_term(Terminator::Return(value));
+        let b = self.func.new_block();
+        self.cur = b;
+    }
+
     /// pon try_.rs analogue: PushExcInfo region, handler dispatch chain,
     /// PopExcInfo on every exit edge, finally trampolines with value
     /// parking.
@@ -748,7 +853,13 @@ impl<'a> Lowerer<'a> {
         self.cur = body_b;
         self.func.blocks[body_b.0 as usize].region = Some(region);
         self.regions.push((region, dispatch));
+        self.cleanups.push(Cleanup {
+            id: region,
+            pop: true,
+            finalbody: t.finalbody.clone(),
+        });
         self.lower_stmts(&t.body)?;
+        self.cleanups.pop();
         self.regions.pop();
         if self.func.blocks[self.cur.0 as usize].term.is_none() {
             // Normal exit edge: PopExcInfo (VERIFIER RULE: every exit
@@ -808,7 +919,16 @@ impl<'a> Lowerer<'a> {
                 self.push_inst(Inst::PopExcInfo(region));
                 let saved = self.inflight_slot;
                 self.inflight_slot = Some(exc_slot);
+                // The handler body still owes the try's `finally` on a
+                // `return` (issue #74); its record is already popped above, so
+                // the cleanup must not pop it again.
+                self.cleanups.push(Cleanup {
+                    id: region,
+                    pop: false,
+                    finalbody: t.finalbody.clone(),
+                });
                 self.lower_stmts(&h.body)?;
+                self.cleanups.pop();
                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
                     // Handler completed: the exception is no longer being
                     // handled (POP_EXCEPT). CPython pops it BEFORE the
