@@ -55,7 +55,7 @@ face) lets the chain advance past __qualname__ into the enum-value caster, which
 then crashes at cast+0x70 — the attempt-2 crash was this SAME deeper wall, not a
 mint-path corruption. The mint path itself was never touched this session.
 
-## 4. SIDE FINDING (new gh issue, pre-existing): layout-sensitive SIGBUS flake
+## 4. SIDE FINDING (gh #96, pre-existing): layout-sensitive SIGBUS flake
    in the FromSpec heaptype probe
 
 A comment-only diff inside interp::attr_get (15 added lines) flips
@@ -67,7 +67,7 @@ __ap_ce__.0#__new__ marker dispatch (last trace line: "marker ENTER
 __ap_ce__.0#__new__"), silent stdout loss, SIGBUS 10. Almost certainly latent UB
 in the ce bridge whose manifestation depends on codegen layout — the gh #87
 family's underlying face. Gates that appear green on the trunk binaries can go
-RED on any fresh rebuild for layout reasons; repro =
+RED on any fresh rebuild for layout reasons; repro (gh #96) =
   antipythony run tests/ce-examples/heaptype_probe.py  (cwd with libhtmod.so)
 in a loop on a fresh release build.
 
