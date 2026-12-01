@@ -5,6 +5,13 @@
  *
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  */
+/* Feature-test macros MUST precede every libc header (issue #98 CI follow-
+ * up: a mid-file #define was a no-op after apx_python.h's own includes —
+ * glibc then hid the process_vm_readv prototype behind it and the Linux
+ * build failed -Werror=implicit-function-declaration). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "apx_python.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -366,12 +373,8 @@ static unsigned long apx_faultfree_read(const void *addr, void *dst,
     return (kr == KERN_SUCCESS) ? (unsigned long)got : 0;
 }
 #else
-/* _GNU_SOURCE: glibc hides the process_vm_readv prototype behind this
- * feature test — without it the Linux build fails with
- * -Werror=implicit-function-declaration (CI run 46714226634). */
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
+/* _GNU_SOURCE defined at the top of this file (feature macros after a
+ * libc include are no-ops — that was the CI failure). */
 #include <sys/uio.h>
 #include <unistd.h>
 static unsigned long apx_faultfree_read(const void *addr, void *dst,
