@@ -55,10 +55,6 @@ pub static SPEC_ISO2022_JP: Iso2022Spec = Iso2022Spec {
             bytes: b"\x1b$@",
             cs: Cs::JisX0208,
         },
-        Designation {
-            bytes: b"\x1b$)C",
-            cs: Cs::Ksc5601,
-        }, // escape-only, no payload switch on decode
     ],
     shifts: false,
     ascii_return: b"\x1b(B",
@@ -116,6 +112,13 @@ pub static SPEC_ISO2022_JP_2: Iso2022Spec = Iso2022Spec {
         Designation {
             bytes: b"\x1b$(B",
             cs: Cs::JisX0213P2,
+        },
+        // Registry-equivalent of KSX1001's G1 designation (CPython's jp_2
+        // registers the KSX1001 charset, so ESC$)C is accepted and sets G1;
+        // with NO_SHIFT the payload stays G0/ASCII). gh #86.
+        Designation {
+            bytes: b"\x1b$)C",
+            cs: Cs::Ksc5601,
         },
     ],
     shifts: false,
