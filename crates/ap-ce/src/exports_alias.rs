@@ -453,15 +453,32 @@ pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void, slots: *mut c_void) 
         // CPython-exact NULL-on-failure WITH indicator contract.
         return std::ptr::null_mut();
     }
-    // The identity-stable type token over the registered spec (the same
-    // mint from_handle uses for UserClass round-trips): a CeKind::Type
-    // handle whose payload pins the spec index. Non-NULL is the contract.
-    crate::state::new_handle(
-        crate::state::CeKind::Type,
-        crate::state::CePayload::Type {
-            spec_index: idx as usize,
-        },
-    ) as PyObjPtr
+    // T5 HEAPTYPE (gh #82): the return is a REAL PyTypeObject-shaped BLOCK,
+    // not a CeKind::Type token. pybind's type_caster_generic::cast resolves
+    // tinfo->type from this pointer and instance-creates through the C slot
+    // words (make_new_instance: type->tp_alloc(type, 0); type_call before it
+    // reads tp_new @0x138) — a token's slot words land in the zero tail
+    // (NULL => pc=0 SIGSEGV, the torch enum-instance cast crash). The block
+    // carries working tp_alloc/tp_new/tp_init/tp_free/tp_dealloc, tp_name,
+    // clamped tp_basicsize, DEFAULT|HEAPTYPE|TYPE_SUBCLASS|MANAGED_DICT
+    // flags, ob_type=&PyType_Type, tp_base=&object; the spec's registration
+    // index maps to the block so to_value restores the REAL class Value.
+    let ht_name = {
+        // The spec name was already walked above (spec_name); fall back to
+        // the registered record when the walk came up empty.
+        if spec_name.is_empty() {
+            crate::slots::record_clone(idx as usize)
+                .map(|s| s.name)
+                .unwrap_or_else(|| "apx.heaptype".to_string())
+        } else {
+            spec_name
+        }
+    };
+    let ht_basicsize = crate::slots::record_clone(idx as usize)
+        .map(|s| s.basicsize)
+        .unwrap_or(0);
+    return crate::exports_pyfunc::mint_fromspec_heaptype_block(idx as usize, &ht_name, ht_basicsize)
+        as PyObjPtr;
 }
 
 /// Reverse: the layout-cell NAME for an address (trace diagnostics).

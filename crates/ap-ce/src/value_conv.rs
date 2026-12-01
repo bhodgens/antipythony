@@ -94,6 +94,38 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // dict so PyObject_SetAttrString on them succeeds (pybind internals
     // step 2 sets __module__ on the type).
     if crate::state::is_heaptype_block(h) {
+        // T5 HEAPTYPE (gh #82): the FromSpec heaptype BLOCK face. Two
+        // populations share the heaptype-block registry:
+        //   1. FromSpec-minted blocks (spec-keyed) — restore the spec's REAL
+        //      class Value (isinstance/attr protocol work; the enum caster's
+        //      from_python route needs the class identity).
+        //   2. The PyType_Type tp_new-slot allocations (pybind's
+        //      make_static_property_type output) — no spec; restore a
+        //      setattr-able UserClass from tp_name (the old face).
+        if let Some(spec_index) = crate::exports_pyfunc::spec_of_heaptype_block(h) {
+            if let Some(v) = crate::slots::class_value_for_spec(spec_index) {
+                // Seed __name__/__qualname__ from the block's tp_name (the
+                // typing.py origin.__name__ walk; the token face did this
+                // in the Type payload arm).
+                if let Value::Obj(io) = &v {
+                    if io.kind == ap_obj::ObjKind::UserClass {
+                        if let Some(full) = crate::exports_pyfunc::foreign_type_name(h) {
+                            if let Some(bare) = full.rsplit_once('.').map(|(_, b)| b.to_string()) {
+                                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    ap_obj::value::interned_key("__name__"),
+                                    Value::Str(ap_obj::value::PyString::new(bare.clone())),
+                                );
+                                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    ap_obj::value::interned_key("__qualname__"),
+                                    Value::Str(ap_obj::value::PyString::new(bare)),
+                                );
+                            }
+                        }
+                    }
+                }
+                return Some(v);
+            }
+        }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "heaptype".to_string());
         let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name);
@@ -301,6 +333,7 @@ fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::exports_pyfunc::spec_of_heaptype_block(h).is_some()
     {
         return 0;
     }
@@ -354,6 +387,7 @@ fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
         || crate::state::is_funcrec_block(h)
+        || crate::exports_pyfunc::spec_of_heaptype_block(h).is_some()
     {
         return None;
     }

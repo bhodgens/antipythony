@@ -607,6 +607,14 @@ pub fn from_value(v: &Value) -> CeHandle {
                 .unwrap_or(false);
             match crate::slots::spec_index_for_class_name(&name) {
                 Some(idx) if !is_exception_class => {
+                    // T5 HEAPTYPE (gh #82): the class round-trip answers the
+                    // SPEC'S MINTED BLOCK (identity — the CPython economy:
+                    // the class object C holds and the Value the runtime
+                    // holds are the same PyObject). The token mint below is
+                    // dead code kept for the pre-block fallback shape only.
+                    if let Some(block) = crate::exports_pyfunc::heaptype_block_for_spec(idx) {
+                        return block;
+                    }
                     let h = new_handle(CeKind::Type, CePayload::Type { spec_index: idx });
                     // T5-RELSGV: a plain Type mint now carries the
                     // PyType_Type cell as its ob_type WORD (the C-walk

@@ -654,6 +654,9 @@ pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
     if t.is_null() {
         return -1;
     }
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!("[t5ht] PyType_Ready type={:#x}", t as usize);
+    }
     // The allocator faces (populated by exports_typelayout::populate for
     // PyType_Type; heaptype blocks inherit them).
     let alloc_new = |base: usize| -> Option<u64> {
@@ -676,7 +679,7 @@ pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
     };
     if donor > 0x1000 {
         // The inherited allocation/init/free family.
-        for off in [0x128usize, 0x130, 0x138, 0x140] {
+        for off in [0x128usize, 0x130, 0x138, 0x140, 48] {
             let dst = unsafe { std::ptr::read_unaligned((t as usize + off) as *const u64) };
             if dst == 0 {
                 let src = unsafe { std::ptr::read_unaligned((donor + off) as *const u64) };
@@ -688,6 +691,35 @@ pub unsafe extern "C" fn PyType_Ready(t: PyObjPtr) -> c_int {
                         std::ptr::write_unaligned((t as usize + off) as *mut u64, src);
                     }
                 }
+            }
+        }
+        // T5 HEAPTYPE (gh #82): tp_bases@0x150 + tp_mro@0x158 — pybind's
+        // all_type_info_populate walks tp_bases as a TUPLE during the first
+        // instance allocation (allocate_layout); a NULL word faults the
+        // caster. Inherit from the donor when zero (CPython Ready shape:
+        // a heaptype with tp_base=object gets tp_bases=(object,)).
+        for off in [0x150usize, 0x158] {
+            let dst = unsafe { std::ptr::read_unaligned((t as usize + off) as *const u64) };
+            if dst == 0 {
+                let src = unsafe { std::ptr::read_unaligned((donor + off) as *const u64) };
+                if src != 0 {
+                    unsafe {
+                        std::ptr::write_unaligned((t as usize + off) as *mut u64, src);
+                    }
+                }
+            }
+        }
+    }
+    // T5 HEAPTYPE: even WITHOUT a donor, a heaptype block with NULL tp_bases
+    // must get the object tuple (the PyBaseObject_Type cell's tp_bases is
+    // also NULL on our cells — CPython's is NULL too for object itself, but
+    // pybind's walk needs a tuple, so mint the (object,) 1-tuple directly).
+    let bases_now = unsafe { std::ptr::read_unaligned((t as usize + 0x150) as *const u64) };
+    if bases_now == 0 {
+        if let Some(tup) = crate::exports_typelayout::object_bases_tuple_pub() {
+            unsafe {
+                std::ptr::write_unaligned((t as usize + 0x150) as *mut u64, tup as u64);
+                std::ptr::write_unaligned((t as usize + 0x158) as *mut u64, tup as u64);
             }
         }
     }

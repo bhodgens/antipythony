@@ -890,3 +890,264 @@ mod t5cppfn_roundtrip3 {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The layout-backed FromSpec HEAPTYPE face (gh #82, T5 heaptype leaf).
+//
+// PyType_FromSpec's return used to be a CeKind::Type TOKEN (a CeObject +
+// 64-byte zero tail). pybind's type_caster_generic::cast resolves
+// tinfo->type (the FromSpec return) and instance-creates through the type's
+// C slot words — make_new_instance does `type->tp_alloc(type, 0)`
+// (detail/class.h), and type_call before that reads tp_new @0x138. On the
+// token, those PyTypeObject-offset reads (tp_alloc@0x130 / tp_new@0x138)
+// land in the zero tail => `blr` through NULL => the pc=0 SIGSEGV under
+// type_caster_enum_type<TensorProto_DataType>::cast.
+//
+// CPython ground truth (probed live 3.14.7 arm64):
+//   FromSpec returns a REAL PyTypeObject block: ob_refcnt=4,
+//   ob_type=&PyType_Type ("type"), tp_name="ht.HT" (the spec's full name),
+//   tp_basicsize=spec.basicsize, tp_flags=0x1200
+//   (DEFAULT 0x1000 | HEAPTYPE 0x200 — spec.flags=0 yields the same),
+//   tp_base=object, and tp_dealloc/tp_init/tp_alloc/tp_new/tp_free ALL
+//   non-null. Instantiation through PyObject_Call answers an instance of
+//   the type; a spec WITHOUT tp_new raises "X() takes no arguments".
+//   Offsets: tp_dealloc@48, tp_getattro@0x90, tp_as_number@0x60,
+//   tp_as_sequence@0x68, tp_as_mapping@0x70, tp_flags@0xa8, tp_base@0x100,
+//   tp_init@0x128, tp_alloc@0x130, tp_new@0x138, tp_free@0x140,
+//   tp_basicsize@0x20, sizeof(PyTypeObject)=416.
+//
+// THE FACE: FromSpec mints a REAL PyTypeObject-shaped block (not a token)
+// with the allocation/init/free slot family seeded to a WORKING allocator
+// (the rtld PyType_GenericAlloc-arm allocator generalized), plus tp_name,
+// tp_basicsize (clamped 0..1MB — garbage spec words must not turn into
+// huge allocs), tp_flags DEFAULT|HEAPTYPE|TYPE_SUBCLASS|MANAGED_DICT,
+// ob_type=&PyType_Type, tp_base=&object. The block is registered as a
+// heaptype block + spec-index keyed, so to_value restores the REAL class
+// Value (isinstance/attr protocol) and the enum caster's slot calls land
+// on working code.
+// ---------------------------------------------------------------------------
+
+/// PyTypeObject slot offsets (CPython 3.14 arm64, offsetof-probed live).
+pub mod ht_off {
+    pub const TP_DEALLOC: usize = 48;
+    pub const TP_AS_NUMBER: usize = 0x60;
+    pub const TP_AS_SEQUENCE: usize = 0x68;
+    pub const TP_AS_MAPPING: usize = 0x70;
+    pub const TP_FLAGS: usize = 0xa8;
+    pub const TP_BASE: usize = 0x100;
+    pub const TP_INIT: usize = 0x128;
+    pub const TP_ALLOC: usize = 0x130;
+    pub const TP_NEW: usize = 0x138;
+    pub const TP_FREE: usize = 0x140;
+    /// The block covers sizeof(PyTypeObject)=416 + the PyHeapTypeObject
+    /// tail words consumers poke (pybind's slot pokes reach +0x358; 0x4A8
+    /// covers the whole CPython 3.14 arm64 heap tail).
+    pub const BLOCK_BYTES: usize = 0x4A8;
+    /// tp_name word index (+0x18 / 8).
+    pub const TP_NAME_W: usize = 3;
+}
+
+/// Py_TPFLAGS bits (3.14).
+pub const HT_TPFLAGS_DEFAULT: u64 = 0x1000;
+pub const HT_TPFLAGS_HEAPTYPE: u64 = 0x200;
+pub const HT_TPFLAGS_TYPE_SUBCLASS: u64 = 0x8000_0000;
+pub const HT_TPFLAGS_MANAGED_DICT: u64 = 0x10;
+
+/// spec index -> minted heaptype block address (identity: repeated
+/// round-trips answer the SAME block).
+pub fn heaptype_block_for_spec(spec_index: usize) -> Option<CeHandle> {
+    spec_heaptype_map()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&spec_index)
+        .copied()
+        .map(|a| a as CeHandle)
+}
+
+/// The registered spec for a minted FromSpec heaptype block.
+pub fn spec_of_heaptype_block(h: CeHandle) -> Option<usize> {
+    let addr = h as usize;
+    spec_heaptype_map()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(_, &a)| a == addr)
+        .map(|(s, _)| *s)
+}
+
+fn spec_heaptype_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn leak_heaptype_cstr(s: &str) -> *const std::ffi::c_char {
+    let b: &'static std::ffi::CString = Box::leak(Box::new(
+        std::ffi::CString::new(s.replace('\0', "?"))
+            .unwrap_or_else(|_| std::ffi::CString::new("?").unwrap()),
+    ));
+    b.as_ptr()
+}
+
+/// THE working allocation slot: a generalized PyType_GenericAlloc (the rtld
+/// arm's allocator, typed by the allocating block's own tp_basicsize).
+/// CPython's GenericAlloc: allocate basicsize*nitems zeroed, ob_refcnt=1,
+/// ob_type=type. Returns NULL only on impossible allocs.
+/// # Safety
+/// FFI slot — `type_cell` is the caller's live type block pointer.
+unsafe extern "C" fn heaptype_tp_alloc(
+    type_cell: crate::ffi_types::PyObjPtr,
+    nitems: isize,
+) -> crate::ffi_types::PyObjPtr {
+    // tp_basicsize@0x20 of the allocating type (clamp: garbage words must
+    // not turn into huge allocs; 8..1MB is the plausible window — CPython
+    // object is 16, a probe HTObj is 24).
+    let raw_bs = std::ptr::read_unaligned((type_cell as usize + 0x20) as *const usize);
+    let basicsize = if (8..=(1 << 20)).contains(&raw_bs) {
+        raw_bs
+    } else {
+        32 // the FromSpec default when a spec carried 0
+    };
+    let n = if nitems <= 0 { 1 } else { nitems as usize };
+    let total = basicsize.saturating_mul(n).max(16);
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+    let raw = std::alloc::alloc_zeroed(layout);
+    if raw.is_null() {
+        crate::state::err_set("MemoryError", "PyType_GenericAlloc: allocation failed");
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut std::sync::atomic::AtomicU64;
+    std::ptr::write_unaligned(words.add(0), std::sync::atomic::AtomicU64::new(1));
+    std::ptr::write_unaligned(
+        words.add(1),
+        std::sync::atomic::AtomicU64::new(type_cell as u64),
+    );
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        let bases = std::ptr::read_unaligned((type_cell as usize + 0x150) as *const usize);
+        eprintln!(
+            "[t5ht] alloc type={:#x} basicsize={raw_bs} tp_bases={:#x}",
+            type_cell as usize, bases
+        );
+    }
+    crate::state::note_minted(raw as usize);
+    raw as crate::ffi_types::PyObjPtr
+}
+
+/// The +0x138 slot face: allocation-only type_call (the C-side callers that
+/// call through the block; the Python-visible ctor route for OUR runtime
+/// goes through ap-run's ce_bridge marker dispatch). The tp_new signature
+/// (type, args, kwds) collapses to the alloc (type, nitems) pun at the ABI
+/// level — both take the type first and return a zeroed block.
+/// # Safety
+/// FFI slot — see heaptype_tp_alloc.
+unsafe extern "C" fn heaptype_tp_new(
+    type_cell: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    heaptype_tp_alloc(type_cell, 0)
+}
+
+/// tp_dealloc / tp_free: safe-noop (the ce-handle static dialect: blocks
+/// are never freed; a tracing GC owns runtime memory — freeing a block a
+/// foreign consumer still holds would be a use-after-free). The same
+/// pointer doubles as the tp_init face: tp_init returns C `int`, and NULL
+/// == 0 == SUCCESS (CPython's inherited object.__init__ no-op).
+/// # Safety
+/// FFI slot — no derefs.
+unsafe extern "C" fn heaptype_tp_noop(
+    _o: crate::ffi_types::PyObjPtr,
+    _a: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    std::ptr::null_mut()
+}
+
+/// Mint the layout-backed FromSpec heaptype BLOCK for spec `spec_index`
+/// (name = the spec's qualified name; basicsize = the spec's, clamped).
+/// Registered: minted set + heaptype blocks + the spec map. Identity:
+/// the same spec answers the SAME block on re-mint.
+pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: usize) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let existing = {
+        let m = spec_heaptype_map()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        m.get(&spec_index).copied()
+    };
+    if let Some(addr) = existing {
+        return addr as CeHandle;
+    }
+    let total = ht_off::BLOCK_BYTES + 64; // TAIL_PAD — speculative reads see 0
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "heaptype mint: alloc_zeroed failed");
+    let words = raw as *mut AtomicU64;
+    unsafe {
+        // ob_refcnt@0x0: the immortal-shared encoding (pybind skips pokes).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+        // ob_type@0x8: &PyType_Type layout cell (metatype).
+        let type_cell = crate::exports_alias::cell_address("PyType_Type")
+            .expect("PyType_Type must be a layout-backed cell (R14 table)");
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell as u64));
+        // tp_name@0x18: the leaked qualified spec name ("htmod.HT").
+        std::ptr::write_unaligned(
+            words.add(ht_off::TP_NAME_W),
+            AtomicU64::new(leak_heaptype_cstr(name) as u64),
+        );
+        // tp_basicsize@0x20: the spec's basicsize (clamp 0..1MB).
+        let bs = basicsize.min(1 << 20);
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(bs as u64));
+        // tp_flags@0xa8: DEFAULT|HEAPTYPE|TYPE_SUBCLASS|MANAGED_DICT
+        // (CPython FromSpec yields DEFAULT|HEAPTYPE; TYPE_SUBCLASS is what
+        // PyType_Check's +0xab byte-probe fires on; MANAGED_DICT is the
+        // heap-type dict face pybind's static_property ctor probes).
+        std::ptr::write_unaligned(
+            (raw as *mut u8).add(ht_off::TP_FLAGS) as *mut AtomicU64,
+            AtomicU64::new(
+                HT_TPFLAGS_DEFAULT
+                    | HT_TPFLAGS_HEAPTYPE
+                    | HT_TPFLAGS_TYPE_SUBCLASS
+                    | HT_TPFLAGS_MANAGED_DICT,
+            ),
+        );
+        // tp_base@0x100: the PyBaseObject_Type cell (tp_base walks).
+        if let Some(base_cell) = crate::exports_alias::cell_address("PyBaseObject_Type") {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(ht_off::TP_BASE) as *mut AtomicU64,
+                AtomicU64::new(base_cell as u64),
+            );
+        }
+        // THE WORKING SLOT FAMILY (the gh #82 fix): alloc/new seed the
+        // generalized allocator; init/free/dealloc the safe-noop (init's
+        // int(0)-success pun covered by NULL).
+        let alloc_fn = heaptype_tp_alloc as *const () as usize;
+        let new_fn = heaptype_tp_new as *const () as usize;
+        let noop_fn = heaptype_tp_noop as *const () as usize;
+        for off in [
+            ht_off::TP_ALLOC,
+            ht_off::TP_NEW,
+            ht_off::TP_INIT,
+            ht_off::TP_FREE,
+            ht_off::TP_DEALLOC,
+        ] {
+            let v = match off {
+                ht_off::TP_ALLOC => alloc_fn,
+                ht_off::TP_NEW => new_fn,
+                _ => noop_fn,
+            };
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(off) as *mut AtomicU64,
+                AtomicU64::new(v as u64),
+            );
+        }
+    }
+    crate::state::note_minted(raw as usize);
+    crate::state::note_heaptype_block(raw as usize);
+    spec_heaptype_map()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(spec_index, raw as usize);
+    raw as CeHandle
+}

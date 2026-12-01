@@ -321,6 +321,22 @@ pub unsafe fn populate(
     if name != "PyType_Type" {
         words[w(OFF_TP_BASE)] = AtomicU64::new(type_cell_ptr as u64);
     }
+    // T5 HEAPTYPE (gh #82): the static cells get a tp_bases/tp_mro face —
+    // pybind's all_type_info_populate walks `t->tp_bases` as a TUPLE on ANY
+    // type whose instances it allocates (including the metatype itself when
+    // a mis-typed allocation walks Py_TYPE(inst) = this cell). NULL faults
+    // at +0x8. The 1-tuple holds the PyType_Type cell (the metatype
+    // relation); the heap-type face uses the object tuple instead.
+    {
+        let metatype_tuple = if name == "PyType_Type" {
+            type_cell_ptr as usize
+        } else {
+            type_cell_ptr as usize
+        };
+        let tup = unsafe { tuple_of_one(metatype_tuple) };
+        words[w(0x150)] = AtomicU64::new(tup as u64);
+        words[w(0x158)] = AtomicU64::new(tup as u64);
+    }
     // T5 reprdef round-2: the PyType_Type metatype slot table must carry a
     // WORKING allocator at +0x130 (tp_new in the 3.14 layout; probed live
     // non-null on CPython 3.14.7). pybind's make_static_property_type —
@@ -337,8 +353,8 @@ pub unsafe fn populate(
         // tp_new signature (type, args, kwds) collapses to the alloc
         // (type, nitems) pun at the ABI level: both take the type first
         // and return a zeroed block; the extra ignored args are harmless).
-        words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as u64);
-        words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as u64);
+        words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
+        words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
     }
 }
 
@@ -346,6 +362,86 @@ pub unsafe fn populate(
 /// (its slot pokes reach +0x358; a PyHeapTypeObject tail included => 0x4A8
 /// covers every CPython 3.14 arm64 PyTypeObject + heap tail field).
 const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
+
+/// T5 HEAPTYPE (gh #82): seed the WORKING allocation/init/free slot family
+/// on a freshly allocated heaptype block. pybind's make_new_python_type
+/// allocates the enum/class type objects through `metaclass->tp_alloc` (our
+/// PyType_Type +0x130 face) and NEVER sets tp_alloc/tp_new itself — the
+/// caster's make_new_instance then calls `type->tp_alloc(type, 0)` through
+/// the +0x130 word; a zero slot is `blr` through NULL (the pc=0 SIGSEGV
+/// inside type_caster_generic::cast under the torch enum registration).
+/// CPython semantics (probed live 3.14.7): EVERY slot in the family is
+/// non-null after FromSpec/Ready (inherited from object). The same pointer
+/// seeds alloc (+0x130, (type, nitems)) and new (+0x138, (type, args,
+/// kwds)) — the signature pun holds at the ABI level; init/free/dealloc get
+/// the safe-noop (tp_init's int-0-success pun: NULL == 0 == success).
+pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
+    use std::sync::atomic::AtomicU64;
+    let alloc_fn = pytype_type_tp_new as *const () as u64;
+    let noop_fn = heaptype_slot_noop as *const () as u64;
+    for (off, v) in [
+        (0x128usize, noop_fn), // tp_init
+        (0x130, alloc_fn),     // tp_alloc — THE gh #82 slot
+        (0x138, alloc_fn),     // tp_new
+        (0x140, noop_fn),      // tp_free
+        (48, noop_fn),         // tp_dealloc
+    ] {
+        std::ptr::write_unaligned((raw.add(off)) as *mut AtomicU64, AtomicU64::new(v));
+    }
+    // tp_bases@0x150 (336) + tp_mro@0x158 (344): pybind's
+    // all_type_info_populate walks `t->tp_bases` as a TUPLE when the caster
+    // allocates the first instance (allocate_layout -> all_type_info). A
+    // NULL word faults at +0x8 (the ob_size read). Seed both with a leaked
+    // 1-element CPython-layout tuple of the PyBaseObject_Type cell — the
+    // CPython "(object,)" shape probed live 3.14.7 (FromSpec heaptype:
+    // tp_bases=(object,), tp_mro=(type, object) 2-tuple).
+    if cell_address_pub("PyBaseObject_Type") != 0 {
+        let base_cell = cell_address_pub("PyBaseObject_Type");
+        let tup = tuple_of_one(base_cell);
+        std::ptr::write_unaligned(raw.add(0x150) as *mut AtomicU64, AtomicU64::new(tup as u64));
+        std::ptr::write_unaligned(raw.add(0x158) as *mut AtomicU64, AtomicU64::new(tup as u64));
+    }
+}
+
+/// A leaked CPython-layout tuple block: ob_refcnt=immortal, ob_type=&tuple
+/// cell, ob_size=1, item0=value. `all_type_info_populate` reads it raw
+/// (reinterpret_borrow<tuple>(t->tp_bases) -> PyTuple walk in libtorch's
+/// own code), so the layout must be the real CPython ABI.
+unsafe fn tuple_of_one(value: usize) -> *mut u8 {
+    use std::sync::atomic::AtomicU64;
+    let layout = std::alloc::Layout::from_size_align(48, 8).unwrap();
+    let raw = std::alloc::alloc_zeroed(layout);
+    assert!(!raw.is_null(), "bases tuple mint: alloc failed");
+    let words = raw as *mut AtomicU64;
+    std::ptr::write_unaligned(words.add(0), AtomicU64::new(0x5000_0c00_0000_0000));
+    let cell = cell_address_pub("PyTuple_Type");
+    if cell != 0 {
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
+    }
+    std::ptr::write_unaligned(words.add(2), AtomicU64::new(1)); // ob_size
+    std::ptr::write_unaligned(words.add(3), AtomicU64::new(value as u64));
+    raw
+}
+
+/// Pub face (PyType_Ready's NULL-tp_bases backstop mints the same
+/// (object,) tuple the seed family uses).
+pub fn object_bases_tuple_pub() -> Option<*mut u8> {
+    let base = cell_address_pub("PyBaseObject_Type");
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the tuple block is a leaked allocation (static dialect).
+    Some(unsafe { tuple_of_one(base) })
+}
+
+/// The safe-noop slot face (init/free/dealloc; init's int-0-success pun).
+unsafe extern "C" fn heaptype_slot_noop(
+    _a: crate::ffi_types::PyObjPtr,
+    _b: crate::ffi_types::PyObjPtr,
+    _c: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    std::ptr::null_mut()
+}
 
 /// CPython 3.12+ immortal-shared refcnt encoding (probed live: static type
 /// ob_refcnt = 0x50000c0000000 — pybind's 32-bit immortality check sees the
@@ -374,9 +470,18 @@ unsafe extern "C" fn pytype_type_tp_new(
     let words = raw as *mut AtomicU64;
     // ob_refcnt@0: immortal-shared (pybind pokes are skipped).
     std::ptr::write_unaligned(words.add(0), AtomicU64::new(PY_IMMORTAL_SHARED_REFCNT));
-    // ob_type@8: the PyType_Type cell itself (metatype).
-    let type_cell = cell_address_pub("PyType_Type") as u64;
-    std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
+    // ob_type@8: THE CALLER'S TYPE (the CPython GenericAlloc contract: the
+    // allocated object's ob_type is the type passed in). The old face wired
+    // the PyType_Type cell unconditionally — when called as tp_alloc(type,0)
+    // by pybind's make_new_instance, every instance came out typed `type`,
+    // and the caster's Py_TYPE(inst) walk landed on the PyType_Type CELL
+    // (whose tp_bases is NULL on our static cells) => the 0x8 SIGSEGV.
+    let caller_type = if !_type_cell.is_null() {
+        _type_cell as usize
+    } else {
+        cell_address_pub("PyType_Type")
+    };
+    std::ptr::write_unaligned(words.add(1), AtomicU64::new(caller_type as u64));
     // tp_name@0x18: a leaked static string (pybind overwrites +0x18 with
     // its own "pybind11_static_property" tp_name right after the alloc).
     std::ptr::write_unaligned(words.add(3), AtomicU64::new(static_type_name() as u64));
@@ -388,6 +493,37 @@ unsafe extern "C" fn pytype_type_tp_new(
         words.add(0xa8 / 8),
         AtomicU64::new(PY_TPFLAGS_DEFAULT | (1u64 << 14)), // Py_TPFLAGS_HEAPTYPE
     );
+    // T5 HEAPTYPE (gh #82): the WORKING slot family — pybind's caster calls
+    // type->tp_alloc on blocks allocated here.
+    unsafe { seed_heaptype_slot_family(raw) };
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        let tn = std::ptr::read_unaligned(_type_cell as usize as *const usize);
+        let tname = if (0x1000..(1 << 62)).contains(&tn) {
+            // best-effort tp_name read at +0x18
+            let p = std::ptr::read_unaligned((_type_cell as usize + 0x18) as *const usize);
+            if (0x1000..(1 << 62)).contains(&p) {
+                let mut bytes = Vec::new();
+                let mut q = p as *const u8;
+                for _ in 0..64 {
+                    let b = unsafe { *q };
+                    if b == 0 {
+                        break;
+                    }
+                    bytes.push(b);
+                    q = unsafe { q.add(1) };
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                "?".to_string()
+            }
+        } else {
+            "?".to_string()
+        };
+        eprintln!(
+            "[t5ht] pytype_tp_new mint block={:#x} caller_type_name={tname}",
+            raw as usize
+        );
+    }
     // Register in the minted-handle registry: to_value must answer a
     // setattr-able class-ish Value, NOT synthesize a foreign repr.
     crate::state::note_minted(raw as usize);
@@ -415,6 +551,9 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // ob_type@8: the PyType_Type cell.
     let type_cell = cell_address_pub("PyType_Type") as u64;
     std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
+    // T5 HEAPTYPE (gh #82): the WORKING slot family (the caster's
+    // make_new_instance calls type->tp_alloc through +0x130).
+    unsafe { seed_heaptype_slot_family(raw) };
     crate::state::note_minted(raw as usize);
     raw
 }
