@@ -253,7 +253,9 @@ fn med1_surrogate_global_key_name_read_no_panic() {
     let mut src = String::from("globals()['\\ud800'] = 1\n");
     src.push_str("globals()['med1_present'] = 41\n");
     for i in 0..2000 {
-        src.push_str(&format!("try:\n    med1_{i}\nexcept NameError:\n    pass\n"));
+        src.push_str(&format!(
+            "try:\n    med1_{i}\nexcept NameError:\n    pass\n"
+        ));
     }
     // And the present global still resolves to its value.
     src.push_str("print(med1_present)\n");

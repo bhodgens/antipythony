@@ -612,10 +612,20 @@ pub fn kind_of_word(word: u64) -> Option<CeKind> {
 }
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
+    new_handle_sized(kind, payload, 0)
+}
+
+/// `new_handle` with a minimum allocation size (gh #87). The C-walk face of
+/// a Type token writes tp_name@0x18 and tp_flags@0xa8 into the trailing pad;
+/// the plain `size_of::<CeObject>() + TAIL_PAD` block is shorter than
+/// 0xa8+8 on a 64-bit build, so that write went out of bounds — the heap
+/// corruption behind the g10new/heaptype SIGBUS (gh #87/#96). Callers that
+/// touch CPython-layout offsets past the pad pass the required total here.
+pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> CeHandle {
     // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
     // at CPython offsets must see 0, not RefCell internals).
     const TAIL_PAD: usize = 64;
-    let total = std::mem::size_of::<CeObject>() + TAIL_PAD;
+    let total = (std::mem::size_of::<CeObject>() + TAIL_PAD).max(min_total);
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
@@ -746,9 +756,12 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // tuple, tp_name, heaptype flags) — every slot-offset
                     // walk within the type window stays in bounds.
                     let h = crate::exports_pyfunc::mint_type_token_block(idx);
-                    // T5-RELSGV: register so the to_value foreign-type sniff
-                    // does not borrow a CeObject as a C type block.
-                    note_type_token(h as usize);
+                    // (Subsumes issue #87/gh #96: the 0xc0-sized Type mint from the
+// fix-176 leaf - tp_name@0x18, tp_flags@0xa8 in bounds - is strictly
+// contained in this full-shaped block, which also carries the
+// +0x130 tp_alloc window that later crashed gh #100.)
+// T5-RELSGV: register so the to_value foreign-type sniff
+                    // does not borrow a CeObject as a C type block.                    note_type_token(h as usize);
                     h
                 }
                 // gh #100 round 3: a NO-SPEC class (e.g. a metaclass object

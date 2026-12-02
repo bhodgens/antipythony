@@ -2237,8 +2237,22 @@ fn run_frame(
                                 };
                                 fast = Some(if cont {
                                     let v = *cur;
-                                    *cur += *step;
-                                    Some(Value::Int(Int::Smi(v)))
+                                    // #176: same checked-advance as
+                                    // crate::iter::PyIterator::next — on
+                                    // overflow the true next value has passed
+                                    // every i64-representable stop, so end the
+                                    // iteration (CPython-exact; see the domain
+                                    // argument in iter.rs's Range arm).
+                                    match cur.checked_add(*step) {
+                                        Some(next) => {
+                                            *cur = next;
+                                            Some(Value::Int(Int::Smi(v)))
+                                        }
+                                        None => {
+                                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                                            Some(Value::Int(Int::Smi(v)))
+                                        }
+                                    }
                                 } else {
                                     None
                                 });
@@ -2337,8 +2351,20 @@ fn run_frame(
                                     };
                                     fast = Some(if cont {
                                         let v = *cur;
-                                        *cur += *step;
-                                        Some(Value::Int(Int::Smi(v)))
+                                        // #176: checked advance + terminate on
+                                        // overflow (table-lookup twin of the
+                                        // arm above; CPython-exact per the
+                                        // domain argument in iter.rs).
+                                        match cur.checked_add(*step) {
+                                            Some(next) => {
+                                                *cur = next;
+                                                Some(Value::Int(Int::Smi(v)))
+                                            }
+                                            None => {
+                                                *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                                                Some(Value::Int(Int::Smi(v)))
+                                            }
+                                        }
                                     } else {
                                         None
                                     });

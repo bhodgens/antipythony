@@ -46,6 +46,14 @@ pub enum IterState {
     /// G1: tuple variant (immutable; the Arc shares the backing Vec).
     SharedTuple(Gc<Tuple>, usize),
     /// range: integer cursor with start/stop/step.
+    ///
+    /// #176: `big` is the DORMANT bigint-cursor escape hatch (zero writers
+    /// today — `builtin_range` clamps bigint bounds to the i64 extremes, the
+    /// documented v0 divergence). The i64 cursor is CPython-exact WITHOUT it:
+    /// every reachable stop is an i64 (clamped), and the pull arm terminates
+    /// the iteration the moment `cur + step` would overflow i64 (see the
+    /// domain argument there). Wiring `big` would only matter if bigint
+    /// stop values became representable — residual, tracked in #176.
     Range {
         cur: i64,
         stop: i64,
@@ -310,8 +318,40 @@ impl PyIterator {
                 };
                 if cont {
                     let v = *cur;
-                    *cur += *step;
-                    Some(Value::Int(Int::Smi(v)))
+                    // #176: the advance was unchecked (`*cur += *step`) — in
+                    // release i64 wrapping made a past-stop cursor negative,
+                    // the next cont-check passed, and the loop cycled through
+                    // wrong values forever (`range(0, 2**63-1, 2**62)` yielded
+                    // 0, 2**62, -2**62, 0, ...). Terminate on overflow instead,
+                    // which is CPython-EXACT for this cursor design:
+                    //   * step > 0 (forward cont-check `cur < stop` passed):
+                    //     cur + step > i64::MAX, and every reachable stop is
+                    //     an i64 (builtin_range clamps bigint bounds), so the
+                    //     true next value > i64::MAX >= stop — CPython's
+                    //     bigint-indexed range would fail its own `v < stop`
+                    //     check on the very next element. Stop = correct.
+                    //   * step < 0 is symmetric: cur + step < i64::MIN <= stop
+                    //     (i64-domain stop), CPython also terminates.
+                    //   * step == 0 is impossible here (range() rejects it).
+                    // The overflow only fires on the FINAL advance (the value
+                    // already yielded as `v` passed the cont-check, and the
+                    // proof above shows no in-bounds value follows), so no
+                    // legitimate element is ever dropped.
+                    match cur.checked_add(*step) {
+                        Some(next) => {
+                            *cur = next;
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                        None => {
+                            // Final element delivered: park the cursor at the
+                            // extreme so every future pull fails the
+                            // cont-check (stop is an i64, so `i64::MAX < stop`
+                            // / `i64::MIN > stop` are both false) and the
+                            // iterator reports exhaustion from here on.
+                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                    }
                 } else {
                     None
                 }
