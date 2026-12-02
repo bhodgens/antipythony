@@ -288,6 +288,108 @@ pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<
 }
 
 // ---------------------------------------------------------------------------
+// T5 docstr (gh #185): the FOREIGN-fn PyCFunction face. A BuiltinFn marker
+// whose fn is NOT in the method registry (pybind's per-def PyCFunction_NewEx
+// adds — torch.abs, numpy ufuncs) previously round-tripped as a plain Opaque
+// CeObject whose ob_type is the PyBaseObject_Type cell. numpy/torch's
+// add_docstring (arr_add_docstring / THPModule_addDocStr) dispatches on the
+// RECEIVER's C type: Py_TYPE(obj)==&PyCFunction_Type must HIT for a C
+// function, and the doc is written into m_ml->ml_doc (CPython contract,
+// numpy compiled_base.c arr_add_docstring). The face: mint a layout-backed
+// PyCFunctionObject block with a runtime-owned def (ml_doc NULL until the
+// C write lands), identity-cached per (module, name) — CPython answers the
+// same PyCFunctionObject for the same object on every crossing.
+// ---------------------------------------------------------------------------
+
+/// The (module, name) -> block identity cache for foreign-fn pycfunc blocks.
+fn foreign_fn_blocks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), usize>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A safe never-called method body for foreign-fn defs. Calls to these
+/// markers route through the runtime's dotted-marker dispatch (the marker
+/// Value, not this block), so the slot only has to be ABI-present.
+unsafe extern "C" fn foreign_fn_noop(
+    _slf: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    crate::state::py_none() as crate::ffi_types::PyObjPtr
+}
+
+/// The identity-cached layout PyCFunctionObject block for a foreign-fn
+/// marker (module.name). The minted def carries NULL ml_doc — numpy/torch
+/// add_docstring's PyCFunction arm writes it (the CPython economy); the
+/// doc readback face (`pycfunc_doc_for`) reads it back through the
+/// block_registry def.
+pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
+    let key = (module.to_string(), name.to_string());
+    let mut cache = foreign_fn_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = cache.get(&key) {
+        return *b as CeHandle;
+    }
+    // meth_index usize::MAX: no method-registry row (the dispatch route is
+    // the marker, never this block's slot).
+    let block = mint_layout_pycfunc(
+        name,
+        1, /* METH_VARARGS */
+        foreign_fn_noop,
+        std::ptr::null_mut(),
+        usize::MAX,
+    );
+    // Re-point the payload module from the mint default ("__pycmethod__")
+    // to the REAL module so the doc readback can key on (module, name).
+    // SAFETY: block is a live minted pyfunc block; the CeObject rides at
+    // the pinned offset; the payload borrow is short.
+    unsafe {
+        let ce = (block as *mut u8).add(block_ce_object_offset()) as CeHandle;
+        if let Some(CePayload::CFunction { module: m, .. }) = (&*ce).payload.borrow_mut().as_mut() {
+            *m = module.to_string();
+        }
+    }
+    cache.insert(key, block as usize);
+    block as CeHandle
+}
+
+/// The doc readback face: the ml_doc behind the (module, name) foreign-fn
+/// block, as written by a C add_docstring. None when no block / doc unset.
+pub fn pycfunc_doc_for(module: &str, name: &str) -> Option<String> {
+    let block = *foreign_fn_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(module.to_string(), name.to_string()))?;
+    let reg = block_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let def_addr = reg.iter().find(|(_, b)| **b == block).map(|(d, _)| *d)?;
+    drop(reg);
+    // SAFETY: def_addr is a live leaked RawMethodDef minted by
+    // mint_layout_pycfunc (the block_registry key contract).
+    let doc = unsafe { std::ptr::read_unaligned((def_addr + 24) as *const usize) };
+    if doc < 0x1000 {
+        return None;
+    }
+    // SAFETY: ml_doc is a NUL-terminated C string per the PyMethodDef ABI
+    // (written by the foreign add_docstring; bounded scan).
+    let mut bytes = Vec::new();
+    unsafe {
+        let mut p = doc as *const u8;
+        for _ in 0..64 * 1024 {
+            let b = *p;
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+            p = p.add(1);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+// ---------------------------------------------------------------------------
 // The layout-backed PyASCIIObject face for TEXT str tokens (round 2:
 // pybind's string_caster::load — PyUnicode_Check derefs ob_type@0x8 as a
 // PyTypeObject* and reads tp_flags at +0xab; PyUnicode_AsUTF8AndSize

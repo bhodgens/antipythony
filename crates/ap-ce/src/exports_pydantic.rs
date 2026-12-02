@@ -137,6 +137,30 @@ apx_exc!(
     "RecursionError",
     py_exc_recursion_error
 );
+// T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen band.
+apx_exc!(
+    apx_PyExc_FloatingPointError,
+    "FloatingPointError",
+    py_exc_floating_point_error
+);
+apx_exc!(
+    apx_PyExc_ImportWarning,
+    "ImportWarning",
+    py_exc_import_warning
+);
+apx_exc!(apx_PyExc_IOError, "IOError", py_exc_io_error);
+apx_exc!(apx_PyExc_NameError, "NameError", py_exc_name_error);
+apx_exc!(apx_PyExc_OSError, "OSError", py_exc_os_error);
+apx_exc!(
+    apx_PyExc_RuntimeWarning,
+    "RuntimeWarning",
+    py_exc_runtime_warning
+);
+apx_exc!(
+    apx_PyExc_UnicodeEncodeError,
+    "UnicodeEncodeError",
+    py_exc_unicode_encode_error
+);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {

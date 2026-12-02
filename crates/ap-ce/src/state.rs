@@ -358,6 +358,15 @@ cached_exc!(py_exc_future_warning, "FutureWarning");
 cached_exc!(py_exc_module_not_found_error, "ModuleNotFoundError");
 cached_exc!(py_exc_stop_iteration, "StopIteration");
 cached_exc!(py_exc_syntax_error, "SyntaxError");
+// T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen band —
+// the PyExc_* data symbols the wheel binds (nm -u census 2026-12-01).
+cached_exc!(py_exc_floating_point_error, "FloatingPointError");
+cached_exc!(py_exc_import_warning, "ImportWarning");
+cached_exc!(py_exc_io_error, "IOError");
+cached_exc!(py_exc_name_error, "NameError");
+cached_exc!(py_exc_os_error, "OSError");
+cached_exc!(py_exc_runtime_warning, "RuntimeWarning");
+cached_exc!(py_exc_unicode_encode_error, "UnicodeEncodeError");
 
 // ---------------------------------------------------------------------------
 // T5 reprdef restore: the minted-handle + heaptype-block registries
@@ -780,6 +789,18 @@ pub fn from_value(v: &Value) -> CeHandle {
                         ) {
                             return block;
                         }
+                        // T5 docstr (gh #185): a BuiltinFn whose fn is NOT a
+                        // registry row (pybind's per-def PyCFunction_NewEx
+                        // adds — torch.abs, numpy ufuncs) round-trips as a
+                        // LAYOUT PyCFunctionObject block. CPython contract:
+                        // the object IS a PyCFunctionObject; numpy/torch
+                        // add_docstring dispatch on Py_TYPE and write
+                        // m_ml->ml_doc. An Opaque mint here made
+                        // THPModule_addDocStr fall to its final
+                        // PyErr_Format arm ("don't know how to add docstring
+                        // to type ...") — the torch-chain stop. Identity:
+                        // one block per (module, name).
+                        return crate::exports_pyfunc::mint_pycfunc_block_for(module, name);
                     }
                 }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
