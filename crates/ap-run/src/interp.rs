@@ -16042,20 +16042,39 @@ fn user_compare_value(
 /// turns the miss into an AttributeError.
 fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(io) = o {
-        if let Some(v) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(interned_str_ref(name)))
-        {
-            return Some(v.clone());
+        // Issue #172 (ABBA/self-reentrancy half): the attrs Mutex must
+        // NEVER be held across a container probe. The instance dict can
+        // carry instance keys (`d = c.__dict__; d[c] = 0`); resolving
+        // those inside `get` runs `values_eq` payload reads which lock
+        // THIS same attrs mutex (std Mutex is not reentrant -> hard hang;
+        // cross-thread the mirror order vs dict-thread replay is the
+        // audit's ABBA). Clone the dict HANDLES under the guard (Arc bump,
+        // no probe), release it, then probe — every dict method takes
+        // only its own state lock and never blocks while holding it.
+        let (direct, backing) = {
+            let attrs = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            // .clone() on the guard derefs to the Gc<PyDict> handle — an
+            // Arc bump, NOT a deep dict copy (PyDict's own Clone clones
+            // the state; Gc's does not). The __ap_dict__ read rides
+            // get_str: the decidable str fast path NEVER locks key
+            // payloads (str-subclass-payload keys fold to abstain -> the
+            // generic replay outside the guard below cannot match them
+            // by payload anyway for a runtime-parked exact str key).
+            (
+                Some(attrs.clone()),
+                match attrs.get_str("__ap_dict__") {
+                    Some(Value::Dict(d)) => Some(d.clone()),
+                    _ => None,
+                },
+            )
+        };
+        // attrs guard RELEASED here — probe outside the lock
+        if let Some(attrs) = direct {
+            if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
+                return Some(v.clone());
+            }
         }
-        if let Some(Value::Dict(d)) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new("__ap_dict__")))
-        {
+        if let Some(d) = backing {
             return d.get(&Value::Str(interned_str_ref(name)));
         }
     }
@@ -18284,7 +18303,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     );
                 }
                 let (origin, attrs_hit) = {
-                    let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Issue #172: clone the dict handle under the guard and
+                    // probe OUTSIDE it (the guard must never be held across
+                    // a generic dict probe — replayed values_eq re-locks
+                    // payload attrs).
+                    let at = {
+                        let g = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        g.clone()
+                    }; // attrs guard released here
                     (
                         at.get(&Value::Str(PyString::new("__origin__")))
                             .map(|v| v.clone()),
@@ -19502,7 +19528,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // 02.03b-fix: dynamic attr writes on interned types
                         // (ast.py: Tuple.dims = property(...)) store on the
                         // PyObject; reads must see them.
-                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(interned_str_ref(name))) {
+                        // Issue #172: release the attrs guard before the
+                        // generic probe (never lock attrs across a dict
+                        // probe — replayed values_eq re-locks payloads).
+                        let attrs = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.clone()
+                        }; // attrs guard released here
+                        if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
                             return Ok(Some(v));
                         }
                         if builtin_method_exists(name) {
