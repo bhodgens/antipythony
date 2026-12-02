@@ -169,6 +169,65 @@ pub(crate) fn kw<'a>(kwargs: &'a [(String, Value)], name: &str) -> Option<&'a Va
     kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
+/// gh #130 residual (round-2 fixwave, importer-2 lane): the `_codecs` BOM
+/// decode routes in this file scan the BOM-STRIPPED body with the
+/// body-only surr_codec primitives, so the raised UnicodeDecodeError
+/// carries `.object` = body while CPython carries the FULL original input
+/// with ABSOLUTE start/end (probed 2026-12-02 vs CPython 3.14.7:
+/// `_codecs.utf_32_ex_decode(b'\xff\xfe\x00\x00\x00\xd8\x00\x00', 'strict')`
+/// -> obj=b'\xff\xfe\x00\x00\x00\xd8\x00\x00' start=4 end=8
+/// encoding='utf-32-le' reason='code point in surrogate code point
+/// range(0xd800, 0xe000)'; `.object` and `.encoding` ride the structured
+/// UnicodeErrorValue — interp.rs materializes from it, never re-parses).
+/// The codec lane's `decode_utf16_full`/`decode_utf32_full` (full-object
+/// entry points) are not at this HEAD and surr_codec.rs is outside this
+/// lane's ownership, so the utf-32 routes rebuild the structured error
+/// here: object := the complete original bytes, start/end += the BOM
+/// length, encoding := the SELECTED-endianness label CPython reports
+/// (never "utf-32"/"utf-32-ex" — probed), message re-rendered from the
+/// shifted fields (CPython: singular "byte 0xNN in position N" for a
+/// 1-byte span, plural "bytes in position N-M" otherwise).
+///
+/// Idempotent for base==0 (object := raw == body, labels already
+/// selected). Non-UnicodeDecodeError flows and the pre-#125 unstructured
+/// raise shapes pass through untouched.
+pub(crate) fn bom_offset_unicode_error(f: Flow, orig: &[u8], base: usize, label: &str) -> Flow {
+    let mut ev = match f {
+        Flow::Raise(ev) => ev,
+        other => return other,
+    };
+    if !matches!(ev.class.as_str(), "UnicodeDecodeError") || ev.unicode_error.is_none() {
+        return Flow::Raise(ev);
+    }
+    let u = ev.unicode_error.as_mut().expect("checked above");
+    u.encoding = label.to_string();
+    u.start += base as i64;
+    u.end += base as i64;
+    u.object = Value::Bytes(Gc::new(orig.to_vec()));
+    let mut msg = format!("'{label}' codec can't decode ");
+    if u.end == u.start + 1 {
+        let byte = orig.get(u.start.max(0) as usize).copied().unwrap_or(0);
+        msg.push_str(&format!("byte 0x{byte:02x} in position {}", u.start));
+    } else {
+        msg.push_str(&format!("bytes in position {}-{}", u.start, u.end - 1));
+    }
+    msg.push_str(": ");
+    msg.push_str(&u.reason);
+    u.message = msg;
+    // Snapshot the shifted fields, then rebuild args — assigning ev.args
+    // while u (a mutable borrow through ev) is live would be E0506.
+    let (st, en, reason) = (u.start, u.end, u.reason.clone());
+    let object = u.object.clone();
+    ev.args = vec![
+        Value::Str(PyString::new(label.to_string())),
+        object,
+        Value::Int(Int::from_i64(st)),
+        Value::Int(Int::from_i64(en)),
+        Value::Str(PyString::new(reason)),
+    ];
+    Flow::Raise(ev)
+}
+
 pub(crate) fn collect(v: &Value) -> Result<Vec<Value>, Flow> {
     let it = crate::interp::iterable_of_public(v)?;
     // 02.08f (s020): CallFn iterators (iter(callable, sentinel)) need interp
@@ -1660,16 +1719,17 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, bom, le) = if raw.starts_with(&[0xFE, 0xFF]) {
-                (&raw[2..], 1i64, false)
+            let (body, bom, le, base, sel) = if raw.starts_with(&[0xFE, 0xFF]) {
+                (&raw[2..], 1i64, false, 2usize, "utf-16-be")
             } else if raw.starts_with(&[0xFF, 0xFE]) {
-                (&raw[2..], -1i64, true)
+                (&raw[2..], -1i64, true, 2usize, "utf-16-le")
             } else {
-                (raw.as_slice(), 0i64, true)
+                (raw.as_slice(), 0i64, true, 0usize, "utf-16-le")
             };
             match crate::surr_codec::decode_utf16(body, "utf-16-ex", &errors, le) {
                 Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
-                Err(f) => Some(Err(f)),
+                // #130 residual: full .object + absolute span + selected label.
+                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
             }
         }
         "utf_32_encode" => {
@@ -1763,16 +1823,18 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, bom, le) = if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-                (&raw[4..], 1i64, false)
+            let (body, bom, le, base, sel) = if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+                (&raw[4..], 1i64, false, 4usize, "utf-32-be")
             } else if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-                (&raw[4..], -1i64, true)
+                (&raw[4..], -1i64, true, 4usize, "utf-32-le")
             } else {
-                (raw.as_slice(), 0i64, true)
+                (raw.as_slice(), 0i64, true, 0usize, "utf-32-le")
             };
             match crate::surr_codec::decode_utf32(body, "utf-32-ex", &errors, le) {
                 Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
-                Err(f) => Some(Err(f)),
+                // #130 residual: full .object + absolute span + selected
+                // label (CPython never reports "utf-32-ex" — probed).
+                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
             }
         }
         "encode_utf16" | "encode_utf32" => {
@@ -1812,7 +1874,13 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             match crate::surr_codec::decode_utf16_off(body, sel, &errors, le, base) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
-                Err(f) => Some(Err(f)),
+                // #130 residual: decode_utf16_off ALREADY shifts positions
+                // by pos_base (absolute), but its .object is the stripped
+                // body (decode_err passes b). Fix the object + label here
+                // with base=0 — no double shift. (The codec lane fixes this
+                // inside decode_utf16_off at its HEAD; when that merge
+                // lands, this call becomes a harmless no-op re-write.)
+                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, 0, sel))),
             }
         }
         "decode_utf32" => {
@@ -1825,16 +1893,20 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, le) = if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-                (&raw[4..], true)
+            let (body, le, base, sel) = if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+                (&raw[4..], true, 4usize, "utf-32-le")
             } else if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-                (&raw[4..], false)
+                (&raw[4..], false, 4usize, "utf-32-be")
             } else {
-                (raw.as_slice(), true)
+                (raw.as_slice(), true, 0usize, "utf-32-le")
             };
             match crate::surr_codec::decode_utf32(body, "utf-32", &errors, le) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
-                Err(f) => Some(Err(f)),
+                // #130 residual: CPython reports the SELECTED endianness
+                // label, the FULL original object, and absolute positions
+                // (probed: utf_32_decode(b'\\xff\\xfe\\x00\\x00\\x00\\x00\\xd8\\x00')
+                // -> encoding='utf-32-le' obj=<full 8 bytes> start=4 end=8).
+                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
             }
         }
         "Incremental.decode" | "Incremental.encode" | "encode" | "decode"
@@ -20916,7 +20988,7 @@ pub fn call_builtin_values(
                         };
                         let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                         let it = crate::interp::iterable_of_public(&keys_v)?;
-                        for k in crate::iter::collect(&it) {
+                        for k in crate::iter::collect_result(&it)? {
                             let getitem =
                                 match crate::builtins::attr_get_pub(&interp, &other, "__getitem__")
                                 {
