@@ -514,6 +514,22 @@ pub fn flush_test() {
     flush_all_pending();
 }
 
+/// Issue #173 (companion): flush THIS thread's ledger into the process-global
+/// registry before the thread exits. A collect drains peer registrations
+/// through the bridge-drain seam via `gc_register`, which LEDGERS the rows
+/// on the COLLECTING thread (thread_local PENDING). Pre-flip that thread was
+/// always the interpreter main thread (rows survived until its next flush);
+/// post-02.09b a WORKER collect can leave drained rows sitting in the
+/// exiting worker's ledger, where the thread_local drop frees the objects
+/// with the registry never having seen them — the same permanent-silent-
+/// loss class as the bridge-less sweep. ap-run calls this from
+/// `uninstall_worker_thread` so a departing worker's rows reach the shared
+/// registry (where the finalizer/weakref deferral above keeps `__del__`
+/// bearing ones alive for the bridge owner's pass).
+pub fn flush_thread_ledger() {
+    flush_all_pending();
+}
+
 /// The batch-ladder counters: the OLD ALLOC_SINCE ladder fired the collect
 /// check per REGISTRATION; the ledger fires it per FLUSH with the same
 /// allocation-count cadence (PENDING_BATCH rows ≈ PENDING_BATCH allocs), so
@@ -718,6 +734,13 @@ pub fn reset_for_test() {
     }
     clear_roots();
     ALLOC_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    // Issue #173: the cascade counters went process-global in 02.09b (they
+    // used to die with each libtest thread); a ladder test must not inherit
+    // a sibling test's GEN0/GEN1 counter state (a stale g0 >= t1 escalates
+    // the first flush's pass from gen-0 to gen-1 unpredictably).
+    GEN0_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    GEN1_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_FULL_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
     SCAN_CONTENDED.store(false, std::sync::atomic::Ordering::Relaxed);
     // #88: the adaptive trigger's per-process state dies with the heap.
     ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1612,6 +1635,69 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
         }
     }
     garbage.sort_by_key(|(_, seq, _)| *seq);
+    // Issue #173: the finalizer/weakref bridge is thread_local and ONLY the
+    // ap-run interpreter thread installs it (gcsupport::install); a worker
+    // thread's collect would fire `__del__`/callbacks through the empty
+    // bridge (silent no-op) while STILL dropping the registry row and
+    // marking FINALIZED_ADDRS -> the finalizer is permanently lost (the
+    // object is never revisited). Post-02.09b any worker can win the pass.
+    // Fix (b) precise gate: on a thread with no bridge, rows that still
+    // OWN an unfired Python surface — a `__del__`/capsule destructor not
+    // yet finalized, or a target with a live callback-bearing weakref —
+    // are DEFERRED: they stay registered (row + seq kept below, excluded
+    // from GARBAGE_NOW so the weakref does not flip dead yet) and the
+    // bridge-owner thread's next pass fires them exactly like CPython's
+    // "finalizer always runs". Plain garbage (no __del__, no callback
+    // weakref) sweeps normally on any thread: workers still reclaim the
+    // bulk, and the subtract-refs invariant is thread-independent.
+    // Cost when the bridge IS installed (every real interpreter thread):
+    // gc.callbacks start/stop no-op on a bridge-less pass (timing is
+    // D1-divergent; the owner pass reports its own counts).
+    // The `any_bridge_installed()` precondition keeps the gate inert in
+    // pure ap-gc processes (probe/eval bins register WITHOUT a bridge —
+    // nothing would ever fire there, pre- or post-fix, and deferring
+    // would only leak rows): the gate protects the real interpreter,
+    // where the main thread has installed the bridge and owns firing.
+    let mut deferred: FxAddrSet = FxAddrSet::default();
+    if weakbridge::any_bridge_installed() && !weakbridge::bridge_installed() && !garbage.is_empty()
+    {
+        // O(garbage) probes through the weak side index (never a full
+        // weak-table scan — that would rebuild the F2 quadratic on the
+        // scoped young passes). A callback-bearing target swept here would
+        // flip dead via the registry_row_only arm without the fire seam
+        // running (it is thread_local to the bridge owner), breaking the
+        // same-pass flip+fire contract (GARBAGE_NOW) and exposing the
+        // dead-but-unfired entries to address-recycling confusion (C1
+        // latch class).
+        let cb_hits: FxAddrSet = {
+            let mut hits = FxAddrSet::default();
+            let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+            for (addr, _, _) in garbage.iter() {
+                if let Some(positions) = st.index.get(addr) {
+                    if positions
+                        .iter()
+                        .filter_map(|&i| st.entries.get(i))
+                        .any(|e| !e.dead && e.callback.is_some())
+                    {
+                        hits.insert(*addr);
+                    }
+                }
+            }
+            hits
+        };
+        // One finalized_addrs borrow for the whole retain (has_del takes no
+        // gc lock — only a type_ref read — so holding it across the retain
+        // cannot deadlock; no user code runs inside the borrow).
+        let fin = finalized_addrs().lock().unwrap_or_else(|p| p.into_inner());
+        garbage.retain(|(addr, _, v)| {
+            let defer = (has_del(v) && !fin.contains(addr)) || cb_hits.contains(addr);
+            if defer {
+                deferred.insert(*addr);
+            }
+            !defer
+        });
+        drop(fin);
+    }
     {
         let mut g = garbage_now().lock().unwrap_or_else(|p| p.into_inner());
         g.clear();
@@ -1681,7 +1767,7 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     run_callbacks_gen("stop", garbage.len(), generation);
 
     // 4. Weakrefs: flip dead targets, notify ap-run (callbacks fire there).
-    sweep_weakrefs_post_pass(&truly_resurrected);
+    sweep_weakrefs_post_pass(&truly_resurrected, &deferred);
 
     // 5. Stats.
     let reclaimed = garbage.len() as u64;
@@ -1693,9 +1779,15 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     // #88: the adaptive young trigger's input — did this young pass sweep
     // ANY registry rows? Full passes (gen>=2) are not sampled: their scope
     // is the whole heap and explicit gc.collect() readings are noise for
-    // the cadence signal.
+    // the cadence signal. Issue #173: a bridge-less pass that DEFERRED
+    // teardown rows is not the "all-external-held pure overhead" case the
+    // stretch signal targets — counting deferrals as work keeps the
+    // cadence tight while finalizer/callback inventory is pending.
     if generation < 2 {
-        LAST_SWEEP_NONZERO.store(!garbage.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        LAST_SWEEP_NONZERO.store(
+            !garbage.is_empty() || !deferred.is_empty(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     // 6. Drop the registry clones: this releases acyclic garbage via the Rc
@@ -1742,9 +1834,14 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
                         .unwrap_or_else(|p| p.into_inner())
                         .contains(addr)
                     || truly_resurrected.contains(addr)
+                    // Issue #173: a full pass on a bridge-less thread must
+                    // not drop the deferred rows' handles either — they are
+                    // the bridge owner's finalizer/callback inventory.
+                    || deferred.contains(addr)
             });
-            st.seq_of
-                .retain(|a, _| reachable.contains(a) || truly_resurrected.contains(a));
+            st.seq_of.retain(|a, _| {
+                reachable.contains(a) || truly_resurrected.contains(a) || deferred.contains(a)
+            });
             // C-21 once-only is per-OBJECT, not per-address: swept addresses
             // return to the allocator and get reused by new objects (Arc allocs
             // recycle slots). Leaving a dead addr in FINALIZED_ADDRS poisons the
@@ -1885,12 +1982,19 @@ fn registry_row_only(reg: &RegState, addr: usize) -> bool {
 /// C5 (memperf audit 2026-11-06): GARBAGE_NOW is a HashSet — the old
 /// path cloned the whole Vec per pass and did a LINEAR `contains` per
 /// weakref entry: O(WEAKREFS × deaths). Borrowed, not cloned.
-fn sweep_weakrefs_post_pass(truly_resurrected: &FxAddrSet) {
+fn sweep_weakrefs_post_pass(truly_resurrected: &FxAddrSet, deferred: &FxAddrSet) {
     let died = garbage_now().lock().unwrap_or_else(|p| p.into_inner());
     let reg = reg_state().lock().unwrap_or_else(|p| p.into_inner());
     let mut w = weak_state().lock().unwrap_or_else(|p| p.into_inner());
     for e in w.entries.iter_mut() {
         if !e.dead
+            // Issue #173: a row DEFERRED on a bridge-less pass is still
+            // registered ONLY as the dying clone (row-only count == 1), so
+            // the refcount arm below would flip its refs dead without the
+            // callback ever firing (the fire seam is thread_local to the
+            // bridge owner). Stay live until the owner's pass flips +
+            // fires in the same pass (GARBAGE_NOW contract).
+            && !deferred.contains(&e.target)
             && (died.contains(&e.target)
                 || !reg.registry.contains_key(&e.target)
                 // C1: released by refcount — the registry row is the only
