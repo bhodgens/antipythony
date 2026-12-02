@@ -16,18 +16,14 @@
 
 mod common;
 
-fn ap_run_eval() -> &'static str {
-    ap_run_eval_dyn().leak()
-}
-
-fn ap_run_eval_dyn() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-probe"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/debug/ap-run-probe"),
-    }
-    .to_string_lossy()
-    .into_owned()
+/// `ap-run-probe`, resolved by the ONE shared helper resolver (gh #71).
+///
+/// The old per-suite copy joined a RELATIVE `CARGO_TARGET_DIR` against the
+/// CHILD's working directory, so this suite reported 24/24 failures in 0.12 s
+/// with `spawn fenced cmd: No such file or directory` — a setup break that
+/// read as a product regression.
+fn ap_run_eval() -> std::path::PathBuf {
+    common::probe_bin_path()
 }
 
 fn check(name: &str, src: &str) {

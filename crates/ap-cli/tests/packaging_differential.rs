@@ -18,28 +18,21 @@ mod common;
 
 use std::process::Command;
 
-fn antipythony() -> String {
+fn antipythony() -> std::path::PathBuf {
     bin_path("antipythony")
 }
 
-fn ap_run_eval() -> String {
+fn ap_run_eval() -> std::path::PathBuf {
     bin_path("ap-run-eval")
 }
 
-/// Resolve a workspace bin honoring CARGO_TARGET_DIR (shared-target builds);
-/// wave-1 P1 class (hardcoded target/debug silently diffs a stale/missing bin).
-fn bin_path(name: &str) -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug").join(name),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            // The workspace .cargo/config.toml redirects every build into
-            // target-0304c (NOT the cargo-default target/). The old
-            // hardcoded target/debug fallback made every spawn ENOENT on
-            // CI (build --workspace writes target-0304c/debug/*).
-            .join("../../target-0304c/debug")
-            .join(name),
-    };
-    p.to_string_lossy().into_owned()
+/// Resolve a workspace bin through the ONE shared helper resolver (gh #71):
+/// `CARGO_BIN_EXE_*` first, `CARGO_TARGET_DIR` made ABSOLUTE (a relative one
+/// used to dissolve into the child's cwd), existence + freshness asserted, and
+/// a SETUP panic naming the exact build command — wave-1 P1 class (a
+/// hardcoded/stale target path silently diffs a stale or missing bin).
+fn bin_path(name: &str) -> std::path::PathBuf {
+    common::helper_bin::resolve_named(name)
 }
 
 fn reference_or_skip() -> Option<&'static str> {

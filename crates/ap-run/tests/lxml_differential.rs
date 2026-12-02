@@ -9,13 +9,11 @@ use std::process::Command;
 
 mod common;
 
-fn ap_bin() -> String {
-    std::env::var("CARGO_BIN_EXE_antipythony").unwrap_or_else(|_| {
-        format!(
-            "{}/../../target-0304c/debug/antipythony",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    })
+/// `antipythony` (debug), resolved by the ONE shared helper resolver (gh #71):
+/// `CARGO_BIN_EXE_antipythony` first, else the absolute target-dir ladder,
+/// with existence + freshness and a SETUP panic naming the build command.
+fn ap_bin() -> std::path::PathBuf {
+    common::antipythony_bin()
 }
 const REF_VENV_PY: &str = "/tmp/lxml-ref-venv/bin/python";
 

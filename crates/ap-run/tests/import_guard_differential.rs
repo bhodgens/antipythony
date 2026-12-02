@@ -44,15 +44,10 @@
 
 mod common;
 
-fn ap_run_eval() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
-        Err(_) => {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target-0304c/debug/ap-run-eval") /* .cargo/config.toml redirect; cargo does not export it; CI ENOENT fix 2026-11-25 */
-        }
-    }
-    .to_string_lossy()
-    .into_owned()
+/// `ap-run-eval` (debug), resolved by the ONE shared helper resolver (gh #71):
+/// absolute target dir, existence + freshness, SETUP panic naming the build.
+fn ap_run_eval() -> std::path::PathBuf {
+    common::ap_run_eval_bin()
 }
 
 fn write_case(tag: &str, src: &str) -> std::path::PathBuf {

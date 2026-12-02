@@ -81,26 +81,12 @@ fn run_timeout_secs() -> u64 {
         .unwrap_or(300)
 }
 
-/// Resolve the `ap-run-eval` bin: `CARGO_BIN_EXE_ap-run-eval` when cargo
-/// provides it (only ap-cli's own tests get it), else the target dir's
-/// debug path (same discipline as common/mod.rs's ap_run_probe_bin — the
-/// eval bin lives in ap-cli, this suite lives in ap-run).
+/// Resolve the `ap-run-eval` bin through the ONE shared helper resolver
+/// (gh #71): `CARGO_BIN_EXE_ap-run-eval` when cargo provides it (only ap-cli's
+/// own tests get it), else `<absolute target root>/debug/ap-run-eval`, with an
+/// existence + freshness check and a SETUP panic naming the build command.
 fn ap_run_eval_bin() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("CARGO_BIN_EXE_ap-run-eval") {
-        return p.into();
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crate parent")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
-        // .cargo/config.toml redirects builds to target-0304c (cargo does
-        // not export the redirect; CI ENOENT fix 2026-11-25).
-        Err(_) => root.join("target-0304c/debug/ap-run-eval"),
-    }
+    common::ap_run_eval_bin()
 }
 
 /// Run one probe with extra env, as a fenced subprocess. Returns

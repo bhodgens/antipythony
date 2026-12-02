@@ -92,6 +92,30 @@ suites at once; on a memory-pressured box use `-j 2` (this rule predates
 the mitigation - the GC differential was SIGKILLed under default
 parallelism once before).
 
+### Test helper binaries: one resolver (issue #71)
+
+Every suite that spawns a helper (`ap-run-probe`, `ap-run-eval`,
+`antipythony`, `ap-host`) resolves it through ONE implementation:
+`crates/ap-run/tests/common/helper_bin.rs`, included by path from
+`crates/ap-cli/tests/common/mod.rs` (the same sharing pattern as
+`diagnostic_env.rs`). It
+
+1. prefers `CARGO_BIN_EXE_<name>` (cargo-fresh by construction),
+2. makes `CARGO_TARGET_DIR` ABSOLUTE against the TEST process's cwd — a
+   relative value used to dissolve into the child's `current_dir()`
+   (`bughunt_surrogate_repr` reported 24/24 failures in 0.12 s that way),
+3. asserts the file EXISTS and is FRESH (not older than the newest build
+   input, and not older than the test binary by more than 600 s —
+   `AP_HELPER_MTIME_SLACK_SECS` overrides the slack), and
+4. panics with a `SETUP error` naming the exact `cargo build` command and
+   saying no helper ran, so a stale or missing helper can never read as a
+   product regression (`gh41` reported 10/12 failures from a stale
+   `ap-run-eval`) and never runs the probe against the wrong build.
+
+A stale candidate is skipped, never silently used; if nothing usable is
+found the suite fails as SETUP. Pins (no probe spawned, temporary dirs
+only): `cargo test -p ap-run --test helper_resolver_pin`.
+
 ### The ast-getattr fence probe profile (issue #50)
 
 `crates/ap-cli/tests/ast_getattr_fence.rs` spawns `ap-run-probe` and prefers
@@ -103,8 +127,9 @@ frames are ~10x slower), and prints the exact fast-path command. An explicit
 exists (e.g. `cargo test -p ap-cli --test ast_getattr_fence` on a clean
 target dir), the suite refuses to run with a SETUP error naming
 `cargo build --release -p ap-run --bin ap-run-probe` — a missing helper is
-never reported as a probe hang. Resolution lives in
-`crates/ap-cli/tests/common/probe_bin.rs`.
+never reported as a probe hang. The profile/deadline policy lives in
+`crates/ap-cli/tests/common/probe_bin.rs`; path resolution is the shared
+resolver described above.
 
 ### Why CI gates, not git hooks
 

@@ -29,7 +29,33 @@
 // ap-run/tests/common; share it here by path so both crates use one helper.
 #[path = "../../../ap-run/tests/common/diagnostic_env.rs"]
 pub mod diagnostic_env;
+// ONE shared helper-binary resolver (gh #71), same deal: ap-run owns the file,
+// ap-cli includes it by path. No crate keeps a private ladder any more.
 mod gate_watchdog;
+#[path = "../../../ap-run/tests/common/helper_bin.rs"]
+pub mod helper_bin;
+
+/// `antipythony` (debug) — see `helper_bin`.
+pub fn antipythony_bin() -> std::path::PathBuf {
+    helper_bin::antipythony()
+}
+
+/// `antipythony` (release).
+pub fn antipythony_release_bin() -> std::path::PathBuf {
+    helper_bin::antipythony_release()
+}
+
+/// `ap-run-eval` (debug).
+pub fn ap_run_eval_bin() -> std::path::PathBuf {
+    helper_bin::eval()
+}
+
+/// `ap-run-probe` (cargo-fresh debug, else release-with-strict-deadline, else
+/// debug). Fence suites that need the profile/deadline policy use
+/// `common/probe_bin.rs`, which wraps this.
+pub fn probe_bin_path() -> std::path::PathBuf {
+    helper_bin::probe()
+}
 
 use std::os::fd::AsFd as _;
 use std::os::fd::AsRawFd as _;

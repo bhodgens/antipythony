@@ -8,18 +8,11 @@
 
 mod common;
 
-fn ap_run_eval() -> &'static str {
-    ap_run_eval_dyn().leak()
-}
-
-fn ap_run_eval_dyn() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-probe"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/debug/ap-run-probe"),
-    }
-    .to_string_lossy()
-    .into_owned()
+/// `ap-run-probe`, resolved by the ONE shared helper resolver (gh #71):
+/// absolute target dir, existence + freshness check, SETUP panic instead of
+/// a helper path that depends on the caller's working directory.
+fn ap_run_eval() -> std::path::PathBuf {
+    common::probe_bin_path()
 }
 
 fn check(name: &str, src: &str) {

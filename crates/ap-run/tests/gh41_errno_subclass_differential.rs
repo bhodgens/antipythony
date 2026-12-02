@@ -22,15 +22,15 @@ use std::process::Command;
 
 mod common;
 
-fn ap_run_eval() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
-        Err(_) => {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/ap-run-eval")
-        }
-    }
-    .to_string_lossy()
-    .into_owned()
+/// `ap-run-eval` (debug), resolved by the ONE shared helper resolver (gh #71).
+///
+/// The old per-suite copy rebuilt the ladder by hand and silently spawned a
+/// STALE helper: on a freshly merged tree this suite reported 10 of 12
+/// failures because the gate had rebuilt only `antipythony`. The resolver now
+/// asserts existence AND freshness and fails as SETUP, naming
+/// `cargo build -p ap-cli --bin ap-run-eval`, instead of blaming the product.
+fn ap_run_eval() -> std::path::PathBuf {
+    common::ap_run_eval_bin()
 }
 
 static CASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
