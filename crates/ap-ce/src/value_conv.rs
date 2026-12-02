@@ -69,6 +69,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // opaque instance token (CPython semantics: an opaque object of its
     // class; identity rides the address).
     if crate::state::is_heaptype_instance(h) {
+        // SAFETY: h passed state::is_heaptype_instance — a block our layout allocator
+        // minted (registered address set), so +0x8 is a mapped ob_type word; read
+        // only for the pointer-compare arms below.
         let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
         // T5-modattr (gh #94 round 3 REVIEW): the hung leaf's draft converted
         // pybind11_type-typed instances (pybind CLASS objects) into a fresh
@@ -270,6 +273,10 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             Value::Obj(m)
         });
     }
+    // SAFETY: the faces above (heaptype blocks/instances, str/module/pyfunc
+    // blocks) returned early — reaching here means h is a live minted CeObject
+    // (non-null: to_value checked); the payload borrow is short (serialization
+    // protocol, the markers.rs claim).
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();
