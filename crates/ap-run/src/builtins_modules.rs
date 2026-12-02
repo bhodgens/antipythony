@@ -23347,6 +23347,18 @@ pub fn call_builtin_values(
                 ))
             }
             ("pybytes", "decode") => {
+                // gh #86: `b.decode(codec, errors='replace')` — the caller
+                // hands the handler as a KEYWORD; bind it into the second
+                // positional slot (with CPython's exact TypeErrors) before
+                // forwarding, so the decoder arms see the handler instead
+                // of silently running strict.
+                let bound = crate::methods::bind_codec_kwargs("decode", &args[1..], kwargs)?;
+                let args = {
+                    let mut v = vec![recv.clone()];
+                    v.extend(bound);
+                    v
+                };
+                let a = |i: usize| args.get(i).cloned();
                 let codec = match a(1) {
                     Some(Value::Str(x)) => x.as_str().to_string(),
                     Some(Value::None) | None => "utf-8".to_string(),

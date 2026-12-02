@@ -9576,7 +9576,14 @@ fn call_value_inner_impl(
                             .unwrap_or_else(|p| p.into_inner())
                             .clone()
                         {
-                            if let Some(r) = methods::call_method(interp, &recv, &o.name, args) {
+                            // gh #86: bytes.decode/str.encode bind their
+                            // `errors` handler as a KEYWORD; the plain
+                            // call_method below only reads positional slots,
+                            // so call_method_kw merges kwargs first (with
+                            // CPython's exact binding TypeErrors).
+                            if let Some(r) = methods::call_method_kw(
+                                interp, &recv, &o.name, args, kwargs,
+                            ) {
                                 return r;
                             }
                             // T1-d: dotted markers (bytes.fromhex) dispatch

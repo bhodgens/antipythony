@@ -1186,11 +1186,17 @@ fn plain_decode(
                     err = Some((i, end, reason));
                     break;
                 }
+                // gh #86: CPython's error handler resumes at the reported
+                // span END — one U+FFFD (or nothing, for 'ignore') per
+                // span, whatever its width. The old `i += 1` re-fed the
+                // tail bytes of an INCOMPLETE multi-byte span as fresh
+                // leads (b"\x81\x30".decode("gb18030","replace") gave
+                // '\ufffd0' instead of CPython's '\ufffd').
                 DecHandler::Replace => {
                     wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                    i += 1;
+                    i = end;
                 }
-                DecHandler::Ignore => i += 1,
+                DecHandler::Ignore => i = end,
                 DecHandler::Other => {
                     err = Some((i, end, reason));
                     break;

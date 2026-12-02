@@ -1057,3 +1057,73 @@ dec('utf8-trunc-control', b'\xe2\x82', 'utf-8',
 "#,
     );
 }
+
+/// gh #86 second half: errors='replace'/'ignore' handler WIDTHS for hz and
+/// utf-7 (plus the neighbouring iso2022 / plain_decode replace rows).
+/// Ground truth from /opt/homebrew/bin/python3.14 (3.14.7): every reported
+/// error span of width W yields W consumed bytes and (replace) exactly ONE
+/// U+FFFD per span, per CPython's error-handler call shape.
+#[test]
+fn i86b_replace_handlers() {
+    common::interpreter_gate();
+    check(
+        "i86b-replace-handlers",
+        r#"
+# --- hz replace/ignore widths ---
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='replace')))
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='ignore')))
+print(ascii(b'a~'.decode('hz', errors='replace')), ascii(b'a~'.decode('hz', errors='ignore')))
+print(ascii(b'a~ab'.decode('hz', errors='replace')), ascii(b'a~ab'.decode('hz', errors='ignore')))
+print(ascii(b'~{"!~}'.decode('hz', errors='replace')), ascii(b'~{"!~}'.decode('hz', errors='ignore')))
+print(ascii(b'~{\x80!}'.decode('hz', errors='replace')))
+print(ascii(b'a~{abc~}d'.decode('hz', errors='replace')))
+# --- utf-7 replace/ignore widths ---
+print(ascii(b'\x80'.decode('utf-7', errors='replace')), ascii(b'\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'a\x80b'.decode('utf-7', errors='replace')), ascii(b'a\x80b'.decode('utf-7', errors='ignore')))
+print(ascii(b'\x80\x81\xfe'.decode('utf-7', errors='replace')), ascii(b'\x80\x81\xfe'.decode('utf-7', errors='ignore')))
+print(ascii(b'+2AA\x80'.decode('utf-7', errors='replace')), ascii(b'+2AA\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2AB-\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2A'.decode('utf-7', errors='replace')), ascii(b'hi+2A'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2A'.decode('utf-7', errors='backslashreplace')))
+# --- neighbouring replace rows (verify, do not regress) ---
+print(ascii(b'a\x1b$B!\xff'.decode('iso2022_jp', errors='replace')), ascii(b'a\x1b$B!\xff'.decode('iso2022_jp', errors='ignore')))
+print(ascii(b'\x1b$B\x21\xff'.decode('iso2022_jp', errors='replace')))
+print(ascii(b'a\x8130'.decode('gb18030', errors='replace')), ascii(b'a\x8130'.decode('gb18030', errors='ignore')))
+print(ascii(b'a\x81'.decode('gbk', errors='replace')))
+print(ascii(b'a\x81!b'.decode('gbk', errors='replace')), ascii(b'a\x81!b'.decode('gbk', errors='ignore')))
+print(ascii(b'\x1b(X'.decode('iso2022_jp', errors='replace')), ascii(b'\x1b$B\xa1\xa1'.decode('iso2022_jp', errors='replace')))
+# --- gh #86: `errors=` is a KEYWORD on bytes.decode / str.encode. The v0
+# BoundMethod dispatch dropped kwargs entirely (the decoder arms above are
+# handler-aware, but they never saw a non-strict handler), so every
+# errors='replace'/'ignore' call below raised strict at base. ---
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='replace')))
+print(ascii(b'\x80'.decode('utf-7', errors='replace')))
+print(ascii(b'\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'a\x80b'.decode('utf-7', errors='replace')))
+print(ascii(b'\x80'.decode('utf-8', errors='ignore')))
+print(ascii(b'\x80'.decode(errors='replace')))
+try:
+    b''.decode('utf-8', 'strict', errors='x')
+except TypeError as e:
+    print('U7-ARITY', e)
+try:
+    b''.decode('utf-8', encoding='x')
+except TypeError as e:
+    print('U7-DUPKIND', e)
+try:
+    b''.decode(foo=1)
+except TypeError as e:
+    print('U7-BADKW', e)
+print(ascii('\u4e2d'.encode('hz', errors='ignore')))
+print(ascii('a\u4e2db'.encode('ascii', errors='replace')))
+# --- second real divergence: the shared plain_decode engine's Replace arm
+# consumed ONE byte while CPython's handler resumes at the reported span END
+# (gb18030 reports an INCOMPLETE span over the whole truncated sequence).
+print(ascii(b'\x81\x30'.decode('gb18030', 'replace')))
+print(ascii(b'\x81\x30\x81'.decode('gb18030', 'replace')))
+print(ascii(b'\x81\x30'.decode('gb18030', 'ignore')))
+print(ascii(b'a\x8130'.decode('gb18030', 'replace')))
+print(ascii(b'a\x8130'.decode('gb18030', 'ignore')))
+"#,
+    );
+}

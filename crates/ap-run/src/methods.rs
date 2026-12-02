@@ -1750,6 +1750,140 @@ pub fn builtin_method_routed(name: &str) -> bool {
     )
 }
 
+/// gh #86: Levenshtein distance capped at `max` (early-out on rows all >max).
+fn lev_lte(a: &str, b: &str, max: usize) -> bool {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.len().abs_diff(bv.len()) > max {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    for (i, &ca) in av.iter().enumerate() {
+        let mut cur = vec![i + 1; bv.len() + 1];
+        for (j, &cb) in bv.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        if cur.iter().min().map_or(true, |m| *m > max) {
+            return false;
+        }
+        prev = cur;
+    }
+    prev[bv.len()] <= max
+}
+
+/// gh #86: bind `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` keyword args into positional slots, reproducing CPython's exact
+/// TypeErrors (arity, name/position duplication, duplicate keyword, and the
+/// unexpected-keyword text with the 3.12+ did-you-mean suggestion).
+pub fn bind_codec_kwargs(
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Vec<Value>, Flow> {
+    let total = args.len() + kwargs.len();
+    if total > 2 {
+        let kind = if args.is_empty() {
+            "keyword arguments"
+        } else {
+            "arguments"
+        };
+        return Err(raise(
+            "TypeError",
+            format!("{name}() takes at most 2 {kind} ({total} given)"),
+        ));
+    }
+    let slots = ["encoding", "errors"];
+    let mut bound: [Option<Value>; 2] = [None, None];
+    for (idx, v) in args.iter().enumerate().take(2) {
+        bound[idx] = Some(v.clone());
+    }
+    for (k, v) in kwargs {
+        let slot = match k.as_str() {
+            "encoding" => 0usize,
+            "errors" => 1usize,
+            other => {
+                let sugg = slots
+                    .iter()
+                    .find(|s| lev_lte(other, s, 2))
+                    .map(|s| format!(". Did you mean '{s}'?"))
+                    .unwrap_or_default();
+                return Err(raise(
+                    "TypeError",
+                    format!("{name}() got an unexpected keyword argument '{other}'{sugg}"),
+                ));
+            }
+        };
+        if bound[slot].is_some() {
+            // occupied by a POSITIONAL arg = name+position collision; by an
+            // earlier kw = duplicate keyword (CPython's two distinct texts).
+            let is_pos = slot < args.len();
+            return Err(raise(
+                "TypeError",
+                if is_pos {
+                    format!(
+                        "argument for {name}() given by name ('{k}') and position ({})",
+                        slot + 1
+                    )
+                } else {
+                    format!("got multiple values for keyword argument '{k}'")
+                },
+            ));
+        }
+        bound[slot] = Some(v.clone());
+    }
+    // Emit up to the LAST bound slot; an unset encoding with errors set
+    // (decode(errors='replace')) is carried as Value::None, which every
+    // downstream arm reads as "absent/default".
+    let mut merged: Vec<Value> = Vec::with_capacity(2);
+    match (bound[0].take(), bound[1].take()) {
+        (Some(v), None) => merged.push(v),
+        (Some(v0), Some(v1)) => {
+            merged.push(v0);
+            merged.push(v1);
+        }
+        (None, Some(v1)) => {
+            merged.push(Value::None);
+            merged.push(v1);
+        }
+        (None, None) => {}
+    }
+    Ok(merged)
+}
+
+/// gh #86: CPython's `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` binding for keyword args. The v0 arms below read the handler
+/// positionally ONLY, so `errors='replace'` as a KEYWORD silently ran strict
+/// (the decoder arms in mbc.rs are handler-aware but never saw the handler).
+/// This merges kwargs into the positional slots AFTER reproducing CPython's
+/// exact TypeErrors (arity, name/position duplication, unexpected-keyword
+/// with the 3.12+ did-you-mean suggestion, Levenshtein <= 2 vs the two
+/// allowed names). Returns None when the receiver/name is out of scope so
+/// the caller takes the plain positional route unchanged.
+pub fn call_method_kw(
+    interp: &Interpreter,
+    obj: &Value,
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Option<MResult> {
+    if kwargs.is_empty() || !matches!(name, "decode" | "encode") {
+        return call_method(interp, obj, name, args);
+    }
+    let scoped = matches!(
+        (obj, name),
+        (Value::Bytes(_), "decode") | (Value::Str(_), "encode")
+    );
+    if !scoped {
+        return call_method(interp, obj, name, args);
+    }
+    let merged = match bind_codec_kwargs(name, args, kwargs) {
+        Ok(m) => m,
+        Err(f) => return Some(Err(f)),
+    };
+    call_method(interp, obj, name, &merged)
+}
+
 pub fn call_method(
     interp: &Interpreter,
     obj: &Value,
