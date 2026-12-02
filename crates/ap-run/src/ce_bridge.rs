@@ -94,11 +94,11 @@ fn tuple_arg_values(args: PyObjPtr) -> Vec<Value> {
     // SAFETY: args is non-null and passed the minted-handle gate above — a
     // Box::into_raw'd CeObject that is never freed, so the deref is valid;
     // the payload RefCell borrow is short and non-re-entrant here.
+    // gh #100: a tuple BLOCK (PyTuple_New face) has no CeObject payload at
+    // +0x10 — route through the unified face (a direct borrow here locked
+    // the block's ob_size word as an RwLock state = the descfunc hang).
     let arg_handles: Vec<CeHandle> =
-        match unsafe { (&*(args as CeHandle)).payload.borrow().as_ref() } {
-            Some(CePayload::Tuple(items)) => items.clone(),
-            _ => Vec::new(),
-        };
+        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default();
     arg_handles
         .iter()
         .filter_map(|h| ap_ce::value_conv::to_value(*h))
@@ -189,13 +189,12 @@ unsafe extern "C" fn runtime_pycall(
         ap_ce::state::err_set("SystemError", "PyObject_Call: bad callable handle");
         return std::ptr::null_mut();
     };
-    // G5: clone the arg-handle vec under a SHORT payload read guard, then
-    // convert outside it (the conversions must not run under this handle's
-    // payload lock).
-    let arg_handles: Vec<CeHandle> = match (&*(args as CeHandle)).payload.borrow().as_ref() {
-        Some(CePayload::Tuple(items)) => items.clone(),
-        _ => Vec::new(),
-    };
+    // G5: clone the arg-handle vec, then convert outside any payload lock.
+    // gh #100: block-face-aware — a tuple BLOCK (PyTuple_New face) has no
+    // CeObject payload at +0x10; a direct borrow here locked the block's
+    // ob_size word as an RwLock state (the descfunc mint_call hang).
+    let arg_handles: Vec<CeHandle> =
+        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default();
     let arg_vals: Vec<Value> = arg_handles
         .iter()
         .filter_map(|h| ap_ce::value_conv::to_value(*h))

@@ -112,6 +112,26 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     match crate::classes::attr_get_opt(&interp, obj, name) {
         Ok(Some(v)) => ap_ce::exports_objproto::OpRes::val(v),
         Ok(None) => {
+            // gh #100 round 2 (the post-corruption Python-level stop): a
+            // pybind enum/metaclass INSTANCE token (`<apx.instance of NAME at
+            // 0xADDR>` — to_value's heaptype-instance face) must answer
+            // __qualname__/__name__ with the TYPE name — CPython's instance
+            // attr walk falls back to type(x).__qualname__, and torch's
+            // typing.py walks __qualname__ on these receivers uncaught.
+            if matches!(name, "__qualname__" | "__name__") {
+                if let Value::Obj(to) = obj {
+                    if let Some(tname) = to.name.strip_prefix("<apx.instance of ") {
+                        if let Some(tname) = tname
+                            .strip_suffix('>')
+                            .and_then(|s| s.rsplit_once(" at 0x").map(|(t, _)| t.to_string()))
+                        {
+                            return ap_ce::exports_objproto::OpRes::val(Value::Str(
+                                ap_obj::value::PyString::new(tname),
+                            ));
+                        }
+                    }
+                }
+            }
             // T5 opaque-__name__ diagnosis: name the C-face receiver.
             if std::env::var_os("APX_CE_TRACE").is_some() {
                 if let Value::Obj(to) = obj {
