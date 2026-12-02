@@ -105,6 +105,14 @@ fn complex_parts(o: PyObjPtr) -> Option<(f64, f64)> {
 /// bytes object lives, never `free()`d. (The pydantic band's
 /// `apx_BytesData` is the ONE OWNER of this route; this is the unprefixed
 /// CPython symbol face over the same route.)
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBytes_AsString`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyBytes_AsString(o: PyObjPtr) -> *mut c_char {
     // SAFETY: forwarding to the errtb band's owner with the same handle; it
@@ -117,12 +125,21 @@ pub unsafe extern "C" fn PyBytes_AsString(o: PyObjPtr) -> *mut c_char {
 /// Py_ssize_t *len)` — 0 success / -1 error. Same borrow-lifetime contract
 /// as PyBytes_AsString; embedded NUL bytes are legal (the size is
 /// authoritative).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBytes_AsStringAndSize`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyBytes_AsStringAndSize(
     o: PyObjPtr,
     s_out: *mut *mut c_char,
     size_out: *mut isize,
 ) -> c_int {
+    // SAFETY: PyBytes_AsString re-validates o (null/bad kind answers NULL +
+    // error, handled below); a non-null result points into the handle's live
+    // bytes payload (process-lifetime mint, never freed).
     let p = unsafe { PyBytes_AsString(o) };
     if p.is_null() {
         return -1;
@@ -144,6 +161,14 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
 /// PyBytes_FromString — NEW bytes object from a NUL-terminated C string
 /// (the terminator is NOT part of the payload; embedded NULs are illegal
 /// here per CPython — we mirror by stopping at the terminator).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBytes_FromString`
+/// must uphold the CPython contract this symbol implements.
+/// s: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyBytes_FromString(s: *const c_char) -> PyObjPtr {
     if s.is_null() {
@@ -162,6 +187,14 @@ pub unsafe extern "C" fn PyBytes_FromString(s: *const c_char) -> PyObjPtr {
 
 /// PyComplex_AsCComplex — convert to the C struct. CPython raises
 /// TypeError "a float is required" on a non-complex.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyComplex_AsCComplex`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyComplex_AsCComplex(o: PyObjPtr) -> Py_complex {
     match complex_parts(o) {
@@ -200,6 +233,11 @@ pub unsafe extern "C" fn PyComplex_AsCComplex(o: PyObjPtr) -> Py_complex {
 }
 
 /// PyComplex_FromCComplex — NEW complex object from the C struct.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyComplex_FromCComplex`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyComplex_FromCComplex(c: Py_complex) -> PyObjPtr {
     let o = ap_obj::PyObject::new(
@@ -215,6 +253,12 @@ pub unsafe extern "C" fn PyComplex_FromCComplex(c: Py_complex) -> PyObjPtr {
 
 /// PyErr_NoMemory — NULL + MemoryError set. CPython sets the exception
 /// WITH a message dialect; the driver pins type + str.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_NoMemory`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_NoMemory() -> PyObjPtr {
     err_set("MemoryError", "");
@@ -223,6 +267,11 @@ pub unsafe extern "C" fn PyErr_NoMemory() -> PyObjPtr {
 
 /// PyErr_Print — print-and-clear (the runtime surfaces the traceback in its
 /// own format; the C-level print path degrades to the PrintEx posture).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_Print`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Print() {
     crate::state::err_clear();
@@ -233,6 +282,15 @@ pub unsafe extern "C" fn PyErr_Print() {
 /// SetObject route would str() the None singleton into "None", so this
 /// sets the empty-message error directly (the class token carries the
 /// exception class name).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_SetNone`
+/// must uphold the CPython contract this symbol implements.
+/// exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetNone(exc: PyObjPtr) {
     let class = if exc.is_null() {
@@ -274,6 +332,11 @@ pub unsafe extern "C" fn PyErr_SetNone(exc: PyObjPtr) {
 /// 0 honored / -1 error; the S1 warning posture is honored-and-suppressed
 /// (the PyErr_WarnEx posture, pydantic band).
 #[no_mangle]
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_WarnExplicit`
+/// must uphold the CPython contract this symbol implements.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn PyErr_WarnExplicit(
     _category: PyObjPtr,
@@ -291,6 +354,14 @@ pub unsafe extern "C" fn PyErr_WarnExplicit(
 /// so the driver-visible `e2.__context__` reads the same cell the plain
 /// attribute path uses; the ap_obj `context` Mutex alone is NOT the
 /// attribute-store cell (measured E1b divergence).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyException_SetContext`
+/// must uphold the CPython contract this symbol implements.
+/// exc, ctx: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyException_SetContext(exc: PyObjPtr, ctx: PyObjPtr) {
     if exc.is_null() {
@@ -300,6 +371,8 @@ pub unsafe extern "C" fn PyException_SetContext(exc: PyObjPtr, ctx: PyObjPtr) {
     // both are null-checked inside it. The name is a fresh Str handle
     // (minted here, never freed — the S0 posture).
     let name = crate::state::new_handle(CeKind::Str, CePayload::Str("__context__".to_string()));
+    // SAFETY: PyObject_SetAttr re-validates all three handles (its own SAFETY
+    // pin); exc/ctx are the caller's live handles and name is minted here.
     unsafe {
         crate::exports_objproto::PyObject_SetAttr(exc, name as PyObjPtr, ctx);
     }
@@ -312,6 +385,14 @@ pub unsafe extern "C" fn PyException_SetContext(exc: PyObjPtr, ctx: PyObjPtr) {
 /// PyLong_AsDouble — exact float conversion; OverflowError
 /// "int too large to convert to float" beyond f64 range (CPython
 /// longobject.c dialect).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsDouble`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsDouble(o: PyObjPtr) -> f64 {
     match value_of(o) {
@@ -348,6 +429,14 @@ pub unsafe extern "C" fn PyLong_AsDouble(o: PyObjPtr) -> f64 {
 /// with the flag set: "clamp to [LONG_MIN, LONG_MAX]"). Actually CPython's
 /// contract: returns -1 only on ERROR; on overflow it returns the clamped
 /// extremes and sets *overflow. (Docs: "the value is clamped".)
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsLongAndOverflow`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: PyObjPtr, overflow: *mut c_int) -> c_long {
     if !overflow.is_null() {
@@ -379,6 +468,14 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: PyObjPtr, overflow: *mut c_
 }
 
 /// PyLong_AsLongLongAndOverflow — same clamping contract for i64.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsLongLongAndOverflow`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(o: PyObjPtr, overflow: *mut c_int) -> i64 {
     if !overflow.is_null() {
@@ -408,6 +505,14 @@ pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(o: PyObjPtr, overflow: *mu
 
 /// PyLong_AsSize_t — negative => OverflowError (CPython: "can't convert
 /// negative value to size_t").
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsSize_t`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsSize_t(o: PyObjPtr) -> usize {
     match value_of(o).as_ref().and_then(Value::as_int) {
@@ -440,6 +545,14 @@ pub unsafe extern "C" fn PyLong_AsSize_t(o: PyObjPtr) -> usize {
 
 /// PyLong_AsSsize_t — OverflowError "Python int too large to convert to
 /// C ssize_t" (the longobject.c dialect) beyond isize range.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsSsize_t`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsSsize_t(o: PyObjPtr) -> isize {
     match value_of(o).as_ref().and_then(Value::as_int) {
@@ -468,6 +581,14 @@ pub unsafe extern "C" fn PyLong_AsSsize_t(o: PyObjPtr) -> isize {
 
 /// PyLong_AsUnsignedLong — negative => OverflowError (the CPython
 /// longobject.c dialect "can't convert negative value to unsigned int").
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsUnsignedLong`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through type_name_of/value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: PyObjPtr) -> c_ulong {
     match value_of(o).as_ref().and_then(Value::as_int) {
@@ -503,6 +624,14 @@ pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: PyObjPtr) -> c_ulong {
 
 /// PyLong_AsVoidPtr — the int value as a pointer (PyLong_AsSize_t route;
 /// CPython raises OverflowError on negative — same dialect).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsVoidPtr`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsVoidPtr(o: PyObjPtr) -> *mut c_void {
     // SAFETY: forwarding to PyLong_AsSize_t with the same handle; it
@@ -520,6 +649,12 @@ pub unsafe extern "C" fn PyLong_AsVoidPtr(o: PyObjPtr) -> *mut c_void {
 /// after the i64 saturating cast; CPython raises OverflowError
 /// "can't convert float value to integer" — recorded, probed paths stay
 /// in range).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromDouble`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromDouble(v: f64) -> PyObjPtr {
     if !v.is_finite() {
@@ -568,6 +703,15 @@ fn frexp(v: f64) -> (f64, i32) {
 /// "Python int too large to convert to C long" when the value exceeds the
 /// signed range (measured 3.14.7: FromSize_t(SIZE_MAX) => error); i64-
 /// representable values construct exactly (the probe's in-range rows).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromSize_t`
+/// must uphold the CPython contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromSize_t(v: usize) -> PyObjPtr {
     if v > i64::MAX as usize {
@@ -578,6 +722,12 @@ pub unsafe extern "C" fn PyLong_FromSize_t(v: usize) -> PyObjPtr {
 }
 
 /// PyLong_FromVoidPtr — NEW int from a pointer value.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromVoidPtr`
+/// must uphold the CPython contract this symbol implements.
+/// p: opaque CPython void* payloads per the paired API contract.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromVoidPtr(p: *mut c_void) -> PyObjPtr {
     let n = p as usize;
@@ -591,6 +741,13 @@ pub unsafe extern "C" fn PyLong_FromVoidPtr(p: *mut c_void) -> PyObjPtr {
 /// PyIndex_Check — 1 when the type has nb_index (int/bool on our model;
 /// float has NO nb_index in CPython either — the probe pins int/float/
 /// str/list).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyIndex_Check`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyIndex_Check(o: PyObjPtr) -> c_int {
     matches!(value_of(o), Some(Value::Int(_)) | Some(Value::Bool(_))) as c_int
@@ -611,6 +768,13 @@ pub unsafe extern "C" fn PyIndex_Check(o: PyObjPtr) -> c_int {
 
 /// PyModule_New — a FRESH module object (never inserted into sys.modules;
 /// CPython 3.12+ form). Name carries into the payload + __name__.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_New`
+/// must uphold the CPython contract this symbol implements.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_New(name: *const c_char) -> PyObjPtr {
     if name.is_null() {
@@ -636,18 +800,34 @@ pub unsafe extern "C" fn PyModule_New(name: *const c_char) -> PyObjPtr {
 /// BORROWED reference in CPython; ours mints a fresh empty module per call
 /// — the name is the contract the callers read back; the sys.modules
 /// insertion is the runtime's import path, not this surface's).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyImport_AddModule`
+/// must uphold the CPython contract this symbol implements.
+/// name: NUL-terminated C string(s); the CPython contract supplies them non-null.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyImport_AddModule(name: *const c_char) -> PyObjPtr {
     // Same mint shape as PyModule_New on S1 (RECORDED divergence: CPython
     // returns the sys.modules entry when present; our sys.modules surface
     // is runtime-owned and not reachable from ap-ce — the name round-trip
     // is what the torch demand exercises).
+    // SAFETY: PyModule_New null-checks name and mints its own handle — the
+    // same owner route documented above ( forwarding the caller's char* is sound).
     unsafe { PyModule_New(name) }
 }
 
 /// PyImport_ImportModule — the real import through the runtime seam (the
 /// mapping vtable's import_module route — the PyImport_Import owner's
 /// char* face).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyImport_ImportModule`
+/// must uphold the CPython contract this symbol implements.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyImport_ImportModule(name: *const c_char) -> PyObjPtr {
     let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
@@ -683,6 +863,14 @@ pub unsafe extern "C" fn PyImport_ImportModule(name: *const c_char) -> PyObjPtr 
 
 /// PyModule_GetName — the module name as a UTF8 C string (BORROWED;
 /// process-lifetime stable — the name string leaks per the S0 posture).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_GetName`
+/// must uphold the CPython contract this symbol implements.
+/// m: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_GetName(m: PyObjPtr) -> *const c_char {
     let h = m as CeHandle;
@@ -718,6 +906,14 @@ pub unsafe extern "C" fn PyModule_GetName(m: PyObjPtr) -> *const c_char {
 
 /// PyModule_GetFilenameObject — the module __file__ as a NEW str (NULL +
 /// SystemError when absent — CPython's documented "no filename" raise).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_GetFilenameObject`
+/// must uphold the CPython contract this symbol implements.
+/// m: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_GetFilenameObject(m: PyObjPtr) -> PyObjPtr {
     let h = m as CeHandle;
@@ -753,6 +949,13 @@ pub unsafe extern "C" fn PyModule_GetFilenameObject(m: PyObjPtr) -> PyObjPtr {
 /// (api::module_states — issue #42: torch/_C's initModule writes its
 /// per-module dict through GetState unconditionally, so NULL is fatal);
 /// NULL only for stateless modules (m_size < 0), CPython's contract.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_GetState`
+/// must uphold the CPython contract this symbol implements.
+/// m: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_GetState(m: PyObjPtr) -> *mut c_void {
     if m.is_null() {
@@ -773,6 +976,13 @@ pub unsafe extern "C" fn PyModule_GetState(m: PyObjPtr) -> *mut c_void {
 /// -1 error). Forwards to the S0 AddObject owner after INCREFing (the
 /// steal is then harmless — the ref count ends where CPython's contract
 /// leaves it).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_AddObjectRef`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddObjectRef(
     m: PyObjPtr,
@@ -785,6 +995,9 @@ pub unsafe extern "C" fn PyModule_AddObjectRef(
     }
     // ce_newref bumps the emulated refcount on the live handle (v was
     // null-checked above).
+    // SAFETY: m and v are live non-null handles (both null-checked above, v's
+    // ref bumped before the steal); PyModule_AddObject re-validates and steals
+    // the reference per the CPython contract it documents.
     unsafe { crate::exports::PyModule_AddObject(m, name, v) }
 }
 
@@ -807,6 +1020,15 @@ pub unsafe extern "C" fn PyModule_AddObjectRef(
 ///   - register addr->dict in the foreign-type table so later attr reads
 ///     on the same address resolve, and install the type under its
 ///     tp_name's last component in the module ns.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_AddType`
+/// must uphold the CPython contract this symbol implements.
+/// m, t: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
     if t.is_null() {
@@ -817,6 +1039,9 @@ pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
     // is NOT a minted CeObject and must never be value_of-deref'd.
     // SAFETY: the shim reads with vm_read_overwrite (never faults).
     if unsafe { apx_foreign_cpython_type(t) } == 1 {
+        // SAFETY: t passed the apx_foreign_cpython_type probe (vm_read_overwrite —
+        // the image is mapped); the private helper only word-reads/writes fields at
+        // documented CPython PyTypeObject ABI offsets. m is the live module handle.
         return unsafe { foreign_type_ready_and_add(m, t) };
     }
     // The type handle's name: the token payload (Type spec record) or the
@@ -925,9 +1150,13 @@ unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
         }
     }
     // tp_dict: THE gate. Mint a real dict handle and write the word.
+    // SAFETY: t is the probed foreign static type — the image's __DATA is
+    // writable and +0x108 (tp_dict) lies inside the mapped PyTypeObject.
     let dict_word = unsafe { *((base + FOREIGN_TP_DICT) as *const u64) };
     let dict_handle = if dict_word == 0 {
         let h = new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new()));
+        // SAFETY: same mapped writable __DATA word; h is a freshly minted live
+        // dict handle whose address we store (never freed).
         unsafe { *((base + FOREIGN_TP_DICT) as *mut u64) = h as u64 };
         h as usize
     } else {
@@ -939,16 +1168,21 @@ unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
         .insert(base, dict_handle);
     // tp_base default: our PyBaseObject_Type layout cell address (the
     // static-type dialect — the cell IS the type object at the symbol).
+    // SAFETY: mapped type object; single-word read at the tp_base offset.
     let base_word = unsafe { *((base + FOREIGN_TP_BASE) as *const u64) };
     if base_word == 0 {
         if let Some(addr) = crate::exports_alias::cell_address("PyBaseObject_Type") {
+            // SAFETY: mapped writable __DATA; the stored value is a process-static
+            // layout cell address (lives as long as the image).
             unsafe { *((base + FOREIGN_TP_BASE) as *mut u64) = addr as u64 };
         }
     }
     // ob_type default: our PyType_Type layout cell (inherit posture).
+    // SAFETY: mapped type object; ob_type word at +0x8.
     let ob_type = unsafe { *(base as *const u64).add(1) };
     if ob_type == 0 {
         if let Some(addr) = crate::exports_alias::cell_address("PyType_Type") {
+            // SAFETY: mapped writable __DATA; stored PyType_Type cell is process-static.
             unsafe { *(base as *mut u64).add(1) = addr as u64 };
         }
     }
@@ -956,6 +1190,7 @@ unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
     // qualified name on the final dot). tp_name points into the foreign
     // image's static memory (mapped — the foreign probe passed; the
     // NUL-terminated form is the CPython ABI contract).
+    // SAFETY: mapped type object; tp_name word read at its ABI offset.
     let tp_name_raw = unsafe { *((base + FOREIGN_TP_NAME) as *const u64) };
     let name = if tp_name_raw == 0 {
         String::new()
@@ -987,6 +1222,14 @@ fn function_value_of(o: PyObjPtr) -> Option<Value> {
 /// PyFunction_GetCode — the function's code object (BORROWED -> new ref
 /// handed out; CPython returns a borrowed ref). NULL + SystemError on a
 /// non-function.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFunction_GetCode`
+/// must uphold the CPython contract this symbol implements.
+/// f: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through function_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyFunction_GetCode(f: PyObjPtr) -> PyObjPtr {
     let Some(fv) = function_value_of(f) else {
@@ -1004,6 +1247,14 @@ pub unsafe extern "C" fn PyFunction_GetCode(f: PyObjPtr) -> PyObjPtr {
 
 /// PyFunction_GetClosure — the closure tuple; NULL when absent (CPython's
 /// measured contract: NULL, NOT None, for a closure-less function).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFunction_GetClosure`
+/// must uphold the CPython contract this symbol implements.
+/// f: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through function_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyFunction_GetClosure(f: PyObjPtr) -> PyObjPtr {
     let Some(fv) = function_value_of(f) else {
@@ -1032,6 +1283,14 @@ pub unsafe extern "C" fn PyFunction_GetClosure(f: PyObjPtr) -> PyObjPtr {
 }
 
 /// PyFunction_GetDefaults — the defaults tuple; NULL when absent.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFunction_GetDefaults`
+/// must uphold the CPython contract this symbol implements.
+/// f: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through function_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyFunction_GetDefaults(f: PyObjPtr) -> PyObjPtr {
     let Some(fv) = function_value_of(f) else {
@@ -1046,6 +1305,14 @@ pub unsafe extern "C" fn PyFunction_GetDefaults(f: PyObjPtr) -> PyObjPtr {
 }
 
 /// PyFunction_GetKwDefaults — the kw-only defaults dict; NULL when absent.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFunction_GetKwDefaults`
+/// must uphold the CPython contract this symbol implements.
+/// f: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through function_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyFunction_GetKwDefaults(f: PyObjPtr) -> PyObjPtr {
     let Some(fv) = function_value_of(f) else {
@@ -1065,6 +1332,14 @@ pub unsafe extern "C" fn PyFunction_GetKwDefaults(f: PyObjPtr) -> PyObjPtr {
 
 /// PyIter_Next — the classic iterator step (NEW item or NULL; NULL with
 /// NO error at exhaustion — the objproto IterNext owner's contract).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyIter_Next`
+/// must uphold the CPython contract this symbol implements.
+/// iter: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyIter_Next(iter: PyObjPtr) -> PyObjPtr {
     // SAFETY: forwarding to the objproto owner with the same handle; it
@@ -1073,6 +1348,14 @@ pub unsafe extern "C" fn PyIter_Next(iter: PyObjPtr) -> PyObjPtr {
 }
 
 /// PyObject_SelfIter — the tp_iter default: NEW reference to self.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_SelfIter`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_SelfIter(o: PyObjPtr) -> PyObjPtr {
     if o.is_null() {
@@ -1087,6 +1370,13 @@ pub unsafe extern "C" fn PyObject_SelfIter(o: PyObjPtr) -> PyObjPtr {
 
 /// PyMapping_Check — tp_as_mapping presence: the subscriptable kinds
 /// (list/dict/str/tuple/bytes answer 1; int answers 0 — measured).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMapping_Check`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyMapping_Check(o: PyObjPtr) -> c_int {
     matches!(
@@ -1104,6 +1394,15 @@ pub unsafe extern "C" fn PyMapping_Check(o: PyObjPtr) -> c_int {
 
 /// PyMapping_GetItemString — mp[key] as a NEW reference (NULL + KeyError
 /// on miss through the runtime subscript route).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMapping_GetItemString`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// key: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMapping_GetItemString(mp: PyObjPtr, key: *const c_char) -> PyObjPtr {
     let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
@@ -1142,6 +1441,15 @@ pub unsafe extern "C" fn PyMapping_GetItemString(mp: PyObjPtr, key: *const c_cha
 
 /// PyMapping_Keys — the keys view as a NEW list (dict route via the S1
 /// container band's owner; generic mappings ride the .keys() attr).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMapping_Keys`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMapping_Keys(mp: PyObjPtr) -> PyObjPtr {
     let h = mp as CeHandle;
@@ -1149,6 +1457,9 @@ pub unsafe extern "C" fn PyMapping_Keys(mp: PyObjPtr) -> PyObjPtr {
         err_set("SystemError", "PyMapping_Keys: NULL mapping");
         return std::ptr::null_mut();
     }
+    // SAFETY: h is non-null (checked above) and a live minted handle or block
+    // face — a foreign block's payload word read as an RwLock could only
+    // mis-classify (never a Dict match); borrow is short (serialization protocol).
     let is_dict = unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Dict(_))) };
     if is_dict {
         // SAFETY: forwarding to the container band's owner with the same
@@ -1185,6 +1496,14 @@ pub unsafe extern "C" fn PyMapping_Keys(mp: PyObjPtr) -> PyObjPtr {
 
 /// PySet_Size — len(set) (the SetMarker payload route; CPython's
 /// bad-internal-call dialect on non-sets).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySet_Size`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySet_Size(o: PyObjPtr) -> isize {
     match value_of(o) {
@@ -1210,6 +1529,14 @@ pub unsafe extern "C" fn PySet_Size(o: PyObjPtr) -> isize {
 
 /// PyObject_GenericGetAttr — the default attr protocol (the objproto
 /// GetAttr owner IS the generic route here).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GenericGetAttr`
+/// must uphold the CPython contract this symbol implements.
+/// o, name: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GenericGetAttr(o: PyObjPtr, name: PyObjPtr) -> PyObjPtr {
     // SAFETY: forwarding to the objproto owner with the same (o, name);
@@ -1218,6 +1545,14 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(o: PyObjPtr, name: PyObjPtr) ->
 }
 
 /// PyObject_HasAttr — 1/0, error-swallowing (the GetOptionalAttr route).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_HasAttr`
+/// must uphold the CPython contract this symbol implements.
+/// o, name: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttr(o: PyObjPtr, name: PyObjPtr) -> c_int {
     let mut out: PyObjPtr = std::ptr::null_mut();
@@ -1232,6 +1567,15 @@ pub unsafe extern "C" fn PyObject_HasAttr(o: PyObjPtr, name: PyObjPtr) -> c_int 
 }
 
 /// PyObject_HasAttrString — the char* face.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_HasAttrString`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrString(o: PyObjPtr, name: *const c_char) -> c_int {
     if name.is_null() {
@@ -1249,6 +1593,15 @@ pub unsafe extern "C" fn PyObject_HasAttrString(o: PyObjPtr, name: *const c_char
 /// PyObject_AsFileDescriptor — the fileno protocol: an int-shaped object
 /// answers itself; everything else routes the .fileno() attr. -1 + error
 /// when neither (CPython's measured contract).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_AsFileDescriptor`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: PyObjPtr) -> c_int {
     match value_of(o) {
@@ -1311,6 +1664,13 @@ pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: PyObjPtr) -> c_int {
 /// PyType_Modified — cache invalidation hook. Our type rows carry no
 /// method-cache to invalidate (attr resolution is live) — a no-op, like
 /// CPython's own on cache-less builds. Void return.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_Modified`
+/// must uphold the CPython contract this symbol implements.
+/// _t: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_Modified(_t: PyObjPtr) {}
 // ===========================================================================
@@ -1330,30 +1690,62 @@ pub unsafe extern "C" fn PyType_Modified(_t: PyObjPtr) {}
 // - PyType_GetSlot: non-NULL for the common slots.
 
 /// PyNumber_Add.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Add`
+/// must uphold the CPython contract this symbol implements.
+/// a, b: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Add(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
     number_binop(a, b, ap_obj::ops::BinOp::Add, "PyNumber_Add")
 }
 
 /// PyNumber_And.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_And`
+/// must uphold the CPython contract this symbol implements.
+/// a, b: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_And(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
     number_binop(a, b, ap_obj::ops::BinOp::BitAnd, "PyNumber_And")
 }
 
 /// PyNumber_Or.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Or`
+/// must uphold the CPython contract this symbol implements.
+/// a, b: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Or(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
     number_binop(a, b, ap_obj::ops::BinOp::BitOr, "PyNumber_Or")
 }
 
 /// PyNumber_Xor.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Xor`
+/// must uphold the CPython contract this symbol implements.
+/// a, b: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Xor(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
     number_binop(a, b, ap_obj::ops::BinOp::BitXor, "PyNumber_Xor")
 }
 
 /// The shared binop core (ap-obj ops::binop — CPython-exact arithmetic).
+// SAFETY:
+// Callers (this crate's exports band) pass the pointer args as live
+// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+// payload borrows stay short (worker-serialization protocol).
 unsafe fn number_binop(a: PyObjPtr, b: PyObjPtr, op: ap_obj::ops::BinOp, api: &str) -> PyObjPtr {
     let (Some(x), Some(y)) = (value_of(a), value_of(b)) else {
         err_set("SystemError", format!("{api}: NULL operand"));
@@ -1369,6 +1761,14 @@ unsafe fn number_binop(a: PyObjPtr, b: PyObjPtr, op: ap_obj::ops::BinOp, api: &s
 }
 
 /// PyNumber_Invert — ~a.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Invert`
+/// must uphold the CPython contract this symbol implements.
+/// a: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Invert(a: PyObjPtr) -> PyObjPtr {
     let Some(x) = value_of(a) else {
@@ -1386,6 +1786,14 @@ pub unsafe extern "C" fn PyNumber_Invert(a: PyObjPtr) -> PyObjPtr {
 
 /// PyNumber_Float — __float__ / nb_float; a float/int answers itself as
 /// float; anything else TypeError ("must be real number, not 'str'").
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Float`
+/// must uphold the CPython contract this symbol implements.
+/// a: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
     match value_of(a) {
@@ -1414,6 +1822,15 @@ pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
 
 /// PyNumber_Long — int(x) conversion (truncation for floats, per
 /// CPython's __int__ semantics; measured N7: Long(2.9) == 2).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Long`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
     let Some(v) = value_of(o) else {
@@ -1439,6 +1856,8 @@ pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
             }
             if t >= i64::MAX as f64 || t <= i64::MIN as f64 {
                 // Exact big route (the FromDouble decomposition).
+                // SAFETY: PyLong_FromDouble takes an f64 by value — no pointer preconditions;
+                // the C-ABI boundary marker is the extern fn itself.
                 return unsafe { PyLong_FromDouble(t) };
             }
             new_ref(&Value::Int(ap_obj::int::Int::from_i64(t as i64)))
@@ -1471,6 +1890,13 @@ pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
 
 /// PyNumber_Check — 1 when nb_float is present: int/bool/float yes,
 /// str no (measured N8).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyNumber_Check`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Check(o: PyObjPtr) -> c_int {
     matches!(
@@ -1484,6 +1910,14 @@ pub unsafe extern "C" fn PyNumber_Check(o: PyObjPtr) -> c_int {
 // ---------------------------------------------------------------------------
 
 /// PySequence_Size — len() through the objproto Length owner.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_Size`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Size(o: PyObjPtr) -> isize {
     // SAFETY: forwarding to the objproto owner with the same handle; it
@@ -1494,6 +1928,17 @@ pub unsafe extern "C" fn PySequence_Size(o: PyObjPtr) -> isize {
 /// PySequence_GetItem — sq_item with negative-index support (the mapping
 /// vtable's get_item route IS the runtime subscript, which handles
 /// negatives; out-of-range => NULL + IndexError).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_GetItem`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
     let Some(t) = crate::exports_pydantic::mapping_vtable_pub() else {
@@ -1524,6 +1969,17 @@ pub unsafe extern "C" fn PySequence_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
 
 /// PySequence_DelItem — sq_ass_item with a NULL value (-1 + IndexError on
 /// out-of-range through the mapping del route).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_DelItem`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_DelItem(o: PyObjPtr, i: isize) -> c_int {
     // List receivers: mutate the HANDLE payload directly (the mapping
@@ -1531,6 +1987,8 @@ pub unsafe extern "C" fn PySequence_DelItem(o: PyObjPtr, i: isize) -> c_int {
     // List would not see the deletion; the containers band's sync model).
     let h = o as CeHandle;
     let is_list = !h.is_null()
+        // SAFETY: h null-checked in the && chain; short read borrow (serialization
+        // protocol) and a foreign block face can only mis-answer non-List.
         && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::List(_))) };
     if is_list {
         // SAFETY: h is non-null (checked above); the borrow_mut is short.
@@ -1570,6 +2028,14 @@ pub unsafe extern "C" fn PySequence_DelItem(o: PyObjPtr, i: isize) -> c_int {
 
 /// PySequence_Index — the first match (-1 + ValueError on miss; CPython's
 /// measured contract returns -1 WITH the error set).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_Index`
+/// must uphold the CPython contract this symbol implements.
+/// o, item: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Index(o: PyObjPtr, item: PyObjPtr) -> isize {
     let (Some(sv), Some(needle)) = (value_of(o), value_of(item)) else {
@@ -1608,6 +2074,13 @@ pub unsafe extern "C" fn PySequence_Index(o: PyObjPtr, item: PyObjPtr) -> isize 
 }
 
 /// PySequence_List — a NEW list of the sequence's items.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_List`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_List(o: PyObjPtr) -> PyObjPtr {
     let items = match seq_items(o) {
@@ -1618,6 +2091,13 @@ pub unsafe extern "C" fn PySequence_List(o: PyObjPtr) -> PyObjPtr {
 }
 
 /// PySequence_Tuple — a NEW tuple of the sequence's items.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_Tuple`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Tuple(o: PyObjPtr) -> PyObjPtr {
     let items = match seq_items(o) {
@@ -1629,6 +2109,16 @@ pub unsafe extern "C" fn PySequence_Tuple(o: PyObjPtr) -> PyObjPtr {
 
 /// PySequence_Fast — the sequence-as-(list|tuple) fast path: sequences
 /// answer themselves (new ref), others convert via PySequence_List.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySequence_Fast`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// m: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Fast(o: PyObjPtr, m: *const c_char) -> PyObjPtr {
     let is_seq = matches!(value_of(o), Some(Value::List(_)) | Some(Value::Tuple(_)));
@@ -1640,6 +2130,8 @@ pub unsafe extern "C" fn PySequence_Fast(o: PyObjPtr, m: *const c_char) -> PyObj
     }
     // Convert (list route). CPython raises m (the message) on failure —
     // PySequence_List already sets a TypeError-shaped error.
+    // SAFETY: PySequence_List re-validates o (its own null/shape guards) and
+    // sets the TypeError-shaped error we replace with `m` below.
     let out = unsafe { PySequence_List(o) };
     if out.is_null() && !m.is_null() {
         let msg = std::ffi::CStr::from_ptr(m).to_string_lossy().into_owned();
@@ -1692,6 +2184,13 @@ fn slice_value_of(handle: isize) -> Option<Value> {
 /// PySlice_New — a NEW slice object (NULL args mean "not specified" —
 /// CPython stores None for each). The slice value parks in a table keyed
 /// by a monotonic handle carried in the opaque payload name.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySlice_New`
+/// must uphold the CPython contract this symbol implements.
+/// start, stop, step: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PySlice_New(start: PyObjPtr, stop: PyObjPtr, step: PyObjPtr) -> PyObjPtr {
     let mut parts: Vec<Value> = Vec::with_capacity(3);
@@ -1756,6 +2255,12 @@ fn as_slice_bound(v: &Value) -> Option<isize> {
 /// PySlice_Unpack — (start, stop, step) after __index__ + the CPython
 /// normalization: step==0 ValueError "slice step cannot be zero"; step<0
 /// start=MAX stop=MIN when not given; step>0 start=0 stop=MAX.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySlice_Unpack`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySlice_Unpack(
     slice: PyObjPtr,
@@ -1797,6 +2302,12 @@ pub unsafe extern "C" fn PySlice_Unpack(
 /// Measured: step>0 start clamps [0,len], stop clamps [0,len], len =
 /// max(0, stop-start) ceil-div by step; step<0 start clamps [len-1..0
 /// side], stop clamps to -1 floor, len counts the negative walk.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PySlice_AdjustIndices`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PySlice_AdjustIndices(
     length: isize,
@@ -1876,6 +2387,13 @@ const PY_TPFLAGS_MAPPING: c_long = 1 << 25;
 /// PyType_GetFlags — the type-flag mask by receiver kind. The tokens are
 /// Str handles carrying the type name; map by name (the same dialect the
 /// IsInstance route resolves through).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_GetFlags`
+/// must uphold the CPython contract this symbol implements.
+/// t: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetFlags(t: PyObjPtr) -> c_long {
     let name = match value_of(t) {
@@ -1896,6 +2414,13 @@ pub unsafe extern "C" fn PyType_GetFlags(t: PyObjPtr) -> c_long {
 /// PyType_GetDict — the type's namespace dict (NEW reference). Our token
 /// types carry no attribute dict on S1 — an EMPTY dict (CPython always
 /// answers a dict; pydantic probes identity, measured T3 is_dict=1).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_GetDict`
+/// must uphold the CPython contract this symbol implements.
+/// _t: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetDict(_t: PyObjPtr) -> PyObjPtr {
     new_ref(&Value::Dict(ap_obj::dict::PyDict::new()))
@@ -1904,6 +2429,13 @@ pub unsafe extern "C" fn PyType_GetDict(_t: PyObjPtr) -> PyObjPtr {
 /// PyType_GetSlot — the slot fn pointer by id. S1 posture: the common
 /// slots answer NON-NULL marker fn pointers (torch checks presence, not
 /// the exact fn identity); unknown slots answer NULL.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_GetSlot`
+/// must uphold the CPython contract this symbol implements.
+/// _t: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetSlot(_t: PyObjPtr, slot: c_int) -> *mut c_void {
     // CPython typeslots.h ids the 3.14 driver family probes for presence.
@@ -1931,10 +2463,19 @@ pub unsafe extern "C" fn PyType_GetSlot(_t: PyObjPtr, slot: c_int) -> *mut c_voi
 
 /// The presence marker fn (address identity only; calling it is a
 /// documented no-op).
+// SAFETY:
+// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `present_slot_marker`
+// must uphold the CPython contract this symbol implements.
 unsafe extern "C" fn present_slot_marker() {}
 
 /// PyType_GenericNew — the tp_new default: a plain instance of the type
 /// (the FromSpec GenericAlloc route IS this; forward).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_GenericNew`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GenericNew(
     t: PyObjPtr,
@@ -1958,6 +2499,14 @@ pub unsafe extern "C" fn PyType_GenericNew(
 /// PyUnicode_AsUTF8 — the NUL-terminated UTF8 view (a borrowed pointer:
 /// the leaked-snapshot lifetime, the PyUnicode_AsUTF8AndSize owner's
 /// contract — this is the no-size face over the same route).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_AsUTF8`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_AsUTF8(o: PyObjPtr) -> *const c_char {
     // SAFETY: forwarding to the S0 owner with the same handle; it
@@ -1969,6 +2518,14 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8(o: PyObjPtr) -> *const c_char {
 /// (CPython's contract; the probe reads it with PyBytes_Size — measured
 /// U1 enc=3. The pydantic band's AsEncodedString carries a Str handle,
 /// which cannot serve here).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_AsUTF8String`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_AsUTF8String(o: PyObjPtr) -> PyObjPtr {
     match value_of(o) {
@@ -1982,6 +2539,14 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8String(o: PyObjPtr) -> PyObjPtr {
 
 /// PyUnicode_Compare — the full-order comparison (-1/0/+1; a diff-str
 /// error only on non-str receivers). ap-obj ops eq/lt route.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_Compare`
+/// must uphold the CPython contract this symbol implements.
+/// a, b: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_Compare(a: PyObjPtr, b: PyObjPtr) -> c_int {
     let (Some(x), Some(y)) = (value_of(a), value_of(b)) else {
@@ -2004,6 +2569,12 @@ pub unsafe extern "C" fn PyUnicode_Compare(a: PyObjPtr, b: PyObjPtr) -> c_int {
 /// PyUnicode_DecodeUTF8 — bytes -> str via the S0 lossy route (the
 /// errors= arg accepts NULL/"strict" — the S1 codec surface carries the
 /// native strict path for valid UTF8).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_DecodeUTF8`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
     s: *const c_char,
@@ -2019,6 +2590,13 @@ pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
 /// 1-byte (kind 1 = PyUnicode_1BYTE_KIND ASCII/Latin-1) and 4-byte kinds
 /// over the same lossy route (the measured driver pins length, not
 /// kind-identity).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_FromKindAndData`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_FromKindAndData(
     _kind: c_int,
@@ -2062,6 +2640,13 @@ pub unsafe extern "C" fn PyUnicode_FromKindAndData(
 /// driver pins with `in1 == in2`).
 static INTERN_TABLE: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_InternFromString`
+/// must uphold the CPython contract this symbol implements.
+/// s: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_InternFromString(s: *const c_char) -> PyObjPtr {
     if s.is_null() {
@@ -2093,6 +2678,14 @@ pub unsafe extern "C" fn PyUnicode_InternFromString(s: *const c_char) -> PyObjPt
 
 /// PyUnicode_Join — separator.join(iterable) (the S1 str surface; list/
 /// tuple of str items).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_Join`
+/// must uphold the CPython contract this symbol implements.
+/// sep, iterable: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_Join(sep: PyObjPtr, iterable: PyObjPtr) -> PyObjPtr {
     let (Some(sepv), Some(itv)) = (value_of(sep), value_of(iterable)) else {
@@ -2132,6 +2725,14 @@ pub unsafe extern "C" fn PyUnicode_Join(sep: PyObjPtr, iterable: PyObjPtr) -> Py
 
 /// PyObject_CallObject — callable(args_tuple) (kwds NULL; the S0 Call
 /// owner's tuple face). NULL args means a no-arg call.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_CallObject`
+/// must uphold the CPython contract this symbol implements.
+/// callable, args: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_CallObject(callable: PyObjPtr, args: PyObjPtr) -> PyObjPtr {
     let empty = if args.is_null() {
@@ -2183,13 +2784,20 @@ mod addtype_tests {
             },
         );
 
+        // SAFETY: m is the live minted module handle and t the fabricated foreign
+        // static type above (mapped, writable) — the exact shape AddType serves.
         let rc = unsafe { PyModule_AddType(m as PyObjPtr, t) };
         assert_eq!(rc, 0, "AddType must succeed on a foreign static type");
 
         // THE GATE: tp_dict (+0x108) now holds a real dict handle, and
         // PyDict_SetItemString on it works (torch's exact next call).
+        // SAFETY: img owns 0x108/8+ words of live type-object memory we handed to
+        // AddType; reading the tp_dict slot at +0x108 is in-bounds.
         let dict_word = unsafe { *(img.as_ptr().add(0x108 / 8)) };
         assert_ne!(dict_word, 0, "tp_dict must be populated by AddType");
+        // SAFETY: dict_word is the minted dict handle AddType wrote at tp_dict
+        // (asserted non-null), the key is a static NUL-terminated literal, and the
+        // value is freshly minted + newref'd in the argument block.
         let rc2 = unsafe {
             crate::exports::PyDict_SetItemString(
                 dict_word as usize as PyObjPtr,
@@ -2205,6 +2813,8 @@ mod addtype_tests {
 
         // PyType_Ready defaults: tp_base (+0x100) defaults to a type-object
         // address (our PyBaseObject_Type layout cell), ob_type non-null.
+        // SAFETY: img's mapped type memory; reading the tp_base word AddType
+        // defaulted, at +0x100.
         let tp_base = unsafe { *(img.as_ptr().add(0x100 / 8)) };
         assert_ne!(tp_base, 0, "tp_base must default like PyType_Ready");
 

@@ -231,6 +231,10 @@ pub type CeHandle = *mut CeObject;
 /// const-eval. Same unsafe-Sync shape the OnceLock cells relied on.
 #[repr(transparent)]
 pub struct Singleton(pub CeObject);
+// SAFETY: Singleton is #[repr(transparent)] over CeObject whose fields are
+// all internally-sync (AtomicIsize, AtomicU64, PayloadSlot RwLock); the
+// statics are process-lifetime and the payload is write-once at const-eval,
+// mutated only inside the worker-serialized protocol (the markers.rs posture).
 unsafe impl Sync for Singleton {}
 
 #[no_mangle]
@@ -628,6 +632,8 @@ pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> C
     let total = (std::mem::size_of::<CeObject>() + TAIL_PAD).max(min_total);
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
+    // SAFETY: layout is size/align-valid (fallback pinned); the null case takes
+    // the Box::into_raw path below, so raw is only used when non-null.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
     if raw.is_null() {
         let boxed = Box::into_raw(Box::new(CeObject {
@@ -638,6 +644,10 @@ pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> C
         note_minted(boxed as usize);
         return boxed;
     }
+    // SAFETY: raw is the non-null alloc_zeroed region sized exactly
+    // sizeof(CeObject) + 64; ptr::write initialises fresh zeroed memory (no drop
+    // of an old value), align 8 matches the type, and the handle is not visible
+    // to any other thread until this fn returns.
     unsafe {
         std::ptr::write(
             raw,
@@ -756,13 +766,14 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // tuple, tp_name, heaptype flags) — every slot-offset
                     // walk within the type window stays in bounds.
                     let h = crate::exports_pyfunc::mint_type_token_block(idx);
-                    // (Subsumes issue #87/gh #96: the 0xc0-sized Type mint from the
-// fix-176 leaf - tp_name@0x18, tp_flags@0xa8 in bounds - is strictly
-// contained in this full-shaped block, which also carries the
-// +0x130 tp_alloc window that later crashed gh #100.)
-// T5-RELSGV: register so the to_value foreign-type sniff
-                    // does not borrow a CeObject as a C type block.                    note_type_token(h as usize);
-                    h
+                    // (Subsumes issue #87/gh #96 AND the ce-92 leaf's manual tp_name/
+// tp_flags word seeding: this full-shaped block seeds tp_name@0x18
+// with the leaked NUL-terminated spec name and tp_flags@0xa8 inside
+// mint_type_token_block_named, and additionally carries the +0x130
+// tp_alloc window that later crashed gh #100.)
+                    // T5-RELSGV: register so the to_value foreign-type sniff
+                    // does not borrow a CeObject as a C type block.
+                    note_type_token(h as usize);                    h
                 }
                 // gh #100 round 3: a NO-SPEC class (e.g. a metaclass object
                 // pybind receives via py::metaclass(handle)) round-trips as a
@@ -1230,6 +1241,8 @@ mod high1_immortal_block_refcnt {
         // A spec index that cannot collide with a real registration.
         let h = crate::exports_pyfunc::mint_fromspec_heaptype_block(usize::MAX - 7, "hi1.HT", 24);
         assert!(is_heaptype_block(h), "minted block is heaptype-registered");
+        // SAFETY: h is the heaptype block minted one line above (live, mapped);
+        // single unaligned word read at +0.
         let word = |h: CeHandle| -> u64 { unsafe { std::ptr::read_unaligned(h as *const u64) } };
         let before = word(h);
         assert_eq!(

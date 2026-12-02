@@ -248,6 +248,12 @@ pub fn format_itemsize(f: &str) -> isize {
 // ---------------------------------------------------------------------------
 
 /// PyObject_GetBuffer(obj, view, flags) — 0 on success, -1 + error set.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GetBuffer`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GetBuffer(
     o: PyObjPtr,
@@ -340,6 +346,13 @@ fn type_name_ce(h: CeHandle) -> String {
 /// PyBuffer_Release(view) — releases the view's exporter ref; idempotent
 /// (CPython 3.14: a NULL internal marker + obj=NULL makes double-release
 /// a no-op; we mirror with obj=NULL).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBuffer_Release`
+/// must uphold the CPython contract this symbol implements.
+/// view: caller-allocated ApxPyBuffer with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyBuffer_Release(view: *mut ApxPyBuffer) {
     if view.is_null() {
@@ -354,6 +367,13 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut ApxPyBuffer) {
 }
 
 /// PyObject_CheckBuffer(obj) — 1 when the object exports a buffer.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_CheckBuffer`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through bytes_like_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_CheckBuffer(o: PyObjPtr) -> c_int {
     let h = o as CeHandle;
@@ -403,6 +423,12 @@ fn memoryview_export(v: &ap_obj::value::Value) -> Option<BufExport> {
 
 /// PyBuffer_FillInfo(view, obj, buf, len, readonly, flags) — the standard
 /// helper for C-owned memory. NULL buf is SystemError (CPython).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBuffer_FillInfo`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyBuffer_FillInfo(
     view: *mut ApxPyBuffer,
@@ -449,6 +475,11 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
 
 /// PyBuffer_FillContiguousStrides(ndims, shape, strides, itemsize, fort) —
 /// fill the strides array for a contiguous layout.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBuffer_FillContiguousStrides`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyBuffer_FillContiguousStrides(
     _ndims: c_int,
@@ -468,6 +499,12 @@ pub unsafe extern "C" fn PyBuffer_FillContiguousStrides(
 /// PyMemoryView_GetContiguous(base, buffertype, order) — the contiguous
 /// view route (1-D exports are always contiguous; buffertype honored for
 /// the readonly bit: PyBUF_WRITABLE(1) requests writable).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_GetContiguous`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMemoryView_GetContiguous(
     base: PyObjPtr,
@@ -537,6 +574,15 @@ fn make_memoryview_value(
 }
 
 /// PyMemoryView_FromObject(obj) — memoryview(obj) semantics incl. errors.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_FromObject`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMemoryView_FromObject(o: PyObjPtr) -> PyObjPtr {
     let h = o as CeHandle;
@@ -584,6 +630,12 @@ pub unsafe extern "C" fn PyMemoryView_FromObject(o: PyObjPtr) -> PyObjPtr {
 /// model never frees; C-side mutability of the wrapped region is the
 /// documented S2 divergence — exporters that mutate through the raw
 /// pointer see no change in the runtime view).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_FromMemory`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMemoryView_FromMemory(
     mem: *mut c_char,
@@ -608,6 +660,14 @@ pub unsafe extern "C" fn PyMemoryView_FromMemory(
 
 /// PyMemoryView_FromBuffer(view) — wraps an EXISTING Py_buffer (the
 /// zero-copy path extensions hand back). buf == NULL is SystemError.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyMemoryView_FromBuffer`
+/// must uphold the CPython contract this symbol implements.
+/// view: caller-allocated ApxPyBuffer with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyMemoryView_FromBuffer(view: *mut ApxPyBuffer) -> PyObjPtr {
     if view.is_null() {
@@ -648,6 +708,14 @@ pub unsafe extern "C" fn PyMemoryView_FromBuffer(view: *mut ApxPyBuffer) -> PyOb
 /// PyBuffer_IsContiguous(view, fort) — 1-D views are C-contiguous;
 /// 'F' answers 1 for ndim<=1 (CPython semantics), 'A' always 1 when
 /// non-NULL view with a buf.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBuffer_IsContiguous`
+/// must uphold the CPython contract this symbol implements.
+/// fort: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// view: caller-allocated ApxPyBuffer with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *mut ApxPyBuffer, fort: c_char) -> c_int {
     if view.is_null() || (*view).buf.is_null() {
@@ -671,6 +739,15 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *mut ApxPyBuffer, fort: c_c
 /// registered field list. CPython dialect: TypeError
 /// "structseq() argument must be tuple, not '<tn>'" for non-tuples;
 /// arity mismatch rides the tuple-ctor dialect.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_New`
+/// must uphold the CPython contract this symbol implements.
+/// type_: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyStructSequence_New(type_: PyObjPtr) -> PyObjPtr {
     let th = type_ as CeHandle;
@@ -724,6 +801,12 @@ fn structseq_type_fields(h: CeHandle) -> Option<(String, Vec<String>)> {
 
 /// PyStructSequence_SetItem(o, index, value) — STEALS nothing (CPython
 /// keeps its own ref; we clone into the <values> list).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_SetItem`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyStructSequence_SetItem(
     o: PyObjPtr,
@@ -756,6 +839,17 @@ fn structseq_value_of(h: CeHandle) -> Value {
 
 /// PyStructSequence_GetItem(o, index) — borrowed ref (we hand a new
 /// handle per the ce borrow convention).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_GetItem`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through structseq_value_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyStructSequence_GetItem(o: PyObjPtr, index: isize) -> PyObjPtr {
     let h = o as CeHandle;
@@ -770,6 +864,11 @@ pub unsafe extern "C" fn PyStructSequence_GetItem(o: PyObjPtr, index: isize) -> 
 
 /// PyStructSequence_InitType(type, name, fields) — registers a named
 /// structseq type marker (void return per CPython).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_InitType`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyStructSequence_InitType(
     type_: PyObjPtr,
@@ -803,6 +902,14 @@ pub unsafe extern "C" fn PyStructSequence_InitType(
 
 /// PyStructSequence_NewType(desc) — mints a structseq TYPE from a Desc
 /// (name + fields). The descriptor's fields are a NULL-terminated array.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyStructSequence_NewType`
+/// must uphold the CPython contract this symbol implements.
+/// desc: caller-allocated ApxPyStructSequenceDesc with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyStructSequence_NewType(desc: *mut ApxPyStructSequenceDesc) -> PyObjPtr {
     if desc.is_null() || (*desc).name.is_null() {

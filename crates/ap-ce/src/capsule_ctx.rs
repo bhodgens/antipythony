@@ -37,6 +37,8 @@ pub enum CapsuleOp {
 }
 
 /// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — capsule-context dispatch (runtime_ctx) invokes it under the C capsule-op ABI.
 pub type CapsuleFn = unsafe extern "C" fn(op: *const CapsuleOp, out: *mut ErrTbOut) -> c_int;
 
 static CAPSULE_FN: OnceLock<CapsuleFn> = OnceLock::new();

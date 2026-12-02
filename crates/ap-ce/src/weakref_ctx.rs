@@ -33,6 +33,8 @@ pub enum WeakrefOp {
 }
 
 /// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed once by ap-run ce_bridge for the weakref op table.
 pub type WeakrefFn = unsafe extern "C" fn(op: *const WeakrefOp, out: *mut ErrTbOut) -> c_int;
 
 static WEAKREF_FN: OnceLock<WeakrefFn> = OnceLock::new();
