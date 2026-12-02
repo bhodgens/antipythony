@@ -994,7 +994,19 @@ pub(crate) fn gen_throw(
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::I32LeS);
             f.instruction(&Instruction::If(BlockType::Empty));
-            // dead/not-started generator: raise the thrown exc directly
+            // dead/not-started generator: raise the thrown exc directly.
+            // #163: a NEVER-STARTED generator (state == GS_START) must also be
+            // parked CLOSED — the throw does not run the body, so a later
+            // next() must answer exhaustion, not re-run the body from the top.
+            // (state < 0 is already dead: no write needed. Mirrors gen_close.)
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::I32Const(GS_START));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            lget_gen(f, 0);
+            f.instruction(&Instruction::I32Const(GS_CLOSED));
+            sset(f, T_GENERATOR, F_GEN_STATE);
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(1));
             f.instruction(&Instruction::Call(fx::FN_EXC_RAISE));
             f.instruction(&Instruction::Drop); // phantom result (validator)
