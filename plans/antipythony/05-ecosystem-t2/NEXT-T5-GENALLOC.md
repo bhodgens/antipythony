@@ -163,3 +163,20 @@ binary (21:12 MST 2026-12-01), rc=-11:
 - crates/ap-cli/tests/t5_genalloc_differential.rs — the gate.
 - crates/ap-ce/tests/t5genalloc_units.rs — the unit pin.
 - gh #182 commented with the gate outcome; the new wall filed separately.
+
+## 9. Merged-tree re-verification (post merge e571affe = main + this branch)
+
+Merged main @ 8f1c9c7b (sibling t5-lru + ci + scope waves; merge-tree clean,
+0 conflicts) into the branch; rebuilt the release binary (mtime 22:24,
+target-0304c). Re-gated first-hand on the MERGED tree:
+
+- torch chain 3/3 at the gh #185 stop on the merged release binary
+  (rc=-11 each run; the _add_docstr TypeError tail present 3/3; the OLD
+  THPGenerator_initDefaultGenerator blr-NULL trace absent 3/3).
+- Release differentials solo: t5_genalloc 1/0, t5_heaptype 1/0,
+  t5_release_chain_smoke 1/0, t5_entries 1/0, tier_mode 3/0,
+  t5_forkexec 10/0, t5_ctypes 7/0, t5_openfd 2/0, t5_cppfn 2/0,
+  t5_descfunc 2/0, stdlib_modules 52/0, build_ext_gate 8/0,
+  wasm_build_gate 3/0, hybrid_gate 7/0, t5genalloc_units 1/0,
+  t5poison_units 4/0, gh41_errno 12/0 (with CARGO_TARGET_DIR exported —
+  the documented env-dependent class).
