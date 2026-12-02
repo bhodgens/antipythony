@@ -38,19 +38,59 @@ fn scratch_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// True when the skip-to-fail policy is requested (CI sets this; same
+/// contract as `common::reference_or_skip`). Any value other than
+/// empty/"0" counts.
+fn require_reference() -> bool {
+    match std::env::var("AP_REQUIRE_REFERENCE") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    }
+}
+
+/// gh #115 (G09): header-prerequisite failure handler. The old shape
+/// returned `None` on ANY python3.14-config failure and the test then
+/// `return Ok(())`-equivalent succeeded with no skip line — a green CI run
+/// that never compiled or executed the C extension face. Now: under
+/// `AP_REQUIRE_REFERENCE=1` a failed headers helper is a HARD failure
+/// (mirrors the interpreter contract in tests/common/mod.rs), and locally
+/// the skip is visible with the helper's actual stderr surfaced instead of
+/// every error treated as absent tooling.
+fn headers_prereq_failed(why: &str) -> Option<(String, String)> {
+    if require_reference() {
+        panic!("python3.14 headers prerequisite failed ({why}) — AP_REQUIRE_REFERENCE=1");
+    }
+    eprintln!("SKIP: python3.14-config unavailable ({why})");
+    None
+}
+
 fn cpy_compile_args() -> Option<(String, String)> {
-    let inc = Command::new("python3.14-config")
-        .arg("--includes")
-        .output()
-        .ok()?;
-    let ld = Command::new("python3.14-config")
+    let inc = match Command::new("python3.14-config").arg("--includes").output() {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            return headers_prereq_failed(&format!(
+                "--includes exited {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ))
+        }
+        Err(e) => return headers_prereq_failed(&format!("--includes: {e}")),
+    };
+    let ld = match Command::new("python3.14-config")
         .arg("--ldflags")
         .arg("--embed")
         .output()
-        .ok()?;
-    if !(inc.status.success() && ld.status.success()) {
-        return None;
-    }
+    {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            return headers_prereq_failed(&format!(
+                "--ldflags --embed exited {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ))
+        }
+        Err(e) => return headers_prereq_failed(&format!("--ldflags --embed: {e}")),
+    };
     Some((
         String::from_utf8_lossy(&inc.stdout).trim().to_string(),
         String::from_utf8_lossy(&ld.stdout).trim().to_string(),
@@ -69,7 +109,10 @@ fn t5_heaptype_fromspec_instantiate_byte_exact_vs_cpython() {
         return;
     };
     let Some((includes, _ldflags)) = cpy_compile_args() else {
-        return; // python3.14-config absent — clean skip (suite convention).
+        // gh #115: this branch now only runs on a LOCAL (non-AP_REQUIRE_REFERENCE)
+        // box — the helper panics on prerequisite failure under CI strictness and
+        // prints a visible SKIP: line with the tool's stderr otherwise.
+        return;
     };
     let dir = scratch_dir("d1");
     let dir_str = dir.to_string_lossy().to_string();
@@ -98,7 +141,12 @@ fn t5_heaptype_fromspec_instantiate_byte_exact_vs_cpython() {
     // -I<ce-examples> so the #include "apx_cpython_compat.h" resolves).
     let cpy_so = dir.join("htmod.so");
     let ce_examples = root.join("tests").join("ce-examples");
-    let cc = Command::new("cc")
+    // gh #116 (G10): -undefined dynamic_lookup is the Darwin unresolved-symbol
+    // form; GNU ld (Linux CI) does not accept it. Gate exactly like the
+    // production build-ext arm (crates/ap-cli/src/build_ext.rs:188-190):
+    // ELF -shared leaves undefined symbols legal by default.
+    let mut cc_build = Command::new("cc");
+    cc_build
         .arg("-shared")
         .arg("-fPIC")
         .arg("-DAPX_CPYTHON_BUILD")
@@ -108,11 +156,11 @@ fn t5_heaptype_fromspec_instantiate_byte_exact_vs_cpython() {
         .arg("-O2")
         .arg(&ht_c)
         .arg("-o")
-        .arg(&cpy_so)
-        .arg("-undefined")
-        .arg("dynamic_lookup")
-        .output()
-        .expect("spawn cc (CPython arm)");
+        .arg(&cpy_so);
+    if cfg!(target_os = "macos") {
+        cc_build.arg("-undefined").arg("dynamic_lookup");
+    }
+    let cc = cc_build.output().expect("spawn cc (CPython arm)");
     assert!(
         cc.status.success(),
         "CPython-arm cc failed: {}",
