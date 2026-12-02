@@ -98,20 +98,132 @@ pub fn utf_7_encode(text: &[u8], _errors: &str) -> Result<Vec<u8>, crate::Flow> 
 }
 
 /// UTF-7 decode: '+' introduces a modified-base64 run terminated by '-' (or
-/// end / non-base64 char); everything else passes through as ASCII.
-pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+/// end / non-base64 char); everything else passes through as ASCII. Mirrors
+/// CPython's `PyUnicode_DecodeUTF7Stateful` (Objects/unicodeobject.c):
+///
+/// * a high byte outside a shift is `'unexpected special character'`;
+/// * a high byte that terminates an EMPTY shift (`b"+\x80"`) is
+///   `'ill-formed sequence'`, one that terminates a run of < 1 unit is
+///   `'partial character in shift sequence'`, and one that terminates a
+///   complete run is an ordinary special byte after the units are flushed;
+/// * a run left open at EOF is `'unterminated shift sequence'` unless it
+///   decoded at least one unit, left no whole unused sextet / non-zero
+///   remainder, and did not end on a dangling high surrogate.
+///
+/// Raises carry `.encoding == 'utf7'` (the C-level name CPython reports) and
+/// the FULL input as `.object`.
+fn utf7_err(b: &[u8], start: usize, end: usize, reason: &str) -> crate::Flow {
+    super::decode_err_raw("utf7", b, start, end, reason)
+}
+
+/// How a modified-base64 run ended, in CPython's terms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunEnd {
+    /// A whole unused sextet remains ('partial character in shift sequence').
+    Partial,
+    /// Only sub-sextet non-zero padding remains ('non-zero padding bits ...').
+    PaddingBad,
+    /// No base64 content at all ('ill-formed sequence').
+    Empty,
+    /// Whole UTF-16 units, zero padding — terminated normally.
+    Clean,
+}
+
+/// Append the code points for a UTF-16BE unit run (surrogate pairs folded, a
+/// lone surrogate emitted as its own code point).
+fn emit_units(out: &mut Vec<u8>, units: &[u16]) {
+    emit_units_trimmed(out, units, false)
+}
+
+/// `drop_dangling_high`: CPython buffers a pending high surrogate until the
+/// next unit arrives; when the run ends in an ERROR that buffer is discarded
+/// (`b"+2AA\x80"` -> just U+FFFD), while a clean terminator flushes it
+/// (`b"+2AA-"` -> '\ud800').
+fn emit_units_trimmed(out: &mut Vec<u8>, units: &[u16], drop_dangling_high: bool) {
+    let end = if drop_dangling_high
+        && matches!(units.last(), Some(&u) if (0xD800..0xDC00).contains(&u))
+    {
+        units.len() - 1
+    } else {
+        units.len()
+    };
+    let mut k = 0usize;
+    while k < end {
+        let u = units[k];
+        if (0xD800..0xDC00).contains(&u) && k + 1 < end {
+            let lo = units[k + 1];
+            if (0xDC00..0xE000).contains(&lo) {
+                let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + (lo as u32 - 0xDC00);
+                if let Some(ch) = char::from_u32(cp) {
+                    push_ch(out, ch);
+                }
+                k += 2;
+                continue;
+            }
+        }
+        // B2/F1 (issue #48): a lone surrogate unit is a legal utf-7 payload
+        // (`b'+2AA-'` -> '\ud800', CPython 3.14.7) — emit the CODE POINT.
+        ap_obj::wtf8::push_cp(out, u as u32);
+        k += 1;
+    }
+}
+
+/// Apply a non-strict handler to one reported span. Returns false when the
+/// handler does not recover (strict / unimplemented), so the caller raises.
+/// `backslashreplace` is CPython's per-byte `\xNN` rendering of the span.
+fn span_action(
+    out: &mut Vec<u8>,
+    handler: super::DecHandler,
+    bs: bool,
+    b: &[u8],
+    start: usize,
+    end: usize,
+) -> bool {
+    if bs {
+        for byte in &b[start..end] {
+            out.extend_from_slice(format!("\\x{:02x}", byte).as_bytes());
+        }
+        return true;
+    }
+    match handler {
+        super::DecHandler::Replace => {
+            ap_obj::wtf8::push_cp(out, 0xFFFD);
+            true
+        }
+        super::DecHandler::Ignore => true,
+        _ => false,
+    }
+}
+
+pub fn utf_7_decode(b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
+    let handler = super::dec_handler_of(errors);
+    let bs = errors == "backslashreplace";
     let mut out: Vec<u8> = Vec::new();
+    let n = b.len();
     let mut i = 0usize;
-    while i < b.len() {
+    while i < n {
         if b[i] != b'+' {
-            // direct byte (high bytes are an error in strict utf-7, but the
-            // vendored codecs pass them through — documented v0 relaxation)
+            if b[i] >= 0x80 {
+                // gh #86: utf-7 direct content is 7-bit. The legacy arm
+                // emitted U+0080..U+00FF; CPython raises
+                // 'unexpected special character' over the byte's own span.
+                if !span_action(&mut out, handler, bs, b, i, i + 1) {
+                    return Err(utf7_err(b, i, i + 1, "unexpected special character"));
+                }
+                i += 1;
+                continue;
+            }
             push_ch(&mut out, b[i] as char);
             i += 1;
             continue;
         }
+        let shift_start = i;
         i += 1;
-        if i < b.len() && b[i] == b'-' {
+        if i >= n {
+            // A bare '+' at EOF decodes to nothing (CPython).
+            continue;
+        }
+        if b[i] == b'-' {
             out.push(b'+');
             i += 1;
             continue;
@@ -120,53 +232,93 @@ pub fn utf_7_decode(b: &[u8], _errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, 
         let mut acc: u32 = 0;
         let mut nbits = 0u32;
         let mut units: Vec<u16> = Vec::new();
-        while i < b.len() && b[i] != b'-' {
-            let c = b[i] as char;
+        while i < n {
+            let c = b[i];
             let v = match c {
-                'A'..='Z' => c as u32 - 'A' as u32,
-                'a'..='z' => c as u32 - 'a' as u32 + 26,
-                '0'..='9' => c as u32 - '0' as u32 + 52,
-                '+' => 62,
-                '/' => 63,
+                b'A'..=b'Z' => (c - b'A') as u32,
+                b'a'..=b'z' => (c - b'a') as u32 + 26,
+                b'0'..=b'9' => (c - b'0') as u32 + 52,
+                b'+' => 62,
+                b'/' => 63,
                 _ => break,
             };
             acc = (acc << 6) | v;
             nbits += 6;
-            if nbits >= 16 {
+            while nbits >= 16 {
                 units.push(((acc >> (nbits - 16)) & 0xFFFF) as u16);
                 nbits -= 16;
-                acc &= (1 << nbits) - 1;
-            }
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'-' {
-            i += 1;
-        }
-        let units16: Vec<u16> = units;
-        // UTF-16BE units -> chars (surrogate pairs included)
-        let mut k = 0usize;
-        let mut buf: Vec<u16> = Vec::new();
-        while k < units16.len() {
-            let u = units16[k];
-            if (0xD800..0xDC00).contains(&u) && k + 1 < units16.len() {
-                // high surrogate
-                let lo = units16[k + 1];
-                if (0xDC00..0xE000).contains(&lo) {
-                    let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + (lo as u32 - 0xDC00);
-                    buf.clear();
-                    if let Some(ch) = char::from_u32(cp) {
-                        push_ch(&mut out, ch);
-                    }
-                    k += 2;
-                    continue;
+                if nbits == 0 {
+                    acc = 0;
+                } else {
+                    acc &= (1u32 << nbits) - 1;
                 }
             }
-            // B2/F1 (issue #48): a lone surrogate unit is a legal utf-7
-            // payload (`b'+2AA-'` -> '\ud800', CPython 3.14.7) — emit the
-            // CODE POINT, not a `char` (which cannot hold one).
-            ap_obj::wtf8::push_cp(&mut out, u as u32);
-            k += 1;
+            i += 1;
         }
+        // A run is "clean" when it produced a unit and left nothing that a
+        // CPython terminator check rejects: a whole unused sextet (>= 6 bits)
+        // is 'partial character in shift sequence', a smaller non-zero
+        // remainder is 'non-zero padding bits in shift sequence'.
+        let run_state = if nbits >= 6 {
+            RunEnd::Partial
+        } else if acc != 0 {
+            RunEnd::PaddingBad
+        } else if units.is_empty() {
+            RunEnd::Empty
+        } else {
+            RunEnd::Clean
+        };
+        if i >= n {
+            let dangling_high = matches!(units.last(), Some(&u) if (0xD800..0xDC00).contains(&u));
+            if matches!(run_state, RunEnd::Clean) && !dangling_high {
+                emit_units(&mut out, &units);
+            } else {
+                emit_units_trimmed(&mut out, &units, true);
+                if !span_action(&mut out, handler, bs, b, shift_start, n) {
+                    return Err(utf7_err(b, shift_start, n, "unterminated shift sequence"));
+                }
+            }
+            continue;
+        }
+        if b[i] >= 0x80 {
+            // high byte terminating the shift
+            let (reason, span) = match run_state {
+                RunEnd::Clean => ("unexpected special character", (i, i + 1)),
+                RunEnd::Empty => ("ill-formed sequence", (shift_start, i + 1)),
+                RunEnd::Partial => ("partial character in shift sequence", (shift_start, i + 1)),
+                RunEnd::PaddingBad => (
+                    "non-zero padding bits in shift sequence",
+                    (shift_start, i + 1),
+                ),
+            };
+            // a clean run is flushed first; an errored run drops a pending
+            // high surrogate, exactly like CPython's abandoned pair buffer.
+            emit_units_trimmed(&mut out, &units, true);
+            if !span_action(&mut out, handler, bs, b, span.0, span.1) {
+                return Err(utf7_err(b, span.0, span.1, reason));
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'-' {
+            if matches!(run_state, RunEnd::Clean) {
+                emit_units(&mut out, &units);
+            } else {
+                let reason = match run_state {
+                    RunEnd::Partial => "partial character in shift sequence",
+                    RunEnd::PaddingBad => "non-zero padding bits in shift sequence",
+                    _ => "ill-formed sequence",
+                };
+                emit_units_trimmed(&mut out, &units, true);
+                if !span_action(&mut out, handler, bs, b, shift_start, i + 1) {
+                    return Err(utf7_err(b, shift_start, i + 1, reason));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // other ASCII terminator: the shift ends and the byte is re-processed
+        emit_units(&mut out, &units);
     }
     Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
 }
