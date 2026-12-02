@@ -1752,3 +1752,189 @@ fn fused_opcodes_carry_no_site_and_are_not_jumps() {
         assert_eq!(op.jump_target(), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #178: finally inline copies must not double-run / self-catch.
+// Structural pins for the entered-flag guard emission (the differential
+// behavior gate lives in ap-run/tests/issue178_finally_arc_differential.rs).
+// ---------------------------------------------------------------------------
+
+fn try_stmt(body: Vec<Stmt>, handlers: Vec<ExceptHandler>, finalbody: Vec<Stmt>) -> Stmt {
+    Stmt::Try(TryStmt {
+        body,
+        handlers,
+        orelse: vec![],
+        finalbody,
+    })
+}
+
+fn print_call(msg: &str) -> Stmt {
+    Stmt::ExprStmt(Expr::Call(
+        Box::new(name("print")),
+        vec![Arg::Pos(Expr::LitStr(msg.to_string()))],
+        1,
+    ))
+}
+
+fn count_instr(c: &CodeObject, f: impl Fn(&Instr) -> bool) -> usize {
+    c.instrs.iter().filter(|i| f(i)).count()
+}
+
+#[test]
+fn issue178_try_finally_emits_entered_flag_ops() {
+    // try/finally: region-entry CLR + (guard JIT + copy SET) once each;
+    // the unwind epilogue carries the #178 re-entry guard.
+    let f = fn_def(
+        "g",
+        &[],
+        vec![try_stmt(vec![Stmt::Pass], vec![], vec![print_call("f")])],
+    );
+    let c = must_lower(&f);
+    assert!(
+        c.local_names.is_empty() || !c.local_names.iter().any(|n| n == "<finally_entered>"),
+        "entered flag is a HIDDEN slot: {:?} (S-02-2 sync discipline)",
+        c.local_names
+    );
+    assert!(
+        count_instr(&c, |i| matches!(i, Instr::JumpIfTrue(_))) >= 1,
+        "unwind epilogue has the entered guard: {:?}",
+        c.instrs
+    );
+    assert!(
+        count_instr(&c, |i| matches!(i, Instr::LoadConstFalse)) >= 1,
+        "region entry zeroes the flag"
+    );
+    assert!(
+        count_instr(&c, |i| matches!(i, Instr::LoadConstTrue)) >= 1,
+        "unwind epilogue sets the flag"
+    );
+}
+
+#[test]
+fn issue178_break_copy_lowers_inside_arc_and_sets_flag() {
+    // for: try: break finally: raise — the inline copy sits INSIDE the
+    // arc (zero-cost-table design) but emits flag SET before its body so
+    // the epilogue guard can skip the double-run.
+    let inner = try_stmt(
+        vec![Stmt::Break],
+        vec![],
+        vec![Stmt::Raise(
+            Some(Expr::Call(
+                Box::new(name("ValueError")),
+                vec![Arg::Pos(Expr::LitStr("v".into()))],
+                1,
+            )),
+            None,
+        )],
+    );
+    let f = fn_def(
+        "g",
+        &[],
+        vec![Stmt::For(
+            Target::Name("i".into()),
+            Expr::List(vec![lit(0)]),
+            vec![inner],
+            vec![],
+        )],
+    );
+    let c = must_lower(&f);
+    // flag SET (LoadConstTrue) + guard (JumpIfTrue) present
+    assert!(
+        count_instr(&c, |i| matches!(i, Instr::LoadConstTrue)) >= 2,
+        "inline copy AND unwind epilogue both set the flag: {:?}",
+        c.instrs
+    );
+    assert!(
+        count_instr(&c, |i| matches!(i, Instr::JumpIfTrue(_))) >= 1,
+        "epilogue guard emitted"
+    );
+    // the arc still covers the copy pcs (the guard, not range surgery,
+    // makes them safe — pins the design choice):
+    let arc = c.excs.entries().iter().next().expect("finally arc");
+    let first_raise = c
+        .instrs
+        .iter()
+        .position(|i| matches!(i, Instr::Raise { .. }))
+        .expect("copy raise emitted");
+    assert!(
+        (arc.start as usize) <= first_raise && first_raise < (arc.end as usize),
+        "copy raise pc {first_raise} inside arc {:?} (guard-protected by design)",
+        arc
+    );
+}
+
+#[test]
+fn issue178_break_inside_loop_containing_region_skips_copy() {
+    // try: { for: break } finally: F — the break does NOT leave the
+    // finally's region (region opened OUTSIDE the firing loop), so no
+    // inline copy fires: exactly one finalbody run (the epilogue).
+    // (Trunk inlined at every break, printing 'f' early + epilogue.)
+    let inner = Stmt::For(
+        Target::Name("i".into()),
+        Expr::List(vec![lit(0)]),
+        vec![Stmt::Break],
+        vec![],
+    );
+    let f = fn_def(
+        "g",
+        &[],
+        vec![try_stmt(vec![inner], vec![], vec![print_call("F")])],
+    );
+    let c = must_lower(&f);
+    // print('F') appears via the flag ops: with no inline copy fired,
+    // the flag is set exactly once (the unwind epilogue) — trunk fired
+    // an early inline copy at every break (sets >= 2).
+    let sets = count_instr(&c, |i| matches!(i, Instr::LoadConstTrue));
+    let clears = count_instr(&c, |i| matches!(i, Instr::LoadConstFalse));
+    assert_eq!(
+        sets, 1,
+        "only the unwind epilogue sets the flag (no inline copy at a loop-local break)"
+    );
+    assert!(clears >= 1, "entry CLR emitted");
+}
+
+#[test]
+fn issue178_tef_arc_excludes_normal_epilogue() {
+    // try/except/finally: the OUTER arc must end at the normal-epilogue
+    // head (untrusted pc space for #178 d8b), and the matcher arc handler
+    // must be the guard head, not the matcher type-expr.
+    let f = fn_def(
+        "g",
+        &[],
+        vec![try_stmt(
+            vec![Stmt::Pass],
+            vec![ExceptHandler {
+                ty: Some(name("ValueError")),
+                name: None,
+                body: vec![Stmt::Pass],
+            }],
+            vec![print_call("f")],
+        )],
+    );
+    let c = must_lower(&f);
+    let outer = c
+        .excs
+        .entries()
+        .iter()
+        .find(|e| e.depth == 0)
+        .expect("outer arc");
+    // The outer arc's handler is the unwind-epilogue guard head: the
+    // instruction there is LoadFast(flag) followed by JumpIfTrue.
+    let h = outer.handler as usize;
+    assert!(
+        matches!(c.instrs[h], Instr::LoadFast(_)),
+        "outer arc handler heads at the guard LoadFast: {:?}",
+        &c.instrs[h]
+    );
+    assert!(
+        matches!(c.instrs[h + 1], Instr::JumpIfTrue(_)),
+        "guard JumpIfTrue follows"
+    );
+    // The arc's end is <= the guard head: the normal epilogue copy (which
+    // sits between body end and the unwind copy) is OUTSIDE [start,end).
+    assert!(
+        outer.end <= outer.handler,
+        "outer arc ends at/before the unwind epilogue head: {:?}",
+        outer
+    );
+}
