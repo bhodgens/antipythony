@@ -202,13 +202,69 @@ fn typed_binop_table_covers_arith_family() {
     assert!(typed_binop(rt::OP_ADD));
     assert!(typed_binop(rt::OP_SUB));
     assert!(typed_binop(rt::OP_MUL));
-    assert!(typed_binop(rt::OP_DIV));
+    // Issue #177: Python `/` is TRUE division (7/2 == 3.5) — the typed i64
+    // fast path has sdiv (truncating), so OP_DIV must NEVER be admitted to
+    // a typed region. The boxed twin's h_binop TrueDiv arm owns int/int `/`.
+    // (Pre-#177 this pinned the admission itself — a value bug, not a
+    // gate loosening: the tier-1 route returned Int 3 where CPython
+    // returns Float 3.5.)
+    assert!(
+        !typed_binop(rt::OP_DIV),
+        "OP_DIV must stay OUT of the typed family (sdiv truncates; Python / is true division)"
+    );
     assert!(typed_binop(rt::OP_FLOORDIV));
     assert!(typed_binop(rt::OP_MOD));
     // Shifts/bitops excluded from the v0 slice.
     assert!(!typed_binop(rt::OP_LSHIFT));
     assert!(!typed_binop(rt::OP_BAND));
     assert!(!typed_binop(rt::OP_POW));
+}
+
+/// Issue #177 finder gate: a body whose only traffic is `a / b` over
+/// mono-int-hot operands must NOT admit a typed region (the Div block is
+/// disqualified as an untyped binop; the whole body stays boxed, where
+/// h_binop TrueDiv produces the CPython-exact float).
+#[test]
+fn truediv_body_is_never_typed_region_member() {
+    // def f(a, b): return a / b
+    let div_body = vec![Stmt::Return(Some(Expr::BinOp(
+        BinOp::Div,
+        Box::new(Expr::Name("a".into())),
+        Box::new(Expr::Name("b".into())),
+        0,
+    )))];
+    let f = fn_def(div_body);
+    let func = lower_fn(&f).expect("lower");
+    let snaps = mono_int_snapshots(&func);
+    let info = infer(&func, &snaps);
+    let plan = plan_regions(&func, &info);
+    // No region may cover the BinOp(Div) block.
+    for (bi, block) in func.blocks.iter().enumerate() {
+        if block
+            .insts
+            .iter()
+            .any(|i| matches!(i, ap_codegen_native::cfg::Inst::BinOp(BinOp::Div, ..)))
+        {
+            assert!(
+                !plan.regions.iter().any(|r| r.contains(bi as u32)),
+                "issue #177: BinOp(Div) block {bi} admitted into a typed region"
+            );
+            // The boxed-block diagnostic must name the untyped-binop reason.
+            let why = plan
+                .boxed_blocks
+                .iter()
+                .find(|(b, _)| *b == bi as u32)
+                .map(|(_, w)| *w);
+            assert_eq!(why, Some("untyped binop"));
+        }
+    }
+    // And compile_tier1 must degrade to None (twin-only), never a
+    // fast path over a Div.
+    let t1 = compile_tier1(&func, &snaps, 0).expect("compile must not fail");
+    assert!(
+        t1.is_none() || t1.as_ref().expect("t1").regions == 0,
+        "issue #177: tier-1 admitted a typed region for a pure a/b body"
+    );
 }
 
 // ---------------------------------------------------------------------------

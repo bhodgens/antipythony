@@ -2317,9 +2317,15 @@ fn emit_typed_binop(
             guard_or_tail(fb, bad, tail);
             r
         }
-        BinOp::Div | BinOp::FloorDiv => {
+        BinOp::FloorDiv => {
             // Zero divisor raises in Python — the TWIN owns that path.
             // Guard BEFORE dividing (sdiv would trap the process).
+            // Issue #177: BinOp::Div is NOT here — Python `/` is true
+            // division (7/2 == 3.5), which has no smi-exact i64 lowering.
+            // The finder excludes OP_DIV (region.rs::typed_binop), and if
+            // any other path ever mints Div into a region, the `_` arm
+            // below fail-closes with an unconditional tail-jump to the
+            // boxed twin (h_binop TrueDiv), never a silent truncation.
             let zero = fb.ins().iconst(types::I64, 0);
             let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
             guard_or_tail(fb, is_zero, tail);

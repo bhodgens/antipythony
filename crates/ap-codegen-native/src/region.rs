@@ -10,7 +10,7 @@
 //! A REGION is a maximal stretch of blocks B_i..B_j such that:
 //! 1. every member block is ELIGIBLE (only unboxable traffic: smi
 //!    constants, LoadLocal/StoreLocal across unboxable temps, typed BinOp
-//!    (add/sub/mul/div/floordiv/mod), relational Compare, Truthy), and
+//!    (add/sub/mul/floordiv/mod), relational Compare, Truthy), and
 //! 2. the only edge from OUTSIDE the stretch into a member lands on B_i
 //!    (single entry — checked over predecessor sets).
 //!
@@ -48,14 +48,22 @@ impl TypedRegion {
     }
 }
 
-/// Whether one BinOp opcode has i64-native typed semantics (the +-*/ plus
+/// Whether one BinOp opcode has i64-native typed semantics (the +,-,*,
 /// floordiv/mod family; div-zero and range failures side-exit). Shifts and
 /// bitops are excluded from the v0 slice (rhs-range guards are subtler;
 /// they land behind a dedicated probe later).
+///
+/// Issue #177: `OP_DIV` (Python `/`) is EXCLUDED. CPython `/` is always
+/// true division (S-01-6): `7 / 2 == 3.5`, never the truncated integer
+/// quotient `sdiv` would produce. There is no smi-exact i64 lowering for
+/// it — the boxed twin's `h_binop` `TrueDiv` arm (runtime.rs `decode_binop:
+/// OP_DIV => TrueDiv` → `true_div_int_int`) owns int/int `/` and is
+/// CPython-exact. Admitting Div here made the tier-1 fast path silently
+/// return an Int where CPython returns a Float.
 pub fn typed_binop(code: i64) -> bool {
     matches!(
         code,
-        rt::OP_ADD | rt::OP_SUB | rt::OP_MUL | rt::OP_DIV | rt::OP_FLOORDIV | rt::OP_MOD
+        rt::OP_ADD | rt::OP_SUB | rt::OP_MUL | rt::OP_FLOORDIV | rt::OP_MOD
     )
 }
 
