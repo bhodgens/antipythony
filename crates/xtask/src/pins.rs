@@ -75,8 +75,16 @@ const MANIFEST_HEADER: &str = "\
 #                      (or repo-relative path for non-corpus pin files)
 #   family             corpus family dir name under tests/corpus/
 #                      (omit for explicit-path cases)
-#   hosts              per-host recorded pins: '<key>' or '<key>:<sha256>'
-#                      (key = <os>-<arch>, e.g. darwin-aarch64)
+#   hosts              per-host recorded pins: '<key>' or '<key>:<spec>'
+#                      (key = <os>-<arch>, e.g. darwin-aarch64).
+#                      <spec> is either a bare sha256 — the stdout
+#                      (primary) channel ONLY — or the per-channel form
+#                      '<sha>,err=<sha>,rc=<sha>' style:
+#                      'out=<sha>,err=<sha>,rc=<sha>' (any subset; stdout/
+#                      stderr/exit aliases accepted). G12 (gh #118): each
+#                      recorded digest is checked against ITS channel's pin
+#                      file only — a bare stdout digest can never excuse a
+#                      drifted .err/.rc, and vice versa.
 #   host_independent   true = bytes verified identical on every listed host
 #   host_dependent     true = bytes carry host ABI dialect (errno numbers,
 #                      select surface, libm ulp, interpreter paths) — every
@@ -188,12 +196,38 @@ fn parse_string_list(v: &str) -> Result<Vec<String>, String> {
         return Err(format!("value must be a bracketed list: {v}"));
     };
     let mut out = Vec::new();
-    for part in inner.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
+    // Quote-aware comma split: G12 per-channel specs carry commas INSIDE
+    // the quoted entry ("key:out=..,err=..,rc=.."), so a blind split(',')
+    // would shred them. Commas inside "..." are content.
+    let mut item = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in inner.chars() {
+        if escaped {
+            item.push(c);
+            escaped = false;
             continue;
         }
-        out.push(unquote(part)?);
+        match c {
+            '\\' if in_quote => {
+                item.push(c);
+                escaped = true;
+            }
+            '"' => {
+                item.push(c);
+                in_quote = !in_quote;
+            }
+            ',' if !in_quote => {
+                if !item.trim().is_empty() {
+                    out.push(unquote(&item)?);
+                }
+                item.clear();
+            }
+            _ => item.push(c),
+        }
+    }
+    if !item.trim().is_empty() {
+        out.push(unquote(&item)?);
     }
     Ok(out)
 }
@@ -202,19 +236,118 @@ fn parse_hosts_list(v: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let items = parse_string_list(v)?;
     let mut out = Vec::new();
     for item in items {
-        // 'key' or 'key:sha256hex' — ':' only separates at the first colon
-        // because host keys never contain one.
-        if let Some((k, h)) = item.split_once(':') {
-            let h = h.trim();
-            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("bad pin hash for host {k}: {h}"));
-            }
-            out.push((k.trim().to_string(), Some(h.to_lowercase())));
+        // 'key', 'key:sha256hex' (primary/stdout channel), or the G12
+        // per-channel form 'key:out=<hex>,err=<hex>,rc=<hex>' (any subset
+        // of channels; aliases stdout/stderr/exit accepted). ':' only
+        // separates at the first colon because host keys never contain one.
+        if let Some((k, spec)) = item.split_once(':') {
+            validate_host_spec(spec)?;
+            out.push((k.trim().to_string(), Some(spec.trim().to_lowercase())));
         } else {
             out.push((item.clone(), None));
         }
     }
     Ok(out)
+}
+
+/// The three output channels a corpus case pins. `Out` is the primary
+/// channel (stdout); `None` suffixes (single-file `.txt` pins) belong to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// stdout (`.out` / `.stdout` / `.txt` / suffix-less).
+    Out,
+    /// stderr (`.err` / `.stderr`).
+    Err,
+    /// exit code (`.rc` / `.exit`).
+    Rc,
+}
+
+impl Channel {
+    /// Suffixes (in probe order) that carry this channel within a case group.
+    pub fn suffixes(self) -> &'static [&'static str] {
+        match self {
+            Channel::Out => &[".out", ".stdout", ".txt", ""],
+            Channel::Err => &[".err", ".stderr"],
+            Channel::Rc => &[".rc", ".exit"],
+        }
+    }
+    fn from_spec_name(name: &str) -> Option<Channel> {
+        match name {
+            "out" | "stdout" => Some(Channel::Out),
+            "err" | "stderr" => Some(Channel::Err),
+            "rc" | "exit" => Some(Channel::Rc),
+            _ => None,
+        }
+    }
+    /// Canonical spec name for this channel (`out`/`err`/`rc`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Out => "out",
+            Channel::Err => "err",
+            Channel::Rc => "rc",
+        }
+    }
+}
+
+impl std::fmt::Display for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+fn is_sha_hex(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate a hosts-entry digest spec: either a bare 64-hex digest (legacy
+/// primary-channel form) or a comma-separated `channel=<64hex>` list.
+fn validate_host_spec(spec: &str) -> Result<(), String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("empty pin digest spec".to_string());
+    }
+    if spec.contains('=') {
+        let mut seen: Vec<Channel> = Vec::new();
+        for part in spec.split(',') {
+            let Some((ch, hex)) = part.split_once('=') else {
+                return Err(format!("per-channel spec part must be channel=hex: {part}"));
+            };
+            let Some(channel) = Channel::from_spec_name(ch.trim()) else {
+                return Err(format!("unknown pin channel `{ch}` (out/err/rc)"));
+            };
+            if !is_sha_hex(hex.trim()) {
+                return Err(format!("bad pin hash for channel {ch}: {hex}"));
+            }
+            if seen.contains(&channel) {
+                return Err(format!("duplicate channel `{ch}` in pin spec"));
+            }
+            seen.push(channel);
+        }
+        Ok(())
+    } else {
+        if !is_sha_hex(spec) {
+            return Err(format!("bad pin hash: {spec}"));
+        }
+        Ok(())
+    }
+}
+
+/// Decompose a validated hosts-entry spec into per-channel digests.
+pub fn host_spec_digests(spec: &str) -> Vec<(Channel, String)> {
+    let spec = spec.trim();
+    if spec.contains('=') {
+        spec.split(',')
+            .filter_map(|part| {
+                let (ch, hex) = part.split_once('=')?;
+                Some((
+                    Channel::from_spec_name(ch.trim())?,
+                    hex.trim().to_lowercase(),
+                ))
+            })
+            .collect()
+    } else {
+        vec![(Channel::Out, spec.to_lowercase())]
+    }
 }
 
 impl Manifest {
@@ -626,6 +759,20 @@ pub struct SurveyCounts {
     pub by_host: BTreeMap<String, usize>,
 }
 
+/// The discovered pin file carrying `channel` within a case group (first
+/// suffix match in canonical probe order). `None` = the channel is not
+/// recorded on disk for this case.
+fn channel_file<'a>(group: &[&'a DiscoveredPin], channel: Channel) -> Option<&'a DiscoveredPin> {
+    for suf in channel.suffixes() {
+        for p in group {
+            if p.suffix == *suf {
+                return Some(*p);
+            }
+        }
+    }
+    None
+}
+
 /// Pure check over (discovered pins, manifest, host). Deterministic; unit
 /// tests drive this directly with synthetic fixtures.
 pub fn check(pins: &[DiscoveredPin], m: &Manifest, host: &str) -> (Vec<Finding>, SurveyCounts) {
@@ -680,47 +827,52 @@ pub fn check(pins: &[DiscoveredPin], m: &Manifest, host: &str) -> (Vec<Finding>,
         // Hash enforcement: entries whose host key matches the CURRENT host
         // (or host_independent cases, which carry one hash list for every
         // host under `pin_sha256`-style keys) must equal the file bytes.
-        // H10: the check used to hash the `.out` primary channel ONLY, so a
-        // drifted `.err`/`.rc` pin slipped through. Every recorded hash is
-        // now matched against EVERY discovered pin file; a hash that matches
-        // no file is itself a finding (stale pin entry).
+        // G12 (gh #118): the H10 shape asked whether a recorded hash matched
+        // ANY discovered file in the group — an existential, so corrupting
+        // `.err`/`.rc` while leaving `.out` unchanged still passed (the
+        // stored stdout hash kept matching stdout). Enforcement is now
+        // per-channel: every recorded digest binds to the ONE channel it
+        // names (legacy bare digests bind to the primary/stdout channel —
+        // never to any file), and a recorded channel whose file is absent
+        // from the group is itself a finding. `--fix` records all three
+        // channels explicitly so regenerated entries police each one
+        // independently.
         for (hk, sha) in &e.hosts {
             let Some(sha) = sha else { continue };
             let applies = hk == host || hk == "any" || e.host_independent;
             if !applies {
                 continue;
             }
-            let mut matched_here = false;
-            for p in group.iter() {
-                if &p.sha256 == sha {
-                    matched_here = true;
+            for (channel, want) in host_spec_digests(sha) {
+                match channel_file(group, channel) {
+                    Some(p) if p.sha256 == want => {}
+                    Some(p) => findings.push(Finding::PinDrift {
+                        rel: p.rel.clone(),
+                        want,
+                        got: p.sha256.clone(),
+                    }),
+                    None => {
+                        // The recorded channel has no pin file on disk:
+                        // report against the primary channel for a stable
+                        // message, naming all available suffixes.
+                        let suffixes: Vec<&str> = group.iter().map(|p| p.suffix.as_str()).collect();
+                        let primary = channel_file(group, Channel::Out);
+                        findings.push(Finding::PinDrift {
+                            rel: primary
+                                .map(|p| p.rel.clone())
+                                .unwrap_or_else(|| map_key.clone()),
+                            want,
+                            got: format!(
+                                "no pin file for channel {channel} (suffixes present: {})",
+                                if suffixes.is_empty() {
+                                    "<none>".to_string()
+                                } else {
+                                    suffixes.join(",")
+                                }
+                            ),
+                        });
+                    }
                 }
-            }
-            if !matched_here {
-                // No pin file carries this hash: either the pin drifted or
-                // the entry is stale. Report against the primary channel for
-                // a stable message, naming all available suffixes.
-                let suffixes: Vec<&str> = group.iter().map(|p| p.suffix.as_str()).collect();
-                let primary = group.iter().find(|p| {
-                    p.suffix == ".out"
-                        || p.suffix == ".stdout"
-                        || p.suffix == ".txt"
-                        || p.suffix.is_empty()
-                });
-                findings.push(Finding::PinDrift {
-                    rel: primary
-                        .map(|p| p.rel.clone())
-                        .unwrap_or_else(|| map_key.clone()),
-                    want: sha.clone(),
-                    got: format!(
-                        "no pin file matches (suffixes present: {})",
-                        if suffixes.is_empty() {
-                            "<none>".to_string()
-                        } else {
-                            suffixes.join(",")
-                        }
-                    ),
-                });
             }
         }
         if let Some(src) = &e.source {
@@ -882,7 +1034,23 @@ pub struct FixOutcome {
     pub case: String,
     pub wrote: Vec<String>,
     pub primary_sha256: String,
+    /// G12 (gh #118): per-channel digests of the regenerated triple —
+    /// `--fix` prints these as a `key:out=<hex>,err=<hex>,rc=<hex>` hosts
+    /// spec so the manifest entry polices stdout, stderr AND exit
+    /// independently (the legacy bare-digest form binds only stdout).
+    pub channel_digests: Vec<(Channel, String)>,
     pub host: String,
+}
+
+impl FixOutcome {
+    /// The hosts-list entry value --fix re-recorded, ready to paste.
+    pub fn digest_spec(&self) -> String {
+        self.channel_digests
+            .iter()
+            .map(|(c, h)| format!("{c}={h}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// Regenerate one corpus triple from the live reference. Pure-filesystem
@@ -936,10 +1104,16 @@ pub fn fix_case(root: &Path, case_name: &str) -> Result<FixOutcome, String> {
     )
     .map_err(|e| format!("write pin: {e}"))?;
     wrote.push(format!("{rc_suf}"));
+    let channel_digests = vec![
+        (Channel::Out, sha256_hex(&masked_out)),
+        (Channel::Err, sha256_hex(&masked_err)),
+        (Channel::Rc, sha256_hex(rc_text.as_bytes())),
+    ];
     Ok(FixOutcome {
         case: case_name.to_string(),
         wrote,
         primary_sha256: sha256_hex(&masked_out),
+        channel_digests,
         host: current_host_key(),
     })
 }
@@ -1052,9 +1226,14 @@ pub fn run(argv: &[String], root: &Path) -> ! {
                     o.host
                 );
                 println!(
+                    "pins --fix: per-channel digests (G12): hosts = [\"{}:{}\"] \\\n                     — record ALL three channels; a bare digest binds only the stdout channel.",
+                    o.host,
+                    o.digest_spec()
+                );
+                println!(
                     "pins --fix: .meta provenance NOT touched — re-run \
                      tests/tools/_gen_meta.py <family> to update it, then add a \
-                     `\"{host}:<sha>\"` hosts entry to tests/{MANIFEST_NAME}."
+                     `\"{host}:<spec>\"` hosts entry to tests/{MANIFEST_NAME}."
                 );
                 exit(0);
             }
@@ -1307,18 +1486,207 @@ mod tests {
             .into(),
         };
         let (findings, _c) = check(&[p], &m, "linux-x86_64");
-        // H10: a recorded hash that matches no pin file reports the drift
-        // against the primary channel with a "no pin file matches" got
-        // field (not the file's own hash — the file can't carry the stale
-        // recorded hash by construction of this case).
+        // G12: a recorded (bare = stdout-channel) hash binds to the .out
+        // pin file ONLY — drift reports the stdout file's actual hash (the
+        // H10 shape instead asked "does ANY file carry this hash", which a
+        // matching .err/.rc could falsely satisfy).
         assert_eq!(
             findings,
             vec![Finding::PinDrift {
                 rel: "e/h.out".into(),
                 want: "0".repeat(64),
-                got: "no pin file matches (suffixes present: .out)".into(),
+                got: sha256_hex(b"hello\n"),
             }]
         );
+    }
+
+    #[test]
+    fn check_per_channel_missing_file_reports_absent_channel() {
+        // A spec recording the err channel while the group carries only
+        // .out is a finding (channel absent), reported against the primary
+        // file with the "no pin file for channel err" got shape.
+        let p = pin("e/h.out", "e", "h", ".out", b"hello\n");
+        let m = Manifest {
+            known_hosts: None,
+            cases: [(
+                "h".to_string(),
+                CaseEntry {
+                    name: "h".into(),
+                    family: String::new(),
+                    exp_dir: Some("e".into()),
+                    hosts: vec![("any".into(), Some(format!("err={}", "f".repeat(64))))],
+                    host_independent: true,
+                    host_dependent: false,
+                    source: None,
+                    note: String::new(),
+                },
+            )]
+            .into(),
+        };
+        let (findings, _c) = check(&[p], &m, "linux-x86_64");
+        assert_eq!(
+            findings,
+            vec![Finding::PinDrift {
+                rel: "e/h.out".into(),
+                want: "f".repeat(64),
+                got: "no pin file for channel err (suffixes present: .out)".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn check_bare_digest_cannot_be_satisfied_by_non_primary_channel() {
+        // G12 (gh #118) core case: the H10 existential searched EVERY file,
+        // so a recorded stdout hash matching the stderr (or rc) bytes would
+        // still "pass". Per-channel binding must catch the stdout drift even
+        // when another channel carries the recorded digest.
+        let out = pin("e/h.out", "e", "h", ".out", b"changed stdout\n");
+        let err = pin("e/h.err", "e", "h", ".err", b"hello\n"); // carries the OLD stdout hash
+        let m = Manifest {
+            known_hosts: None,
+            cases: [(
+                "h".to_string(),
+                CaseEntry {
+                    name: "h".into(),
+                    family: String::new(),
+                    exp_dir: Some("e".into()),
+                    hosts: vec![("any".into(), Some(sha256_hex(b"hello\n")))],
+                    host_independent: true,
+                    host_dependent: false,
+                    source: None,
+                    note: String::new(),
+                },
+            )]
+            .into(),
+        };
+        let (findings, _c) = check(&[out, err], &m, "linux-x86_64");
+        assert_eq!(
+            findings,
+            vec![Finding::PinDrift {
+                rel: "e/h.out".into(),
+                want: sha256_hex(b"hello\n"),
+                got: sha256_hex(b"changed stdout\n"),
+            }],
+            "stdout drift must report even when .err matches the recorded digest"
+        );
+    }
+
+    #[test]
+    fn check_per_channel_spec_detects_stderr_and_rc_corruption() {
+        // G12 mutation test: a full per-channel spec polices each channel
+        // independently. Corrupting ONLY .err (with .out/.rc unchanged)
+        // must fail; same for only .rc.
+        let (o, e, r) = (b"stdout bytes\n", b"stderr bytes\n", b"1\n");
+        let pins = vec![
+            pin("e/h.out", "e", "h", ".out", o),
+            pin("e/h.err", "e", "h", ".err", e),
+            pin("e/h.rc", "e", "h", ".rc", r),
+        ];
+        let spec = format!(
+            "out={},err={},rc={}",
+            sha256_hex(o),
+            sha256_hex(e),
+            sha256_hex(r)
+        );
+        let entry = |spec: String| CaseEntry {
+            name: "h".into(),
+            family: String::new(),
+            exp_dir: Some("e".into()),
+            hosts: vec![("any".into(), Some(spec))],
+            host_independent: true,
+            host_dependent: false,
+            source: None,
+            note: String::new(),
+        };
+        let m_ok = Manifest {
+            known_hosts: None,
+            cases: [("h".to_string(), entry(spec.clone()))].into(),
+        };
+        let (findings, _) = check(&pins, &m_ok, "linux-x86_64");
+        assert!(findings.is_empty(), "clean triple: {findings:?}");
+
+        // corrupt stderr on disk only
+        let mut corrupt: Vec<DiscoveredPin> = pins
+            .iter()
+            .map(|p| {
+                let mut q = p.clone();
+                if q.suffix == ".err" {
+                    q.sha256 = sha256_hex(b"CORRUPTED STDERR");
+                }
+                q
+            })
+            .collect();
+        let (findings, _) = check(&corrupt, &m_ok, "linux-x86_64");
+        assert_eq!(
+            findings,
+            vec![Finding::PinDrift {
+                rel: "e/h.err".into(),
+                want: sha256_hex(e),
+                got: sha256_hex(b"CORRUPTED STDERR"),
+            }],
+            "stderr corruption must be caught under a per-channel spec"
+        );
+
+        // corrupt rc on disk only
+        corrupt.iter_mut().for_each(|q| {
+            if q.suffix == ".err" {
+                q.sha256 = sha256_hex(e);
+            } else if q.suffix == ".rc" {
+                q.sha256 = sha256_hex(b"99\n");
+            }
+        });
+        let (findings, _) = check(&corrupt, &m_ok, "linux-x86_64");
+        assert_eq!(
+            findings,
+            vec![Finding::PinDrift {
+                rel: "e/h.rc".into(),
+                want: sha256_hex(r),
+                got: sha256_hex(b"99\n"),
+            }],
+            "exit-code corruption must be caught under a per-channel spec"
+        );
+    }
+
+    #[test]
+    fn hosts_spec_parses_legacy_and_per_channel_forms() {
+        // bare key
+        let items = parse_hosts_list("[\"linux-x86_64\"]").unwrap();
+        assert_eq!(items[0], ("linux-x86_64".into(), None));
+        // legacy bare digest -> stdout channel
+        let digest = "a".repeat(64);
+        let items = parse_hosts_list(&format!("[\"linux-x86_64:{digest}\"]")).unwrap();
+        assert_eq!(
+            host_spec_digests(items[0].1.as_deref().unwrap()),
+            vec![(Channel::Out, digest.clone())]
+        );
+        // per-channel spec (canonical + alias names)
+        let spec = format!(
+            "out={},stderr={},exit={}",
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64)
+        );
+        let items = parse_hosts_list(&format!("[\"linux-x86_64:{spec}\"]")).unwrap();
+        assert_eq!(
+            host_spec_digests(items[0].1.as_deref().unwrap()),
+            vec![
+                (Channel::Out, "b".repeat(64)),
+                (Channel::Err, "c".repeat(64)),
+                (Channel::Rc, "d".repeat(64)),
+            ]
+        );
+        // malformed specs rejected
+        let bogus = format!("[\"h:bogus={}\"]", "a".repeat(64));
+        assert!(
+            parse_hosts_list(&bogus).is_err(),
+            "unknown channel name must be rejected"
+        );
+        let dup = format!("[\"h:out={0},out={0}\"]", "b".repeat(64));
+        assert!(
+            parse_hosts_list(&dup).is_err(),
+            "duplicate channel must be rejected"
+        );
+        assert!(parse_hosts_list("[\"h:out=deadbeef\"]").is_err());
     }
 
     #[test]

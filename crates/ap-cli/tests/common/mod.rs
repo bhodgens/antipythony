@@ -280,22 +280,41 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
     // buffer (the numpy-chain trace is ~1MB); an undrained pipe deadlocks
     // the child mid-print and the fence deadline-kills a healthy run (the
     // 02.05e race-harness lesson, ported to the ap-cli fence).
+    //
+    // G15 (gh #121) hardening: the drains report through mpsc channels so
+    // every join below is BOUNDED. The previous shape thread::spawn'd the
+    // readers and `join()`ed them unconditionally — a child that forks a
+    // descendant holding the pipe write end (or one killed while its
+    // group survives) kept the readers blocked past EOF and the FENCE
+    // itself hung forever in `join`, defeating its own deadline. A drain
+    // that misses its grace window is abandoned (the OS reclaims the
+    // handles) and reported as a fence violation instead.
     let so = child.stdout.take().expect("fenced stdout pipe");
     let se = child.stderr.take().expect("fenced stderr pipe");
-    let so_handle = std::thread::spawn(move || {
+    let (so_tx, so_rx) = std::sync::mpsc::channel();
+    let (se_tx, se_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut r = std::io::BufReader::new(so);
         use std::io::Read;
         let _ = r.read_to_end(&mut buf);
-        buf
+        let _ = so_tx.send(buf);
     });
-    let se_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut r = std::io::BufReader::new(se);
         use std::io::Read;
         let _ = r.read_to_end(&mut buf);
-        buf
+        let _ = se_tx.send(buf);
     });
+    // Grace window for the pipes to reach EOF after the child is gone/killed.
+    // Same order as ap-conform's DRAIN_GRACE (30s): a healthy killed child
+    // closes its pipes in milliseconds; anything still open past this is a
+    // descendant holder, and the fence must DECIDE, not hang.
+    const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+    let drain_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Option<Vec<u8>> {
+        rx.recv_timeout(DRAIN_GRACE).ok()
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut rss_fail_count: u32 = 0;
     const RSS_FAIL_LIMIT: u32 = 20; // 2s of sampling blindness -> kill
@@ -343,19 +362,33 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
         }
     };
     if let Some(why) = fence_violation {
-        // Join the drainers so the killed child's pipes reach EOF before the
-        // panic (avoids leaked blocked threads on the fence path).
-        let _ = so_handle.join();
-        let _ = se_handle.join();
+        // Drain the pipes BOUNDED (G15): on the fence path the killed
+        // child's pipes normally reach EOF immediately, but a descendant
+        // that inherited the write end can keep a reader blocked forever —
+        // the old unbounded `join()` here let the FENCE itself hang past
+        // its own deadline. Timeout = abandon the capture, keep the verdict.
+        let _ = drain_bounded(so_rx);
+        let _ = drain_bounded(se_rx);
         panic!("fenced_output killed by fence: {why}");
     }
     let status = child.wait().expect("collect fenced status");
-    let stdout = so_handle.join().unwrap_or_default();
-    let stderr = se_handle.join().unwrap_or_default();
+    let stdout = drain_bounded(so_rx);
+    let stderr = drain_bounded(se_rx);
+    if stdout.is_none() || stderr.is_none() {
+        // G15: exited cleanly but a pipe never reached EOF within the grace
+        // window — a live descendant holds it. Report loudly instead of
+        // hanging or returning a truncated capture as if complete.
+        panic!(
+            "fenced_output: child exited (status {status}) but its stdout/stderr \
+             pipes did not reach EOF within {}s — a descendant is still \
+             holding the pipe write end",
+            DRAIN_GRACE.as_secs()
+        );
+    }
     std::process::Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
     }
 }
 

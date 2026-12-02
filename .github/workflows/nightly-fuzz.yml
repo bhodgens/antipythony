@@ -73,8 +73,13 @@ jobs:
         run: echo "AP_CONFORM_REFERENCE_PYTHON=$(command -v python3.14 || command -v python)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - name: Build release impl binary (fuzz throughput)
-        # re_fuzz spawns target/.../ap-run-eval per case; release matters
-        # at 5000-case scale. Path is repo-level target/release/.
+        # re_fuzz spawns the eval bin per case; release matters at
+        # 5000-case scale. gh #117 class (ci.yml:267-270 note): the repo's
+        # .cargo/config.toml redirects ALL builds to target-0304c and cargo
+        # does not export the redirect, so the artifact lands in
+        # target-0304c/release/ — NOT repo-level target/ (the old comment
+        # claimed the latter and the exported AP_FUZZ_EVAL_BIN path below
+        # ENOENT'd every spawn, silently degrading the fuzz lane).
         run: cargo build --release -p ap-cli --bin ap-run-eval
       - name: re engine differential fuzz (DEFAULT lane — job gate)
         # Informational-green BY DESIGN (see header): prints DIVERGENCE
@@ -83,7 +88,7 @@ jobs:
         # routed-finding tally the summary step greps.
         env:
           AP_FUZZ_CASES: "5000"
-          AP_FUZZ_EVAL_BIN: "${{ github.workspace }}/target/release/ap-run-eval"
+          AP_FUZZ_EVAL_BIN: "${{ github.workspace }}/target-0304c/release/ap-run-eval"
         run: |
           set -o pipefail
           cargo test -p ap-run --test re_fuzz --release -- --nocapture \
@@ -110,7 +115,7 @@ jobs:
         env:
           AP_FUZZ_CASES: "5000"
           AP_FUZZ_STRICT: "1"
-          AP_FUZZ_EVAL_BIN: "${{ github.workspace }}/target/release/ap-run-eval"
+          AP_FUZZ_EVAL_BIN: "${{ github.workspace }}/target-0304c/release/ap-run-eval"
         run: |
           set -o pipefail
           cargo test -p ap-run --test re_fuzz --release -- --nocapture \

@@ -13,6 +13,17 @@ set -euo pipefail
 TARGET="${1:?usage: fresh-machine-smoke.sh <target> <dist-dir>}"
 DIST="${2:?}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# G04 (gh #112): canonicalize DIST BEFORE the chdir into the scratch dir
+# below. release.yml invokes this as `scripts/fresh-machine-smoke.sh
+# "$SMOKE_TARGET" dist` — DIST = "dist" is relative to the CALLER's cwd,
+# and once we `cd "$SCRATCH"` it resolves to the empty scratch dir, so the
+# `cp "$DIST/antipythony-..."` fails and the smoke dies before ever
+# running the installer. $PWD-relative expansion works for both relative
+# and absolute arguments (macOS has no realpath guarantee either way).
+case "$DIST" in
+    /*) ;;
+    *) DIST="$PWD/$DIST" ;;
+esac
 
 step() { printf '\n=== smoke: %s\n' "$*"; }
 fail() { printf '\n=== SMOKE FAIL: %s\n' "$*" >&2; exit 1; }
