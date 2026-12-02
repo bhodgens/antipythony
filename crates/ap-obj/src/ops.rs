@@ -263,7 +263,12 @@ fn numeric_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> 
             // memory-bound exactness (C-12); exponent sanity: CPython raises
             // OverflowError only when the RESULT cannot fit memory — here
             // the allocation grows until it does or the harness kills us.
-            let v = x.pow(&y).expect("pow with non-negative exponent is Some");
+            // OBJ-L4 (bughunt 2026-12-01): `pow` signals None for a
+            // non-negative exponent too large to materialize (base not in
+            // {0,1,-1} and e >= 2^32) — CPython raises MemoryError there
+            // (probed 3.14: `2 ** 4294967296` -> MemoryError). Was an
+            // `.expect` panic on the truncated path.
+            let v = x.pow(&y).ok_or_else(memory_error)?;
             Ok(Value::Int(v))
         }
         BinOp::LShift => {
@@ -592,7 +597,20 @@ pub fn repr(v: &Value) -> Result<String, PyException> {
 /// [`to_wtf8`], which hands back the byte carrier.
 pub fn to_str(v: &Value) -> Result<String, PyException> {
     match v {
-        Value::Str(s) => Ok(s.as_str().to_string()),
+        // OBJ-H1 (bughunt 2026-12-01): `as_str()` PANICS (a Rust process
+        // abort) on a Wtf8 lone-surrogate payload — reachable via
+        // sys.intern(chr(0xd800)) / input(prompt) through `py_str_of`'s
+        // scalar fallback. Route the Wtf8 arm through the checked accessor
+        // (`as_str_opt`) and surface a catchable UnicodeEncodeError instead
+        // of aborting. Consumers that must carry the surrogate bytes use
+        // `to_wtf8` / `PyString::as_bytes` (the full WTF-8 carrier flow).
+        Value::Str(s) => match s.as_str_opt() {
+            Some(st) => Ok(st.to_string()),
+            None => Err(PyException::new(
+                "UnicodeEncodeError",
+                "surrogates not allowed",
+            )),
+        },
         other => repr(other),
     }
 }
