@@ -1,0 +1,68 @@
+=== 1 fix_bytecode
+{"probe": "fix_bytecode", "cases": 13, "mismatches": [], "other": "/Users/caimlas/.git/worktrees/main-lineage-reconcile/target-lineage-reconcile/release/antipythony", "cpython": "/opt/homebrew/bin/python3.14"}
+=== 2 diff_b64
+{"probe": "diff_b64", "cases": 2132, "mismatches": [], "other": "/Users/caimlas/.git/worktrees/main-lineage-reconcile/target-lineage-reconcile/release/antipythony", "mode": "smoke"}
+=== 3 diff_hex
+{"probe": "diff_hex", "cases": 1976, "mismatches": [], "other": "/Users/caimlas/.git/worktrees/main-lineage-reconcile/target-lineage-reconcile/release/antipythony", "mode": "smoke"}
+=== 4 fix_int
+cpy_rc=0
+ap_rc=0
+  18653 /tmp/bi_cpy.txt
+  18653 /tmp/bi_ap.txt
+  37306 total
+fix_int IDENTICAL
+=== 5 fix_json
+{"probe": "diff_json", "cases": 146, "mismatches": [], "other": "/Users/caimlas/.git/worktrees/main-lineage-reconcile/target-lineage-reconcile/release/antipythony"}
+=== 6 fix_sort
+{"probe": "fix_sort", "cases": 42, "mismatches": [], "other": "/Users/caimlas/.git/worktrees/main-lineage-reconcile/target-lineage-reconcile/release/antipythony"}
+=== 7 fix_random
+{"probe": "fix_random", "other_rc": 0, "self_ok": true, "other_ok": true, "pass": true}
+=== 8 fix_sha_zlib
+cpy_rc=0
+t0_rc=0
+bc_rc=0
+   818 /tmp/sz_cpy.txt
+   818 /tmp/sz_t0.txt
+   818 /tmp/sz_bc.txt
+  2454 total
+t0-vs-bc diff lines: 0
+cpy-vs-t0 diff lines: 120
+CORRUPT rows in cpy-vs-t0 diff: 60
+non-CORRUPT diff sample:
+280c280
+---
+285c285
+---
+292c292
+---
+297c297
+---
+412c412
+---
+417c417
+---
+=== 9 ap-conform values tree0
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V068-float-format-specs.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V069-bytearray-fromhex-repr.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V070-module-delattr-error.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V071-str-subclass-construction.py
+summary: 53 cases, 53 passed, 0 failed, 0 timeouts, 0 errors
+=== 10 ap-conform values bytecode
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V068-float-format-specs.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V069-bytearray-fromhex-repr.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V070-module-delattr-error.py
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/values/V071-str-subclass-construction.py
+summary: 53 cases, 53 passed, 0 failed, 0 timeouts, 0 errors
+=== 11 ap-conform stdlib tree0
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/s050_select_fd_validation.py
+FAIL  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb001_traceback_frame_shapes.py  (stdout: first differing byte at offset 9 (expected len 70, actual len 113))
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb002_hashlib_hash_type_name.py
+FAIL  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb003_struct_os_error_wording.py  (exit code: expected Some(0) != actual Some(1); stdout: first differing byte at offset 0 (expected len 296, actual len 0); stderr: first differing byte at offset 0 (expected len 0, actual len 221))
+summary: 53 cases, 49 passed, 4 failed, 0 timeouts, 0 errors
+=== 12 ap-conform stdlib bytecode
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/s050_select_fd_validation.py
+FAIL  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb001_traceback_frame_shapes.py  (stdout: first differing byte at offset 9 (expected len 70, actual len 113))
+PASS  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb002_hashlib_hash_type_name.py
+FAIL  /Users/caimlas/.git/worktrees/main-lineage-reconcile/tests/corpus/stdlib/tb003_struct_os_error_wording.py  (exit code: expected Some(0) != actual Some(1); stdout: first differing byte at offset 0 (expected len 296, actual len 0); stderr: first differing byte at offset 0 (expected len 0, actual len 221))
+summary: 53 cases, 49 passed, 4 failed, 0 timeouts, 0 errors
+=== DONE
