@@ -1693,7 +1693,16 @@ pub fn module_get_name_cstr_audit(h: crate::state::CeHandle) -> *const std::ffi:
     let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match name {
         Some(n) => {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            // gh #87 / t5_heapaudit pin: Rust str boxes are NOT
+            // NUL-terminated, so leaking into_boxed_str() handed C consumers
+            // (pybind def_submodule -> strlen) a pointer that reads off the
+            // exact-fit block. Leak an explicit terminator byte instead.
+            // (CString would reject embedded NULs; CPython module names are
+            // NUL-free by construction, and strlen semantics want the first
+            // NUL anyway, so the push-0 slice is the faithful shape.)
+            let mut bytes = n.into_bytes();
+            bytes.push(0);
+            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
             leaked.as_ptr() as *const std::ffi::c_char
         }
         None => std::ptr::null(),
