@@ -406,21 +406,6 @@ impl PyDict {
         }
     }
 
-    /// Issue #172: the writer-side state acquisition (the 02.07 GIL-v1
-    /// (superseded by `lock_state_bounded`, issue #175: the unbounded spin
-    /// rested on the false #172-era premise that no reader blocks while
-    /// holding the state borrow; every retry site now uses the bounded
-    /// acquire with a blocking fallback).
-    #[allow(dead_code)]
-    fn acquire_state(&self) -> MutexGuard<'_, DictState> {
-        loop {
-            match self.state.try_lock() {
-                Ok(s) => return s,
-                Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
-            }
-        }
-    }
-
     /// Issue #66: pre-grow the index table so `additional` inserts need no
     /// resize (dict-comprehension / literal build with a KNOWN source size;
     /// CPython dictcomp similarly pre-allocates via PyDict_New + merge
@@ -489,8 +474,8 @@ impl PyDict {
         Self::resize_to(state, new_cap);
     }
 
-    /// #175: acquire the state `Mutex` with a BOUNDED spin, then a blocking
-    /// fallback. Wall-clock math on the budget: 10_000 tries x 50us sleep
+    /// Issue #175: acquire the state `Mutex` with a BOUNDED spin, then a
+    /// blocking fallback. Wall-clock math on the budget: 10_000 tries x 50us
     /// = 0.5s of sleep budget (plus the try_lock syscalls themselves, so
     /// the cap is ~0.5s+ before the fallback).
     ///
@@ -536,9 +521,6 @@ impl PyDict {
     /// key object and its insertion position (S-01-21/23).
     pub fn set(&self, key: Value, value: Value) -> Result<(), PyException> {
         let h = Self::hash_of(&key)?;
-        // 02.07 GIL v1: cross-thread writers retry instead of panicking. The
-        // spins below are BOUNDED (lock_state_bounded, #175) - #172 proved
-        // the old "readers never block under the state borrow" premise false.
         // Issue #172: the find_or_claim probe terminal (values_eq) CAN
         // lock a KEY's payload dict — for `d = c.__dict__; d[c] = 0` the
         // key's attrs IS this dict, so the under-guard probe self-deadlocks
@@ -547,6 +529,10 @@ impl PyDict {
         // snapshots the (post-resize) state, releases the guard, resolves
         // the slot off-lock, and re-acquires to apply with a slot-identity
         // re-check (a moved table -> retry).
+        // Issue #175: every acquisition here is lock_state_bounded — the
+        // old "readers never block while holding the state borrow" premise
+        // was false per #172, so the retry loop could freeze every writer
+        // silently forever; bounded spin -> blocking lock() fallback.
         loop {
             let mut state = self.lock_state_bounded();
             if let Some(slot) = Self::find_or_claim_safe(&mut state, &key, h) {
@@ -1074,38 +1060,40 @@ impl PyDict {
         // purged by maybe_shrink's compaction).
         let slot = state.entries.iter().rposition(|e| e.is_some())?;
         let entry = state.entries[slot].take();
-        // Combined #172 + #175: tombstone the index slot in O(1) expected,
-        // WITHOUT hashing the key under the state guard. #172 removed the
-        // under-guard py_hash(UserInstance) site (self-keyed-dict hang);
-        // the chain walk therefore consumes the per-entry STORED hash - the
-        // exact value find_or_claim/resize_to plotted the chain with - so
-        // the walk is MORE faithful than re-hashing. The O(1) chain walk is
-        // #175; the bounded linear scan stays as the fallback for a stored
-        // hash that no longer matches the chain state (full rebuilds re-plot
-        // chains under the new mask; a drifted entry still terminates via
-        // the cap).
-        {
+        // Issue #175 + #172 combined: tombstone the index slot in O(1)
+        // expected using the entry's STORED insert-time hash (#172 made
+        // Entry carry `hash`, so this never re-hashes — the old shape both
+        // DISCARDED its computed `let _ = hv;` AND re-hashed under the
+        // guard, which was a second path into the self-keyed hang:
+        // py_hash(UserInstance) locks the key's attrs == this dict).
+        // The entry's index position lies on the CPython recurrence chain
+        // from `hv & mask` (find_or_claim/resize_to invariant; a rebuild
+        // re-plots chains under the new mask). Same recurrence as `probe`.
+        // Linear slot-identity scan remains the fallback for the
+        // pathological mutated-key case (chain ends at DKIX_EMPTY without
+        // the slot); the bounded loop guarantees termination either way.
+        if let Some(e) = entry.as_ref() {
+            let hv = e.hash;
             let cap = state.indices.len();
             let mask = state.mask;
+            let mut i = (hv as u64 as usize) & mask;
+            let mut perturb = hv as usize;
             let mut found = false;
-            if let Some(hv) = entry.as_ref().map(|e| e.hash) {
-                let mut i = (hv as u64 as usize) & mask;
-                let mut perturb = hv as usize;
-                for _ in 0..cap {
-                    let ix = state.indices[i];
-                    if ix == slot as isize {
-                        state.indices[i] = DKIX_DUMMY;
-                        found = true;
-                        break;
-                    }
-                    if ix == DKIX_EMPTY {
-                        // Chain ended without the slot: drifted entry - fall back below.
-                        break;
-                    }
-                    // Live-other or DKIX_DUMMY: CPython lookup keeps probing.
-                    perturb >>= 5;
-                    i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
+            for _ in 0..cap {
+                let ix = state.indices[i];
+                if ix == slot as isize {
+                    state.indices[i] = DKIX_DUMMY;
+                    found = true;
+                    break;
                 }
+                if ix == DKIX_EMPTY {
+                    // Chain ended without the slot: the stored key's hash
+                    // drifted from insertion time — fall back below.
+                    break;
+                }
+                // Live-other or DKIX_DUMMY: CPython lookup keeps probing.
+                perturb >>= 5;
+                i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
             }
             if !found {
                 for j in 0..cap {
@@ -1113,6 +1101,14 @@ impl PyDict {
                         state.indices[j] = DKIX_DUMMY;
                         break;
                     }
+                }
+            }
+        } else {
+            // No stored entry (defensive; slot was Some): identity scan.
+            for (i, ix) in state.indices.iter().enumerate() {
+                if *ix == slot as isize {
+                    state.indices[i] = DKIX_DUMMY;
+                    break;
                 }
             }
         }
