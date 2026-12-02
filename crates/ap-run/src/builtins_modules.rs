@@ -21470,8 +21470,8 @@ pub fn call_builtin_values(
                 // (was: both copied in full before splitting).
                 // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
                 // one character (and never whitespace).
-                let cps: Vec<u32> = match &recv {
-                    Value::Str(x) => x.code_points(),
+                let x = match &recv {
+                    Value::Str(x) => x.clone(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -21484,18 +21484,163 @@ pub fn call_builtin_values(
                     }
                 };
                 let sep_v = a(1);
+                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
+                // fp-split-ascii (issue #136 remainder): pure-ASCII payloads
+                // map code points 1:1 to BYTES, so the whole code-point
+                // materialization (`Vec<u32>` + per-piece `Vec<u32>` +
+                // per-piece WTF-8 re-encode — 4 allocations per piece) is
+                // dead weight. An all-ASCII receiver (O(1) repr-arm check,
+                // the fp-ascii-fast idiom) with an ASCII-or-absent separator
+                // runs the identical state machines over `&str` slices and
+                // mints each piece with ONE `PyString::new` copy (the
+                // fp-split-fuse single-materialization shape: pieces land
+                // straight in the final Vec<Value>, no intermediate
+                // Vec<String>). Every ASCII byte comparison here agrees with
+                // the code-point walk below (is_ascii_ws_byte replicates
+                // char::is_whitespace for c < 128 exactly), so the fast
+                // lane's output is byte-identical. Non-ASCII / surrogate
+                // payloads keep the unchanged B2/F1 code-point walk.
+                if x.is_ascii() {
+                    let ascii_sep: Option<&str> = match &sep_v {
+                        Some(Value::Str(sp)) if sp.is_ascii() => Some(sp.as_str()),
+                        Some(Value::Str(_)) => None, // non-ASCII sep never
+                        // matches an ASCII receiver, but keep the exact
+                        // empty-sep ValueError + no-match shape on the
+                        // generic lane (rare; also covers maxsplit errors
+                        // identically since parsing ran above).
+                        _ => None,
+                    };
+                    let is_nonascii_sep = matches!(&sep_v, Some(Value::Str(sp)) if !sp.is_ascii());
+                    if !is_nonascii_sep {
+                        let s = x.as_str(); // Ascii repr: a `str` by construction
+                        let ws_byte = |b: u8| (0x09..=0x0D).contains(&b) || b == 0x20;
+                        let rsplit = fname == "rsplit";
+                        let mut parts: Vec<Value> = Vec::new();
+                        match ascii_sep {
+                            None => {
+                                let mut left = maxsplit;
+                                if !rsplit {
+                                    let n = s.len();
+                                    let mut i = 0usize;
+                                    while i < n {
+                                        while i < n && ws_byte(s.as_bytes()[i]) {
+                                            i += 1;
+                                        }
+                                        if i >= n {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            // remainder incl. trailing ws,
+                                            // CPython's exact rule
+                                            parts.push(Value::Str(PyString::new(&s[i..])));
+                                            break;
+                                        }
+                                        let start = i;
+                                        while i < n && !ws_byte(s.as_bytes()[i]) {
+                                            i += 1;
+                                        }
+                                        parts.push(Value::Str(PyString::new(&s[start..i])));
+                                        left -= 1;
+                                    }
+                                } else {
+                                    let mut end = s.len();
+                                    while end > 0 {
+                                        while end > 0 && ws_byte(s.as_bytes()[end - 1]) {
+                                            end -= 1;
+                                        }
+                                        if end == 0 {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            parts.push(Value::Str(PyString::new(&s[..end])));
+                                            break;
+                                        }
+                                        let stop = end;
+                                        while end > 0 && !ws_byte(s.as_bytes()[end - 1]) {
+                                            end -= 1;
+                                        }
+                                        parts.push(Value::Str(PyString::new(&s[end..stop])));
+                                        left -= 1;
+                                    }
+                                    parts.reverse();
+                                }
+                            }
+                            Some(sp) => {
+                                if sp.is_empty() {
+                                    return Err(raise("ValueError", "empty separator"));
+                                }
+                                let spb = sp.as_bytes();
+                                let n = s.len();
+                                if !rsplit {
+                                    let mut i = 0usize;
+                                    let mut start = 0usize;
+                                    let mut left = maxsplit;
+                                    while i + spb.len() <= n {
+                                        // memchr-backed hop (fp-ascii-fast's
+                                        // find_at): same offsets as the
+                                        // byte-at-a-time window compare.
+                                        match find_at(s.as_bytes(), spb, i) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[start..off],
+                                                )));
+                                                i = off + spb.len();
+                                                start = i;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[start..])));
+                                } else {
+                                    let mut end = n;
+                                    let mut left = maxsplit;
+                                    while end >= spb.len() {
+                                        match memchr::memmem::rfind(s[..end].as_bytes(), spb) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[off + spb.len()..end],
+                                                )));
+                                                end = off;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[..end])));
+                                    parts.reverse();
+                                }
+                            }
+                        }
+                        return Ok(list(parts));
+                    }
+                }
+                // Generic (non-ASCII / surrogate / non-ASCII-sep) lane: the
+                // unchanged B2/F1 code-point walk, with the fp-split-fuse
+                // single-materialization shape (pieces mint straight into
+                // the final Vec<Value> instead of an intermediate
+                // Vec<Vec<u32>> re-encoded after the fact).
+                let cps: Vec<u32> = x.code_points();
                 let sep: Option<Vec<u32>> = match &sep_v {
-                    Some(Value::Str(x)) => Some(x.code_points()),
+                    Some(Value::Str(sp)) => Some(sp.code_points()),
                     _ => None,
                 };
-                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
                 let is_ws = |c: u32| {
                     char::from_u32(c)
                         .map(|ch| ch.is_whitespace())
                         .unwrap_or(false)
                 };
                 let n = cps.len();
-                let mut parts: Vec<Vec<u32>> = Vec::new();
+                let mut parts: Vec<Value> = Vec::new();
+                let push = |p: &[u32], parts: &mut Vec<Value>| {
+                    parts.push(Value::Str(PyString::from_code_points(p.iter().copied())));
+                };
                 match sep {
                     None => {
                         let mut left = maxsplit;
@@ -21509,14 +21654,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[i..].to_vec());
+                                    push(&cps[i..], &mut parts);
                                     break;
                                 }
                                 let start = i;
                                 while i < n && !is_ws(cps[i]) {
                                     i += 1;
                                 }
-                                parts.push(cps[start..i].to_vec());
+                                push(&cps[start..i], &mut parts);
                                 left -= 1;
                             }
                         } else {
@@ -21529,14 +21674,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[..end].to_vec());
+                                    push(&cps[..end], &mut parts);
                                     break;
                                 }
                                 let stop = end;
                                 while end > 0 && !is_ws(cps[end - 1]) {
                                     end -= 1;
                                 }
-                                parts.push(cps[end..stop].to_vec());
+                                push(&cps[end..stop], &mut parts);
                                 left -= 1;
                             }
                             parts.reverse();
@@ -21555,7 +21700,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[start..i].to_vec());
+                                    push(&cps[start..i], &mut parts);
                                     i += sp.len();
                                     start = i;
                                     left -= 1;
@@ -21563,7 +21708,7 @@ pub fn call_builtin_values(
                                     i += 1;
                                 }
                             }
-                            parts.push(cps[start..].to_vec());
+                            push(&cps[start..], &mut parts);
                         } else {
                             let mut end = n;
                             let mut i = n;
@@ -21577,7 +21722,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[i..end].to_vec());
+                                    push(&cps[i..end], &mut parts);
                                     end = j;
                                     i = j;
                                     left -= 1;
@@ -21585,17 +21730,12 @@ pub fn call_builtin_values(
                                     i -= 1;
                                 }
                             }
-                            parts.push(cps[..end].to_vec());
+                            push(&cps[..end], &mut parts);
                             parts.reverse();
                         }
                     }
                 }
-                Ok(list(
-                    parts
-                        .into_iter()
-                        .map(|p| Value::Str(PyString::from_code_points(p)))
-                        .collect(),
-                ))
+                Ok(list(parts))
             }
             ("pystr", "replace") => {
                 // B2/F1 step 11: byte-level replace (old/new may carry a
