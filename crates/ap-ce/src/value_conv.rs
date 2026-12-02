@@ -103,6 +103,15 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             "pybind11_detail_function_record",
         )));
     }
+    // gh #100 ROOT FIX: the layout-backed tuple BLOCK face (ob_size +
+    // inline ob_item slots; NO CeObject payload at +0x10). Restore the
+    // Tuple Value from the REAL slots so a foreign SET_ITEM macro write
+    // is visible (the payload Vec may lag).
+    if crate::exports_pyfunc::is_pytuple_block(h) {
+        let items = crate::exports_pyfunc::pytuple_block_items(h);
+        let vals: Vec<Value> = items.iter().filter_map(|it| to_value(*it)).collect();
+        return Some(Value::Tuple(Gc::new(Tuple(vals))));
+    }
     // T5 descfunc (gh #75): a PyInstanceMethodObject BLOCK restores the
     // wrapped fn's callable marker (CPython instancemethod delegates
     // everything to im_func; the runtime dispatches the dotted __pycmethod__
@@ -317,9 +326,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             CePayload::CFunction { module, name, .. } => {
                 // Round-trips as the dotted marker the runtime dispatches
                 // (spike.add_two etc.) — equality by marker name.
-                // T5-PYIDENT diagnosis: a clobbered payload produced the
-                // 560GB String reserve (GuardMalloc trap) — trace the handle
-                // + payload on the suspicious sizes.
+                // T5-POISON diagnosis (gh #100): a clobbered payload produced
+                // the 560GB String reserve — dump the handle words + registry
+                // membership on the suspicious sizes.
                 if std::env::var_os("APX_CE_TRACE").is_some()
                     && (module.len() > 128 || name.len() > 128)
                 {
@@ -329,6 +338,39 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                         module.len(),
                         name.len()
                     );
+                    let words: Vec<u64> = (0..12)
+                        .map(|i| unsafe {
+                            std::ptr::read_unaligned((h as usize + i * 8) as *const u64)
+                        })
+                        .collect();
+                    eprintln!(
+                        "[t5poison] words(h) = {:?}",
+                        words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>()
+                    );
+                    eprintln!(
+                        "[t5poison] origin = {:?}",
+                        crate::state::mint_origin_of(h as usize)
+                    );
+                    eprintln!(
+                        "[t5poison] reg: minted={} heapinst={} heapblock={} funcrec={} pyfunc={} type_token={} str_block={} spec_ht={}",
+                        crate::state::is_minted(h),
+                        crate::state::is_heaptype_instance(h),
+                        crate::state::is_heaptype_block(h),
+                        crate::state::is_funcrec_block(h),
+                        crate::exports_pyfunc::is_pyfunc_block(h),
+                        crate::state::is_type_token(h),
+                        crate::exports_pyfunc::is_pystr_block(h),
+                        crate::exports_pyfunc::spec_of_heaptype_block(h).is_some(),
+                    );
+                    let cell = words.get(1).copied().unwrap_or(0);
+                    let names = crate::exports_typelayout::LAYOUT_NAMES;
+                    for n in names {
+                        if let Some(a) = crate::exports_alias::cell_address(n) {
+                            if a as u64 == cell {
+                                eprintln!("[t5poison] ob_type cell = {n}");
+                            }
+                        }
+                    }
                 }
                 Some(crate::state::marker_for(module, name))
             }
@@ -447,6 +489,9 @@ fn opaque_payload_addr(h: crate::state::CeHandle) -> usize {
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        // gh #100: tuple blocks are layout-backed PyTupleObjects — +0x10 is
+        // ob_size, never a RefCell flag.
+        || crate::exports_pyfunc::is_pytuple_block(h)
         || crate::state::is_heaptype_block(h)
         || crate::exports_pyfunc::spec_of_heaptype_block(h).is_some()
     {
@@ -506,6 +551,9 @@ fn as_i64_impl(h: crate::state::CeHandle) -> Option<i64> {
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
         || crate::state::is_funcrec_block(h)
+        // gh #100: tuple blocks are layout-backed PyTupleObjects — +0x10 is
+        // ob_size, never a RefCell flag.
+        || crate::exports_pyfunc::is_pytuple_block(h)
         // T5-PYIDENT: heaptype blocks (spec-keyed or metaclass-route) are
         // layout-backed PyTypeObjects — +0x10 is tp_name, never a RefCell flag.
         || crate::state::is_heaptype_block(h)

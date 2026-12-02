@@ -283,7 +283,7 @@ fn singleton_handle(s: &'static Singleton, kind: CeKind) -> CeHandle {
         .unwrap_or_else(|p| p.into_inner())
         .insert(raw as usize)
     {
-        note_minted(raw as usize);
+        note_minted_tag(raw as usize, "singleton");
         // T5-RELSGV: patch the ob_type word to the layout-cell face. The
         // static const-eval wrote 0; the word MUST be a real cell address
         // before any foreign Py_TYPE walk (the singletons are the MOST
@@ -373,10 +373,33 @@ pub fn minted_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
 
 /// Record a minted CeObject address (call at EVERY mint site).
 pub fn note_minted(addr: usize) {
+    note_minted_tag(addr, "untagged");
+}
+
+/// T5-POISON diagnosis (gh #100): mint-origin tag per handle (diagnostic only).
+pub fn note_minted_tag(addr: usize, tag: &'static str) {
     minted_handles()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(addr);
+    mint_origin()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(addr, tag);
+}
+
+pub fn mint_origin_of(addr: usize) -> Option<&'static str> {
+    mint_origin()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&addr)
+        .copied()
+}
+
+fn mint_origin() -> &'static std::sync::Mutex<std::collections::HashMap<usize, &'static str>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, &'static str>>> =
+        OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// The heap-type blocks allocated by the PyType_Type tp_new slot (pybind's
@@ -606,7 +629,7 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
             },
         );
     }
-    note_minted(raw as usize);
+    note_minted_tag(raw as usize, "new_handle");
     raw
 }
 
@@ -702,50 +725,28 @@ pub fn from_value(v: &Value) -> CeHandle {
                     if let Some(block) = crate::exports_pyfunc::heaptype_block_for_spec(idx) {
                         return block;
                     }
-                    let h = new_handle(CeKind::Type, CePayload::Type { spec_index: idx });
-                    // T5-RELSGV: a plain Type mint now carries the
-                    // PyType_Type cell as its ob_type WORD (the C-walk
-                    // face) — identical to a foreign PyTypeObject's word.
-                    // Register it so the to_value foreign-type sniff does
-                    // not borrow a CeObject as a C type block.
+                    // gh #100 ROOT FIX round 2: the C-walk face of a Type
+                    // token IS a PyTypeObject to foreign code — pybind's
+                    // make_new_python_type reads rec.metaclass->tp_alloc
+                    // (+0x130) and `blr`s through it; the old token mints
+                    // (size_of::<CeObject>()+64 < 0x130) ENDED before that
+                    // slot, so the read walked off the allocation (NULL =>
+                    // the initPlacementBindings pc=0 SIGSEGV). Mint the token
+                    // as a FULL PyTypeObject-shaped block (the fromspec
+                    // posture: BLOCK_BYTES+64, working slot family, bases
+                    // tuple, tp_name, heaptype flags) — every slot-offset
+                    // walk within the type window stays in bounds.
+                    let h = crate::exports_pyfunc::mint_type_token_block(idx);
+                    // T5-RELSGV: register so the to_value foreign-type sniff
+                    // does not borrow a CeObject as a C type block.
                     note_type_token(h as usize);
-                    // T5 opaque-__name__ (apx.h `long` slot-table contract:
-                    // CPython's PyType_Spec is (name, basicsize, itemsize,
-                    // flags) on arm64 = 24 bytes; the walker reads the name
-                    // word at +0x00 and the HEADER walks the slot array in
-                    // its own frame): seed the C-walk face's tp_name word
-                    // (+0x18) with a leaked "mod.name" string + DEFAULT|/
-                    // MANAGED_DICT tp_flags. After FromSpec the token's
-                    // C-walk face answers tp_name like a foreign type —
-                    // PyObject_GetAttr(token, "__name__") keeps a single
-                    // consistent face for BOTH the CeKind::Type token
-                    // mints and real foreign PyTypeObjects.
-                    if let Some(snap) = crate::slots::record_clone(idx) {
-                        let full = format!("{}\0", snap.name);
-                        let leaked: &'static std::ffi::CString =
-                            Box::leak(Box::new(std::ffi::CString::new(full).unwrap_or_default()));
-                        let words = h as *mut std::sync::atomic::AtomicU64;
-                        // SAFETY: h is a freshly minted CeObject we own
-                        // (new_handle above); +0x18 is past the payload
-                        // header the mint wrote — single aligned word
-                        // writes, no concurrent reader yet (the handle is
-                        // not returned to the caller before this).
-                        unsafe {
-                            std::ptr::write_unaligned(
-                                words.add(3), // +0x18 / 8
-                                std::sync::atomic::AtomicU64::new(leaked.as_ptr() as u64),
-                            );
-                            std::ptr::write_unaligned(
-                                words.add(0xa8 / 8),
-                                std::sync::atomic::AtomicU64::new(
-                                    (1u64 << 18) | (1u64 << 4), // DEFAULT|MANAGED_DICT
-                                ),
-                            );
-                        }
-                    }
                     h
                 }
-                _ => new_handle(CeKind::Opaque, CePayload::Opaque(o.clone())),
+                // gh #100 round 3: a NO-SPEC class (e.g. a metaclass object
+                // pybind receives via py::metaclass(handle)) round-trips as a
+                // FULL PyTypeObject-shaped block — the Opaque token (168
+                // bytes) used as a metaclass walks OOB at +0x130 (pc=0).
+                _ => crate::exports_pyfunc::mint_type_token_block_no_spec(&name, o),
             }
         }
         other => {
@@ -864,6 +865,8 @@ fn bump_refcnt(h: CeHandle) {
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
+        || crate::exports_pyfunc::is_pytuple_block(h)
         || crate::state::is_heaptype_block(h)
     {
         return;
@@ -897,6 +900,8 @@ pub fn ce_xdecref(h: CeHandle) {
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
+        || crate::exports_pyfunc::is_pytuple_block(h)
         || is_heaptype_block(h)
     {
         return;
@@ -1043,6 +1048,8 @@ fn read_refcnt(h: CeHandle) -> isize {
         || crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pyfunc_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
+        || crate::exports_pyfunc::is_pytuple_block(h)
         || is_heaptype_block(h)
     {
         return isize::MAX;

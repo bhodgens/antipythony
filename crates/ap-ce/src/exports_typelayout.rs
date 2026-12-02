@@ -369,6 +369,16 @@ pub unsafe fn populate(
         words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
         words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
     }
+    // gh #100 round 2c: PyBaseObject_Type must donate the family too —
+    // torch's STATIC type objects (THPGeneratorClass et al) carry
+    // tp_base = &PyBaseObject_Type and rely on PyType_Ready's inheritance
+    // for tp_alloc; our exported PyType_Ready donates from tp_base when its
+    // own slots are zero. THPGenerator_initDefaultGenerator+40 blr'd NULL
+    // because this cell had no +0x130 to donate.
+    if name == "PyBaseObject_Type" {
+        words[w(0x130)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
+        words[w(0x138)] = AtomicU64::new(pytype_type_tp_new as *const () as u64);
+    }
 }
 
 /// The heap-type block size pybind's make_static_property_type writes into
@@ -562,7 +572,7 @@ unsafe extern "C" fn pytype_type_tp_new(
     }
     // Register in the minted-handle registry: to_value must answer a
     // setattr-able class-ish Value, NOT synthesize a foreign repr.
-    crate::state::note_minted(raw as usize);
+    crate::state::note_minted_tag(raw as usize, "typelayout_1");
     crate::state::note_heaptype_block(raw as usize);
     raw as crate::ffi_types::PyObjPtr
 }
@@ -593,7 +603,7 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     // t5-heapaudit: foreign-shaped the moment pybind writes its C++ value —
     // NEVER a CeObject.
     crate::state::note_heaptype_instance(raw as usize);
-    crate::state::note_minted(raw as usize);
+    crate::state::note_minted_tag(raw as usize, "typelayout_2");
     raw
 }
 

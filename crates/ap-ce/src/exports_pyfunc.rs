@@ -251,8 +251,8 @@ pub fn mint_layout_pycfunc(
         .insert(def as *const RawMethodDef as usize, raw as usize);
     // The block address AND the co-allocated CeObject are both minted
     // handles (the to_value gate answers both — pybind sees the BLOCK).
-    crate::state::note_minted(raw as usize);
-    crate::state::note_minted(ce as usize);
+    crate::state::note_minted_tag(raw as usize, "pycfunc_block");
+    crate::state::note_minted_tag(ce as usize, "pycfunc_coce");
     raw as *mut c_void
 }
 
@@ -449,8 +449,8 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
     // the mint's own layout math.
     let ce_addr = unsafe { raw.add(PYASCII_HEAD_BYTES + data_bytes) as usize };
     note_str_block(raw as usize);
-    crate::state::note_minted(raw as usize);
-    crate::state::note_minted(ce_addr);
+    crate::state::note_minted_tag(raw as usize, "str_block");
+    crate::state::note_minted_tag(ce_addr, "str_coce");
     raw as CeHandle
 }
 
@@ -463,6 +463,306 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
 // ---------------------------------------------------------------------------
 
 const PYMODULE_HEAD_BYTES: usize = 48;
+
+// ---------------------------------------------------------------------------
+// The layout-backed PyTupleObject face (gh #100 ROOT FIX): pybind11's
+// make_tuple does `tuple result(size)` (OUR PyTuple_New) then
+// `PyTuple_SET_ITEM(result.ptr(), i, item)` — a MACRO that writes items[i]
+// at the CPython fixed offset (ob_item = +0x18 + 8*i) DIRECTLY into the
+// handle memory. Our old tuple face was a plain CeObject mint (payload
+// RwLock at +0x10..): the macro write landed INSIDE the payload and
+// corrupted the CFunction Strings of whatever occupied that region — the
+// gh #100 560GB marker_for reserve (SIGBUS rc=138, deterministic 5/5,
+// initONNXBindings enum VALUE registration). THE FIX: PyTuple_New mints a
+// REAL CPython-layout block — ob_size@+0x10, ob_item[]@+0x18.. — with the
+// CeObject payload co-allocated AFTER the item slots (the pyfunc/str block
+// posture). Macro writes land in real slots; every Rust reader keeps the
+// payload route. Registry-exact membership (the str/module block
+// discipline) gates every CeObject deref.
+// ---------------------------------------------------------------------------
+
+/// PyObject_VAR_HEAD bytes on arm64 3.14 (refcnt 8 + type 8 + ob_size 8).
+pub const PYTUPLE_HEAD_BYTES: usize = 24;
+
+fn pytuple_type_cell() -> usize {
+    crate::exports_alias::cell_address("PyTuple_Type")
+        .expect("PyTuple_Type must be a layout-backed cell (R14 table)")
+}
+
+fn pytuple_block_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// True iff `h` is a layout-backed tuple BLOCK (minted by mint_layout_tuple).
+pub fn is_pytuple_block(h: CeHandle) -> bool {
+    pytuple_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// Mint a FULL PyTypeObject-shaped Type-token BLOCK for spec `idx`
+/// (gh #100 round 2): the CPython slot window (through +0x4A8) is in-bounds
+/// and answers working values — tp_name (the spec's qualified name),
+/// tp_flags (HEAPTYPE|READY), tp_base (object), tp_bases/tp_mro (the
+/// (object,) tuple), and the working alloc/init/new/free family (foreign
+/// `metaclass->tp_alloc(...)` and caster make_new_instance walks blr safely).
+/// The CeObject payload rides after the block (to_value Type arm unchanged).
+pub fn mint_type_token_block(idx: usize) -> CeHandle {
+    mint_type_token_block_named(
+        crate::slots::record_clone(idx)
+            .map(|s| s.name)
+            .unwrap_or_else(|| "apx.Type".to_string()),
+        CePayload::Type { spec_index: idx },
+        idx,
+    )
+}
+
+/// The no-spec face (gh #100 round 3): a runtime class Value WITHOUT a spec
+/// row (e.g. a metaclass object pybind receives via py::metaclass(handle))
+/// round-trips as a FULL PyTypeObject-shaped block too — an Opaque token
+/// (168 bytes) used as a metaclass walks OOB at +0x130 (pc=0 SIGSEGV).
+/// Identity: one block per runtime class (Arc-address cache) — pybind
+/// registers the block and re-reads it on every crossing.
+pub fn mint_type_token_block_no_spec(
+    name: &str,
+    class_arc: &std::sync::Arc<ap_obj::object::PyObject>,
+) -> CeHandle {
+    let key = std::sync::Arc::as_ptr(class_arc) as *const u8 as usize;
+    let cache = class_token_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = cache.get(&key) {
+        return *b as CeHandle;
+    }
+    drop(cache);
+    let block = mint_type_token_block_named(
+        name.to_string(),
+        CePayload::Opaque(class_arc.clone()),
+        usize::MAX,
+    );
+    class_token_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, block as usize);
+    block
+}
+
+fn class_token_blocks() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let idx = spec_idx;
+    let total = ht_off::BLOCK_BYTES + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "type token mint: alloc_zeroed failed");
+    let words = raw as *mut AtomicU64;
+    let type_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+    let base_cell = crate::exports_alias::cell_address("PyBaseObject_Type").unwrap_or(0);
+    unsafe {
+        // ob_refcnt@0x0: 1 (the token is owned by the caller).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1));
+        // ob_type@0x8: the PyType_Type cell (the C-walk face).
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell as u64));
+        // tp_name@0x18: leaked NUL-terminated "mod.name".
+        let leaked: &'static std::ffi::CString = Box::leak(Box::new(
+            std::ffi::CString::new(name.replace('\0', "?")).unwrap_or_default(),
+        ));
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(leaked.as_ptr() as u64));
+        // tp_base@0x100: object.
+        if base_cell != 0 {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(0x100) as *mut AtomicU64,
+                AtomicU64::new(base_cell as u64),
+            );
+        }
+        // tp_flags@0xa8: READY|HEAPTYPE (the post-FromSpec shape).
+        std::ptr::write_unaligned(
+            (raw as *mut u8).add(0xa8) as *mut AtomicU64,
+            AtomicU64::new(HT_TPFLAGS_DEFAULT | HT_TPFLAGS_HEAPTYPE),
+        );
+        // The working slot family (foreign blr targets).
+        let alloc_fn = heaptype_tp_alloc as *const () as u64;
+        let new_fn = heaptype_tp_new as *const () as u64;
+        let noop_fn = heaptype_tp_noop as *const () as u64;
+        for (off, v) in [
+            (0x128usize, noop_fn),
+            (0x130, alloc_fn),
+            (0x138, new_fn),
+            (0x140, noop_fn),
+            (48usize, noop_fn),
+        ] {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(off) as *mut AtomicU64,
+                AtomicU64::new(v),
+            );
+        }
+        // tp_bases@0x150 + tp_mro@0x158: the (object,) tuple.
+        if let Some(tup) = crate::exports_typelayout::object_bases_tuple_pub() {
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(0x150) as *mut AtomicU64,
+                AtomicU64::new(tup as u64),
+            );
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(0x158) as *mut AtomicU64,
+                AtomicU64::new(tup as u64),
+            );
+        }
+        // The CeObject payload after the block (to_value Type arm reads it).
+        let ce = raw.add(ht_off::BLOCK_BYTES) as *mut CeObject;
+        std::ptr::write(
+            ce,
+            CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Type,
+                )),
+                payload: PayloadSlot::new(Some(payload)),
+            },
+        );
+        let ce_addr = ce as usize;
+        crate::state::note_minted(raw as usize);
+        crate::state::note_minted(ce_addr);
+        // The block face (class-Value economy): same registry as fromspec.
+        crate::state::note_heaptype_block(raw as usize);
+        // Reuse the spec map so heaptype_block_for_spec keeps identity
+        // (skip the no-spec face — no spec row to map).
+        if spec_idx != usize::MAX {
+            spec_heaptype_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(spec_idx)
+                .or_insert(raw as usize);
+            spec_heaptype_rev()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(raw as usize, spec_idx);
+        }
+    }
+    raw as CeHandle
+}
+
+/// Mint a CPython-layout tuple BLOCK holding `items` (ob_size + inline
+/// ob_item slots, CeObject payload after the slots). The block address is
+/// the PyObject* C consumers see; macro SET_ITEM writes land in slots.
+pub fn mint_layout_tuple(items: Vec<CeHandle>) -> CeHandle {
+    mint_layout_tuple_sized(items.len(), items)
+}
+
+/// `n` = the DECLARED size (PyTuple_New(n) allocates n slots BEFORE they are
+/// filled by foreign SET_ITEM macros — ob_size must be n at mint time).
+pub fn mint_layout_tuple_sized(n: usize, items: Vec<CeHandle>) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let slots = PYTUPLE_HEAD_BYTES + n * 8;
+    let total = slots + std::mem::size_of::<CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "tuple mint: alloc_zeroed failed");
+    unsafe {
+        let words = raw as *mut u64;
+        // ob_refcnt@0x0: 1.
+        std::ptr::write_unaligned(words, 1);
+        // ob_type@0x8: &PyTuple_Type layout cell.
+        std::ptr::write_unaligned(words.add(1), pytuple_type_cell() as u64);
+        // ob_size@0x10: the item count (the macro/GET_SIZE face).
+        std::ptr::write_unaligned(words.add(2), n as u64);
+        // ob_item[i]@0x18 + 8i: the handles (macro-parity slots).
+        for (i, it) in items.iter().enumerate() {
+            std::ptr::write_unaligned(words.add(3 + i), *it as usize as u64);
+        }
+        // The CeObject payload after the slots (the Rust reader route).
+        let ce = raw.add(slots) as *mut CeObject;
+        std::ptr::write(
+            ce,
+            CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Tuple,
+                )),
+                payload: PayloadSlot::new(Some(CePayload::Tuple(items))),
+            },
+        );
+    }
+    let ce_addr = (raw as usize) + slots;
+    pytuple_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    crate::state::note_minted(raw as usize);
+    crate::state::note_minted(ce_addr);
+    raw as CeHandle
+}
+
+/// The CeObject co-allocated after a tuple block's item slots.
+///
+/// # Safety
+/// FFI-adjacent raw read: `h` must be a live minted tuple block
+/// (the `is_pytuple_block` gate) — the CeObject rides at the pinned
+/// offset in the mint's own allocation.
+pub fn pytuple_block_ce_object(h: CeHandle) -> CeHandle {
+    let n = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const u64) } as usize;
+    // SAFETY: h passed is_pytuple_block (a live minted block); the CeObject
+    // rides at head + n*8 in the same allocation.
+    unsafe { (h as *mut u8).add(PYTUPLE_HEAD_BYTES + n * 8) as CeHandle }
+}
+
+/// The CeHandle items behind a TUPLE handle — the unified face for direct
+/// payload derefs outside ap-ce (gh #100): a layout-backed tuple BLOCK has
+/// NO CeObject payload at +0x10 (its RwLock-state word is ob_size; a direct
+/// `payload.borrow()` there locks a foreign "state" and can self-deadlock —
+/// the descfunc runtime_pycall hang). Route every tuple-payload read here.
+///
+/// # Safety
+/// Raw deref on the non-block path: `h` must be a live minted CeObject
+/// (the callers' minted-handle gate); the payload borrow is short.
+pub fn tuple_payload_handles(h: CeHandle) -> Option<Vec<CeHandle>> {
+    if is_pytuple_block(h) {
+        return Some(pytuple_block_items(h));
+    }
+    // SAFETY: a live minted CeObject (the caller's minted-handle gate).
+    let borrowed = unsafe { (*h).payload.borrow() };
+    match borrowed.as_ref() {
+        Some(CePayload::Tuple(items)) => Some(items.clone()),
+        _ => None,
+    }
+}
+
+/// The item handles behind a tuple block (read from the real slots —
+///
+/// # Safety
+/// Raw slot reads: `h` must be a live minted tuple block (the
+/// `is_pytuple_block` gate); ob_size is bounded before the loop.
+/// macro writes are visible; the payload Vec may lag a SET_ITEM race).
+pub fn pytuple_block_items(h: CeHandle) -> Vec<CeHandle> {
+    let n = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const u64) } as usize;
+    // Bounded: ob_size was written by the mint or our SetItem; a corrupt
+    // word cannot run away further than the G1 plausibility window.
+    if n > (1 << 20) {
+        return Vec::new();
+    }
+    (0..n)
+        .map(|i| unsafe { std::ptr::read_unaligned((h as usize + 0x18 + i * 8) as *const usize) })
+        .map(|a| a as CeHandle)
+        .collect()
+}
+
+/// Write slot `i` of a tuple block (the macro-parity face; keeps ob_size
+/// and every slot word CPython-exact for foreign readers).
+///
+/// # Safety
+/// `h` passed is_pytuple_block; i < ob_size.
+pub unsafe fn pytuple_block_set_slot(h: CeHandle, i: usize, v: CeHandle) {
+    std::ptr::write_unaligned((h as usize + 0x18 + i * 8) as *mut u64, v as usize as u64);
+}
 
 fn pymodule_type_cell() -> usize {
     crate::exports_alias::cell_address("PyModule_Type")
@@ -522,8 +822,8 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
     // the module head offset.
     let ce_addr = unsafe { raw.add(PYMODULE_HEAD_BYTES) as usize };
     note_module_block(raw as usize);
-    crate::state::note_minted(raw as usize);
-    crate::state::note_minted(ce_addr);
+    crate::state::note_minted_tag(raw as usize, "module_block");
+    crate::state::note_minted_tag(ce_addr, "module_coce");
     raw as CeHandle
 }
 
@@ -626,7 +926,7 @@ fn note_funcrec_block(addr: usize) {
     // (they are NOT CeObjects) — the unminted-gate would synthesize a
     // foreign token anyway, but explicit registration keeps the
     // discriminator honest for sibling faces.
-    crate::state::note_minted(addr);
+    crate::state::note_minted_tag(addr, "funcrec_type");
 }
 
 /// True iff `h` is a minted funcrec block (type or instance face).
@@ -881,7 +1181,7 @@ pub fn mint_instancemethod_block(func_block: CeHandle) -> CeHandle {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(raw as usize);
-    crate::state::note_minted(raw as usize);
+    crate::state::note_minted_tag(raw as usize, "instancemethod_block");
     raw as CeHandle
 }
 
@@ -1095,7 +1395,19 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
         32 // the FromSpec default when a spec carried 0
     };
     let n = if nitems <= 0 { 1 } else { nitems as usize };
-    let total = basicsize.saturating_mul(n).max(16);
+    let mut total = basicsize.saturating_mul(n).max(16);
+    // gh #100 round 2b: a TYPE allocation through a metaclass (pybind's
+    // make_new_python_type) is a PyHeapTypeObject — pybind pokes tp_flags/
+    // tp_base/tp_bases/slots (+0xa8..+0x358) into the block right after the
+    // alloc, and its basicsize word is often still 0 at alloc time (pybind
+    // sets it after). A 16-byte block made every poke an OOB write (the
+    // all_type_info_populate NULL-tp_bases fault is one downstream face).
+    let ob_type_word = std::ptr::read_unaligned((type_cell as usize + 0x8) as *const usize);
+    let pytype_cell = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+    let caller_is_type = pytype_cell != 0 && ob_type_word == pytype_cell;
+    if caller_is_type {
+        total = total.max(ht_off::BLOCK_BYTES + 64);
+    }
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
     let raw = std::alloc::alloc_zeroed(layout);
@@ -1214,7 +1526,7 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
         // block makes to_value answer the "<foreign object>" synthetic STR
         // (the setattr('__module__') receiver became a str: the
         // "'str' object has no attribute '__module__' and no __dict__" stop).
-        crate::state::note_minted(raw as usize);
+        crate::state::note_minted_tag(raw as usize, "metaclass_bridge");
         crate::state::note_heaptype_block(raw as usize);
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!(
@@ -1256,7 +1568,7 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
     // writes its C++ value into it — NEVER a CeObject (see state::
     // heaptype_instances).
     crate::state::note_heaptype_instance(raw as usize);
-    crate::state::note_minted(raw as usize);
+    crate::state::note_minted_tag(raw as usize, "heaptype_tp_alloc");
     raw as crate::ffi_types::PyObjPtr
 }
 
@@ -1393,7 +1705,7 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
             );
         }
     }
-    crate::state::note_minted(raw as usize);
+    crate::state::note_minted_tag(raw as usize, "fromspec_block");
     crate::state::note_heaptype_block(raw as usize);
     spec_heaptype_map()
         .lock()

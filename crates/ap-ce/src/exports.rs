@@ -384,7 +384,10 @@ pub unsafe extern "C" fn PyTuple_New(n: isize) -> PyObjPtr {
         err_set("MemoryError", "");
         return std::ptr::null_mut();
     }
-    new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
+    // gh #100 ROOT FIX: a CPython-layout tuple BLOCK (ob_size + inline
+    // ob_item slots) so foreign SET_ITEM MACRO writes land in real slots
+    // instead of corrupting a CeObject payload region.
+    crate::exports_pyfunc::mint_layout_tuple_sized(n as usize, items) as PyObjPtr
 }
 
 #[no_mangle]
@@ -400,6 +403,11 @@ pub unsafe extern "C" fn PyTuple_Size(o: PyObjPtr) -> isize {
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
     unsafe {
+        // gh #100: the block face answers from ob_size (macro parity).
+        if crate::exports_pyfunc::is_pytuple_block(h) {
+            let sz = std::ptr::read_unaligned((h as usize + 0x10) as *const u64);
+            return (sz as u64).min(1 << 20) as isize;
+        }
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::Tuple(items)) => items.len() as isize,
             _ => {
@@ -419,6 +427,31 @@ pub unsafe extern "C" fn PyTuple_SetItem(o: PyObjPtr, i: isize, v: PyObjPtr) -> 
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
     unsafe {
+        // gh #100: the block face writes the REAL slot (macro parity) and
+        // the payload Vec in lockstep. Slot fill below ob_size keeps the
+        // old NULL-slot padding contract for plain mints.
+        if crate::exports_pyfunc::is_pytuple_block(h) {
+            if i < 0 {
+                err_set("SystemError", "PyTuple_SetItem: negative index");
+                return -1;
+            }
+            let idx = i as usize;
+            let sz = std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as usize;
+            if idx >= sz {
+                err_set("IndexError", "tuple assignment index out of range");
+                return -1;
+            }
+            // SLOT ONLY — no payload lock here. This face runs inside a
+            // foreign C call (the worker thread holds payload read guards on
+            // other handles while the C fn runs); a payload borrow_mut() on
+            // the tuple co-CeObject can self-deadlock against a guard the
+            // caller still holds (measured: the descfunc mint_call probe
+            // hung in runtime_pycall → SetItem → RwLock::lock_contended).
+            // The slots are the source of truth for the block face (GetItem
+            // and to_value read slots; the payload Vec is the mint snapshot).
+            crate::exports_pyfunc::pytuple_block_set_slot(h, idx, v as CeHandle);
+            return 0;
+        }
         let ok = matches!((&*h).payload.borrow().as_ref(), Some(CePayload::Tuple(_)));
         if !ok {
             let tn = type_name_of(h);
@@ -443,6 +476,20 @@ pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.
     unsafe {
+        // gh #100: the block face answers from the REAL slots (a foreign
+        // SET_ITEM macro write is visible here).
+        if crate::exports_pyfunc::is_pytuple_block(h) {
+            let sz = std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as usize;
+            if i >= 0 && (i as usize) < sz {
+                let r = std::ptr::read_unaligned(
+                    (h as usize + 0x18 + (i as usize) * 8) as *const usize,
+                ) as CeHandle;
+                ce_newref(r); // borrowed -> new ref
+                return r as PyObjPtr;
+            }
+            err_set("IndexError", "tuple index out of range");
+            return std::ptr::null_mut();
+        }
         if let Some(CePayload::Tuple(items)) = (&*h).payload.borrow().as_ref() {
             if i >= 0 && (i as usize) < items.len() {
                 let r = items[i as usize];
@@ -774,6 +821,9 @@ unsafe fn type_name_of(h: CeHandle) -> String {
     }
     if crate::exports_pyfunc::is_pymodule_block(h) {
         return "module".to_string();
+    }
+    if crate::exports_pyfunc::is_pytuple_block(h) {
+        return "tuple".to_string();
     }
     if crate::state::is_heaptype_block(h) || crate::exports_pyfunc::is_funcrec_block(h) {
         return "type".to_string();
