@@ -2245,11 +2245,28 @@ fn run_frame(
                             }
                             IterState::DictKeys(it2) => fast = Some(it2.next()),
                             IterState::StrChars(st, cur) => {
-                                let txt = st.as_str();
-                                if *cur < txt.len() {
-                                    let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
-                                    *cur += c.len_utf8();
-                                    fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                // Issue #180: iterate the WTF-8 BYTES like the
+                                // tree-tier twin (iter.rs StrChars) — st.as_str()
+                                // panics by contract (B2/F1 fence) on a lone
+                                // surrogate, which made `for ch in s` abort the
+                                // process under bytecode while the tree walk
+                                // yielded the surrogate as one element.
+                                // decode_at advances by the real sequence width,
+                                // so the byte cursor stays code-point aligned;
+                                // the non-surrogate construction is
+                                // byte-identical to the old as_str() path.
+                                let b = st.as_bytes();
+                                if *cur < b.len() {
+                                    let (cp, n) = ap_obj::wtf8::decode_at(b, *cur)
+                                        .unwrap_or((0xFFFD, b.len() - *cur));
+                                    *cur += n;
+                                    fast = Some(Some(Value::Str(match char::from_u32(cp) {
+                                        // Ordinary code point: the pre-B2/F1
+                                        // construction (single-char String).
+                                        Some(c) => PyString::new(c.to_string()),
+                                        // Lone surrogate: store it back as WTF-8.
+                                        None => PyString::from_code_points([cp]),
+                                    })));
                                 } else {
                                     fast = Some(None);
                                 }
@@ -2328,11 +2345,20 @@ fn run_frame(
                                 }
                                 IterState::DictKeys(dk) => fast = Some(dk.next()),
                                 IterState::StrChars(st, cur) => {
-                                    let txt = st.as_str();
-                                    if *cur < txt.len() {
-                                        let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
-                                        *cur += c.len_utf8();
-                                        fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                    // Issue #180: WTF-8-safe twin of the fast-pull
+                                    // arm above — mirrors iter.rs StrChars
+                                    // (as_bytes + wtf8::decode_at) so a lone
+                                    // surrogate yields one D800..DFFF element
+                                    // instead of panicking in st.as_str().
+                                    let b = st.as_bytes();
+                                    if *cur < b.len() {
+                                        let (cp, n) = ap_obj::wtf8::decode_at(b, *cur)
+                                            .unwrap_or((0xFFFD, b.len() - *cur));
+                                        *cur += n;
+                                        fast = Some(Some(Value::Str(match char::from_u32(cp) {
+                                            Some(c) => PyString::new(c.to_string()),
+                                            None => PyString::from_code_points([cp]),
+                                        })));
                                     } else {
                                         fast = Some(None);
                                     }
