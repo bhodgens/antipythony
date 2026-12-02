@@ -4018,6 +4018,13 @@ fn class_attr_get(
             if t.name == "typing._GenericAlias" {
                 return Ok(Value::Str(PyString::new("typing")));
             }
+            // gh #183: the lru_cache wrapper type reports its home module
+            // (CPython functools.py initializes the C wrapper type;
+            // type(f).__module__ == 'functools' while the WRAPPER INSTANCE's
+            // __module__ mirrors the wrapped fn).
+            if t.name == "_lru_cache_wrapper" {
+                return Ok(Value::Str(PyString::new("functools")));
+            }
             // 02.08-full p2: stdlib-exception classes report their home
             // module (re.error.__module__ == 're', json.JSONDecodeError 'json').
             const STDLIB_EXC_MODULES: &[(&str, &str)] = &[("PatternError", "re")];

@@ -118,3 +118,17 @@ a leaf-sized unit unless noted.
 - Plan 10: S1 landed; S2-core at 0 (record level; physical re-verify gated on
   the item-0 restore); S2/S4 structural tiers priced or landed per T5 demand.
 - All filed issues closed or explicitly priced-off with user sign-off.
+
+
+## Plan-02 residual audit (2026-12-01, gate-grade probes on fresh binary)
+
+10 of 13 named residuals FIXED at HEAD (Counter, ast.unparse, typing
+repr/origin, enum mangle, pprint, argparse, warnings attribution,
+For-loop OSR, 02.05f emit bug, 02.10 scheduler stages 2a-2c; optional
+2d skipped). Still open:
+- #183 lru_cache wrapper type not module-qualified (small)
+- generator OSR: generators lower-rejected from JIT by design (open item in #19 sec 3)
+- no-GIL OSR registry: still thread_local at jit_hook.rs:588 (open item in #19 sec 3)
+- #184 AugAssign (+=) in loops lower-rejects to tree-walk (perf-only)
+- 02.10 stage 2d: explicitly optional, skipped
+

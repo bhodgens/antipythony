@@ -121,6 +121,10 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }} -p ap-cli
           cargo build --release --target ${{ matrix.target }} -p ap-aot-crt
+          # 04.05 gap-4: the hybrid CRT ships so installed binaries can
+          # `build --hybrid` (package-release.sh packs it; install.sh
+          # places it at $PREFIX/lib/antipythony/libap_aot_crt_hybrid.a).
+          cargo build --release --target ${{ matrix.target }} -p ap-aot-crt-hybrid
 
       # ---------------------------------------------------------------------
       # Stage the artifact: bin + stdlib + notices, then checksum + pack.
