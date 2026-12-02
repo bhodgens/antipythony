@@ -580,10 +580,20 @@ pub fn kind_of_word(word: u64) -> Option<CeKind> {
 }
 
 pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
+    new_handle_sized(kind, payload, 0)
+}
+
+/// `new_handle` with a minimum allocation size (gh #87). The C-walk face of
+/// a Type token writes tp_name@0x18 and tp_flags@0xa8 into the trailing pad;
+/// the plain `size_of::<CeObject>() + TAIL_PAD` block is shorter than
+/// 0xa8+8 on a 64-bit build, so that write went out of bounds — the heap
+/// corruption behind the g10new/heaptype SIGBUS (gh #87/#96). Callers that
+/// touch CPython-layout offsets past the pad pass the required total here.
+pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> CeHandle {
     // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
     // at CPython offsets must see 0, not RefCell internals).
     const TAIL_PAD: usize = 64;
-    let total = std::mem::size_of::<CeObject>() + TAIL_PAD;
+    let total = (std::mem::size_of::<CeObject>() + TAIL_PAD).max(min_total);
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
@@ -702,7 +712,11 @@ pub fn from_value(v: &Value) -> CeHandle {
                     if let Some(block) = crate::exports_pyfunc::heaptype_block_for_spec(idx) {
                         return block;
                     }
-                    let h = new_handle(CeKind::Type, CePayload::Type { spec_index: idx });
+                    // gh #87: the C-walk face below writes tp_name@0x18 and
+                    // tp_flags@0xa8; size the block past 0xa8 so those words
+                    // stay in bounds (a plain new_handle block is too short).
+                    let h =
+                        new_handle_sized(CeKind::Type, CePayload::Type { spec_index: idx }, 0xc0);
                     // T5-RELSGV: a plain Type mint now carries the
                     // PyType_Type cell as its ob_type WORD (the C-walk
                     // face) — identical to a foreign PyTypeObject's word.
