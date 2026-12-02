@@ -1415,15 +1415,37 @@ impl<'s> Lowerer<'s> {
         match u64::from_str_radix(&cleaned, radix) {
             Ok(v) => v.to_string(),
             // Genuine overflow beyond u64 in a non-decimal literal: fold the
-            // magnitude by hand (acc = acc*radix + d) so the decimal string is
-            // exact for arbitrarily wide literals.
+            // magnitude with decimal digit-string arithmetic
+            // (acc = acc*radix + d) so the decimal string is exact for
+            // arbitrarily wide literals. A u128 accumulator (the previous
+            // shape) wrapped for magnitudes above u128 (0x1 followed by 32
+            // zeros -> 0 in release; a debug overflow-check panic otherwise).
             Err(_) => {
-                let mut acc: u128 = 0;
+                // Little-endian base-10 limbs; no fixed-width ceiling.
+                let mut acc: Vec<u32> = vec![0];
                 for c in cleaned.chars() {
-                    let d = c.to_digit(radix).unwrap_or(0) as u128;
-                    acc = acc * (radix as u128) + d;
+                    let mut carry = c.to_digit(radix).unwrap_or(0);
+                    for limb in acc.iter_mut() {
+                        let cur = *limb * radix + carry;
+                        *limb = cur % 10;
+                        carry = cur / 10;
+                    }
+                    while carry > 0 {
+                        acc.push(carry % 10);
+                        carry /= 10;
+                    }
                 }
-                acc.to_string()
+                let dec: String = acc
+                    .iter()
+                    .rev()
+                    .map(|&d| (b'0' + d as u8) as char)
+                    .collect();
+                let trimmed = dec.trim_start_matches('0');
+                if trimmed.is_empty() {
+                    "0".to_string()
+                } else {
+                    trimmed.to_string()
+                }
             }
         }
     }
