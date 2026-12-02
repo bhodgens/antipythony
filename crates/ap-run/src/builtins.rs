@@ -4906,6 +4906,18 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 Some("<class 'ReferenceType'>".to_string());
         }
     }
+    // gh #183: the lru_cache wrapper type reprs module-qualified
+    // `<class 'functools._lru_cache_wrapper'>` (CPython C-closure type
+    // created by functools.py's C _lru_cache_wrapper); __name__/
+    // __qualname__ stay BARE `_lru_cache_wrapper` (the generic path
+    // already strips the dot) and __module__ == "functools" rides the
+    // class_attr_get arm (classes.rs).
+    if name == "_lru_cache_wrapper" {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 'functools._lru_cache_wrapper'>".to_string());
+        }
+    }
     interp
         .type_objects
         .lock()
