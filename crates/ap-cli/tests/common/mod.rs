@@ -275,6 +275,27 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
         .saturating_mul(1024 * 1024 * 1024);
 
     let pid = child.id();
+    // T5-GENALLOC harness fix: DRAIN stdout/stderr concurrently. The chain
+    // probes run with APX_CE_TRACE=1 whose stderr can exceed the OS pipe
+    // buffer (the numpy-chain trace is ~1MB); an undrained pipe deadlocks
+    // the child mid-print and the fence deadline-kills a healthy run (the
+    // 02.05e race-harness lesson, ported to the ap-cli fence).
+    let so = child.stdout.take().expect("fenced stdout pipe");
+    let se = child.stderr.take().expect("fenced stderr pipe");
+    let so_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = std::io::BufReader::new(so);
+        use std::io::Read;
+        let _ = r.read_to_end(&mut buf);
+        buf
+    });
+    let se_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = std::io::BufReader::new(se);
+        use std::io::Read;
+        let _ = r.read_to_end(&mut buf);
+        buf
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut rss_fail_count: u32 = 0;
     const RSS_FAIL_LIMIT: u32 = 20; // 2s of sampling blindness -> kill
@@ -322,9 +343,20 @@ pub fn fenced_output(cmd: &mut std::process::Command) -> std::process::Output {
         }
     };
     if let Some(why) = fence_violation {
+        // Join the drainers so the killed child's pipes reach EOF before the
+        // panic (avoids leaked blocked threads on the fence path).
+        let _ = so_handle.join();
+        let _ = se_handle.join();
         panic!("fenced_output killed by fence: {why}");
     }
-    child.wait_with_output().expect("collect fenced output")
+    let status = child.wait().expect("collect fenced status");
+    let stdout = so_handle.join().unwrap_or_default();
+    let stderr = se_handle.join().unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 /// Resident footprint of `pid` in BYTES. macOS: proc_pid_rusage

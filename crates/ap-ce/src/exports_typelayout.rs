@@ -472,6 +472,17 @@ unsafe extern "C" fn heaptype_slot_noop(
     std::ptr::null_mut()
 }
 
+/// Pub face of the safe-noop slot for cross-module seeders (the
+/// foreign-static-type Ready face in exports_t5r4 seeds init/free/dealloc
+/// with the same NULL-returning no-op; NULL == tp_init success).
+pub fn static_type_noop_pub() -> unsafe extern "C" fn(
+    crate::ffi_types::PyObjPtr,
+    crate::ffi_types::PyObjPtr,
+    crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    heaptype_slot_noop
+}
+
 /// CPython 3.12+ static-immortal refcnt encoding, authoritative from the
 /// shipped 3.14.7 header (`include/python3.14/refcount.h`):
 ///   `_Py_STATIC_IMMORTAL_INITIAL_REFCNT = _Py_IMMORTAL_INITIAL_REFCNT

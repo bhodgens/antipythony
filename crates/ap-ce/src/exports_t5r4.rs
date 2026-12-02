@@ -873,6 +873,57 @@ extern "C" {
 /// stores at fixed CPython ABI offsets.
 unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
     let base = t as usize;
+    // T5-GENALLOC (gh #182): CPython's PyModule_AddType calls PyType_Ready(type) FIRST
+    // (Modules/moduleobject.c: `if (!_PyType_IsReady(type) && PyType_Ready(type) < 0)`),
+    // and Ready's slot-inheritance fills tp_alloc/tp_new/tp_init/tp_free/tp_dealloc
+    // from tp_base for a STATIC type object. torch relies on this contract: every
+    // `*_init` step AddType's its static type (THPGeneratorClass = torch._C.Generator,
+    // THPStorageClass = torch._C.StorageBase, THPStreamClass, THPVariableClass/
+    // TensorBase, THPFunctionClass/_FunctionBase, THPEventClass, THPDeviceType,
+    // THPDtypeType, THPLayoutType, THPMemoryFormatType, THPQSchemeType, ...) and then
+    // initModule allocates through `type->tp_alloc` (+0x130) — the
+    // THPGenerator_initDefaultGenerator+40 `ldr x8,[x0,#0x130]; blr x8` call shape.
+    // Seed the READY-equivalent slot family when zero (the tp_alloc face is the
+    // proven heaptype_tp_alloc generalization; init/free/dealloc get the safe-noop,
+    // whose int-0 return puns as tp_init success). Never overwrite a nonzero word:
+    // the static image's own slots (e.g. torch's tp_new overrides) stay authoritative.
+    {
+        // t5-heapaudit: the INSTANCE face — allocations through a foreign
+        // static type's slots must go through heaptype_tp_alloc (the
+        // generic-alloc pair). tp_new@0x138 is deliberately NOT seeded:
+        // CPython's Ready leaves a static type's tp_new as the image had it
+        // (the live 3.14.7 reference prints new=0 for a zero-family static
+        // after AddType) — torch's statics carry their own pynew overrides,
+        // and seeding would diverge from the byte-exact differential.
+        let alloc_fn = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
+        let noop_fn = crate::exports_typelayout::static_type_noop_pub() as u64;
+        for (off, v) in [
+            (0x128usize, noop_fn), // tp_init (object_init posture: non-null)
+            (0x130, alloc_fn),     // tp_alloc — THE gh #182 slot
+            (0x140, noop_fn),      // tp_free
+            (48, noop_fn),         // tp_dealloc
+        ] {
+            let dst = unsafe { std::ptr::read_unaligned((base + off) as *const u64) };
+            if dst == 0 {
+                // SAFETY: the image passed apx_foreign_cpython_type (fault-free mapped
+                // memory); dylib __DATA words are process-writable; single-word store.
+                unsafe { std::ptr::write_unaligned((base + off) as *mut u64, v) };
+            }
+        }
+        // tp_base@0x100 stays below (existing default); tp_bases/tp_mro@0x150/0x158 —
+        // the caster's all_type_info_populate walks tp_bases as a TUPLE on the first
+        // instance allocation. Seed the (object,)-tuple face when zero (Ready's
+        // single-base inheritance shape for a static type with tp_base=object).
+        for off in [0x150usize, 0x158] {
+            let dst = unsafe { std::ptr::read_unaligned((base + off) as *const u64) };
+            if dst == 0 {
+                if let Some(tup) = crate::exports_typelayout::object_bases_tuple_pub() {
+                    // SAFETY: as above (mapped writable image, single-word store).
+                    unsafe { std::ptr::write_unaligned((base + off) as *mut u64, tup as u64) };
+                }
+            }
+        }
+    }
     // tp_dict: THE gate. Mint a real dict handle and write the word.
     let dict_word = unsafe { *((base + FOREIGN_TP_DICT) as *const u64) };
     let dict_handle = if dict_word == 0 {
