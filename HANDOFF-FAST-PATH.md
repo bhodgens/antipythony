@@ -485,3 +485,51 @@ ic_invalidation 9/9; cargo ap-bytecode+ap-run --release rc=0,
 4. Split-fuse drop-or-land decision still open (no measured win).
 5. Default flip stays deferred; per-row option-C flips need rows at
    parity + green gates (issue #40).
+
+---
+
+## ADDENDUM 2026-12-01 evening (fix wave landed, re-bench green)
+
+### Merged onto main-lineage-reconcile (NOW READY)
+- bcf02e5d audit blockers: build.rs _GNU_SOURCE (clang/Linux), gcmod doc
+  fixes + set_threshold/full-pass now clear ZERO_SWEEP_STREAK +
+  LAST_SWEEP_NONZERO + APX_GC_DIAG OnceLock, new adaptive-ladder unit
+  test (2x at 3 passes, 4x cap, sweep-reset, APX_GC_ADAPTIVE=0 frozen),
+  unsafe-baseline re-declared (458/611/15/38/9/425/307 — CI gate
+  unsafe_report.sh == baseline VERIFIED EQUAL). Gates: ap-gc 38/0,
+  gc_differential 2/0, notices --check OK.
+- 96f13d37 merge fp-ascii-fast (9adc87ea) — issue #136 fix:
+  str.upper 0.017x -> 4.81x/9.50x A/B (bench: 5.015x/9.029x PASS),
+  replace 1.51x/4.23x, find 5.50x/7.91x. 9/9 new differential + 29/29
+  surrogate pins + full ap-run 338/0 (30 suites, incl tier_seam 3/3,
+  ic gates, re_fuzz). Zero new unsafe.
+- 570c5028 post-merge 64-row re-bench (fresh binary, bytecode mode):
+  28 PASS / 36 FAIL / 0 ERROR; simple mean 2.720x, geomean 1.286x
+  (was 0.855x — #136 restore lifted the whole P06 family). Charts
+  regenerated from JSON.
+
+### Branch state
+- `main-lineage-reconcile` @ 570c5028 = everything: lineage merge +
+  salvaged verify + audit fixes + #136 fix + fresh bench.
+- Shared main checkout STILL has sibling T5 WIP (exports_pyfunc/state/
+  value_conv/interp.rs/build_ext_gate/t5_release_chain_smoke). main was
+  at 1ed079e0; merge main-lineage-reconcile into main once that WIP
+  lands (sibling session owns it; do not touch).
+- issue #136 kept OPEN for the remaining str.split arm (0.079x vs
+  0.451x pre-regression; the code-point collect in split arms was not
+  ASCII-guarded — leaf mis-cited #132, corrected in a comment).
+
+### 18-gate rows after this wave (570c5028)
+- 0/18 at >=1.0x. Closest: sorted/list.sort 0.806-0.887x.
+- Remaining floors: split 0.08x (code-point collect, #136), join
+  0.49-0.55x (BoundMethod/dispatch), dict 0.16-0.30x (dict-core +
+  walk floor per #81/#88 findings), json.loads 0.44-0.46x (parser
+  kernel + Value boxing; ladder now nearly free).
+
+### Next (priority order)
+1. Merge main-lineage-reconcile -> main when sibling WIP lands; push
+   origin; close #33-adjacent stale claims via the new JSON.
+2. New leaf: str.split ASCII guard for #136 remainder (same shape as
+   9adc87ea; methods/builtins_modules split arms).
+3. str.join dispatch-floor work + dict-core work stay behind #40's
+   per-row option-C rule; no default flip yet.
