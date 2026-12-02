@@ -6707,7 +6707,13 @@ fn cp_byte_offset(b: &[u8], i: usize) -> usize {
 
 /// First (or last) byte offset of `needle` in `hay`; `None` when absent.
 /// `needle` is a valid WTF-8 sequence, so a match can never start inside
-/// another code point.
+/// another code point (WTF-8 is self-synchronizing: a needle's first byte
+/// is never a continuation byte).
+///
+/// fp-ascii-fast (issue #136): the B2/F1 rewrite made this a byte-at-a-time
+/// window scan (O(n·m) memcmps); memchr's SIMD finders answer the same
+/// offsets — the scan is representation-agnostic, so the surrogate-exact
+/// semantics are untouched.
 fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.is_empty() {
         return Some(if from_end { hay.len() } else { 0 });
@@ -6715,24 +6721,55 @@ fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    let last = hay.len() - needle.len();
+    if needle.len() == 1 {
+        return if from_end {
+            memchr::memrchr(needle[0], hay)
+        } else {
+            memchr::memchr(needle[0], hay)
+        };
+    }
     if from_end {
-        (0..=last)
-            .rev()
-            .find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::rfind(hay, needle)
     } else {
-        (0..=last).find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::find(hay, needle)
     }
 }
 
 /// B2/F1 step 11: CPython-exact `str.replace` over WTF-8 bytes. `count` < 0
 /// means "all". An empty `old` inserts `new` before every code point and at
 /// the end (CPython's boundary rule).
+///
+/// fp-ascii-fast (issue #136): the non-empty-needle arm scans with
+/// `find_bytes` (memchr) instead of a byte-at-a-time window — the offsets
+/// are identical, so surrogate payloads stay byte-exact. The empty-needle
+/// arm keeps the code-point walk, but an all-ASCII payload maps code points
+/// 1:1 to bytes, so it takes a single memcpy-free byte pass.
 fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0usize;
-    let mut done = 0i64;
     if old.is_empty() {
+        if hay.is_ascii() && new.is_ascii() {
+            // ASCII: every byte is its own code point, so CPython's
+            // boundary rule is "insert before every byte, plus one final
+            // insert when the count budget still allows it".
+            let max_reps = if count < 0 {
+                hay.len() + 1
+            } else {
+                (count as usize).min(hay.len() + 1)
+            };
+            let mut out = Vec::with_capacity(hay.len() + new.len() * max_reps);
+            for (i, &b) in hay.iter().enumerate() {
+                if i < max_reps {
+                    out.extend_from_slice(new);
+                }
+                out.push(b);
+            }
+            if max_reps > hay.len() {
+                out.extend_from_slice(new);
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(hay.len());
+        let mut i = 0usize;
+        let mut done = 0i64;
         while i < hay.len() {
             if count < 0 || done < count {
                 out.extend_from_slice(new);
@@ -6747,20 +6784,56 @@ fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
         }
         return out;
     }
+    if new.is_empty() && (count < 0) {
+        // Pure deletion: one memmem-driven pass.
+        let mut out = Vec::with_capacity(hay.len());
+        let mut pos = 0usize;
+        while let Some(off) = find_at(hay, old, pos) {
+            out.extend_from_slice(&hay[pos..off]);
+            pos = off + old.len();
+        }
+        out.extend_from_slice(&hay[pos..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0usize;
+    let mut done = 0i64;
     while i < hay.len() {
-        if (count < 0 || done < count)
-            && i + old.len() <= hay.len()
-            && &hay[i..i + old.len()] == old
-        {
-            out.extend_from_slice(new);
-            i += old.len();
-            done += 1;
-        } else {
-            out.push(hay[i]);
-            i += 1;
+        if count >= 0 && done >= count {
+            // Replacement budget exhausted: copy the remainder verbatim
+            // (CPython stops replacing, never re-scans).
+            out.extend_from_slice(&hay[i..]);
+            break;
+        }
+        match find_at(hay, old, i) {
+            Some(off) if off == i => {
+                out.extend_from_slice(new);
+                i += old.len();
+                done += 1;
+            }
+            Some(off) => {
+                // fp-ascii-fast: copy the gap up to the next occurrence in
+                // ONE pass instead of re-testing every byte (the old
+                // byte-at-a-time window compare was the replace hot-loop
+                // regression).
+                out.extend_from_slice(&hay[i..off]);
+                i = off;
+            }
+            None => {
+                out.extend_from_slice(&hay[i..]);
+                break;
+            }
         }
     }
     out
+}
+
+/// Byte offset of the first `needle` occurrence at or after `from`.
+fn find_at(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= hay.len() {
+        return None;
+    }
+    find_bytes(&hay[from..], needle, false).map(|p| p + from)
 }
 
 /// B2/F1 (issue #48): CPython's filesystem-encoding refusal for a str that
@@ -21540,6 +21613,24 @@ pub fn call_builtin_values(
                     None => -1,
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): an all-ASCII receiver with
+                    // all-ASCII args and no count limit is the pre-#136
+                    // lane — std str::replace (it advances past each match,
+                    // CPython's exact rule). Non-empty `old` only; the
+                    // empty-needle boundary insert stays on replace_bytes.
+                    if count < 0
+                        && x.is_ascii()
+                        && !old_b.is_empty()
+                        && old_b.is_ascii()
+                        && new_b.is_ascii()
+                    {
+                        // is_ascii() guarantees valid UTF-8 (surrogate-free
+                        // by construction), so the checked conversions
+                        // cannot fail here.
+                        let old_s = std::str::from_utf8(&old_b).unwrap_or("");
+                        let new_s = std::str::from_utf8(&new_b).unwrap_or("");
+                        return Ok(Value::Str(PyString::new(x.as_str().replace(old_s, new_s))));
+                    }
                     return Ok(Value::Str(PyString::from_wtf8(replace_bytes(
                         x.as_bytes(),
                         &old_b,
@@ -21599,6 +21690,11 @@ pub fn call_builtin_values(
                     let window = &src[lo..hi];
                     let pos = find_bytes(window, &sub, fname == "rfind" || fname == "rindex");
                     return Ok(match pos {
+                        // fp-ascii-fast (issue #136): in an ASCII payload
+                        // byte offsets ARE code-point offsets — skip the
+                        // prefix cp_len walk. Surrogate payloads keep the
+                        // exact code-point conversion.
+                        Some(p) if x.is_ascii() => i((lo_cp + p) as i64),
                         Some(p) => i((lo_cp + ap_obj::wtf8::cp_len(&window[..p])) as i64),
                         None => {
                             if fname == "index" || fname == "rindex" {
@@ -21657,15 +21753,15 @@ pub fn call_builtin_values(
                         // CPython: "abc".count("") == 4 (code points + 1).
                         ap_obj::wtf8::cp_len(slab) + 1
                     } else {
+                        // fp-ascii-fast (issue #136): hop between
+                        // occurrences with memchr instead of a byte-at-a-time
+                        // window compare (find_bytes answers the same
+                        // offsets, surrogate payloads included).
                         let mut cnt = 0usize;
                         let mut p = 0usize;
-                        while p + sub.len() <= slab.len() {
-                            if &slab[p..p + sub.len()] == sub.as_slice() {
-                                cnt += 1;
-                                p += sub.len();
-                            } else {
-                                p += 1;
-                            }
+                        while let Some(off) = find_at(slab, &sub, p) {
+                            cnt += 1;
+                            p = off + sub.len();
                         }
                         cnt
                     };
@@ -21789,6 +21885,37 @@ pub fn call_builtin_values(
             }
             ("pystr", "title") | ("pystr", "capitalize") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): for an all-ASCII payload
+                    // the code-point walk is a byte walk (no ASCII char
+                    // case-maps multi-code-point, no ASCII char is a
+                    // surrogate), so the byte-wise map is byte-exact.
+                    if x.is_ascii() {
+                        let src = x.as_str().as_bytes();
+                        let mut out = String::with_capacity(src.len());
+                        if fname == "capitalize" {
+                            for (i, &b) in src.iter().enumerate() {
+                                let c = if i == 0 {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                            }
+                        } else {
+                            let mut prev_alpha = false;
+                            for &b in src {
+                                let alpha = b.is_ascii_alphabetic();
+                                let c = if alpha && !prev_alpha {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                                prev_alpha = alpha;
+                            }
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT; a lone surrogate maps to
                     // itself and is never alphabetic.
                     let cps = x.code_points();
@@ -22331,6 +22458,11 @@ pub fn call_builtin_values(
             // ==== 02.08-full part 1: str extras ====
             ("pystr", "casefold") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII casefold is exactly
+                    // ASCII lowercase (no ASCII char folds multi-code-point).
+                    if x.is_ascii() {
+                        return Ok(Value::Str(PyString::new(x.as_str().to_ascii_lowercase())));
+                    }
                     // CPython casefold = full case folding; lowercase covers
                     // the v1 corpus (ß -> ss special case).
                     // B2/F1 step 11: per CODE POINT (a surrogate folds to
@@ -22356,6 +22488,23 @@ pub fn call_builtin_values(
             }
             ("pystr", "swapcase") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII swapcase never
+                    // expands (no multi-code-point ASCII pairs), so the
+                    // byte-wise map equals the code-point walk.
+                    if x.is_ascii() {
+                        let mut out = String::with_capacity(x.as_bytes().len());
+                        for b in x.as_str().bytes() {
+                            let c = if b.is_ascii_uppercase() {
+                                b + 32
+                            } else if b.is_ascii_lowercase() {
+                                b - 32
+                            } else {
+                                b
+                            };
+                            out.push(c as char);
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT.
                     let mut out: Vec<u32> = Vec::new();
                     for cp in x.code_points() {
@@ -22740,7 +22889,10 @@ pub fn call_builtin_values(
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast: ASCII payloads map byte offsets 1:1 to
+                    // code-point indices (see the find arm).
                     return match find_bytes(x.as_bytes(), &sub, true) {
+                        Some(p) if x.is_ascii() => Ok(i(p as i64)),
                         Some(p) => Ok(i(ap_obj::wtf8::cp_len(&x.as_bytes()[..p]) as i64)),
                         None => Err(raise("ValueError", "substring not found")),
                     };
