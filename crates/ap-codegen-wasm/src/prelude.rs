@@ -4744,7 +4744,8 @@ fn binop(
             f.instruction(&Instruction::LocalGet(8));
             f.instruction(&Instruction::LocalSet(14));
             // leaf wasm-bigint (#31): overflow gate BEFORE the smi arms —
-            // any ADD/SUB/MUL/POW whose i64 result would wrap routes to
+            // any ADD/SUB/MUL/POW (#162: + LSHIFT) whose i64 result would
+            // wrap routes to
             // FN_BIG_FIX (real bigint arithmetic) instead of silently
             // truncating (the old code wrapped: 2**62 + 2**62 printed 0).
             // Overflow predicates (no-panic, wasm-wide arithmetic):
@@ -4848,8 +4849,70 @@ fn binop(
             f.instruction(&Instruction::I64ExtendI32U);
             f.instruction(&Instruction::LocalSet(12));
             f.instruction(&Instruction::Else);
+            // #162 (was CG-M5): LSHIFT was NOT covered by this gate — the
+            // smi dispatch ended in a bare i64.shl, and wasm masks the
+            // shift count mod 64: `1 << 64` silently produced 1, and
+            // `1 << 100` produced 1099511627776 instead of 2**100.
+            // Promote to FN_BIG_FIX when the i64 result would not hold:
+            //   vb >= 64 && va != 0        (count masks mod 64 — garbage)
+            //   0 <= vb < 64 && mag(va) >> (63 - vb) != 0
+            //     (mag(va) >= 2**(63-vb) => product magnitude >= 2**63;
+            //      conservative: va = -1, vb = 63 over-promotes to the
+            //      exact bigint -2**63, which prints identically).
+            // va == 0 stays smi (0 << n == 0). vb < 0 (negative shift
+            // count, ValueError in CPython) stays on the smi path — the
+            // documented 03.05 EH slice gap, unchanged by this fix.
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::LSHIFT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::LocalSet(9)); // promote accumulator
+                                                      // va != 0 -> both promote clauses need it
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64Eqz);
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // ---- clause A: vb >= 64 (masked count => wrong bits) ----
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I64Const(64));
+            f.instruction(&Instruction::I64GeS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I64Const(1));
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::Else);
+            // ---- clause B: vb >= 0 && mag(va) >> (63 - vb) != 0 ----
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64GeS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64LtS);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64Sub); // |va| (wrap-safe for MIN)
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::I64Const(63));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::I64Sub);
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64Ne);
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::End); // vb >= 0
+            f.instruction(&Instruction::End); // clause A else
+            f.instruction(&Instruction::End); // va != 0
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::LocalSet(12));
+            f.instruction(&Instruction::Else);
             f.instruction(&Instruction::I64Const(0));
             f.instruction(&Instruction::LocalSet(12));
+            f.instruction(&Instruction::End); // LSHIFT
             f.instruction(&Instruction::End); // POW
             f.instruction(&Instruction::End); // MUL
             f.instruction(&Instruction::End); // SUB
@@ -4859,7 +4922,8 @@ fn binop(
             // (overflow flag rides local 5 — the smi ops below may produce a
             // WRAPPED i64, but the tail checks the flag FIRST and routes to
             // FN_BIG_FIX before the wrapped value ever boxes; only
-            // ADD/SUB/MUL/POW gate, so no MIN/-1 div trap can fire.)
+            // ADD/SUB/MUL/POW/LSHIFT(#162) gate, so no MIN/-1 div trap can
+            // fire.)
             f.instruction(&Instruction::LocalGet(0));
             f.instruction(&Instruction::I32Const(OPS::ADD));
             f.instruction(&Instruction::I32Eq);
@@ -6225,9 +6289,12 @@ pub fn big_pow(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encode
 /// big_from_digits (79), big_fix (80), limb arith 81..85, decstr (86).
 /// Called from lower.rs after prelude_classes::attr_get_or_raise (77) —
 /// FN_FIRST_USER 78 -> 87.
+/// CG-L3: big_decstr now needs the segment table (its fail-closed
+/// ValueError message rides a passive segment like the other drivers).
 pub fn emit_big_drivers(
     funcs: &mut wasm_encoder::FunctionSection,
     code: &mut wasm_encoder::CodeSection,
+    strings: &mut StrTab,
 ) {
     big_pow(funcs, code); // 78 = FN_BIG_POW
     big_from_digits(funcs, code); // 79 = FN_BIG_FROM_DIGITS
@@ -6237,7 +6304,7 @@ pub fn emit_big_drivers(
     big_addsig(funcs, code); // 83 = FN_BIG_ADDSIG
     big_usub_w(funcs, code); // 84 = FN_BIG_USUB_W
     big_neg(funcs, code); // 85 = FN_BIG_NEG
-    big_decstr(funcs, code); // 86 = FN_BIG_DECSTR
+    big_decstr(funcs, code, strings); // 86 = FN_BIG_DECSTR
 }
 
 /// bh-wasm D10/D2 append wrapper (called from lower.rs after emit_big_drivers;
@@ -6585,7 +6652,7 @@ fn big_mod_smi(
 // FN_BIG_UADD_W (FT_BB_B): (A, B) -> |A| + |B| (sign 0).
 // FN_BIG_FIX (FT_LL_O): (op, a i64, b i64) -> $int — POW -> FN_BIG_POW;
 //   SUB folds to ADD via sign flip; ADD -> FN_BIG_ADDSIG; MUL -> UMUL +
-//   sign XOR; result boxed kind=1.
+//   sign XOR; LSHIFT (#162) -> UMUL(2**vb) via BIG_POW; result boxed kind=1.
 // ---------------------------------------------------------------------------
 
 /// |A| + |B| — sign 0 both sides in, sign 0 out. Locals: 2=na 3=nb 4=i,
@@ -7048,6 +7115,45 @@ fn big_fix(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
             f.instruction(&Instruction::StructNew(T_INT));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
+            // ---- LSHIFT (#162): va << vb (vb >= 0 guaranteed by the binop
+            // gate — only vb >= 64 or the high-bit clause promotes) =
+            // va * 2**vb, exact through the limb core: BIG_FROM_I64 both
+            // sides, BIG_POW(2, vb) magnitude, UMUL_W, sign = sa. ----
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(OPS::LSHIFT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::Call(fx::FN_BIG_FROM_I64));
+            f.instruction(&Instruction::LocalSet(14)); // a
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64LtS);
+            f.instruction(&Instruction::LocalSet(4)); // sa (sign of va)
+            f.instruction(&Instruction::I64Const(2));
+            f.instruction(&Instruction::Call(fx::FN_BIG_FROM_I64));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::Call(fx::FN_BIG_POW));
+            f.instruction(&Instruction::LocalSet(15)); // 2**vb
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::LocalGet(15));
+            f.instruction(&Instruction::Call(fx::FN_BIG_UMUL_W));
+            f.instruction(&Instruction::LocalSet(14));
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::Call(fx::FN_BIG_NEG));
+            f.instruction(&Instruction::LocalSet(14));
+            f.instruction(&Instruction::End);
+            // box: $int { type, kind=1, smi=big_bits, big }
+            f.instruction(&Instruction::GlobalGet(g_int()));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::Call(fx::FN_BIG_BITS));
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::StructNew(T_INT));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
             // ---- SUB: vb = 0 - vb; sb flips ----
             f.instruction(&Instruction::LocalGet(3));
             f.instruction(&Instruction::I32Const(OPS::SUB));
@@ -7119,6 +7225,15 @@ fn big_fix(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::C
 // fn grid: params 0=x; locals 2=x 3=sign 4=limbs-copy(lref) 5=spare(lref pad)
 // 6=n 7=i 8=cursor 9=len/flag, 10=cur(i64) 11=rem(i64) 12=divtmp(i64).
 // NOTE locals 3/5 are PAD slots (grid seam); the limbs copy rides local 4.
+// CG-L3 (2026-12-01 fixwave): the limb copy (LIMB_SCRATCH, 1024 cells) and
+// the downward digit cursor are BOUNDED now — before rendering, the CPython
+// decimal_digit_count_from_bitlen estimate ((bits * 1233 >> 12) + 1) is
+// compared against the 4300-digit conversion limit and CPython's limit
+// ValueError (the count-free str(int) text, ap-obj exc.rs int_str_limit) is
+// raised past it. The guard bounds BOTH scratch uses: 4300 digits need
+// <= 447 limbs (inside the 4 KB LIMB_SCRATCH cell region) and the digit
+// cursor descends at most ~4301 bytes below DIGIT_SCRATCH (the pre-existing
+// smi-path footprint direction, now with a hard floor).
 // ---------------------------------------------------------------------------
 fn limb_get_arr(f: &mut Function, limbs_local: u32, idx: u32) {
     lget_cast(f, limbs_local, T_LIMB_ARRAY);
@@ -7127,7 +7242,18 @@ fn limb_get_arr(f: &mut Function, limbs_local: u32, idx: u32) {
     f.instruction(&Instruction::I64ExtendI32U);
 }
 
-fn big_decstr(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder::CodeSection) {
+fn big_decstr(
+    funcs: &mut wasm_encoder::FunctionSection,
+    code: &mut wasm_encoder::CodeSection,
+    strings: &mut StrTab,
+) {
+    // CG-L3: CPython's int->str limit message. Per the native backend's
+    // C-14/A-2 ground-truth (ap-obj/src/exc.rs int_str_limit): the STR(INT)
+    // overflow text carries NO digit count (the count variant is for
+    // INT(STR)). Same literal as the runtime's.
+    let (lim_off, lim_len) = strings.push(
+        "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit",
+    );
     add(
         funcs,
         code,
@@ -7137,7 +7263,7 @@ fn big_decstr(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder
             (2, lref()),       // 3 (pad), 4 = limbs
             (3, ValType::I32), // 5 = n, 6 = cursor, 7 = i
             (2, ValType::I64), // 8 = cur, 9 = rem
-            (1, ValType::I32), // 10 = found flag
+            (2, ValType::I32), // 10 = found flag, 11 = bitlen/digits (CG-L3)
         ],
         |f| {
             let m4 = || wasm_encoder::MemArg {
@@ -7171,7 +7297,81 @@ fn big_decstr(funcs: &mut wasm_encoder::FunctionSection, code: &mut wasm_encoder
             lget_cast(f, 4, T_LIMB_ARRAY);
             f.instruction(&Instruction::ArrayLen);
             f.instruction(&Instruction::LocalSet(5));
-            // ---- copy limbs -> memory cells LIMB_SCRATCH + 4*i ----
+            // ---- CG-L3: the CPython 4300-digit int->str limit ----
+            // digits_est = decimal_digit_count_from_bitlen(bitlen) =
+            // (bitlen * 1233 >> 12) + 1, bitlen = (n-1)*32 + bits(top).
+            // Past the limit CPython raises ValueError BEFORE converting —
+            // raising here (rather than clipping) keeps the observable
+            // behaviour identical and bounds both scratch regions: 4300
+            // decimal digits fit in 447 limbs and 4301 digit cells, well
+            // inside [LIMB_SCRATCH, +4096) and below DIGIT_SCRATCH.
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // top = limbs[n-1]; bl = (n-1)*32 + bits(top), bits = 32 - clz(top)
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::I32Const(5));
+            f.instruction(&Instruction::I32Shl);
+            // push 32 BEFORE the clz so I32Sub computes 32 - clz(top)
+            f.instruction(&Instruction::I32Const(32));
+            lget_cast(f, 4, T_LIMB_ARRAY);
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::ArrayGet(T_LIMB_ARRAY));
+            f.instruction(&Instruction::I32Clz);
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::I32Add);
+            // digits = (bl * 1233 >> 12) + 1 (i64 math — bl is unbounded
+            // for fabricated bigints and the i32 product could wrap)
+            f.instruction(&Instruction::I64ExtendI32U);
+            f.instruction(&Instruction::I64Const(1233));
+            f.instruction(&Instruction::I64Mul);
+            f.instruction(&Instruction::I64Const(12));
+            f.instruction(&Instruction::I64ShrU);
+            f.instruction(&Instruction::I32WrapI64);
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(11)); // digits
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::I32Const(4300));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // raise ValueError(msg) — FN_EXC_RAISE returns oref, so Drop +
+            // phantom RefNull + Return keep the FT_O_STR $str result happy
+            // (the raise never returns at runtime). msg is the passive-
+            // segment literal above; [ty, msg] -> ArrayNewFixed wraps the
+            // TOP (msg) into the args array, leaving [ty, args]; FN_EXC_NEW
+            // -> [exc]; FN_EXC_RAISE throws (never returns).
+            f.instruction(&Instruction::GlobalGet(
+                crate::types::exc_type_global("ValueError").expect("EXC_TREE carries the type"),
+            ));
+            f.instruction(&Instruction::GlobalGet(g_str()));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I32Const(lim_len as i32));
+            f.instruction(&Instruction::I32Const(lim_off as i32));
+            f.instruction(&Instruction::I32Const(lim_len as i32));
+            f.instruction(&Instruction::ArrayNewData {
+                array_type_index: T_BYTE_ARR,
+                array_data_index: 1,
+            });
+            f.instruction(&Instruction::StructNew(T_STR));
+            f.instruction(&Instruction::ArrayNewFixed {
+                array_type_index: T_OBJ_ARR_RO,
+                array_size: 1,
+            });
+            f.instruction(&Instruction::Call(fx::FN_EXC_NEW));
+            f.instruction(&Instruction::Call(fx::FN_EXC_RAISE));
+            f.instruction(&Instruction::Drop);
+            f.instruction(&Instruction::RefNull(hc(T_STR)));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End); // digits > 4300
+            f.instruction(&Instruction::End); // n > 0
+                                              // ---- copy limbs -> memory cells LIMB_SCRATCH + 4*i ----
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::LocalSet(7));
             f.instruction(&Instruction::Block(BlockType::Empty));
@@ -7539,17 +7739,19 @@ pub fn float_parse(
     }
 
     /// Append one digit (L_TMP = d, in 0..=9) to the significand. `frac`
-    /// selects the fraction rules: e -= 1 always, and a digit past the
-    /// 18-significant-digit budget is dropped WITHOUT scaling e.
+    /// selects the fraction rules: e -= 1 only for digits the budget
+    /// ACTUALLY keeps (a fraction digit dropped past the 18-significant-
+    /// digit budget must not scale e — #161/CG-M4), and a past-budget
+    /// INTEGER digit folds into e += 1 instead (it still counts).
     fn take_digit(f: &mut Function, frac: bool) {
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::LocalSet(L_SAW));
-        if frac {
-            f.instruction(&Instruction::LocalGet(L_E));
-            f.instruction(&Instruction::I32Const(1));
-            f.instruction(&Instruction::I32Sub);
-            f.instruction(&Instruction::LocalSet(L_E));
-        }
+        // #161: the frac `e -= 1` moved OUT of here (it used to run
+        // unconditionally, so a fraction digit dropped past the 18-digit
+        // budget still decremented e — `float("0.10000000000000000001")`
+        // came out 100x too small; `123456789012345678.9` lost a decade).
+        // It is now emitted ONLY in the branches that actually fold the
+        // digit into m.
         // leading zero (ndig == 0 && d == 0): no state change
         f.instruction(&Instruction::LocalGet(L_NDIG));
         f.instruction(&Instruction::I32Eqz);
@@ -7557,8 +7759,15 @@ pub fn float_parse(
         f.instruction(&Instruction::I32Eqz);
         f.instruction(&Instruction::I32And);
         f.instruction(&Instruction::If(BlockType::Empty));
+        // leading zero: m stays empty, but the decimal point STILL passes
+        // it — a kept frac digit, so e -= 1 here too (`0.01` needs e=-2).
+        if frac {
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_E));
+        }
         f.instruction(&Instruction::Else);
-        // inside the 18-digit budget?
         f.instruction(&Instruction::LocalGet(L_NDIG));
         f.instruction(&Instruction::I32Const(18));
         f.instruction(&Instruction::I32LtU);
@@ -7574,6 +7783,14 @@ pub fn float_parse(
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::LocalSet(L_NDIG));
+        if frac {
+            // #161: the digit was FOLDED into m, so the decimal point moved
+            // past it — e -= 1 belongs here, not before the budget test.
+            f.instruction(&Instruction::LocalGet(L_E));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalSet(L_E));
+        }
         f.instruction(&Instruction::Else);
         // past the budget: an INTEGER digit still scales the magnitude up
         if !frac {
@@ -7582,6 +7799,8 @@ pub fn float_parse(
             f.instruction(&Instruction::I32Add);
             f.instruction(&Instruction::LocalSet(L_E));
         }
+        // frac past-budget: the digit is DROPPED (only its rounding info
+        // rides round_info) — e is unchanged (#161: it used to decrement).
         round_info(f);
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
@@ -8226,6 +8445,15 @@ pub fn float_parse(
 ///                 digits with '_' allowed only BETWEEN digits (so `_1`,
 ///                 `1_`, `1__0` are malformed). No 0x/0o/0b prefix, no '.',
 ///                 no exponent: base 10 is fixed by the one-argument form.
+///                 PINNED DIVERGENCE (CG-L9, 2026-12-01 fixwave): the
+///                 whitespace/digit sets are ASCII-only — CPython accepts
+///                 Unicode whitespace (NBSP \u00a0) and Unicode decimal
+///                 digits (\u0663 ARABIC-INDIC DIGIT THREE parses as 3),
+///                 this driver rejects them (ValueError). Closing it needs
+///                 a UTF-8-aware table pre-pass, deliberately OUT of the
+///                 verified slice (the report's second sanctioned option,
+///                 "pin the divergences"; the table fold stays open for
+///                 issue #171 follow-up).
 ///                 The digit run is staged in linear memory, so a magnitude
 ///                 that does not fit i64 goes through FN_BIG_FROM_DIGITS
 ///                 (exact up to CPython's own 4300-digit conversion limit;
@@ -8234,9 +8462,14 @@ pub fn float_parse(
 ///                 base 10: <repr>") carrying the WHOLE original string,
 ///                 quoted the way CPython's repr does for the easy cases
 ///                 (single quotes; double quotes when the text contains ' and
-///                 no "). Escape processing inside the quoted text (\n, \\,
-///                 non-ASCII) is OUTSIDE this slice: the raw bytes are
-///                 embedded.
+///                 no "). CG-L10 (2026-12-01 fixwave): ESCAPE PROCESSING IS
+///                 NOW APPLIED to the quoted text — backslash, the active
+///                 quote char, \t, \n, \r render as CPython's two-byte
+///                 escapes and every non-printable byte (including all
+///                 non-ASCII) renders as lowercase \xNN per BYTE. Remaining
+///                 documented narrowing vs CPython: multi-byte codepoints
+///                 show as their \xNN octet sequence (not \uXXXX), and
+///                 \\xNN is byte-oriented.
 ///   * bytes-like -> typed NotImplementedError (CPython would parse the
 ///                 buffer; this backend's slice does not).
 ///   * anything else -> TypeError("int() argument must be a string, a
@@ -8267,6 +8500,11 @@ pub fn int_parse(
     const L_X: u32 = 14;
     const L_T2: u32 = 15;
     const L_STOP: u32 = 16;
+    // CG-L10 (repr escaping for the ValueError message): extra locals.
+    // L_ARR/L_P ride the SAME nullable-$byte_arr-local + direct ArraySet
+    // pattern as this driver's own load_b/L_DATA (in-tree, gate-green).
+    const L_ARR: u32 = 17; // escaper output ($byte_arr)
+    const L_P: u32 = 18; // write cursor (i32)
 
     // message pieces (passive segment 1 — the same lane float_parse uses)
     let (ve_off, ve_len) = strings.push("invalid literal for int() with base 10: ");
@@ -8370,6 +8608,159 @@ pub fn int_parse(
         f.instruction(&Instruction::End);
     }
 
+    /// CG-L10: write one escape-output byte (value in local `src`) into
+    /// L_ARR[L_P] and advance the cursor. (ArraySet wants [arr, idx, val],
+    /// so the value ALWAYS comes from a local — a stack-resident temp would
+    /// need a swap that wasm does not have.)
+    fn eb_var(f: &mut Function, src: u32) {
+        f.instruction(&Instruction::LocalGet(L_ARR));
+        f.instruction(&Instruction::LocalGet(L_P));
+        f.instruction(&Instruction::LocalGet(src));
+        f.instruction(&Instruction::ArraySet(T_BYTE_ARR));
+        f.instruction(&Instruction::LocalGet(L_P));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_P));
+    }
+
+    /// CG-L10: write one constant byte.
+    fn eb_lit(f: &mut Function, c: i32) {
+        f.instruction(&Instruction::LocalGet(L_ARR));
+        f.instruction(&Instruction::LocalGet(L_P));
+        f.instruction(&Instruction::I32Const(c));
+        f.instruction(&Instruction::ArraySet(T_BYTE_ARR));
+        f.instruction(&Instruction::LocalGet(L_P));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_P));
+    }
+
+    /// CG-L10 (was: raw bytes embedded without repr escaping): push a $str
+    /// holding the CPython repr BODY of the input string — the ASCII slice
+    /// of the escape rules: backslash and the ACTIVE quote char (L_BAD,
+    /// set by the caller from the push_quote rule) -> two bytes (\\ + the
+    /// char), \t \n \r -> backslash + letter, any other byte outside
+    /// [0x20, 0x7e] -> lowercase \xNN (non-ASCII UTF-8 bytes render as
+    /// their \xNN octets: a documented narrowing vs CPython's codepoint
+    /// \uXXXX, but NEVER the raw bytes the old shape leaked), printable
+    /// bytes pass through. Leaves the $str on the stack. Scratch locals:
+    /// L_BAD (active quote), L_NDIG/L_SAW (nibbles), L_I (index — dead at
+    /// the raise), L_P (write cursor). L_TMP/L_T2 are PRESERVED (push_quote
+    /// reads them after this builder).
+    fn build_escaped(f: &mut Function) {
+        // L_ARR = new byte_arr[4 * L_N] — every byte produces <= 4.
+        f.instruction(&Instruction::LocalGet(L_N));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32Mul);
+        f.instruction(&Instruction::ArrayNewDefault(T_BYTE_ARR));
+        f.instruction(&Instruction::LocalSet(L_ARR));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(L_P));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(L_I));
+        f.instruction(&Instruction::Block(BlockType::Empty)); // scan exit
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(L_I));
+        f.instruction(&Instruction::LocalGet(L_N));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::BrIf(1));
+        load_b(f); // L_B = data[L_I] & 0xff
+        f.instruction(&Instruction::Block(BlockType::Empty)); // per-byte done
+                                                              // b == 92 ('\\') -> "\\\\"
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(92));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        eb_lit(f, 92);
+        eb_lit(f, 92);
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End);
+        // b == active quote -> "\q"
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::LocalGet(L_BAD));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        eb_lit(f, 92);
+        eb_var(f, L_BAD);
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End);
+        // b == 9 / 10 / 13 -> \t \n \r
+        for (c, letter) in [(9i32, 't' as i32), (10, 'n' as i32), (13, 'r' as i32)] {
+            f.instruction(&Instruction::LocalGet(L_B));
+            f.instruction(&Instruction::I32Const(c));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            eb_lit(f, 92);
+            eb_lit(f, letter);
+            f.instruction(&Instruction::Br(1));
+            f.instruction(&Instruction::End);
+        }
+        // printable 0x20..=0x7e -> pass through
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(126));
+        f.instruction(&Instruction::I32LeU);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        eb_var(f, L_B);
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End);
+        // anything else -> \xNN (lowercase hex, 4 bytes)
+        eb_lit(f, 92);
+        eb_lit(f, 'x' as i32);
+        // hi = (b >> 4) & 0xF -> L_NDIG
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::I32Const(15));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(L_NDIG));
+        // lo = b & 0xF -> L_SAW
+        f.instruction(&Instruction::LocalGet(L_B));
+        f.instruction(&Instruction::I32Const(15));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(L_SAW));
+        for nib in [L_NDIG, L_SAW] {
+            // L_STOP = nib < 10 ? '0'+nib : 'a'-10+nib (scalar If(Result i32)
+            // — no GC ref in the result, so the phantom-ref hazard is moot)
+            f.instruction(&Instruction::LocalGet(nib));
+            f.instruction(&Instruction::I32Const(10));
+            f.instruction(&Instruction::I32LtU);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::LocalGet(nib));
+            f.instruction(&Instruction::I32Const('0' as i32));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::LocalGet(nib));
+            f.instruction(&Instruction::I32Const('a' as i32 - 10));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalSet(L_STOP));
+            eb_var(f, L_STOP);
+        }
+        f.instruction(&Instruction::End); // per-byte done
+        f.instruction(&Instruction::LocalGet(L_I));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(L_I));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End); // loop
+        f.instruction(&Instruction::End); // scan exit
+                                          // $str: (type, hash 0, kind 0, len L_P, data L_ARR).
+                                          // data is LONGER than len (over-allocated) — safe: every
+                                          // reader indexes [0, len) (fn_repr's hex $str is the
+                                          // in-tree precedent for the exact fit; the surplus tail
+                                          // is never observed).
+        f.instruction(&Instruction::GlobalGet(g_str()));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(L_P));
+        f.instruction(&Instruction::LocalGet(L_ARR));
+        f.instruction(&Instruction::StructNew(T_STR));
+    }
+
     add(
         funcs,
         code,
@@ -8383,6 +8774,8 @@ pub fn int_parse(
             (1, ValType::F64), // 14 L_X
             (1, ValType::I32), // 15 L_T2
             (1, ValType::I32), // 16 L_STOP (clean end of the digit run)
+            (1, barr_ref()),   // 17 L_ARR (CG-L10: escaped byte_arr)
+            (1, ValType::I32), // 18 L_P (CG-L10: write cursor)
         ],
         |f| {
             type_sel(f, P_OBJ, L_T2);
@@ -8769,8 +9162,23 @@ pub fn int_parse(
             push_seg(f, ve_off, ve_len);
             push_quote(f, (dq_off, dq_len), (sq_off, sq_len));
             f.instruction(&Instruction::Call(fx::FN_STR_CAT));
-            f.instruction(&Instruction::LocalGet(P_OBJ));
-            f.instruction(&Instruction::RefCastNullable(hc(T_STR)));
+            // CG-L10: embed the CPython-REPR ESCAPED body, not the raw
+            // bytes. The active quote char (push_quote's rule: " only when
+            // the text carries ' and no ") is stashed in L_BAD (the bad
+            // flag is dead here — this branch ends in the raise), then the
+            // builder renders \\ \q \t \n \r and \xNN for control/non-ASCII
+            // bytes, pass-through otherwise.
+            f.instruction(&Instruction::LocalGet(L_TMP));
+            f.instruction(&Instruction::LocalGet(L_T2));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::I32Const(34)); // '"'
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::I32Const(39)); // '''
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalSet(L_BAD));
+            build_escaped(f);
             f.instruction(&Instruction::Call(fx::FN_STR_CAT));
             push_quote(f, (dq_off, dq_len), (sq_off, sq_len));
             f.instruction(&Instruction::Call(fx::FN_STR_CAT));
