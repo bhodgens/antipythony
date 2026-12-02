@@ -160,18 +160,24 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         let f = crate::exports_pyfunc::instancemethod_func(h);
         return to_value(f);
     }
-    // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
-    // Value alive for the process lifetime (handles are never freed), and
-    // for Opaque payloads that Value is a strong Gc clone. Holding one
-    // across a C call must NOT pin the runtime object against the
-    // collector: CPython's PyObject* borrowing convention treats a
-    // borrowed handle as a weak observation. The runtime bridge therefore
-    // pins handle payloads in ap-gc's HANDLE_PINS at from_value time and
-    // releases them when the handle's emulated refcount hits 0 — the
-    // weakref machinery never sees a phantom strong edge from a dead
-    // handle. (Handles C keeps for real keep ob_refcnt >= 1 and stay
-    // pinned — the correct semantics.)
-    crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
+    // gh #105 (CE-06): the transient-payload bookkeeping deref'd the
+    // handle as a CeObject BEFORE the str / module / heaptype-instance
+    // layout-block arms below it. opaque_payload_addr self-gates, but the
+    // ordering was still fragile (any new layout face added below would
+    // silently borrow its C words first). Every remaining non-CeObject
+    // face in the dispatch chain is now classified HERE, before the note:
+    // pystr blocks, pymodule blocks, and foreign static type objects
+    // (unminted ones were rejected by the membership gate above).
+    if crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || (crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h))
+    {
+        // Fall through to the layout-face arms below (they answer before
+        // any payload borrow); the note is meaningless for block faces.
+        crate::state::note_transient_payload(h as usize, 0);
+    } else {
+        crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
+    }
     // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
     // never freed), so the deref is valid; the payload RefCell borrow is
     // short (worker-serialization protocol, the markers.rs claim).
@@ -304,8 +310,15 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 h as usize, pl
             );
         }
-        return crate::exports_pyfunc::block_payload(h)
-            .map(|(module, name, _idx)| crate::state::marker_for(&module, &name));
+        // gh #106 (CE-07): same index-carrying marker shape as the
+        // payload arm — the block's meth_index IS its identity.
+        return crate::exports_pyfunc::block_payload(h).map(|(module, name, idx)| {
+            if module == "__pycmethod__" && idx != usize::MAX {
+                crate::state::marker_for(&module, &format!("{name}#{idx}"))
+            } else {
+                crate::state::marker_for(&module, &name)
+            }
+        });
     }
     // T5 pyfunc round-2: layout-backed str blocks restore the text Value.
     if crate::exports_pyfunc::is_pystr_block(h) {
@@ -363,7 +376,11 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                     Some(std::sync::Arc::new((**ns).clone()));
                 Some(Value::Obj(m))
             }
-            CePayload::CFunction { module, name, .. } => {
+            CePayload::CFunction {
+                module,
+                name,
+                meth_index,
+            } => {
                 // Round-trips as the dotted marker the runtime dispatches
                 // (spike.add_two etc.) — equality by marker name.
                 // T5-POISON diagnosis (gh #100): a clobbered payload produced
@@ -411,6 +428,20 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                             }
                         }
                     }
+                }
+                // gh #106 (CE-07): a `__pycmethod__` row carries its
+                // method-registry INDEX in the marker name
+                // (`__pycmethod__.<name>#<idx>`). PyCMethod_New can mint
+                // many same-named methods with different callbacks/self
+                // objects; the name-only marker made every call dispatch
+                // to the FIRST registry row (with a fabricated module
+                // self — m_self lost). Non-pycmethod markers keep the
+                // exact pre-fix name shape.
+                if module == "__pycmethod__" && *meth_index != usize::MAX {
+                    return Some(crate::state::marker_for(
+                        module,
+                        &format!("{name}#{meth_index}"),
+                    ));
                 }
                 Some(crate::state::marker_for(module, name))
             }

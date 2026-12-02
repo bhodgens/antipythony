@@ -775,18 +775,32 @@ pub fn from_value(v: &Value) -> CeHandle {
             if let Value::Obj(o) = other {
                 if o.kind == ap_obj::ObjKind::BuiltinFn {
                     if let Some((module, name)) = o.name.clone().split_once('.') {
-                        if let Some(block) = crate::exports_pyfunc::block_for_payload(
-                            module,
-                            name,
-                            // meth_index: recover from the method registry
-                            // (first row with this module+name).
+                        // gh #106 (CE-07): a `__pycmethod__.<name>#<idx>`
+                        // marker names its exact method-registry row (the
+                        // to_value arm writes the suffix). Recover the
+                        // index from the name FIRST — the old recovery
+                        // scanned the registry for the first row with the
+                        // marker's (module, name), which conflated
+                        // equal-named methods. A no-suffix marker keeps the
+                        // old first-row recovery.
+                        let (bare, embedded_idx) = match name.rsplit_once('#') {
+                            Some((base, idx)) => match idx.parse::<usize>() {
+                                Ok(i) if module == "__pycmethod__" => (base, Some(i)),
+                                _ => (name, None),
+                            },
+                            None => (name, None),
+                        };
+                        let meth_index = embedded_idx.unwrap_or_else(|| {
                             crate::api::method_registry()
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .iter()
-                                .position(|m| m.module == module && m.name == name)
-                                .unwrap_or(usize::MAX),
-                        ) {
+                                .position(|m| m.module == module && m.name == bare)
+                                .unwrap_or(usize::MAX)
+                        });
+                        if let Some(block) =
+                            crate::exports_pyfunc::block_for_payload(module, bare, meth_index)
+                        {
                             return block;
                         }
                         // T5 docstr (gh #185): a BuiltinFn whose fn is NOT a
