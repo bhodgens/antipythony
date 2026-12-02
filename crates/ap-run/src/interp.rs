@@ -5307,6 +5307,42 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             Ok(false)
         }
         Value::Dict(d) => {
+            // Issue #83: hash the query ONCE. The old shape ran
+            // ops::hash(a) for the unhashable-TypeError check and then
+            // d.contains(a) -> contains_key -> hash_of AGAIN — every
+            // `k in d` step paid the key-class hash twice (for Tuple keys
+            // that is a full element-walk + xxHash fold per step; for
+            // Frozen keys it was a full element snapshot + rehash, twice).
+            // `contains_hashed` is bit-identical to `contains_key` for the
+            // same (key, h): same recurrence, same values_eq terminal.
+            // The unhashable check stays BEFORE any probe (CPython raises
+            // from dict_contains via PyObject_Hash with the DICT-KEY
+            // phrasing — `cannot use 'list' as a dict key (unhashable
+            // type: 'list')`, V043's display/subscript sibling), NOT the
+            // bare `unhashable type: 'list'` py_hash text (pre-existing
+            // divergence on this arm, corrected here to CPython's text).
+            let h = match ap_obj::ops::hash(a) {
+                Ok(h) => h,
+                // CPython dict_contains: a TypeError from PyObject_Hash is
+                // re-raised with the dict-key phrasing; the container scan
+                // names the FIRST unhashable member (V043's
+                // tuple-with-list sibling) as the inner type. Non-TypeError
+                // hash failures (writable memoryview -> ValueError, probed
+                // on 3.14) propagate with their own class+text.
+                Err(e) if e.class == "TypeError" => {
+                    let outer = crate::methods::key_type_name(a);
+                    let inner = crate::methods::first_unhashable_type(a)
+                        .unwrap_or_else(|| outer.clone());
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                            outer, inner
+                        ),
+                    ));
+                }
+                Err(e) => return Err(Flow::from_py(e)),
+            };
             // Identity-before-equality probe (S-01-33: nan in {nan} finds
             // the SAME object even though nan != nan).
             // Issue #66: the old path took d.items() — a FULL snapshot
@@ -5325,7 +5361,33 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             // List/Dict/Set/Tuple/Bytes ptr_eq implies content-eq), so the
             // probe answers the SAME bool. Scan runs iff the scan could
             // matter; the fast arm skips it entirely.
-            if matches!(a, Value::Float(f) if f.is_nan()) || matches!(a, Value::Obj(_)) {
+            // Issue #83 (Obj refinement): the old shape snapshot-cloned
+            // EVERY key per step for the identity scan. The answer is the
+            // OR of (identity scan hit, generic hash probe hit) — order
+            // independent for the boolean — so the cheap probe now runs
+            // FIRST and the (still O(n) on true misses) scan runs only on
+            // probe-miss, BORROWED via foreach (no per-key Value clone).
+            // A ptr-equal key/query pair is always values_eq-equal AND
+            // py_hash-pure, so the probe alone answers every identity hit
+            // except hash-DRIFT shapes (payload attr reassigned after
+            // insert) — which the replayed scan still catches, exactly as
+            // before. (Raising the TypeError before the scan is safe: an
+            // Obj hashable at insert can never become unhashable through
+            // any user-visible surface — the unhashable Obj kinds are
+            // pinned at mint (bytearray/writable-memoryview).)
+            if matches!(a, Value::Obj(_)) {
+                if d.contains_hashed(a, h as u64) {
+                    return Ok(true);
+                }
+                let mut found = false;
+                d.foreach(|k, _v| {
+                    if !found && value_is(k, a) {
+                        found = true;
+                    }
+                });
+                return Ok(found);
+            }
+            if matches!(a, Value::Float(f) if f.is_nan()) {
                 for (k, _) in d.items() {
                     if value_is(&k, a)
                         || matches!((&k, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
@@ -5334,8 +5396,18 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                     }
                 }
             }
-            ap_obj::ops::hash(a).map_err(Flow::from_py)?;
-            Ok(d.contains(a))
+            // Str / Int / Bool / Tuple / Frozen / Bytes / None / Ellipsis
+            // queries: the general PRE-HASHED strict probe in ONE lock
+            // pass — the query hashed once (the old shape hashed twice:
+            // ops::hash for the TypeError check + contains_key again; for
+            // a Tuple-of-n / Frozen-of-n that re-walk was the entire
+            // per-step cost), and abstain (an Obj key in the probe chain)
+            // replays the EXACT generic probe — bit-identical by
+            // construction.
+            if let Some(hit) = d.contains_hashed_decidable(a, h as u64) {
+                return Ok(hit);
+            }
+            Ok(d.contains_hashed(a, h as u64))
         }
         Value::Set(s) | Value::Frozen(s) => {
             for e in s.iter() {
@@ -15977,20 +16049,39 @@ fn user_compare_value(
 /// turns the miss into an AttributeError.
 fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(io) = o {
-        if let Some(v) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(interned_str_ref(name)))
-        {
-            return Some(v.clone());
+        // Issue #172 (ABBA/self-reentrancy half): the attrs Mutex must
+        // NEVER be held across a container probe. The instance dict can
+        // carry instance keys (`d = c.__dict__; d[c] = 0`); resolving
+        // those inside `get` runs `values_eq` payload reads which lock
+        // THIS same attrs mutex (std Mutex is not reentrant -> hard hang;
+        // cross-thread the mirror order vs dict-thread replay is the
+        // audit's ABBA). Clone the dict HANDLES under the guard (Arc bump,
+        // no probe), release it, then probe — every dict method takes
+        // only its own state lock and never blocks while holding it.
+        let (direct, backing) = {
+            let attrs = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            // .clone() on the guard derefs to the Gc<PyDict> handle — an
+            // Arc bump, NOT a deep dict copy (PyDict's own Clone clones
+            // the state; Gc's does not). The __ap_dict__ read rides
+            // get_str: the decidable str fast path NEVER locks key
+            // payloads (str-subclass-payload keys fold to abstain -> the
+            // generic replay outside the guard below cannot match them
+            // by payload anyway for a runtime-parked exact str key).
+            (
+                Some(attrs.clone()),
+                match attrs.get_str("__ap_dict__") {
+                    Some(Value::Dict(d)) => Some(d.clone()),
+                    _ => None,
+                },
+            )
+        };
+        // attrs guard RELEASED here — probe outside the lock
+        if let Some(attrs) = direct {
+            if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
+                return Some(v.clone());
+            }
         }
-        if let Some(Value::Dict(d)) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new("__ap_dict__")))
-        {
+        if let Some(d) = backing {
             return d.get(&Value::Str(interned_str_ref(name)));
         }
     }
@@ -18250,7 +18341,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     );
                 }
                 let (origin, attrs_hit) = {
-                    let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Issue #172: clone the dict handle under the guard and
+                    // probe OUTSIDE it (the guard must never be held across
+                    // a generic dict probe — replayed values_eq re-locks
+                    // payload attrs).
+                    let at = {
+                        let g = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        g.clone()
+                    }; // attrs guard released here
                     (
                         at.get(&Value::Str(PyString::new("__origin__")))
                             .map(|v| v.clone()),
@@ -19468,7 +19566,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // 02.03b-fix: dynamic attr writes on interned types
                         // (ast.py: Tuple.dims = property(...)) store on the
                         // PyObject; reads must see them.
-                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(interned_str_ref(name))) {
+                        // Issue #172: release the attrs guard before the
+                        // generic probe (never lock attrs across a dict
+                        // probe — replayed values_eq re-locks payloads).
+                        let attrs = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.clone()
+                        }; // attrs guard released here
+                        if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
                             return Ok(Some(v));
                         }
                         if builtin_method_exists(name) {

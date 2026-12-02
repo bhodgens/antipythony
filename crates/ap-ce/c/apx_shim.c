@@ -5,6 +5,13 @@
  *
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  */
+/* Feature-test macros MUST precede every libc header (issue #98 CI follow-
+ * up: a mid-file #define was a no-op after apx_python.h's own includes —
+ * glibc then hid the process_vm_readv prototype behind it and the Linux
+ * build failed -Werror=implicit-function-declaration). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "apx_python.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -365,8 +372,37 @@ PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
 /* vm_read_overwrite answers KERN_INVALID_ADDRESS instead of faulting.  */
 /* Returns 1 when addr holds a printable NUL-terminated C string within */
 /* 256 bytes, 0 otherwise (unreadable page or non-printable bytes).     */
+/* Issue #89: mach/* is macOS-only and broke the Linux CI build        */
+/* (fatal error: mach/mach.h). The fault-free read is now a helper:    */
+/* vm_read_overwrite on Apple platforms, process_vm_readv(self) on     */
+/* Linux — both return short/error on unmapped addresses instead of    */
+/* faulting the caller, so the probe semantics are identical on both.  */
 /* ------------------------------------------------------------------ */
+#ifdef __APPLE__
 #include <mach/mach.h>
+static unsigned long apx_faultfree_read(const void *addr, void *dst,
+                                        unsigned long len) {
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)(uintptr_t)addr,
+        (vm_size_t)len, (vm_address_t)(uintptr_t)dst, &got);
+    return (kr == KERN_SUCCESS) ? (unsigned long)got : 0;
+}
+#else
+/* _GNU_SOURCE defined at the top of this file (feature macros after a
+ * libc include are no-ops — that was the CI failure). */
+#include <sys/uio.h>
+#include <unistd.h>
+static unsigned long apx_faultfree_read(const void *addr, void *dst,
+                                        unsigned long len) {
+    struct iovec local_iov = { dst, (size_t)len };
+    struct iovec remote_iov = { (void *)(uintptr_t)addr, (size_t)len };
+    /* Self-read: unmapped remote bytes yield -1/short count, never a
+     * fault in the caller (Linux >= 3.2; glibc wrapper in sys/uio.h). */
+    ssize_t n = process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0);
+    return n > 0 ? (unsigned long)n : 0;
+}
+#endif
 
 /* Issue #42 follow-on: is `obj` a CPython-layout STATIC type object
  * (a foreign image laid out with the real CPython ABI) rather than one of
@@ -380,11 +416,8 @@ int apx_foreign_cpython_object(const void *obj) {
         return 0;
     }
     unsigned char buf[32];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)obj,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got < 32) {
+    unsigned long got = apx_faultfree_read(obj, buf, sizeof(buf));
+    if (got < 32) {
         return 0;
     }
     unsigned long refcnt, ob_type;
@@ -424,11 +457,8 @@ int apx_foreign_cpython_type(const void *obj) {
         return 1;
     }
     unsigned char buf[296];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)obj,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got < sizeof(buf)) {
+    unsigned long got = apx_faultfree_read(obj, buf, sizeof(buf));
+    if (got < sizeof(buf)) {
         return 0;
     }
     unsigned long tp_name;
@@ -447,18 +477,15 @@ int apx_cstr_plausible(const void *addr) {
         return 0;
     }
     unsigned char buf[256];
-    vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(), (vm_address_t)(uintptr_t)addr,
-        (vm_size_t)sizeof(buf), (vm_address_t)(uintptr_t)buf, &got);
-    if (kr != KERN_SUCCESS || got == 0) {
+    unsigned long got = apx_faultfree_read(addr, buf, sizeof(buf));
+    if (got == 0) {
         return 0;
     }
     unsigned char first = buf[0];
     if (first < 0x20 || first > 0x7E) {
         return 0;
     }
-    for (vm_size_t i = 0; i < got && i < 255; i++) {
+    for (unsigned long i = 0; i < got && i < 255; i++) {
         unsigned char b = buf[i];
         if (b == 0) {
             return 1;
@@ -572,8 +599,13 @@ static PyObject *apx_parse_one(char code, PyObject *item, va_list *ap) {
     }
 }
 
-/* The shared fmt walk (PyArg_ParseTuple family). Returns 1 ok / 0 err. */
-static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
+/* The shared fmt walk (PyArg_ParseTuple family). Returns 1 ok / 0 err.
+ * Takes va_list BY POINTER: on glibc/x86-64 va_list is an array type, so a
+ * by-value parameter silently decays (the callee's copy detaches from the
+ * caller's frame and -Wincompatible-pointer-types on &ap was a hard ERROR
+ * on Linux; macOS passes it as an opaque struct). CPython's own parse
+ * code uses the same va_list* convention. */
+static int apx_parse_fmt(PyObject *args, const char *fmt, va_list *ap) {
     Py_ssize_t n = PyTuple_Size(args);
     if (n < 0) return 0;
     Py_ssize_t want = (Py_ssize_t)strlen(fmt);
@@ -591,7 +623,7 @@ static int apx_parse_fmt(PyObject *args, const char *fmt, va_list ap) {
         PyObject *item = PyTuple_GetItem(args, i);
         if (!item) return 0;
         /* apx_parse_one consumes from the va_list via pointer. */
-        if (!apx_parse_one(c, item, &ap)) return 0;
+        if (!apx_parse_one(c, item, ap)) return 0;
     }
     return 1;
 }
@@ -604,7 +636,7 @@ PyObject *PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kw,
     /* Positional-only parse over the args tuple (kw merging is the S2
        kwds surface — the torch demand passes positionals through this
        face). */
-    int rc = apx_parse_fmt(args, fmt, ap);
+    int rc = apx_parse_fmt(args, fmt, &ap);
     va_end(ap);
     (void)kw;
     return rc ? Py_None /* dummy non-NULL success marker */ : NULL;
