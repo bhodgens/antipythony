@@ -599,12 +599,38 @@ impl Frame {
                 }
             }
         }
+        // Issue #179 (runtime audit #134): a function-scope `del` that misses
+        // its locals must still consult the DECLARED-GLOBAL and FREE-CELL
+        // routing — the same two tables lookup() consults on the READ side
+        // (the asymmetry was the bug). CPython:
+        //   `x=1; def f(): global x; del x` deletes the module binding (and
+        //   `def f(): global z; del z` with z absent raises NameError
+        //   "name 'z' is not defined" — our false return, rendered by the
+        //   Stmt::Del arm, matches exactly).
+        //   `def outer(): x=1; def inner(): nonlocal x; del x` clears the
+        //   shared cell; outer's later read then raises UnboundLocalError
+        //   (lookup()'s empty-cell arm already produces the exact text).
+        // The cell clear uses the identical empty-cell write the own-cell
+        // Loc::CellSlot arm above performs (CellSlot survives del; other
+        // closures see it unbound).
+        if self.declared_globals.contains(name) {
+            return self
+                .globals
+                .pop(&Value::Str(ap_obj::PyString::new(name)))
+                .is_some();
+        }
+        if let Some(cell) = self.free_cells.get(name) {
+            *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return true;
+        }
         // F9: a `del x` in a FUNCTION scope where `x` is a static local must
         // NOT fall through to the module global — CPython raises NameError
         // (the local is unbound). Only module/class scopes fall through to
         // globals; a function scope that misses its locals has no global
         // fallback for del (`x=1; def f(): x=2; del x; print(x)` must be
-        // UnboundLocalError, not a silent global delete).
+        // UnboundLocalError, not a silent global delete). Declared-global and
+        // free-cell names were routed above (#179); an ordinary function-scope
+        // name with no binding still stops here.
         if !self.is_module && self.class_ns.is_none() {
             return false;
         }
@@ -1207,7 +1233,17 @@ impl Interpreter {
                 .recursion_limit
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if task_d as usize > limit.max(hard_cap) {
+            // Issue #179: hard_cap is a CEILING (the native-stack backstop),
+            // not a floor. The old `task_d > limit.max(hard_cap)` predicate
+            // made a LOWERED sys.setrecursionlimit (e.g. 50) inert under a
+            // scheduler task — RecursionError fired at ~5242 (release
+            // hard_cap) instead of at 50, diverging from the non-task path
+            // below (which ORs the two checks) and from CPython threads.
+            // No "tasks start deep" rationale exists (git blame b60640eb:
+            // the max() was written when per-task accounting landed; task
+            // depth starts at 0 like the global counter), so mirroring the
+            // non-task predicate is the correct fix.
+            if task_d as usize > limit || task_d as usize > hard_cap {
                 crate::scheduler::task_depth_add(-1);
                 return Err(crate::Flow::Raise(ExceptionValue::msg(
                     "RecursionError",
