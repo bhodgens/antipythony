@@ -11,6 +11,11 @@ fn main() {
     let mut b = cc::Build::new();
     b.file(src)
         .include("../../include")
+        // Lineage audit: glibc hides process_vm_readv behind __USE_GNU and
+        // clang >= 16 hard-errors on the implicit declaration under -std=c11.
+        // Harmless on Apple (the shim's #ifdef __APPLE__ path uses
+        // vm_read_overwrite; the define is a no-op there).
+        .define("_GNU_SOURCE", None)
         .flag_if_supported("-std=c11")
         .flag_if_supported("-fno-stack-check")
         .warnings(false);
