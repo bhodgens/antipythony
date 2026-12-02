@@ -171,8 +171,22 @@ if [ -f "$TMP/$NAME/libap_aot_crt_hybrid.a" ]; then
     echo "install.sh: crt-hybrid -> $PREFIX/lib/antipythony/libap_aot_crt_hybrid.a"
 fi
 
-# --- PATH + ANTIPTYHONY_STDLIB persistence ------------------------------------
+# --- C-extension headers (Plan 10 leaf 10.03; gh #113) ------------------------
+# The release archive ships include/apx_python.h (package-release.sh) but the
+# installer never copied it, so `antipythony build-ext` on an installed,
+# checkout-free layout could not locate its SDK. install into $PREFIX/include:
+# the verb's include_dir() ancestor walk finds <exe-dir>/../include
+# automatically, and APX_INCLUDE (persisted in the profile fragment below)
+# makes the lookup explicit regardless of where the binary resolves from.
+if [ -f "$TMP/$NAME/include/apx_python.h" ]; then
+    mkdir -p "$PREFIX/include"
+    install -m 0644 "$TMP/$NAME/include/apx_python.h" "$PREFIX/include/apx_python.h"
+    echo "install.sh: header    -> $PREFIX/include/apx_python.h"
+fi
+
+# --- PATH + ANTIPTYHONY_STDLIB + APX_INCLUDE persistence ----------------------
 STDLIB_DIR="$PREFIX/lib/antipythony/vendored_stdlib"
+INCLUDE_DIR="$PREFIX/include"
 case ":${SHELL}:" in
     *zsh*) RC_FILE="$HOME/.zshrc" ;;
     *)     RC_FILE="$HOME/.bashrc" ;;
@@ -182,12 +196,13 @@ if ! grep -q "ANTIPTYHONY_STDLIB" "$RC_FILE" 2>/dev/null; then
         echo ''
         echo '# added by antipythony install.sh'
         echo "export ANTIPTYHONY_STDLIB=\"$STDLIB_DIR\""
+        echo "export APX_INCLUDE=\"$INCLUDE_DIR\""
         case ":$PATH:" in
             *":$PREFIX/bin:"*) ;;  # already on PATH
             *) echo "export PATH=\"$PREFIX/bin:\$PATH\"" ;;
         esac
     } >> "$RC_FILE"
-    echo "install.sh: updated $RC_FILE (ANTIPTYHONY_STDLIB + PATH)"
+    echo "install.sh: updated $RC_FILE (ANTIPTYHONY_STDLIB + APX_INCLUDE + PATH)"
 fi
 
 echo "install.sh: installed -> $PREFIX/bin/{antipythony,ap-run-eval}"
