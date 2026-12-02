@@ -145,7 +145,7 @@ const fn w(off: usize) -> usize {
     off / 8
 }
 
-pub const LAYOUT_NAMES: [&str; 28] = [
+pub const LAYOUT_NAMES: [&str; 33] = [
     "PyTuple_Type",
     "PyType_Type",
     "PyBaseObject_Type",
@@ -176,6 +176,15 @@ pub const LAYOUT_NAMES: [&str; 28] = [
     "PyClassMethod_Type",
     "PyStaticMethod_Type",
     "PyInstanceMethod_Type",
+    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
+    // band — the flat-namespace undefined symbols the wheel needs (probed
+    // live: nm -u numpy/_core/_multiarray_umath.so vs our exports). Probed
+    // CPython 3.14.7 arm64 tp_basicsize via id(tp)+32 read.
+    "PyDictProxy_Type",
+    "PyGetSetDescr_Type",
+    "PyMemberDescr_Type",
+    "PyMethodDescr_Type",
+    "PyObject_Type",
 ];
 
 fn name_index(name: &str) -> Option<usize> {
@@ -214,6 +223,12 @@ fn basicsize(name: &str) -> u64 {
         "PyClassMethod_Type" => 32,
         "PyStaticMethod_Type" => 32,
         "PyInstanceMethod_Type" => 24,
+        // ---- T5 docstr sibling band (probed live 2026-12-01, id(tp)+32) ----
+        "PyDictProxy_Type" => 48,
+        "PyGetSetDescr_Type" => 48,
+        "PyMemberDescr_Type" => 48,
+        "PyMethodDescr_Type" => 56,
+        "PyObject_Type" => 16,
         _ => 16,
     }
 }
@@ -250,6 +265,12 @@ fn python_name(name: &str) -> &'static str {
         "PyClassMethod_Type" => "classmethod",
         "PyStaticMethod_Type" => "staticmethod",
         "PyInstanceMethod_Type" => "instancemethod",
+        // ---- T5 docstr sibling band (CPython tp_name values) ----
+        "PyDictProxy_Type" => "mappingproxy",
+        "PyGetSetDescr_Type" => "getset_descriptor",
+        "PyMemberDescr_Type" => "member_descriptor",
+        "PyMethodDescr_Type" => "method_descriptor",
+        "PyObject_Type" => "object",
         _ => "object",
     }
 }
@@ -703,7 +724,8 @@ mod tests {
 
     #[test]
     fn round2_cell_is_the_type_object() {
-        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
+            std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         let cell_addr = cells.as_ptr() as usize;
         // THE round-1 crash shape, verbatim: ldp x9,x10,[x8,#0x68] where
@@ -730,7 +752,8 @@ mod tests {
 
     #[test]
     fn every_layout_populated() {
-        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
+            std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         for i in 0..cells.len() {
             let a = cells.as_ptr() as usize + i * std::mem::size_of::<TypeLayoutCell>();

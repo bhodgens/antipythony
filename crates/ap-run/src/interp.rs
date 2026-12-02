@@ -16280,6 +16280,37 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     return Ok(Some(v));
                 }
             }
+            // T5 docstr (gh #185): a dotted-marker BuiltinFn whose C face
+            // is a foreign-fn PyCFunctionObject block answers __doc__ from
+            // the block's def ml_doc — the word numpy/torch add_docstring's
+            // PyCFunction arm wrote (CPython: PyCFunction __doc__ IS
+            // m_ml->ml_doc). No block / unset doc → None (the CPython
+            // default for a C function with a NULL ml_doc).
+            if o.kind == ap_obj::ObjKind::BuiltinFn {
+                if let Some((module, fname)) = o.name.rsplit_once('.') {
+                    if let Some(doc) = ap_ce::exports_pyfunc::pycfunc_doc_for(module, fname) {
+                        return Ok(Some(Value::Str(PyString::new(doc))));
+                    }
+                }
+            }
+            // T5 docstr (gh #185): a UserClass with a class-dict __doc__
+            // (the add_docstring setattr face parks the doc in the TypeRef
+            // dict — CPython heap types answer __doc__ from tp_dict) answers
+            // with it before the None default. Consult the payload dict
+            // DIRECTLY (the generic class walk misses this name through the
+            // object-virtual __doc__ arm ordering).
+            if o.kind == ap_obj::ObjKind::UserClass {
+                if let Some(t) = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    if let Some(v) = t.dict.get(&Value::Str(PyString::new("__doc__"))) {
+                        return Ok(Some(v));
+                    }
+                }
+            }
         }
         return Ok(Some(Value::None));
     }

@@ -102,6 +102,13 @@ alias_type_layout! {
     PyClassMethod_Type;
     PyStaticMethod_Type;
     PyInstanceMethod_Type;
+    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
+    // band (LAYOUT_NAMES order) ----
+    PyDictProxy_Type;
+    PyGetSetDescr_Type;
+    PyMemberDescr_Type;
+    PyMethodDescr_Type;
+    PyObject_Type;
 }
 
 /// The populated layout-cell address for a _Type symbol name (the T5-mint
@@ -182,6 +189,17 @@ fn layout_cell_addrs() -> Vec<*mut crate::exports_typelayout::TypeLayoutCell> {
             as *mut crate::exports_typelayout::TypeLayoutCell,
         &PyInstanceMethod_Type as *const crate::exports_typelayout::TypeLayoutCell
             as *mut crate::exports_typelayout::TypeLayoutCell,
+        // ---- T5 docstr sibling band (LAYOUT_NAMES order) ----
+        &PyDictProxy_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyGetSetDescr_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyMemberDescr_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyMethodDescr_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
+        &PyObject_Type as *const crate::exports_typelayout::TypeLayoutCell
+            as *mut crate::exports_typelayout::TypeLayoutCell,
     ]
     .into_iter()
     .collect()
@@ -215,6 +233,16 @@ alias_data! {
     PyExc_ModuleNotFoundError;
     PyExc_StopIteration;
     PyExc_SyntaxError;
+    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
+    // band (the wheel's undefined PyExc_* data symbols) ----
+    PyExc_FloatingPointError;
+    PyExc_ImportWarning;
+    PyExc_IOError;
+    PyExc_NameError;
+    PyExc_OSError;
+    PyExc_RuntimeWarning;
+    PyExc_UnicodeDecodeError;
+    PyExc_UnicodeEncodeError;
 }
 
 /// Mint every data cell through its apx_ accessor (the ONE OWNER of the
@@ -354,6 +382,40 @@ pub fn resolve_all() {
     pub_cell!(
         PyExc_SyntaxError,
         crate::exports::apx_PyExc_SyntaxError() as usize
+    );
+    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
+    // band ----
+    pub_cell!(
+        PyExc_FloatingPointError,
+        crate::exports_pydantic::apx_PyExc_FloatingPointError() as usize
+    );
+    pub_cell!(
+        PyExc_ImportWarning,
+        crate::exports_pydantic::apx_PyExc_ImportWarning() as usize
+    );
+    pub_cell!(
+        PyExc_IOError,
+        crate::exports_pydantic::apx_PyExc_IOError() as usize
+    );
+    pub_cell!(
+        PyExc_NameError,
+        crate::exports_pydantic::apx_PyExc_NameError() as usize
+    );
+    pub_cell!(
+        PyExc_OSError,
+        crate::exports_pydantic::apx_PyExc_OSError() as usize
+    );
+    pub_cell!(
+        PyExc_RuntimeWarning,
+        crate::exports_pydantic::apx_PyExc_RuntimeWarning() as usize
+    );
+    pub_cell!(
+        PyExc_UnicodeDecodeError,
+        crate::exports_pydantic::apx_PyExc_UnicodeDecodeError() as usize
+    );
+    pub_cell!(
+        PyExc_UnicodeEncodeError,
+        crate::exports_pydantic::apx_PyExc_UnicodeEncodeError() as usize
     );
     // ---- T5 small-items band (NEXT-T5-SMALL): memoryview token +
     //      private singletons/weakref-type cells (owner accessors in

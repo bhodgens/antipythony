@@ -34,6 +34,46 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if !crate::state::is_minted(h) {
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
+            // T5 docstr (gh #185): identify the receiver — ob_type word, its
+            // layout-cell name (when it IS one of our cells), and the
+            // foreign PyTypeObject tp_name when the ob_type is a foreign
+            // type block. Plus the mint-origin tag when the address WAS
+            // tagged (a stale registry = an un-register bug, not unminted).
+            let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+            let cell_name = crate::exports_typelayout::LAYOUT_NAMES
+                .iter()
+                .find(|n| {
+                    crate::exports_alias::cell_address(n)
+                        .map(|a| a == ob_type)
+                        .unwrap_or(false)
+                })
+                .copied();
+            let tp_name = if ob_type >= 0x1000
+                && ob_type != crate::exports_alias::cell_address("PyType_Type").unwrap_or(0)
+            {
+                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
+            } else if ob_type == crate::exports_alias::cell_address("PyType_Type").unwrap_or(0) {
+                crate::exports_pyfunc::foreign_type_name(h)
+            } else {
+                None
+            };
+            let words: Vec<String> = (0..8)
+                .map(|i| unsafe {
+                    format!(
+                        "{:#x}",
+                        std::ptr::read_unaligned((h as usize + i * 8) as *const u64)
+                    )
+                })
+                .collect();
+            eprintln!(
+                "[t5docstr] UNMINTED-ID h={:#x} ob_type={:#x} cell={:?} tp_name={:?} origin={:?} words={:?}",
+                h as usize,
+                ob_type,
+                cell_name,
+                tp_name,
+                crate::state::mint_origin_of(h as usize),
+                words
+            );
             // T5 descfunc: name the caller of the unminted conversion.
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = bt
