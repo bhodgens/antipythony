@@ -87,6 +87,36 @@ pub fn run_module(
     // embedders that call run_module without going through a bin main
     // (all bins call rss_guard::start() which snapshots earlier).
     ap_obj::debug_flags::snapshot();
+    // gh-t5-stdout-order: PYTHONUNBUFFERED (CPython -u) — after any buffered
+    // libc stdio has been flushed, setvbuf stdout UNBUFFERED so a C
+    // extension's fprintf(stdout,...) hits fd 1 immediately, ordered with the
+    // interpreter's write-through sys.stdout writes (frame.rs
+    // write_out_bytes). Empty string / "0" keep the buffered behavior
+    // (CPython env-bool semantics), any other value unbuffered.
+    let apx_unbuffered = match std::env::var("PYTHONUNBUFFERED") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    };
+    if apx_unbuffered {
+        unsafe {
+            // SAFETY: before interpreter execution; fd 1 is open in any
+            // process that called run_module. libc exposes setvbuf but not
+            // the stdout FILE* itself, hence the local extern. On Darwin
+            // `stdout` is a macro for the `__stdoutp` global (libc crate has
+            // no binding — see rust-lang/libc#1073).
+            #[cfg(target_os = "macos")]
+            extern "C" {
+                #[link_name = "__stdoutp"]
+                static mut stdout: *mut libc::FILE;
+            }
+            #[cfg(not(target_os = "macos"))]
+            extern "C" {
+                static mut stdout: *mut libc::FILE;
+            }
+            libc::fflush(std::ptr::null_mut());
+            libc::setvbuf(stdout, std::ptr::null_mut(), libc::_IONBF, 0);
+        }
+    }
     // 10.02: record the script dir so the C-extension dlopen seam can find
     // lib<mod>.so next to the running script.
     if let Some(d) = std::path::Path::new(script_path).parent() {
@@ -188,6 +218,15 @@ pub fn run_module(
         crate::threading::wait_for_non_daemons();
     }
     let _ = stdout.write_all(&interp.stdout.lock().unwrap_or_else(|p| p.into_inner()));
+    // gh-t5-stdout-order: buffered mode (no PYTHONUNBUFFERED) — flush libc's
+    // stdio BEFORE the interpreter buffer lands on fd 1. In a buffered run
+    // the C extension writes sit in libc's buffer until process exit; the
+    // CPython reference (pipe stdout) also emits its C bytes first (the
+    // interpreter's TextIOWrapper buffer flushes in Py_FinalizeEx, before
+    // libc's exit flush), so ordering C-stdio ahead of the PY tail here
+    // mirrors that byte order.
+    // SAFETY: fflush(NULL) flushes all open output streams — always valid.
+    unsafe { libc::fflush(std::ptr::null_mut()) };
     // G6-repair: RunOutcome.stdout is opt-in (stdout_capture). The default
     // path hands back an EMPTY Vec: the mid-run drains already went to fd 1
     // (written above + the threshold flush), the tail is the buffer just
@@ -2427,8 +2466,24 @@ fn exec_try(
                         // post-handler unbind must not leave a dead locals
                         // slot that shadows later rebinding. Function scopes
                         // keep the locals binding (co_varnames semantics).
-                        if frame.is_module && frame.class_ns.is_none() {
-                            frame.store_global(name, exc_obj);
+                        // gh #138 (RT-02): route every MODULE-scope frame —
+                        // including `exec(code, g, l)` frames whose distinct
+                        // locals ride class_ns (interp.rs exec_frame) —
+                        // through store_name, the SAME target a plain
+                        // assignment uses for this frame shape (globals for
+                        // a plain module frame, the exec LOCALS dict when
+                        // locals != globals). The old `class_ns.is_none()`
+                        // conjunct made exec frames bind into the frame's
+                        // private Loc::Slot map; the post-handler unbind
+                        // (delete_name -> frame.rs F9 empty-slot retention)
+                        // then left a dead slot that shadowed later
+                        // rebinding -> spurious UnboundLocalError. The
+                        // delete_name side needs NO change: Loc::Slot is
+                        // never created for these frames anymore, and the
+                        // class_ns/globals pop arms already remove the dict
+                        // entry.
+                        if frame.is_module {
+                            store_name(interp, frame, name, exc_obj, reg)?;
                         } else {
                             frame.store_local(name, exc_obj);
                         }
@@ -2522,13 +2577,33 @@ fn exec_try(
                         let mut tb = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
                         tb.drain(tb_snapshot..end);
                     }
-                    let _ = exec_block(interp, frame, &t.finalbody, reg);
-                    Ok(StmtOut::Unwind(f))
+                    // gh #139 (RT-03): a finally-produced Flow must win over
+                    // the pending unwind on the handler-raised arm (CPython:
+                    // `finally: return 42` swallows the handler's exception;
+                    // break/continue inside finally override it too; a raise
+                    // inside finally REPLACES it). The old `let _ =` dropped
+                    // the flow and always re-raised `f` — the asymmetry with
+                    // the correct sibling arms (Some(Ok) above, Err(other)
+                    // below) left return-in-finally on this arm broken.
+                    match exec_block(interp, frame, &t.finalbody, reg) {
+                        Err(
+                            win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
+                        ) => Ok(StmtOut::Unwind(win)),
+                        _ => Ok(StmtOut::Unwind(f)),
+                    }
                 }
                 None => {
                     // No handler matched: finally runs, exception re-raised.
-                    let _ = exec_block(interp, frame, &t.finalbody, reg);
-                    Ok(StmtOut::Unwind(Flow::Raise(exc)))
+                    // gh #139 (RT-03): same override rule as the arm above —
+                    // `def f(): try: raise ValueError\n finally: return 42`
+                    // RETURNS 42 in CPython; the old `let _ =` always
+                    // propagated the ValueError.
+                    match exec_block(interp, frame, &t.finalbody, reg) {
+                        Err(
+                            win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
+                        ) => Ok(StmtOut::Unwind(win)),
+                        _ => Ok(StmtOut::Unwind(Flow::Raise(exc))),
+                    }
                 }
             }
         }
@@ -8573,7 +8648,16 @@ fn call_value_inner_impl(
                             use std::io::Write as _;
                             let _ = std::io::stderr().write_all(&bytes);
                         } else {
-                            interp.write_out_bytes(&bytes);
+                            // gh-t5-stdout-order: under PYTHONUNBUFFERED the
+                            // sys.stdout.write face is write_through (CPython
+                            // TextIOWrapper -u), not the end-of-run buffer.
+                            if interp.stdout_unbuffered {
+                                use std::io::Write as _;
+                                let _ = std::io::stdout().write_all(&bytes);
+                                let _ = std::io::stdout().flush();
+                            } else {
+                                interp.write_out_bytes(&bytes);
+                            }
                         }
                         // CPython: write() returns the CODE POINT count.
                         return Ok(Value::Int(ap_obj::Int::from_i64(
@@ -15577,6 +15661,46 @@ pub fn getattribute_no_hook_active() -> bool {
     GETATTR_NO_HOOK.with(|c| c.get() > 0)
 }
 
+/// gh #143 (RT-07): the suppression covers the TOP-LEVEL slot read only.
+/// CPython: `object.__getattribute__(obj, "p")` runs tp_getattro (the slot)
+/// — a MISSING top-level name must not fall into `__getattr__` (that is the
+/// #20 recursion the counter exists for) — but once a descriptor's __get__
+/// / a property fget STARTS EXECUTING, its body is ordinary Python: a
+/// nested missing-attribute read inside the getter goes through the FULL
+/// protocol, __getattr__ included (`self.missing` inside an fget resolves
+/// via __getattr__). The pre-fix push/pop spanned the whole
+/// attr_get_protocol call, so nested getter reads were over-suppressed
+/// (property + __getattr__ pair: object.__getattribute__(C(), "p") answered
+/// AttributeError where CPython returns the FALLBACK).
+///
+/// The guard snapshots + zeroes the counter for the duration of the
+/// descriptor CALL (any nesting of the slot itself still suppresses: the
+/// guard restores the saved depth on drop, every exit path).
+pub struct GetattributeNoHookSuspension {
+    saved: u32,
+}
+
+impl GetattributeNoHookSuspension {
+    /// Take the suppression down for the guard's lifetime; returns the
+    /// saved depth for Drop (no-op shape when nothing was active).
+    pub(crate) fn new() -> Self {
+        let saved = GETATTR_NO_HOOK.with(|c| c.replace(0));
+        Self { saved }
+    }
+}
+
+impl Drop for GetattributeNoHookSuspension {
+    fn drop(&mut self) {
+        GETATTR_NO_HOOK.with(|c| c.set(self.saved));
+    }
+}
+
+/// Suspends the object.__getattribute__ no-hook suppression for the
+/// returned guard's lifetime (gh #143).
+pub fn getattribute_no_hook_suspend() -> GetattributeNoHookSuspension {
+    GetattributeNoHookSuspension::new()
+}
+
 fn builtin_super(
     interp: &Arc<Interpreter>,
     args: &[Value],
@@ -17067,6 +17191,42 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                     "lineno" | "offset" => return Ok(Some(Value::None)),
                     "text" => return Ok(Some(Value::None)),
+                    _ => {}
+                }
+            }
+            // gh #128 (STDLIB-6): ImportError.msg/.name/.path are
+            // EXCEPTION-OWNED, not thread-global. Serve them from THIS
+            // instance's own constructor args BEFORE the TLS
+            // exception_attr fallback (which answers every live
+            // ImportError from the last importer raise — two retained
+            // exceptions cross-talk, and ImportError('x').msg ignores
+            // 'x'). CPython: msg=args[0] (None when no args), name=args[1]
+            // when present, path=args[2]/None. The importer's raise sites
+            // store msg as args[0], so importer-raised and user-constructed
+            // exceptions both read their own text.
+            if matches!(o.name.as_str(), "ImportError" | "ModuleNotFoundError")
+                && matches!(name, "msg" | "name" | "path")
+            {
+                let args = o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                match name {
+                    "msg" => {
+                        return Ok(Some(match args.first() {
+                            Some(v) => Value::Str(PyString::new(
+                                crate::builtins::py_str_of(v).unwrap_or_default(),
+                            )),
+                            None => Value::None,
+                        }));
+                    }
+                    "name" => {
+                        if let Some(nv) = args.get(1) {
+                            return Ok(Some(nv.clone()));
+                        }
+                        // No name slot on the instance: fall through to the
+                        // LAST_MNF_NAME TLS fallback (legacy raiser shape).
+                    }
+                    "path" => {
+                        return Ok(Some(args.get(2).cloned().unwrap_or(Value::None)));
+                    }
                     _ => {}
                 }
             }
