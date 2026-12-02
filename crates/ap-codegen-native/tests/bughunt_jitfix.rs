@@ -1250,3 +1250,437 @@ fn issue_74_nested_cleanups_run_innermost_first() {
     run_expect_completed(&cfg, host_traced(), "v");
     assert_eq!(trace(), vec!["fin_inner", "fin_outer"]);
 }
+
+// ===========================================================================
+// Issue #85 — the two exits #74 did not cover.
+//
+// (a) `break` / `continue` out of a protected region. `Stmt::Break` /
+// `Stmt::Continue` jumped straight to the loop's `brk`/`cont` block, so the
+// edge left a `PushExcInfo` record live: the cfg verifier rejected the whole
+// body (`region N: block M exits protected region without PopExcInfo`) and
+// every such function silently fell back to tier-0 — byte-identical output,
+// no fast path. The same edge also skipped the `finally` of a `try` opened
+// inside the loop (a wrong answer, not just a fallback).
+//
+// (b) A HELPER FAILURE inside a HANDLER body. The handler block's
+// `raise_dispatch` was the ENCLOSING region (`None` at top level), so a
+// status-1 call jumped straight out of the frame and the try's `finally`
+// never ran — CPython runs it and then lets the new exception escape. The
+// #74 return path never helped here: the call fails before the return.
+//
+// Mechanism: `Lowerer::cleanups` (from #74) is now unwound by
+// `Lowerer::unwind_cleanups(keep)` for every non-local transfer, where
+// `keep` is the loop's own scope depth for break/continue (a `break` out of
+// an inner loop must not pop an outer `try`, and a `continue` whose `try`
+// WRAPS the loop must not run its `finally` at the jump at all — that copy
+// runs once, after the loop). A handler body's cleanups entry additionally
+// carries an unwind TRAMPOLINE: StageExc + the owed `finally` + re-raise
+// outward, which is what `Block::raise_dispatch` and `raise_to_enclosing`
+// now target while the handler still owes the `finally`.
+//
+// Every pin asserts the FAST PATH three ways: `lower_fn` returns Ok,
+// `verify_pop_exc_coverage` accepts the cfg, and the compiled body's own
+// host seam records the call trace (a tier-0 fallback would never touch it).
+// ===========================================================================
+
+/// `while True: <body>`
+fn while_true(body: Vec<Stmt>) -> Stmt {
+    Stmt::While(Expr::LitBool(true), body, Vec::new())
+}
+
+/// `while <cond>: <body>`
+fn while_cond(cond: Expr, body: Vec<Stmt>) -> Stmt {
+    Stmt::While(cond, body, Vec::new())
+}
+
+/// `name = <expr>`
+fn assign(name: &str, e: Expr) -> Stmt {
+    Stmt::Assign(vec![Target::Name(name.to_string())], e)
+}
+
+/// `name < v`
+fn lt(name: &str, v: i128) -> Expr {
+    Expr::Compare(
+        vec![ap_ir::expr::CmpOp::Lt],
+        vec![Expr::Name(name.to_string()), Expr::LitInt(v)],
+        0,
+    )
+}
+
+/// `name = name + 1`
+fn incr(name: &str) -> Stmt {
+    assign(
+        name,
+        Expr::BinOp(
+            ap_ir::expr::BinOp::Add,
+            Box::new(Expr::Name(name.to_string())),
+            Box::new(Expr::LitInt(1)),
+            0,
+        ),
+    )
+}
+
+/// `return <int>`
+fn ret_int(v: i128) -> Stmt {
+    Stmt::Return(Some(Expr::LitInt(v)))
+}
+
+/// Issue #85's fast-path demand — as `lower_fast`, with the issue named so a
+/// RED points at the gap under test rather than at #74's.
+fn lower_fast_85(name: &str, body: Vec<Stmt>) -> Func {
+    match lower_fn(&fn_def(name, body)) {
+        Ok(f) => {
+            verify_pop_exc_coverage(&f).expect("region verifier must accept the body");
+            f
+        }
+        Err(CodegenError::Verify(m)) => {
+            panic!("issue #85: fast path rejected by the cfg verifier: {m}")
+        }
+        Err(e) => panic!("lowering failed: {e}"),
+    }
+}
+
+/// Callee name whose `Call` returns status 1 in [`host_traced_raising`] — the
+/// helper-parked representation (`ctx.pending_exc`) a handler body can hit.
+/// In the real runtime `1 / 0` reaches the same arm (h_binop parks
+/// ZeroDivisionError).
+const FAILING_CALLEE: &str = "fail";
+
+/// Traced host seam whose `fail()` call FAILS, and whose other calls yield the
+/// stand-in exception instance [`RAISED_VALUE`] (so a propagating `raise`
+/// value is observable, like `host()`). One seam serves both #85(b) families:
+/// the trace shows the sites, the outcome distinguishes a raise from a parked
+/// helper failure.
+fn host_traced_raising() -> HostCallbacks {
+    HostCallbacks {
+        load_global: |ctx, _slot, name_idx, dst| {
+            let name = ctx
+                .names
+                .get(name_idx as usize)
+                .cloned()
+                .unwrap_or_default();
+            ctx.slots[dst as usize] = ap_obj::value::Value::Str(ap_obj::PyString::new(name));
+            Ok(())
+        },
+        call: |ctx, _slot, callee, _arg_start, _argc, dst| {
+            let name = ap_obj::ops::to_str(&ctx.slots[callee as usize]).unwrap_or_default();
+            CALL_TRACE.lock().unwrap().push(name.clone());
+            if name == FAILING_CALLEE {
+                return Err(ap_obj::PyException::new(
+                    "ZeroDivisionError",
+                    "division by zero",
+                ));
+            }
+            ctx.slots[dst as usize] =
+                ap_obj::value::Value::Str(ap_obj::PyString::new(RAISED_VALUE));
+            Ok(())
+        },
+        load_attr: |ctx, _slot, _obj, name_idx, dst| {
+            let name = ctx
+                .names
+                .get(name_idx as usize)
+                .cloned()
+                .unwrap_or_default();
+            ctx.slots[dst as usize] = ap_obj::value::Value::Str(ap_obj::PyString::new(name));
+            Ok(())
+        },
+        store_attr: |_c, _s, _n, _v| Err(ap_obj::PyException::new("SystemError", "no host")),
+    }
+}
+
+/// Run a helper-failure pin: the owed `finally` ran, then the parked
+/// exception left the frame with CPython's class/message.
+fn expect_parked_zero_division(cfg: &Func, host: HostCallbacks) {
+    let (ctx, outcome) = run_jit_with(cfg, host);
+    match outcome {
+        CallOutcome::Parked(e) => {
+            assert_eq!(e.class, "ZeroDivisionError");
+            assert_eq!(e.message, "division by zero");
+        }
+        CallOutcome::Completed => {
+            panic!("swallowed the exception: returned {}", ret_str(&ctx))
+        }
+        CallOutcome::Raised => panic!("lost the parked representation: {}", ret_str(&ctx)),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 35 — the issue's exact shape (a): `break` inside `try/finally`.
+// RED pre-fix: lower_fn → Verify("region 0: block 6 exits protected region
+// without PopExcInfo") → tier-0 fallback.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_in_try_finally_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            while_true(vec![try_finally(vec![Stmt::Break], vec![call_stmt("fin")])]),
+            ret_int(1),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "1");
+    assert_eq!(
+        trace(),
+        vec!["fin"],
+        "break out of try/finally must run the finally exactly once"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 36 — `break` inside `try/except`: no finally to run, but the record
+// must still be popped (the verifier's leak is region-record, not finally).
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_in_try_except_lowers() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            while_true(vec![try_bare(vec![Stmt::Break], vec![Stmt::Pass])]),
+            ret_int(2),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "2");
+    assert_eq!(trace(), Vec::<String>::new(), "the handler must not run");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 37 — `continue` inside `try/finally`, once per iteration.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_continue_in_try_finally_runs_finally_each_iteration() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            assign("i", Expr::LitInt(0)),
+            while_cond(
+                lt("i", 2),
+                vec![try_finally(
+                    vec![incr("i"), Stmt::Continue],
+                    vec![call_stmt("fin")],
+                )],
+            ),
+            Stmt::Return(Some(Expr::Name("i".to_string()))),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "2");
+    assert_eq!(
+        trace(),
+        vec!["fin", "fin"],
+        "the finally runs at every continue jump, once per iteration"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 38 — `continue` with the try OUTSIDE the loop: nothing is owed at the
+// jump (the region encloses the loop), and the region's own normal-exit copy
+// runs the finally exactly ONCE after the loop. This is the depth-scoping
+// half of the mechanism: unwinding by `loops` alone would double-run it.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_continue_with_try_outside_loop_runs_finally_once() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            assign("i", Expr::LitInt(0)),
+            try_finally(
+                vec![while_cond(lt("i", 3), vec![incr("i"), Stmt::Continue])],
+                vec![call_stmt("fin")],
+            ),
+            Stmt::Return(Some(Expr::Name("i".to_string()))),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "3");
+    assert_eq!(
+        trace(),
+        vec!["fin"],
+        "a try wrapping the loop runs its finally once, after the loop"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 39 — `break` out of a NESTED try: both owed finalies run,
+// innermost first, and both records are popped.
+// RED pre-fix: verifier reject at the inner region.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_from_nested_try_runs_both_innermost_first() {
+    let _trace = trace_begin();
+    let inner = try_finally(vec![Stmt::Break], vec![call_stmt("fin_inner")]);
+    let outer = try_finally(vec![inner], vec![call_stmt("fin_outer")]);
+    let cfg = lower_fast_85("f", vec![while_true(vec![outer]), ret_int(3)]);
+    run_expect_completed(&cfg, host_traced(), "3");
+    assert_eq!(trace(), vec!["fin_inner", "fin_outer"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 40 — a `finally` on the break path that RAISES discards the jump and
+// propagates (CPython never reaches the statement after the loop).
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_finally_raises_overrides_jump() {
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            while_true(vec![try_finally(
+                vec![Stmt::Break],
+                vec![raise_value_error()],
+            )]),
+            ret_int(4),
+        ],
+    );
+    let (ctx, outcome) = run_jit(&cfg);
+    match outcome {
+        CallOutcome::Raised => assert_eq!(ret_str(&ctx), RAISED_VALUE),
+        CallOutcome::Completed => panic!("the finally's raise was swallowed"),
+        CallOutcome::Parked(e) => panic!("parked {}:{}", e.class, e.message),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin 41 — `break` inside a HANDLER body: POP_EXCEPT (ClearExc) then the
+// try's finally, then the loop exit — the pop:false half of the cleanup
+// stack, reached by a jump instead of a return.
+// RED pre-fix: verifier reject.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_in_handler_body_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            while_true(vec![try_except_finally(
+                vec![raise_value_error()],
+                vec![Stmt::Break],
+                vec![call_stmt("fin")],
+            )]),
+            ret_int(5),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "5");
+    assert_eq!(
+        trace(),
+        vec!["ValueError", "fin"],
+        "leaving the handler by break still owes the try's finally"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 42 — a `break` out of an INNER loop must not pop the outer try's
+// record nor run its finally: the inner loop's depth includes it.
+// RED pre-fix: verifier reject (region 1 leak at the break block).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_break_inner_loop_keeps_outer_region() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "f",
+        vec![
+            assign("i", Expr::LitInt(0)),
+            try_finally(
+                vec![while_cond(
+                    lt("i", 2),
+                    vec![
+                        try_finally(
+                            vec![while_true(vec![Stmt::Break])],
+                            vec![call_stmt("fin_inner")],
+                        ),
+                        incr("i"),
+                    ],
+                )],
+                vec![call_stmt("fin_outer")],
+            ),
+            Stmt::Return(Some(Expr::Name("i".to_string()))),
+        ],
+    );
+    run_expect_completed(&cfg, host_traced(), "2");
+    assert_eq!(trace(), vec!["fin_inner", "fin_inner", "fin_outer"]);
+}
+
+// ---------------------------------------------------------------------------
+// Pin 43 — gap (b): the issue's shape. A helper failure inside a HANDLER
+// body must run the try's finally before the exception leaves the frame.
+// RED pre-fix: `fin` never ran (the failure left the frame directly).
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_helper_failure_in_handler_body_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "hh",
+        vec![try_except_finally(
+            vec![raise_value_error()],
+            vec![call_stmt(FAILING_CALLEE)],
+            vec![call_stmt("fin")],
+        )],
+    );
+    expect_parked_zero_division(&cfg, host_traced_raising());
+    assert_eq!(
+        trace(),
+        vec!["ValueError", "fail", "fin"],
+        "the owed finally must run on the helper-failure edge"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 44 — the same owed finally when the failure happens inside a NESTED
+// try in the handler body: the inner finally runs (its own dispatch), then
+// the outer finally, then the exception propagates.
+// RED pre-fix: only `fin_inner` ran.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_helper_failure_in_nested_try_of_handler_runs_outer_finally() {
+    let _trace = trace_begin();
+    let inner = try_finally(
+        vec![call_stmt(FAILING_CALLEE)],
+        vec![call_stmt("fin_inner")],
+    );
+    let cfg = lower_fast_85(
+        "hh",
+        vec![try_except_finally(
+            vec![raise_value_error()],
+            vec![inner],
+            vec![call_stmt("fin_outer")],
+        )],
+    );
+    expect_parked_zero_division(&cfg, host_traced_raising());
+    assert_eq!(
+        trace(),
+        vec!["ValueError", "fail", "fin_inner", "fin_outer"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pin 45 — an explicit `raise` out of a handler body takes the same unwind:
+// the finally runs, then the new exception propagates (the raise value, not
+// the handled exception).
+// RED pre-fix: `fin` never ran.
+// ---------------------------------------------------------------------------
+#[test]
+fn issue_85_raise_in_handler_body_runs_finally() {
+    let _trace = trace_begin();
+    let cfg = lower_fast_85(
+        "hh",
+        vec![try_except_finally(
+            vec![raise_value_error()],
+            vec![bare_raise()],
+            vec![call_stmt("fin")],
+        )],
+    );
+    let (ctx, outcome) = run_jit_with(&cfg, host_traced_raising());
+    match outcome {
+        CallOutcome::Raised => assert_eq!(ret_str(&ctx), RAISED_VALUE),
+        CallOutcome::Completed => panic!("the re-raise was swallowed"),
+        CallOutcome::Parked(e) => panic!("parked {}:{}", e.class, e.message),
+        CallOutcome::Malformed => panic!("malformed helper status"),
+    }
+    assert_eq!(trace(), vec!["ValueError", "fin"]);
+}
