@@ -1971,33 +1971,8 @@ pub fn call_method(
                 }
             })
         }
-        // issue #98: the B2/F1 leaf-B rewrite made upper/lower walk
-        // code_points() -> Vec<u32> -> from_code_points (three heap buffers
-        // per call). Surrogate-free receivers (every PyString whose repr is
-        // Ascii/Unicode — see as_str_opt) take the pre-leaf-B `str` case-map
-        // path back; a lone-surrogate receiver keeps the exact WTF-8 walk.
-        (Value::Str(s), "upper") => Some(Ok(match s.as_str_opt() {
-            Some(text) => Value::Str(PyString::new(text.to_uppercase())),
-            None => Value::Str(PyString::from_code_points(
-                s.code_points()
-                    .into_iter()
-                    .flat_map(|cp| match char::from_u32(cp) {
-                        Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                        None => vec![cp],
-                    }),
-            )),
-        })),
-        (Value::Str(s), "lower") => Some(Ok(match s.as_str_opt() {
-            Some(text) => Value::Str(PyString::new(text.to_lowercase())),
-            None => Value::Str(PyString::from_code_points(
-                s.code_points()
-                    .into_iter()
-                    .flat_map(|cp| match char::from_u32(cp) {
-                        Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                        None => vec![cp],
-                    }),
-            )),
-        })),
+        (Value::Str(s), "upper") => Some(Ok(Value::Str(str_case_fast(&s, true)))),
+        (Value::Str(s), "lower") => Some(Ok(Value::Str(str_case_fast(&s, false)))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
             // join input and needs none of the iterable protocol — read
@@ -2818,6 +2793,34 @@ pub fn call_method(
     r
 }
 
+/// fp-ascii-fast (issue #136): `str.upper`/`str.lower` with a pure-ASCII
+/// guard. An all-ASCII payload (cheap `is_ascii` byte scan) maps byte-wise
+/// with no `Vec<u32>` code-point materialization — CPython's ASCII case
+/// maps are exactly `to_ascii_{upper,lower}` (ASCII has no special-case
+/// expansions). Every non-ASCII input (latin-1 accents, astral pairs, lone
+/// surrogates) keeps the B2/F1 surrogate-exact code-point walk unchanged,
+/// because only that walk can represent U+D800..U+DFFF in a Rust `char`.
+fn str_case_fast(s: &Gc<PyString>, upper: bool) -> Gc<PyString> {
+    if s.is_ascii() {
+        // O(1) repr check — an Ascii payload is pure ASCII (all bytes
+        // < 0x80) by construction, and its code points are its bytes.
+        let text = s.as_str(); // Ascii repr: a `str` by construction
+        let mapped: String = if upper {
+            text.to_ascii_uppercase()
+        } else {
+            text.to_ascii_lowercase()
+        };
+        return PyString::new(mapped);
+    }
+    PyString::from_code_points(s.code_points().into_iter().flat_map(|cp| {
+        match char::from_u32(cp) {
+            Some(c) if upper => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            None => vec![cp],
+        }
+    }))
+}
+
 /// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
 /// homogeneous-list fast path and the generic iterable path hand it the
 /// same borrowed pieces, so output bytes cannot diverge between them.
@@ -2860,6 +2863,8 @@ fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value 
 
 /// B2/F1 step 11: first byte offset of `needle` in `hay` (WTF-8 safe — the
 /// needle is a valid sequence, so a match never starts mid-code-point).
+/// fp-ascii-fast (issue #136): memchr's SIMD finders answer the same
+/// offsets as the old byte-at-a-time window scan.
 fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -2867,7 +2872,10 @@ fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+    if needle.len() == 1 {
+        return memchr::memchr(needle[0], hay);
+    }
+    memchr::memmem::find(hay, needle)
 }
 
 fn one_arg(args: &[Value]) -> Option<&Value> {

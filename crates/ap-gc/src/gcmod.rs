@@ -138,9 +138,12 @@ fn thresholds() -> &'static Mutex<(usize, usize, usize)> {
 // The adaptive rule keeps the SAFE cadence for live-accumulating heaps
 // (import-heavy probes, the OOM campaign fences) and stretches ONLY when
 // successive passes prove the young set is mostly garbage (dying-young
-// workloads): after each automatic young pass, if >=75% of the scanned
-// scope was swept, double the effective target (capped at 8x base, so
-// uncollected garbage is bounded); otherwise snap back to base. Explicit
+// workloads): after each automatic young pass, if the pass swept ZERO
+// registry rows, a streak forms; after ADAPTIVE_STREAK (3) consecutive
+// zero-sweep passes the effective target doubles, and further streaked
+// passes keep doubling up to the cap (4x base, ADAPTIVE_T0_CAP_MUL, so
+// uncollected garbage is bounded); any pass that DOES sweep snaps back to
+// base. Explicit
 // gc.collect()/gc.set_threshold() semantics are untouched: get_threshold
 // reports the USER values, the env ablation still overrides the base, and
 // the growth-triggered major GC (reg_len > 100k && > 2x last full) is
@@ -172,6 +175,14 @@ fn adaptive_enabled() -> bool {
         Ok(v) => v != "0",
         Err(_) => true,
     })
+}
+
+/// Lineage audit: APX_GC_DIAG is a process-lifetime switch — read once and
+/// cache like adaptive_enabled(), so the per-pass env lookup drops off the
+/// hot path.
+fn gc_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("APX_GC_DIAG").is_some())
 }
 
 /// Fold one finished automatic young pass into the target (called from the
@@ -206,7 +217,7 @@ fn adjust_adaptive_target(t0: usize) {
         0
     };
     ADAPTIVE_T0.store(next, std::sync::atomic::Ordering::Relaxed);
-    if std::env::var_os("APX_GC_DIAG").is_some() {
+    if gc_diag_enabled() {
         eprintln!("[GC-DIAG] swept={swept} streak={streak} target={next} base={t0}");
     }
 }
@@ -655,8 +666,8 @@ fn flush_pending(batch: &[PendingRow]) {
     // #88: the effective young trigger is max(base, adaptive). The adaptive
     // term only ever STRETCHES the cadence (see adjust_adaptive_target),
     // never shortens it, so gc016-style t0=1/3 unit expectations still fire
-    // at the base cadence whenever passes are not mostly-garbage or the
-    // scope is small (< ADAPTIVE_MIN_SCOPE resets the target to base).
+    // at the base cadence whenever passes sweep rows (a sweeping pass
+    // resets the target to base) or the stretch streak has not formed.
     let target = ADAPTIVE_T0
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(t0);
@@ -1483,9 +1494,12 @@ pub fn collect_gen(generation: usize) -> usize {
     COLLECTING.with(|c| c.set(true));
     // #88: a full pass (explicit gc.collect() or the ladder's major)
     // resolves everything the young sets held — the stretch signal is
-    // stale after it; rebuild from base.
+    // stale after it; rebuild from base. Lineage audit: clear the whole
+    // signal (streak + sweep flag), not just the target.
     if generation >= 2 {
         ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
+        ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let result = collect_gen_guarded(generation);
     COLLECTING.with(|c| c.set(false));
@@ -2038,7 +2052,13 @@ pub fn set_threshold(t0: usize, t1: usize, t2: usize) {
     *thresholds().lock().unwrap_or_else(|p| p.into_inner()) = (t0.max(0), t1, t2);
     // #88: an explicit threshold change resets the adaptive stretch — the
     // caller is expressing a cadence intent; the signal rebuilds from base.
+    // Lineage audit: rebuild means the WHOLE signal state, not just the
+    // target — a stale streak carried across a threshold change would make
+    // the very first zero-sweep pass at the new base jump straight to a
+    // stretched cadence.
     ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
+    ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn get_count() -> (usize, usize, usize) {
@@ -2802,6 +2822,178 @@ mod unit_tests {
             base_collections + 2,
             "re-enabled => auto-collect resumes"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // #88 adaptive young trigger — ladder pin (lineage audit).
+    //
+    // The ladder's env switches (APX_GC_ADAPTIVE, APX_GC_DIAG) are cached
+    // in process-lifetime OnceLocks, so the enabled/frozen scenarios run in
+    // SELF-SPAWNED child processes with the env set before the latch fires
+    // (same fenced-subprocess discipline the ap-run differential suites
+    // use). Each child asserts its scenario and prints PROBE-OK; the
+    // parent spawns both and requires the marker + a clean exit.
+    // ---------------------------------------------------------------------
+
+    /// Drive `k` batches of `t0` held-alive registrations through the
+    /// flush ladder. Every pass sweeps ZERO rows (nothing is garbage), so
+    /// the zero-sweep streak grows k times. Returns the collections delta.
+    fn run_zero_batches(t0: usize, k: usize) -> u64 {
+        let before = stats().collections;
+        for _ in 0..k {
+            for _ in 0..t0 {
+                let v = list_val();
+                gc_register(&v);
+                std::mem::forget(v);
+            }
+            flush_test();
+        }
+        stats().collections - before
+    }
+
+    /// Make the NEXT young pass sweep: register a dead 2-cycle (mutual
+    /// strong counts keep it off the flush-time dying-young shortcut;
+    /// only the cycle collection frees it) then flush batches of filler
+    /// rows until a pass actually fires — independent of the current
+    /// (possibly stretched) target.
+    fn run_until_sweep(t0: usize) {
+        let before = stats().collections;
+        let a = PyList::new();
+        let b = PyList::new();
+        a.append(Value::List(b.clone()));
+        b.append(Value::List(a.clone()));
+        let va = Value::List(a.clone());
+        let vb = Value::List(b.clone());
+        gc_register(&va);
+        gc_register(&vb);
+        drop(va);
+        drop(vb);
+        drop(a);
+        drop(b);
+        let mut guard = 0usize;
+        while stats().collections == before {
+            for _ in 0..t0 {
+                let v = list_val();
+                gc_register(&v);
+                std::mem::forget(v);
+            }
+            flush_test();
+            guard += 1;
+            assert!(guard < 64, "sweeping young pass never fired");
+        }
+    }
+
+    fn probe_stretch() {
+        // Ladder expectations (t0 = 100, cap 4x, streak threshold 3):
+        // passes 1-3 zero-sweep  -> target 100, 200 after the 3rd,
+        // 4th pass at n=200      -> target 400,
+        // 5th pass at n=400      -> target still 400 (cap),
+        // a sweeping pass        -> reset to base 100.
+        let _ser = test_lock();
+        fresh_heap();
+        set_threshold(100, 1000, 1000);
+        enable();
+        // Passes 1-3 at the base cadence.
+        assert_eq!(
+            run_zero_batches(100, 3),
+            3,
+            "passes 1-3 fire at base cadence"
+        );
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            200,
+            "after 3 zero-sweep passes the target doubles (2x)"
+        );
+        // Stretched: 1 batch of 100 must NOT fire, the 2nd (n=200) does —
+        // pass 4 lands the target on the 4x cap.
+        assert_eq!(
+            run_zero_batches(100, 1),
+            0,
+            "stretched: no pass below 2x target"
+        );
+        assert_eq!(run_zero_batches(100, 1), 1, "pass 4 fires at 2x target");
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            400,
+            "4th zero-sweep pass hits the 4x cap"
+        );
+        // Cap holds: pass 5 fires exactly at 4x, not beyond.
+        assert_eq!(
+            run_zero_batches(100, 3),
+            0,
+            "capped: no pass below 4x target"
+        );
+        assert_eq!(run_zero_batches(100, 1), 1, "pass 5 fires at the 4x cap");
+        // A sweeping pass resets the stretch to base.
+        run_until_sweep(100);
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a sweeping pass snaps the target back to base"
+        );
+        assert_eq!(
+            ZERO_SWEEP_STREAK.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a sweeping pass clears the zero-sweep streak"
+        );
+        // And the cadence is genuinely back at base right after the reset.
+        assert_eq!(
+            run_zero_batches(100, 1),
+            1,
+            "post-reset cadence is base again"
+        );
+        println!("PROBE-OK");
+    }
+
+    fn probe_frozen() {
+        // APX_GC_ADAPTIVE=0 (set by the parent before this process starts,
+        // latched by adaptive_enabled on first read): the target never
+        // stretches — every pass fires at base forever.
+        let _ser = test_lock();
+        fresh_heap();
+        set_threshold(100, 1000, 1000);
+        enable();
+        assert_eq!(
+            run_zero_batches(100, 6),
+            6,
+            "frozen: every batch fires at base cadence"
+        );
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "APX_GC_ADAPTIVE=0 freezes the target at base"
+        );
+        println!("PROBE-OK");
+    }
+
+    #[test]
+    fn adaptive_ladder_stretches_caps_and_resets() {
+        // Child-mode dispatch: the probes run in self-spawned processes so
+        // the OnceLock-latched APX_GC_ADAPTIVE env is fresh per scenario.
+        match std::env::var("APX_LINEAGE_PROBE").as_deref() {
+            Ok("stretch") => return probe_stretch(),
+            Ok("frozen") => return probe_frozen(),
+            _ => {}
+        }
+        let _ser = test_lock();
+        let exe = std::env::current_exe().expect("current test exe");
+        for (adaptive, probe) in [("1", "stretch"), ("0", "frozen")] {
+            let out = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("--nocapture")
+                .arg("gcmod::unit_tests::adaptive_ladder_stretches_caps_and_resets")
+                .env("APX_LINEAGE_PROBE", probe)
+                .env("APX_GC_ADAPTIVE", adaptive)
+                .output()
+                .expect("spawn probe child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("PROBE-OK"),
+                "adaptive probe child {probe} failed: status={:?}\nstdout={stdout}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
     }
 
     #[test]
