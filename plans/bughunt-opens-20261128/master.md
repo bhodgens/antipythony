@@ -138,3 +138,49 @@ Per leaf, in-session (main model):
 | (per leaf — the leaf's own pin IS the gate; pins are authored with the fix by the same leaf) | leaf pin | recheck battery row | PENDING |
 
 This branch's leaves are bug-fix leaves: each leaf carries its own RED/GREEN pin authored in the same change (the fix and its pin land in one review). Coverage matrix rows are updated by the orchestrator as leaves reach REVIEWED.
+
+## RESOLUTION RECORD 2026-12-02 (merge-wave-20261202)
+
+The fix branches for this campaign's gh issues are now MERGED to main via
+the merge-wave-20261202 branch (merge commit lands as main tip):
+
+- #172 fix-172 (e6ffa3f7) - PyDict never holds state guard across blocking
+  value-eq; snapshot/replay at set/pop.
+- #173 fix-173 (29efc253) - bridge-less collect threads defer finalizer
+  rows to the bridge-owner pass. En-route test fix a3cd3949: the fence
+  test's addr_of lacked the Value::Dict arm (cls_dict self-registers;
+  gc_invariants.rs pattern). Test-side only.
+- #174 fix-174 (a8fe5d08) - INTERNED_NAMES interner capped at 65536
+  entries/thread.
+- #175 fix-175b (fec82fd6) - dict.popitem O(1) stored-hash chain tombstone
+  + bounded lock_state_bounded spin (0.5s budget -> blocking fallback).
+  Combined with #172 in dict.rs: the popitem chain walk consumes the
+  per-entry STORED hash (no under-guard re-hash); set() keeps the
+  snapshot/replay body on the bounded lock. acquire_state (unbounded
+  spin) deleted.
+- #176 fix-176 (471fddde + 9fc4bde9) - range() i64 advance-overflow cursor
+  termination + module_get_name_cstr_audit NUL-copy leak. state.rs Type
+  mint subsumed by mint_type_token_block (0xc0 window is contained in the
+  full PyTypeObject-shaped block that also covers +0x130).
+- #177 fix-177 (4337b6a0) - true-division excluded from typed regions.
+  CLOSED on gh.
+- #178 fix-178 (8394ad3f) - entered-flag re-entry guard for finally inline
+  copies. CLOSED on gh.
+- #179 fix-179 (1708d63f) - del routes declared-global + free-cell names;
+  task path honors lowered recursion limit. CLOSED on gh.
+- #181 fix-181 (414b3f10) - unsafe_scan covers all crates + wider SAFETY
+  lookback. CLOSED on gh.
+- #92 ce-92 (cd8aacfe) - SAFETY docs for all undocumented ap-ce unsafe
+  (comment-only). CLOSED on gh.
+- CI: ci-98b (853015e1 _GNU_SOURCE ordering) + ci-green (2793d551
+  install.sh ships apx_python.h + persists APX_INCLUDE) merged.
+- plan/bh-i71 (96e3530c shared helper-binary resolver), plan/bh-i85
+  (d47c8e99 jit break/continue unwind), plan/bh-i86b (5c117ad1 + 4761e3f3
+  codec errors= kwarg + utf-7/ISO-2022/hz) merged.
+- main-lineage-reconcile (ebbbe294 stack: lineage bench + fp-ascii-fast +
+  fp-split-ascii #136 fast paths) merged; replace keeps BOTH ascii lanes
+  (#136 tight lane, then #98 generalization, then the WTF-8 walk).
+
+Gates: workspace cargo test 1161+ passed / 18 harness-class failed
+(missing release binary + the Dict-arm test bug, both fixed/re-verified
+green in isolation; final confirmation run in flight).
