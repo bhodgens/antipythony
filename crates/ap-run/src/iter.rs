@@ -355,6 +355,21 @@ impl PyIterator {
             // (not at iter() time; an immediately-abandoned iterator never
             // pays the snapshot). Order matches the old eager
             // `s.iter().collect()` exactly (same elements_snapshot source).
+            //
+            // issue #169 (RT-10) DOCUMENTED snapshot point: because the
+            // snapshot is lazy, `it = iter(s); s.add(x); list(it)` INCLUDES
+            // x — CPython instead raises `RuntimeError: Set changed size
+            // during iteration` at the pull that observes the mutation.
+            // Both the pre-M05 eager shape and this lazy one diverge (the
+            // eager one silently EXCLUDED post-iter() adds; this one
+            // silently includes them) — only the divergence window moved.
+            // Raising the RuntimeError needs the pull to carry an error,
+            // which `next() -> Option<Value>` cannot; the error-capable
+            // pull path is pull_iter_inner (interp.rs) and the duplicated
+            // fast arms live in bytecode_interp.rs — both outside the
+            // #169 fix lane. Follow-up: thread an Err through the table-pull
+            // path and compare `s.len()` vs `elems.len()` per pull (both
+            // O(1)) there AND in the two bytecode_interp.rs SetCursor arms.
             IterState::SetCursor(s, elems, cur) => {
                 if elems.is_none() {
                     *elems = Some(s.iter().collect());
@@ -490,7 +505,45 @@ pub fn range_len(start: i64, stop: i64, step: i64) -> Option<i64> {
 }
 
 /// tuple(...) / sorted(...) collectors.
+///
+/// issue #141 (RT-05) NOTE: this infallible signature is the defect's root
+/// shape — ~30 eager callers (builtins.rs list/tuple/sorted/sum,
+/// methods.rs, gcsupport.rs, interp.rs, builtins_modules.rs) live in files
+/// this fix-wave lane does not own and cannot propagate a Flow today. The
+/// corrected, fallible drain is `collect_result` below; `collect` keeps the
+/// old partial-result behavior for those callers so no existing gate shifts,
+/// but no LONGER swallows silently: the dropped producer error is reported
+/// (APX_GEN_DEBUG gated, same discipline as the W112 generator-arm logging in
+/// `next()`). Migration of eager builtin callers to `collect_result` is the
+/// #141 follow-up.
 pub fn collect(it: &Gc<PyIterator>) -> Vec<Value> {
+    match drain(it) {
+        DrainOutcome::Done(items) => items,
+        DrainOutcome::Failed(partial, f) => {
+            // Producer raised mid-drain. Legacy callers cannot propagate;
+            // surface it loudly under the debug flag instead of dropping it
+            // without a trace, then hand back the pre-raise partial exactly
+            // as the pre-fix code did (no behavior shift for passing pins).
+            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::GenDebug) {
+                let cls = match &f {
+                    Flow::Raise(e) => e.class.clone(),
+                    _ => "Flow".to_string(),
+                };
+                eprintln!("[ITER-COLLECT-ERR] dropped producer error class={cls}");
+            }
+            partial
+        }
+    }
+}
+
+/// outcome of an internal drain: exhausted (with the full Vec) or raised
+/// (with the pre-raise partial + the Flow).
+enum DrainOutcome {
+    Done(Vec<Value>),
+    Failed(Vec<Value>, Flow),
+}
+
+fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     let mut out = Vec::new();
     // 02.08f (s020): CallFn needs interp access (pull_iter special-case);
     // pull eagerly here so zip()/list() over an iter(callable, sent) works.
@@ -504,16 +557,35 @@ pub fn collect(it: &Gc<PyIterator>) -> Vec<Value> {
             loop {
                 match crate::interp::pull_iter_pub(&interp, id) {
                     Ok(Some(v)) => out.push(v),
-                    _ => break,
+                    // Sentinel/StopIteration exhaustion — clean end.
+                    Ok(None) => break,
+                    // #141: the callable raised a non-StopIteration error.
+                    // Report it upward instead of silently truncating. Do
+                    // NOT mark the CallFn state done: CPython's two-arg
+                    // iterator re-invokes the callable on a later next().
+                    Err(f) => return DrainOutcome::Failed(out, f),
                 }
             }
-            return out;
+            return DrainOutcome::Done(out);
         }
     }
     while let Some(v) = it.next() {
         out.push(v);
     }
-    out
+    DrainOutcome::Done(out)
+}
+
+/// issue #141 (RT-05): fallible drain — a producer's `Err(Flow)` (e.g. a
+/// callable raised inside `iter(callable, sentinel)`) PROPAGATES instead of
+/// silently truncating. Exhaustion (Ok(None) — sentinel seen or a
+/// StopIteration from the callable) ends the drain as `Ok`. CPython parity:
+/// `list(iter(f, 0))` with a raising f surfaces the exception and discards
+/// the partial list.
+pub fn collect_result(it: &Gc<PyIterator>) -> Result<Vec<Value>, Flow> {
+    match drain(it) {
+        DrainOutcome::Done(items) => Ok(items),
+        DrainOutcome::Failed(_partial, f) => Err(f),
+    }
 }
 
 /// StopIteration singleton error (bare, no args).
