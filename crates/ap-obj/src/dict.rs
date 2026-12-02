@@ -292,19 +292,59 @@ impl PyDict {
         Self::resize_to(state, new_cap);
     }
 
+    /// #175: acquire the state `Mutex` with a BOUNDED spin, then a blocking
+    /// fallback. Wall-clock math on the budget: 10_000 tries x 50us sleep
+    /// = 0.5s of sleep budget (plus the try_lock syscalls themselves, so
+    /// the cap is ~0.5s+ before the fallback).
+    ///
+    /// The old spin was unbounded and rested on a FALSE premise — that
+    /// "readers never block while holding the state borrow". #172 proves it
+    /// false: the probe path reaches `values_eq`, which takes blocking
+    /// nested locks on payload dicts while the state guard is held. A
+    /// wedged reader therefore froze EVERY writer to this dict forever,
+    /// silently. New policy: bounded spin -> one opt-in diagnostic (only
+    /// with APX_DICT_SPIN_DEBUG set — stderr is byte-compared by
+    /// ap-conform, so the default config stays silent) -> blocking
+    /// `lock()`, whose parking-lot fairness wakes us the moment the holder
+    /// releases. If the holder is genuinely wedged we park in a debugger-
+    /// and watchdog-visible way instead of spinning at zero CPU diagnostic.
+    /// Poisoned is unwrapped via `into_inner()` (house idiom — see every
+    /// other lock site in this file); the old code re-dropped the poison
+    /// error each iteration instead.
+    fn lock_state_bounded(&self) -> std::sync::MutexGuard<'_, DictState> {
+        const SPIN_TRIES: u32 = 10_000;
+        for _ in 0..SPIN_TRIES {
+            match self.state.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+        }
+        // Cold-path precedent: hash.rs:106 reads its APX_HASHDBG var
+        // directly (debug_flags is for per-op probes only; this fires after
+        // a 0.5s budget, once). Unset = silent = byte-exact conform stderr.
+        if std::env::var_os("APX_DICT_SPIN_DEBUG").is_some() {
+            eprintln!(
+                "[APX_DICT_SPIN] dict.set state-lock exceeded {}x50us spin budget; \
+                 falling back to blocking lock() (possible wedged reader, see #172/#175)",
+                SPIN_TRIES
+            );
+        }
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// `d[key] = value` (insert or overwrite). Overwrite keeps the FIRST
     /// key object and its insertion position (S-01-21/23).
     pub fn set(&self, key: Value, value: Value) -> Result<(), PyException> {
         let h = Self::hash_of(&key)?;
-        // 02.07 GIL v1: cross-thread writers retry instead of panicking —
-        // a sibling thread's read borrow clears within a scheduler quantum
-        // (readers never block while holding the state borrow).
-        let mut state = loop {
-            match self.state.try_lock() {
-                Ok(s) => break s,
-                Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
-            }
-        };
+        // 02.07 GIL v1: cross-thread writers retry instead of panicking.
+        // #175: the retry is BOUNDED (see `lock_state_bounded`) — the old
+        // "readers never block while holding the state borrow" premise was
+        // false per #172, so an unbounded spin could freeze every writer
+        // to this dict silently forever.
+        let mut state = self.lock_state_bounded();
         let slot = Self::find_or_claim(&mut state, key, h);
         if let Some(Some(entry)) = state.entries.get_mut(slot) {
             entry.value = value;
@@ -616,17 +656,56 @@ impl PyDict {
     /// pair (CPython 3.7+ LIFO); None when empty.
     pub fn popitem(&self) -> Option<(Value, Value)> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // LIFO pin (probed live on 3.14, issue #175 groundwork): `entries`
+        // is first-insertion-ordered and del+reinsert appends, so the last
+        // OCCUPIED entry is exactly CPython's lo_last pop. The backward
+        // scan is O(1) amortized (trailing None holes are walked once and
+        // purged by maybe_shrink's compaction).
         let slot = state.entries.iter().rposition(|e| e.is_some())?;
         let entry = state.entries[slot].take();
-        // Find the index slot pointing at this entry and mark it dummy.
+        // Issue #175: tombstone the index slot in O(1) expected. The old
+        // shape computed the key hash, DISCARDED it (`let _ = hv;`), and
+        // linearly scanned the whole index table for the slot pointing at
+        // the removed entry — O(capacity) per pop, so `while: d.popitem()`
+        // on a 100k dict was O(n*cap). The entry's index position is, by
+        // construction of find_or_claim/resize_to, on the CPython
+        // recurrence chain starting at `hv & mask` (slots before it on the
+        // chain are never reset to EMPTY without a full rebuild, which
+        // re-plots the chain under the new mask). Run that chain instead —
+        // same recurrence as `probe` (:203) — and scan linearly only as a
+        // fallback for the pathological case where the stored key's hash
+        // no longer matches its insertion-time hash (mutated key); the
+        // bounded loop guarantees termination either way.
         if let Some(hv) = entry.as_ref().and_then(|e| Self::hash_of(&e.key).ok()) {
-            for (i, ix) in state.indices.iter().enumerate() {
-                if *ix == slot as isize {
+            let cap = state.indices.len();
+            let mask = state.mask;
+            let mut i = (hv as u64 as usize) & mask;
+            let mut perturb = hv as usize;
+            let mut found = false;
+            for _ in 0..cap {
+                let ix = state.indices[i];
+                if ix == slot as isize {
                     state.indices[i] = DKIX_DUMMY;
+                    found = true;
                     break;
                 }
+                if ix == DKIX_EMPTY {
+                    // Chain ended without the slot: the stored key's hash
+                    // drifted from insertion time — fall back below.
+                    break;
+                }
+                // Live-other or DKIX_DUMMY: CPython lookup keeps probing.
+                perturb >>= 5;
+                i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
             }
-            let _ = hv;
+            if !found {
+                for j in 0..cap {
+                    if state.indices[j] == slot as isize {
+                        state.indices[j] = DKIX_DUMMY;
+                        break;
+                    }
+                }
+            }
         }
         state.used -= 1;
         state.dummies += 1;
