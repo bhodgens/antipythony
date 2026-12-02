@@ -121,10 +121,13 @@ fn install_main_bridge() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn addr_of(v: &Value) -> usize {
+    // Total across registry rows: get_objects() can hold Dict/Set/etc.
+    // variants; only tracked arms have a comparable address. Rows whose
+    // arm is not tracked never equal a (List|Obj) target address.
     match v {
         Value::List(l) => Arc::as_ptr(l) as *const u8 as usize,
         Value::Obj(o) => Arc::as_ptr(o) as *const u8 as usize,
-        _ => panic!("not a tracked arm"),
+        _ => usize::MAX,
     }
 }
 
