@@ -41,25 +41,6 @@ fn scratch_dir(tag: &str) -> PathBuf {
     d
 }
 
-fn cpy_compile_args() -> Option<(String, String)> {
-    let inc = Command::new("python3.14-config")
-        .arg("--includes")
-        .output()
-        .ok()?;
-    let ld = Command::new("python3.14-config")
-        .arg("--ldflags")
-        .arg("--embed")
-        .output()
-        .ok()?;
-    if !(inc.status.success() && ld.status.success()) {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(&inc.stdout).trim().to_string(),
-        String::from_utf8_lossy(&ld.stdout).trim().to_string(),
-    ))
-}
-
 #[test]
 fn t5_entries_class_dict_attr_byte_exact_vs_cpython() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -71,8 +52,10 @@ fn t5_entries_class_dict_attr_byte_exact_vs_cpython() {
     let Some(py) = common::reference_or_skip() else {
         return;
     };
-    let Some((includes, _ldflags)) = cpy_compile_args() else {
-        return; // python3.14-config absent — clean skip (suite convention).
+    // gh #115: fail-closed config prerequisite (panics under
+    // AP_REQUIRE_REFERENCE instead of silently returning green).
+    let Some((includes, _ldflags)) = common::cpy_compile_args_or_prereq() else {
+        return; // python3.14-config absent locally — visible SKIP (helper).
     };
     let dir = scratch_dir("d1");
     let dir_str = dir.to_string_lossy().to_string();
@@ -101,8 +84,8 @@ fn t5_entries_class_dict_attr_byte_exact_vs_cpython() {
     // -I<ce-examples> so the #include "apx_cpython_compat.h" resolves).
     let cpy_so = dir.join("entriesmod.so");
     let ce_examples = root.join("tests").join("ce-examples");
-    let cc = Command::new("cc")
-        .arg("-shared")
+    let mut ccmd = Command::new("cc");
+    ccmd.arg("-shared")
         .arg("-fPIC")
         .arg("-DAPX_CPYTHON_BUILD")
         .args(includes.split_whitespace())
@@ -111,11 +94,15 @@ fn t5_entries_class_dict_attr_byte_exact_vs_cpython() {
         .arg("-O2")
         .arg(&eo_c)
         .arg("-o")
-        .arg(&cpy_so)
-        .arg("-undefined")
-        .arg("dynamic_lookup")
-        .output()
-        .expect("spawn cc (CPython arm)");
+        .arg(&cpy_so);
+    // gh #116: '-undefined dynamic_lookup' is the MACH-O linker spelling of
+    // "leave undefined symbols to dyld at dlopen". GNU ld (linux) rejects it;
+    // ELF -shared already leaves undefined symbols legal by default. Same
+    // platform policy as crates/ap-cli/src/build_ext.rs (the verb's arms).
+    if cfg!(target_os = "macos") {
+        ccmd.arg("-undefined").arg("dynamic_lookup");
+    }
+    let cc = ccmd.output().expect("spawn cc (CPython arm)");
     assert!(
         cc.status.success(),
         "CPython-arm cc failed: {}",
