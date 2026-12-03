@@ -5538,3 +5538,83 @@ COMPILE_TEXT	"(?<=([^ab])\\1?+)x"	"١äaäk k1  0x0k\n"	10
 search	"(?<=[^ab])|b|x|ß"	"中 -\n-\n-k1k..xb "	0
 search	"(?<![^ab])"	"ä 1"	0
 findall	"((?:c)|x-|a(a)?b(?(1)c|d))??"	"11١\n١ß١bcäck ck\nc-ax0@@c"	16
+subn1	"(?=-)|aß"	"1.中-١a0xß-ß١ 中١kk@1"	8
+search	"(?<=\\w)"	"ßä١ak١ k1c-xä-\n-ä1"	16
+subn1	"(?!b)"	"a1ää. ."	64
+subn1	"b|c++"	"ß中äckkkc bkbb0b0中x.b."	0
+subn1	"(\\s)?"	"..0-١.  kxk\n-x-\n1\n-0ä"	0
+subn1	"(?-i:(?!c))"	"xxb-x0ä-b\n 0\n"	64
+subn1	"a"	"1.c .bacak\n中-c@-kß@x00@-\n"	0
+subn1	"([0-9])"	"\nc-a0١  k@ß1bä1b-äa0@ß1"	2
+subn1	"x??"	".\n.-中äa-b"	0
+search	"(?<=.)"	"1 @1k.ßk@\n١ßk.. 0c@k.\n@."	80
+findall	"[^a-c0-9]*?"	"k中cb\näbx١xck0kk١0-bx1 \nk."	80
+search	"(?<![abc])"	"a@.c-- \n@1@a1b.a"	0
+COMPILE_FALSE	"(?-i:\\Z)*"	"١b 中kk@ß\nx.-k1c中x@"	64
+subn1	"(\\d)\\1?"	"b-a-\n١k١ß\n\na\nkßc@x"	10
+subn1	"[a-c]|\\w\\w|[^abc]"	"中. .k1ä äkß\n"	64
+subn1	"(?=[0-9])"	"@\n١中ä1x١k\n\nß@kcß a١0@0@"	8
+subn1	"(\\B)"	"ä-.1x中."	8
+findall	"([^abc](ca)*)??"	"ba@中.ß中"	2
+subn1	"(\\s|x-\\S){1,2}"	"-ä\n@.\n中ä"	24
+subn1	"\\S{1,2}"	" cb0k@.@\n\n1..1中1c c\n1ä"	0
+subn1	"(?=b)"	"cbx@c0.1ßk äbk@c"	8
+subn1	"[^a-c0-9]|a|[]a]|x"	"-."	0
+COMPILE_MISSED	"ä{2,}?{1,2}?"	""	16
+search	"(?<!\\d)"	"١.١a@.1ä中١ax"	0
+search	"(?s)(?<=\\w)"	"ä1kb\nc中 a1.c\n١ä"	24
+search	"(?<=\\w)"	"a@ @-١c0١kkx0-x١ba١xk"	24
+search	"(?<=[^ab])\\D"	"k.@k中١xä1b-@@abß中0-bxb\nä"	10
+search	"(?<![^ab])"	"0x"	80
+search	"(?<=[abc])"	"ca"	10
+search	"(?<!\\w)"	"x. -x  "	80
+COMPILE_MISSED	"a*{2}"	"b@@c0"	0
+search	"(?<=.)"	" acß中xx 中äxx\n-k\n١caba0"	0
+COMPILE_TEXT	"(?<=(?P<b>a)(?:x*)?(?P=b)+)x"	"١k  1 kk@1@ä0x bbbk11@\n-"	0
+findall	"(?x)\\D??"	"-\nßß0 - .\nä中@c\n@ -b "	10
+search	"((?<=.))"	".k1 1@b.0@0 ١"	0
+subn1	"(?=[^abc])"	"\n0١ k@äbx-ckk@äß 1  1@-0x"	0
+subn1	"[abc]+?\\w"	"x中xk@ß-中\n@.ckca.1a中.١k"	80
+subn1	"(?:b)|[^a-c0-9]"	"@中1-k@b-ß١ a1"	0
+subn1	"(a0)*?"	"@\nßäxbaab١x ..ß .x\nk1 "	0
+subn1	"b|\\B|b"	"@k\n١x@x\n\nkb1@@١.kßc0kx"	2
+search	"(?<!\\w)"	"b0ß-kcc.@0bä中-k-0中0."	0
+subn1	"ß"	"@äcßc\n\n-kx\n\n ß中kba1k"	2
+subn1	"([abc])\\1+"	"0k\ncä\n中ßbbaak@äkx\nc0b١kb@"	64
+subn1	"a|b"	"ßb-xb-ß@١中cc@١1x\n xa"	0
+search	"(?<=[^ab])"	"k1\nc@--\n-k@.b x\n中1a0"	0
+COMPILE_MISSED	"[abc]|\\s+{2}"	"1١ k١ -١ -ac0中 c0k中0-"	2
+search	"(?<![^ab])"	"١\nx\nk0\n"	0
+search	"(?P<grp>(?<!.))"	"١äßß@bb١kcaß@aßä1x"	0
+COMPILE_TEXT	"\\b{2}"	"bk0c١-c@"	0
+search	"(?<=\\d)"	"١ä."	24
+findall	"c|(?!1)|a"	"\nck1.@ßb. ßk ab a"	64
+search	"([a-c]*+(?P<b>\\w))?"	"k\n00中b中a@-aßä\n@kk"	0
+search	"(?<=\\w)"	"b- c1"	0
+subn1	"(?-i:[abc])"	" ß1acä0"	0
+search	"(?<![^ab])"	"k\n\nck@\nbk a-"	10
+subn1	"(?>\\W+)"	"@ß.\nbx1ä@c ää١.-0"	8
+subn1	"(?<!\\d)"	"ß k@00ßxa١1@1xk1c"	80
+subn1	"ä|(?<=\\d)"	"k\n-1k10a"	0
+subn1	"(?P<a>-{0,2})"	"ak10-\n.k-x.k xß0c-ß"	0
+subn1	"(\\d)\\1?"	"1k@kk١中-0äkä0@c"	2
+subn1	"b*+"	"ßk.\n\n@ "	0
+subn1	"[^abc]"	"\n中@cbk ßk中xä@ßc-.1 kkß"	0
+search	"(?<!\\w)"	"中@0ä-a.ä中@k١.b中0"	0
+search	"(?<=.)"	"axac"	16
+COMPILE_MISSED	"(\\Aa){1,2}{1,2}"	" 中c中c. 1"	64
+search	"(?P<a>(?P<b>a))"	"١ß\na-.x 0x.ßk 1.1k.-ä\n0x "	0
+findall	"(\\w*?)"	"bk0b"	0
+search	"(?<=\\d)"	"1k@x -c"	80
+search	"(?<!\\w)"	"k@ßkb0aßk1"	0
+search	"(?<=\\w)"	"cb ä@-中x-0@@"	24
+findall	"\\D??"	"@.@a中äk"	16
+findall	"ß??"	"ß١.\n@b"	0
+findall	"-*?"	" ßb-中@b-ß ax0bä١ab-01"	2
+COMPILE_TEXT	"\\B{1,2}"	"cß00ä中中-ßb"	0
+search	"(?<!\\w)"	"ä00.c @b\n00\nac0"	0
+findall	"([^abc]c)*|1"	"١x@0xca0.中\nc-中a1@1@x11@"	80
+findall	"((?P<grp>\\w)(?:x*)?(?P=grp)x?)??"	"kkcc-0x0c"	0
+COMPILE_TEXT	"\\A*+"	"@äßk@"	0
+findall	"[]a]??"	"ak xb0\n-kbäbkk-\n."	10
+COMPILE_FALSE	"(?m)(?x)[abc]"	"b1١\n1 "	0

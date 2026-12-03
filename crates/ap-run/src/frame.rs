@@ -732,6 +732,16 @@ pub struct Interpreter {
     /// stdout accumulation (S-06-2 byte gate).
     /// 02.09b P7 (decision 2): Mutex (shared executor state).
     pub stdout: Mutex<Vec<u8>>,
+    /// gh-t5-stdout-order: CPython `-u` / PYTHONUNBUFFERED semantics. When
+    /// set, sys.stdout writes flush to fd 1 IMMEDIATELY (write_through) and
+    /// libc stdio is setvbuf'd _IONBF — a C extension's fprintf(stdout,...)
+    /// then lands on fd 1 in program order with the Python-level prints.
+    /// Without this, antipythony buffered PY output until end-of-run while
+    /// the C bytes went out at libc's exit flush (or, with PYTHONUNBUFFERED
+    /// set in the environment, CPython emitted the C block FIRST) — the two
+    /// runtimes interleaved the two buffers differently and the byte-exact
+    /// t5_entries differential diverged on pipe stdout.
+    pub stdout_unbuffered: bool,
     /// G6: bytes already drained to fd 1 by the mid-run threshold flush —
     /// re-prepended into RunOutcome.stdout at the end-of-run flush so the
     /// outcome is byte-identical to the unbuffered behavior. G6-repair:
@@ -950,6 +960,18 @@ impl Interpreter {
             next_iter_id: std::sync::atomic::AtomicU64::new(2),
             next_gen_id: std::sync::atomic::AtomicU64::new(1),
             stdout: Mutex::new(Vec::new()),
+            stdout_unbuffered: {
+                // CPython -u / PYTHONUNBUFFERED: sys.stdout writes go to fd 1
+                // immediately (TextIOWrapper write_through) AND libc stdio is
+                // setvbuf'd _IONBF, so C-extension fprintf(stdout, ...) lands
+                // on fd 1 in program order with the Python-level prints. The
+                // unset/empty/'0' forms keep the buffered behavior (CPython:
+                // '' and '0' are NOT unbuffered).
+                match std::env::var("PYTHONUNBUFFERED") {
+                    Ok(v) => !v.is_empty() && v != "0",
+                    Err(_) => false,
+                }
+            },
             stdout_flushed_prefix: Mutex::new(Vec::new()),
             stdout_capture: false,
             tb_frames: Mutex::new(std::collections::VecDeque::new()),
@@ -1082,6 +1104,18 @@ impl Interpreter {
     /// buffered append — no unchecked UTF-8 anywhere.
     pub fn write_out_bytes(&self, s: &[u8]) {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
+        // gh-t5-stdout-order: PYTHONUNBUFFERED write-through — CPython's
+        // TextIOWrapper under -u pushes every write straight to fd 1, which
+        // keeps the PY-level stream ordered against the extension's C-level
+        // stdout writes (that are themselves unbuffered via the setvbuf in
+        // run_module). stdout_capture embedders keep the buffered path (the
+        // G6 prefix/tail contract reconstructs the full stream there).
+        if self.stdout_unbuffered && !self.stdout_capture {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(s);
+            let _ = std::io::stdout().flush();
+            return;
+        }
         let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
         buf.extend_from_slice(s);
         // G6 (oom-bughunt-2026-11-06 static audit): the buffer used to grow

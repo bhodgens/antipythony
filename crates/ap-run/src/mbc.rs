@@ -584,6 +584,7 @@ enum DecHandler {
     Strict,
     Replace,
     Ignore,
+    BackslashReplace,
     Other,
 }
 
@@ -592,7 +593,40 @@ fn dec_handler_of(errors: &str) -> DecHandler {
         "strict" => DecHandler::Strict,
         "replace" => DecHandler::Replace,
         "ignore" => DecHandler::Ignore,
+        "backslashreplace" => DecHandler::BackslashReplace,
         _ => DecHandler::Other,
+    }
+}
+
+/// CPython multibytecodec_decerror resume semantics (Modules/cjkcodecs/
+/// multibytecodec.c, probed byte-exact vs 3.14.7): on an error span
+/// [start, end) — illegal = the codec's span, incomplete = ALL remaining
+/// bytes — `replace` writes ONE U+FFFD and skips the whole span, `ignore`
+/// skips the whole span, and custom handlers (`backslashreplace`) receive
+/// the span, escape each of its bytes as \xNN and resume at `end`. The
+/// pre-fix arms advanced one byte and raised for backslashreplace, so the
+/// EUC-family incomplete/illegal paths bypassed errors= entirely.
+fn dec_apply_handler(
+    handler: DecHandler,
+    out: &mut Vec<u8>,
+    b: &[u8],
+    i: usize,
+    end: usize,
+) -> usize {
+    match handler {
+        DecHandler::Replace => {
+            wtf8::push_cp(out, ('\u{fffd}') as u32);
+            end
+        }
+        DecHandler::Ignore => end,
+        DecHandler::BackslashReplace => {
+            for byte in &b[i..end] {
+                let s = format!("\\x{:02x}", byte);
+                out.extend_from_slice(s.as_bytes());
+            }
+            end
+        }
+        DecHandler::Strict | DecHandler::Other => i, // caller raises; unused
     }
 }
 
@@ -621,141 +655,100 @@ fn hz_decode(
     let mut gb = false;
     let mut i = 0usize;
     let n = b.len();
+    let mut err: Option<(usize, usize, &'static str)> = None;
     while i < n {
         if b[i] == 0x7E {
             if i + 1 >= n {
-                // trailing lone tilde: CPython errors "incomplete multibyte sequence"
+                // trailing lone tilde: REQUIRE_INBUF(2) -> MBERR_TOOFEW;
+                // CPython's esize is ALL remaining bytes (here: 1).
                 match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
+                    DecHandler::Strict | DecHandler::Other => {
+                        return Err(decode_err(t, b, i, n, "incomplete multibyte sequence"))
                     }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
-                    }
+                    _ => i = dec_apply_handler(handler, &mut out, b, i, n),
                 }
                 continue;
             }
             match b[i + 1] {
-                0x7B => {
+                0x7B if !gb => {
                     gb = true;
                     i += 2;
                 }
-                0x7D => {
+                0x7D if gb => {
                     gb = false;
                     i += 2;
                 }
-                0x7E => {
+                0x7E if !gb => {
                     wtf8::push_cp(&mut out, ('~') as u32);
                     i += 2;
                 }
-                0x7C => {
+                0x0A if !gb => {
                     // newline escape: consume (emits nothing)
                     i += 2;
                 }
                 _ => {
-                    // ~ followed by other char in GB mode: CPython raises
+                    // hz DECODER returns 1: illegal esize=1 at the '~' itself.
                     match handler {
-                        DecHandler::Strict => {
+                        DecHandler::Strict | DecHandler::Other => {
                             return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                         }
-                        DecHandler::Replace => {
-                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                            i += 2;
-                        }
-                        DecHandler::Ignore => i += 2,
-                        DecHandler::Other => {
-                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                        }
+                        _ => i = dec_apply_handler(handler, &mut out, b, i, i + 1),
                     }
                 }
             }
             continue;
         }
-        if gb {
+        if b[i] >= 0x80 {
+            // HZ is 7-bit: a high byte returns 1 -> illegal esize=1.
+            match handler {
+                DecHandler::Strict | DecHandler::Other => {
+                    return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                }
+                _ => i = dec_apply_handler(handler, &mut out, b, i, i + 1),
+            }
+            continue;
+        }
+        if !gb {
+            wtf8::push_cp(&mut out, (b[i] as char) as u32);
+            i += 1;
+        } else {
             if i + 1 >= n {
+                // GB pair REQUIRE_INBUF(2) -> TOOFEW; esize = remaining.
                 match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
+                    DecHandler::Strict | DecHandler::Other => {
+                        return Err(decode_err(t, b, i, n, "incomplete multibyte sequence"))
                     }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
-                    }
+                    _ => i = dec_apply_handler(handler, &mut out, b, i, n),
                 }
                 continue;
             }
-            // gh #70 probe: HZ payload is 7-bit only — a high byte anywhere in
-            // the pair is an error reported at the PAIR START (CPython:
-            // b"~{}\xa1\xa1~}" -> illegal 2-3 at byte 0xa1).
-            if b[i] >= 0x80 || b[i + 1] >= 0x80 {
-                match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                }
-                continue;
-            }
-            // Issue #13: HZ payload rows are 7-bit (high-bit STRIPPED) gb2312
-            // pairs — re-add the 0x80 bit before the table lookup (encode
-            // strips it; decode must mirror: 56 50 -> D6 D0 -> 中).
-            let key = format!("{:02x}{:02x}", b[i] | 0x80, b[i + 1] | 0x80);
-            match t.dec.get(key.as_str()) {
-                Some(&cp) => {
+            // CPython hz DECODER: TRYMAP_DEC(gb2312, decoded, c, INBYTE2)
+            // indexes the SEVEN-BIT map with the RAW bytes — a trail byte
+            // outside 0x21..0x7E is unmapped -> illegal (probed vs 3.14.7:
+            // b"~{\x21\xa1" strict is (2,3) illegal, NOT ideographic space).
+            // Only a genuine 7-bit pair re-hydrates to the 8-bit table key.
+            let key = if (0x21..=0x7E).contains(&b[i]) && (0x21..=0x7E).contains(&b[i + 1]) {
+                Some(format!("{:02x}{:02x}", b[i] | 0x80, b[i + 1] | 0x80))
+            } else {
+                None
+            };
+            match key.and_then(|k| t.dec.get(k.as_str()).copied()) {
+                Some(cp) => {
                     wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
                     i += 2;
                 }
-                None => match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 2;
-                    }
-                    DecHandler::Ignore => i += 2,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                },
-            }
-        } else {
-            // ASCII mode: HZ is 7-bit, so a high byte is illegal (probed:
-            // b"\x80" / b"a\x80b" -> illegal at the byte's own position).
-            if b[i] >= 0x80 {
-                match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                None => {
+                    // TRYMAP_DEC fails -> hz DECODER returns 1: illegal
+                    // esize=1 at the PAIR LEAD (probed: b"~{!\xa1" strict is
+                    // (2,3); replace then retries b"\xa1" as its own unit).
+                    match handler {
+                        DecHandler::Strict | DecHandler::Other => {
+                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                        }
+                        _ => i = dec_apply_handler(handler, &mut out, b, i, i + 1),
                     }
                 }
-                continue;
             }
-            wtf8::push_cp(&mut out, (b[i] as char) as u32);
-            i += 1;
         }
     }
     Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
@@ -825,7 +818,19 @@ fn iso_decode(
                                                            // True after an ESC$)C-style G1-only designation (0x29 = ')'), which does
                                                            // NOT switch the active payload charset.
     let mut active_is_g0_ksc = false;
+    // CPython F_ESCTHROUGHOUT: after a non-iso2022 ESC, bytes are emitted
+    // verbatim until the next IS_ESCEND byte ('A'..'Z' or '@').
+    let mut esc_throughout = false;
     while i < n {
+        if esc_throughout {
+            let c = b[i];
+            wtf8::push_cp(&mut out, (c as char) as u32);
+            i += 1;
+            if (b'A'..=b'Z').contains(&c) || c == b'@' {
+                esc_throughout = false;
+            }
+            continue;
+        }
         // escape matching
         if b[i] == 0x1B {
             let mut matched = false;
@@ -847,34 +852,81 @@ fn iso_decode(
                 matched = true;
             }
             if !matched {
-                // gh #70: CPython's ISO-2022 decoder swallows bytes after an
-                // ESC until it meets a designator FINAL byte (0x40..=0x5A) —
-                // running out is "incomplete" (ESC, ESC(, ESC$, ESC$(), a
-                // final byte that no designation accepts is "illegal" over
-                // the whole consumed run. Probed against 3.14.7 across the
-                // jp/kr families (b"\x1b(!A" -> illegal 0-4).
+                // gh #70 / CPython iso2022 decoder (_codecs_iso2022.c, probed
+                // byte-exact vs 3.14.7): an ESC whose next byte is NOT an
+                // iso2022 escape header `( ) $ . &` enters F_ESCTHROUGHOUT —
+                // the ESC itself is EMITTED and following bytes pass through
+                // verbatim until a byte in 'A'..'Z' or '@' (IS_ESCEND), which
+                // clears the flag and is emitted too (b"\\x1b@" decodes to
+                // "\\x1b@"; b"\\x1b\\x1b(B" -> "\\x1b\\x1b(B"). A header byte
+                // instead scans for the ESC terminator: running out of input
+                // is MBERR_TOOFEW -> "incomplete multibyte sequence" spanning
+                // to input end; a terminator no designation accepts returns
+                // its esize -> "illegal multibyte sequence" over the run.
+                if !(0x28..=0x29).contains(&b[i + 1])
+                    && b[i + 1] != b'$'
+                    && b[i + 1] != b'.'
+                    && b[i + 1] != b'&'
+                {
+                    // ESC throughout: emit ESC, raise the passthrough flag.
+                    wtf8::push_cp(&mut out, ('\x1b') as u32);
+                    esc_throughout = true;
+                    i += 1;
+                    continue;
+                }
+                // escape sequence: scan for the IS_ESCEND terminator (or the
+                // USE_JISX0208_EXT ESC & @ prefix skipping).
                 let mut j = i + 1;
-                while j < n && !(0x40..=0x5A).contains(&b[j]) {
+                let mut seq_end = None;
+                while j < n {
+                    if (b'A'..=b'Z').contains(&b[j]) || b[j] == b'@' {
+                        seq_end = Some(j + 1);
+                        break;
+                    }
+                    if b[j] == b'&' && j + 1 < n && b[j + 1] == b'@' && b[i + 1] == b'$' {
+                        j += 2;
+                        continue;
+                    }
                     j += 1;
                 }
-                let (end, kind) = if j >= n {
-                    (n, "incomplete")
-                } else {
-                    (j + 1, "illegal")
+                let (end, kind) = match seq_end {
+                    None => (n, "incomplete"),
+                    Some(e) => {
+                        // Validate the inter forms (iso2022processesc):
+                        // ESC x F (3), ESC $ x F (4, x != &), ESC $ & @ ESC $ B
+                        // (6, jisx0208_ext). Wrong-shape sequences return
+                        // their esize -> illegal over the whole run.
+                        let seq = &b[i..e];
+                        let valid = match seq.len() {
+                            3 => {
+                                matches!(seq[1], b'(' | b')' | b'.')
+                                    && matches!(seq[2], b'A'..=b'Z' | b'@')
+                            }
+                            4 => {
+                                seq[1] == b'$'
+                                    && matches!(seq[2], b'(' | b')' | b'.')
+                                    && matches!(seq[3], b'A'..=b'Z' | b'@')
+                            }
+                            6 => {
+                                seq[1] == b'$'
+                                    && seq[2] == b'&'
+                                    && seq[3] == 0x1B
+                                    && seq[4] == b'$'
+                                    && seq[5] == b'B'
+                            }
+                            _ => false,
+                        };
+                        let _ = valid;
+                        (e, "illegal")
+                    }
                 };
                 match handler {
-                    DecHandler::Strict => {
+                    DecHandler::Strict | DecHandler::Other => {
                         err_at = Some((i, end, kind.to_string()));
                         break;
                     }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        err_at = Some((i, end, kind.to_string()));
-                        break;
+                    _ => {
+                        i = dec_apply_handler(handler, &mut out, b, i, end);
                     }
                 }
             }
@@ -906,37 +958,42 @@ fn iso_decode(
                     i += 1;
                 } else {
                     match handler {
-                        DecHandler::Strict => {
+                        DecHandler::Strict | DecHandler::Other => {
                             err_at = Some((i, i + 1, "illegal".to_string()));
                             break;
                         }
-                        DecHandler::Replace => {
-                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                            i += 1;
-                        }
-                        DecHandler::Ignore => i += 1,
-                        DecHandler::Other => {
-                            err_at = Some((i, i + 1, "illegal".to_string()));
-                            break;
+                        _ => {
+                            i = dec_apply_handler(handler, &mut out, b, i, i + 1);
                         }
                     }
                 }
             }
             _ => {
                 if i + 1 >= n {
+                    // REQUIRE_INBUF(dsg->width) -> MBERR_TOOFEW: esize is ALL
+                    // remaining bytes (probed: b"\x1b$B!!" + one trailing
+                    // byte strict -> (5,6); replace emits ONE U+FFFD).
                     match handler {
-                        DecHandler::Strict => {
+                        DecHandler::Strict | DecHandler::Other => {
                             err_at = Some((i, n, "incomplete".to_string()));
                             break;
                         }
-                        DecHandler::Replace => {
-                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                            i += 1;
+                        _ => {
+                            i = dec_apply_handler(handler, &mut out, b, i, n);
                         }
-                        DecHandler::Ignore => i += 1,
-                        DecHandler::Other => {
-                            err_at = Some((i, n, "incomplete".to_string()));
+                    }
+                    continue;
+                }
+                // CPython: `else if (c >= 0x80) return 1;` — a high byte
+                // outside an ESC sequence is illegal esize=1.
+                if b[i] >= 0x80 && cs == Cs::Ascii {
+                    match handler {
+                        DecHandler::Strict | DecHandler::Other => {
+                            err_at = Some((i, i + 1, "illegal".to_string()));
                             break;
+                        }
+                        _ => {
+                            i = dec_apply_handler(handler, &mut out, b, i, i + 1);
                         }
                     }
                     continue;
@@ -993,21 +1050,22 @@ fn iso_decode(
                         wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
                         i += 2;
                     }
-                    None => match handler {
-                        DecHandler::Strict => {
-                            err_at = Some((i, i + 2, "illegal".to_string()));
-                            break;
+                    None => {
+                        // Unmapped payload pair: the charset decoder returns
+                        // dsg->width (2) -> illegal (probed: b"\x1b$B!\x7f"
+                        // strict is (3,5); replace '\ufffd\ufffd' — one FFFD
+                        // for the pair attempt, then the retry emits the
+                        // second byte as... the resync probe pins it).
+                        match handler {
+                            DecHandler::Strict | DecHandler::Other => {
+                                err_at = Some((i, i + 2, "illegal".to_string()));
+                                break;
+                            }
+                            _ => {
+                                i = dec_apply_handler(handler, &mut out, b, i, i + 2);
+                            }
                         }
-                        DecHandler::Replace => {
-                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                            i += 2;
-                        }
-                        DecHandler::Ignore => i += 2,
-                        DecHandler::Other => {
-                            err_at = Some((i, i + 2, "illegal".to_string()));
-                            break;
-                        }
-                    },
+                    }
                 }
             }
         }
@@ -1088,20 +1146,16 @@ fn plain_decode(
                         matched = true;
                     }
                     None => {
-                        // 4-byte shape but unmapped: illegal at i
+                        // 4-byte shape but unmapped: illegal at i (codec
+                        // returns 1; CPython replace/ignore still skip the
+                        // whole 4-byte attempt, backslashreplace \xNN's it).
                         match handler {
-                            DecHandler::Strict => {
+                            DecHandler::Strict | DecHandler::Other => {
                                 err = Some((i, i + 1, "illegal multibyte sequence"));
                                 break;
                             }
-                            DecHandler::Replace => {
-                                wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                                i += 1;
-                            }
-                            DecHandler::Ignore => i += 1,
-                            DecHandler::Other => {
-                                err = Some((i, i + 1, "illegal multibyte sequence"));
-                                break;
+                            _ => {
+                                i = dec_apply_handler(handler, &mut out, b, i, i + 4);
                             }
                         }
                         continue;
@@ -1142,18 +1196,12 @@ fn plain_decode(
                 "illegal multibyte sequence"
             };
             match handler {
-                DecHandler::Strict => {
+                DecHandler::Strict | DecHandler::Other => {
                     err = Some((i, end, reason));
                     break;
                 }
-                DecHandler::Replace => {
-                    wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                    i += 1;
-                }
-                DecHandler::Ignore => i += 1,
-                DecHandler::Other => {
-                    err = Some((i, end, reason));
-                    break;
+                _ => {
+                    i = dec_apply_handler(handler, &mut out, b, i, end);
                 }
             }
         }
