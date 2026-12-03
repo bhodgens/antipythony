@@ -4,6 +4,7 @@
 fn main() {
     let src = std::path::Path::new("c/apx_shim.c");
     println!("cargo:rerun-if-changed=c/apx_shim.c");
+    println!("cargo:rerun-if-changed=c/apx_numpy_faces.c");
     println!("cargo:rerun-if-changed=../../include/apx_python.h");
     if !src.exists() {
         return;
@@ -19,5 +20,10 @@ fn main() {
         .flag_if_supported("-std=c11")
         .flag_if_supported("-fno-stack-check")
         .warnings(false);
+    let faces = std::path::Path::new("c/apx_numpy_faces.c");
+    if faces.exists() {
+        // gh #189 band: the tuple-check helper behind _PyArg_UnpackTuple.
+        b.file(faces);
+    }
     b.compile("apx_shim");
 }

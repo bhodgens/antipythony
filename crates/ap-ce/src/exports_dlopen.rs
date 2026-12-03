@@ -226,6 +226,17 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
                         std::mem::transmute(pfunc);
                     let rc = f(h as PyObjPtr, 0);
                     if rc != 0 {
+                        // gh #189 debug face: surface the error state the exec
+                        // slot set (trace-gated; the clean path never prints).
+                        // PERSISTED (not a throwaway): the exec slot is the
+                        // next named wall after this band, and a silent -1
+                        // with NO error state is the signature to characterize.
+                        let peek = crate::exports_errtb::errtb_peek()
+                            .map(|(c, m)| format!("{c}: {m}"))
+                            .unwrap_or_else(|| "<no error state>".to_string());
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!("[gh189] exec slot rc!=0: {peek}");
+                        }
                         return Err("exec slot failed".to_string());
                     }
                 }

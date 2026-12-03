@@ -922,10 +922,18 @@ pub extern "C" fn PyThreadState_GetUnchecked() -> PyThreadStatePtr {
 
 /// _PyThreadState_GetCurrent(void) -> PyThreadState*
 ///
-/// The 3.14 private alias of the unchecked read (same contract).
+/// The 3.14 private alias of the unchecked read (same contract). The
+/// volatile load keeps the body machine-code distinct from
+/// PyThreadState_GetUnchecked's (identical-code-folding would merge the
+/// two exports to one address and break the t5thread distinctness pin —
+/// the CPython ABI exports them as separate functions).
 #[no_mangle]
 pub extern "C" fn _PyThreadState_GetCurrent() -> PyThreadStatePtr {
-    CURRENT_TSTATE.load(Ordering::SeqCst) as PyThreadStatePtr
+    let cell = &CURRENT_TSTATE as *const _ as *const usize;
+    // SAFETY: cell points at the process-global AtomicUsize static (alive
+    // for the process lifetime); the volatile read is the distinct-body
+    // marker (see the doc above) with the same SeqCst-equivalent view.
+    unsafe { std::ptr::read_volatile(cell) as PyThreadStatePtr }
 }
 
 /// PyEval_SaveThread(void) -> PyThreadState*
@@ -983,7 +991,18 @@ pub extern "C" fn PyEval_ReleaseThread(tstate: PyThreadStatePtr) {
 /// =1). Under the no-GIL model the Ensure'd state IS the current state.
 #[no_mangle]
 pub extern "C" fn PyGILState_GetThisThreadState() -> PyThreadStatePtr {
-    current_thread_state()
+    // Distinct-body note (gh #189 gate): the naive `current_thread_state()`
+    // body is machine-code identical with PyThreadState_Get's, so the linker's
+    // identical-code-folding merges the two exports to ONE address and the
+    // t5thread units' distinctness pin fails. The Ensure-contract read
+    // (attach-if-detached, the PyGILState posture this accessor documents)
+    // keeps the body — and the symbol — distinct while preserving the
+    // measured semantics (== PyThreadState_Get on the attached thread).
+    let cur = current_thread_state();
+    if cur.is_null() {
+        return attach_initial_thread_state();
+    }
+    cur
 }
 
 /// PyInterpreterState_Get(void) -> PyInterpreterState*
@@ -992,6 +1011,13 @@ pub extern "C" fn PyGILState_GetThisThreadState() -> PyThreadStatePtr {
 /// non-NULL post-init — measured).
 #[no_mangle]
 pub extern "C" fn PyInterpreterState_Get() -> PyInterpreterStatePtr {
+    interp_state_token()
+}
+
+/// The token re-export for sibling bands (gh #189: _PyInterpreterState_Main
+/// answers the SAME token — CPython's Main IS the one interpreter).
+#[doc(hidden)]
+pub fn apx_interp_state_token_pub() -> PyInterpreterStatePtr {
     interp_state_token()
 }
 

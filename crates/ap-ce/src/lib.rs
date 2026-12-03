@@ -30,6 +30,7 @@ pub mod exports_dlopen;
 pub mod exports_errtb;
 pub mod exports_long_gc;
 pub mod exports_method_mem;
+pub mod exports_numpy;
 pub mod exports_objproto;
 pub mod exports_pydantic;
 pub mod exports_pyfunc;

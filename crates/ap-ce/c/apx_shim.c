@@ -971,3 +971,144 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
     va_end(ap);
     return r;
 }
+
+/* ------------------------------------------------------------------ */
+/* gh #189 — the numpy band's varargs faces. Same posture as           */
+/* PyErr_Format/PyUnicode_FromFormat: Rust cannot declare C-variadic   */
+/* fns, so the symbol lives here and walks va_args with the existing   */
+/* renderer family.                                                    */
+/* ------------------------------------------------------------------ */
+
+/* _PyErr_FormatV(tstate, exception, format, va_list): the va_list form */
+/* of PyErr_Format (numpy/ucnhash calls it through PyErr_Format; the    */
+/* tstate is accepted for ABI fidelity and ignored — our runtime keeps  */
+/* one error state per thread). Renders with the PyErr_Format walk.     */
+PyObject *PyErr_FormatV(PyThreadState *tstate, PyObject *exc,
+                         const char *fmt, va_list vargs) {
+    (void)tstate;
+    char buf[1024];
+    size_t n = 0;
+    for (const char *p = fmt; *p && n < sizeof(buf) - 1; p++) {
+        if (*p != '%') { buf[n++] = *p; continue; }
+        p++;
+        switch (*p) {
+        case 'S':
+        case 'R':
+        case 'A':
+        case 'U': {
+            PyObject *o = va_arg(vargs, PyObject *);
+            apx_render_obj(buf, sizeof(buf), &n, o, *p == 'S' || *p == 'R');
+            break;
+        }
+        case 's': {
+            const char *s = va_arg(vargs, const char *);
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s",
+                                  s ? s : "NULL");
+            break;
+        }
+        case 'd':
+        case 'i':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%d",
+                                  va_arg(vargs, int));
+            break;
+        case 'l':
+            p++;
+            if (*p == 'd' || *p == 'i')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%ld",
+                                      va_arg(vargs, long));
+            break;
+        case 'z':
+            p++;
+            if (*p == 'd')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%lld",
+                                      (long long)va_arg(vargs, Py_ssize_t));
+            break;
+        case 'f':
+        case 'g':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%f",
+                                  va_arg(vargs, double));
+            break;
+        case 'c':
+            buf[n++] = (char)va_arg(vargs, int);
+            break;
+        case '%':
+            buf[n++] = '%';
+            break;
+        default:
+            buf[n++] = '%';
+            if (*p) buf[n++] = *p;
+            break;
+        }
+    }
+    buf[n] = 0;
+    apx_PyErr_Format_s(exc, buf);
+    return NULL;
+}
+
+/* _PyErr_WarnFormat(category, stack_level, format, ...): the formatted */
+/* warning emit. S1 posture: honored-and-suppressed (the PyErr_WarnEx   */
+/* contract — 0, args consumed for ABI fidelity).                       */
+int PyErr_WarnFormat(PyObject *category, Py_ssize_t stack_level,
+                      const char *fmt, ...) {
+    (void)category;
+    (void)stack_level;
+    (void)fmt;
+    return 0;
+}
+
+/* _PyOS_snprintf(str, size, format, ...): the bounded vsnprintf with   */
+/* glibc return semantics (the WOULD-BE length; always NUL-terminated). */
+int PyOS_snprintf(char *str, size_t size, const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    int rc = vsnprintf(str, size, format, ap);
+    va_end(ap);
+    return rc;
+}
+
+/* _PyArg_UnpackTuple(args, name, min, max, ...): the VARARG writer —   */
+/* pointers after `max` are PyObject** slots filled positionally.       */
+/* CPython error texts pinned (requires_at_least / too_many).           */
+int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min,
+                       Py_ssize_t max, ...) {
+    extern int apx_PyTuple_Check(PyObject *o);
+    if (!apx_PyTuple_Check(args)) {
+        PyErr_Format(PyExc_TypeError, "%s() expected a tuple", name ? name : "function");
+        return 0;
+    }
+    Py_ssize_t n = PyTuple_Size(args);
+    if (n < min || n > max) {
+        char msg[200];
+        if (min == max) {
+            snprintf(msg, sizeof(msg),
+                     "%s() takes exactly %lld argument%s (%lld given)",
+                     name ? name : "function", (long long)min,
+                     min == 1 ? "" : "s", (long long)n);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "%s() expected %lld to %lld arguments, got %lld",
+                     name ? name : "function", (long long)min,
+                     (long long)max, (long long)n);
+        }
+        PyErr_SetString(PyExc_TypeError, msg);
+        return 0;
+    }
+    va_list ap;
+    va_start(ap, max);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject **slot = va_arg(ap, PyObject **);
+        if (!slot) break;
+        *slot = PyTuple_GetItem(args, i); /* borrowed, like CPython */
+    }
+    va_end(ap);
+    return 1;
+}
+
+/* _PyArg_VaParseTupleAndKeywords(args, kw, fmt, keywords, va_list):    */
+/* the va_list form of ParseTupleAndKeywords — route the positional     */
+/* walk through the shared fmt walker (the ParseTupleAndKeywords face). */
+int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kw,
+                                   const char *fmt, char **keywords,
+                                   va_list va) {
+    return apx_parse_fmt(args, fmt, va);
+}
