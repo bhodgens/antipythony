@@ -1171,6 +1171,22 @@ pub fn err_take() -> Option<(String, String)> {
     })
 }
 
+/// Peek (non-consuming) the S0 machine — the exec-slot diagnostic face
+/// must read THIS, not just the rich ERRTB: PyErr_SetString (exports.rs)
+/// writes only S0, so an exec failure that set a plain SetString error
+/// showed `<no error state>` on the gh #189 peek (t5-exec leaf: the
+/// numpy PyCapsule_Import ImportError was invisible exactly this way).
+pub fn err_peek() -> Option<(String, String)> {
+    ERR.with(|e| {
+        let b = e.borrow();
+        if b.set {
+            Some((b.class.clone(), b.msg.clone()))
+        } else {
+            None
+        }
+    })
+}
+
 pub fn err_is_set() -> bool {
     ERR.with(|e| e.borrow().set)
 }

@@ -217,12 +217,19 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
                         std::mem::transmute(pfunc);
                     let rc = f(h as PyObjPtr, 0);
                     if rc != 0 {
-                        // gh #189 debug face: surface the error state the exec
-                        // slot set (trace-gated; the clean path never prints).
-                        // PERSISTED (not a throwaway): the exec slot is the
-                        // next named wall after this band, and a silent -1
-                        // with NO error state is the signature to characterize.
+                        // gh #189 debug face (t5-exec round 2): surface the
+                        // error state the exec slot set (trace-gated). READ
+                        // BOTH machines: the rich ERRTB AND the S0 machine
+                        // (state::ERR — what PyErr_SetString writes). The
+                        // round-1 face read only errtb_peek, so the numpy
+                        // PyCapsule_Import ImportError (a plain SetString
+                        // raise into S0) displayed as `<no error state>` —
+                        // an instrumentation false-negative, NOT a silent
+                        // exec. Root cause of that stop: PyCapsule_Import
+                        // NULL'd without honoring its caller's contract;
+                        // fixed in exports_capsule.rs this leaf.
                         let peek = crate::exports_errtb::errtb_peek()
+                            .or_else(crate::state::err_peek)
                             .map(|(c, m)| format!("{c}: {m}"))
                             .unwrap_or_else(|| "<no error state>".to_string());
                         if std::env::var_os("APX_CE_TRACE").is_some() {
