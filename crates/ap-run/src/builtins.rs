@@ -3367,8 +3367,6 @@ fn stop_iter_flow_cloned() -> Flow {
 
 pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let v = one(args, "sorted")?;
-    let it = iterable_of(v)?;
-    let mut items = crate::iter::collect(&it);
     let mut reverse = false;
     let mut key_fn: Option<Value> = None;
     for (k, val) in kwargs {
@@ -3392,6 +3390,37 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
             }
         }
     }
+    // P08: kwargs parse BEFORE the iterable is consumed (CPython parses
+    // the kwlist at listsort entry, before the array is built; the old
+    // order collected first, so a bad-kwarg call on a huge iterable paid
+    // the full drain before raising — behavior identical, order now
+    // allocation-free for the error case).
+    //
+    // P08 DIRECT-STORAGE ARM (no-key path): a List input with UNBOXED
+    // (raw-i64 Smi) storage needs no iterable walk and no Value boxing
+    // at all. The 02.09c write-gate invariant proves an all-`Int(Smi)`
+    // payload; the raw array is cloned (memcpy), sorted, and rebuilt via
+    // from_smi_raw (result stays UNBOXED — the same storage class
+    // `sorted(all_smi_list)` produced before via smi_storage_of, so the
+    // fence invariant and repr/type behavior are unchanged). reverse is
+    // a post-sort slice reverse (raw i64 equality is identity, so tie
+    // order is unobservable). key= and reverse+key= keep the generic
+    // path below unchanged.
+    if key_fn.is_none() {
+        if let Value::List(l) = v {
+            if let Some(mut raw) = l.raw_smi_snapshot() {
+                raw.sort_unstable();
+                if reverse {
+                    raw.reverse();
+                }
+                return Ok(PyList::from_smi_raw(raw)
+                    .map(Value::List)
+                    .expect("raw_smi_snapshot values are in smi range by construction"));
+            }
+        }
+    }
+    let it = iterable_of(v)?;
+    let mut items = crate::iter::collect(&it);
     if let Some(f) = key_fn {
         // Decorate with keys computed through the interpreter.
         let mut decorated = Vec::with_capacity(items.len());

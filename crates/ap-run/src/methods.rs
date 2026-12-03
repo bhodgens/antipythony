@@ -2453,11 +2453,30 @@ pub fn call_method(
             // tuples) falls through to the generic arm UNCHANGED — its
             // exact TypeError texts are gate-pinned.
             use crate::sortcmp::Homog;
+            // P08 Smi fast path FIRST: unboxed storage means every element
+            // is `Value::Int(Int::Smi)` by the 02.09c write-gate invariant
+            // (bools/Bigs demote on write) — Homog::AllInt with an all-Smi
+            // payload is PROVEN without a boxing pass. Sort the raw i64
+            // array (no Value materialization anywhere; distinct i64s are
+            // totally ordered so an unstable sort is observationally
+            // identical — equal elements are the same value) and swap the
+            // storage back in one lock acquisition. This skips BOTH the
+            // double boxed materialization below AND the comparator
+            // entirely.
+            if let Some(mut raw) = l.raw_smi_snapshot() {
+                raw.sort_unstable();
+                l.replace_smi_raw(raw);
+                return Some(Ok(Value::None));
+            }
+            // P08: ONE materialization. The old body did `l.items()` for
+            // the classify pass, dropped it, then `l.items().to_vec()` —
+            // for an unboxed list EACH acquisition materializes a full
+            // boxed snapshot, so every sort paid the boxing twice.
             let items_snap = l.items();
             match crate::sortcmp::classify(&items_snap) {
                 Homog::AllInt | Homog::AllStr | Homog::AllFloat | Homog::MixedNumeric => {
+                    let mut items = items_snap.to_vec();
                     drop(items_snap);
-                    let mut items = l.items().to_vec();
                     let cmp = match crate::sortcmp::classify(&items) {
                         Homog::AllInt => crate::sortcmp::SortCmp::RawInt,
                         Homog::AllStr => crate::sortcmp::SortCmp::RawStr,
@@ -2480,10 +2499,10 @@ pub fn call_method(
                     if let Some(f) = cmp_err {
                         return Some(Err(f));
                     }
-                    l.clear();
-                    for it in items {
-                        l.append(it);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append = N+1
+                    // lock acquisitions). Boxed arm: the sorted Vec<Value>
+                    // IS the new storage.
+                    l.replace_items(items);
                     return Some(Ok(Value::None));
                 }
                 crate::sortcmp::Homog::Other => {

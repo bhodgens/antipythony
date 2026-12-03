@@ -799,6 +799,25 @@ impl PyList {
         )
     }
 
+    /// P08 sort lever: if the storage is UNBOXED Smi, clone the raw i64
+    /// array (a memcpy — no per-element `Value` boxing). `None` on Boxed
+    /// storage (caller falls back to the boxed snapshot path).
+    pub fn raw_smi_snapshot(&self) -> Option<Vec<i64>> {
+        match &*self.items.lock().unwrap_or_else(|p| p.into_inner()) {
+            ListStorage::Smi(s) => Some(s.clone()),
+            ListStorage::Boxed(_) => None,
+        }
+    }
+
+    /// P08 sort lever: replace the storage with a PRE-CLASSIFIED raw i64
+    /// array in ONE lock acquisition. The caller must have proven every
+    /// element was `Value::Int(Int::Smi(_))` (raw_smi_snapshot returned
+    /// Some and only i64 moves happened since) — the unboxed fence
+    /// invariant (zero internal GC edges) is preserved by construction.
+    pub fn replace_smi_raw(&self, raw: Vec<i64>) {
+        *self.items.lock().unwrap_or_else(|p| p.into_inner()) = ListStorage::Smi(raw);
+    }
+
     /// CPython's over-allocation formula (listobject.c list_resize):
     /// `new_allocated = (newsize + newsize>>3 + 6) & !3` — replicated for
     /// capacity discipline; `Vec` does the actual (re)allocation.
@@ -943,6 +962,20 @@ impl PyList {
         // Relaxed store: unobservable capacity; atomicity is load-bearing.
         self.allocated
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// P08 sort lever: replace ALL items in ONE lock acquisition (the
+    /// `l.clear()` + N×`l.append(x)` rebuild pattern paid N mutex
+    /// acquisitions + the C7 release/re-grow per sort). Storage
+    /// classification is the caller's job — use [`PyList::replace_smi_raw`]
+    /// when the payload is proven all-Smi; this entry takes the boxed arm
+    /// unconditionally (same semantics as clear+append of these exact
+    /// values, one critical section).
+    pub fn replace_items(&self, new_items: Vec<Value>) {
+        let n = new_items.len();
+        *self.items.lock().unwrap_or_else(|p| p.into_inner()) = ListStorage::Boxed(new_items);
+        self.allocated
+            .store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Shared `repr` recursion helper: format with CPython punctuation
