@@ -350,11 +350,32 @@ impl Int {
         if e < 0 {
             return None;
         }
+        // OBJ-L4 (bughunt 2026-12-01): num-bigint's `pow` takes a u32, so the
+        // old `b.pow(e as u32)` SILENTLY TRUNCATED any exponent >= 2^32
+        // (probed wrong: `2 ** 2**32` returned 1). CPython's long_pow never
+        // allocates for base 0 / 1 / -1 (it special-cases them), so resolve
+        // those exactly before the size check; every other base with
+        // e >= 2^32 has a result far past memory, which CPython reports as
+        // MemoryError — signal it as None (ops.rs's Pow arm raises).
+        if e != 0 {
+            if let Some(b) = self.to_i64() {
+                match b {
+                    0 => return Some(Int::Smi(0)), // 0 ** e == 0 for e > 0
+                    1 => return Some(Int::Smi(1)),
+                    -1 => return Some(Int::Smi(if e % 2 == 0 { 1 } else { -1 })),
+                    _ => {}
+                }
+            }
+        }
+        let e32 = match u32::try_from(e) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
         match (self, exp) {
             (Int::Smi(_), _) => {
                 // Square-and-multiply on bigs, promoting as needed; checked
                 // smi pow first for the common tiny case.
-                if let (Int::Smi(base), Some(e32)) = (self, u32::try_from(e).ok()) {
+                if let Int::Smi(base) = self {
                     if let Some(v) = base.checked_pow(e32) {
                         if (SMI_MIN..=SMI_MAX).contains(&v) {
                             return Some(Int::Smi(v));
@@ -362,11 +383,11 @@ impl Int {
                     }
                 }
                 let b = self.to_big();
-                Some(Int::from_big(b.pow(e as u32)))
+                Some(Int::from_big(b.pow(e32)))
             }
             _ => {
                 let b = self.to_big();
-                Some(Int::from_big(b.pow(e as u32)))
+                Some(Int::from_big(b.pow(e32)))
             }
         }
     }

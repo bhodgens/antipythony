@@ -601,7 +601,22 @@ fn collect_stmt(
         // 03.03: class defs (module-level Item::ClassDef and nested
         // Stmt::LocalClass) register the class NAME and scan the body —
         // the body's methods are plain defs inside the class scope.
-        Stmt::LocalClass(cd) => scan_class_def(cd, bound, scan),
+        // #168 (CG-A2): the generator segment planner has NO LocalClass arm
+        // — the catch-all plan_stmt `fail_closed_gen("gen stmt beyond the
+        // segment slice")` PANICS (LOWER-PANIC contract violation) when the
+        // scan accepted a `class` inside a generator body. HARDEN2 gating
+        // pattern (the LocalDef arm above does the same for defs): reject at
+        // SCAN with the owning-slice reason instead of panicking at plan.
+        // scan_class_def must still run for the NAME/bookkeeping side of a
+        // NON-generator scope, so the gate fires only when in-generator.
+        Stmt::LocalClass(cd) => {
+            if scan_in_generator(scan) {
+                return Err(CodegenError::Unsupported(
+                    "class statement in a generator (03.04e segment slice)",
+                ));
+            }
+            scan_class_def(cd, bound, scan)
+        }
         // 03.03: try/except/else/finally + raise (S-02-27..34)
         Stmt::Try(ts) => {
             // HARDEN (post-03 emitter contract): the generator segment
@@ -1674,7 +1689,7 @@ pub fn lower_module_ex(
     // FN_BIG_FROM_DIGITS = 79, FN_BIG_FIX = 80, limb arith 81..85, DECSTR 86)
     // — dense append after attr_get_or_raise; FN_FIRST_USER moved 78 -> 87
     // (emitter_state).
-    prelude::emit_big_drivers(&mut funcs, &mut code);
+    prelude::emit_big_drivers(&mut funcs, &mut code, &mut tab);
     // leaf wasm-d9 (D9): float repr driver (FN_FLOAT_REPR = 87) — dense
     // append AFTER emit_big_drivers (emit order IS index assignment, so it
     // lands on the next free slot 87); FN_FIRST_USER moved 87 -> 88
@@ -1963,7 +1978,7 @@ pub fn lower_module_ex(
         // filler to index 40, then the shared temp block (mirrors 03.02b)
         locals.push((40, pyobj_ref()));
         locals.push((1, ValType::I32)); // 40: print-buffer running end
-        locals.push((1, ValType::I64)); // 41
+        locals.push((1, pyobj_ref())); // 41: #160 return stash (TEMP_LOCAL_RET)
         locals.push((2, pyobj_ref())); // 42..43
         locals.push((
             1,
@@ -2807,8 +2822,13 @@ struct EmitCtx<'a> {
 /// Shared temp locals (valid in `_start` AND user-function frames; user
 /// frames reserve the same indices at their local-block tail).
 const TEMP_LOCAL: u32 = 40; // print-buffer end (i32)
-#[allow(dead_code)]
-const TEMP_LOCAL_I64: u32 = 41;
+/// #160: return-value stash. `Stmt::Return` with pending finalbodies evaluates
+/// the return expression BEFORE the finalbody copies run (CPython operand
+/// order) and parks the value here across them — A/B/S are clobbered by the
+/// finalbodies themselves, and 52/53..59 may be live (iterator/range loop).
+/// The pad slot it borrows (41) was i64-typed and referenced nowhere
+/// (TEMP_LOCAL_I64 was dead); _start and every user frame declare it as oref.
+const TEMP_LOCAL_RET: u32 = 41;
 const TEMP_LOCAL_A: u32 = 42; // oref stash
 const TEMP_LOCAL_B: u32 = 43;
 const TEMP_LOCAL_OBJARR: u32 = 44; // mut $obj_arr stash
@@ -3767,20 +3787,20 @@ fn emit_gen_step_fn(f: &mut Function, uf: &UserFn, ctx: &mut EmitCtx) {
     let loop_tails: std::collections::HashSet<usize> = plan.loop_tails.iter().copied().collect();
     // try-wrapper map: wrapper id covering segment k (inner0 <= k < after).
     // More than one nested wrapper over one segment is not planned.
+    // NOTE (#167): the close chain does NOT consult this map for dispatch —
+    // it walks plan.wrappers directly (innermost-first, dynamic span test on
+    // the executing-segment register). The map remains as the has_wrapper
+    // witness and the nesting invariant pin.
     let mut wrap_of: Vec<Option<usize>> = vec![None; n_segs];
     for (wid, w) in plan.wrappers.iter().enumerate() {
         for k in w.inner0..w.after {
             wrap_of[k] = Some(wid);
         }
     }
-    // per-segment staged HandlerPrefix seg (first park-yield handler)
-    let mut prefix_seg_of: Vec<Option<usize>> = vec![None; n_segs];
-    for (wid, w) in plan.wrappers.iter().enumerate() {
-        let pseg = w.handlers.iter().find_map(|h| h.prefix_seg);
-        for k in w.inner0..w.after {
-            prefix_seg_of[k] = pseg;
-        }
-    }
+    // #167: the per-segment "first handler's prefix seg" map was REMOVED —
+    // it dispatched every park-yield clause of a wrapper to one shared
+    // staged prefix segment and every raise to the first wrapper only. The
+    // close chain now reads each matched handler's own `h.prefix_seg`.
 
     // 1. reload ALL mirrors from $gen.$locals (params land here at GS_START;
     // later resumes re-load the spilled values).
@@ -3888,14 +3908,21 @@ fn emit_gen_step_fn(f: &mut Function, uf: &UserFn, ctx: &mut EmitCtx) {
         // `extra` = labels opened at the branch site beyond body level
         // (If = +1, $chk-Block + If = +2): every depth += extra.
         let goto_x = |f: &mut Function, target: usize, extra: usize| {
+            // #167 (CG-A1 support): the state register (local 2) doubles as
+            // the close-chain's "which wrapper is the raise inside?" key, so
+            // EVERY branch route keeps it pointed at the segment that is
+            // about to execute. Trampoline arms already set it; forward
+            // gotos and the physical fall-through now do too (two cheap
+            // stack-neutral instructions — br_table only re-reads local 2
+            // after a Loop re-dispatch, which always sets it first).
             if target == k + 1 {
                 // physical fall-through at body level; from INSIDE a wrapper
                 // a fall-through would run the wrong region — trampoline.
+                f.instruction(&Instruction::I32Const((k + 1) as i32));
+                f.instruction(&Instruction::LocalSet(2));
                 if extra == 0 {
                     return;
                 }
-                f.instruction(&Instruction::I32Const((k + 1) as i32));
-                f.instruction(&Instruction::LocalSet(2));
                 f.instruction(&Instruction::Br((n_segs - k + 1 + extra) as u32));
             } else if target >= n_segs {
                 // $sink depth at body k = n-1-k (B(k+1)..B(n-1) are the
@@ -3905,6 +3932,10 @@ fn emit_gen_step_fn(f: &mut Function, uf: &UserFn, ctx: &mut EmitCtx) {
                 // step returned null with a live state = GE003 trap).
                 f.instruction(&Instruction::Br((n_segs - 1 - k + extra) as u32));
             } else if target > k {
+                // #167 support: forward branch — keep local 2 pointing at
+                // the executing segment for the close-chain attribution.
+                f.instruction(&Instruction::I32Const(target as i32));
+                f.instruction(&Instruction::LocalSet(2));
                 f.instruction(&Instruction::Br((target - k - 1 + extra) as u32));
             } else {
                 f.instruction(&Instruction::I32Const(target as i32));
@@ -4243,54 +4274,76 @@ fn emit_gen_step_fn(f: &mut Function, uf: &UserFn, ctx: &mut EmitCtx) {
         f.instruction(&Instruction::Throw(TAG_PYEXC));
     }
     if has_wrapper {
-        let wid = wrap_of
-            .iter()
-            .flatten()
-            .copied()
-            .next()
-            .expect("close chain requires a wrapper");
-        let w = &plan.wrappers[wid];
-        let after = w.after;
-        // park-yield handler dispatch target (staged prefix seg), if any
-        for (hi, h) in w.handlers.iter().enumerate() {
-            f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
-            match &h.ty {
-                None => {
-                    f.instruction(&Instruction::I32Const(1));
-                }
-                Some(ty) => {
-                    gen_emit_expr(f, ty, ctx, &gen);
-                    f.instruction(&Instruction::Call(fx::FN_EXC_MATCH));
-                }
-            }
+        // #167 (CG-A1): dispatch through EVERY try wrapper — innermost
+        // first — instead of the FIRST wrapper only, and use each matched
+        // handler's OWN staged prefix segment instead of the first
+        // park-yield handler's. The old shape grabbed
+        // `wrap_of.iter().flatten().next()` and `prefix_seg_of[w.inner0]`,
+        // so a raise inside a second sequential try/except was tested
+        // against the FIRST try's handlers (wrong clause, wrong resume
+        // point, and after the handler ran, control re-dispatched into
+        // the wrong region). Attribution key: local 2 = the executing
+        // segment at the throw — every branch route in the machine now
+        // keeps it current (see goto_x).
+        let mut worder: Vec<usize> = (0..plan.wrappers.len()).collect();
+        worder.sort_by_key(|&i| std::cmp::Reverse(plan.wrappers[i].inner0));
+        for wid in worder {
+            let w = &plan.wrappers[wid];
+            // Only wrappers actually CONTAINING the throw site see it
+            // (CPython unwinds to the innermost live handler region). The
+            // span test is dynamic — local 2 vs [inner0, after).
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(w.inner0 as i32));
+            f.instruction(&Instruction::I32GeS);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(w.after as i32));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::I32And);
             f.instruction(&Instruction::If(BlockType::Empty));
-            {
-                if h.resume.is_none() {
-                    // bare `raise` in the handler re-raises THIS exc
-                    f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
-                    f.instruction(&Instruction::GlobalSet(ctx.fg.active_exc));
-                    for s in &h.prefix {
-                        gen_emit_stmt(f, s, ctx, &gen);
+            for h in w.handlers.iter() {
+                f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
+                match &h.ty {
+                    None => {
+                        f.instruction(&Instruction::I32Const(1));
                     }
-                    if let Some(n) = &h.name {
-                        f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
-                        gen_store_slot(f, &gen, n.as_str());
+                    Some(ty) => {
+                        gen_emit_expr(f, ty, ctx, &gen);
+                        f.instruction(&Instruction::Call(fx::FN_EXC_MATCH));
                     }
-                    f.instruction(&Instruction::I32Const(after as i32));
-                    f.instruction(&Instruction::LocalSet(2));
-                    f.instruction(&Instruction::Br(1)); // If(hi)=0, $outer=1 -> re-dispatch
-                } else {
-                    let p = prefix_seg_of[w.inner0]
-                        .expect("park-yield handler has a staged prefix seg");
-                    f.instruction(&Instruction::I32Const(p as i32));
-                    f.instruction(&Instruction::LocalSet(2));
-                    f.instruction(&Instruction::Br(1)); // If(hi)=0, $outer=1 -> re-dispatch
                 }
+                f.instruction(&Instruction::If(BlockType::Empty));
+                {
+                    if h.resume.is_none() {
+                        // bare `raise` in the handler re-raises THIS exc
+                        f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
+                        f.instruction(&Instruction::GlobalSet(ctx.fg.active_exc));
+                        for s in &h.prefix {
+                            gen_emit_stmt(f, s, ctx, &gen);
+                        }
+                        if let Some(n) = &h.name {
+                            f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
+                            gen_store_slot(f, &gen, n.as_str());
+                        }
+                        f.instruction(&Instruction::I32Const(w.after as i32));
+                        f.instruction(&Instruction::LocalSet(2));
+                        f.instruction(&Instruction::Br(2)); // If(hi)=0, If(span)=1, $outer=2 -> re-dispatch
+                    } else {
+                        // #167: THIS handler's staged prefix seg (the old
+                        // code used the first handler's — every park-yield
+                        // clause of the wrapper dispatched the same prefix).
+                        let p = h
+                            .prefix_seg
+                            .expect("park-yield handler has a staged prefix seg");
+                        f.instruction(&Instruction::I32Const(p as i32));
+                        f.instruction(&Instruction::LocalSet(2));
+                        f.instruction(&Instruction::Br(2)); // -> $outer Loop re-dispatch
+                    }
+                }
+                f.instruction(&Instruction::End); // If(hi)
             }
-            f.instruction(&Instruction::End); // If(hi)
-            let _ = hi;
+            f.instruction(&Instruction::End); // If(span) — no match: next wrapper
         }
-        // unmatched: rethrow (state already marked dead above)
+        // unmatched by every live wrapper: rethrow (state already marked dead above)
         f.instruction(&Instruction::LocalGet(gen.scratch.s_pad));
         f.instruction(&Instruction::RefCastNullable(hc(T_EXCEPTION)));
         f.instruction(&Instruction::Throw(TAG_PYEXC));
@@ -5320,8 +5373,9 @@ fn emit_user_fn(
     // temps: pad to the shared ABSOLUTE window (40..51) so every frame —
     // _start and user fns — addresses temps identically (TEMP_LOCAL=40,
     // TEMP_LOCAL_A=42 etc. are module constants). Filler types mirror
-    // _start's: 40=i32, 41=i64, 42/43/45=oref, 44=mut obj_arr, 46=i64,
-    // 47=i32, 48=RO arr, 49=$function, 50=obj_arr2, 51=cell_arr.
+    // _start's: 40=i32, 41=oref (#160 return stash), 42/43/45=oref,
+    // 44=mut obj_arr, 46=i64, 47=i32, 48=RO arr, 49=$function, 50=obj_arr2,
+    // 51=cell_arr.
     {
         let used = if uf.is_generator {
             // params(0,1) + state + payload + slot mirrors + the 9-scratch
@@ -5336,7 +5390,7 @@ fn emit_user_fn(
             order.push((1, pyobj_ref()));
         }
         order.push((1, ValType::I32)); // 40
-        order.push((1, ValType::I64)); // 41
+        order.push((1, pyobj_ref())); // 41: #160 return stash (TEMP_LOCAL_RET)
         order.push((1, pyobj_ref())); // 42
         order.push((1, pyobj_ref())); // 43
         order.push((
@@ -5933,22 +5987,34 @@ fn emit_stmt(f: &mut Function, stmt: &Stmt, ctx: &mut EmitCtx) {
             emit_name_store(f, n.as_str(), ctx);
         }
         Stmt::Return(Some(e)) => {
-            // D11: a return inside try/finally runs the pending finalbodies
-            // first (innermost first; mirrors c633a0b bytecode mode). The
-            // fin stack is DISABLED while emitting them (a return inside a
-            // finally overrides the pending ones — CPython semantics).
-            // Issue #72 part 2: each copy arms its region's "finalbody
-            // entered" flag FIRST, so a finalbody that raises here is not
-            // run a second time by that region's catch.
+            // #160 (was: D11 ordering bug): CPython evaluates the return
+            // OPERAND first, then runs the pending finally bodies, then
+            // returns the stashed value (`try: return side() finally: ...`
+            // prints side's output BEFORE the finally's). The old shape
+            // drained ctx.fin_bodies first and evaluated `e` after, so the
+            // observable call/side-effect ORDER was inverted.
+            // The fin stack is still DISABLED while emitting the copies (a
+            // return inside a finally overrides the pending ones — CPython
+            // semantics), and Issue #72 part 2's flag arming is unchanged:
+            // each copy arms its region's "finalbody entered" flag FIRST, so
+            // a finalbody that raises here is not run a second time by that
+            // region's catch. The value parks in TEMP_LOCAL_RET (41) — the
+            // finalbodies clobber A/B and may use S/CMP.
             let saved_fin = std::mem::take(&mut ctx.fin_bodies);
-            for (_, flag, fin) in saved_fin.iter().rev() {
-                f.instruction(&Instruction::I32Const(1));
-                f.instruction(&Instruction::LocalSet(*flag));
-                for s in fin {
-                    emit_stmt(f, s, ctx);
+            if saved_fin.is_empty() {
+                emit_expr(f, e, ctx);
+            } else {
+                emit_expr(f, e, ctx);
+                f.instruction(&Instruction::LocalSet(TEMP_LOCAL_RET));
+                for (_, flag, fin) in saved_fin.iter().rev() {
+                    f.instruction(&Instruction::I32Const(1));
+                    f.instruction(&Instruction::LocalSet(*flag));
+                    for s in fin {
+                        emit_stmt(f, s, ctx);
+                    }
                 }
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_RET));
             }
-            emit_expr(f, e, ctx);
             if ctx.eh_wrap_top {
                 f.instruction(&Instruction::Call(fx::FN_FRAME_POP));
             }
@@ -6765,17 +6831,17 @@ fn emit_try(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitCtx) {
     //     then the payload rethrows.
     // A `return` inside the body/handlers emits the pending finalbodies
     // before the wasm return (ctx.fin_bodies — the c633a0b bytecode-mode
-    // inlining discipline, mirrored here). try/else/finally routes the
-    // else INSIDE the guarded region (an exception raised in the else also
-    // runs the finally — CPython semantics).
-    if ts.orelse.is_empty() {
-        emit_try_finally(f, ts, ctx);
-        return;
-    }
-    let mut with_else = ts.clone();
-    with_else.body.extend(ts.orelse.iter().cloned());
-    with_else.orelse = Vec::new();
-    emit_try_finally(f, &with_else, ctx);
+    // inlining discipline, mirrored here). #159 (was M2/CG-M2): try/else/
+    // finally keeps the `else` OUTSIDE the handler-guarded span — the else
+    // still sits INSIDE the finally region (an exception raised in the else
+    // runs the finally, CPython) but the except clauses must NOT see the
+    // else's raises. The old shape merged orelse into the body and handed
+    // the merged list to emit_try_finally, so `except E` caught an
+    // E raised in the else. emit_try_finally now lowers the else itself,
+    // modelled on the no-finally path's extra-wrap (Block + emit_try_
+    // handlers(extra_wrap=true) + orelse), which the matched-handler Br(2)
+    // uses to skip the else exactly as CPython does.
+    emit_try_finally(f, ts, ctx);
 }
 
 /// try[/except][/else] ... finally — D11.
@@ -6849,8 +6915,33 @@ fn emit_try_finally(f: &mut Function, ts: &ap_ir::item::TryStmt, ctx: &mut EmitC
             for s in &ts.body {
                 emit_stmt(f, s, ctx);
             }
-        } else {
+            // #159: no handlers — the else is unguarded, runs inline after
+            // the body (an else exception still unwinds THIS finally: the
+            // else sits inside the try_table region).
+            for s in &ts.orelse {
+                emit_stmt(f, s, ctx);
+            }
+        } else if ts.orelse.is_empty() {
+            // plain try/except/finally — the pre-#159 shape, unchanged.
             emit_try_handlers(f, ts, ctx, false);
+        } else {
+            // #159 (was M2/CG-M2): the `else` lives OUTSIDE the handler-
+            // guarded span. Wrap the handler chain in one extra Block (the
+            // proven no-finally shape at emit_try): the success Br(1) lands
+            // on $out's End and falls THROUGH into the orelse (still inside
+            // this finally's try_table region, so an else-raise runs the
+            // finally and propagates), while a MATCHED handler's Br(2)
+            // skips the orelse — CPython's else-runs-only-on-success.
+            // The old shape merged orelse into the guarded body, so the
+            // except clauses caught the else's raises.
+            f.instruction(&Instruction::Block(BlockType::Empty)); // $else-wrap
+            ctx.depth += 1;
+            emit_try_handlers(f, ts, ctx, true);
+            for s in &ts.orelse {
+                emit_stmt(f, s, ctx);
+            }
+            ctx.depth -= 1;
+            f.instruction(&Instruction::End);
         }
         ctx.fin_depth -= 1;
         ctx.fin_bodies.pop();
