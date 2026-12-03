@@ -4688,6 +4688,17 @@ fn binop(
             f.instruction(&Instruction::I32Const(OPS::POW));
             f.instruction(&Instruction::I32Eq);
             f.instruction(&Instruction::I32Or);
+            // #162 exact-rows fix: LSHIFT with a kind=1 operand routes to the
+            // exact bigint driver too. A NEGATIVE smi-range int (e.g. -1) is
+            // kind=1 by construction (int_from_i64 boxes negatives as big:
+            // its smi test is wrap->ZERO-extend->eq, which no negative i64
+            // survives), so `-1 << 40` reached the LOUD abort below instead
+            // of computing. big_obj_arith's LSHIFT arm is exact for any
+            // magnitude (mag(a) * 2**vb limb core, CPython sign rule).
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(OPS::LSHIFT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::I32Or);
             f.instruction(&Instruction::LocalGet(15));
             f.instruction(&Instruction::I32And);
             f.instruction(&Instruction::If(BlockType::Empty));
@@ -4697,8 +4708,9 @@ fn binop(
             f.instruction(&Instruction::Call(fx::FN_BIG_OBJ_ARITH));
             f.instruction(&Instruction::Return);
             f.instruction(&Instruction::End);
-            // FLOORDIV/DIV/bitwise/shifts with a big operand: LOUD abort —
-            // fail-closed, never silently wrong (the smi path would wrap).
+            // FLOORDIV/DIV/bitwise/remaining shifts with a big operand: LOUD
+            // abort — fail-closed, never silently wrong (the smi path would
+            // wrap). LSHIFT no longer lands here (routed above).
             f.instruction(&Instruction::LocalGet(15));
             f.instruction(&Instruction::If(BlockType::Empty));
             abort_bigint_unsupported(
@@ -6462,6 +6474,75 @@ fn big_obj_arith(
             int_smi(f);
             f.instruction(&Instruction::Call(fx::FN_BIG_POW));
             f.instruction(&Instruction::LocalSet(13));
+            // box + return (shared tail shape)
+            f.instruction(&Instruction::GlobalGet(g_int()));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::Call(fx::FN_BIG_BITS));
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::StructNew(T_INT));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            // ---- LSHIFT (#162 exact-rows fix): res = sign(a) * mag(a) * 2**vb
+            // for vb >= 0. The magnitude core is UMUL_W(mag(a), BIG_POW(2, vb))
+            // — exact for any limb count — and CPython's sign rule is a plain
+            // copy of a's sign (<< never changes it). vb < 0 (ValueError in
+            // CPython) and a >i64 count abort loud (the 03.05 EH slice gap,
+            // same convention as the MOD/POW arms).
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(OPS::LSHIFT));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            // count must be a smi (i64) and >= 0
+            lget_cast(f, 4, T_INT);
+            sget(f, T_INT, F_INT_KIND);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            abort_bigint_unsupported(
+                f,
+                strings,
+                "wasm bigint unsupported: << with a >i64 shift count",
+            );
+            f.instruction(&Instruction::End);
+            lget_cast(f, 4, T_INT);
+            int_smi(f);
+            // A negative int is ALWAYS kind=1 (int_from_i64's smi test is
+            // wrap -> ZERO-extend -> eq, which no negative i64 survives), so
+            // a smi count here is necessarily >= 0 — no negative-count check
+            // is needed (and there is no i64 scratch local on this grid; the
+            // count rides the stack straight into BIG_POW).
+            // A = bigint(a); keep its sign in local 14 BEFORE any NEG flips it
+            push_big_of_int_obj(f, 3, 6);
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::LocalGet(9));
+            sget(f, T_BIGINT, F_BIG_SIGN);
+            f.instruction(&Instruction::LocalSet(14));
+            // mag = |A| (NEG is a sign-inverted copy: sign 1 -> sign 0)
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::Call(fx::FN_BIG_NEG));
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::End);
+            // POWS = 2**vb (magnitude-only; count rides the stack)
+            f.instruction(&Instruction::GlobalGet(g_int()));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::I64Const(2));
+            f.instruction(&Instruction::Call(fx::FN_BIG_FROM_I64));
+            lget_cast(f, 4, T_INT);
+            int_smi(f);
+            f.instruction(&Instruction::Call(fx::FN_BIG_POW));
+            f.instruction(&Instruction::LocalSet(10));
+            // res = UMUL_W(mag, 2**vb) (sign 0); sign fix: a < 0 -> NEG
+            f.instruction(&Instruction::LocalGet(9));
+            f.instruction(&Instruction::LocalGet(10));
+            f.instruction(&Instruction::Call(fx::FN_BIG_UMUL_W));
+            f.instruction(&Instruction::LocalSet(13));
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::Call(fx::FN_BIG_NEG));
+            f.instruction(&Instruction::LocalSet(13));
+            f.instruction(&Instruction::End);
             // box + return (shared tail shape)
             f.instruction(&Instruction::GlobalGet(g_int()));
             f.instruction(&Instruction::I32Const(1));

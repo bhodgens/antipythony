@@ -2503,7 +2503,13 @@ fn emit_rt_init_ordered(f: &mut Function) {
         let g = G_TYPE_BASE + i as u32;
         f.instruction(&Instruction::GlobalSet(g));
         if mro_len > 0 {
-            // patch mro[0] = self; BaseException: mro[1] = object
+            // patch mro[0] = self. mro[1] (object) is patched in the DEFERRED
+            // loop below — at this point in the build order the "object"
+            // global (TYPE_ORDER slot 13, AFTER list/tuple/dict/...) is still
+            // null, so the old in-loop patch stamped a NULL into every
+            // builtin's mro[1]: the first attr lookup that reached the mro
+            // walk's second hop (out.append, gen.throw, ...) trapped on
+            // struct.get through the null $type.
             f.instruction(&Instruction::GlobalGet(g));
             f.instruction(&Instruction::StructGet {
                 struct_type_index: T_TYPE,
@@ -2512,19 +2518,29 @@ fn emit_rt_init_ordered(f: &mut Function) {
             f.instruction(&Instruction::I32Const(0));
             f.instruction(&Instruction::GlobalGet(g));
             f.instruction(&Instruction::ArraySet(T_TYPE_ARR));
-            if mro_len == 2 {
-                f.instruction(&Instruction::GlobalGet(g));
-                f.instruction(&Instruction::StructGet {
-                    struct_type_index: T_TYPE,
-                    field_index: F_TYPE_MRO,
-                });
-                f.instruction(&Instruction::I32Const(1));
-                f.instruction(&Instruction::GlobalGet(
-                    builtin_type_global("object").unwrap_or(0),
-                ));
-                f.instruction(&Instruction::ArraySet(T_TYPE_ARR));
-            }
         }
+    }
+
+    // ---- deferred mro[1] = object patch (all TYPE_ORDER globals now set) ----
+    // Unrolled (globals are STATIC indices — a runtime loop cannot GlobalGet
+    // a per-iteration slot). "object" itself is skipped: its mro is
+    // [self] only, so writing mro[1] would be out of bounds. This runs
+    // BEFORE the exception-tree build so exc types copying BaseException.mro
+    // see the already-patched [BE, object] shape.
+    let object_g = builtin_type_global("object").unwrap_or(0);
+    for (i, name) in TYPE_ORDER.iter().enumerate() {
+        if *name == "object" {
+            continue;
+        }
+        let g = G_TYPE_BASE + i as u32;
+        f.instruction(&Instruction::GlobalGet(g));
+        f.instruction(&Instruction::StructGet {
+            struct_type_index: T_TYPE,
+            field_index: F_TYPE_MRO,
+        });
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::GlobalGet(object_g));
+        f.instruction(&Instruction::ArraySet(T_TYPE_ARR));
     }
 
     f.instruction(&Instruction::GlobalGet(
@@ -7859,6 +7875,71 @@ fn emit_call(f: &mut Function, func: &Expr, args: &[Arg], ctx: &mut EmitCtx) {
     // The raise happens INSIDE the prelude fn: hit -> value, miss ->
     // throw (never returns to the null path), so the null RefCast below
     // is unreachable on the miss arm and the hit arm casts a real value.
+    // round2 (#163/#167 driver shape): `out.append(v)` — the ONE list
+    // method this slice needs. The list $type's dict is empty on this
+    // backend, so the general path below raises AttributeError. Intercept:
+    // receiver IS a $list -> append in place (CPython list.append semantics:
+    // grows len/cap/items, returns None); anything else -> the general
+    // method-call path unchanged (a user class's own append still binds +
+    // dispatches). Operand order: B = receiver, A = the single arg (A is
+    // read LAST, after bound-obj has taken B — no clobber).
+    if let Expr::Attribute(obj, mname, _) = func {
+        if mname.as_str() == "append" && args.len() == 1 {
+            // list.append on a NAME receiver: $list struct fields are
+            // IMMUTABLE (rec group), so "mutation" = build the new $list and
+            // rebind the name (the only shape this slice needs — the pins'
+            // drivers). A non-name receiver falls to the general path below
+            // (AttributeError; out of slice).
+            if let (Expr::Name(recv), [Arg::Pos(append_arg)]) = (obj.as_ref(), args) {
+                emit_expr(f, obj, ctx); // old $list (stack)
+                emit_expr(f, append_arg, ctx);
+                f.instruction(&Instruction::LocalSet(TEMP_LOCAL_A));
+                // n = old.len (CMP); old.items -> OBJARR
+                f.instruction(&Instruction::RefCastNullable(hc(T_LIST)));
+                sget(f, T_LIST, F_LIST_LEN);
+                f.instruction(&Instruction::LocalSet(TEMP_LOCAL_CMP));
+                emit_expr(f, obj, ctx);
+                f.instruction(&Instruction::RefCastNullable(hc(T_LIST)));
+                sget(f, T_LIST, F_LIST_ITEMS);
+                f.instruction(&Instruction::LocalSet(TEMP_LOCAL_OBJARR));
+                // new_items = array.new_default(n + 1)
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::ArrayNewDefault(T_OBJ_ARR));
+                f.instruction(&Instruction::LocalSet(TEMP_LOCAL_OBJARR2));
+                // new_items[0..n] = old_items[0..n]
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_OBJARR2));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_OBJARR));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+                f.instruction(&Instruction::ArrayCopy {
+                    array_type_index_dst: T_OBJ_ARR,
+                    array_type_index_src: T_OBJ_ARR,
+                });
+                // new_items[n] = arg
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_OBJARR2));
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_A));
+                f.instruction(&Instruction::ArraySet(T_OBJ_ARR));
+                // new $list { type, len = n + 1, cap = n + 1, items } on stack
+                f.instruction(&Instruction::GlobalGet(prelude::g_list()));
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_CMP));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::LocalGet(TEMP_LOCAL_OBJARR2));
+                f.instruction(&Instruction::StructNew(T_LIST));
+                // rebind the receiver name; the call ANSWERS None
+                emit_name_store(f, recv.as_str(), ctx);
+                f.instruction(&Instruction::GlobalGet(G_NONE));
+                return;
+            }
+        }
+    }
     if let Expr::Attribute(obj, mname, _) = func {
         emit_expr(f, obj, ctx);
         // receiver rides TEMP_LOCAL_A: the bound-object test below calls
