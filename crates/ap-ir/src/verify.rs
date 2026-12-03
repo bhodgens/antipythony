@@ -2973,15 +2973,32 @@ fn int_neg(i: &IntVal) -> IntVal {
     }
 }
 
+/// H1: force an in-range i128 onto the Big digit path. The checked-arithmetic
+/// overflow arms must NOT round-trip through `from_str_lit` — that re-parses
+/// an in-range operand back into `Small`, re-takes the fast path, and recurses
+/// forever (`i128::MAX + 1`). This builds the canonical Big form directly so
+/// the fallback is guaranteed to run the digit-string routines.
+fn i128_to_big(v: i128) -> IntVal {
+    if v == 0 {
+        return IntVal::zero();
+    }
+    IntVal::Big {
+        neg: v < 0,
+        digits: v.unsigned_abs().to_string(),
+    }
+}
+
 fn big_add(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     // L08: both-Small add via checked arithmetic — zero allocation, no
     // digit strings. Overflow (>i128) falls back to the digit path with
     // the SAME semantic result (C-12/C-13 exactness preserved).
     if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
         return x.checked_add(y).map(IntVal::Small).or_else(|| {
-            // i128 overflow: route through the digit-string path.
-            let (da, db) = (a.to_string_val(), b.to_string_val());
-            big_add(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+            // i128 overflow (H1): force BOTH operands onto the Big digit
+            // path via `i128_to_big`; round-tripping through
+            // `from_str_lit` re-parsed them back into `Small`, re-taking
+            // this fast path and recursing without bound.
+            big_add(&i128_to_big(x), &i128_to_big(y))
         });
     }
     if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
@@ -2992,23 +3009,23 @@ fn big_add(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     let r = match (a_neg, b_neg) {
         (false, false) => IntVal::Big {
             neg: false,
-            digits: add_mag(a_digits, b_digits),
+            digits: add_mag(&a_digits, &b_digits),
         },
         (true, true) => IntVal::Big {
             neg: true,
-            digits: add_mag(a_digits, b_digits),
+            digits: add_mag(&a_digits, &b_digits),
         },
         (false, true) | (true, false) => {
-            let ord = cmp_mag(a_digits, b_digits);
+            let ord = cmp_mag(&a_digits, &b_digits);
             match ord {
                 std::cmp::Ordering::Equal => IntVal::Small(0),
                 std::cmp::Ordering::Greater => IntVal::Big {
                     neg: a_neg,
-                    digits: sub_mag(a_digits, b_digits),
+                    digits: sub_mag(&a_digits, &b_digits),
                 },
                 std::cmp::Ordering::Less => IntVal::Big {
                     neg: b_neg,
-                    digits: sub_mag(b_digits, a_digits),
+                    digits: sub_mag(&b_digits, &a_digits),
                 },
             }
         }
@@ -3017,21 +3034,14 @@ fn big_add(a: &IntVal, b: &IntVal) -> Option<IntVal> {
 }
 
 /// Split an IntVal into (negative, magnitude digits) for the digit-string
-/// helpers. A Small input is rendered (allocation only on the big path —
-/// callers reach here only when at least one operand is Big or the fast
-/// path overflowed).
-fn int_parts(i: &IntVal) -> (bool, &str) {
+/// helpers. Both arms render the TRUE decimal magnitude (H2): Small is
+/// converted, Big is cloned. The previous Small arm returned the literal
+/// `"0"`, which silently dropped a nonzero Small operand from a mixed
+/// Small/Big fold (2^127 + 1 -> 2^127; 2 * 2^127 -> 0; 2^127 - 1 -> 2^127).
+fn int_parts(i: &IntVal) -> (bool, String) {
     match i {
-        IntVal::Small(v) => {
-            // Can't return a &str of a temp; the Small path never reaches
-            // here EXCEPT via the overflow fallback which re-parses from
-            // strings. Handle by matching strictly on Big below and
-            // unreachable-safe default for Small (rendered by caller).
-            match v {
-                _ => (false, "0"),
-            }
-        }
-        IntVal::Big { neg, digits } => (*neg, digits.as_str()),
+        IntVal::Small(v) => (*v < 0, v.unsigned_abs().to_string()),
+        IntVal::Big { neg, digits } => (*neg, digits.clone()),
     }
 }
 
@@ -3057,8 +3067,8 @@ fn normalize(i: IntVal) -> IntVal {
 fn big_sub(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
         return x.checked_sub(y).map(IntVal::Small).or_else(|| {
-            let (da, db) = (a.to_string_val(), b.to_string_val());
-            big_sub(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+            // H1: force both operands onto the Big path (see big_add).
+            big_sub(&i128_to_big(x), &i128_to_big(y))
         });
     }
     big_add(a, &int_neg(b))
@@ -3071,14 +3081,16 @@ fn big_mul(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     // L08: both-Small multiply via checked arithmetic.
     if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128()) {
         return x.checked_mul(y).map(IntVal::Small).or_else(|| {
-            let (da, db) = (a.to_string_val(), b.to_string_val());
-            big_mul(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db))
+            // H1: force both operands onto the Big path (see big_add).
+            big_mul(&i128_to_big(x), &i128_to_big(y))
         });
     }
     if !a.bit_capacity_ok() || !b.bit_capacity_ok() {
         return None;
     }
-    let (x, y) = (int_parts(a).1.as_bytes(), int_parts(b).1.as_bytes());
+    let (a_neg, a_digits) = int_parts(a);
+    let (b_neg, b_digits) = int_parts(b);
+    let (x, y) = (a_digits.as_bytes(), b_digits.as_bytes());
     let mut out = vec![0u8; x.len() + y.len()];
     for (i, &xi) in x.iter().enumerate().rev() {
         let mut carry = 0u8;
@@ -3107,7 +3119,7 @@ fn big_mul(a: &IntVal, b: &IntVal) -> Option<IntVal> {
         .collect();
     let digits = if s.is_empty() { "0".to_string() } else { s };
     Some(normalize(IntVal::Big {
-        neg: int_parts(a).0 != int_parts(b).0,
+        neg: a_neg != b_neg,
         digits,
     }))
 }
@@ -3128,8 +3140,8 @@ fn big_floordiv(a: &IntVal, b: &IntVal) -> Option<IntVal> {
                 }
             }
             _ => {
-                let (da, db) = (a.to_string_val(), b.to_string_val());
-                return big_floordiv(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db));
+                // H1: force both operands onto the Big path (see big_add).
+                return big_floordiv(&i128_to_big(x), &i128_to_big(y));
             }
         };
         return Some(IntVal::Small(q));
@@ -3144,7 +3156,7 @@ fn big_floordiv(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     //   negative quotient (-16 // 4 = -4).
     let (a_neg, a_digits) = int_parts(a);
     let (b_neg, b_digits) = int_parts(b);
-    let (q_mag, r_mag) = divmod_mag(a_digits, b_digits);
+    let (q_mag, r_mag) = divmod_mag(&a_digits, &b_digits);
     let exact = r_mag == "0";
     let same_sign = a_neg == b_neg || a.is_zero();
     let neg = !same_sign;
@@ -3171,8 +3183,8 @@ fn big_mod(a: &IntVal, b: &IntVal) -> Option<IntVal> {
         let r = match x.checked_rem(y) {
             Some(r) => r,
             None => {
-                let (da, db) = (a.to_string_val(), b.to_string_val());
-                return big_mod(&IntVal::from_str_lit(&da), &IntVal::from_str_lit(&db));
+                // H1: force both operands onto the Big path (see big_add).
+                return big_mod(&i128_to_big(x), &i128_to_big(y));
             }
         };
         if r == 0 {
@@ -3189,7 +3201,7 @@ fn big_mod(a: &IntVal, b: &IntVal) -> Option<IntVal> {
     }
     let (a_neg, a_digits) = int_parts(a);
     let (b_neg, b_digits) = int_parts(b);
-    let (_, r_mag) = divmod_mag(a_digits, b_digits);
+    let (_, r_mag) = divmod_mag(&a_digits, &b_digits);
     let digits = r_mag.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     // Python mod (S-01-4: result sign follows the divisor):
@@ -3205,7 +3217,7 @@ fn big_mod(a: &IntVal, b: &IntVal) -> Option<IntVal> {
             digits: digits.to_string(),
         }));
     }
-    let flipped = sub_mag(b_digits, digits);
+    let flipped = sub_mag(&b_digits, digits);
     let flipped = flipped.trim_start_matches('0');
     let flipped = if flipped.is_empty() { "0" } else { flipped };
     if flipped == "0" {

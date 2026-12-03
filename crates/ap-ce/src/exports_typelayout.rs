@@ -415,10 +415,16 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// the +0x130 word; a zero slot is `blr` through NULL (the pc=0 SIGSEGV
 /// inside type_caster_generic::cast under the torch enum registration).
 /// CPython semantics (probed live 3.14.7): EVERY slot in the family is
-/// non-null after FromSpec/Ready (inherited from object). The same pointer
-/// seeds alloc (+0x130, (type, nitems)) and new (+0x138, (type, args,
-/// kwds)) — the signature pun holds at the ABI level; init/free/dealloc get
-/// the safe-noop (tp_init's int-0-success pun: NULL == 0 == success).
+/// non-null after FromSpec/Ready (inherited from object).
+/// gh #103 (CE-04) correction: the alloc/new signature pun does NOT hold
+/// when a normal 3-arg tp_new call lands on the allocfunc — the args-tuple
+/// POINTER arrives in the nitems register and the allocator multiplies
+/// basicsize by it (huge-alloc attempt; the layout-error fallback then
+/// silently answers a too-small 64-byte block = data corruption, not a
+/// failure). tp_alloc (+0x130, (type, nitems)) keeps heaptype_tp_alloc;
+/// tp_new (+0x138, (type, args, kwds)) gets the dedicated 3-arg face
+/// `heaptype_tp_new_face` below. init/free/dealloc keep the safe-noop
+/// (tp_init's int-0-success pun: NULL == 0 == success).
 pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     use std::sync::atomic::AtomicU64;
     // t5-heapaudit: the INSTANCE face — allocations through a heaptype
@@ -428,11 +434,12 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     // make_static_property_type TYPE face — mints type blocks that to_value
     // answers with a class Value).
     let alloc_fn = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
+    let new_fn = heaptype_tp_new_face as *const () as u64;
     let noop_fn = heaptype_slot_noop as *const () as u64;
     for (off, v) in [
         (0x128usize, noop_fn), // tp_init
         (0x130, alloc_fn),     // tp_alloc — THE gh #82 slot
-        (0x138, alloc_fn),     // tp_new (the alloc pun)
+        (0x138, new_fn),       // tp_new — real (type, args, kwds) face (gh #103)
         (0x140, noop_fn),      // tp_free
         (48, noop_fn),         // tp_dealloc
     ] {
@@ -451,6 +458,30 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
         std::ptr::write_unaligned(raw.add(0x150) as *mut AtomicU64, AtomicU64::new(tup as u64));
         std::ptr::write_unaligned(raw.add(0x158) as *mut AtomicU64, AtomicU64::new(tup as u64));
     }
+}
+
+/// gh #103 (CE-04): the real tp_new (+0x138) face for seeded heaptype
+/// blocks. CPython's contract is `PyObject *(*)(PyTypeObject *type,
+/// PyObject *args, PyObject *kwds)`; the previous seed reused the
+/// allocfunc `heaptype_tp_alloc` (second parameter `Py_ssize_t nitems`),
+/// so a normal 3-arg call read the args-tuple POINTER as the item count:
+/// `basicsize * nitems` overflows into a huge alloc, whose layout-error
+/// fallback silently answers a 64-byte block (short write = corruption,
+/// not failure). exports_pyfunc's correct 3-arg `heaptype_tp_new` is
+/// module-private (and exports_pyfunc.rs is a separate fix lane), so this
+/// module carries its own thin wrapper: map (type, args, kwds) to the
+/// shared allocator with nitems=0 — CPython's PyType_GenericNew is exactly
+/// `tp_alloc(type, 0)` for fixed-size heap types, and the args/kwds are
+/// legitimately ignored at this face (init does the construction work;
+/// our tp_init is the safe-noop per the ce-handle static dialect).
+/// # Safety
+/// FFI slot — forwards to heaptype_tp_alloc's documented FFI contract.
+unsafe extern "C" fn heaptype_tp_new_face(
+    type_cell: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    crate::exports_pyfunc::heaptype_tp_alloc(type_cell, 0)
 }
 
 /// A leaked CPython-layout tuple block: ob_refcnt=immortal, ob_type=&tuple

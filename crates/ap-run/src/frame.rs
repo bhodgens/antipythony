@@ -1207,7 +1207,18 @@ impl Interpreter {
                 .recursion_limit
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if task_d as usize > limit.max(hard_cap) {
+            // issue #140 (RT-04) fix: min semantics, matching the sibling
+            // non-task path below (`d > limit || d > hard_cap`). The old
+            // `limit.max(hard_cap)` WAS the deliberate over-correction for
+            // spurious RecursionErrors under high task concurrency (the
+            // 10k-task T133 gate) — but that cause was removed by per-task
+            // accounting itself: `task_d` counts ONLY this task's in-flight
+            // frames, so applying the user limit per task IS CPython's
+            // per-thread recursion semantics. The max() inverted it:
+            // sys.setrecursionlimit(1000) (the default) was silently a
+            // no-op under mounted tasks, which recursed to the native hard
+            // cap (~5242 release) instead.
+            if task_d as usize > limit || task_d as usize > hard_cap {
                 crate::scheduler::task_depth_add(-1);
                 return Err(crate::Flow::Raise(ExceptionValue::msg(
                     "RecursionError",

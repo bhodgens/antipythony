@@ -298,15 +298,24 @@ impl PyObject {
             let mut active = std::collections::HashSet::new();
             let mut first = true;
             // Live <dict> back-pointer wins over a creation <payload>.
-            let items = self
-                .attrs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&crate::value::Value::Str(crate::PyString::new("<dict>")))
-                .and_then(|v| match v {
-                    crate::value::Value::Dict(d) => Some(d.items()),
-                    _ => None,
-                })
+            // OBJ-M5 (bughunt 2026-12-01): the first `self.attrs` guard used
+            // to live to the end of the full `let items = ... .unwrap_or_else(
+            // || self.attrs.lock() ...)` statement, so the payload FALLBACK
+            // re-locked the SAME non-reentrant Mutex while it was held —
+            // a self-deadlock (latent: the only <payload>-only creator is
+            // dead code today). Split into two statements so the first guard
+            // DROPS before the fallback lock is taken. Mirrors the fix in
+            // hash.rs.
+            let dict_pairs = {
+                let attrs = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                attrs
+                    .get(&crate::value::Value::Str(crate::PyString::new("<dict>")))
+                    .and_then(|v| match v {
+                        crate::value::Value::Dict(d) => Some(d.items()),
+                        _ => None,
+                    })
+            };
+            let items = dict_pairs
                 .map(|pairs| -> Vec<crate::value::Value> {
                     match self.name.as_str() {
                         "dict_keys" => pairs.into_iter().map(|(k, _)| k).collect(),

@@ -1,0 +1,133 @@
+# Fix-wave campaign: all filed bughunt issues (2026-12-01/02)
+
+Goal: work through every filed finding (#101-#134, #137-#171) with subagents
+until completion. Status: INTEGRATION VERIFICATION IN PROGRESS.
+
+## Fleet
+
+14 lanes of read-verify-then-fix subagents, one isolated git worktree each
+(/Users/caimlas/.git/worktrees/bughunt-20261201-fixwaves/w*), all source-only
+(no builds by design — single heavy lane). Lane file ownership was disjoint
+(verified: 49 files, zero clashes). One follow-up lane (w3-importer2) covers
+cross-lane callers.
+
+Lanes -> issues:
+- w1-ir/parse: #154 #155 #156
+- w1-bytecode: #164 #165 + CG L4-L7/L11 (#171 group)
+- w1-cgnative: #157 #158 #166 + L1/L2
+- w1-cgwasm: #159-#163 #167 #168 + L3/L9/L10
+- w1-gcobj: #145 #146 #149 #150 #151 #153 + L2/L4
+- w1-sched: #147 #148 #152 + L1/L5/L7/L8
+- w2-runtime: #140 #141 #169 (RT-09/RT-10)
+- w2-ce: #103 #107 (+ out-of-lane notes)
+- w2-importer: #126 #127 #128 (cross-lane patch)
+- w2-codec: #124 #125 #130 (~150 CPython 3.14.7 reference probes)
+- w2-gates: #111 #112 #113 #118 #119 #120 #121 #122
+- w2-ci-harness: #101 #114 #115 #116 #117
+- w3-interp-ce: #138 #139 #142 #143 #144 + #102 #104 #105 #106 #108 #109 (+#110 patch text)
+- w2-lxml-print: #123 #129
+
+## Integration tree
+
+/Users/caimlas/.git/worktrees/bughunt-20261201-integ at base 9e879def
+(= main HEAD at dispatch). 53 files dirty. Orchestrator additions beyond the
+lanes:
+- threading.rs: wired slot_storage_evict_dead into the sweep (#142 cross-lane).
+- importer.rs: fixed a MutexGuard-over-move compile error in the lane's #127 code.
+- main.rs: #[derive(Debug)] HostRequest (lane test's unwrap_err bound).
+- exports_dlopen.rs: #110 (CE-11) rollback wiring on the CE-08 error paths.
+- interp.rs: #128 applied by hand from the importer agent's cross-lane design
+  (its saved patch file was truncated).
+
+## Gate results so far (integration tree, debug unless noted)
+
+- cargo check --workspace --all-targets: GREEN after the two repairs.
+- cargo test --workspace (first pass, 12 lanes): 16 ok + doc-tests; 8 targets
+  failed — ALL attributed to SETUP (missing prebuilt binaries in a fresh tree),
+  zero code failures.
+- After prebuilding (ap-host, aot crts, release antipythony,
+  CARGO_TARGET_DIR set): hybrid_gate 7/7 OK, ic_invalidation OK,
+  gh41_errno_subclass 12/12 OK, t5_descfunc/heaptype/genalloc OK.
+- REMAINING RED: t5_entries_differential ("type object 'entriesmod.EO' has no
+  attribute '__members__'"). Being settled RIGHT NOW by a pristine
+  baseline-9e879def worktree run: if baseline fails too, it is a
+  pre-existing sibling-band gap (gh #84 lineage), not this wave's regression;
+  if baseline passes, bisect the ap-ce lane edits (#104/#105/#106 most likely).
+
+## Notes and residuals flagged by the lanes
+
+- #141 is a deliberate two-step fix: this wave removes the SILENCE
+  (collect_result API + debug-flag reporting); migrating ~30 eager callers
+  (builtins/methods/gcsupport) is the follow-up, now dispatched in w3-importer2.
+- #164 residual: an else whose FIRST instruction raises still matches the
+  empty-range arc; needs an exctable.rs change (out of lane).
+- cgwasm L3 residual: 4096-4300-digit ints raise where CPython prints
+  (scratch-map bound; documented).
+- sched #148: stolen half is now the TAIL (was front); order-agnostic for
+  unstarted tasks but noted for any FIFO-steal pin.
+- importer #127 agent advises re-running the six.py polarity gate at build time.
+- w2-ci-harness fixed nightly-fuzz.yml AP_FUZZ_EVAL_BIN path in passing (a
+  known gap from the gates audit's coverage-debt list).
+
+## Not yet done
+
+- t5_entries verdict pending. → CLOSED 2026-12-02: the interleave divergence
+  does not reproduce on the current tree (fixer re-derived the full pipeline;
+  antipythony matches CPython's PIPE-mode exit-flush ordering byte-exactly,
+  5 stable repeats; both TTY modes match too). Suite GREEN.
+- Full-workspace re-run with everything prebuilt (single lane, queued). → DONE
+  2026-12-02: 176 targets, 174 ok / 2 failed / 1104 passed / 0 errored, no
+  hangs, g10new fix intact (no SIGBUS). Log: ~/.git/worktrees/integ-full-gate.log
+- Release-mode differential spot checks for the codec fixes. → DONE 2026-12-02:
+  #124 MATCH, #130 MATCH (release+debug byte-identical); #125 exposed the
+  EUC-family errors= bypass (fixed same day, below).
+- Merge integ -> main by explicit pathspec + commits split by concern. → this
+  session, after the gate-fix commits (below).
+- Issue closure comments + the campaign index update. → pending merge.
+
+## Gate-failure fixes (2026-12-02, post full-gate)
+
+1. round2 wasm pins 12/15 -> 15/15 (w1 lane fixer): m5 root cause was NOT the
+   promote gate — negative ints box kind=1(big) by construction (zero-extend),
+   so -1<<40 hit the big-operand abort; routed to FN_BIG_OBJ_ARITH + an exact
+   LSHIFT arm (sign(a)*mag(a)*2**vb). m6/a1 root cause: emit_rt_init_ordered
+   stamped NULL into builtin mro[1] (the in-loop patch read `object` before it
+   existed) -> deferred patch pass after all TYPE_ORDER globals; plus
+   out.append had NO implementation on wasm -> emit-level list.append
+   interception (array.copy + name rebind). ap-codegen-wasm 53 suites green.
+2. EUC-family errors= bypass (w2-codec fixer; parent ported the diff onto this
+   tree — the fixer had edited MAIN by mistake, main reverted): DecHandler had
+   no BackslashReplace variant (fell to Other = strict on EVERY mbc decode
+   path) + replace/ignore resumed 1 byte into error spans instead of the whole
+   span. Now: CPython multibytecodec_decerror semantics (span-correct resume,
+   one U+FFFD per span, iso2022 ESC-throughout, HZ restructure). 240-row
+   differential sweep 0 divergences (was 65); suite 29/29; reproducers
+   byte-exact vs CPython (parent re-verified first-hand).
+3. gh41 resolver: local ap_run_eval() fell back to ../../target/debug;
+   now the CARGO_BIN_EXE/CARGO_TARGET_DIR/target-0304c ladder via
+   ap-run/tests/common/mod.rs::ap_run_eval_bin. 12/12 with CARGO_TARGET_DIR
+   unset (the failing case) and set.
+4. t5 stdout interleave: no fix needed (see closed item above).
+
+PARENT VERIFICATIONS (first-hand): gbk/euc_jp backslashreplace reproducers
+byte-match CPython on a fresh release build; round2 15/15; gh41 12/12 unset;
+t5_entries green.
+
+## SQUASH AUDIT (2026-12-02 late): the merge under-carried round-2 content
+
+The sibling session's squash-merge (2c147437, "merge fixwave-20261202")
+was cut from an integration-tree snapshot that PREDATED the round-2 wasm
+fixes (fb4ea2f0: deferred mro[1] patch, list.append interception, LSHIFT
+big-operand routing) and the round2 pin suite's landing. Main fresh-build
+round2 gate measured 12/15 (then 14/15 after partial restore) until the
+content landed as f86bc64d.
+
+Root complication: the sibling session ALSO holds a staged 63-file
+REVERT (active during this window) which had removed files (round2 test,
+prelude_gen dead-mark) from the MAIN CHECKOUT'S WORKING TREE — so fresh
+builds of that checkout tested the reverted tree, not HEAD. All
+binaries used for gate evidence must now come from clean worktrees
+(running convention: leaf worktrees, never the main checkout).
+
+State at close of this arc: main + f86bc64d, round2 15/15 on a fresh
+build of the restored tree, ap-codegen-wasm suite re-run in flight.
