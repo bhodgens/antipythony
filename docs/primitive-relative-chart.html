@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>antipythony vs CPython 3.14.7 - primitive throughput</title>
+<style>
+body{background:#141414;color:#ddd;font-family:Menlo,Monaco,monospace;font-size:13px;margin:24px}
+h1{font-size:18px;font-weight:normal;color:#eee}
+.meta{color:#888;font-size:12px;margin-bottom:18px}
+.legend{margin:14px 0 22px 0;font-size:12px}
+.sw{display:inline-block;width:12px;height:12px;margin:0 6px -2px 18px}
+.row{display:flex;align-items:center;height:26px}
+.lbl{width:340px;flex:none;text-align:right;padding-right:12px;color:#bbb;white-space:nowrap}
+.bar{height:16px;flex:none}
+.val{margin-left:10px;white-space:nowrap}
+.pass .val{color:#7ec699}.fail .val{color:#e77}
+.axis{margin-left:352px;color:#666;font-size:11px;border-left:1px solid #444;padding-left:4px;width:860px;position:relative;height:18px}
+.tick{position:absolute;top:2px}
+.gate{position:absolute;top:-2px;height:22px;border-left:2px dashed #f0c674;left:}
+</style></head><body>
+<h1>antipythony vs CPython 3.14.7 - relative throughput by primitive</h1>
+<div class="meta">generated 2026-12-03T14:27:27+00:00 &middot; Mac M2 Ultra &middot; release build, tree tier &middot; source: tests/bench/primitive/bench_report.json (64 rows, single source of truth)</div>
+<div class="legend">
+<b style="color:#7ec699">PASS</b> = at/above target &nbsp;&nbsp; <b style="color:#e77">FAIL</b> = below target
+<span class="sw" style="background:#c0392b"></span>P01 base64 / P09 dict
+<span class="sw" style="background:#e67e22"></span>P05 hash / P10 json
+<span class="sw" style="background:#2980b9"></span>P06 str
+<span class="sw" style="background:#8e44ad"></span>P08 sort
+<span class="sw" style="background:#27ae60"></span>P03/P04/P07 (hex, zlib, int)
+</div>
+<div style="margin-bottom:10px;color:#999">Bars = antipythony throughput relative to CPython 3.14.7 (1.0x = parity). Dashed line = parity gate. P01 rows carry the CPython PR #162443 NEON target (a different gate - noted per row).</div>
+<div class='row fail'><div class='lbl'>P09 dict.get_32k [48KiB]</div><div class='bar' style='width:66px;background:#c0392b'></div><div class='val'>0.08x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.get [48KiB]</div><div class='bar' style='width:69px;background:#c0392b'></div><div class='val'>0.08x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.iter [48KiB]</div><div class='bar' style='width:89px;background:#c0392b'></div><div class='val'>0.10x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.iter_32k [48KiB]</div><div class='bar' style='width:89px;background:#c0392b'></div><div class='val'>0.10x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.getitem_32k [48KiB]</div><div class='bar' style='width:95px;background:#c0392b'></div><div class='val'>0.10x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.getitem [48KiB]</div><div class='bar' style='width:97px;background:#c0392b'></div><div class='val'>0.10x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.build_32k [48KiB]</div><div class='bar' style='width:199px;background:#c0392b'></div><div class='val'>0.22x</div></div>
+<div class='row fail'><div class='lbl'>P09 dict.build [48KiB]</div><div class='bar' style='width:201px;background:#c0392b'></div><div class='val'>0.22x</div></div>
+<div class='row fail'><div class='lbl'>P10 json.loads [48KiB]</div><div class='bar' style='width:293px;background:#e67e22'></div><div class='val'>0.45x</div></div>
+<div class='row fail'><div class='lbl'>P05 hashlib.sha256 [48KiB]</div><div class='bar' style='width:310px;background:#e67e22'></div><div class='val'>0.50x</div></div>
+<div class='row fail'><div class='lbl'>P10 json.loads [1MiB]</div><div class='bar' style='width:312px;background:#e67e22'></div><div class='val'>0.51x</div></div>
+<div class='row fail'><div class='lbl'>P06 str.split [48KiB]</div><div class='bar' style='width:361px;background:#2980b9'></div><div class='val'>0.74x</div></div>
+<div class='row fail'><div class='lbl'>P05 hashlib.sha256 [1MiB]</div><div class='bar' style='width:363px;background:#e67e22'></div><div class='val'>0.75x</div></div>
+<div class='row fail'><div class='lbl'>P05 hashlib.md5 [48KiB]</div><div class='bar' style='width:369px;background:#e67e22'></div><div class='val'>0.78x</div></div>
+<div class='row fail'><div class='lbl'>P06 str.join [48KiB]</div><div class='bar' style='width:377px;background:#2980b9'></div><div class='val'>0.83x</div></div>
+<div class='row fail'><div class='lbl'>P05 hashlib.md5 [1MiB]</div><div class='bar' style='width:388px;background:#e67e22'></div><div class='val'>0.90x</div></div>
+<div class='row fail'><div class='lbl'>P06 str.split [1MiB]</div><div class='bar' style='width:389px;background:#2980b9'></div><div class='val'>0.91x</div></div>
+<div class='row fail'><div class='lbl'>P08 sorted(list[int])_1M [1MiB]</div><div class='bar' style='width:395px;background:#8e44ad'></div><div class='val'>0.95x</div></div>
+<div class='row fail'><div class='lbl'>P08 sorted(list[int]) [48KiB]</div><div class='bar' style='width:401px;background:#8e44ad'></div><div class='val'>0.99x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.decompress(level=6) [48KiB]</div><div class='bar' style='width:410px;background:#27ae60'></div><div class='val'>1.06x</div></div>
+<div class='row pass'><div class='lbl'>P08 list.sort [48KiB]</div><div class='bar' style='width:415px;background:#8e44ad'></div><div class='val'>1.10x</div></div>
+<div class='row pass'><div class='lbl'>P08 list.sort_1M [1MiB]</div><div class='bar' style='width:415px;background:#8e44ad'></div><div class='val'>1.10x</div></div>
+<div class='row pass'><div class='lbl'>P03 binascii.hexlify [48KiB]</div><div class='bar' style='width:417px;background:#27ae60'></div><div class='val'>1.11x</div></div>
+<div class='row pass'><div class='lbl'>P08 sorted(list[int]) [1MiB]</div><div class='bar' style='width:418px;background:#8e44ad'></div><div class='val'>1.12x</div></div>
+<div class='row pass'><div class='lbl'>P10 json.dumps [48KiB]</div><div class='bar' style='width:420px;background:#e67e22'></div><div class='val'>1.15x</div></div>
+<div class='row pass'><div class='lbl'>P08 list.sort [1MiB]</div><div class='bar' style='width:424px;background:#8e44ad'></div><div class='val'>1.17x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.join [1MiB]</div><div class='bar' style='width:426px;background:#2980b9'></div><div class='val'>1.19x</div></div>
+<div class='row pass'><div class='lbl'>P03 binascii.hexlify [1MiB]</div><div class='bar' style='width:430px;background:#27ae60'></div><div class='val'>1.23x</div></div>
+<div class='row pass'><div class='lbl'>P10 json.dumps [1MiB]</div><div class='bar' style='width:434px;background:#e67e22'></div><div class='val'>1.27x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.decompress(level=1) [1MiB]</div><div class='bar' style='width:439px;background:#27ae60'></div><div class='val'>1.31x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.decompress(level=6) [1MiB]</div><div class='bar' style='width:445px;background:#27ae60'></div><div class='val'>1.38x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.decompress(level=1) [48KiB]</div><div class='bar' style='width:450px;background:#27ae60'></div><div class='val'>1.43x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.replace [48KiB]</div><div class='bar' style='width:455px;background:#2980b9'></div><div class='val'>1.48x</div></div>
+<div class='row pass'><div class='lbl'>P07 int.from_bytes [48KiB]</div><div class='bar' style='width:468px;background:#27ae60'></div><div class='val'>1.63x</div></div>
+<div class='row pass'><div class='lbl'>P07 hex(big_int) [48KiB]</div><div class='bar' style='width:486px;background:#27ae60'></div><div class='val'>1.87x</div></div>
+<div class='row pass'><div class='lbl'>P07 hex(big_int) [1MiB]</div><div class='bar' style='width:493px;background:#27ae60'></div><div class='val'>1.96x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.compress(level=1) [48KiB]</div><div class='bar' style='width:510px;background:#27ae60'></div><div class='val'>2.23x</div></div>
+<div class='row pass'><div class='lbl'>P07 int(decimal_str) [48KiB]</div><div class='bar' style='width:529px;background:#27ae60'></div><div class='val'>2.56x</div></div>
+<div class='row pass'><div class='lbl'>P07 int.from_bytes [1MiB]</div><div class='bar' style='width:531px;background:#27ae60'></div><div class='val'>2.60x</div></div>
+<div class='row pass'><div class='lbl'>P03 binascii.unhexlify [48KiB]</div><div class='bar' style='width:535px;background:#27ae60'></div><div class='val'>2.69x</div></div>
+<div class='row pass'><div class='lbl'>P07 int.to_bytes [48KiB]</div><div class='bar' style='width:542px;background:#27ae60'></div><div class='val'>2.82x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.compress(level=6) [48KiB]</div><div class='bar' style='width:545px;background:#27ae60'></div><div class='val'>2.90x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.replace [1MiB]</div><div class='bar' style='width:562px;background:#2980b9'></div><div class='val'>3.28x</div></div>
+<div class='row pass'><div class='lbl'>P03 binascii.unhexlify [1MiB]</div><div class='bar' style='width:576px;background:#27ae60'></div><div class='val'>3.65x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.find [48KiB]</div><div class='bar' style='width:584px;background:#2980b9'></div><div class='val'>3.85x</div></div>
+<div class='row pass'><div class='lbl'>P07 int.to_bytes [1MiB]</div><div class='bar' style='width:589px;background:#27ae60'></div><div class='val'>4.00x</div></div>
+<div class='row pass'><div class='lbl'>P07 int(decimal_str) [1MiB]</div><div class='bar' style='width:605px;background:#27ae60'></div><div class='val'>4.53x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.compress(level=1) [1MiB]</div><div class='bar' style='width:607px;background:#27ae60'></div><div class='val'>4.59x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.upper [48KiB]</div><div class='bar' style='width:614px;background:#2980b9'></div><div class='val'>4.82x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.find [1MiB]</div><div class='bar' style='width:639px;background:#2980b9'></div><div class='val'>5.80x</div></div>
+<div class='row pass'><div class='lbl'>P04 zlib.compress(level=6) [1MiB]</div><div class='bar' style='width:668px;background:#27ae60'></div><div class='val'>7.25x</div></div>
+<div class='row pass'><div class='lbl'>P06 str.upper [1MiB]</div><div class='bar' style='width:697px;background:#2980b9'></div><div class='val'>8.95x</div></div>
+<div class='row fail'><div class='lbl'>P01 binascii.b2a_base64 [48KiB]</div><div class='bar' style='width:728px;background:#c0392b'></div><div class='val'>11.25x &nbsp;<span style='color:#888'>(NEON target: 0.36x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 base64.b64encode [48KiB]</div><div class='bar' style='width:731px;background:#c0392b'></div><div class='val'>11.50x &nbsp;<span style='color:#888'>(NEON target: 0.35x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 binascii.a2b_base64 [48KiB]</div><div class='bar' style='width:745px;background:#c0392b'></div><div class='val'>12.78x &nbsp;<span style='color:#888'>(NEON target: 0.42x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 binascii.b2a_base64 [1MiB]</div><div class='bar' style='width:748px;background:#c0392b'></div><div class='val'>13.13x &nbsp;<span style='color:#888'>(NEON target: 0.40x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 base64.b64decode [48KiB]</div><div class='bar' style='width:783px;background:#c0392b'></div><div class='val'>17.02x &nbsp;<span style='color:#888'>(NEON target: 0.54x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 binascii.a2b_base64 [1MiB]</div><div class='bar' style='width:807px;background:#c0392b'></div><div class='val'>20.27x &nbsp;<span style='color:#888'>(NEON target: 0.62x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 base64.b64encode [1MiB]</div><div class='bar' style='width:809px;background:#c0392b'></div><div class='val'>20.65x &nbsp;<span style='color:#888'>(NEON target: 0.62x)</span></div></div>
+<div class='row fail'><div class='lbl'>P01 base64.b64decode [1MiB]</div><div class='bar' style='width:827px;background:#c0392b'></div><div class='val'>23.49x &nbsp;<span style='color:#888'>(NEON target: 0.74x)</span></div></div>
+<div class='axis'>0.05x<span class='tick' style='position:absolute;left:93px'>0.1x</span><span class='tick' style='position:absolute;left:216px'>0.25x</span><span class='tick' style='position:absolute;left:388px;color:#f0c674'>1.0x parity</span><span class='tick' style='position:absolute;left:495px'>2x</span><span class='tick' style='position:absolute;left:619px'>5x</span><span class='tick' style='position:absolute;left:702px'>10x</span><span class='tick' style='position:absolute;left:823px'>25x</span></div>
+<div style='margin-left:352px;height:0;border-left:2px dashed #f0c674;height:1566px;margin-top:-20px'></div>
+</body></html>
