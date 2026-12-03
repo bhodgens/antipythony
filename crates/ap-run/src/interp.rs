@@ -867,7 +867,14 @@ fn exec_module(
                 // module globals bound by earlier imports/statements), so
                 // they defer as Stmt::LocalDef; plain defs keep the eager
                 // by_path binding below.
-                if !f.decorators.is_empty() {
+                // Issue #137 re-land (orig. #35 / 7b56a1f3, silently deleted
+                // by parked-WIP 755863d0): defs with default expressions ALSO
+                // defer — defaults evaluate at the def statement (S-02-7),
+                // which for a module def is its source position during body
+                // exec (`def g(k=v)` after `v = 42` must snapshot 42; eager
+                // registration ran before the body bound v). The LocalDef arm
+                // evaluates + stores them on the function object.
+                if !f.decorators.is_empty() || f.params.iter().any(|p| p.default.is_some()) {
                     stmts.push(Stmt::LocalDef(Box::new(f.clone())));
                     continue;
                 }
@@ -939,6 +946,48 @@ fn exec_module(
                             Value::Str(PyString::new("__doc__")),
                             Value::Str(PyString::new(doc)),
                         );
+                    }
+                }
+                // Issue #137 re-land (orig. #35 / 7b56a1f3): def-time default
+                // evaluation lives at the def statement — module-level defs
+                // included (S-02-7). The module frame is the defining frame
+                // here. (With the defer-condition change above, default-carrying
+                // module defs take the LocalDef arm; this stays as the original
+                // shipped it, and covers any eager-registered def.)
+                if let Value::Obj(fo) = &func {
+                    let mut defaults: Vec<Value> = Vec::new();
+                    let mut kwdefaults: Vec<(String, Value)> = Vec::new();
+                    for p in &f.params {
+                        if let Some(d) = &p.default {
+                            // exec_module returns ExceptionValue, not Flow —
+                            // convert a default-expression raise explicitly.
+                            let v = match eval_expr(interp, &frame, d, &reg) {
+                                Ok(v) => v,
+                                Err(Flow::Raise(exc)) => return Err(exc),
+                                Err(_) => {
+                                    return Err(ExceptionValue::msg(
+                                        "SystemError",
+                                        "non-raise flow during default evaluation",
+                                    ))
+                                }
+                            };
+                            match p.kind {
+                                ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
+                                _ => defaults.push(v),
+                            }
+                        }
+                    }
+                    *fo.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
+                    if !kwdefaults.is_empty() {
+                        let kd = PyDict::new();
+                        for (k, v) in kwdefaults {
+                            let _ = kd.set(Value::Str(PyString::new(k)), v);
+                        }
+                        let _ = fo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
                     }
                 }
                 // Module bindings live in the GLOBALS dict (BUG-A fix): the
@@ -2227,6 +2276,38 @@ fn exec_stmt(
                         Value::Str(PyString::new("__doc__")),
                         Value::Str(PyString::new(doc)),
                     );
+                }
+            }
+            // Issue #137 re-land (orig. #35 / 7b56a1f3): CPython evaluates
+            // default expressions ONCE, at the def statement (S-02-7), and
+            // stores the value tuple ON THE FUNCTION OBJECT (__defaults__);
+            // every default-bound call binds from that stored object (a
+            // mutable default is one shared object across calls). Evaluated
+            // in the DEFINING frame, in parameter order — positional/kw-only
+            // defaults alike.
+            if let Value::Obj(fo) = &func {
+                let mut defaults: Vec<Value> = Vec::new();
+                let mut kwdefaults: Vec<(String, Value)> = Vec::new();
+                for p in &f.params {
+                    if let Some(d) = &p.default {
+                        let v = eval_expr(interp, frame, d, reg)?;
+                        match p.kind {
+                            ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
+                            _ => defaults.push(v),
+                        }
+                    }
+                }
+                *fo.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
+                if !kwdefaults.is_empty() {
+                    let kd = PyDict::new();
+                    for (k, v) in kwdefaults {
+                        let _ = kd.set(Value::Str(PyString::new(k)), v);
+                    }
+                    let _ = fo
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
                 }
             }
             // Defaults + closures evaluate in the DEFINING frame (S-02-7).
@@ -3562,16 +3643,17 @@ fn unpack_into(
             // 02.04a (interp bug #13b): generic iterables (classes with
             // metaclass __iter__, __getitem__-iterables) unpack via the
             // iterator protocol.
-            let ok = iterable_of(other).ok().map(|it| crate::iter::collect(&it));
-            match ok {
-                Some(items) => items,
-                None => {
-                    return Err(raise(
+            // #141 follow-up: propagate a raising producer instead of
+            // silently truncating the unpack sequence.
+            let items = iterable_of(other)
+                .map(|it| crate::iter::collect_result(&it))
+                .map_err(|_| {
+                    raise(
                         "TypeError",
                         format!("cannot unpack non-iterable {} object", other.type_name()),
-                    ));
-                }
-            }
+                    )
+                })??;
+            items
         }
     };
     let star_pos = parts.iter().position(|p| matches!(p, Target::Starred(_)));
@@ -4477,6 +4559,35 @@ pub(crate) fn eval_expr(
                 }
             };
             let obj = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, "<lambda>", id);
+            // Issue #137 re-land (orig. #35 / 7b56a1f3): lambda defaults
+            // evaluate ONCE at creation (S-02-7 covers lambdas — CPython
+            // lowers them identically), stored on the function object;
+            // bind_params reads the stored tuple.
+            if !sig.params.is_empty() {
+                let mut defaults: Vec<Value> = Vec::new();
+                let mut kwdefaults: Vec<(String, Value)> = Vec::new();
+                for p in &sig.params {
+                    if let Some(d) = &p.default {
+                        let v = eval_expr(interp, frame, d, reg)?;
+                        match p.kind {
+                            ParamKind::KwOnly => kwdefaults.push((p.name.clone(), v)),
+                            _ => defaults.push(v),
+                        }
+                    }
+                }
+                *obj.defaults.lock().unwrap_or_else(|p| p.into_inner()) = defaults;
+                if !kwdefaults.is_empty() {
+                    let kd = PyDict::new();
+                    for (k, v) in kwdefaults {
+                        let _ = kd.set(Value::Str(PyString::new(k)), v);
+                    }
+                    let _ = obj
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__kwdefaults__")), Value::Dict(kd));
+                }
+            }
             // Closure capture: remember the defining frame for cell wiring
             // (keyed by fn id; the object's closure_slot points there).
             interp
@@ -7305,7 +7416,8 @@ fn call_value_inner_impl(
                             Value::List(l) => l.items().to_vec(),
                             Value::Tuple(t) => t.0.clone(),
                             other => match crate::interp::iterable_of_public(other) {
-                                Ok(it) => crate::iter::collect(&it),
+                                // #141 follow-up: producer errors propagate.
+                                Ok(it) => crate::iter::collect_result(&it)?,
                                 Err(f) => return Err(f),
                             },
                         };
@@ -7841,7 +7953,9 @@ fn call_value_inner_impl(
                             "list" => {
                                 if let Some(it) = it {
                                     let pyit = crate::builtins::iterable_of(&it)?;
-                                    let items = crate::iter::collect(&pyit);
+                                    // #141 follow-up: list-derived init
+                                    // propagates a raising producer.
+                                    let items = crate::iter::collect_result(&pyit)?;
                                     if ap_obj::debug_flags::debug_flag(
                                         ap_obj::debug_flags::ApxFlag::TbDbg,
                                     ) {
@@ -10948,6 +11062,24 @@ fn bind_params(
         .filter(|p| matches!(p.kind, ParamKind::PosOnly | ParamKind::PosOrKw))
         .collect();
     let mut pos_consumed = 0usize;
+    // Issue #137 re-land (orig. #35 / 7b56a1f3): per-param ordinal into the
+    // function object's DEF-TIME defaults tuple — position defaults only,
+    // SOURCE ORDER (count of defaulted params preceding this one), so the
+    // index is stable whether the call binds this param positionally or via
+    // its default (the old runtime counter drifted once a preceding default
+    // was overridden). KwOnly defaults live in __kwdefaults__ instead.
+    let mut default_ordinals: HashMap<String, usize> = HashMap::new();
+    {
+        let mut next = 0usize;
+        for p in &def.params {
+            if matches!(p.kind, ParamKind::PosOnly | ParamKind::PosOrKw) {
+                if p.default.is_some() {
+                    default_ordinals.insert(p.name.clone(), next);
+                    next += 1;
+                }
+            }
+        }
+    }
     // s025: CPython checks TOO-MANY-POSITIONAL before binding (a kw_only
     // field after the KW_ONLY marker must NOT count as a positional slot,
     // and the arity error must fire before any missing-kw-only error — the
@@ -11012,7 +11144,26 @@ fn bind_params(
         } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
-            let v = eval_default(interp, o, d)?;
+            // Issue #137 re-land (orig. #35 / 7b56a1f3): bind from the
+            // DEFAULTS STORED ON THE FUNCTION OBJECT at def time (CPython
+            // __defaults__ semantics — the mutable default is ONE shared
+            // object across calls). Re-derive only when the stored tuple is
+            // missing (marker entries built outside a def statement's
+            // execution). Sequenced read: the guard DROPS before the
+            // eval_default fallback (the original held it across eval_default
+            // — a re-entrant call on the same object would self-deadlock;
+            // same wedge class as the 02.08f WEDGE FIX).
+            let stored_default = {
+                let stored = o.defaults.lock().unwrap_or_else(|p| p.into_inner());
+                default_ordinals
+                    .get(&p.name)
+                    .and_then(|ix| stored.get(*ix))
+                    .cloned()
+            };
+            let v = match stored_default {
+                Some(v) => v,
+                None => eval_default(interp, o, d)?,
+            };
             set(&mut locals, &p.name, v);
         } else {
             return Err(raise(
@@ -11032,7 +11183,22 @@ fn bind_params(
         if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == &p.name) {
             set(&mut locals, &p.name, v.clone());
         } else if let Some(d) = &p.default {
-            let v = eval_default(interp, o, d)?;
+            // Issue #137 re-land: KwOnly — stored __kwdefaults__ dict
+            // (def-time evaluated). Sequenced read: DROP the attrs guard
+            // before the eval_default fallback (the original 7b56a1f3 held
+            // the guard across eval_default in the match arm — the same
+            // self-deadlock wedge class as the 02.08f WEDGE FIX above).
+            let stored_kw = {
+                let fa = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                match fa.get(&Value::Str(PyString::new("__kwdefaults__"))) {
+                    Some(Value::Dict(kd)) => kd.get(&Value::Str(PyString::new(p.name.clone()))),
+                    _ => None,
+                }
+            };
+            let v = match stored_kw {
+                Some(v) => v,
+                None => eval_default(interp, o, d)?,
+            };
             set(&mut locals, &p.name, v);
         } else if matches!(p.kind, ParamKind::KwOnly) {
             return Err(raise(
@@ -16779,8 +16945,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             }
             // T1 (inspect.signature chain): __defaults__/__kwdefaults__ on
             // marker fns — empty tuple / None (no bound defaults).
+            // Issue #137 re-land (orig. #35 / 7b56a1f3): USER functions
+            // serve the DEF-TIME stored tuple (CPython __defaults__
+            // semantics); marker fns keep the empty tuple (their defaults
+            // vec is never populated).
             if name == "__defaults__" {
-                return Ok(Some(Value::Tuple(Gc::new(Tuple(Vec::new())))));
+                let stored = o.defaults.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                return Ok(Some(Value::Tuple(Gc::new(Tuple(stored)))));
             }
             // 02.08f (s020): inspect.signature(abs) -> "(x, /)" — CPython
             // builtins carry __text_signature__; serve the well-known ones.
