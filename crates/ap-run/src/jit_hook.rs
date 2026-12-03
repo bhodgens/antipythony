@@ -389,6 +389,61 @@ pub fn init_tier(explicit: Option<&str>) {
             Err(_) => Err("SystemError: non-raise Flow in JIT subscript".to_string()),
         }
     });
+    // P09 tier-1 Stage A: the dict-specialized subscript read — the JIT's
+    // h_subscript dispatches here off a MONO (Dict, IntI64|Str) feedback
+    // cell. The closure mirrors methods::subscript_get's dict arm exactly:
+    // py_hash once (the unhashable TypeError carries the same CPython
+    // phrasing via the same helpers), NaN-key identity scan (V053), then
+    // get_hashed; a miss raises KeyError(key) — the same ExceptionValue the
+    // tree-walker builds, so py_str's repr rendering (and therefore the
+    // parked text) is byte-identical. The (class, msg) flattening below is
+    // the same rendering the generic seam produces from the Flow::Raise.
+    ap_codegen_native::runtime::set_host_subscript_dict(Some(|o, k| {
+        // Tag gate: only Value::Dict routes here (the dispatch key is the
+        // recorded (Dict, _) tag pair); defensive re-check keeps a stale
+        // mono cell from taking this path after a type flip.
+        let Value::Dict(d) = o else {
+            return Err(format!(
+                "TypeError: 'subscript_dict' dispatch got non-dict {}",
+                o.type_name()
+            ));
+        };
+        // Unhashable keys: the same TypeError the dict arm of
+        // subscript_get raises (V043 phrasing; shared helpers).
+        let h = match ap_obj::ops::hash(k) {
+            Ok(h) => h as u64,
+            Err(_) => {
+                let inner = crate::methods::first_unhashable_type(k)
+                    .unwrap_or_else(|| crate::methods::key_type_name(k));
+                return Err(format!(
+                    "TypeError: cannot use '{}' as a dict key (unhashable type: '{}')",
+                    crate::methods::key_type_name(k),
+                    inner
+                ));
+            }
+        };
+        // V053: identity-before-equality for NaN keys (floats are inline
+        // copies in the Value repr — any stored NaN key answers a NaN
+        // lookup). Same documented approximation as subscript_get.
+        if matches!(k, Value::Float(f) if f.is_nan()) {
+            for (kk, v) in d.items() {
+                if matches!(kk, Value::Float(f) if f.is_nan()) {
+                    return Ok(v);
+                }
+            }
+        }
+        match d.get_hashed(k, h) {
+            Some(v) => Ok(v),
+            None => {
+                // KeyError rendering: ExceptionValue::py_str prints the
+                // REPR of args[0] for KeyError — building the identical
+                // ExceptionValue the tree-walker raises keeps the text
+                // byte-exact ("KeyError: <repr(key)>" via the same py_str).
+                let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+            }
+        }
+    }));
     // 02.05c: the membership seam (`a in b`) — same pattern; the JIT'd
     // h_compare routes CMP_IN/CMP_NOTIN through interp::contains.
     ap_codegen_native::runtime::set_host_contains(|o, k| match crate::interp::contains(o, k) {
@@ -827,6 +882,13 @@ pub fn report_line() {
         JIT_FALLBACKS.load(Ordering::Relaxed),
         JIT_EXECS.load(Ordering::Relaxed),
     );
+    // P09 tier-1 Stage A: the subscript helper-dispatch split (how many
+    // Subscript sites ran the dict-specialized helper vs the generic
+    // host seam — the before/after evidence line for the leaf report).
+    let (dict_hits, generic) = ap_codegen_native::runtime::subscript_dispatch_stats();
+    if dict_hits > 0 || generic > 0 {
+        eprintln!("[SUBSCRIPT-DISPATCH] dict_helper={dict_hits} generic={generic}");
+    }
     // 02.05e: the background driver's tier-state histogram (only when the
     // driver was actually started this run).
     if let Some(line) = tierup::stats_line() {

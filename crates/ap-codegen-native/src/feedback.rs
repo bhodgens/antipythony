@@ -31,6 +31,10 @@ pub enum TypeTag {
     IntBig = 3,
     Float = 4,
     Str = 5,
+    /// Gc<PyDict> operand (P09 tier-1 Stage A: subscript-site feedback;
+    /// never unboxable — the specialized dict helper reads through the
+    /// boxed handle).
+    Dict = 6,
 }
 
 impl TypeTag {
@@ -49,6 +53,7 @@ impl TypeTag {
             }
             ap_obj::Value::Float(_) => TypeTag::Float,
             ap_obj::Value::Str(_) => TypeTag::Str,
+            ap_obj::Value::Dict(_) => TypeTag::Dict,
             _ => TypeTag::Other,
         }
     }
@@ -66,6 +71,7 @@ impl TypeTag {
             3 => TypeTag::IntBig,
             4 => TypeTag::Float,
             5 => TypeTag::Str,
+            6 => TypeTag::Dict,
             _ => TypeTag::Other,
         }
     }

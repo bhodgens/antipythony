@@ -42,6 +42,11 @@ pub enum SiteKind {
     LoadAttr,
     LoadGlobal,
     Call,
+    /// P09 tier-1 Stage A: Subscript-read sites record (obj_tag, key_tag)
+    /// so the baseline helper dispatch can pick the specialized dict
+    /// helper. Region eligibility is UNCHANGED (Subscript stays
+    /// region-ineligible — Stage B owns that).
+    Subscript,
 }
 
 /// The shared specializable-site predicate: the ONE definition of "this
@@ -53,6 +58,7 @@ pub fn specializable(inst: &Inst) -> Option<SiteKind> {
         Inst::LoadAttr(..) => Some(SiteKind::LoadAttr),
         Inst::LoadGlobal(..) => Some(SiteKind::LoadGlobal),
         Inst::Call(..) => Some(SiteKind::Call),
+        Inst::Subscript(..) => Some(SiteKind::Subscript),
         _ => None,
     }
 }
@@ -629,7 +635,14 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_const_str" => &[0, 0, 0],
         // B2/F1: same operand shape as const_str (ptr, len).
         "apjit_h_const_wtf8" => &[0, 0, 0],
-        "apjit_h_subscript" => &[0, 0, 0],
+        // P09 tier-1 Stage A: subscript read gained a feedback slot param
+        // (slot, obj, idx, dst) — the site records (obj_tag, key_tag) and
+        // the helper dispatch picks dict-specialized vs generic by it.
+        "apjit_h_subscript" => &[0, 0, 0, 0],
+        // P09 tier-1 Stage A: dict-specialized subscript read
+        // (slot, obj, idx, dst) — registered beside the generic helper;
+        // the generic helper dispatches to it, nothing emits it directly.
+        "apjit_h_subscript_dict" => &[0, 0, 0, 0],
         "apjit_h_set_subscript" => &[0, 0, 0],
         "apjit_h_stage_arg" => &[0, 0],
         "apjit_h_truthy_bit" => &[0],
@@ -698,6 +711,12 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         ("apjit_h_const_str", h_const_str as *const u8),
         ("apjit_h_const_wtf8", h_const_wtf8 as *const u8),
         ("apjit_h_subscript", h_subscript as *const u8),
+        // P09 tier-1 Stage A: the dict-specialized twin the generic
+        // helper dispatches to (never emitted directly).
+        (
+            "apjit_h_subscript_dict",
+            crate::runtime::h_subscript_dict as *const u8,
+        ),
         (
             "apjit_h_set_subscript",
             crate::runtime::h_set_subscript as *const u8,
@@ -1176,11 +1195,18 @@ fn emit_cfg_with_osr<M: Module>(
                     check_status(fb, r, raise_target);
                 }
                 Inst::Subscript(obj, idx, dst) => {
+                    // P09 tier-1 Stage A: the Subscript site now owns a
+                    // feedback slot (SiteKind::Subscript); the slot id
+                    // rides as the first helper param (same pattern as
+                    // BinOp at :1098) so the helper can (a) record the
+                    // (obj_tag, key_tag) pair and (b) dispatch to the
+                    // specialized dict helper off the recorded snapshot.
                     let f = helpers["apjit_h_subscript"];
+                    let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*obj));
                     let a2 = iconst!(fb, temp_slot(*idx));
                     let a3 = iconst!(fb, temp_slot(*dst));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::StoreSubscript(obj, idx, v) => {

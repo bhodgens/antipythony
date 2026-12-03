@@ -1146,7 +1146,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
 
 /// A-4 item 1: observable type name for dict-key errors — bytearray Objs
 /// report 'bytearray', not the Opaque fallback 'object'.
-pub(crate) fn key_type_name(v: &Value) -> String {
+pub fn key_type_name(v: &Value) -> String {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" {
             return "bytearray".to_string();
@@ -3086,7 +3086,7 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
 }
 /// The type name of the first unhashable element reachable in a tuple/list
 /// (CPython's dict-key error scans members; V043 pins tuple-with-list).
-fn first_unhashable_type(key: &Value) -> Option<String> {
+pub fn first_unhashable_type(key: &Value) -> Option<String> {
     match key {
         Value::Tuple(t) => {
             for e in &t.0 {
