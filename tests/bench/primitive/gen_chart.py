@@ -52,7 +52,9 @@ def main():
     rows = rep["rows"]
 
     # legend order key: keep original file order, group by (id, primitive,
-    # size) preserving first-seen order.
+    # size) preserving first-seen order. Duplicate keys (merge artifact or
+    # the P09 element-count bucketing) render the LAST occurrence — the
+    # same rule gen_report.py applies to the report table.
     groups = []
     seen = {}
     for r in rows:
@@ -61,6 +63,10 @@ def main():
             seen[key] = []
             groups.append((key, seen[key]))
         seen[key].append(r)
+    n_dups = len(rows) - len(groups)
+    if n_dups:
+        print("WARN: %d duplicate (id, primitive, size) rows; rendering the "
+              "LAST occurrence of each (matches gen_report.py)." % n_dups)
 
     # A group renders one row of bars per unique size bucket. Rows are
     # (id, primitive, size) unique per bucket already, so each group is one
@@ -113,7 +119,7 @@ def main():
         '</pattern></defs>' % ERR_COLOR)
 
     for (pid, prim, size), rs in groups:
-        r = rs[0]  # one row per bucket
+        r = rs[-1]  # one row per bucket; LAST occurrence wins (gen_report rule)
         y0 = y
         label = "%s %s [%s]" % (pid, prim, size)
         parts.append('<text x="10" y="%d" class="t" font-weight="bold">%s'
