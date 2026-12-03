@@ -155,8 +155,8 @@ path = "_posixsubprocess.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "1aaafe2e4efb0f0993e26371f306c83ecf55779cf14a47f34d9f7488f94044af"
-note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain"
+deviated_sha256 = "0882514c6a51eaa2c4bab13c45be730cfcd959cc3e8f67114e89158a59b0d328"
+note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain. Re-declared 2026-12-02: 539128f3 added the REAL _posixsubprocess.fork_exec face for macOS arm64 (gh #62) — subprocess.run end-to-end byte-exact vs CPython 3.14.7, torch chain past fork_exec 3/3."
 
 [[file]]
 path = "_py_abc.py"
@@ -3363,8 +3363,8 @@ path = "select.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "a44291c6daad8b5a1eb0a0ceffcd3c3dd50019dc6d11a057a21876a4b203017b"
-note = "runtime-side select surface stub (upstream is a C module); T1 chain Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the select surface stub (additional poll/epoll constants for the twisted reactor import chain)."
+deviated_sha256 = "38134b9fbbb42f697fb2dff3bbe0eb223a844594b522d7932e3bd528a266cd73"
+note = "runtime-side select surface stub (upstream is a C module); T1 chain Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the select surface stub (additional poll/epoll constants for the twisted reactor import chain). Re-declared 2026-12-02: hash refresh after the rename(crates+tests+vendored) commit touched the file (content unchanged per 6c2c5126 lineage; sha drift only)."
 
 [[file]]
 path = "selectors.py"
