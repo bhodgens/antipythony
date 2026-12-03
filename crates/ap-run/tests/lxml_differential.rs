@@ -52,7 +52,7 @@ fn diff_check_main(body: &str) {
     assert!(
         std::path::Path::new(&bin).exists(),
         "antipythony binary missing at {}",
-        bin
+        bin.display()
     );
     // Interpreter side runs under the OOM fence (2026-11-06 mitigation 2).
     // fenced_output panics on spawn failure itself, so no unwrap_or_else.
