@@ -22310,6 +22310,46 @@ pub fn call_builtin_values(
             }
             ("pylist", "sort") => {
                 if let Value::List(l) = &recv {
+                    // P08: single materialization + Smi raw arm. Unboxed
+                    // storage PROVES an all-`Int(Smi)` payload (02.09c
+                    // write gate demotes on any bool/Big/non-int write),
+                    // so the keyless no-reverse sort is a raw i64
+                    // `sort_unstable` (distinct i64s are totally ordered
+                    // — equal elements are the same value, stability is
+                    // unobservable) with NO Value boxing and NO
+                    // comparator, one snapshot memcpy + one storage swap.
+                    // reverse=True is a post-sort slice reverse (ties are
+                    // identical values). EVERY other route (key=,
+                    // cmp_to_key, mixed types, non-Smi storage) material-
+                    // izes the boxed snapshot exactly once below.
+                    let key_kw = kw(kwargs, "key").and_then(|v| match v {
+                        // ppfix-sort: key=None means NO key here
+                        // (listobject.c; the callable check is below).
+                        Value::None => None,
+                        kv => Some(kv.clone()),
+                    });
+                    let key_none = matches!(kw(kwargs, "key"), Some(Value::None));
+                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
+                    // ppfix-sort: CPython's exact bad-kwarg text
+                    // (typeobject.c list_sort kwlist rejection).
+                    for (k, _) in kwargs {
+                        if k != "key" && k != "reverse" {
+                            return Err(raise(
+                                "TypeError",
+                                format!("sort() got an unexpected keyword argument '{k}'"),
+                            ));
+                        }
+                    }
+                    if key_kw.is_none() && !key_none {
+                        if let Some(mut raw) = l.raw_smi_snapshot() {
+                            raw.sort_unstable();
+                            if reverse {
+                                raw.reverse();
+                            }
+                            l.replace_smi_raw(raw);
+                            return Ok(Value::None);
+                        }
+                    }
                     let mut items = l.items().to_vec();
                     // 02.04: functools.cmp_to_key key — order via the parked
                     // cmp on the wrapper (the wrapper call parks the item).
@@ -22388,40 +22428,29 @@ pub fn call_builtin_values(
                             return Ok(Value::None);
                         }
                     }
-                    let keyf = match kw(kwargs, "key") {
-                        // ppfix-sort: CPython treats key=None as NO key
-                        // (listobject.c; never reaches the callable check).
-                        Some(Value::None) => None,
-                        Some(kv) => Some(callable_name(kv)?),
-                        None => None,
-                    };
-                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
-                    // ppfix-sort: CPython's exact bad-kwarg text
-                    // (typeobject.c list_sort kwlist rejection).
-                    for (k, _) in kwargs {
-                        if k != "key" && k != "reverse" {
-                            return Err(raise(
-                                "TypeError",
-                                format!("sort() got an unexpected keyword argument '{k}'"),
-                            ));
-                        }
-                    }
                     // pp2-sort (audit Fix B): KEYLESS arm through the hoisted
-                    // comparator. This IS the arm every `l.sort()` reaches
-                    // (the attr layer binds the "pylist.sort" marker —
-                    // dbg: `l.sort.__name__ == 'pylist.sort'`); before this
-                    // change every compare paid py_lt (4x MRO special_lookup
-                    // per compare). classify() routes all-int/all-str/
+                    // comparator (non-Smi storage / key=None hit here with
+                    // the boxed snapshot; the Smi raw arm above already
+                    // returned). classify() routes all-int/all-str/
                     // all-float/numeric-mix to the RAW arms (the methods.rs
                     // v0 strategy); user-instance lists resolve __lt__ once
                     // per sort (single-class, reflected-free); mixed shapes
                     // keep the exact per-compare py_lt semantics (TypeError
-                    // texts are gate-pinned). key=None == no key (ppfix-sort).
+                    // texts are gate-pinned).
+                    let keyf = if key_none {
+                        None
+                    } else {
+                        match key_kw {
+                            Some(kv) => Some(callable_name(&kv)?),
+                            None => None,
+                        }
+                    };
                     if keyf.is_none() {
                         // pp2-sort: reverse=True via decorate-reverse-sort-
                         // reverse (CPython reverses the keys array pre-merge
                         // — equal-key ties KEEP input order under reverse).
                         // ppfix-sort scheme, applied to the raw-arm path.
+                        let mut items = items;
                         if reverse {
                             items.reverse();
                         }
@@ -22445,10 +22474,8 @@ pub fn call_builtin_values(
                         if reverse {
                             items.reverse();
                         }
-                        l.clear();
-                        for x in items {
-                            l.append(x);
-                        }
+                        // P08: one-lock rebuild (was clear + N×append).
+                        l.replace_items(items);
                         return Ok(Value::None);
                     }
                     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
@@ -22507,12 +22534,9 @@ pub fn call_builtin_values(
                         }
                         keyed.reverse();
                     }
-                    l.clear();
-                    // ppfix-sort: keyed is now in FINAL order (reverse
-                    // applied above when requested) — append in order.
-                    for (_, v) in keyed.into_iter() {
-                        l.append(v);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append).
+                    let keyed_final: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+                    l.replace_items(keyed_final);
                     return Ok(Value::None);
                 }
                 Err(raise(

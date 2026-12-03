@@ -85,13 +85,32 @@ pub fn classify(items: &[Value]) -> Homog {
 // Raw comparators (shared with the methods.rs v0 homogeneous arm)
 // ---------------------------------------------------------------------------
 
-/// Raw int comparison, exact across Smi/Big arms (`cmp_int`).
-/// `as_int()` maps Bool → Smi(0/1) (bool ⊂ int, S-01-9) and is total on
-/// the AllInt/MixedNumeric classifications.
+/// Raw int comparison, exact across Smi/Big arms — P08: REFERENCE
+/// comparator. The old body did `as_int()` on both sides (two `Int`
+/// clones = Arc refcount traffic for Big payloads) and then
+/// `cmp_int` → `to_big()`, which DEEP-CLONES both BigInts on every
+/// comparison of a Big pair (2 heap allocs + limb memcpy per compare —
+/// n·log n times per sort). This version compares through references:
+/// Smi/Smi is an i64 compare, Big/Big is `Big: Ord` on the shared
+/// payloads, and the mixed Smi/Big arms are exact WITHOUT any
+/// allocation because of the `Int::Big` normalization invariant
+/// (a Big is never within smi range, so any Smi ranks above every
+/// negative Big and below every non-negative Big).
+/// `Value::Bool` maps to Smi(0/1) (bool ⊂ int, S-01-9). Total on the
+/// AllInt/MixedNumeric classifications.
 #[inline]
 pub fn raw_int_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a.as_int(), b.as_int()) {
-        (Some(x), Some(y)) => x.cmp_int(&y),
+    // (sign, magnitude) view WITHOUT cloning: for Big payloads this is an
+    // Arc deref + enum copy (no payload clone, no refcount traffic).
+    let view = |v: &Value| -> Option<ap_obj::int::Int> {
+        match v {
+            Value::Int(i) => Some(i.clone()),
+            Value::Bool(bl) => Some(ap_obj::int::Int::Smi(i64::from(*bl))),
+            _ => None,
+        }
+    };
+    match (view(a), view(b)) {
+        (Some(x), Some(y)) => x.cmp_ref(&y),
         _ => std::cmp::Ordering::Equal, // unreachable on classified input
     }
 }
