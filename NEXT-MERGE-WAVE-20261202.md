@@ -46,9 +46,21 @@ Primitive-perf fleet results (origin/main, all gate-verified):
 - P01 base64 x8: documented unfixable on M2 Ultra (M5-Max hardware
   bar; rows already 10-25x CPython). A target-policy ruling would
   re-classify these as PASS-by-policy.
-- NOTE: the fresh 64-row bench run (a65285df) predates the P06/P08
-  landings - its sort/join rows show pre-landing numbers. ONE more
-  full run_bench.py on post-fleet main captures the true final state.
+- FINAL POST-FLEET BENCH (2026-12-03, this file): fresh release build
+  of a3c010d8 into a clean CARGO_TARGET_DIR, full run_bench.py under
+  CPython 3.14.7 (quiet window, load <= 4.1 throughout), chart + report
+  regenerated from the new JSON via gen_chart.py / gen_report.py
+  (--check drift gate OK). FINAL COUNTS: 64 rows = 33 PASS / 31 FAIL /
+  0 ERROR (was 26 PASS / 38 FAIL pre-fleet). P06 str.join rows: 1MiB
+  1.19x PASS (over parity, confirming f07ddd3b's 1.15x), 48KiB 0.83x
+  FAIL (residual fused-dispatch floor, unchanged story). P08 sort rows:
+  list.sort 48KiB 1.10x, list.sort_1M 1.10x, sorted(list[int]) 1MiB
+  1.12x PASS; sorted 48KiB 0.99x and sorted_1M 0.95x FAIL by noise
+  margins (<5% under parity). Remaining FAIL families: P09 dict x12
+  (documented NO-WIN, #191 item 1), P01 base64 x8 (M5-Max hardware
+  bar), P05 sha256/md5 x4 (backend-class ruling #191 item 2), P06
+  str.split x2 (0.74x/0.91x), P06 str.join 48KiB (0.83x), P08 sorted
+  x2 (0.95-0.99x), P10 json.loads x2 (0.45x/0.51x).
 
 ## What landed (origin/main b5e6e167, pushed 2026-12-02)
 
