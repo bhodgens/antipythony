@@ -152,3 +152,17 @@ build of the restored tree, ap-codegen-wasm suite re-run in flight.
   hard-fail live, 28a88126).
 - gh #188 #189 closed with evidence; #164 reopened (bytecode-tier residual live, exctable empty-range arc).
 - Owner decisions pending: gh #191 (7 items).
+
+## GH #190 CORRECTION OF THE CORRECTION (2026-12-03 07:20)
+
+The /tmp/t121_anchor_quiet.json was mislabeled (harness records CWD commit,
+not the binary's): it had measured the HEAD binary twice. The TRUE anchor
+binary (7137978e, commit field verified) harness-graded at 1.3802x
+(serial 1.3389 / parallel 0.9701) vs HEAD 1.1442x. The ~0.24x ratio
+regression is REAL — decomposition: serial leg 1.32x faster (good),
+parallel absolute marginally WORSE (+20ms, consistent with the static
+sweep's coherence candidates), ratio pinned by the unchanged ~0.6s
+serialized constant. No culprit commit (diffuse serial-side wins across
+850 commits). PyIterator 128B padding = the small perf follow-up. The
+interim 1.10x hard-fail floor (28a88126) stands under either reading;
+final calibration with the owner (gh #191 item 7).
