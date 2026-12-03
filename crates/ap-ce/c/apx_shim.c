@@ -365,7 +365,16 @@ PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
 /* vm_read_overwrite answers KERN_INVALID_ADDRESS instead of faulting.  */
 /* Returns 1 when addr holds a printable NUL-terminated C string within */
 /* 256 bytes, 0 otherwise (unreadable page or non-printable bytes).     */
+/*                                                                      */
+/* gh #89: mach is Apple-only. The whole probe band below is wrapped in */
+/* #if defined(__APPLE__); other platforms get conservative stubs that  */
+/* always return 0. The callers' contract (0 = unreadable) makes that   */
+/* correct: the module_create / foreign-object dialect discriminators   */
+/* take their safe fallback path, so behavior stays correct on Linux —  */
+/* only module_create pays a small constant fallback cost per call.     */
+/* The Apple face is BYTE-IDENTICAL to the pre-#89 code.                */
 /* ------------------------------------------------------------------ */
+#if defined(__APPLE__)
 #include <mach/mach.h>
 
 /* Issue #42 follow-on: is `obj` a CPython-layout STATIC type object
@@ -469,6 +478,31 @@ int apx_cstr_plausible(const void *addr) {
     }
     return 0;
 }
+
+#else /* !__APPLE__ (gh #89) */
+
+/* Conservative non-Apple stubs: same names/contracts, always "unreadable"
+ * (0). No mach symbols referenced here, so the shim compiles on Linux.
+ * Correctness holds by the callers' contract — 0 routes module_create and
+ * the foreign-object checks to their safe fallback path. A future
+ * process_vm_readv(2)-based probe can replace these bodies without
+ * touching any caller. */
+int apx_foreign_cpython_object(const void *obj) {
+    (void)obj;
+    return 0;
+}
+
+int apx_foreign_cpython_type(const void *obj) {
+    (void)obj;
+    return 0;
+}
+
+int apx_cstr_plausible(const void *addr) {
+    (void)addr;
+    return 0;
+}
+
+#endif /* __APPLE__ */
 
 /* ------------------------------------------------------------------ */
 /* Module-init registration (the PyInit_<mod> seam)                    */
