@@ -28,9 +28,13 @@ Primitive-perf fleet results (origin/main, all gate-verified):
 
 ## Perf goal remaining after the fleet (see #191 for owner decisions)
 
-- P09 dict x12 (0.16-0.33x): leaf perf-p09-dict in flight (epoch-based
-  lock-free reads). Deeper residual = per-instruction interpreter
-  overhead - 02.05 tier-1 territory, multi-session.
+- P09 dict x12: fleet leaf COMPLETE with HONEST NO-WIN
+  (NEXT-P09-DICT.md, landed 81b89f7f). Sampling + full code-read of the
+  getitem chain: per-op cost = 1 uncontended Mutex + guard-safe probe +
+  value clone; the epoch-lock-free lever was REJECTED within leaf scope
+  (UnsafeCell+seqlock rewrite or RwLock not cheaper; ceiling ~30-60ns
+  on a ~320ns row whose bulk is the fenced tier-0 dispatch floor).
+  Next mover = tier-1 dispatch (02.05 territory, multi-session).
 - P10 json.loads x2 (0.40-0.44x): memchr landed; remaining lever =
   PyDict-shaped nursery (owner decision in #191 item 1 second half).
 - P05 sha256 x2: needs #191 item 2 ruling (OpenSSL-class backend,
