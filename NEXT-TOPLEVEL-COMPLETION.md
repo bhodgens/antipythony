@@ -204,3 +204,19 @@ trunk. Gate counts cited by leaves are claims; re-runs are evidence.
 - Plan 10: S1 wrapper band landed + pydantic-core probe verdict recorded.
 - Final: workspace gate re-run on trunk (ONE heavy lane, -j4), pytest
   suite green, notices --check, AGENTS.md status block updated, push.
+
+## Arc addendum 2026-12-02 (bughunt closure + T121 baseline + T5 push)
+
+- Bughunt fix-wave (60 findings, 14 lanes) merged to main via 2c147437;
+  per-finding closures posted on #101-#171 with fix shas + gates.
+- T121 owner baseline: >=1.33x release sized-leg as a REGRESSION FENCE
+  (82b92d21 gate pin; ruling on #19). The fence fired day one: HEAD
+  measured 1.12-1.18x vs anchor 1.29-1.39x — regression filed as #190
+  (bisect + contention sweep dispatched).
+- Stale-issue sweep: #41 #64 #77 #78 #79 #80 #87 #89 #90 #96 closed with
+  first-hand verification; #97 #99 #91 re-probed live and updated.
+- gh #89 fixed (apx_shim mach band Apple-guarded, e080a636, merged).
+- Owner-decision set consolidated as #191 (memchr, OpenSSL sha256,
+  bytecode flip, transpile scope, musl, sibling staged revert).
+- In flight: #190 bisect + contention sweep, perf-queue items 1-3,
+  T5 chain #188 + #189 band leaves.
