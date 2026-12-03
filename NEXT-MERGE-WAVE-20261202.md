@@ -19,11 +19,15 @@ Primitive-perf fleet results (origin/main, all gate-verified):
   artifact), chart+report regenerated, PERF-DISPATCH-QUEUE.md
   corrected per audit verdicts.
 - T121 scaling gate PASSED in a genuine quiet window (load 1.52,
-  "1 passed in 12.17s") - the #190 regression did NOT reproduce on
-  post-merge main.
+  "1 passed in 12.17s") - the >=1.0 gate held across 5 interleaved
+  rounds (1.14/1.14/1.13/1.11/1.16x). IMPORTANT NUANCE: the #190
+  fence record is RE-CONFIRMED as live - these sit well under the
+  1.29-1.39x T121-fix anchor. Not a new regression; nothing tuned;
+  the >=1.33x owner-baseline fence (issue #19) remains unmet and is
+  tracked on #190.
 - Audit-verified closures: P07 int rows ALL PASS (hex a701849e, D&C
   parse 97d2e45e landed earlier; to_bytes BE tail = unmerged
-  9955a5d4 on tier1-hp-micro, hygiene not perf); P08 "tier-1 sort
+  9955a5d4 on tier1-fp-micro2, hygiene not perf); P08 "tier-1 sort
   routing" queue item MISATTRIBUTED; memchr approved+landed (#67).
 
 ## Perf goal remaining after the fleet (see #191 for owner decisions)
