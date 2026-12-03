@@ -1,5 +1,6 @@
-# Cites: audit 2026-11-28 UNSOUND findings 1+2 (select negative-fd stack
-# corruption + OOB FD_ISSET read). CPython 3.14.7 reference bytes.
+# Cites: S-05-4 (rows select, errno: names not raw numbers); audit
+# 2026-11-28 UNSOUND findings 1+2 (select negative-fd stack corruption
+# + OOB FD_ISSET read). CPython 3.14.7 reference bytes.
 # Slice: stdlib-v1 (T-11, gates 02.08). select.select fd validation.
 import select
 
