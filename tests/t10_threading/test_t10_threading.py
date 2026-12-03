@@ -635,8 +635,28 @@ def test_scaling_gate_3x_on_4cores_antipythony():
         ds = _measure_sized("serial", dbg)
         dp = _measure_sized("parallel", dbg)
         print(f"T-10 debug-profile ratio (NOT the gate): {ds / dp:.2f}x")
-    assert speedup >= 1.0, (
-        f"GIL-free scaling gate (release, sized leg): expected >=1.0x on "
-        f">=4 cores, got {speedup:.2f}x "
-        f"(serial {serial:.3f}s / parallel {parallel:.3f}s)"
-    )
+    # OWNER BASELINE (2026-12-02, issue #19 ruling): the floor is >=1.33x —
+    # the measured post-lock-free-bookkeeping number — and the gate is a
+    # REGRESSION FENCE for initial development: a quiet-window result below
+    # 1.33x is a regression (fix or explicit owner waiver). The measured
+    # band straddles the floor (1.30-1.36x across runs), so the assert
+    # carries a documented noise tolerance: hard-fail below 1.25x, warn
+    # 1.25-1.33x (re-run in a quiet window before shipping), pass >=1.33x.
+    # The >=2x push remains a recorded post-release target (NEXT-T121FIX).
+    T121_FLOOR = 1.33
+    T121_HARD_FAIL = 1.25  # noise tolerance: re-run before declaring a regression
+    if speedup < T121_HARD_FAIL:
+        assert False, (
+            f"GIL-free scaling REGRESSION (release, sized leg): floor "
+            f">=1.33x per the issue-#19 baseline, hard-fail <1.25x; got "
+            f"{speedup:.2f}x (serial {serial:.3f}s / parallel {parallel:.3f}s)"
+        )
+    if speedup < T121_FLOOR:
+        print(
+            f"T-10 scaling WARNING: {speedup:.2f}x is inside the noise band "
+            f"below the 1.33x baseline (serial {serial:.3f}s / parallel "
+            f"{parallel:.3f}s). Re-run in a quiet window (1-min load < 2.0) "
+            f"before treating as a regression."
+        )
+    else:
+        print(f"T-10 scaling gate: {speedup:.2f}x >= 1.33x baseline GREEN")
