@@ -1538,21 +1538,37 @@ pub unsafe extern "C" fn PyCMethod_New(
     // Register under a synthetic module so the runtime's dotted dispatch
     // (find_method) can route calls; the returned block IS the
     // CPython-visible PyCFunctionObject.
+    // t5-detach (gh #188): FOREIGN rows — `f` is the extension's own fn
+    // (the pybind cpp_function dispatcher class); it reads m_self as ITS
+    // function_record capsule, so call time must never route it through
+    // the dotted dispatch's synthetic module-self (the 0x59 SIGSEGV class).
+    // Rows stay find_method-addressable (the attr face) but carry
+    // foreign=true.
+    // EMPTY-NAME defs: pybind mints nameless overloads (281 blocks in the
+    // measured torch import). An empty name makes the dotted marker
+    // "__pycmethod__." — a find_method-addressable row ANY python-visible
+    // reference can reach and atexit.register can capture; the drain then
+    // dispatched the foreign dispatcher with the synthetic self → the
+    // 0x59 crash. CPython keeps the nameless def ONLY on its object; skip
+    // the registry row (and its idx) entirely — the block stays a fully
+    // functional C-side PyCFunctionObject, which is all pybind needs.
     let module = "__pycmethod__";
-    crate::api::method_registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(crate::api::MethodRecord {
+    let idx = if name.is_empty() {
+        usize::MAX
+    } else {
+        let mut reg = crate::api::method_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reg.push(crate::api::MethodRecord {
             module: module.to_string(),
             name: name.clone(),
             flags,
             f: meth,
+            foreign: true,
+            self_word: self_ as usize,
         });
-    let idx = crate::api::method_registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .len()
-        .saturating_sub(1);
+        reg.len().saturating_sub(1)
+    };
     // The layout-backed mint: a real 56-byte PyCFunctionObject block
     // (m_ml/m_self/m_module at the CPython offsets) with the CeObject
     // payload co-allocated after it (dotted dispatch unchanged).

@@ -861,19 +861,59 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     })?;
     // `flags` drives the ml_meth prototype selection below (LOW-14).
     Some((|| {
-        // pydantic-probe band: pass the REAL module handle as self (the
-        // CPython PyCFunction contract — ml_self is the module for
-        // module-level defs; pydantic-core's module fns attr-read the
-        // module ns through it).
-        let self_v = ap_ce::api::module_ns(module)
-            .map(|ns| {
-                let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, module);
-                *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(std::sync::Arc::new(ns.clone()));
-                Value::Obj(m)
-            })
-            .unwrap_or(Value::None);
-        let self_h = from_value(&self_v);
+        // t5-detach (gh #188): FOREIGN rows — the extension's own fn (pybind
+        // cpp_function dispatcher class, tagged foreign=true at registration
+        // by PyCMethod_New / the foreign tp_methods walker) reads m_self at
+        // the CPython ABI as ITS function_record capsule. The synthetic
+        // module-self minted below is a plain CeObject whose +0x10 word is
+        // the payload RefCell borrow flag (0 unborrowed) — libtorch's
+        // dispatcher read rec->flags at NULL+0x59 and the process died
+        // INSIDE the foreign fn (the atexit-drain rc=-11 that masked the
+        // #188 traceback). CPython calls a PyCFunctionObject with ITS OWN
+        // m_self. Rows carrying the extension-PASSED self (self_word != 0)
+        // are called with exactly that pointer (the CPython contract — the
+        // build-ext fn band keeps working); rows with NO m_self (the foreign
+        // tp_methods image rows) are refused with a python-visible TypeError
+        // instead of a foreign blr.
+        let mut ext_self: *mut std::ffi::c_void = std::ptr::null_mut();
+        {
+            let tab = ap_ce::api::method_registry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(rec) = tab.iter().find(|m| m.module == module && m.name == fname) {
+                if rec.foreign {
+                    if rec.self_word == 0 {
+                        drop(tab);
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "foreign C fn {module}.{fname} is not callable through this bridge (pybind dispatcher requires its own m_self)"
+                            ),
+                        ));
+                    }
+                    ext_self = rec.self_word as *mut std::ffi::c_void;
+                }
+            }
+        }
+        let self_v = if !ext_self.is_null() {
+            // The extension-PASSED self rides as a raw pointer — the call
+            // below bypasses the Value route entirely (self_h = ext_self).
+            Value::None
+        } else {
+            ap_ce::api::module_ns(module)
+                .map(|ns| {
+                    let m = ap_obj::PyObject::new(ap_obj::ObjKind::Module, module);
+                    *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(std::sync::Arc::new(ns.clone()));
+                    Value::Obj(m)
+                })
+                .unwrap_or(Value::None)
+        };
+        let self_h = if !ext_self.is_null() {
+            ext_self as ap_ce::state::CeHandle
+        } else {
+            from_value(&self_v)
+        };
         let args_h = args_to_handle(args);
         // T5 descfunc (gh #75) + AUDIT LOW-14: a METH_FASTCALL (0x80) def —
         // the pybind dispatcher ABI — is called through the FLAGS-SELECTED

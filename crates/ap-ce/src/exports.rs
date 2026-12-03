@@ -1078,22 +1078,23 @@ pub unsafe extern "C" fn apx_method_register(
         ap_obj::value::Value::Str(ap_obj::value::PyString::new(n.clone())),
         crate::state::marker_for(&mn, &n),
     );
+    let mod_key = {
+        // module name from the handle payload
+        let o = &*(m as CeHandle);
+        match o.payload.borrow().as_ref() {
+            Some(CePayload::Module { name, .. }) => name.clone(),
+            _ => String::new(),
+        }
+    };
     crate::api::method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push(crate::api::MethodRecord {
-            module: {
-                // module name from the handle payload
-                let o = &*(m as CeHandle);
-                match o.payload.borrow().as_ref() {
-                    Some(CePayload::Module { name, .. }) => name.clone(),
-                    _ => String::new(),
-                }
-            },
-            name: n,
-            flags: flags as i32,
-            f: meth,
-        });
+        .push(crate::api::MethodRecord::own(
+            mod_key,
+            n,
+            flags as i32,
+            meth,
+        ));
     0
 }
 
