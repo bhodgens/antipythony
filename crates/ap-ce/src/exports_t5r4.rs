@@ -945,6 +945,119 @@ unsafe fn foreign_type_ready_and_add(m: PyObjPtr, t: PyObjPtr) -> c_int {
             unsafe { *((base + FOREIGN_TP_BASE) as *mut u64) = addr as u64 };
         }
     }
+    // t5-detach (gh #188): tp_methods (+0x60, PyTypeObject ABI) — Ready
+    // merges the static PyMethodDef table into tp_dict as real method
+    // faces; torch's THPVariableClass (TensorBase) carries detach et al
+    // THERE, and `_C.TensorBase.detach` (torch/_tensor.py:799, inside
+    // update_wrapper) reads it. Face: one dotted BuiltinFn marker per
+    // row (module = the tp_name prefix "torch._C"; call time routes the
+    // dotted marker through call_ce_module_fn → find_method — the SAME
+    // dispatch module-level rows already use). Bounded walk: a
+    // PyMethodDef is {name*, fn*, flags, doc*} = 32 bytes; the sentinel
+    // is a NULL name.
+    {
+        let tp_methods =
+            unsafe { std::ptr::read_unaligned((base + 0xe8usize) as *const u64) } as usize;
+        if tp_methods >= 0x1000 {
+            if let Some((_, ns)) = crate::exports_pyfunc::module_payload_any(m as CeHandle) {
+                let mut i = 0usize;
+                loop {
+                    // SAFETY: tp_methods passed the plausibility gate; each
+                    // row read is a bounded unaligned word read (the table is
+                    // mapped __DATA per the probe above; the NULL-name
+                    // sentinel terminates before any OOB — CPython ABI).
+                    let name_ptr =
+                        unsafe { std::ptr::read_unaligned((tp_methods + i * 32) as *const u64) };
+                    if name_ptr < 0x1000 {
+                        break;
+                    }
+                    let mname = unsafe {
+                        std::ffi::CStr::from_ptr(name_ptr as *const std::ffi::c_char)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    let mod_key = {
+                        // The tp_name prefix (the owning module's registry
+                        // key — torch._C for TensorBase).
+                        let tp_name_raw = unsafe { *((base + FOREIGN_TP_NAME) as *const u64) };
+                        if tp_name_raw >= 0x1000 {
+                            let full = unsafe {
+                                std::ffi::CStr::from_ptr(tp_name_raw as *const std::ffi::c_char)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            match full.rsplit_once('.') {
+                                Some((prefix, _)) => prefix.to_string(),
+                                None => full,
+                            }
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if !mod_key.is_empty() {
+                        // CPython: tp_methods entries land in the TYPE's
+                        // tp_dict, NEVER the module ns. A module-ns marker
+                        // here poisons pybind's sibling fetches: a later
+                        // cpp_function ctor does getattr(scope, name) — the
+                        // scope (module or class) now finds OUR marker where
+                        // CPython finds nothing (→ sibling=none, the legal
+                        // first-registration branch) — and the marker
+                        // round-trips into a NULL-m_self PyCFunction block;
+                        // pybind's GET_SELF read nulls (initialize_generic
+                        // pybind11_fail). Only the method REGISTRY row is
+                        // installed (the dispatch face the ce_objproto
+                        // class-token arm consults).
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!(
+                                "[t5detach] TPMETHOD-ROW type={:#x} mod={} name={}",
+                                base, mod_key, mname
+                            );
+                        }
+                        let _ = &mname;
+                        // Register the row so call time's find_method hits —
+                        // the fn pointer comes from the image (never called
+                        // through our bridge's Python-visible surface unless
+                        // a C caller re-enters, but the marker needs a row).
+                        // SAFETY: fn word read from the mapped image.
+                        let fn_word = unsafe {
+                            std::ptr::read_unaligned((tp_methods + i * 32 + 8) as *const u64)
+                        };
+                        let flags_word = unsafe {
+                            std::ptr::read_unaligned((tp_methods + i * 32 + 16) as *const u64)
+                        };
+                        crate::api::method_registry()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(crate::api::MethodRecord {
+                                module: mod_key.clone(),
+                                name: mname.clone(),
+                                flags: flags_word as i32,
+                                // SAFETY: the raw C fn from the image's own
+                                // method table (the CPython contract: called
+                                // with the C prototype the flags describe).
+                                f: unsafe {
+                                    std::mem::transmute::<u64, crate::ffi_types::PyCFunctionRaw>(
+                                        fn_word,
+                                    )
+                                },
+                                // t5-detach (gh #188): a foreign tp_methods
+                                // image row — `f` is torch's own pybind
+                                // dispatcher; never blr it with the dotted
+                                // dispatch's synthetic self (the 0x59
+                                // SIGSEGV class). The row stays
+                                // find_method-addressable for the attr face.
+                                foreign: true,
+                                self_word: 0,
+                            });
+                    }
+                    i += 1;
+                    if i > 4096 {
+                        break; // corrupt-table backstop (CPython tables are small)
+                    }
+                }
+            }
+        }
+    }
     // ob_type default: our PyType_Type layout cell (inherit posture).
     let ob_type = unsafe { *(base as *const u64).add(1) };
     if ob_type == 0 {

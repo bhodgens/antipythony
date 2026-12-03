@@ -136,6 +136,21 @@ pub fn is_foreign_type_object(h: CeHandle) -> bool {
     }
 }
 
+/// t5-detach (gh #188): the TYPE-shaped foreign probe (the shim's
+/// apx_foreign_cpython_type: fault-free image read + plausible tp_name).
+/// TRUE also fires for a static type whose ob_type is another foreign
+/// static image (torch's TensorBase-under-_TensorMeta posture) — the
+/// shape `is_foreign_type_object` (ob_type == our PyType_Type cell)
+/// misses, and the shape whose UNMINTED repr-Str fallback minted the
+/// ns-str that stopped the torch chain.
+pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
+    unsafe extern "C" {
+        fn apx_foreign_cpython_type(obj: *const std::ffi::c_void) -> i32;
+    }
+    // SAFETY: the shim reads only through vm_read_overwrite (never faults).
+    unsafe { apx_foreign_cpython_type(h as *const std::ffi::c_void) == 1 }
+}
+
 /// The tp_name behind a foreign type object (dot-qualified, CPython ABI:
 /// `const char *tp_name` at +0x10; live static/heap memory per the foreign
 /// type registration contract). Answers None when implausible — the caller
@@ -325,6 +340,23 @@ unsafe extern "C" fn foreign_fn_noop(
 /// add_docstring's PyCFunction arm writes it (the CPython economy); the
 /// doc readback face (`pycfunc_doc_for`) reads it back through the
 /// block_registry def.
+/// t5-detach (gh #188): a live pybind function_record capsule to borrow as
+/// m_self for foreign-fn block mints. Donor = any existing layout pycfunc
+/// block with a NON-NULL m_self whose +0x10.. record word is live (the
+/// PyCMethod_New mints — pybind wrote cpp_func_rec right after New). None
+/// when no donor exists yet.
+fn donor_pycfunc_self_capsule() -> *mut c_void {
+    let reg = block_registry().lock().unwrap_or_else(|p| p.into_inner());
+    for (_, block_addr) in reg.iter() {
+        // SAFETY: live minted block (the block_registry contract).
+        let self_word = unsafe { std::ptr::read_unaligned((*block_addr + 0x18) as *const u64) };
+        if self_word >= 0x1000 {
+            return self_word as *mut c_void;
+        }
+    }
+    std::ptr::null_mut()
+}
+
 pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
     let key = (module.to_string(), name.to_string());
     let mut cache = foreign_fn_blocks()
@@ -333,13 +365,27 @@ pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
     if let Some(b) = cache.get(&key) {
         return *b as CeHandle;
     }
+    // t5-detach (gh #188 follow-up): m_self must NEVER be NULL — pybind's
+    // overload-chain sibling walk (initialize_generic) does
+    // PyCFunction_GET_SELF(rec->sibling) and pybind11_fails on NULL. A
+    // NULL-m_self block became reachable as a sibling through the ce_objproto
+    // foreign-token method face (torch's clone/detach def on TensorBase).
+    // DONOR CAPSULE: borrow the m_self of an existing REAL PyCMethod_New-mint
+    // (a live pybind function_record capsule — cpp_func_rec set). pybind
+    // reads a REAL record from it; the record's scope is a DIFFERENT
+    // registration → chain->scope.is(rec->scope) is false → chain = nullptr,
+    // SILENTLY (the CPython cross-scope sibling posture: "hide the parent's
+    // overloads"). Fallback NULL only when no donor exists yet (the docstr
+    // add-docstring receivers — never sibling-walked before any pybind fn
+    // exists... those run AFTER numpy/pybind mints, so the donor is live).
+    let donor = donor_pycfunc_self_capsule();
     // meth_index usize::MAX: no method-registry row (the dispatch route is
     // the marker, never this block's slot).
     let block = mint_layout_pycfunc(
         name,
         1, /* METH_VARARGS */
         foreign_fn_noop,
-        std::ptr::null_mut(),
+        donor,
         usize::MAX,
     );
     // Re-point the payload module from the mint default ("__pycmethod__")

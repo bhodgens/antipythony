@@ -1737,6 +1737,40 @@ fn string_items(l: &Gc<PyList>) -> Result<Vec<String>, Flow> {
 pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeRef>>, Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // t5-detach follow-on (gh #188 next stop): a FOREIGN-STATIC-TYPE
+            // class token (torch._C.TensorBase — the value_conv mint keyed
+            // by the foreign type-image address) has NO class_ref. CPython
+            // subclasses it freely (`class Tensor(TensorBase)`). Synthesize
+            // an object-derived TypeRef and cache it in class_ref (the
+            // builtin-base posture at the Type arm below) so subclassing,
+            // isinstance and super all resolve. The token identity is
+            // preserved (the cache lives ON the token).
+            let cached = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if cached.is_none()
+                && ap_ce::state::is_foreign_type_class_value(o)
+                && exc_class(interp, &o.name).is_none()
+            {
+                let flags = TypeFlags {
+                    slots: None,
+                    is_exception: false,
+                    builtin_exc: false,
+                };
+                let t = TypeObject::create(
+                    o.name.clone(),
+                    o.name.clone(),
+                    vec![object_class(interp)],
+                    PyDict::new(),
+                    flags,
+                    None,
+                )
+                .map_err(|_| raise("TypeError", "cannot synthesize foreign base class"))?;
+                *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                return Ok(Some(t));
+            }
             let t = o
                 .class_ref
                 .read()
