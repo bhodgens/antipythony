@@ -131,3 +131,24 @@ binaries used for gate evidence must now come from clean worktrees
 
 State at close of this arc: main + f86bc64d, round2 15/15 on a fresh
 build of the restored tree, ap-codegen-wasm suite re-run in flight.
+
+## FINAL LANDING STATE (2026-12-03 06:55 MST)
+
+- main: 28a88126 (+ f86bc64d round2 wasm, e080a636 mach guard, 28a88126 t10 fence, provenance re-declare, tracker).
+- Branches parked awaiting the sibling staged-set resolution (7+2 file overlap with main's index):
+  - fixwave-tail-land (83284d12): merge of bughunt-fixwave-20261202 into main — the codec decode errors=
+    fix, gh41 ladder, frame/interp tails, fuzz seeds. 72 suites green on the merged tree; gbk/euc_jp
+    backslashreplace probes byte-match CPython. THIS RESTORES the decode BackslashReplace the 2c147437
+    squash dropped (1d26b432 was not carried).
+  - fix-189 (c994b272): T5 stack = #188 detach faces + #189 numpy 71-face band + main merge. Census 63->0;
+    t5_numpy189 3/0, t5_detach 2/0, ap-ce 25 suites, name_resolution 26/0. Next T5 stop: numpy Py_mod_exec
+    silent -1 (instrumentation leaf, LANDABLE).
+  - perf-q1 (e7cb245c): P07 hex(big_int) direct formatter (0.797x -> 3.21x @48KiB, both rows PASS) +
+    int.to_bytes BE exercise (single-pass REJECTED on measurement, bulk kept; latent sign-carry bug caught
+    and fixed pre-landing; 1827-line battery byte-exact). Item 2 (quiet re-measures) deferred to a real
+    quiet window.
+- gh #190 final verdict: the "regression" was a measurement-context artifact; harness-graded anchor
+  1.1696x vs HEAD 1.1442x (2.3%, inside noise). Fence floor question filed on #191 (interim 1.10x
+  hard-fail live, 28a88126).
+- gh #188 #189 closed with evidence; #164 reopened (bytecode-tier residual live, exctable empty-range arc).
+- Owner decisions pending: gh #191 (7 items).
