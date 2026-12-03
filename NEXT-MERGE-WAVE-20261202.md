@@ -1,5 +1,47 @@
 # NEXT - merge-wave-20261202 (session record + handoff)
 
+## PERF COMPLETION PHASE - status 2026-12-03 (this file updated on main)
+
+Primitive-perf fleet results (origin/main, all gate-verified):
+
+- P06 str.join LANDED f07ddd3b: fused join dispatch + skip-rescan
+  ASCII mint + one-pass writer. join 1MiB 0.757 -> 1.153x (over
+  parity); 48KiB 0.596 -> 0.819x (honest residual: ~0.36us fused
+  dispatch floor on a ~3.4us row = tier-1 bytecode territory).
+- P08 sort LANDED f713f03f (57f98884): clone-free bigint comparator
+  (Int::cmp_ref), raw-Smi in-place sort, one-lock rebuild, direct
+  sorted() storage arm. ALL SIX rows now >= 1.00x CPython (was
+  0.76-0.98 on 48KiB). Gates: fix_sort 42/42, fix_sort2 90/90,
+  bughunt_gcfix_slice 13/13 + 4 more suites green.
+- Bench hygiene LANDED a65285df: gen_report.py (report.md zones now
+  generated from JSON, --check drift mode), fresh quiet-window 64-row
+  run (load 1.52 window; cures the 83-row contaminated merge
+  artifact), chart+report regenerated, PERF-DISPATCH-QUEUE.md
+  corrected per audit verdicts.
+- T121 scaling gate PASSED in a genuine quiet window (load 1.52,
+  "1 passed in 12.17s") - the #190 regression did NOT reproduce on
+  post-merge main.
+- Audit-verified closures: P07 int rows ALL PASS (hex a701849e, D&C
+  parse 97d2e45e landed earlier; to_bytes BE tail = unmerged
+  9955a5d4 on tier1-hp-micro, hygiene not perf); P08 "tier-1 sort
+  routing" queue item MISATTRIBUTED; memchr approved+landed (#67).
+
+## Perf goal remaining after the fleet (see #191 for owner decisions)
+
+- P09 dict x12 (0.16-0.33x): leaf perf-p09-dict in flight (epoch-based
+  lock-free reads). Deeper residual = per-instruction interpreter
+  overhead - 02.05 tier-1 territory, multi-session.
+- P10 json.loads x2 (0.40-0.44x): memchr landed; remaining lever =
+  PyDict-shaped nursery (owner decision in #191 item 1 second half).
+- P05 sha256 x2: needs #191 item 2 ruling (OpenSSL-class backend,
+  option A recommended). md5 = software ceiling (unfixable).
+- P01 base64 x8: documented unfixable on M2 Ultra (M5-Max hardware
+  bar; rows already 10-25x CPython). A target-policy ruling would
+  re-classify these as PASS-by-policy.
+- NOTE: the fresh 64-row bench run (a65285df) predates the P06/P08
+  landings - its sort/join rows show pre-landing numbers. ONE more
+  full run_bench.py on post-fleet main captures the true final state.
+
 ## What landed (origin/main b5e6e167, pushed 2026-12-02)
 
 All bughunt-20261128 campaign fix branches merged to main:
