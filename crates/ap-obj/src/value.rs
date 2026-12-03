@@ -283,6 +283,23 @@ impl PyString {
         })
     }
 
+    /// fp-join-fast (perf-p06): mint an ASCII string WITHOUT the `is_ascii`
+    /// rescan `new` pays. Caller MUST have proven every byte ASCII (the
+    /// join writer's all-ASCII lane proves sep + every piece before
+    /// calling). Debug assertion pins the contract; release builds skip
+    /// the scan (a 1MiB join was paying a third full-buffer scan — after
+    /// the writer's pre-check and the push_str — for a fact already
+    /// established).
+    pub fn new_ascii(s: impl Into<Box<str>>) -> Gc<PyString> {
+        let s = s.into();
+        debug_assert!(s.is_ascii(), "new_ascii called with non-ASCII payload");
+        Gc::new(PyString {
+            repr: StrRepr::Ascii(s),
+            cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
+            cached_hash: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+
     /// B2/F1: build from WTF-8 bytes (surrogates allowed).
     ///
     /// Surrogate-free payloads are classified exactly like [`Self::new`]

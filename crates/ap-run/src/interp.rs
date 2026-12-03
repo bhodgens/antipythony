@@ -3986,6 +3986,92 @@ pub(crate) fn eval_expr(
                     }
                 }
             }
+            // perf-p06 (fp-join-fast tier 2): fused `str.join(iterable)` on a
+            // side-effect-free receiver expression. Same disease issue #39
+            // fixed for `d.get`: the generic route walks attr_get's full
+            // ~1200-line walk (the Str receiver is NOT fast-path-eligible at
+            // the top arm) to the flat mint — a FRESH BoundMethod + GC
+            // registry insert per read (the documented ~1.5us mint floor) —
+            // then four dispatch levels (call_value -> BoundMethod arm ->
+            // call_method_kw -> join arm) for what CPython compiles to a
+            // LOAD_METHOD/CALL pair that allocates nothing. Measured: join
+            // dispatch floor 2.7us vs CPython 0.032us (empty-list join
+            // micro-probe, release). The fused arm runs the EXACT same
+            // terminal the composed route did: the `(Value::Str, "join")`
+            // arm of methods::call_method. Gated to: no kwargs, exactly 1
+            // positional arg, attr name "join", and a receiver expression
+            // whose re-evaluation has no observable side effects (Name or a
+            // str Constant — the two shapes every hot join rides: sep is a
+            // global/Name or a literal). The receiver Value must be EXACTLY
+            // Value::Str (str subclasses keep the composed route: their
+            // str_derived_payload unwrap + payload rebinding is not
+            // replicated here). Eval order matches the generic route:
+            // receiver, then args; the TypeError for a non-str arg piece is
+            // raised by the SAME arm, with the same message/index.
+            if matches!(f.as_ref(), Expr::Attribute(_, attr, _) if attr == "join")
+                && matches!(args.as_slice(), [Arg::Pos(_)])
+            {
+                if let Expr::Attribute(obj_e, _, attr_line) = f.as_ref() {
+                    let side_effect_free = matches!(
+                        obj_e.as_ref(),
+                        Expr::Name(_) | Expr::LitStr(_) | Expr::LitWtf8(_)
+                    );
+                    if side_effect_free {
+                        if let Value::Str(evaluated_sep_value) =
+                            eval_expr(interp, frame, obj_e, reg)?
+                        {
+                            // s016c parity: publish the ATTRIBUTE line after
+                            // receiver eval, before args (mirrors the #39 arm).
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let Arg::Pos(piece_e) = &args[0] else {
+                                unreachable!("gated exactly-1-positional")
+                            };
+                            let argv = eval_expr(interp, frame, piece_e, reg)?;
+                            // Recursion-accounting parity: the composed route
+                            // paid one call_value (enter/exit) for the
+                            // BoundMethod call; mirror it so a user __iter__ /
+                            // __getitem__ recursing through the iterable sees
+                            // the same guard-frame depth (the #39 discipline).
+                            // perf-p06 gate: a LIST arg runs NO user code
+                            // inside join (fp-join-fast reads the storage
+                            // directly; a non-str piece raises TypeError
+                            // without any callback), so the guard frame is
+                            // unobservable there — skip its mutex hop. Every
+                            // other iterable (generators, dict views, user
+                            // __iter__) keeps the exact composed parity.
+                            let list_fast = matches!(argv, Value::List(_));
+                            if !list_fast {
+                                interp.enter_call()?;
+                            }
+                            let sep_v = Value::Str(evaluated_sep_value);
+                            let r = crate::methods::call_method(
+                                interp,
+                                &sep_v,
+                                "join",
+                                std::slice::from_ref(&argv),
+                            );
+                            if !list_fast {
+                                interp.exit_call();
+                            }
+                            // call_method returns Some(Ok/Err) for every
+                            // (Value::Str, "join") shape (arity errors, item
+                            // TypeErrors included); None is unreachable for a
+                            // Str receiver + "join" — fall through to the
+                            // generic route if it somehow is (defensive, keeps
+                            // behavior byte-identical).
+                            if let Some(r) = r {
+                                return r;
+                            }
+                            return Err(raise(
+                                "AttributeError",
+                                "'str' object has no attribute 'join'",
+                            ));
+                        }
+                    }
+                }
+            }
             // T1 (typing_extensions): `abc.ABCMeta.__new__(mcls, ...)` — an
             // UNBOUND user function fetched off a class. Zero-arg super()
             // inside it needs the defining class staged; bound-method

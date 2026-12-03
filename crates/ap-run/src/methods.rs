@@ -1991,13 +1991,19 @@ pub fn call_method(
                 // the mutable-alias hazard of a joined str subclass cannot
                 // materialize (join never calls back into Python).
                 let items = l.items();
-                let mut refs: Vec<&Value> = Vec::with_capacity(items.len());
+                // perf-p06: iterate the item slice DIRECTLY (two passes:
+                // size+shape check, then write) instead of materializing a
+                // Vec<&Value> mirror first — a 48KiB join carries ~860
+                // pieces, and the mirror was a heap alloc + second copy of
+                // every pointer on the hottest row. The TypeError shape
+                // (index + type_name message) is identical.
                 let mut total = 0usize;
+                let mut all_ascii = s.is_ascii();
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
                             total += x.as_bytes().len();
-                            refs.push(p);
+                            all_ascii &= x.is_ascii();
                         }
                         other => {
                             return Some(Err(raise(
@@ -2011,7 +2017,7 @@ pub fn call_method(
                         }
                     }
                 }
-                return Some(Ok(str_join_writer(s, &refs, total)));
+                return Some(Ok(str_join_writer_items(s, &items, total, all_ascii)));
             }
             // Generic iterable path (unchanged): accepts generators, tuples,
             // dicts, and any user iterable via the public protocol.
@@ -2821,22 +2827,62 @@ fn str_case_fast(s: &Gc<PyString>, upper: bool) -> Gc<PyString> {
     }))
 }
 
-/// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
-/// homogeneous-list fast path and the generic iterable path hand it the
-/// same borrowed pieces, so output bytes cannot diverge between them.
-fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+/// fp-join-fast (perf-p06): the LIST-path writer. Takes the item slice
+/// behind the ItemsRef guard directly plus the caller-computed total byte
+/// length and all-ASCII verdict (one pass computed both), so the join pays
+/// no Vec<&Value> mirror alloc and no second ASCII scan. Byte output is
+/// identical to `str_join_writer`'s lanes: the ASCII lane writes the same
+/// pre-sized String, the general lane the same WTF-8 buffer.
+fn str_join_writer_items(
+    sep: &Gc<PyString>,
+    items: &[Value],
+    total: usize,
+    all_ascii: bool,
+) -> Value {
+    if all_ascii {
+        // issue #98 lane: every piece + sep proven ASCII — no surrogate is
+        // constructible, so skip the from_wtf8 UTF-8 validation. new_ascii
+        // pins the already-established fact (skips `new`'s full-buffer
+        // is_ascii rescan — a third pass over a 1MiB join).
+        let sep_s = sep.as_str();
+        let mut out = String::with_capacity(total + sep_s.len() * items.len().saturating_sub(1));
+        for (n, piece) in items.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        return Value::Str(PyString::new_ascii(out));
+    }
     // B2/F1 step 11: pieces are WTF-8 BYTES (a piece may carry a lone
     // surrogate; a `str` cannot). Every non-surrogate piece lands
     // byte-identical to the old writer.
-    // issue #98: all-ASCII shape (separator + every piece) — no surrogate is
-    // constructible, so skip the full-buffer UTF-8 validation that
-    // from_wtf8 pays per join and use the pre-B2 String writer directly.
-    if sep.is_ascii()
+    let sep_b = sep.as_bytes();
+    let mut out = Vec::with_capacity(total + sep_b.len() * items.len().saturating_sub(1));
+    for (n, piece) in items.iter().enumerate() {
+        if n > 0 {
+            out.extend_from_slice(sep_b);
+        }
+        if let Value::Str(x) = piece {
+            out.extend_from_slice(x.as_bytes());
+        }
+    }
+    Value::Str(PyString::from_wtf8(out))
+}
+
+/// fp-join-fast: the shared pre-sized writer for `str.join` (GENERIC
+/// iterable path: generators/tuples/dicts/user iterables via collect).
+/// The homogeneous-list path uses `str_join_writer_items` (no mirror Vec).
+/// Byte output of the two writers is identical for identical pieces.
+fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+    let sep_s = sep.as_str();
+    let ascii = sep.is_ascii()
         && parts
             .iter()
-            .all(|p| matches!(p, Value::Str(x) if x.is_ascii()))
-    {
-        let sep_s = sep.as_str();
+            .all(|p| matches!(p, Value::Str(x) if x.is_ascii()));
+    if ascii {
         let mut out = String::with_capacity(total + sep_s.len() * parts.len().saturating_sub(1));
         for (n, piece) in parts.iter().enumerate() {
             if n > 0 {
@@ -2846,7 +2892,9 @@ fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value 
                 out.push_str(x.as_str());
             }
         }
-        return Value::Str(PyString::new(out));
+        // perf-p06: the lane PROVED sep + every piece ASCII; new_ascii
+        // skips `new`'s redundant full-buffer is_ascii rescan.
+        return Value::Str(PyString::new_ascii(out));
     }
     let sep = sep.as_bytes();
     let mut out = Vec::with_capacity(total + sep.len() * parts.len().saturating_sub(1));
