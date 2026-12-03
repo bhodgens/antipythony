@@ -229,28 +229,14 @@ pub(crate) fn bom_offset_unicode_error(f: Flow, orig: &[u8], base: usize, label:
 }
 
 pub(crate) fn collect(v: &Value) -> Result<Vec<Value>, Flow> {
+    // #141 follow-up: delegate to the canonical fallible drain instead of
+    // hand-rolling a second copy of the drain logic. Behavior-identical to
+    // the previous body (same CallFn pull-through from 02.08f/s020, same
+    // next()-loop for the generic case) — one source of truth for
+    // producer-error propagation (CPython parity: a raised error surfaces
+    // instead of yielding a truncated container).
     let it = crate::interp::iterable_of_public(v)?;
-    // 02.08f (s020): CallFn iterators (iter(callable, sentinel)) need interp
-    // to invoke the callable — pull through pull_iter (registered id), else
-    // .next() answers None and itertools.chain sees a bogus-empty source.
-    if matches!(
-        &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
-        crate::iter::IterState::CallFn { .. }
-    ) {
-        let interp = crate::interp::current_interp_for_bindings_pub();
-        if let Some(id) = it.table_id.get() {
-            let mut out = Vec::new();
-            while let Some(x) = crate::interp::pull_iter_pub(&interp, id)? {
-                out.push(x);
-            }
-            return Ok(out);
-        }
-    }
-    let mut out = Vec::new();
-    while let Some(x) = it.next() {
-        out.push(x);
-    }
-    Ok(out)
+    crate::iter::collect_result(&it)
 }
 
 pub(crate) fn truthy(v: &Value) -> bool {
@@ -640,6 +626,11 @@ impl NativeIterState {
             }
             NativeIterState::Starmap { items, func } => {
                 let x = items.next()?;
+                // #141 keep-decision: collect's producer error is swallowed to
+                // exhaustion here because NativeIterState::next is infallible
+                // (Option<Value>, same as the Map arm's call_named().ok()).
+                // Propagating needs an iterator-surface signature change —
+                // out of scope for the eager-collector migration.
                 let args = collect(&x).ok()?;
                 call_named(func, &args).ok()
             }
