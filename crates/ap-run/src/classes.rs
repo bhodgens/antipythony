@@ -4241,6 +4241,25 @@ fn class_attr_get(
             }
             return Ok(Value::Tuple(Gc::new(Tuple(items))));
         }
+        "__base__" => {
+            // t5-exec leaf (gh #189 successor chain): numpy's
+            // _exceptions.py `_display_as_base` reads cls.__base__.__name__
+            // at module-exec time, and the numpy exec slot's npy_import
+            // ("numpy._core._exceptions") crossed this during the exec-slot
+            // walk. CPython semantics (typeobject.c): the FIRST base in
+            // __bases__; a direct base-less class (object itself) answers
+            // None. Serve the same fallback as __bases__ (an empty bases
+            // list means the direct base is object).
+            if t.name == "object" {
+                return Ok(Value::None);
+            }
+            let base = t
+                .bases
+                .first()
+                .map(class_value_for)
+                .unwrap_or_else(|| class_value_for(&object_class(interp)));
+            return Ok(base);
+        }
         "__mro__" => {
             let items: Vec<Value> = t.mro.lock().unwrap().iter().map(class_value_for).collect();
             return Ok(Value::Tuple(Gc::new(Tuple(items))));

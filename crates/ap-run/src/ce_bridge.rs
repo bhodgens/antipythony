@@ -1256,13 +1256,23 @@ fn ensure_loaded(name: &str) -> bool {
             );
             return false;
         }
-        let f: unsafe extern "C" fn() -> PyObjPtr = std::mem::transmute(init);
-        let r = f();
-        if r.is_null() {
-            // error state set by the init
-            return false;
+        // t5-exec leaf: route the PyInit result through the SAME two-dialect
+        // conversion as the importer's Found::Extension arm. The old direct
+        // call left MULTI-PHASE (CPython-layout PyModuleDef) results
+        // UNCONVERTED — no slot walk, no registration — so a top-level
+        // extension .so on the sys.path roots failed with "init failed"
+        // while the identical .so imported fine as a DOTTED submodule (the
+        // find_submodule → Found::Extension → dlopen_and_run_pyinit route).
+        // ONE OWNER: dlopen_and_run_pyinit (handles both init dialects,
+        // runs the Py_mod_exec slots, registers + rekeys).
+        let lib_s = lib.to_string_lossy().into_owned();
+        match ap_ce::exports_dlopen::dlopen_and_run_pyinit(&lib_s, name) {
+            Ok(()) => true,
+            Err((class, msg)) => {
+                ap_ce::state::err_set(&class, msg);
+                false
+            }
         }
-        true
     }
 }
 
