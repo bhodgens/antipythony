@@ -17098,6 +17098,37 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     // reads attr.__doc__ on ANY value — bools, frozensets, weaksets):
     // every CPython object exposes __doc__; primitives carry None. Handled
     // up front so per-kind arms that Ok(None) don't turn it AttributeError.
+    // t5-detach (gh #188): BEFORE the __doc__ arm — the FOREIGN-STATIC-TYPE
+    // class-token method face. torch's TensorBase token (the value_conv
+    // mint keyed by the foreign type-image address) answers its PyMethodDef
+    // rows (detach/clone/... — the image's tp_methods table, walked into
+    // the method registry by the foreign-type AddType face) with the
+    // module-dotted marker. torch/_tensor.py:799's `_C.TensorBase.detach`
+    // (inside functools.update_wrapper) is the wall this clears. Gates:
+    // dotted token name + foreign-type token identity + non-dunder name +
+    // a registry row for (dotted-module, name) — the CPython posture
+    // (tp_dict lookup) as closely as the bridge models it.
+    if let Value::Obj(o) = obj {
+        // Dunders ARE served here (registry-row gated below): the CPython
+        // posture answers tp_dict names including __idiv__/__ipow__ (the
+        // update_wrapper assigned loop reads them; a miss is caught by its
+        // except AttributeError). The dunder-safety concern is the C-FACE
+        // path only (pybind's class_::def sibling fetch — kept gated there).
+        if o.kind == ap_obj::ObjKind::UserClass
+            && o.name.contains('.')
+            && ap_ce::state::is_foreign_type_class_value(o)
+        {
+            if let Some((module, _bare)) = o.name.rsplit_once('.') {
+                if ap_ce::api::find_method(module, name).is_some() {
+                    let marker = ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("{}.{}", module, name),
+                    );
+                    return Ok(Some(Value::Obj(marker)));
+                }
+            }
+        }
+    }
     if name == "__doc__" {
         // T1-d fix: a Function with an explicit __doc__ attr (wraps /
         // _appendToDocstring write) must answer with IT, not the None

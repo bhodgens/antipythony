@@ -511,6 +511,26 @@ pub fn heaptype_block_for_class_value(
         })
 }
 
+/// t5-detach (gh #188): is `o` the identity-stable class Value minted FOR a
+/// foreign static type-image block (the value_conv mint keyed by block
+/// address in block_class_values)? The ce_objproto class-token method face
+/// must fire ONLY on these tokens: a plain UserClass receiver answering a
+/// module-dotted marker there poisons pybind's overload-chain sibling
+/// fetches (getattr(scope, name) on the class scope must MISS the way
+/// CPython's does — a marker round-trips into a NULL-m_self PyCFunction
+/// block and pybind's GET_SELF read nulls).
+pub fn is_foreign_type_class_value(o: &std::sync::Arc<ap_obj::object::PyObject>) -> bool {
+    let me = std::sync::Arc::as_ptr(o) as *const u8 as usize;
+    block_class_values()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .any(|v| match v {
+            ap_obj::value::Value::Obj(io) => std::sync::Arc::as_ptr(io) as *const u8 as usize == me,
+            _ => false,
+        })
+}
+
 /// The plain CeObject Type-token registry (T5-RELSGV): Type mints whose
 /// ob_type WORD is the PyType_Type cell — visually identical to a foreign
 /// PyTypeObject. The to_value foreign-type sniff must not borrow these as

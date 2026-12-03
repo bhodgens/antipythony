@@ -31,6 +31,34 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // libtorch objects arriving through pybind's repr/str walk) are NOT
     // CeObjects; borrowing their words produced the garbage-payload SIGBUS
     // family. Answer a repr-plausible token for them instead of borrowing.
+    // t5-detach (gh #188): EXCEPT when the foreign image IS a TYPE —
+    // torch's PyInit adds THPVariableClass (torch._C.TensorBase) through
+    // PyModule_AddObject and the ns must hold a type-object Value, not a
+    // repr str (the str ns entry made the torch/_tensor.py:799 class body's
+    // `_C.TensorBase.detach` read raise AttributeError 'str' object has no
+    // attribute 'detach'). Face: the same identity-stable class Value the
+    // foreign-type arm below mints (ob_type = our PyType_Type cell OR the
+    // apx_foreign_cpython_type TYPE-shaped probe fires: a static type with
+    // a plausible tp_name, including the metaclass'd TensorBase posture
+    // whose ob_type is another foreign static image).
+    if !crate::state::is_minted(h) && crate::exports_pyfunc::apx_foreign_type_probe(h) {
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
+        let name =
+            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
+        crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(h as usize, v.clone());
+        return Some(v);
+    }
     if !crate::state::is_minted(h) {
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
