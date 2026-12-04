@@ -14453,6 +14453,13 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
 
 fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     match alg {
+        // perf-p05-sha: sha256/md5 route through the system-crypto backend
+        // when the `crypto-ffi` feature is on (CommonCrypto on macOS /
+        // OpenSSL elsewhere; ruling #191 item 2). Digests are standard, so
+        // the backend is byte-identical to the pure-Rust crates (the
+        // crypto_backend unit test cross-checks them on every build).
+        "md5" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::md5_hex(data),
+        "sha256" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha256_hex(data),
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
@@ -14540,6 +14547,27 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     }
 }
 
+/// perf-p05-sha: RAW digest bytes for the hasher-object surface. The
+/// `digest()` method used to compute hex_digest_of then hex_bytes() it —
+/// a pointless 64-chars-per-32-bytes encode + re-decode loop per call.
+/// With `crypto-ffi` the backend returns raw bytes directly; the pure-Rust
+/// fallback keeps the (correct, slower) hex round-trip.
+fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "md5" => crate::crypto_backend::md5_digest(data).to_vec(),
+            "sha256" => crate::crypto_backend::sha256_digest(data).to_vec(),
+            _ => hex_bytes(&hex_digest_of(alg, data)),
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg; // used only via hex_digest_of below
+        hex_bytes(&hex_digest_of(alg, data))
+    }
+}
+
 fn bytes_arg(v: &Value) -> Result<Vec<u8>, Flow> {
     match v {
         Value::Bytes(b) => Ok((**b).clone()),
@@ -14559,7 +14587,18 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         match name {
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // perf-p05-sha: zero-copy ctor fast path. bytes_arg CLONES the
+                // whole input (bytes_arg(Value::Bytes) -> (**b).clone()); for a
+                // Bytes argument we can share the caller's Gc handle instead —
+                // one Arc refcount bump, no memcpy. A plain str arg still goes
+                // through bytes_arg (it must encode first, which allocates a
+                // fresh buffer anyway). Buffer aliases are SAFE here: hasher
+                // state is append-only via Arc::try_unwrap-or-clone (see the
+                // update arm below); digest/hexdigest only read.
+                let data_val = match required(args, name)? {
+                    v @ Value::Bytes(_) => v.clone(),
+                    v => Value::Bytes(Gc::new(bytes_arg(&v)?)),
+                };
                 // Issue #5: REAL hasher object model — the accumulated data
                 // rides <data> (like the shake XOF arm) so update()/copy()
                 // are live; digest/hexdigest COMPUTE per call instead of
@@ -14567,7 +14606,7 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    let _ = attrs.set(s("<data>"), data_val);
                     let _ = attrs.set(s("<alg>"), s(name));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(
@@ -19155,6 +19194,13 @@ fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
     }
 }
 
+/// perf-p05-sha: pop the hasher's `<data>` state out of the receiver's attrs
+/// (the dict refcount drops — enabling the Arc::try_unwrap in-place append).
+fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
+    let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    attrs.pop(&s("<data>"))
+}
+
 /// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
 /// marker dispatch reads/mutates the receiver's live <data> buffer).
 fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
@@ -19224,6 +19270,17 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             _ => Err(raise("SystemError", "hasher state lost")),
         }
     };
+    // perf-p05-sha: BORROWED read for digest/hexdigest — the old data_of()
+    // path CLONED the whole accumulated buffer per digest call (a full memcpy
+    // of a 1MiB row before hashing it). The closure hands the backend a
+    // slice borrowed from the attrs lock guard, dropping the guard after.
+    let with_data = |f: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>, Flow>| -> Result<Vec<u8>, Flow> {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&s("<data>")) {
+            Some(Value::Bytes(b)) => f(b.as_ref()),
+            _ => Err(raise("SystemError", "hasher state lost")),
+        }
+    };
     let set_data = |new: Vec<u8>| {
         let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(new)));
@@ -19235,18 +19292,37 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             hex_digest_of(&alg, data)
         }
     };
+    // perf-p05-sha: raw-byte digest path (sha256/md5 + crypto-ffi skip the
+    // hex encode/re-decode round-trip the old shape paid per digest() call).
+    let compute_raw = |data: &[u8]| -> Vec<u8> {
+        if is_blake {
+            hex_bytes(&blake2_variable_hex(&alg, data, ds, &key, &salt, &person))
+        } else {
+            digest_bytes_of(&alg, data)
+        }
+    };
     let r: BResult = (|| -> BResult {
         match op {
             "hexdigest" => {
-                let data = data_of()?;
-                Ok(s(compute_hex(&data)))
+                let mut out: Option<String> = None;
+                with_data(&mut |data| {
+                    out = Some(compute_hex(data));
+                    Ok(Vec::new())
+                })?;
+                Ok(s(out.unwrap_or_default()))
             }
             "digest" => {
-                let data = data_of()?;
-                Ok(Value::Bytes(Gc::new(hex_bytes(&compute_hex(&data)))))
+                let out = with_data(&mut |data| Ok(compute_raw(data)))?;
+                Ok(Value::Bytes(Gc::new(out)))
             }
             "update" => {
-                let mut data = data_of()?;
+                // perf-p05-sha: in-place append (the F3 stream-write pattern):
+                // when the hash object's dict is the ONLY holder of the state
+                // Gc, take the Vec out via Arc::try_unwrap, extend in place,
+                // re-set — zero copies while appending. Aliased buffers (e.g.
+                // the ctor's zero-copy share of the caller's bytes when a live
+                // b"" reference still holds the same Gc) fall back to
+                // clone+extend, byte-identical either way.
                 let chunk = match args.get(1) {
                     Some(Value::Bytes(b)) => b.as_ref().clone(),
                     // CPython 3.14 update(str): "Strings must be encoded
@@ -19271,6 +19347,16 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                             "HASH.update() takes exactly one argument (0 given)",
                         ))
                     }
+                };
+                // In-place append: pop the old state (the dict ref drops),
+                // take the Vec when uniquely held, extend, re-set.
+                let popped = attrs_pop_data(&recv);
+                let mut data = match popped {
+                    Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
+                        Ok(v) => v,
+                        Err(b) => b.as_ref().clone(),
+                    },
+                    _ => Vec::new(),
                 };
                 data.extend_from_slice(&chunk);
                 set_data(data);

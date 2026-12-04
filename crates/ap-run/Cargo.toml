@@ -47,6 +47,13 @@ libm = "0.2"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = { version = "0.10", features = ["asm-aarch64"] }
+# perf-p05-sha (ruling #191 item 2): system-crypto backend for the sha256/md5
+# rows behind the opt-in `crypto-ffi` feature. macOS uses CommonCrypto via
+# extern "C" (libSystem, zero new deps); other native targets take the
+# openssl crate (system OpenSSL) through this OPTIONAL dep, activated only by
+# the feature. Default builds (and wasm) keep pure-Rust sha2/md-5 — the
+# Wasm constraint (master.md) makes system-lib backends native-only.
+openssl = { version = "0.10", optional = true }
 # A-2 (RustPython adaptation wave 2): sha3/shake (RustCrypto sha3) +
 # blake2b/blake2s (RustCrypto blake2) for the hashlib algorithm layer;
 # flate2 for the zlib one-shot surface (adler32/crc32/compress/decompress).
@@ -82,6 +89,14 @@ bzip2 = "0.6"
 # codecs (MIT/Apache). Encoder output may differ byte-wise from liblzma;
 # DECODE of CPython-produced bytes is exact (the hard-exact contract).
 lzma-rs = { version = "0.3", features = ["raw_decoder"] }
+
+# perf-p05-sha: the opt-in system-crypto backend flag (CommonCrypto/OpenSSL
+# for sha256+md5; see the openssl dep note above + src/crypto_backend.rs).
+# macOS resolves CommonCrypto through the already-linked libSystem (zero new
+# graph nodes); non-macOS native pulls the optional openssl crate. Default +
+# wasm32 builds never activate it (pure-Rust sha2/md-5 stay the base).
+[features]
+crypto-ffi = ["dep:openssl"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

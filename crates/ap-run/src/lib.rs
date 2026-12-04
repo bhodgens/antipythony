@@ -29,6 +29,10 @@ pub mod ce_bridge;
 pub mod ce_objproto;
 pub mod cell_slot;
 pub mod classes;
+// perf-p05-sha (ruling #191 item 2): system-crypto sha256/md5 backend behind
+// the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
+// default + wasm keep pure-Rust sha2/md-5.
+pub mod crypto_backend;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
