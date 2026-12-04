@@ -4373,13 +4373,28 @@ pub(crate) fn eval_expr(
                                                         ),
                                                     )))
                                                 } else {
-                                                    Ok(Value::Str(PyString::new(
-                                                        crate::builtins_modules::fused_hex_digest(
-                                                            alg.as_str(),
-                                                            data,
-                                                        )
-                                                        .as_str(),
-                                                    )))
+                                                    // perf-p05-wrap2: the fixed-size
+                                                    // rows (sha256/md5) encode hex
+                                                    // via the 512-entry table and
+                                                    // mint with new_ascii (payload
+                                                    // proven ASCII by the table);
+                                                    // other algs keep the generic
+                                                    // path (both byte-identical).
+                                                    match crate::builtins_modules::fused_hex_digest_fixed(
+                                                        alg.as_str(),
+                                                        data,
+                                                    ) {
+                                                        Some(hex) => Ok(Value::Str(
+                                                            ap_obj::PyString::new_ascii(hex),
+                                                        )),
+                                                        None => Ok(Value::Str(PyString::new(
+                                                            crate::builtins_modules::fused_hex_digest(
+                                                                alg.as_str(),
+                                                                data,
+                                                            )
+                                                            .as_str(),
+                                                        ))),
+                                                    }
                                                 };
                                                 interp.exit_call();
                                                 if fused_hashlib_trace {

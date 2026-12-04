@@ -14674,6 +14674,29 @@ pub fn fused_hex_digest(alg: &str, data: &[u8]) -> String {
     hex_digest_of(alg, data)
 }
 
+/// perf-p05-wrap2: FIXED-SIZE hexdigest for the fused chain arm. sha256/md5
+/// return through crypto_backend's 512-entry two-chars-per-byte table encode
+/// (single pass, no per-char push; the payload is lowercase hex => proven
+/// ASCII, so the arm mints it with PyString::new_ascii — no is_ascii rescan).
+/// Every other algorithm keeps the generic hex_digest_of (variable sizes,
+/// shake, etc.) — those shapes don't ride the hot rows.
+pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "sha256" => Some(crate::crypto_backend::sha256_hex_fixed(data)),
+            "md5" => Some(crate::crypto_backend::md5_hex_fixed(data)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg;
+        let _ = data;
+        None
+    }
+}
+
 fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
     #[cfg(feature = "crypto-ffi")]
     {
