@@ -786,6 +786,22 @@ impl PyList {
         l
     }
 
+    /// perf-p10-nursery (APX_JSON_NURSERY): UNREGISTERED mint from a fully
+    /// built element vector — the json.loads nursery path for INNER arrays.
+    /// Same soundness argument as PyDict::new_nursery_sized: cycle-free DAG
+    /// edge-internal to the registered root, no user hooks on the path,
+    /// `edges_of`'s push_tracked filter keeps the collector's view exact.
+    /// Elements are already classified (a parse tree's arrays carry Values;
+    /// an all-Smi array stays boxed here — smi_demote would fire on the
+    /// first mutation exactly as before).
+    pub fn from_vec_nursery(items: Vec<Value>) -> Gc<PyList> {
+        let (storage, _) = smi_storage_of(items);
+        Gc::new(PyList {
+            items: Mutex::new(storage),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
     #[allow(clippy::len_without_is_empty)] // is_empty would extend the public surface beyond the CPython-parity API
     pub fn len(&self) -> usize {
         self.items.lock().unwrap_or_else(|p| p.into_inner()).len()

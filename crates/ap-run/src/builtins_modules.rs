@@ -8161,6 +8161,19 @@ struct JsonParser<'a> {
     /// key-heavy docs). Purely internal (capacity memo), so key VALUES and
     /// parse output are unaffected.
     key_memo: std::collections::HashMap<Vec<u8>, Value, FxBuildHasher>,
+    /// perf-p10-nursery: NURSERY mode (APX_JSON_NURSERY=1, requires no
+    /// parse_float / object_pairs_hook / cls). Inner containers mint
+    /// UNREGISTERED + pre-sized (PyDict::new_nursery_sized /
+    /// PyList::from_vec_nursery); the ROOT container is registered ONCE
+    /// here at parse end (instead of ~1 registration per container).
+    /// Soundness: the parse tree is a cycle-free DAG whose edges are all
+    /// internal to the root; `edges_of`'s push_tracked filter makes
+    /// unregistered children invisible to the collector (they die by pure
+    /// Arc when the root dies); a mid-parse error drops the partial tree
+    /// unregistered — same pure-Arc story. Output VALUES are identical
+    /// in both modes; only registration observability of inner containers
+    /// differs (gc.is_tracked), which is why this is flag-gated.
+    nursery: bool,
 }
 
 /// issue #67: FxHash (multiply-xor, the RustPython/rustc-internal family)
@@ -8664,7 +8677,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(list(items));
+            return Ok(self.finish_array(items));
         }
         loop {
             items.push(self.parse_value()?);
@@ -8684,17 +8697,35 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(list(items));
+                    return Ok(self.finish_array(items));
                 }
                 _ => return Err(json_error2("Expecting ',' delimiter", self.bytes, self.pos)),
             }
         }
     }
+    /// perf-p10-nursery: the one place an array Value is minted. Nursery
+    /// mode: UNREGISTERED (from_vec_nursery). Classic mode: registered
+    /// from_vec — byte-identical shapes, only registration differs.
+    fn finish_array(&self, items: Vec<Value>) -> Value {
+        if self.nursery {
+            Value::List(PyList::from_vec_nursery(items))
+        } else {
+            list(items)
+        }
+    }
     fn parse_object(&mut self) -> Result<Value, Flow> {
         self.expect(b'{', "Expecting value")?;
-        let d = PyDict::new();
-        // ppfix-json: pre-size the pairs vec (precount on ',' vs '}').
+        // perf-p10-nursery: pre-size the DICT at mint (the hint was already
+        // computed for the pairs vec — apply it to the dict's slot table
+        // too; `capacity_for` reproduces resize's own capacity policy, so
+        // the post-build table shape is identical to the growth path's and
+        // the ~log2(hint) resize re-probe chain disappears).
         let hint = self.precount(b',', b'}');
+        let d = if self.nursery {
+            PyDict::new_nursery_sized(hint)
+        } else {
+            PyDict::new_sized(hint)
+        };
         let mut pairs: Vec<Value> = Vec::with_capacity(hint);
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -8855,17 +8886,50 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let object_pairs_hook = kw(kwargs, "object_pairs_hook")
         .map(callable_name_pub)
         .transpose()?;
+    // perf-p10-nursery: nursery mode gates on the absence of every
+    // mid-parse user hook (a hook receives parsed sub-trees while the
+    // root is still being built — the only way a reference to an
+    // unregistered child can escape the tree edge set, which is the
+    // invariant root-only registration rests on). Hooks present ->
+    // silent fallback to the classic per-container-tracked shape.
+    // DEFAULT ON (perf-p10-nursery gate legs 2026-12-03, quiet window
+    // load 3.5, 3-run median on/off: 1MiB 1.165x (legs 1.115/1.165/1.193,
+    // all >= 1.0), 48KiB 1.041x — the >=1.15x-rows-measured land rule
+    // from the #81 pre-registration fires on the 1MiB row).
+    // APX_JSON_NURSERY=0 opts out (restores per-container registration);
+    // =1 forces it on the hook-free path (same as default).
+    let nursery_flag = match std::env::var_os("APX_JSON_NURSERY") {
+        None => true,
+        Some(v) => v != *"0",
+    };
+    let nursery = nursery_flag && parse_float.is_none() && object_pairs_hook.is_none();
     let mut p = JsonParser {
         bytes: doc_bytes,
         pos: 0,
         parse_float,
         object_pairs_hook,
         key_memo: std::collections::HashMap::default(),
+        nursery,
     };
     let out = p.parse_value()?;
     p.skip_ws();
     if p.pos != doc_bytes.len() {
         return Err(json_error2("Extra data", doc_bytes, p.pos));
+    }
+    // perf-p10-nursery: the single root registration (the classic path
+    // registered every container as it was minted — including the root;
+    // in nursery mode the root mint skipped registration too, so the
+    // ledger never sees this parse at all until here). Container roots
+    // only: scalar/str roots are untracked in BOTH modes (the classic
+    // mints never registered them), and registering a str would flip
+    // gc.is_tracked on it.
+    if nursery
+        && matches!(
+            out,
+            Value::Dict(_) | Value::List(_) | Value::Set(_) | Value::Frozen(_)
+        )
+    {
+        ap_obj::gc_gate::gc_register_pub(&out);
     }
     Ok(out)
 }
