@@ -88,6 +88,36 @@ pub fn run_module(
     // embedders that call run_module without going through a bin main
     // (all bins call rss_guard::start() which snapshots earlier).
     ap_obj::debug_flags::snapshot();
+    // gh-t5-stdout-order: PYTHONUNBUFFERED (CPython -u) — after any buffered
+    // libc stdio has been flushed, setvbuf stdout UNBUFFERED so a C
+    // extension's fprintf(stdout,...) hits fd 1 immediately, ordered with the
+    // interpreter's write-through sys.stdout writes (frame.rs
+    // write_out_bytes). Empty string / "0" keep the buffered behavior
+    // (CPython env-bool semantics), any other value unbuffered.
+    let apx_unbuffered = match std::env::var("PYTHONUNBUFFERED") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    };
+    if apx_unbuffered {
+        unsafe {
+            // SAFETY: before interpreter execution; fd 1 is open in any
+            // process that called run_module. libc exposes setvbuf but not
+            // the stdout FILE* itself, hence the local extern. On Darwin
+            // `stdout` is a macro for the `__stdoutp` global (libc crate has
+            // no binding — see rust-lang/libc#1073).
+            #[cfg(target_os = "macos")]
+            extern "C" {
+                #[link_name = "__stdoutp"]
+                static mut stdout: *mut libc::FILE;
+            }
+            #[cfg(not(target_os = "macos"))]
+            extern "C" {
+                static mut stdout: *mut libc::FILE;
+            }
+            libc::fflush(std::ptr::null_mut());
+            libc::setvbuf(stdout, std::ptr::null_mut(), libc::_IONBF, 0);
+        }
+    }
     // 10.02: record the script dir so the C-extension dlopen seam can find
     // lib<mod>.so next to the running script.
     if let Some(d) = std::path::Path::new(script_path).parent() {
@@ -192,6 +222,15 @@ pub fn run_module(
         crate::threading::wait_for_non_daemons();
     }
     let _ = stdout.write_all(&interp.stdout.lock().unwrap_or_else(|p| p.into_inner()));
+    // gh-t5-stdout-order: buffered mode (no PYTHONUNBUFFERED) — flush libc's
+    // stdio BEFORE the interpreter buffer lands on fd 1. In a buffered run
+    // the C extension writes sit in libc's buffer until process exit; the
+    // CPython reference (pipe stdout) also emits its C bytes first (the
+    // interpreter's TextIOWrapper buffer flushes in Py_FinalizeEx, before
+    // libc's exit flush), so ordering C-stdio ahead of the PY tail here
+    // mirrors that byte order.
+    // SAFETY: fflush(NULL) flushes all open output streams — always valid.
+    unsafe { libc::fflush(std::ptr::null_mut()) };
     // G6-repair: RunOutcome.stdout is opt-in (stdout_capture). The default
     // path hands back an EMPTY Vec: the mid-run drains already went to fd 1
     // (written above + the threshold flush), the tail is the buffer just
@@ -8832,7 +8871,16 @@ fn call_value_inner_impl(
                             use std::io::Write as _;
                             let _ = std::io::stderr().write_all(&bytes);
                         } else {
-                            interp.write_out_bytes(&bytes);
+                            // gh-t5-stdout-order: under PYTHONUNBUFFERED the
+                            // sys.stdout.write face is write_through (CPython
+                            // TextIOWrapper -u), not the end-of-run buffer.
+                            if interp.stdout_unbuffered {
+                                use std::io::Write as _;
+                                let _ = std::io::stdout().write_all(&bytes);
+                                let _ = std::io::stdout().flush();
+                            } else {
+                                interp.write_out_bytes(&bytes);
+                            }
                         }
                         // CPython: write() returns the CODE POINT count.
                         return Ok(Value::Int(ap_obj::Int::from_i64(
