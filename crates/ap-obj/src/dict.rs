@@ -225,7 +225,174 @@ impl PyDict {
             epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
+}
 
+/// perf-p10-fastpath: PARSE-LOCAL uncontended dict builder (the priced
+/// nursery follow-up lever). The json.loads object path previously paid
+/// `PyDict::set` per insert: a Mutex try_lock, the #172 guard-safe
+/// abstention probe + (on any blocking pair) the snapshot/replay
+/// machinery, and a per-insert epoch fetch_add — ~10-25ns/insert of
+/// lock+probe that no parse ever needs, because the parse tree is a
+/// cycle-free DAG built by ONE thread with NO user code running
+/// mid-parse (nursery AND classic modes alike: hooks are resolved at
+/// object CLOSE, never mid-build) and the keys are freshly minted Str
+/// handles whose equality is a pure bytes compare (no payload lock can
+/// exist on the probe terminal).
+///
+/// This builder owns PLAIN LOCAL arrays — no Mutex, no atomics — and
+/// reproduces the growth path's table EXACTLY:
+/// - mint capacity = `capacity_for(hint)` (identical to `new_sized` /
+///   `new_nursery_sized`; post-build shape bit-identical to growth);
+/// - insert runs the same load check `(used + dummies + 1) * 3 >
+///   cap * 2` (dummies stay 0 — no deletions are possible here) with
+///   the same probe recurrence `i = (i*5 + perturb + 1) & mask`,
+///   `perturb >>= 5` (CPython dictobject.c);
+/// - resize (= `resize`/`resize_to` verbatim) rehashes from the STORED
+///   per-entry hash — never re-hashes a key (issue #172 posture);
+/// - duplicate keys: LAST value wins, FIRST key object kept (S-01-21/23,
+///   identical to `set`), which is also CPython's json.loads contract.
+///
+/// `seal` wraps the finished arrays in a fresh `PyDict` (epoch 0 — no
+/// consumer can have cached an older epoch of a dict that did not
+/// exist yet) and mirrors the leaf mints' registration split: classic
+/// mode registers (=`new_sized`), nursery mode leaves the root's single
+/// end-of-parse registration as the only ledger row
+/// (=`new_nursery_sized`). Insertion order, probe recurrence, stored
+/// hashes, repr, and every Python-visible behavior are unchanged.
+pub struct ParseLocalDict {
+    entries: Vec<Option<Entry>>,
+    indices: Vec<isize>,
+    mask: usize,
+    used: usize,
+}
+
+impl ParseLocalDict {
+    /// Mint pre-sized for `hint` entries (the json precount hint; wrong
+    /// hints are capacity-only — growth handles the rest, identically
+    /// to the growth path).
+    pub fn new(hint: usize) -> Self {
+        let cap = PyDict::capacity_for(hint);
+        ParseLocalDict {
+            entries: Vec::with_capacity(hint),
+            indices: vec![DKIX_EMPTY; cap],
+            mask: cap - 1,
+            used: 0,
+        }
+    }
+
+    /// Insert (or overwrite) `key` -> `value`. `h` is the key's Python
+    /// hash — for the json path, the freshly minted PyString's CACHED
+    /// hash (`PyString::py_hash`), the identical value `PyDict::set`
+    /// would store in the entry.
+    pub fn insert(&mut self, key: Value, value: Value, h: i64) {
+        // Growth check FIRST (find_or_claim_safe's order) — the table
+        // shape after any insert sequence is bit-identical to growth.
+        if (self.used + 1) * 3 > self.indices.len() * 2 {
+            self.grow();
+        }
+        let mut i = (h as usize) & self.mask;
+        let mut perturb = h as usize;
+        loop {
+            match self.indices[i] {
+                DKIX_EMPTY => {
+                    let slot = self.entries.len();
+                    self.entries.push(Some(Entry {
+                        key,
+                        value,
+                        hash: h,
+                    }));
+                    self.indices[i] = slot as isize;
+                    self.used += 1;
+                    return;
+                }
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = self.entries.get(slot) {
+                        // Parse-local equality: json keys are freshly
+                        // minted Str handles (key_memo reuse makes the
+                        // hot hit an identical-Arc pointer eq). No
+                        // payload lock can exist on this terminal, and
+                        // no state guard is held — the #172 abstention
+                        // machinery has nothing to guard against here.
+                        if Self::key_eq(&entry.key, &key) {
+                            // Duplicate: LAST value wins, FIRST key
+                            // object keeps its slot (S-01-23 / CPython).
+                            if let Some(Some(e)) = self.entries.get_mut(slot) {
+                                e.value = value;
+                            }
+                            return;
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: unreachable (no deletions), kept for symmetry
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+        }
+    }
+
+    /// Key equality on the parse-local terminal: identical-handle fast
+    /// path FIRST (the json key_memo serves the SAME PyString handle
+    /// for every occurrence of a recurring key — the hot probe is a
+    /// pure pointer eq, no bytes walk), then PyString bytes equality
+    /// (exactly `values_eq`'s (Str, Str) arm); ANY other pair falls to
+    /// the total `values_eq` (defensive only — the json parser mints
+    /// Str keys exclusively, and this builder never holds a state
+    /// guard, so even a lock-taking terminal is safe here).
+    fn key_eq(a: &Value, b: &Value) -> bool {
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
+            return std::sync::Arc::ptr_eq(x, y) || x == y;
+        }
+        values_eq(a, b)
+    }
+
+    /// `resize` + `resize_to` verbatim: rebuild at `used*3` capacity
+    /// (power of two), rehashing from the STORED per-entry hashes.
+    fn grow(&mut self) {
+        let min_used = self.used * 3;
+        let mut new_cap = 8usize;
+        while new_cap <= min_used {
+            new_cap <<= 1;
+        }
+        let old = std::mem::take(&mut self.entries);
+        self.indices = vec![DKIX_EMPTY; new_cap];
+        self.mask = new_cap - 1;
+        for entry in old.into_iter().flatten() {
+            let h = entry.hash as u64;
+            let mut i = (h as usize) & self.mask;
+            let mut perturb = h as usize;
+            while self.indices[i] != DKIX_EMPTY {
+                perturb >>= 5;
+                i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+            }
+            self.entries.push(Some(entry));
+            self.indices[i] = (self.entries.len() - 1) as isize;
+        }
+    }
+
+    /// Seal into a `PyDict`. `register` mirrors the mode split: classic
+    /// mode registers here (=`new_sized`'s mint registration), nursery
+    /// mode leaves registration to the root's single end-of-parse
+    /// registration in json_loads (=`new_nursery_sized`).
+    pub fn seal(self, register: bool) -> Gc<PyDict> {
+        let d = Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: self.entries,
+                indices: self.indices,
+                mask: self.mask,
+                used: self.used,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        if register {
+            crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
+        }
+        d
+    }
+}
+
+impl PyDict {
     /// Fix-C: an UNREGISTERED empty payload for direct embedding in another
     /// object's field (`PyObject.dunders`). The historical constructor
     /// expression `(*PyDict::new()).clone()` allocated a REGISTERED dict,

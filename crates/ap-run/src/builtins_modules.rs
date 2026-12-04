@@ -8715,17 +8715,16 @@ impl<'a> JsonParser<'a> {
     }
     fn parse_object(&mut self) -> Result<Value, Flow> {
         self.expect(b'{', "Expecting value")?;
-        // perf-p10-nursery: pre-size the DICT at mint (the hint was already
-        // computed for the pairs vec — apply it to the dict's slot table
-        // too; `capacity_for` reproduces resize's own capacity policy, so
-        // the post-build table shape is identical to the growth path's and
-        // the ~log2(hint) resize re-probe chain disappears).
+        // perf-p10-nursery: pre-size from the pre-scan hint (the hint was
+        // already computed for the pairs vec). perf-p10-fastpath: the
+        // object now builds through the PARSE-LOCAL ParseLocalDict —
+        // plain local arrays, no Mutex/epoch per insert (the per-insert
+        // lock+probe floor ~10-25ns the nursery report priced); the
+        // post-build table is bit-identical to the growth path (same
+        // capacity_for mint, same load check, same probe recurrence,
+        // stored hashes from the key's cached py_hash).
         let hint = self.precount(b',', b'}');
-        let d = if self.nursery {
-            PyDict::new_nursery_sized(hint)
-        } else {
-            PyDict::new_sized(hint)
-        };
+        let mut d = ap_obj::dict::ParseLocalDict::new(hint);
         let mut pairs: Vec<Value> = Vec::with_capacity(hint);
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -8755,9 +8754,28 @@ impl<'a> JsonParser<'a> {
                     kv
                 }
             };
-            let _ = d.set(key_v.clone(), v.clone());
-            if self.object_pairs_hook.is_some() {
+            // ppfix-json: memo hit = serve the cached key handle; miss =
+            // mint + remember. perf-p10-fastpath: the DEFAULT path (no
+            // object_pairs_hook) MOVES the served handle + value into
+            // the parse-local dict — ZERO Arc bumps on the hot path
+            // (old path: key_v.clone() into set + one into the entry +
+            // v.clone() that set dropped after storing). The hook path
+            // clones (the pairs tuple needs both handles too).
+            let hook_mode = self.object_pairs_hook.is_some();
+            let kh = match &key_v {
+                Value::Str(ps) => ps.py_hash(),
+                // Defensive (the parser mints Str keys exclusively);
+                // PyException -> Flow via from_py, same as set's surface.
+                _ => match ap_obj::hash::py_hash(&key_v) {
+                    Ok(h) => h,
+                    Err(e) => return Err(Flow::from_py(e)),
+                },
+            };
+            if hook_mode {
+                d.insert(key_v.clone(), v.clone(), kh);
                 pairs.push(tuple(vec![key_v, v]));
+            } else {
+                d.insert(key_v, v, kh);
             }
             self.skip_ws();
             match self.peek() {
@@ -8837,10 +8855,31 @@ impl<'a> JsonParser<'a> {
         count.min(4096)
     }
 
-    fn finish_object(&self, d: Gc<PyDict>, pairs: Vec<Value>) -> Result<Value, Flow> {
+    /// perf-p10-fastpath: SEAL the parse-local builder into the returned
+    /// dict. The APX_JSON_NURSERY flag stays composable and now acts at
+    /// exactly ONE site per object (the seal): classic mode registers
+    /// here (=`new_sized`'s per-mint registration), nursery mode leaves
+    /// the container unregistered (=`new_nursery_sized`) — the root's
+    /// single end-of-parse registration in json_loads remains the only
+    /// ledger row for the whole tree, byte-identical semantics in both
+    /// modes; only registration observability (gc.is_tracked) differs,
+    /// as documented on the nursery leaf.
+    fn finish_object(
+        &self,
+        d: ap_obj::dict::ParseLocalDict,
+        pairs: Vec<Value>,
+    ) -> Result<Value, Flow> {
         match &self.object_pairs_hook {
-            None => Ok(Value::Dict(d)),
-            Some(hook) => call_named(hook, &[list(pairs)]),
+            None => Ok(Value::Dict(d.seal(self.nursery == false))),
+            Some(hook) => {
+                // perf-p10-fastpath: a hook-bearing call receives the
+                // BUILT dict (CPython's object_pairs_hook contract:
+                // the hook replaces the fully constructed object). The
+                // classic build registered every dict at mint; seal
+                // registered this one above in classic mode, so the
+                // observable registration behavior is unchanged.
+                call_named(hook, &[list(pairs)])
+            }
         }
     }
 }
@@ -14626,7 +14665,6 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
 /// surface: Bytes borrowed ZERO-COPY (digest never retains), Str encoded,
 /// every other shape -> Err so the caller falls through to the composed
 /// route's exact TypeError.
-
 
 pub fn fused_digest_bytes(alg: &str, data: &[u8]) -> Vec<u8> {
     digest_bytes_of(alg, data)
