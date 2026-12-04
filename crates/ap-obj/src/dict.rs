@@ -164,6 +164,68 @@ impl PyDict {
         d
     }
 
+    /// perf-p10-nursery: smallest pow-2 slot count >= 8 whose growth check
+    /// (`(used+dummies+1)*3 > indices.len()*2`, evaluated BEFORE insert k at
+    /// used=k-1) never fires through `hint` inserts, i.e. `hint*3 <= cap*2`.
+    /// This is exactly `resize_to`'s own capacity policy applied at mint, so
+    /// the table shape after `hint` inserts is bit-identical to the growth
+    /// path's — capacity is Python-invisible (insertion order, probe
+    /// recurrence, stored hashes and repr are all unchanged).
+    fn capacity_for(hint: usize) -> usize {
+        let mut cap = 8usize;
+        while cap * 2 < hint * 3 {
+            cap <<= 1;
+        }
+        cap
+    }
+
+    /// perf-p10-nursery: REGISTERED mint pre-sized for `hint` entries
+    /// (json.loads object hint). Saves the resize chain (vec realloc +
+    /// full re-probe of every entry) on wide containers; small hints
+    /// (<= 5 entries) land at the same 8-slot default as `new`.
+    pub fn new_sized(hint: usize) -> Gc<PyDict> {
+        let cap = Self::capacity_for(hint);
+        let d = Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: Vec::with_capacity(hint),
+                indices: vec![DKIX_EMPTY; cap],
+                mask: cap - 1,
+                used: 0,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
+        d
+    }
+
+    /// perf-p10-nursery (APX_JSON_NURSERY): UNREGISTERED mint pre-sized for
+    /// `hint` entries. Used by the json.loads nursery path for INNER
+    /// containers only — the parse tree is a cycle-free DAG whose every
+    /// edge is internal to the root (no user hook can run mid-parse on
+    /// this path: nursery requires parse_float/object_pairs_hook/cls
+    /// absent), so `edges_of`'s push_tracked filter makes the unregistered
+    /// children invisible to the collector exactly as a plain Arc would
+    /// want: they die with the root by pure refcount, and the ROOT is
+    /// registered once at parse end. An error abort mid-parse drops the
+    /// partial tree unregistered — also pure-Arc. The post-return
+    /// observable difference: `gc.is_tracked()` on an INNER parsed
+    /// container reads False (CPython: True) — documented divergence,
+    /// gated behind the flag for exactly this reason.
+    pub fn new_nursery_sized(hint: usize) -> Gc<PyDict> {
+        let cap = Self::capacity_for(hint);
+        Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: Vec::with_capacity(hint),
+                indices: vec![DKIX_EMPTY; cap],
+                mask: cap - 1,
+                used: 0,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
     /// Fix-C: an UNREGISTERED empty payload for direct embedding in another
     /// object's field (`PyObject.dunders`). The historical constructor
     /// expression `(*PyDict::new()).clone()` allocated a REGISTERED dict,
