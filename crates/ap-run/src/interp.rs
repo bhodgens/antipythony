@@ -4068,6 +4068,102 @@ pub(crate) fn eval_expr(
                     }
                 }
             }
+            // Path proof: APX_FUSED_SPLIT=1 prints one [FUSED-SPLIT] line per
+            // fused-arm hit to stderr (env-gated, zero cost off — the
+            // APX_FUSED_HASHLIB idiom).
+            let fused_split_trace = std::env::var_os("APX_FUSED_SPLIT").is_some();
+            // perf-p06 (fp-split-ascii tier 2): fused `str.split([sep[, maxsplit]])`
+            // / `str.rsplit(...)` on a side-effect-free receiver expression.
+            // Same disease the #39 `d.get` and fp-join-fast `str.join` arms
+            // fixed: the generic route walks attr_get's full ~1200-line walk
+            // (the Str receiver is NOT fast-path-eligible at the top arm) to
+            // the flat mint — a FRESH BoundMethod + GC registry insert per
+            // read (the documented ~1.5us mint floor) — then four dispatch
+            // levels (call_value -> BoundMethod arm -> call_value(dotted
+            // marker) -> call_builtin_dotted -> pystr arm) for what CPython
+            // compiles to a LOAD_METHOD/CALL pair that allocates nothing.
+            // Measured: empty-split dispatch floor 4.6us vs CPython 0.10us
+            // (micro-probe, release). The fused arm runs the EXACT same
+            // terminal the composed route did: the `("pystr", "split")`
+            // arm of builtins_modules::call_builtin_values — the fp-split-
+            // ascii fast path — with the receiver riding args[0], so byte
+            // output is unchanged by construction. Gated to: no kwargs, 0-2
+            // ALL-positional args, attr name "split"/"rsplit", a receiver
+            // expression whose re-evaluation has no observable side effects
+            // (Name or a str constant), and the evaluated receiver EXACTLY
+            // Value::Str (a str-subclass receiver is a Value::Obj whose
+            // BoundMethod mint can dispatch an override — it keeps the
+            // composed route). A non-str arg piece raises through the SAME
+            // arm as the composed route (call_builtin_values answers
+            // Some(Ok/Err) for every (pystr, split/rsplit) shape: arity,
+            // maxsplit-int, empty-sep ValueError included; the wrong-type-
+            // sep TypeError divergence is a PRE-EXISTING terminal-arm gap,
+            // not introduced here — the fused route cannot change it).
+            // Eval order matches the generic route: receiver, then args in
+            // order; the ATTRIBUTE line publishes after receiver eval
+            // (s016c parity, the #39/join discipline).
+            if matches!(
+                f.as_ref(),
+                Expr::Attribute(_, attr, _) if attr == "split" || attr == "rsplit"
+            ) && matches!(
+                args.as_slice(),
+                [] | [Arg::Pos(_)] | [Arg::Pos(_), Arg::Pos(_)]
+            ) {
+                if let Expr::Attribute(obj_e, attr_name, attr_line) = f.as_ref() {
+                    let side_effect_free = matches!(
+                        obj_e.as_ref(),
+                        Expr::Name(_) | Expr::LitStr(_) | Expr::LitWtf8(_)
+                    );
+                    if side_effect_free {
+                        if let Value::Str(recv_s) = eval_expr(interp, frame, obj_e, reg)? {
+                            // s016c parity: publish the ATTRIBUTE line after
+                            // receiver eval, before args (mirrors #39/join).
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let mut argv: Vec<Value> = Vec::with_capacity(3);
+                            argv.push(Value::Str(recv_s));
+                            for a in args {
+                                let Arg::Pos(ae) = a else {
+                                    unreachable!("gated 0-2 positional")
+                                };
+                                argv.push(eval_expr(interp, frame, ae, reg)?);
+                            }
+                            // Recursion-accounting parity: the composed route
+                            // paid one call_value (enter/exit) for the
+                            // BoundMethod call. Split NEVER runs user code
+                            // inside its terminal (a pure scan + mint walk;
+                            // even error paths raise without a callback), so
+                            // the guard frame is unobservable on every shape
+                            // — skip its mutex hop entirely (the join
+                            // list_fast discipline, generalized: here the
+                            // no-user-code property holds for ALL args).
+                            let r = crate::builtins_modules::call_builtin_values(
+                                "pystr",
+                                if attr_name == "split" {
+                                    "split"
+                                } else {
+                                    "rsplit"
+                                },
+                                &argv,
+                                &[],
+                            );
+                            // call_builtin_values returns Some(Ok/Err) for
+                            // every (pystr, split/rsplit) shape (its pystr
+                            // match arm is total); None would mean the recv
+                            // arg vanished — unreachable for a 1-arg slice.
+                            // Fall through to the generic route if it somehow
+                            // is (defensive, keeps behavior byte-identical).
+                            if let Some(r) = r {
+                                if fused_split_trace {
+                                    eprintln!("[FUSED-SPLIT] {attr_name} argc={}", argv.len() - 1);
+                                }
+                                return r;
+                            }
+                        }
+                    }
+                }
+            }
             // perf-p05-wrap: fused hashlib dispatch — the same disease the
             // issue #39 `d.get` and fp-join-fast `str.join` arms fixed, on
             // the P05 hasher shapes. The composed routes pay attr_get's
