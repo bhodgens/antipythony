@@ -467,3 +467,11 @@ def f(a):\n    if a:\n        y = 2\n    elif a > 1:\n        y = 3\n    else:\n
         assert_eq!(got, want, "binary-search lines diverge from naive count");
     }
 }
+
+/// T121-2 (fix-t121-2): empty statement-line table for OnceLock
+/// get_or_init on Interpreter paths that never ran a module (the
+/// interpreter's run_module init seeds the real table; an unset table
+/// behaves exactly like the old empty Mutex vec).
+pub fn collect_stmt_lines_empty() -> Vec<usize> {
+    Vec::new()
+}

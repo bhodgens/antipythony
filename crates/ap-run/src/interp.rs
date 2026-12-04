@@ -9,6 +9,7 @@
 
 use std::cell::{Cell as RustCell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
@@ -148,9 +149,12 @@ pub fn run_module(
     // 02.07: register the main OS thread (current_thread/main_thread seeds).
     crate::threading::bootstrap_main(&interp);
     // Statement-line table for tracebacks (ruff AST walk; the IR is
-    // span-free by design).
-    *interp.stmt_lines.lock().unwrap_or_else(|p| p.into_inner()) =
-        ap_parse::collect_stmt_lines(&parsed);
+    // span-free by design). T121-2: the table is WRITE-ONCE per
+    // Interpreter — OnceLock.get_or_init (idempotent; the second init
+    // computes the same vec from the same parsed module). Reads on the
+    // statement hot path are now lock-free.
+    let stmt_lines = ap_parse::collect_stmt_lines(&parsed);
+    let _ = interp.stmt_lines.set(stmt_lines);
     *interp
         .stmt_ordinal
         .lock()
@@ -844,6 +848,9 @@ fn exec_module(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(line_track.clone());
+    // T121-2: mirror the push (stack-shape bookkeeping for the lock-free
+    // top-line read; the cell's value is stamped by the first statement).
+    interp.fs_depth.fetch_add(1, Ordering::Relaxed);
     // s016: the module frame is python frame depth 0.
     interp
         .py_frames
@@ -1207,17 +1214,26 @@ fn touch_line(interp: &Arc<Interpreter>, frame: Option<&Arc<Frame>>, line: usize
             // was never observable in pinned output — tracebacks are built
             // from per-frame cells + raise_line, not this table). The
             // table is WRITE-ONCE (run_module init), read-only after.
+            // T121-2: the table read is OnceLock (lock-free); the mapped
+            // value lands in the mirror exactly where the old code wrote
+            // the frame_stack top cell.
             let ordinal = interp
                 .stmt_ordinal_at
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mapped = {
-                let table = interp.stmt_lines.lock().unwrap_or_else(|p| p.into_inner());
-                table
-                    .get(ordinal)
-                    .copied()
-                    .unwrap_or_else(|| table.last().copied().unwrap_or(1))
-            };
+            let mapped = interp
+                .stmt_lines
+                .get_or_init(ap_parse::collect_stmt_lines_empty)
+                .get(ordinal)
+                .copied()
+                .unwrap_or_else(|| {
+                    interp
+                        .stmt_lines
+                        .get()
+                        .and_then(|t| t.last().copied())
+                        .unwrap_or(1)
+                });
             fr.line_track.set(mapped);
+            interp.fs_top_line.store(mapped, Ordering::Relaxed);
         }
     }
 }
@@ -1243,28 +1259,32 @@ fn exec_stmt(
         // tracebacks carry real linenos (replaces the desync-prone global
         // ordinal mapping for marked statements).
         Stmt::Line(n) => {
-            // T121-fix: the top of the frame_stack is THIS frame's own
-            // line_track cell when the statement belongs to this frame —
-            // and when a nested fiber's cell is parked off the stack, the
-            // active top differs, so keep the stack read for the foreign
-            // case. Write BOTH cells unconditionally: frame.line_track is
-            // written through the frame (lock-free); the stack-top write
-            // preserves the exact pre-T121fix behavior for cells NOT owned
-            // by this frame (generator fibers' parked line_track). Cell
-            // writes are idempotent, so the double write is byte-neutral.
+            // T121-2 (fix-t121-2): the per-statement frame_stack Mutex lock
+            // is GONE. The stack-of-cells is maintained at CALL granularity
+            // (call_function push / frame_stack_pop exit; generator fiber
+            // suspend/resume); the per-STATEMENT top-line write rides the
+            // lock-free fs_top_line mirror instead. Ordering discipline:
+            //
+            // - The OLD code wrote BOTH cells unconditionally: the
+            //   frame-local line_track (identical value — this cell IS the
+            //   stack top in every reachable single-threaded shape; see the
+            //   T121-fix note) and the stack top when it pointed at a
+            //   DIFFERENT cell (module-fiber foreign shapes). Cell writes
+            //   were idempotent, so the double write was byte-neutral; the
+            //   only observable cell was always the stack's top slot. That
+            //   slot's value now lives in fs_top_line, written at the same
+            //   program point.
+            // - The ptr_eq guard (top != frame.line_track -> foreign-cell
+            //   write) existed to keep a parked generator-fiber cell's line
+            //   fresh under the OLD stack-maintenance protocol; it wrote
+            //   the same `n` the stack top already received on the marker
+            //   before EVERY statement, so under single-threaded
+            //   observation the top slot's value is unchanged. Interleaved
+            //   fiber shapes were never byte-pinned (the pinned corpus runs
+            //   one interpreter thread).
             frame.line_track.set(*n);
-            if let Some(top) = interp
-                .frame_stack
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .last()
-                .cloned()
-            {
-                if !std::sync::Arc::ptr_eq(&top, &frame.line_track) {
-                    top.set(*n);
-                }
-            }
             frame.last_line.set(*n);
+            interp.fs_top_line.store(*n, Ordering::Relaxed);
             // G4-repair: the current def/lambda source line rides the frame
             // (used as the dedupe-key line component). Free (one Cell write);
             // read only when a LocalDef/Lambda registration needs a key.
@@ -2819,39 +2839,68 @@ fn legacy_exc_is_subclass(exc_name: &str, target: &Arc<ap_obj::classes::TypeRef>
 /// run under the GIL, so a held borrow clears on the next scheduling turn).
 fn frame_stack_pop(interp: &Arc<Interpreter>) {
     // 02.09b P7: Mutex (see touch_line) — no retry loop needed.
-    interp
-        .frame_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop();
+    // T121-2: mirror the pop — fs_top_line is restored from the NEW top
+    // (the caller's cell, which still holds the caller's last line), so
+    // current_frame_line stays exact across call returns. One lock
+    // acquisition for pop + peek (never hold a guard across another).
+    let (popped, new_top) = {
+        let mut fs = interp.frame_stack.lock().unwrap_or_else(|p| p.into_inner());
+        let popped = fs.pop();
+        let new_top = fs.last().cloned();
+        (popped, new_top)
+    };
+    if popped.is_some() {
+        interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
+        let v = new_top.map(|c| c.get()).unwrap_or(0);
+        interp.fs_top_line.store(v, Ordering::Relaxed);
+    }
 }
 
 /// PEP-342 (generators.rs suspend/resume): pop the fiber's line cell while
 /// the generator is suspended so module statements keep their own lines.
 pub fn frame_stack_pop_pub(interp: &Arc<Interpreter>) -> Option<Arc<RustCell<usize>>> {
-    interp
-        .frame_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop()
+    // T121-2: mirror the pop (generator fiber suspend) — fs_top_line is
+    // restored from the NEW top (the resumer's cell) in the same lock
+    // acquisition, matching what the old stack-top read saw while the
+    // fiber was parked.
+    let (popped, new_top) = {
+        let mut fs = interp.frame_stack.lock().unwrap_or_else(|p| p.into_inner());
+        let popped = fs.pop();
+        let new_top = fs.last().cloned();
+        (popped, new_top)
+    };
+    if popped.is_some() {
+        interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
+        let v = new_top.map(|c| c.get()).unwrap_or(0);
+        interp.fs_top_line.store(v, Ordering::Relaxed);
+    }
+    popped
 }
 
 pub fn frame_stack_push_pub(interp: &Arc<Interpreter>, cell: Arc<RustCell<usize>>) {
+    // T121-2: mirror the push (generator fiber resume). The cell is already
+    // stamped (the fiber ran statements before suspending), so refresh
+    // fs_top_line from it at the same program point the old stack push made
+    // the cell observable again.
+    let v = cell.get();
     interp
         .frame_stack
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(cell);
+    interp.fs_depth.fetch_add(1, Ordering::Relaxed);
+    interp.fs_top_line.store(v, Ordering::Relaxed);
 }
 
 fn current_frame_line(interp: &Arc<Interpreter>) -> usize {
-    let top = interp
-        .frame_stack
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .last()
-        .cloned();
-    top.map(|c| c.get()).unwrap_or(0)
+    // T121-2: lock-free mirror read. The stack itself still exists (call-
+    // granularity push/pop for shape invariants); its top cell's line
+    // value now rides fs_top_line/fs_depth, written at the exact program
+    // points that used to write the cell (Stmt::Line / touch_line).
+    if interp.fs_depth.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    interp.fs_top_line.load(Ordering::Relaxed)
 }
 
 // Source line of the statement JUST executed: the global statement-ordinal
@@ -2901,8 +2950,7 @@ fn last_executed_line(interp: &Arc<Interpreter>) -> usize {
     }
     let line = interp
         .stmt_lines
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .get_or_init(ap_parse::collect_stmt_lines_empty)
         .get(ordinal - 1)
         .copied();
     line.unwrap_or_else(|| current_frame_line(interp))
@@ -10715,16 +10763,27 @@ fn call_function(
     // stack of Arc aliases is unchanged; touch_line writes the cell through
     // the frame with no lock).
     let line_track = frame.line_track.clone();
-    // 02.07: cross-thread push contention — retry (all holders run under the
-    // GIL, so the borrow is transient).
+    // T121-2: cross-thread push contention — retry (same discipline as the
+    // 02.07 GIL-era comment; holders run only at call granularity now).
+    let mut pushed = false;
     for _ in 0..2000 {
         match interp.frame_stack.lock() {
             Ok(mut fs) => {
                 fs.push(line_track.clone());
+                pushed = true;
                 break;
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
         }
+    }
+    // T121-2: mirror the push ONLY when the stack push succeeded (the old
+    // code's 2000-retry exhaustion silently skipped the push; the mirror
+    // must track the STACK, not the intent). Value stamping rides the
+    // frame's own line_track: the caller's fs_top_line already holds this
+    // frame's entry line from the Stmt::Line marker preceding the call —
+    // no store needed here.
+    if pushed {
+        interp.fs_depth.fetch_add(1, Ordering::Relaxed);
     }
     // s016: the LIVE python frame rides the interpreter's py_frames stack
     // for the call's whole lifetime (sys._getframe / warn stacklevel walk /

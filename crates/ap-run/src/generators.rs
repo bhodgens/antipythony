@@ -24,6 +24,7 @@
 //! Generator expressions keep the materialization path (documented).
 
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 use corosensei::{Coroutine, CoroutineResult};
 
@@ -281,14 +282,21 @@ fn gen_fiber_body(
     // same cell touch_line writes lock-free through the frame; the frame_stack
     // alias set is unchanged).
     let line_track = frame.line_track.clone();
+    let mut pushed = false;
     for _ in 0..2000 {
         match interp.frame_stack.lock() {
             Ok(mut fs) => {
                 fs.push(line_track.clone());
+                pushed = true;
                 break;
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
         }
+    }
+    // T121-2: mirror the fiber's push (value rides the cell; the fiber's
+    // own statements stamp it through Stmt::Line/touch_line).
+    if pushed {
+        interp.fs_depth.fetch_add(1, Ordering::Relaxed);
     }
     let reg = crate::interp::interp_registry(&interp);
     let result: Result<Value, Flow> = if let Some(body) = lambda_body {
@@ -300,7 +308,16 @@ fn gen_fiber_body(
     for _ in 0..2000 {
         match interp.frame_stack.lock() {
             Ok(mut fs) => {
-                let _ = fs.pop();
+                // T121-2: mirror the fiber's pop — restore fs_top_line from
+                // the NEW top (the resumer's cell), same protocol as
+                // frame_stack_pop.
+                let popped = fs.pop();
+                let new_top = fs.last().cloned();
+                if popped.is_some() {
+                    interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
+                    let v = new_top.map(|c| c.get()).unwrap_or(0);
+                    interp.fs_top_line.store(v, Ordering::Relaxed);
+                }
                 break;
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
