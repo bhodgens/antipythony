@@ -1003,6 +1003,21 @@ static TIER1_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static TIER1_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TIER1_SIDE_EXITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// P09 tier-1 Stage A: subscript helper-dispatch counters (probe surface
+// for the before/after report; Relaxed — never read in the hot path).
+static SUBSCRIPT_DICT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBSCRIPT_GENERIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of the subscript dispatch counters `(dict_hits, generic)` for
+/// probes/tests (APX_TIER1_STATS reads these via [`tier1_stats_line`]).
+pub fn subscript_dispatch_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        SUBSCRIPT_DICT_HITS.load(Ordering::Relaxed),
+        SUBSCRIPT_GENERIC.load(Ordering::Relaxed),
+    )
+}
+
 /// Snapshot of the tier-1 counters `(installs, regions, side_exits)` for
 /// tests and probes. Installs/regions are compile-time counts (one install
 /// per Tier1Func with a non-empty typed region); side_exits is the runtime
@@ -1143,32 +1158,176 @@ pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32)
     }
 }
 
+// ---------------------------------------------------------------------------
+// P09 tier-1 Stage A — dict-specialized subscript read.
+//
+// The Subscript site now owns a feedback slot (SiteKind::Subscript) that
+// records the (obj_tag, key_tag) pair on the SUCCESS path of the generic
+// helper. Dispatch is snapshot-keyed, same shape as the BinOp site: the
+// recorded pair is (TypeTag, u8) packed into the fn-pointer key —
+// (Dict, IntI64) | (Dict, Str) → the specialized helper; anything else →
+// the generic host seam. The specialized helper reads the Gc<PyDict>
+// DIRECTLY (no fn-pointer RwLock per call, no Key enum mint, no
+// unhashable scan), reusing the dict.rs get_hashed probe and the exact
+// Flow::Raise KeyError rendering so error text stays byte-identical with
+// methods::subscript_get.
+// ---------------------------------------------------------------------------
+
+/// Specialized-helper fn-pointer key: obj tag (8 bits) | key tag (8 bits).
+/// (TypeTag::Dict, TypeTag::IntI64) = 6 | (2<<8); (Dict, Str) = 6 | (5<<8).
+const SUBSCRIPT_DICT_INT_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::IntI64 as u64) << 8);
+const SUBSCRIPT_DICT_STR_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::Str as u64) << 8);
+
+/// Specialized dict subscript read: `Err` carries "Class: message".
+type HostSubscriptDict =
+    fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
+
+static SUBSCRIPT_DICT_FN: std::sync::RwLock<Option<HostSubscriptDict>> =
+    std::sync::RwLock::new(None);
+
+/// Lock-free mirror of SUBSCRIPT_DICT_FN for the hot path: the fn pointer
+/// is written ONCE at JIT init (before any JIT'd body runs), so a relaxed
+/// AtomicPtr load replaces the RwLock read the dispatch would otherwise
+/// pay per call (Stage A spec: no fn-pointer RwLock in the helper path).
+/// 0 = unwired (dispatch falls back to the generic seam).
+static SUBSCRIPT_DICT_PTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the dict-specialized subscript reader (ap-run calls once at
+/// JIT init; None = unwired → the generic seam handles every site).
+pub fn set_host_subscript_dict(f: Option<HostSubscriptDict>) {
+    if let Ok(mut g) = SUBSCRIPT_DICT_FN.write() {
+        *g = f;
+        let raw = match f {
+            // Keep the Option value alive forever once installed (the
+            // RwLock owns it; the AtomicU64 only mirrors the address).
+            Some(func) => func as usize as u64,
+            None => 0,
+        };
+        SUBSCRIPT_DICT_PTR.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The wired specialized reader, read lock-free (None while unwired or
+/// before init — both route to the generic seam).
+#[inline]
+fn subscript_dict_fn() -> Option<HostSubscriptDict> {
+    let raw = SUBSCRIPT_DICT_PTR.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was minted from a `fn` pointer stored by
+    // set_host_subscript_dict and never uninstalled (fn pointers are
+    // plain addresses; transmuting the same usize back is identity).
+    Some(unsafe { std::mem::transmute::<u64, HostSubscriptDict>(raw) })
+}
+
+/// Snapshot-keyed dispatch probe: does the recorded (obj_tag, key_tag)
+/// pair at this site admit the dict-specialized helper? (Wiring is
+/// checked by the caller against the SAME lock-free pointer load —
+/// one Acquire load per dispatch, no locks.)
+#[inline]
+fn subscript_dict_key_hot(cell: Option<&FeedbackCell>) -> bool {
+    let Some(cell) = cell else {
+        return false;
+    };
+    let Some((state, a, Some(b))) = cell.read() else {
+        return false;
+    };
+    if state != crate::feedback::FeedbackState::Mono {
+        return false;
+    }
+    let key = a as u64 | ((b as u64) << 8);
+    key == SUBSCRIPT_DICT_INT_KEY || key == SUBSCRIPT_DICT_STR_KEY
+}
+
+/// The dict-specialized read itself lives in ap-run (methods.rs dict arm);
+/// ap-run installs it via [`set_host_subscript_dict`]. This helper is the
+/// boxed entry the dispatch target points at; it exists as a symbol so the
+/// helper table stays complete (nothing emits a direct call to it).
+#[export_name = "apjit_h_subscript_dict"]
+pub extern "C" fn h_subscript_dict(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
+    let Some(f) = subscript_dict_fn() else {
+        // Unwired (unit tests): fail over to the generic seam rather than
+        // parking — the generic path IS the correct semantics.
+        return h_subscript(ctx, slot, obj, idx, dst);
+    };
+    let o = ctx.slots[obj as usize].clone();
+    let k = ctx.slots[idx as usize].clone();
+    match f(&o, &k) {
+        Ok(v) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Same (class, msg) split as the generic seam: class_msg is
+            // the Flow::Raise rendering "Class: message" flattened.
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("KeyError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Class-name interning for the subscript helpers (the same leak-intern
+/// pattern jit_hook::intern_class uses — the error class vocabulary is
+/// small and closed). Lifted from inside h_subscript so BOTH arms share
+/// one table.
+fn intern_class_name(class: &str) -> &'static str {
+    thread_local! {
+        static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    INTERNED.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(s) = m.get(class) {
+            return *s;
+        }
+        let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
+        m.insert(class.to_string(), leaked);
+        leaked
+    })
+}
+
 #[export_name = "apjit_h_subscript"]
-pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -> HelperStatus {
+pub extern "C" fn h_subscript(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
     // Class-name interning: PyException::new takes a &'static str (the
     // same leak-intern pattern jit_hook::intern_class uses — the error
     // class vocabulary is small and closed).
-    fn intern_class(class: &str) -> &'static str {
-        thread_local! {
-            static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
-                std::cell::RefCell::new(std::collections::HashMap::new());
-        }
-        INTERNED.with(|m| {
-            let mut m = m.borrow_mut();
-            if let Some(s) = m.get(class) {
-                return *s;
-            }
-            let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
-            m.insert(class.to_string(), leaked);
-            leaked
-        })
-    }
     let o = ctx.slots[obj as usize].clone();
     let k = ctx.slots[idx as usize].clone();
+    // P09 tier-1 Stage A: snapshot-keyed dispatch — a MONO (Dict, Int|Str)
+    // cell routes to the specialized helper (which also records); any
+    // other state runs the generic host seam (which records too). First
+    // execution of a site is always generic (cell EMPTY → not hot). The
+    // wiring check is the SAME lock-free pointer load the helper body
+    // uses (one Acquire load per dispatch, no locks).
+    if subscript_dict_key_hot(ctx.ic_cell(slot)) && subscript_dict_fn().is_some() {
+        return h_subscript_dict(ctx, slot, obj, idx, dst);
+    }
     let f = SUBSCRIPT_GET_FN.read().ok().and_then(|g| *g);
+    SUBSCRIPT_GENERIC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match f {
         Some(f) => match f(&o, &k) {
             Ok(v) => {
+                // Stage-A feedback: record (obj_tag, key_tag) on success —
+                // the pair the dispatch probe keys on.
+                ic_record_tag(ctx, slot, &o, Some(&k));
                 ctx.slots[dst as usize] = v;
                 0
             }
@@ -1179,7 +1338,7 @@ pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -
                     Some((c, m)) => (c.to_string(), m.to_string()),
                     None => ("KeyError".to_string(), class_msg),
                 };
-                park_exc(ctx, PyException::new(intern_class(&class), msg))
+                park_exc(ctx, PyException::new(intern_class_name(&class), msg))
             }
         },
         None => park_exc(
