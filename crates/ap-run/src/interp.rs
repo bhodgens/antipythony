@@ -1207,6 +1207,17 @@ fn touch_line(interp: &Arc<Interpreter>, frame: Option<&Arc<Frame>>, line: usize
     if let Some(fr) = frame {
         if line > 0 {
             fr.line_track.set(line);
+        } else if fr.line_track.get() != 0 {
+            // T121-4: line==0 on a MARKER-TRACKED frame. stmt_source_line
+            // is a 0-placeholder, so every fn-body statement (whose true
+            // line the preceding Stmt::Line marker already wrote into
+            // line_track/last_line) funneled here — a shared
+            // stmt_ordinal_at fetch_add + stmt_lines Mutex acquisition PER
+            // STATEMENT PER WORKER: the residual 4-thread serialization
+            // (2 threads = 2x per-thread slowdown measured). The marker
+            // line is authoritative (fix-t121-2 discipline); the ordinal
+            // table stays only for hand-built IR frames that never saw a
+            // marker (line_track == 0) — their bytes are unchanged.
         } else {
             // line==0 (unknown statement line, hand-built IR): the legacy
             // ordinal-table mapping. The ordinal advance is a Relaxed
