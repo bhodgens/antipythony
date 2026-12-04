@@ -14674,6 +14674,29 @@ pub fn fused_hex_digest(alg: &str, data: &[u8]) -> String {
     hex_digest_of(alg, data)
 }
 
+/// perf-p05-wrap2: FIXED-SIZE hexdigest for the fused chain arm. sha256/md5
+/// return through crypto_backend's 512-entry two-chars-per-byte table encode
+/// (single pass, no per-char push; the payload is lowercase hex => proven
+/// ASCII, so the arm mints it with PyString::new_ascii — no is_ascii rescan).
+/// Every other algorithm keeps the generic hex_digest_of (variable sizes,
+/// shake, etc.) — those shapes don't ride the hot rows.
+pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "sha256" => Some(crate::crypto_backend::sha256_hex_fixed(data)),
+            "md5" => Some(crate::crypto_backend::md5_hex_fixed(data)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg;
+        let _ = data;
+        None
+    }
+}
+
 fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
     #[cfg(feature = "crypto-ffi")]
     {
@@ -16298,18 +16321,22 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             "b64encode" => {
                 // B9: CPython b64encode requires bytes-like (str is a
                 // TypeError); the old bytes_like_ref accepted str.
-                let data = match required(args, "b64encode")? {
-                    Value::Bytes(b) => (**b).clone(),
-                    other => {
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "a bytes-like object is required, not '{}'",
-                                other.type_name()
-                            ),
-                        ))
-                    }
+                // P01: bytes borrow (no clone of the whole input); any other
+                // type must still raise the exact TypeError, so peek first.
+                let peek = required(args, "b64encode")?;
+                if !matches!(peek, Value::Bytes(_)) {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            peek.type_name()
+                        ),
+                    ));
+                }
+                let Value::Bytes(b) = peek else {
+                    unreachable!("checked above")
                 };
+                let data: &[u8] = &**b;
                 // B9: altchars is positional-or-keyword in CPython
                 // (b64encode(s, altchars=None)); the old code only read kwargs.
                 let altchars = altchars_arg(args, kwargs);
@@ -16846,7 +16873,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // Leaf 01-base64-simd: the encoder body moved to
             // b2a_base64_impl (shared with the base64-module wrappers).
             "b2a_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let newline = match kw(kwargs, "newline") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -16871,7 +16907,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // which call it as a2b(s, strict_mode=validate) exactly like
             // Lib/base64.py does).
             "a2b_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let strict_mode = match kw(kwargs, "strict_mode") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
