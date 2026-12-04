@@ -91,10 +91,25 @@ pub enum IterState {
 }
 
 /// A materialized iterator.
+// T121-perf: 64-byte alignment — four workers' range-iterator `state`
+// Mutexes were landing on shared cache lines (adjacent Gc allocations),
+// so every `next()` pull on the hot for-loop trafficked a line owned by a
+// peer CPU. Alignment puts each iterator's lock on its own line; the
+// Mutex itself stays (iterators legally cross threads, 02.09b P7 d2).
+#[repr(align(64))]
 pub struct PyIterator {
     /// 02.09b P7 (decision 2): Mutex — iterators legally cross threads
     /// (queue/T103); next() state is interior-mutable shared state.
     pub state: Mutex<IterState>,
+    /// T121-perf: lock-free mirror of the Range cursor (live when
+    /// `range_active`). `next()` for a Range answers from this atomic with
+    /// Relaxed ordering and never takes the state Mutex: a per-pull RMW is
+    /// linearizable, which is exactly the Mutex's interleaving guarantee
+    /// for an independent per-step cursor (stop/step are immutable after
+    /// construction). Non-Range iterators keep the Mutex path.
+    pub range_cursor: std::sync::atomic::AtomicI64,
+    /// T121-perf: true when `range_cursor` is a live Range cursor.
+    pub range_active: std::sync::atomic::AtomicBool,
     /// G1/F5 (oom-bughunt 2026-11-06): the registered table id this
     /// iterator was inserted under (None for unregistered/anon handles).
     /// On Drop, the id lands in DEAD_ITER_IDS for the next registry prune —
@@ -157,8 +172,16 @@ pub fn queue_dead_iter_id(id: u64) {
 
 impl PyIterator {
     pub fn new(state: IterState) -> Gc<PyIterator> {
+        // T121-perf: seed the lock-free Range mirror (i64::MIN = not-a-range).
+        let cur = match &state {
+            IterState::Range { cur, .. } => *cur,
+            _ => 0,
+        };
+        let active = matches!(&state, IterState::Range { .. });
         Gc::new(PyIterator {
             state: Mutex::new(state),
+            range_cursor: std::sync::atomic::AtomicI64::new(cur),
+            range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
         })
     }
@@ -258,6 +281,36 @@ impl PyIterator {
 
     /// Pull the next value: None = exhausted.
     pub fn next(&self) -> Option<Value> {
+        // T121-perf: Range fast path — one Relaxed RMW, no Mutex.
+        if !self
+            .range_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return self.next_slow();
+        }
+        let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let (stop, step) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*st {
+                IterState::Range { stop, step, .. } => (*stop, *step),
+                // State was swapped away from Range (nobody does this
+                // today); revert to the Mutex path.
+                _ => {
+                    drop(st);
+                    return self.next_slow();
+                }
+            }
+        };
+        let cont = if step >= 0 { cur < stop } else { cur > stop };
+        if !cont {
+            return None;
+        }
+        self.range_cursor
+            .store(cur.wrapping_add(step), std::sync::atomic::Ordering::Relaxed);
+        Some(Value::Int(Int::Smi(cur)))
+    }
+
+    fn next_slow(&self) -> Option<Value> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let out = match &mut *st {
             IterState::Seq(items, cur) => {
