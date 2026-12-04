@@ -317,6 +317,10 @@ fn gen_fiber_body(
                     interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
                     let v = new_top.map(|c| c.get()).unwrap_or(0);
                     interp.fs_top_line.store(v, Ordering::Relaxed);
+                    // T121-3: keep the executing thread's mirror in lockstep
+                    // (call-granularity; same program point as the shared
+                    // atomic — the fiber resume runs on this thread).
+                    crate::interp::fs_top_line_local_set(v);
                 }
                 break;
             }

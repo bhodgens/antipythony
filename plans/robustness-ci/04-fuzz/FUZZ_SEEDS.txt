@@ -5577,3 +5577,22 @@ search	"(?<=\\d)"	"0\n1k-k@äak.b-k.b@--\n.a"	0
 findall	"(aaa|[^abc]|[abc])??"	"c\nk0bä-.kk- \n"	0
 search	"(?<=\\d)"	"0kx1 a١0-@a.a kcc0c00\nx"	10
 search	"(?<=b)"	"b\n"	0
+subn1	"(?P<a>\\W)"	".xcc\nccaß\n.-.ß.ß١@a-äax"	16
+subn1	"(\\D|[\\w.]|b)"	".ba0ßk١ä-k-01١.ß.中@xx"	0
+subn1	"(?P<b>[\\w.])"	".-k"	0
+COMPILE_TEXT	"\\b{2,}"	"0c١aa@xkcä.@ä@0ä.1"	16
+subn1	"[abc]"	"kkäcx- xb1"	0
+subn1	"((?=1))"	"1ßk\nk\n@-  .b1@"	16
+subn1	"(?i)[^abc]*+"	"k١\nk ß١"	2
+subn1	"(?i:\\W)"	"ß中äc@xcc0@ -@"	0
+subn1	"([\\w.])"	"a0@1"	16
+search	"(?<!\\d)"	"١kb@1xc kä-\n10"	0
+search	"(?<=\\w)"	"äb-x١b0 -111cb\na1\n.@--@ß0k"	0
+COMPILE_MISSED	"x{2}{2}"	"cä.akc中kba0kca"	2
+search	"(?<!\\w)"	"kä"	0
+search	"(?<![abc])"	"a@\nbxßcxß\n@akß  kb١"	0
+COMPILE_TEXT	"([\\w.](?<=c+)x){0,2}{2,1}"	"ßc@b0\n-中kß-中ßä١-١. b- \n-b"	0
+search	"(?<=b)"	"bck@x--١1-"	24
+search	"(?<=\\d)"	"١中 ١k.b.kc-@ka@0x١0.@001k١"	2
+search	"(?<!.)"	"1-中1 c@1äx0ß@ßä11k.١ßcääbk"	0
+search	"(?<=\\w)"	"kxaä中١ak@kb. \n中kä  ßx kx"	10

@@ -1233,7 +1233,7 @@ fn touch_line(interp: &Arc<Interpreter>, frame: Option<&Arc<Frame>>, line: usize
                         .unwrap_or(1)
                 });
             fr.line_track.set(mapped);
-            interp.fs_top_line.store(mapped, Ordering::Relaxed);
+            FS_TOP_LINE_LOCAL.with(|c| c.set(mapped));
         }
     }
 }
@@ -1284,7 +1284,7 @@ fn exec_stmt(
             //   one interpreter thread).
             frame.line_track.set(*n);
             frame.last_line.set(*n);
-            interp.fs_top_line.store(*n, Ordering::Relaxed);
+            FS_TOP_LINE_LOCAL.with(|c| c.set(*n));
             // G4-repair: the current def/lambda source line rides the frame
             // (used as the dedupe-key line component). Free (one Cell write);
             // read only when a LocalDef/Lambda registration needs a key.
@@ -2853,6 +2853,8 @@ fn frame_stack_pop(interp: &Arc<Interpreter>) {
         interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
         let v = new_top.map(|c| c.get()).unwrap_or(0);
         interp.fs_top_line.store(v, Ordering::Relaxed);
+    // T121-3: lockstep TLS mirror (call granularity).
+    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
     }
 }
 
@@ -2873,6 +2875,8 @@ pub fn frame_stack_pop_pub(interp: &Arc<Interpreter>) -> Option<Arc<RustCell<usi
         interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
         let v = new_top.map(|c| c.get()).unwrap_or(0);
         interp.fs_top_line.store(v, Ordering::Relaxed);
+    // T121-3: lockstep TLS mirror (call granularity).
+    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
     }
     popped
 }
@@ -2890,17 +2894,37 @@ pub fn frame_stack_push_pub(interp: &Arc<Interpreter>, cell: Arc<RustCell<usize>
         .push(cell);
     interp.fs_depth.fetch_add(1, Ordering::Relaxed);
     interp.fs_top_line.store(v, Ordering::Relaxed);
+    // T121-3: lockstep TLS mirror (call granularity).
+    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
+}
+
+thread_local! {
+    /// T121-3: per-EXECUTING-THREAD mirror of the frame-stack top line.
+    /// The shared `interp.fs_top_line` atomic was written PER STATEMENT by
+    /// every worker (Stmt::Line marker precedes every fn-body statement) —
+    /// 4 workers storing one shared word per statement serialized the
+    /// parallel leg on coherence traffic (measured: 2 threads already 2x
+    /// per-thread slowdown; profile: workers ~pure interp, ~zero lock
+    /// leaves). The mirror is written at the same program points; the
+    /// shared atomic stays call-granularity (push/pop) so foreign-thread
+    /// diagnostic readers still see the last call-entry line.
+    static FS_TOP_LINE_LOCAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// T121-3: TLS-mirror write accessor for sibling modules (generators.rs
+/// fiber suspend/resume mirrors).
+pub fn fs_top_line_local_set(v: usize) {
+    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
 }
 
 fn current_frame_line(interp: &Arc<Interpreter>) -> usize {
-    // T121-2: lock-free mirror read. The stack itself still exists (call-
-    // granularity push/pop for shape invariants); its top cell's line
-    // value now rides fs_top_line/fs_depth, written at the exact program
-    // points that used to write the cell (Stmt::Line / touch_line).
+    // T121-3: the executing thread reads its own mirror (same bytes the
+    // per-statement shared store used to publish, now thread-confined).
+    // The shared-atomic depth check keeps the empty-stack -> 0 contract.
     if interp.fs_depth.load(Ordering::Relaxed) == 0 {
         return 0;
     }
-    interp.fs_top_line.load(Ordering::Relaxed)
+    FS_TOP_LINE_LOCAL.with(|c| c.get())
 }
 
 // Source line of the statement JUST executed: the global statement-ordinal
