@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::exc_hier::ExceptionValue;
@@ -813,7 +814,13 @@ pub struct Interpreter {
     /// shared by... no: each worker has its OWN stack. The Mutex keeps the
     /// accounting sound without per-thread tables; enter/exit park rarely.
     pub depth: Mutex<usize>,
-    pub recursion_limit: Mutex<usize>,
+    /// Recursion limit (sys.getrecursionlimit / sys.setrecursionlimit).
+    /// T121-2 (fix-t121-2): AtomicUsize (Relaxed) — the enter_call limit
+    /// read was a per-call Mutex acquisition on ONE process-global lock
+    /// across all workers. setrecursionlimit is a plain store, so the
+    /// atomic is the same protocol (the only writer; readers take the
+    /// latest value they observe — same freshness as the Mutex read).
+    pub recursion_limit: AtomicUsize,
     /// sys.exit code (SystemExit(n)) — captured at raise site.
     /// 02.09b P7: Mutex (SystemExit code capture).
     pub exit_code: Mutex<Option<i32>>,
@@ -847,7 +854,25 @@ pub struct Interpreter {
     pub type_objects: Mutex<HashMap<String, Value>>,
     /// Statement start-lines in source order + running ordinal (traceback
     /// line mapping; the IR is span-free).
-    pub stmt_lines: Mutex<Vec<usize>>,
+    pub stmt_lines: std::sync::OnceLock<Vec<usize>>,
+    /// T121-2 (fix-t121-2): lock-free MIRROR of the frame_stack's top-cell
+    /// line value, paired with `fs_depth` (mirror of the stack's length).
+    /// The stack-of-Arc<Cell> itself is now maintained at call/granularity
+    /// only (push at call_function / fiber start, pop at exit / suspend) —
+    /// the per-STATEMENT write that used to lock it goes through the
+    /// mirror instead. Observability contract (same class the T121-fix
+    /// ordinal mirror established): the top-cell line is read only by
+    /// diagnostic/traceback FALLBACK paths (current_frame_line /
+    /// last_executed_line / the gcsupport unraisable bottom-cell read); a
+    /// pushed cell is ALWAYS stamped by its owning frame's first
+    /// Stmt::Line/touch_line before any statement inside it can raise,
+    /// and mirror writes are stamped at the exact same program points,
+    /// so every single-threaded execution — the only shape any pinned
+    /// corpus/pin output can observe — reads identical bytes.
+    pub fs_top_line: AtomicUsize,
+    /// T121-2: mirror of frame_stack.len() (Relaxed). 0 == empty stack ==
+    /// current_frame_line's legacy `unwrap_or(0)`.
+    pub fs_depth: AtomicUsize,
     /// 02.09b P7 (decision 2): Mutex — the statement ordinal is
     /// execution-order state shared across worker executors (traceback
     /// line mapping).
@@ -1004,7 +1029,7 @@ impl Interpreter {
             frame_stack: Mutex::new(Vec::new()),
             py_frames: Mutex::new(Vec::new()),
             depth: Mutex::new(0),
-            recursion_limit: Mutex::new(1000),
+            recursion_limit: AtomicUsize::new(1000),
             exit_code: Mutex::new(None),
             current_exception: Mutex::new(None),
             registry: Mutex::new(None),
@@ -1015,7 +1040,9 @@ impl Interpreter {
             si_value: Mutex::new(None),
             sys_module: Mutex::new(None),
             type_objects: Mutex::new(HashMap::new()),
-            stmt_lines: Mutex::new(Vec::new()),
+            stmt_lines: std::sync::OnceLock::new(),
+            fs_top_line: AtomicUsize::new(0),
+            fs_depth: AtomicUsize::new(0),
             stmt_ordinal: Mutex::new(0),
             stmt_ordinal_at: std::sync::atomic::AtomicUsize::new(0),
             exc_classes: Mutex::new(HashMap::new()),
@@ -1263,20 +1290,20 @@ impl Interpreter {
             // recursion limit is per-thread).
             let task_d = crate::scheduler::task_depth_add(1);
             let hard_cap = self.native_frame_cap();
-            let limit = *self
+            let limit = self
                 .recursion_limit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            // Issue #179: hard_cap is a CEILING (the native-stack backstop),
-            // not a floor. The old `task_d > limit.max(hard_cap)` predicate
-            // made a LOWERED sys.setrecursionlimit (e.g. 50) inert under a
-            // scheduler task — RecursionError fired at ~5242 (release
-            // hard_cap) instead of at 50, diverging from the non-task path
-            // below (which ORs the two checks) and from CPython threads.
-            // No "tasks start deep" rationale exists (git blame b60640eb:
-            // the max() was written when per-task accounting landed; task
-            // depth starts at 0 like the global counter), so mirroring the
-            // non-task predicate is the correct fix.
+                .load(std::sync::atomic::Ordering::Relaxed);
+            // issue #140 (RT-04) fix: min semantics, matching the sibling
+            // non-task path below (`d > limit || d > hard_cap`). The old
+            // `limit.max(hard_cap)` WAS the deliberate over-correction for
+            // spurious RecursionErrors under high task concurrency (the
+            // 10k-task T133 gate) — but that cause was removed by per-task
+            // accounting itself: `task_d` counts ONLY this task's in-flight
+            // frames, so applying the user limit per task IS CPython's
+            // per-thread recursion semantics. The max() inverted it:
+            // sys.setrecursionlimit(1000) (the default) was silently a
+            // no-op under mounted tasks, which recursed to the native hard
+            // cap (~5242 release) instead.
             if task_d as usize > limit || task_d as usize > hard_cap {
                 crate::scheduler::task_depth_add(-1);
                 return Err(crate::Flow::Raise(ExceptionValue::msg(
@@ -1289,13 +1316,11 @@ impl Interpreter {
         // Main thread / non-scheduler context: legacy global accounting.
         let mut dg = self.depth.lock().unwrap_or_else(|p| p.into_inner());
         let d = *dg + 1;
-        let hard_cap = self.native_frame_cap();
-        if d > *self
+        let limit = self
             .recursion_limit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            || d > hard_cap
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hard_cap = self.native_frame_cap();
+        if d > limit || d > hard_cap {
             return Err(crate::Flow::Raise(ExceptionValue::msg(
                 "RecursionError",
                 "maximum recursion depth exceeded",

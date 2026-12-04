@@ -4497,10 +4497,9 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
             ))))
         }
         "getrecursionlimit" => Some(Ok(Value::Int(Int::from_i64(
-            *interp
+            interp
                 .recursion_limit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) as i64,
+                .load(std::sync::atomic::Ordering::Relaxed) as i64,
         )))),
         // T5-R2 restore: sys.getdlopenflags/setdlopenflags. Report/accept the
         // CPython-darwin default (RTLD_NOW=2 | RTLD_LOCAL=4) without re-actual
@@ -4515,10 +4514,9 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
                 .unwrap_or(1000);
-            *interp
+            interp
                 .recursion_limit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = n as usize;
+                .store(n as usize, std::sync::atomic::Ordering::Relaxed);
             Some(Ok(Value::None))
         }
         "set_int_max_str_digits" => {
