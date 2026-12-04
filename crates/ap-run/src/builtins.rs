@@ -3406,6 +3406,22 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
     // a post-sort slice reverse (raw i64 equality is identity, so tie
     // order is unobservable). key= and reverse+key= keep the generic
     // path below unchanged.
+    //
+    // P08 BOXED-SNAPSHOT ARM (no-key path, Boxed storage): the old fall-
+    // through built the input vector with iter::collect — ONE PULL PER
+    // ELEMENT (SharedList::next: storage-lock acquire + PyList::get rebox
+    // + cursor bump per element), ~n lock round-trips where list.sort's
+    // sibling arm pays ONE (the .copy() snapshot = single lock + bulk
+    // clone). Since key_fn.is_none() no user code runs anywhere in this
+    // sort, so pull-vs-snapshot is observationally identical (a shared
+    // list cannot observe its own iteration order mid-drain; kwargs are
+    // already parsed above). A boxed list snapshots under ONE lock
+    // (items().to_vec() — the exact mechanism list.copy uses), sorts with
+    // the same hoisted sortcmp comparator the pull path used, and builds
+    // the result via from_vec (from_vec re-runs smi_storage_of, so an
+    // all-Smi payload STAYS unboxed — from_smi_raw's storage class —
+    // while anything else stays boxed; identical to the old result).
+    // Big-int elements keep raw_int_cmp's clone-free cmp_ref ordering.
     if key_fn.is_none() {
         if let Value::List(l) = v {
             if let Some(mut raw) = l.raw_smi_snapshot() {
@@ -3417,6 +3433,31 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
                     .map(Value::List)
                     .expect("raw_smi_snapshot values are in smi range by construction"));
             }
+            let mut items = l.items().to_vec();
+            if reverse {
+                items.reverse();
+            }
+            let cmp = crate::sortcmp::sort_cmp_of(&items);
+            let mut cmp_err: Option<Flow> = None;
+            items.sort_by(|a, b| {
+                if cmp_err.is_some() {
+                    return std::cmp::Ordering::Equal;
+                }
+                match cmp.cmp(a, b) {
+                    crate::sortcmp::CmpOutcome::Ord(ord) => ord,
+                    crate::sortcmp::CmpOutcome::Err(f) => {
+                        cmp_err = Some(f);
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
+            if let Some(f) = cmp_err {
+                return Err(f);
+            }
+            if reverse {
+                items.reverse();
+            }
+            return Ok(Value::List(PyList::from_vec(items)));
         }
     }
     let it = iterable_of(v)?;
