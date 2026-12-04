@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::exc_hier::ExceptionValue;
@@ -732,6 +733,16 @@ pub struct Interpreter {
     /// stdout accumulation (S-06-2 byte gate).
     /// 02.09b P7 (decision 2): Mutex (shared executor state).
     pub stdout: Mutex<Vec<u8>>,
+    /// gh-t5-stdout-order: CPython `-u` / PYTHONUNBUFFERED semantics. When
+    /// set, sys.stdout writes flush to fd 1 IMMEDIATELY (write_through) and
+    /// libc stdio is setvbuf'd _IONBF — a C extension's fprintf(stdout,...)
+    /// then lands on fd 1 in program order with the Python-level prints.
+    /// Without this, antipythony buffered PY output until end-of-run while
+    /// the C bytes went out at libc's exit flush (or, with PYTHONUNBUFFERED
+    /// set in the environment, CPython emitted the C block FIRST) — the two
+    /// runtimes interleaved the two buffers differently and the byte-exact
+    /// t5_entries differential diverged on pipe stdout.
+    pub stdout_unbuffered: bool,
     /// G6: bytes already drained to fd 1 by the mid-run threshold flush —
     /// re-prepended into RunOutcome.stdout at the end-of-run flush so the
     /// outcome is byte-identical to the unbuffered behavior. G6-repair:
@@ -777,7 +788,13 @@ pub struct Interpreter {
     /// shared by... no: each worker has its OWN stack. The Mutex keeps the
     /// accounting sound without per-thread tables; enter/exit park rarely.
     pub depth: Mutex<usize>,
-    pub recursion_limit: Mutex<usize>,
+    /// Recursion limit (sys.getrecursionlimit / sys.setrecursionlimit).
+    /// T121-2 (fix-t121-2): AtomicUsize (Relaxed) — the enter_call limit
+    /// read was a per-call Mutex acquisition on ONE process-global lock
+    /// across all workers. setrecursionlimit is a plain store, so the
+    /// atomic is the same protocol (the only writer; readers take the
+    /// latest value they observe — same freshness as the Mutex read).
+    pub recursion_limit: AtomicUsize,
     /// sys.exit code (SystemExit(n)) — captured at raise site.
     /// 02.09b P7: Mutex (SystemExit code capture).
     pub exit_code: Mutex<Option<i32>>,
@@ -811,7 +828,25 @@ pub struct Interpreter {
     pub type_objects: Mutex<HashMap<String, Value>>,
     /// Statement start-lines in source order + running ordinal (traceback
     /// line mapping; the IR is span-free).
-    pub stmt_lines: Mutex<Vec<usize>>,
+    pub stmt_lines: std::sync::OnceLock<Vec<usize>>,
+    /// T121-2 (fix-t121-2): lock-free MIRROR of the frame_stack's top-cell
+    /// line value, paired with `fs_depth` (mirror of the stack's length).
+    /// The stack-of-Arc<Cell> itself is now maintained at call/granularity
+    /// only (push at call_function / fiber start, pop at exit / suspend) —
+    /// the per-STATEMENT write that used to lock it goes through the
+    /// mirror instead. Observability contract (same class the T121-fix
+    /// ordinal mirror established): the top-cell line is read only by
+    /// diagnostic/traceback FALLBACK paths (current_frame_line /
+    /// last_executed_line / the gcsupport unraisable bottom-cell read); a
+    /// pushed cell is ALWAYS stamped by its owning frame's first
+    /// Stmt::Line/touch_line before any statement inside it can raise,
+    /// and mirror writes are stamped at the exact same program points,
+    /// so every single-threaded execution — the only shape any pinned
+    /// corpus/pin output can observe — reads identical bytes.
+    pub fs_top_line: AtomicUsize,
+    /// T121-2: mirror of frame_stack.len() (Relaxed). 0 == empty stack ==
+    /// current_frame_line's legacy `unwrap_or(0)`.
+    pub fs_depth: AtomicUsize,
     /// 02.09b P7 (decision 2): Mutex — the statement ordinal is
     /// execution-order state shared across worker executors (traceback
     /// line mapping).
@@ -950,13 +985,25 @@ impl Interpreter {
             next_iter_id: std::sync::atomic::AtomicU64::new(2),
             next_gen_id: std::sync::atomic::AtomicU64::new(1),
             stdout: Mutex::new(Vec::new()),
+            stdout_unbuffered: {
+                // CPython -u / PYTHONUNBUFFERED: sys.stdout writes go to fd 1
+                // immediately (TextIOWrapper write_through) AND libc stdio is
+                // setvbuf'd _IONBF, so C-extension fprintf(stdout, ...) lands
+                // on fd 1 in program order with the Python-level prints. The
+                // unset/empty/'0' forms keep the buffered behavior (CPython:
+                // '' and '0' are NOT unbuffered).
+                match std::env::var("PYTHONUNBUFFERED") {
+                    Ok(v) => !v.is_empty() && v != "0",
+                    Err(_) => false,
+                }
+            },
             stdout_flushed_prefix: Mutex::new(Vec::new()),
             stdout_capture: false,
             tb_frames: Mutex::new(std::collections::VecDeque::new()),
             frame_stack: Mutex::new(Vec::new()),
             py_frames: Mutex::new(Vec::new()),
             depth: Mutex::new(0),
-            recursion_limit: Mutex::new(1000),
+            recursion_limit: AtomicUsize::new(1000),
             exit_code: Mutex::new(None),
             current_exception: Mutex::new(None),
             registry: Mutex::new(None),
@@ -967,7 +1014,9 @@ impl Interpreter {
             si_value: Mutex::new(None),
             sys_module: Mutex::new(None),
             type_objects: Mutex::new(HashMap::new()),
-            stmt_lines: Mutex::new(Vec::new()),
+            stmt_lines: std::sync::OnceLock::new(),
+            fs_top_line: AtomicUsize::new(0),
+            fs_depth: AtomicUsize::new(0),
             stmt_ordinal: Mutex::new(0),
             stmt_ordinal_at: std::sync::atomic::AtomicUsize::new(0),
             exc_classes: Mutex::new(HashMap::new()),
@@ -1082,6 +1131,18 @@ impl Interpreter {
     /// buffered append — no unchecked UTF-8 anywhere.
     pub fn write_out_bytes(&self, s: &[u8]) {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
+        // gh-t5-stdout-order: PYTHONUNBUFFERED write-through — CPython's
+        // TextIOWrapper under -u pushes every write straight to fd 1, which
+        // keeps the PY-level stream ordered against the extension's C-level
+        // stdout writes (that are themselves unbuffered via the setvbuf in
+        // run_module). stdout_capture embedders keep the buffered path (the
+        // G6 prefix/tail contract reconstructs the full stream there).
+        if self.stdout_unbuffered && !self.stdout_capture {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(s);
+            let _ = std::io::stdout().flush();
+            return;
+        }
         let mut buf = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
         buf.extend_from_slice(s);
         // G6 (oom-bughunt-2026-11-06 static audit): the buffer used to grow
@@ -1203,10 +1264,9 @@ impl Interpreter {
             // recursion limit is per-thread).
             let task_d = crate::scheduler::task_depth_add(1);
             let hard_cap = self.native_frame_cap();
-            let limit = *self
+            let limit = self
                 .recursion_limit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+                .load(std::sync::atomic::Ordering::Relaxed);
             // issue #140 (RT-04) fix: min semantics, matching the sibling
             // non-task path below (`d > limit || d > hard_cap`). The old
             // `limit.max(hard_cap)` WAS the deliberate over-correction for
@@ -1230,13 +1290,11 @@ impl Interpreter {
         // Main thread / non-scheduler context: legacy global accounting.
         let mut dg = self.depth.lock().unwrap_or_else(|p| p.into_inner());
         let d = *dg + 1;
-        let hard_cap = self.native_frame_cap();
-        if d > *self
+        let limit = self
             .recursion_limit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            || d > hard_cap
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hard_cap = self.native_frame_cap();
+        if d > limit || d > hard_cap {
             return Err(crate::Flow::Raise(ExceptionValue::msg(
                 "RecursionError",
                 "maximum recursion depth exceeded",
