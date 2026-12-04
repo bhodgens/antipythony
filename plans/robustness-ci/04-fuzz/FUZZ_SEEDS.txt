@@ -5538,3 +5538,20 @@ COMPILE_TEXT	"(?<=([^ab])\\1?+)x"	"١äaäk k1  0x0k\n"	10
 search	"(?<=[^ab])|b|x|ß"	"中 -\n-\n-k1k..xb "	0
 search	"(?<![^ab])"	"ä 1"	0
 findall	"((?:c)|x-|a(a)?b(?(1)c|d))??"	"11١\n١ß١bcäck ck\nc-ax0@@c"	16
+subn1	"(?<!b)"	" k 0ä00äaxkk中\nb\n"	8
+subn1	"a|[^abc]|(?<![abc])"	"a0ck-0kbxbbä.bc\n.1.b中-\nß\n "	80
+subn1	"(\\w)\\1?"	"\nx\na-中k-ccaä\n -1ßa.1"	0
+subn1	"(?=.)"	"k@ß1"	10
+subn1	"(?:[\\w.])"	"ab中\na\n"	8
+subn1	"(\\d)\\1*"	"ß.中kc中١0"	80
+subn1	"b+"	"bxkääc1١kcba 1١b"	0
+subn1	"b"	"1bb@ß@@.0c"	64
+search	"(?<!.)"	"baäc1cccx中@.a.-"	2
+search	"(?<=\\w)"	"1١kxc١1a0k10b-kk..k."	2
+COMPILE_TEXT	"\\B{1,2}(c)"	"١c١.00xß1ß-١kk0kx中b0中 -ä"	0
+search	"(?<=[^ab])"	"ßc\näßk\n.k中k\nab- @@0-kc   1"	0
+search	"(?P<a>\\w)(?:x*)?(?P=a)|(?<!.)"	"0\n١aßßcb@c"	0
+search	"(?<!a)"	"a中a .cxä中-ä١"	0
+findall	"\\d??"	"中 ١ßka a-äx-00"	64
+findall	"(?-i:a)??"	".1@-ä1ka1@11c-x0b"	0
+search	"(?<=[^ab])"	"c.1\nb  1@"	64
