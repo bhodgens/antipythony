@@ -6329,6 +6329,32 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // T121-perf: pure int/bool arithmetic short-circuits BEFORE the
+    // debug-flag probe, the complex-promotion block, the union builder, the
+    // user_binop dunder walk, and the set/dict/str match gauntlet — the
+    // profiled 61%-of-worker-self-time floor on the T121 parallel leg.
+    // int_binop's semantics are verbatim numeric_binop's int arm (zero-div
+    // checks, shift validation, float-promoted TrueDiv/Pow included).
+    if !matches!(op, BinOp::MatMul) {
+        let mapped: OB = match op {
+            BinOp::Add => OB::Add,
+            BinOp::Sub => OB::Sub,
+            BinOp::Mul => OB::Mul,
+            BinOp::Div => OB::TrueDiv,
+            BinOp::FloorDiv => OB::FloorDiv,
+            BinOp::Mod => OB::Mod,
+            BinOp::Pow => OB::Pow,
+            BinOp::LShift => OB::LShift,
+            BinOp::RShift => OB::RShift,
+            BinOp::BitOr => OB::BitOr,
+            BinOp::BitXor => OB::BitXor,
+            BinOp::BitAnd => OB::BitAnd,
+            BinOp::MatMul => unreachable!("MatMul excluded above"),
+        };
+        if let Some(r) = ap_obj::ops::int_binop(a, mapped, b) {
+            return r.map_err(Flow::from_py);
+        }
+    }
     // W112: Python-loc capture for int - NoneType failures.
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::GenDebug)
         && matches!(op, BinOp::Sub)
