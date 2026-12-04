@@ -14552,6 +14552,26 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
 /// a pointless 64-chars-per-32-bytes encode + re-decode loop per call.
 /// With `crypto-ffi` the backend returns raw bytes directly; the pure-Rust
 /// fallback keeps the (correct, slower) hex round-trip.
+/// perf-p05-wrap: public one-shot forms for the interp.rs fused chain arm —
+/// `hashlib.<alg>(<arg>).digest()/hexdigest()` has NO observable intermediate
+/// hasher object (nobody can call update() on it), so the fused arm computes
+/// straight off the input bytes: no PyObject mint, no attrs dict, no locks,
+/// no repr format. The digest functions are the EXACT terminals the composed
+/// route reaches (hex_digest_of / digest_bytes_of), so outputs stay
+/// byte-identical. `one_shot_arg_bytes` preserves the ctor's accept/reject
+/// surface: Bytes borrowed ZERO-COPY (digest never retains), Str encoded,
+/// every other shape -> Err so the caller falls through to the composed
+/// route's exact TypeError.
+
+
+pub fn fused_digest_bytes(alg: &str, data: &[u8]) -> Vec<u8> {
+    digest_bytes_of(alg, data)
+}
+
+pub fn fused_hex_digest(alg: &str, data: &[u8]) -> String {
+    hex_digest_of(alg, data)
+}
+
 fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
     #[cfg(feature = "crypto-ffi")]
     {
@@ -19192,6 +19212,14 @@ fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
         Some(Value::Str(a)) => a.as_str().starts_with("shake"),
         _ => false,
     }
+}
+
+/// perf-p05-wrap: public form for the interp.rs fused-hashlib arm — the
+/// Name-receiver gating check must exclude shake XOFs (their digest/
+/// hexdigest take a REQUIRED length and answer through a different
+/// marker shape).
+pub fn alg_is_shake_pub(attrs: &ap_obj::dict::PyDict) -> bool {
+    alg_is_shake(attrs)
 }
 
 /// perf-p05-sha: pop the hasher's `<data>` state out of the receiver's attrs
