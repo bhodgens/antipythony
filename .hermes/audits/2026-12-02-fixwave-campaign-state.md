@@ -166,3 +166,25 @@ serialized constant. No culprit commit (diffuse serial-side wins across
 850 commits). PyIterator 128B padding = the small perf follow-up. The
 interim 1.10x hard-fail floor (28a88126) stands under either reading;
 final calibration with the owner (gh #191 item 7).
+
+## T121-2 ARC (2026-12-03): per-statement/per-call locks eliminated, honest marginal verdict
+
+Branch fix-t121-2 (f7fa0ac4 recursion_limit Mutex->AtomicUsize; c847ea61
+Stmt::Line arm lock-free via fs_top_line/fs_depth atomic mirror; stmt_lines
+Mutex->OnceLock). The Line arm is now pure Cell/Relaxed-atomic writes --
+zero global acquisitions per statement. Byte-exact: T121 stdout sha =
+CPython = BASE = FIX; name_resolution 26/0, gc 2/0, fix_pass 34/0,
+method_surface 26/0 (after the known ap-run-eval prebuild gotcha), t10
+pytest 117/0; the T121 gate 1.17x GREEN at the 1.10x interim floor.
+
+HONEST VERDICT: ratio 1.1831 -> 1.1899 best-of (paired delta +0.013 +
+/-0.013, t=1.04 -- within noise; never a regression). The >=1.5x target
+was NOT reached by lock removal: T121-fix had already retired most of the
+frame_stack/recursion_limit cost. The residual ~0.55s serialized floor on
+the parallel leg is NOT these locks -- remaining suspects: shared-stdout
+Mutex, safepoint polling, allocator false-sharing (PyIterator pad). Needs
+a profiler run (sample on the parallel leg), not another lock removal.
+
+fix-t121-2 parked: 4-file overlap with the sibling staged set
+(builtins/frame/generators/interp) blocks the main ff, same as the other
+three parked branches.
