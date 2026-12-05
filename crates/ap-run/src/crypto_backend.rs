@@ -79,9 +79,38 @@ pub fn backend_name() -> &'static str {
 mod imp {
     //! CommonCrypto arm: extern "C" into libSystem (already linked).
 
+    // SHA256H-KERNEL leaf: direct FEAT_SHA256 NEON kernel, selected by
+    // AP_SHA256_KERNEL=1. The binding (CC_SHA256) stays the DEFAULT: the
+    // measured verdict (see the sha256_kernel module doc + the leaf report)
+    // is that the kernel runs ~0.88-0.92x of CC_SHA256 at the P05 sizes
+    // (48KiB/1MiB) on this host, so the default path keeps CommonCrypto.
+    #[cfg(target_arch = "aarch64")]
+    use crate::sha256_kernel::aarch64 as sha_kernel_mod;
+
+    #[cfg(target_arch = "aarch64")]
+    static SHA_KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    /// SHA256H-KERNEL: true when the experimental FEAT_SHA256 kernel should
+    /// serve sha256 (env AP_SHA256_KERNEL=1 + CPU has FEAT_SHA256). Checked
+    /// once per process; the binding remains the default path.
+    #[cfg(target_arch = "aarch64")]
+    fn use_sha_kernel() -> bool {
+        *SHA_KERNEL.get_or_init(|| {
+            std::env::var_os("AP_SHA256_KERNEL")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+                && sha_kernel_mod::sha256_kernel_available()
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    fn use_sha_kernel() -> bool {
+        false
+    }
+
     #[repr(C, align(8))]
     #[derive(Clone, Copy)]
     pub struct CcCtx([u64; 40]); // 320B zeroed scratch: > any real CC_*_CTX
+
 
     impl CcCtx {
         fn zeroed() -> Self {
@@ -118,6 +147,13 @@ mod imp {
     }
 
     pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+        // SHA256H-KERNEL: opt-in experimental path (AP_SHA256_KERNEL=1).
+        #[cfg(target_arch = "aarch64")]
+        if use_sha_kernel() {
+            // SAFETY: use_sha_kernel() verified FEAT_SHA256 (sysctl) before
+            // returning true; data is a valid readable slice.
+            return unsafe { sha_kernel_mod::sha256_digest_neon(data) };
+        }
         let mut ctx = CcCtx::zeroed();
         let mut out = [0u8; 32];
         // SAFETY: ctx is a live, 8-aligned, zeroed scratch struct owned by

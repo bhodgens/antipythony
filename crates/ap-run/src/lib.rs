@@ -33,6 +33,11 @@ pub mod classes;
 // the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
 // default + wasm keep pure-Rust sha2/md-5.
 pub mod crypto_backend;
+// SHA256H-KERNEL leaf: direct FEAT_SHA256 NEON sha256 kernel (opt-in via
+// AP_SHA256_KERNEL=1; CommonCrypto binding stays the default — measured
+// verdict is NO-WIN, see the module doc).
+#[cfg(all(feature = "crypto-ffi", target_os = "macos"))]
+pub mod sha256_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
