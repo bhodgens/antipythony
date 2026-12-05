@@ -616,6 +616,7 @@ fn i64_return(name: &str) -> bool {
             | "apjit_h_slot_dict_v"
             | "apjit_h_subscript_dict_t"
             | "apjit_h_set_subscript_dict_t"
+            | "apjit_h_dict_get_isnone_t"
     )
 }
 
@@ -662,7 +663,13 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // (op, cur, rhs, dst) — routed through ap-run's shared aug body.
         "apjit_h_augop" => &[0, 0, 0, 0],
         // P09 tier-1 Stage B: the fused d.get(k[, dv]) (obj, k, dv, dst).
-        "apjit_h_dict_get" => &[0, 0, 0, 0],
+        // Tier-1 loop-body leaf: gained the has_dv flag (5 extras).
+        "apjit_h_dict_get" => &[0, 0, 0, 0, 0],
+        // Tier-1 loop-body leaf: `x is [not] None` (a, dst, neg).
+        "apjit_h_is_none" => &[0, 0, 0],
+        // Tier-1 loop-body leaf: fused `d.get(k) is not None` (obj, k, dst)
+        // — i64-returning (the 0/1 bit; sentinel convention).
+        "apjit_h_dict_get_isnone_t" => &[0, 0, 0],
         // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
         // guards are i64-returning (sentinel convention); the typed
         // get/set carry the unboxed smi key.
@@ -749,6 +756,11 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         // P09 tier-1 Stage B: AugOp + the guarded dict-subscript family.
         ("apjit_h_augop", h_augop as *const u8),
         ("apjit_h_dict_get", h_dict_get as *const u8),
+        ("apjit_h_is_none", crate::runtime::h_is_none as *const u8),
+        (
+            "apjit_h_dict_get_isnone_t",
+            crate::runtime::h_dict_get_isnone_t as *const u8,
+        ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
         (
@@ -1182,6 +1194,18 @@ fn emit_cfg_with_osr<M: Module>(
                     let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
                     check_status(fb, r, raise_target);
                 }
+                Inst::IsNone(a, dst, neg) => {
+                    // Tier-1 loop-body leaf: `x is [not] None` — the boxed
+                    // baseline arm routes through the same identity surface
+                    // h_compare's CMP_IS/CMP_ISNOT arm uses (a_ptr_eq over
+                    // the None singleton), so the bit is value-identical
+                    // with the pre-existing Compare route for this shape.
+                    let f = helpers["apjit_h_is_none"];
+                    let a1 = iconst!(fb, temp_slot(*a));
+                    let a2 = iconst!(fb, temp_slot(*dst));
+                    let a3 = iconst!(fb, i64::from(*neg));
+                    fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                }
                 Inst::Truthy(a, dst) => {
                     let f = helpers["apjit_h_truthy"];
                     let a1 = iconst!(fb, temp_slot(*a));
@@ -1276,12 +1300,23 @@ fn emit_cfg_with_osr<M: Module>(
                 Inst::DictGet(o, k, dv, dst) => {
                     // P09 tier-1 Stage B: the fused d.get(k[, dv]) — the
                     // tree fused arm's exact terminal, no BoundMethod mint.
+                    // Tier-1 loop-body leaf: the 1-arg shape carries
+                    // NO default temp; the helper's has_dv flag makes the
+                    // seam use Value::None (the None is materialized at
+                    // the seam, never as a Const inst in the CFG).
                     let f = helpers["apjit_h_dict_get"];
                     let a1 = iconst!(fb, temp_slot(*o));
                     let a2 = iconst!(fb, temp_slot(*k));
-                    let a3 = iconst!(fb, temp_slot(*dv));
-                    let a4 = iconst!(fb, temp_slot(*dst));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
+                    let a3 = iconst!(
+                        fb,
+                        match dv {
+                            Some(dv) => temp_slot(*dv),
+                            None => temp_slot(*dst), // scratch; unused when has_dv=0
+                        }
+                    );
+                    let a4 = iconst!(fb, i64::from(dv.is_some()));
+                    let a5 = iconst!(fb, temp_slot(*dst));
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4, a5]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::IterNew(obj, dst) => {
@@ -2015,6 +2050,9 @@ fn emit_fastpath_body(
     // Member blocks (CLIF) + exit landing blocks — created FIRST so the
     // fast ENTRY (the function's layout-entry block) can emit into itself
     // without ever being "already filled" (the guard chain lands here).
+    // Tier-1 loop-body leaf: fused DictGet+IsNone pairs CONSUME their
+    // IsNone inst (the fused probe emits the bit); tracked per emit pass.
+    let mut fused_consumed: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let member: HashMap<u32, Block> = region
         .blocks
         .iter()
@@ -2108,6 +2146,24 @@ fn emit_fastpath_body(
                     let wide = fb.ins().uextend(types::I64, bit);
                     store_ssa_temp(dst.0, wide);
                 }
+                Inst::IsNone(a, dst, neg) => {
+                    // Tier-1 loop-body leaf: the typed fold of `x is
+                    // [not] None` is `x != 0` (the boxed repr's None
+                    // sentinel is 0; every smi is Some — 0 is int zero,
+                    // never None). SOUND ONLY over a guarded smi register:
+                    // the region admission (region.rs IsNone arm) rejects
+                    // any non-unboxable operand, and the operand's own
+                    // defining guard ran before this inst on every path.
+                    // `is` folds to == 0, `is not` to != 0.
+                    let v = load_ssa_temp(a.0);
+                    let bit = if *neg {
+                        fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+                    } else {
+                        fb.ins().icmp_imm_s(IntCC::Equal, v, 0)
+                    };
+                    let wide = fb.ins().uextend(types::I64, bit);
+                    store_ssa_temp(dst.0, wide);
+                }
                 Inst::AugOp(op, a, b, dst) => {
                     // P09 Stage B: `x op= e` types as the IDENTICAL smi
                     // arithmetic (`x = x + e` reading; the finder's
@@ -2116,6 +2172,51 @@ fn emit_fastpath_body(
                     // __iadd__, coercion — cannot be present). Exactness
                     // checks are the BinOp ones.
                     emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail);
+                }
+                Inst::DictGet(o, k, dv, dst) => {
+                    // Tier-1 loop-body leaf: the FUSED `d.get(k) is not
+                    // None` superinstruction (region.rs admission: no
+                    // default, feeds an IsNone(neg=true) whose bit is this
+                    // block's Branch condition). ONE probe call emits the
+                    // 0/1 bit straight into the IsNone's SSA temp; the
+                    // boxed IsNone inst is consumed below (its dst is in
+                    // fused_consumed). Any other DictGet shape here is a
+                    // finder bug — fail closed to the twin.
+                    let Some(isnone_bit) = fused_pair_bit(func, blk, dst) else {
+                        return Err(CodegenError::Verify(format!(
+                            "typed region contains non-fused DictGet {dst:?} — finder bug"
+                        )));
+                    };
+                    let _ = dv;
+                    let f = helpers["apjit_h_dict_get_isnone_t"];
+                    let a1 = fb.ins().iconst(types::I64, temp_slot(*o));
+                    let a2 = fb.ins().iconst(types::I64, temp_slot(*k));
+                    let a3 = fb.ins().iconst(types::I64, temp_slot(*dst)); // write-through slot
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let v = fb.inst_results(call)[0];
+                    let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+                    guard_or_tail(fb, bad, tail);
+                    store_ssa_temp(isnone_bit.0, v);
+                    fused_consumed.insert(isnone_bit.0);
+                }
+                Inst::IsNone(a, dst, neg) => {
+                    // Fused-pair consumption: the DictGet superinstruction
+                    // already produced this bit.
+                    if fused_consumed.contains(&dst.0) {
+                        continue;
+                    }
+                    // Normal shape: the operand is unboxable (region.rs
+                    // admission) — its SSA register holds the guarded smi.
+                    // Fold: `is` → == 0, `is not` → != 0 (None sentinel 0;
+                    // every smi is Some).
+                    let v = load_ssa_temp(a.0);
+                    let bit = if *neg {
+                        fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+                    } else {
+                        fb.ins().icmp_imm_s(IntCC::Equal, v, 0)
+                    };
+                    let wide = fb.ins().uextend(types::I64, bit);
+                    store_ssa_temp(dst.0, wide);
                 }
                 Inst::Subscript(obj, k, dst) => {
                     // P09 Stage B: the GUARDED dict read. The unboxed key
@@ -2225,6 +2326,35 @@ fn emit_fastpath_body(
         fb.ins().return_(&[two]);
     }
     Ok(())
+}
+
+/// Tier-1 loop-body leaf: for the FUSED `d.get(k) is not None` shape, the
+/// IsNone bit temp the pair's probe must produce (region.rs's shape rule:
+/// the IsNone(neg=true) reading the DictGet dst whose bit is the block's
+/// Branch condition). Returns None for any non-fused DictGet.
+fn fused_pair_bit(_func: &Func, block: &crate::cfg::Block, dictget_dst: &TempId) -> Option<TempId> {
+    // Walk forward from the DictGet.
+    let mut started = false;
+    for i in &block.insts {
+        if !started {
+            if let Inst::DictGet(_, _, dv, dst) = i {
+                if dst.0 == dictget_dst.0 && dv.is_none() {
+                    started = true;
+                }
+            }
+            continue;
+        }
+        if let Inst::IsNone(a, bit, true) = i {
+            if a.0 == dictget_dst.0 {
+                if let Some(Terminator::Branch(c, _, _)) = &block.term {
+                    if c.0 == bit.0 {
+                        return Some(*bit);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Guard-or-tail: branch on a failure bit to the deopt tail (via a fresh

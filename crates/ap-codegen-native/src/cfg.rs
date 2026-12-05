@@ -92,7 +92,12 @@ pub enum Inst {
     /// composed route's exact terminal (`d.get(&k).unwrap_or(dv)` with one
     /// enter_call/exit_call recursion-accounting pair). Region-ineligible
     /// (boxed protocol; the tree fused arm is the byte-exactness reference).
-    DictGet(TempId, TempId, TempId, TempId),
+    /// Tier-1 loop-body leaf: the default is an OPTION — the 1-arg shape
+    /// (`d.get(k)`, the bench get row) lowers WITHOUT the dv `Const(None)`
+    /// that used to poison the loop-body block (a non-smi constant is
+    /// region-ineligible); the boxed emitter materializes the None default
+    /// at the seam instead (has_dv flag on the helper).
+    DictGet(TempId, TempId, Option<TempId>, TempId),
     /// Unary op through ap-obj.
     UnaryOp(UnaryOp, TempId, TempId),
     /// Comparison chain through ap-obj.
@@ -105,6 +110,16 @@ pub enum Inst {
     StoreAttr(TempId, String, TempId),
     /// `obj[key]`.
     Subscript(TempId, TempId, TempId),
+    /// `x is None` / `x is not None` (tier-1 loop-body leaf, SINGLE-term
+    /// shape only — the bench dict get/getitem For-body condition). The
+    /// boxed lowering routes through the same identity surface
+    /// (`a_ptr_eq`) h_compare's CMP_IS/CMP_ISNOT arm uses, so value
+    /// behavior is byte-identical with the pre-existing Compare lowering
+    /// for this shape. In a TYPED REGION the fast path lowers it as
+    /// `x != 0`: the boxed repr's None sentinel is 0 and every smi is
+    /// Some (0 = int zero, never None), so over a guarded smi register
+    /// the identity test IS the != 0 bit. The `neg` flag carries `is not`.
+    IsNone(TempId, TempId, bool),
     /// `obj[key] = v` (pp2-tier1: dict/list subscript stores — the
     /// dict.build loop shape — were Unsupported and never reached any
     /// compiled path). Boxed protocol via the host SUBSCRIPT_SET_FN.
@@ -1374,6 +1389,28 @@ impl<'a> Lowerer<'a> {
                 if ops.len() != 1 || terms.len() != 2 {
                     return Err(CodegenError::Unsupported("chained Compare"));
                 }
+                // Tier-1 loop-body leaf: the bench dict get/getitem For-body
+                // condition is `<expr> is not None` — a SINGLE comparison
+                // against the None LITERAL. Lowering it as Compare would
+                // mint a Const(None) into the loop body's only eligible
+                // block, and a non-smi constant is region-POISON (the
+                // finder's `Inst::Const(..) => return false` arm) — the
+                // whole loop body stays tree-walk, which is exactly the
+                // documented dispatch-floor FAIL on those rows. IsNone
+                // carries the shape without boxing None into the body: the
+                // boxed emitter runs the same identity surface h_compare's
+                // CMP_IS/CMP_ISNOT arm runs (a_ptr_eq + negate), and the
+                // typed fast path folds it to a register compare.
+                // Byte-exactness: the pre-existing Compare route for this
+                // exact shape IS the identity test against the None
+                // singleton — IsNone computes the same predicate through
+                // the same surface (boxed) or by the repr invariant (typed).
+                if matches!(ops[0], CmpOp::Is | CmpOp::IsNot) && matches!(terms[1], Expr::LitNone) {
+                    let ta = self.lower_expr(&terms[0])?;
+                    let t = self.temp();
+                    self.push_inst(Inst::IsNone(ta, t, matches!(ops[0], CmpOp::IsNot)));
+                    return Ok(t);
+                }
                 let ta = self.lower_expr(&terms[0])?;
                 let tb = self.lower_expr(&terms[1])?;
                 let t = self.temp();
@@ -1422,12 +1459,14 @@ impl<'a> Lowerer<'a> {
                         }
                         if fused {
                             let t = self.temp();
+                            // Tier-1 loop-body leaf: 1-arg shape carries NO
+                            // default temp — the dv Const(None) used to be
+                            // minted into the loop body (region poison);
+                            // the boxed seam materializes None instead.
                             let dv = if targs.len() == 2 {
-                                targs[1]
+                                Some(targs[1])
                             } else {
-                                let t = self.temp();
-                                self.push_inst(Inst::Const(ConstValue::None, t));
-                                t
+                                None
                             };
                             self.push_inst(Inst::DictGet(to, targs[0], dv, t));
                             return Ok(t);

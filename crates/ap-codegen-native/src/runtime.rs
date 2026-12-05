@@ -1504,6 +1504,56 @@ pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst:
     }
 }
 
+/// Tier-1 loop-body leaf: the FUSED `d.get(k) is not None` typed seam.
+/// ONE probe: miss → bit 0; hit whose value is the None singleton → bit 0
+/// (`is not None` is False — exact); hit with any other value → bit 1.
+/// Non-dict receiver / unhashable key / seam unwired → GUARD_FAIL_SENTINEL
+/// (the cold twin recomputes the block with exact semantics). The result
+/// NEVER boxes: the bit feeds the region's Branch directly (the typed fast
+/// path's DictGet+IsNone pair folds to this call; see region.rs admission).
+#[export_name = "apjit_h_dict_get_isnone_t"]
+pub extern "C" fn h_dict_get_isnone_t(ctx: &mut ExecCtx, obj: u32, k: u32, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let key = ctx.slots[k as usize].clone();
+    let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // The composed route's exact terminal with default=None:
+    // d.get(&k).unwrap_or(None). The enter/exit_call recursion accounting
+    // pair rides the seam body (the tree fused arm runs the same pair).
+    match f(&Value::Dict(d.clone()), &key, &Value::None) {
+        Ok(v) => {
+            // Identity against the None singleton — a stored None IS the
+            // singleton (Value::None is a unit repr), so a discriminant
+            // check is the exact a_ptr_eq this shape needs.
+            let bit = if matches!(v, Value::None) { 0 } else { 1 };
+            // Write-through: the twin's recompute and the GC floor see the
+            // same slot state (the boxed d.get result the block produced).
+            ctx.slots[dst as usize] = v;
+            bit
+        }
+        Err(_) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// `x is None` / `x is not None` (tier-1 loop-body leaf): the boxed
+/// baseline arm. The SAME identity surface h_compare's CMP_IS/CMP_ISNOT
+/// arm uses (`a_ptr_eq`), negated for `is not` — byte-identical with the
+/// pre-existing Compare route for this exact shape (which compared against
+/// the boxed None singleton through the same function). The typed fast
+/// path never reaches here (its IsNone arm is a register compare; see
+/// clif.rs emit_fastpath_body).
+#[export_name = "apjit_h_is_none"]
+pub extern "C" fn h_is_none(ctx: &mut ExecCtx, a: u32, dst: u32, neg: i64) -> HelperStatus {
+    let v = ctx.slots[a as usize].clone();
+    let same = a_ptr_eq(&v, &Value::None);
+    ctx.slots[dst as usize] = Value::Bool(if neg != 0 { !same } else { same });
+    0
+}
+
 /// Host fused d.get body (ap-run's methods::call_method (Dict, "get")
 /// arm — `d.get(&k).unwrap_or(dv)`, the composed route's exact terminal).
 type HostDictGetMethod = fn(
@@ -1571,11 +1621,19 @@ pub extern "C" fn h_dict_get(
     obj: u32,
     k: u32,
     dv: u32,
+    has_dv: i64,
     dst: u32,
 ) -> HelperStatus {
     let o = ctx.slots[obj as usize].clone();
     let key = ctx.slots[k as usize].clone();
-    let default = ctx.slots[dv as usize].clone();
+    // Tier-1 loop-body leaf: the 1-arg shape carries no default slot — the
+    // None default is materialized HERE (the CFG used to mint Const(None)
+    // into the loop body, which poisoned the typed-region finder).
+    let default = if has_dv != 0 {
+        ctx.slots[dv as usize].clone()
+    } else {
+        Value::None
+    };
     let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
     let result = match f {
         Some(f) => f(&o, &key, &default),

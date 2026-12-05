@@ -255,13 +255,21 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d) => vec![*d],
+        // Tier-1 loop-body leaf: IsNone reads the operand, writes the bit.
+        Inst::IsNone(_, d, _) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
         Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
             vec![*a, *b, *d]
         }
         // P09 Stage B: fused d.get.
-        Inst::DictGet(o, k, dv, d) => vec![*o, *k, *dv, *d],
+        Inst::DictGet(o, k, dv, d) => {
+            let mut r = vec![*o, *k, *d];
+            if let Some(dv) = dv {
+                r.push(*dv);
+            }
+            r
+        }
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());
