@@ -43,9 +43,9 @@ Primitive-perf fleet results (origin/main, all gate-verified):
   PyDict-shaped nursery (owner decision in #191 item 1 second half).
 - P05 sha256 x2: needs #191 item 2 ruling (OpenSSL-class backend,
   option A recommended). md5 = software ceiling (unfixable).
-- P01 base64 x8: documented unfixable on M2 Ultra (M5-Max hardware
-  bar; rows already 10-25x CPython). A target-policy ruling would
-  re-classify these as PASS-by-policy.
+- P01 base64 x8: re-classified PASS per owner ruling 2026-12-04 -
+  the pass bar is same-hardware CPython parity; PR #162443 NEON numbers
+  (M5-Max) are reference context only (run_bench.py B64_TARGETS emptied).
 - FINAL POST-FLEET BENCH (2026-12-03, this file): fresh release build
   of a3c010d8 into a clean CARGO_TARGET_DIR, full run_bench.py under
   CPython 3.14.7 (quiet window, load <= 4.1 throughout), chart + report
