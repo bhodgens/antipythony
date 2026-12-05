@@ -16321,18 +16321,22 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             "b64encode" => {
                 // B9: CPython b64encode requires bytes-like (str is a
                 // TypeError); the old bytes_like_ref accepted str.
-                let data = match required(args, "b64encode")? {
-                    Value::Bytes(b) => (**b).clone(),
-                    other => {
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "a bytes-like object is required, not '{}'",
-                                other.type_name()
-                            ),
-                        ))
-                    }
+                // P01: bytes borrow (no clone of the whole input); any other
+                // type must still raise the exact TypeError, so peek first.
+                let peek = required(args, "b64encode")?;
+                if !matches!(peek, Value::Bytes(_)) {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            peek.type_name()
+                        ),
+                    ));
+                }
+                let Value::Bytes(b) = peek else {
+                    unreachable!("checked above")
                 };
+                let data: &[u8] = &**b;
                 // B9: altchars is positional-or-keyword in CPython
                 // (b64encode(s, altchars=None)); the old code only read kwargs.
                 let altchars = altchars_arg(args, kwargs);
@@ -16869,7 +16873,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // Leaf 01-base64-simd: the encoder body moved to
             // b2a_base64_impl (shared with the base64-module wrappers).
             "b2a_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let newline = match kw(kwargs, "newline") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -16894,7 +16907,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // which call it as a2b(s, strict_mode=validate) exactly like
             // Lib/base64.py does).
             "a2b_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let strict_mode = match kw(kwargs, "strict_mode") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,

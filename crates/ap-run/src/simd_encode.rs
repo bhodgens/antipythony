@@ -188,8 +188,74 @@ mod neon {
         vst4_u8(out, d);
     }
 
+    /// 4 independent 48-byte groups -> 4x64 output chars (P01 4-way
+    /// interleave). All four loads issue up front, all 16 TBLs are in
+    /// flight together (TBL latency ~3-4 cycles on M2; a single stream
+    /// stalls on it), then four stores.
+    ///
+    /// # Safety
+    /// `in_` readable for 192 bytes, `out` writable for 256.
+    #[inline]
+    pub unsafe fn encode48_x4(in_: *const u8, out: *mut u8, tbl: Tbl4) {
+        let s0 = vld3q_u8(in_);
+        let s1 = vld3q_u8(in_.add(48));
+        let s2 = vld3q_u8(in_.add(96));
+        let s3 = vld3q_u8(in_.add(144));
+        let m = vdupq_n_u8(0x3f);
+
+        let mut a: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+        let mut b: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+        let mut c: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+        let mut d: uint8x16x4_t =
+            uint8x16x4_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+
+        // sextet extraction (identical shape per group)
+        a.0 = vshrq_n_u8(s0.0, 2);
+        a.1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s0.1, 4), s0.0, 4), m);
+        a.2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s0.2, 6), s0.1, 2), m);
+        a.3 = vandq_u8(s0.2, m);
+        b.0 = vshrq_n_u8(s1.0, 2);
+        b.1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s1.1, 4), s1.0, 4), m);
+        b.2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s1.2, 6), s1.1, 2), m);
+        b.3 = vandq_u8(s1.2, m);
+        c.0 = vshrq_n_u8(s2.0, 2);
+        c.1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s2.1, 4), s2.0, 4), m);
+        c.2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s2.2, 6), s2.1, 2), m);
+        c.3 = vandq_u8(s2.2, m);
+        d.0 = vshrq_n_u8(s3.0, 2);
+        d.1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s3.1, 4), s3.0, 4), m);
+        d.2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(s3.2, 6), s3.1, 2), m);
+        d.3 = vandq_u8(s3.2, m);
+
+        // 16 independent TBLs: latency fully hidden by the other groups.
+        a.0 = vqtbl4q_u8(tbl, a.0);
+        a.1 = vqtbl4q_u8(tbl, a.1);
+        a.2 = vqtbl4q_u8(tbl, a.2);
+        a.3 = vqtbl4q_u8(tbl, a.3);
+        b.0 = vqtbl4q_u8(tbl, b.0);
+        b.1 = vqtbl4q_u8(tbl, b.1);
+        b.2 = vqtbl4q_u8(tbl, b.2);
+        b.3 = vqtbl4q_u8(tbl, b.3);
+        c.0 = vqtbl4q_u8(tbl, c.0);
+        c.1 = vqtbl4q_u8(tbl, c.1);
+        c.2 = vqtbl4q_u8(tbl, c.2);
+        c.3 = vqtbl4q_u8(tbl, c.3);
+        d.0 = vqtbl4q_u8(tbl, d.0);
+        d.1 = vqtbl4q_u8(tbl, d.1);
+        d.2 = vqtbl4q_u8(tbl, d.2);
+        d.3 = vqtbl4q_u8(tbl, d.3);
+
+        vst4q_u8(out, a);
+        vst4q_u8(out.add(64), b);
+        vst4q_u8(out.add(128), c);
+        vst4q_u8(out.add(192), d);
+    }
+
     /// Encode all complete 3-byte groups; requires `n >= 24` where
-    /// `n = in_len / 3 * 3` (PR base64_encode_neon). A length that is not a
+    /// `n = in_len / 3 * 3` (PR base64_encode_conv_48). A length that is not a
     /// multiple of the block size is finished by one overlapping block; the
     /// overlapping part is rewritten with the same characters because block
     /// boundaries stay on 3-byte group boundaries. Returns `n`.
@@ -209,6 +275,11 @@ mod neon {
             return n;
         }
 
+        // 4-way interleaved main loop: 192 input bytes -> 256 output chars.
+        while i + 192 <= n {
+            encode48_x4(in_.add(i), out.add(i / 3 * 4), tbl);
+            i += 192;
+        }
         while i + 96 <= n {
             encode48(in_.add(i), out.add(i / 3 * 4), tbl);
             encode48(in_.add(i + 48), out.add(i / 3 * 4 + 64), tbl);
@@ -278,10 +349,47 @@ mod neon {
         vst1q_lane_u32(out.add(8) as *mut u32, vreinterpretq_u32_u8(r), 2);
     }
 
-    /// Decode blocks of 64, then 16, characters (PR b64neon_decode_blocks,
-    /// standard-alphabet specialization). Stops before the first block
-    /// containing a rejected character; the scalar loop finds the exact
-    /// position. Returns the number of characters consumed (multiple of 4).
+    /// Byte-exact error-boundary scan for the wide decode loop: consume the
+    /// leading VALID 64-char blocks starting at `ip`, decoding each fully
+    /// (identical to the old per-block decode), stopping at the first block
+    /// containing a rejected char WITHOUT consuming it. Never falls into the
+    /// 16-char pack16 tail — the caller returns right after, so a remainder
+    /// of 16..63 valid chars is deliberately left to the scalar loop (which
+    /// produces identical bytes; consumption being smaller is allowed by the
+    /// contract).
+    ///
+    /// # Safety
+    /// `ip` readable for at least 64 bytes, `op` writable for 48.
+    unsafe fn decode_scan_exact(mut ip: *const u8, mut op: *mut u8) -> *const u8 {
+        loop {
+            let s = vld4q_u8(ip);
+            let mut e0 = vdupq_n_u8(0);
+            let mut e1 = vdupq_n_u8(0);
+            let a = translate_std(s.0, &mut e0);
+            let b = translate_std(s.1, &mut e1);
+            let c = translate_std(s.2, &mut e0);
+            let q = translate_std(s.3, &mut e1);
+            if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
+                return ip;
+            }
+            let mut d: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            d.0 = vsliq_n_u8(vshrq_n_u8(b, 4), a, 2);
+            d.1 = vsliq_n_u8(vshrq_n_u8(c, 2), b, 4);
+            d.2 = vsliq_n_u8(q, c, 6);
+            vst3q_u8(op, d);
+            ip = ip.add(64);
+            op = op.add(48);
+        }
+    }
+
+    /// Decode blocks of 256 chars (4x64 interleaved, P01), then 64, then 16,
+    /// characters. Stops before the first block containing a rejected
+    /// character; the scalar loop finds the exact position. Returns the
+    /// number of characters consumed (multiple of 4).
+    ///
+    /// Each 64-char block's error is checked before that block's store, so a
+    /// rejected character anywhere still stops consumption at a 4-group
+    /// boundary — the contract is unchanged, just a wider steady state.
     ///
     /// # Safety
     /// `input` readable to its length, `out` writable for
@@ -292,6 +400,72 @@ mod neon {
         let mut op = out;
         let mut in_len = input.len();
 
+        // 4x64 interleaved: 256 chars in, 192 bytes out. All four vld4q
+        // issue up front; the 16 translate_std chains overlap. Error policy:
+        // the per-vector error accumulators OR together across the whole
+        // 256-char group and reduce ONCE at the end (vmaxvq serializes the
+        // pipeline; per-block reduces were the decode bottleneck). On any
+        // invalid char the exact boundary is recovered by re-running the
+        // byte-exact per-64-block Muła/Lemire scan from the group start,
+        // which stops at the same block the fine-grained check would have.
+        while in_len >= 256 {
+            let s0 = vld4q_u8(ip);
+            let s1 = vld4q_u8(ip.add(64));
+            let s2 = vld4q_u8(ip.add(128));
+            let s3 = vld4q_u8(ip.add(192));
+            let mut e0 = vdupq_n_u8(0);
+            let mut e1 = vdupq_n_u8(0);
+            let mut e2 = vdupq_n_u8(0);
+            let mut e3 = vdupq_n_u8(0);
+            // Four independent OR chains (one per block) — a single shared
+            // accumulator serializes into a 16-deep dependence chain.
+            let a0 = translate_std(s0.0, &mut e0);
+            let b0 = translate_std(s0.1, &mut e0);
+            let c0 = translate_std(s0.2, &mut e0);
+            let q0 = translate_std(s0.3, &mut e0);
+            let a1 = translate_std(s1.0, &mut e1);
+            let b1 = translate_std(s1.1, &mut e1);
+            let c1 = translate_std(s1.2, &mut e1);
+            let q1 = translate_std(s1.3, &mut e1);
+            let a2 = translate_std(s2.0, &mut e2);
+            let b2 = translate_std(s2.1, &mut e2);
+            let c2 = translate_std(s2.2, &mut e2);
+            let q2 = translate_std(s2.3, &mut e2);
+            let a3 = translate_std(s3.0, &mut e3);
+            let b3 = translate_std(s3.1, &mut e3);
+            let c3 = translate_std(s3.2, &mut e3);
+            let q3 = translate_std(s3.3, &mut e3);
+            if vmaxvq_u8(vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))) != 0 {
+                // Exact rewind: the Muła/Lemire scan consumes exactly the
+                // leading valid 64-char blocks of this group (0..4 of them).
+                ip = decode_scan_exact(ip, op);
+                let consumed = ip.offset_from_unsigned(start);
+                return consumed - consumed % 4;
+            }
+            let mut d0: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            let mut d1: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            let mut d2: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            let mut d3: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            d0.0 = vsliq_n_u8(vshrq_n_u8(b0, 4), a0, 2);
+            d0.1 = vsliq_n_u8(vshrq_n_u8(c0, 2), b0, 4);
+            d0.2 = vsliq_n_u8(q0, c0, 6);
+            d1.0 = vsliq_n_u8(vshrq_n_u8(b1, 4), a1, 2);
+            d1.1 = vsliq_n_u8(vshrq_n_u8(c1, 2), b1, 4);
+            d1.2 = vsliq_n_u8(q1, c1, 6);
+            d2.0 = vsliq_n_u8(vshrq_n_u8(b2, 4), a2, 2);
+            d2.1 = vsliq_n_u8(vshrq_n_u8(c2, 2), b2, 4);
+            d2.2 = vsliq_n_u8(q2, c2, 6);
+            d3.0 = vsliq_n_u8(vshrq_n_u8(b3, 4), a3, 2);
+            d3.1 = vsliq_n_u8(vshrq_n_u8(c3, 2), b3, 4);
+            d3.2 = vsliq_n_u8(q3, c3, 6);
+            vst3q_u8(op, d0);
+            vst3q_u8(op.add(48), d1);
+            vst3q_u8(op.add(96), d2);
+            vst3q_u8(op.add(144), d3);
+            ip = ip.add(256);
+            op = op.add(192);
+            in_len -= 256;
+        }
         while in_len >= 64 {
             let s = vld4q_u8(ip);
             let mut e0 = vdupq_n_u8(0);
@@ -302,7 +476,11 @@ mod neon {
             let q = translate_std(s.3, &mut e1);
             let e = vmaxvq_u8(vorrq_u8(e0, e1));
             if e != 0 {
-                break;
+                // Never continue into the pack16 tail from here: an error
+                // boundary must stop at a VALID-block boundary and the
+                // caller (the wide loop's caller) handles the remainder.
+                let consumed = ip.offset_from_unsigned(start);
+                return consumed - consumed % 4;
             }
             let mut d: uint8x16x3_t = uint8x16x3_t(vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
             d.0 = vsliq_n_u8(vshrq_n_u8(b, 4), a, 2);
