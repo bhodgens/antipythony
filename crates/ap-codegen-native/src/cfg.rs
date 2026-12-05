@@ -818,29 +818,73 @@ impl<'a> Lowerer<'a> {
             // value-identical with tier-0; the plain-BinOp reading of this
             // shape is only ever taken by the TYPED fast path, whose smi
             // guards reject every operand class where aug != plain binop.
+            // P09 tier-1 Stage C: Attribute/Subscript aug targets were the
+            // last whole-body lower-rejects on the bench's get/getitem
+            // shapes (`hit += 1` against a local is fine — the ROW-KILLER
+            // was any aug whose target is `obj[k]`/`obj.a`; a For body
+            // containing one never compiled, so its Subscript sites never
+            // saw a JIT). Lowering: compute the IN-PLACE VALUE via the
+            // shared aug body (exactly the boxed AugOp arm — __iX__ first,
+            // list += aliasing included), then reuse assign_target's
+            // ordinary store path (StoreAttr / StoreSubscript with their
+            // existing seams). NOT the same shape as Name-aug: a subscript
+            // target evaluates obj once (Python evaluates the target
+            // expressions once per S-03-26; the value op reads the OLD
+            // element and the store writes it back — getitem/setitem
+            // parity with tier-0's AugAssign arm, which routes through the
+            // same aug_binop_value + assign sequence).
             Stmt::AugAssign(target, op, value) => {
-                let ap_ir::item::Target::Name(n) = target else {
-                    return Err(CodegenError::Unsupported("AugAssign non-Name target"));
-                };
-                // Read the target (LoadLocal when bound, LoadGlobal for a
-                // module global — same resolution lower_expr::Name uses,
-                // S-02-1; an UNBOUND name resolves as a global read and
-                // raises NameError from the helper exactly like tier-0).
-                let cur_t = if self.locals.contains_key(n) {
-                    let l = self.local(n);
-                    let t = self.temp();
-                    self.push_inst(Inst::LoadLocal(l, t));
-                    t
-                } else {
-                    let t = self.temp();
-                    self.push_inst(Inst::LoadGlobal(n.clone(), t));
-                    t
+                let (cur_t, store_target) = match target {
+                    ap_ir::item::Target::Name(n) => {
+                        // Read the target (LoadLocal when bound, LoadGlobal
+                        // for a module global — same resolution
+                        // lower_expr::Name uses, S-02-1; an UNBOUND name
+                        // resolves as a global read and raises NameError
+                        // from the helper exactly like tier-0).
+                        let cur_t = if self.locals.contains_key(n) {
+                            let l = self.local(n);
+                            let t = self.temp();
+                            self.push_inst(Inst::LoadLocal(l, t));
+                            t
+                        } else {
+                            let t = self.temp();
+                            self.push_inst(Inst::LoadGlobal(n.clone(), t));
+                            t
+                        };
+                        (cur_t, None)
+                    }
+                    ap_ir::item::Target::Attribute(obj, attr) => {
+                        let o = self.lower_expr(obj)?;
+                        let t = self.temp();
+                        self.push_inst(Inst::LoadAttr(o, attr.clone(), t));
+                        (t, Some(target.clone()))
+                    }
+                    ap_ir::item::Target::Subscript(obj, idx) => {
+                        let o = self.lower_expr(obj)?;
+                        let k = self.lower_expr(idx)?;
+                        let t = self.temp();
+                        self.push_inst(Inst::Subscript(o, k, t));
+                        (t, Some(target.clone()))
+                    }
+                    ap_ir::item::Target::Tuple(_) | ap_ir::item::Target::Starred(_) => {
+                        return Err(CodegenError::Unsupported("AugAssign tuple/starred target"));
+                    }
                 };
                 let rhs_t = self.lower_expr(value)?;
                 let res_t = self.temp();
                 self.push_inst(Inst::AugOp(*op, cur_t, rhs_t, res_t));
-                let l = self.local(n);
-                self.push_inst(Inst::StoreLocal(res_t, l));
+                match store_target {
+                    None => {
+                        // Name arm (the original shape): n is bound by the
+                        // match above — re-extract for the store.
+                        let ap_ir::item::Target::Name(n) = target else {
+                            unreachable!("store_target None implies Name target");
+                        };
+                        let l = self.local(n);
+                        self.push_inst(Inst::StoreLocal(res_t, l));
+                    }
+                    Some(t) => self.assign_target(&t, res_t)?,
+                }
             }
             Stmt::AnnAssign(_, _, _) => return Err(CodegenError::Unsupported("AnnAssign")),
             Stmt::With(_, _) => return Err(CodegenError::Unsupported("With")),

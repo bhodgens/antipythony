@@ -44,6 +44,19 @@ use crate::interp::attr_get_public;
 // Tier mode (the seam state)
 // ===========================================================================
 
+/// P09 tier-1 Stage C: the mono-key probe-cache kill-switch (A/B + gate
+/// runs). Default ON; APX_DICT_PROBE_CACHE=0 routes the dict-specialized
+/// subscript/d.get helpers to the locked `get_hashed` verbatim (the
+/// Stage-B body), byte-identical.
+pub fn probe_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_PROBE_CACHE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Which execution tier function bodies route through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TierMode {
@@ -432,15 +445,30 @@ pub fn init_tier(explicit: Option<&str>) {
                 }
             }
         }
-        match d.get_hashed(k, h) {
-            Some(v) => Ok(v),
-            None => {
-                // KeyError rendering: ExceptionValue::py_str prints the
-                // REPR of args[0] for KeyError — building the identical
-                // ExceptionValue the tree-walker raises keeps the text
-                // byte-exact ("KeyError: <repr(key)>" via the same py_str).
-                let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
-                Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+        // P09 tier-1 Stage C: the mono-key probe cache (the boxed path's
+        // lock-free terminal). Same contract as get_hashed (hash
+        // pre-validated above; V053 NaN scan already done); Smi/Str keys
+        // take the epoch-validated row, everything else is the locked
+        // probe verbatim. APX_DICT_PROBE_CACHE=0 disables (A/B + gates).
+        if probe_cache_enabled() {
+            match d.probe_cache_get_hashed(k, h) {
+                Some(v) => Ok(v),
+                None => {
+                    let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                    Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+                }
+            }
+        } else {
+            match d.get_hashed(k, h) {
+                Some(v) => Ok(v),
+                None => {
+                    // KeyError rendering: ExceptionValue::py_str prints the
+                    // REPR of args[0] for KeyError — building the identical
+                    // ExceptionValue the tree-walker raises keeps the text
+                    // byte-exact ("KeyError: <repr(key)>", same py_str).
+                    let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                    Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+                }
             }
         }
     }));
@@ -583,7 +611,7 @@ pub fn init_tier(explicit: Option<&str>) {
             }
         };
         let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
-        match d.get_hashed(&kv, h) {
+        match d.probe_cache_get_hashed(&kv, h) {
             Some(v) => Ok(v),
             None => Err("KeyError: (miss)".to_string()),
         }
@@ -1003,7 +1031,7 @@ pub fn report_line() {
     if let Some(line) = seam_stats_line() {
         eprintln!("{line}");
     }
-    if !tier_stats() {
+    if !tier_stats() && !ap_obj::dict::probe_stats_enabled() {
         return;
     }
     eprintln!(
@@ -1018,6 +1046,12 @@ pub fn report_line() {
     let (dict_hits, generic) = ap_codegen_native::runtime::subscript_dispatch_stats();
     if dict_hits > 0 || generic > 0 {
         eprintln!("[SUBSCRIPT-DISPATCH] dict_helper={dict_hits} generic={generic}");
+    }
+    // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
+    // lock-free-serve share of eligible dict reads).
+    if ap_obj::dict::probe_stats_enabled() {
+        let (h, m) = ap_obj::dict::probe_cache_stats();
+        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m}");
     }
     // 02.05e: the background driver's tier-state histogram (only when the
     // driver was actually started this run).
