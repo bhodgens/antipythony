@@ -750,18 +750,23 @@ impl PyDict {
     /// key object and its insertion position (S-01-21/23).
     pub fn set(&self, key: Value, value: Value) -> Result<(), PyException> {
         let h = Self::hash_of(&key)?;
+        self.set_hashed(key, value, h as u64);
+        Ok(())
+    }
+
+    /// P09 tier-1 Stage B: pre-hashed set (the typed dict-store seam's
+    /// shape — the caller hashes once; bit-identical to `set` for the
+    /// same (key, h) pair, exactly `get_hashed`'s contract vs `get`).
+    /// Same #172/#175 discipline as `set`: find_or_claim_safe under the
+    /// guard, abstain → snapshot replay with the structural re-checks.
+    pub fn set_hashed(&self, key: Value, value: Value, h: u64) {
+        let h = h as i64;
         // Issue #172: the find_or_claim probe terminal (values_eq) CAN
-        // lock a KEY's payload dict — for `d = c.__dict__; d[c] = 0` the
-        // key's attrs IS this dict, so the under-guard probe self-deadlocks
-        // (cross-thread it is the ABBA vs the attr-fallback order). The
-        // guard-held path now ABSTAINS on any blocking pair; the replay
-        // snapshots the (post-resize) state, releases the guard, resolves
-        // the slot off-lock, and re-acquires to apply with a slot-identity
-        // re-check (a moved table -> retry).
-        // Issue #175: every acquisition here is lock_state_bounded — the
-        // old "readers never block while holding the state borrow" premise
-        // was false per #172, so the retry loop could freeze every writer
-        // silently forever; bounded spin -> blocking lock() fallback.
+        // lock a KEY's payload dict — the under-guard probe ABSTAINS on
+        // any blocking pair; the replay snapshots the (post-resize) state,
+        // releases the guard, resolves the slot off-lock, and re-acquires
+        // to apply with a slot-identity re-check (a moved table -> retry).
+        // Issue #175: every acquisition is lock_state_bounded.
         loop {
             let mut state = self.lock_state_bounded();
             if let Some(slot) = Self::find_or_claim_safe(&mut state, &key, h) {
@@ -771,7 +776,7 @@ impl PyDict {
                 // C3: content changed (insert OR overwrite) — invalidate
                 // the ap-gc root-seed cache slot for this dict.
                 self.bump_epoch();
-                return Ok(());
+                return;
             }
             // ABSTAINED. Pre-grow under the guard so the snapshot already
             // reflects the post-resize shape (resize is lock-free now —
@@ -803,7 +808,7 @@ impl PyDict {
                             entry.value = value;
                         }
                         self.bump_epoch();
-                        return Ok(());
+                        return;
                     }
                     continue; // table moved under the snapshot answer
                 }
@@ -830,7 +835,7 @@ impl PyDict {
                     state.indices[probe.table_pos] = slot as isize;
                     state.used += 1;
                     self.bump_epoch();
-                    return Ok(());
+                    return;
                 }
             }
         }

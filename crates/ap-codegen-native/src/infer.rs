@@ -95,6 +95,9 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
         temps: vec![Inferred::Unknown; num_temps],
         site_count: 0,
     };
+    // P09 Stage B: the running SlotPlan slot id for the Subscript-site
+    // feedback probe (mirrors info.site_count's deterministic walk).
+    let mut snap_idx = 0usize;
     for block in &func.blocks {
         for inst in &block.insts {
             // Risk-5 lockstep: the site count uses the SAME shared
@@ -109,7 +112,11 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 Inst::LoadLocal(_, d) => {
                     info.temps[d.0 as usize] = Inferred::SmiLocal;
                 }
-                Inst::BinOp(_, a, b, d) => {
+                // P09 Stage B: AugOp types EXACTLY like BinOp — the typed
+                // fast path lowers it as plain smi arithmetic, so the
+                // result's admission (unboxable iff both operands are)
+                // must match what the emitter will do with it.
+                Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) => {
                     if operand_ok(&info, *a) && operand_ok(&info, *b) {
                         info.temps[d.0 as usize] = Inferred::SmiBin;
                     }
@@ -118,6 +125,25 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                     // walk order here IS the SlotPlan order, so slot ==
                     // the site id assigned by the final lowering.
                     let _ = snapshots;
+                }
+                // P09 Stage B: a MONO(Dict,IntI64) Subscript site's result
+                // is a GUARD-CHECKED smi — the typed seam returns the raw
+                // i64 (h_subscript_dict_t) and deopts on any non-smi
+                // value, so the dst temp is unboxable exactly like a
+                // SmiBin result. A site without the hot snapshot stays
+                // Unknown (boxed) — the region finder then rejects any
+                // block consuming its result. The slot numbering is the
+                // same deterministic walk (snap_idx mirrors the site
+                // count incremented above).
+                Inst::Subscript(_, _, d) => {
+                    let hot = snapshots.get(snap_idx).is_some_and(|s| {
+                        s.state == FeedbackState::Mono
+                            && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
+                    });
+                    if hot {
+                        info.temps[d.0 as usize] = Inferred::SmiBin;
+                    }
+                    snap_idx += 1;
                 }
                 Inst::Compare(op, a, b, d) => {
                     if relational(*op) && operand_ok(&info, *a) && operand_ok(&info, *b) {
@@ -154,11 +180,17 @@ pub fn relational(op: ap_ir::expr::CmpOp) -> bool {
 }
 
 /// Hotness gate: at least one binop site's snapshot says MONO int-int
-/// (the steady-state arithmetic loop shape tier-1 exists for). Called on
-/// the enqueueing thread with fresh snapshots (pon snapshot discipline).
+/// (the steady-state arithmetic loop shape tier-1 exists for), OR one
+/// subscript site says MONO dict-int (P09 tier-1 Stage B: the guarded
+/// dict-get loop — `total += d[i]` has NO BinOp site in the lowered cfg,
+/// the AugOp value op carries no slot, so the dict site IS the hotness
+/// signal for the bench's getitem/get rows). Called on the enqueueing
+/// thread with fresh snapshots (pon snapshot discipline).
 pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
-    snapshots.iter().any(|s| {
-        s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::IntI64, TypeTag::IntI64)))
+    snapshots.iter().any(|s| match s.tags {
+        Some((TypeTag::IntI64, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
+        Some((TypeTag::Dict, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
+        _ => false,
     })
 }
 
@@ -194,6 +226,8 @@ pub fn max_temp(func: &Func) -> u32 {
 fn writes_of(inst: &Inst) -> Option<TempId> {
     match inst {
         Inst::BinOp(_, _, _, d)
+        | Inst::AugOp(_, _, _, d)
+        | Inst::DictGet(_, _, _, d)
         | Inst::LoadAttr(_, _, d)
         | Inst::LoadGlobal(_, d)
         | Inst::Call(_, _, d)
@@ -213,7 +247,11 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
         | Inst::Truthy(_, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
-        Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
+            vec![*a, *b, *d]
+        }
+        // P09 Stage B: DictGet reads obj+key+default, writes dst.
+        Inst::DictGet(o, k, dv, d) => vec![*o, *k, *dv, *d],
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());
