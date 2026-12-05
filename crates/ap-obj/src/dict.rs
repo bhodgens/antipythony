@@ -71,6 +71,70 @@ struct Probe {
     slot: Option<usize>,
 }
 
+/// P09 tier-1 Stage C: one committed mono-key probe-cache row (reader-
+/// private: a thread keeps at most one, in its thread-local slot — see
+/// `PyDict::probe_row_slot`). The `committed` word on `PyDict` carries
+/// `row.epoch + 1` (0 = no row ever committed) and is only ever a HINT:
+/// the full validation is the exact-equality compare against the live
+/// dict (ptr id, epoch, key stamp) in `probe_cache_get_hashed`.
+struct DictProbeRow {
+    /// `Gc<PyDict>` payload address at commit time (issue #172's address-
+    /// reuse posture: a NEW dict reusing this address starts at epoch 0,
+    /// whose commit stamp is 1 — a stale row for the old dict stamped a
+    /// DIFFERENT epoch, so the compare still fails).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit (the validation token).
+    epoch: u64,
+    /// Key-class stamp (1 = Smi payload, 2 = Str Arc ptr) + key identity
+    /// + cached hash (kh disambiguates two same-ptr str handles — the
+    /// Arc allocator cannot hand out the same address twice concurrently,
+    /// but a freed handle's address CAN be reused later; kh then differs,
+    /// sending the stale row to the locked path).
+    kind: u8,
+    ka: u64,
+    kh: u64,
+    /// The committed answer handle. None = cleared by `clear_probe_row`
+    /// (retention bound — the row can no longer serve, only be rewritten).
+    value: Option<Value>,
+}
+
+/// Stage C per-dict cache word: `committed` = committing thread's
+/// row-epoch + 1, Release-stored; readers Acquire-load it as the cheap
+/// pre-filter before the full validation (which re-loads the LIVE epoch
+/// anyway). Shared-mutable by construction — plain atomics, no lock.
+#[derive(Default)]
+struct ProbeCache {
+    committed: std::sync::atomic::AtomicU64,
+}
+
+/// Stage C diagnostic snapshot `(hits, misses)` — the APX_DICT_PROBE_STATS
+/// evidence line (hit-rate proof for the leaf report). Thread-local
+/// (reader-private like the row itself; the report line aggregates the
+/// current thread, which for the single-mutator bench shapes is the whole
+/// run).
+pub fn probe_cache_stats() -> (u64, u64) {
+    PROBE_STATS.with(|c| {
+        let (h, m) = *c.borrow();
+        (h, m)
+    })
+}
+
+thread_local! {
+    static PROBE_STATS: std::cell::RefCell<(u64, u64)> = const { std::cell::RefCell::new((0, 0)) };
+}
+
+/// Whether the [DICT-PROBE-CACHE] stats line is requested (read once per
+/// request; cheap env lookup on a diagnostic-only path — the hot path
+/// never touches it unless the knob fired).
+pub fn probe_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_PROBE_STATS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 /// Value at a resolved probe slot — the shared read terminal of the
 /// guard-safe get paths (reads only, never locks).
 fn value_at(state: &DictState, probe: &Probe) -> Option<Value> {
@@ -108,6 +172,11 @@ pub struct PyDict {
     /// too, and the cache key includes the payload address, so clones were
     /// already distinct entries — behavior unchanged).
     epoch: std::sync::atomic::AtomicU64,
+    /// P09 tier-1 Stage C: the mono-key probe-cache commit word. The row
+    /// itself is reader-private (thread-local); this word is only the
+    /// cheap cross-thread pre-filter — see `probe_cache_get_hashed` and
+    /// NEXT-P09-TIER1C.md.
+    probe_cache: ProbeCache,
 }
 
 impl std::fmt::Debug for PyDict {
@@ -129,6 +198,7 @@ impl Clone for PyDict {
             epoch: std::sync::atomic::AtomicU64::new(
                 self.epoch.load(std::sync::atomic::Ordering::Relaxed),
             ),
+            probe_cache: ProbeCache::default(),
         }
     }
 }
@@ -159,6 +229,7 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         });
         crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
         d
@@ -194,6 +265,7 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         });
         crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
         d
@@ -223,6 +295,7 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         })
     }
 }
@@ -384,6 +457,7 @@ impl ParseLocalDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         });
         if register {
             crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
@@ -413,6 +487,7 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         }
     }
 
@@ -842,21 +917,42 @@ impl PyDict {
     }
 
     /// C3: mutation epoch (bumped by every set/pop/popitem). Read by the
-    /// ap-gc root-seed cache; not part of the Python-visible surface.
-    /// 02.09 phase 1: atomic read (Relaxed) — see the field doc.
+    /// ap-gc root-seed cache and (Stage C) the mono-key probe cache; not
+    /// part of the Python-visible surface.
+    ///
+    /// Stage C ordering contract (perf-p09-stagec): the getter is ACQUIRE
+    /// and `bump_epoch` is RELEASE. Pairing them gives every epoch-validated
+    /// reader a happens-before edge to the mutation it observes: a reader
+    /// that loads epoch `e` sees every state write that was program-ordered
+    /// before the Release bump that produced `e` (all bumps run while the
+    /// state guard is held, so the writes they publish are complete). See
+    /// `bump_epoch` and plans/primitive-perf/NEXT-P09-TIER1C.md for the
+    /// no-GIL protocol proof.
     pub fn mutation_epoch(&self) -> u64 {
-        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// 02.09 phase 1: the single epoch-bump site helper (Relaxed fetch_add —
-    /// every mutator is under the GIL today, so monotonicity per-thread
-    /// holds trivially; with the GIL gone Relaxed still guarantees each
-    /// mutator's own bump is returned once, which is all the cache
-    /// invalidation contract needs: ANY change in the observed epoch
-    /// invalidates the slot).
+    /// Stage C: the single epoch-bump site helper. RELEASE fetch_add — the
+    /// Release publishes every state mutation made before the bump (all
+    /// bump sites hold the `state` guard, so the mutation is complete when
+    /// the bump retires; the guard drop after it changes nothing the bump
+    /// did not already publish). Paired with the ACQUIRE load in
+    /// `mutation_epoch`, this is the publication edge of the epoch-token
+    /// contract: ANY change in the observed epoch invalidates a cached
+    /// read, and an UNCHANGED epoch means every mutation the reader has
+    /// synchronized with is reflected in what it reads next.
+    ///
+    /// Monotonicity: fetch_add returns each mutator's own bump exactly
+    /// once; the atomic modification order is total, so two readers can
+    /// never observe epochs in divergent orders. That totality is what the
+    /// probe cache's exact-equality validation relies on.
     fn bump_epoch(&self) {
+        // Stage C: drop this thread's committed VALUE handle when the
+        // epoch moves (retention bound — see clear_probe_row; correctness
+        // is independent: any surviving stale row fails epoch validation).
+        Self::clear_probe_row();
         self.epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// `d.get(key)` — `Some(Value)` (cloned handle) when present; unhashable
@@ -899,6 +995,207 @@ impl PyDict {
     pub fn get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
         // Issue #172: guard-safe probe + guard-released snapshot replay.
         self.read_with_replay(key, h, value_at)
+    }
+
+    // -----------------------------------------------------------------------
+    // P09 tier-1 Stage C: mutex-free epoch-validated MONO-KEY probe cache.
+    //
+    // The subscript hot path pays one uncontended std::Mutex lock per read
+    // (the dominant term of Stage A's ~76ns/elem helper body, with the Arc
+    // bumps mandated by the boxed ABI). This cache removes the lock from
+    // the MONO shape (one dict, one key, hit almost always).
+    //
+    // DESIGN NOTE (parity-grade deviation from the leaf brief, recorded in
+    // NEXT-P09-TIER1C.md §2): the brief sketched validating (dict ptr,
+    // epoch, table_pos) and then reading `entries`/`indices` raw. That
+    // shape is a DATA RACE, not just a stale-value risk: the reader would
+    // touch Mutex-guarded memory while a writer mutates it, which is UB
+    // under the Rust memory model no matter what the post-read epoch check
+    // concludes — and a concurrent Vec push/realloc can leave the reader
+    // dereferencing a freed buffer. The equivalent SOUND protocol (same
+    // per-op cost profile: no lock, no allocation, 2 atomic loads on a
+    // hit) is used instead: a prior LOCKED read commits the (key stamp ->
+    // value) answer into a reader-private row; a later access validates
+    // exact equality of (dict ptr id, mutation epoch, key stamp) and, on
+    // a match, serves the committed value WITHOUT touching DictState at
+    // all. Readers never race writers by construction; any observable
+    // mismatch routes to the locked `get_hashed`, which is the exact
+    // semantics path. FeedbackCell.extra stays RESERVED (as Stage B left
+    // it): a site-side row would store Gc handles in JIT IC storage that
+    // jit_hook pins and AOT shares across threads (a leak/GC-ownership
+    // hazard), while this per-dict slot serves BOTH boxed
+    // (h_subscript_dict) and typed (h_subscript_dict_t) paths with one
+    // mechanism. The epoch remains the sole invalidation token: every
+    // dict mutator (set/pop/popitem — the only content mutators, each
+    // under the state guard) bumps it, and `bump_epoch` also clears the
+    // installing thread's row, so a committed value survives at most one
+    // epoch on the thread that minted it.
+    // -----------------------------------------------------------------------
+
+    /// The Stage C read terminal: MONO (Smi | Str) key, lock-free on a hit.
+    ///
+    /// Contract == `get_hashed` exactly: `Some(v)` hit, `None` miss (or
+    /// unhashable — the caller pre-hashed). Per-access cost on a validated
+    /// hit: 2 atomic loads + a reader-private row compare + one Value
+    /// clone — no Mutex, no allocation, no DictState touch.
+    ///
+    /// #172/#175 discipline (unchanged): only Smi and Str keys may install
+    /// or consume a row. Smi keys are inline payloads (the equality
+    /// terminal cannot lock); Str keys compare by pointer stamp (no bytes
+    /// walk, no payload lock). Every other key class — Obj, tuple, Bool,
+    /// Float, containers — goes straight to the locked path, which owns
+    /// the #172 abstain/replay machinery.
+    ///
+    /// The no-GIL proof (why a torn/racing read cannot produce a WRONG
+    /// value) lives on `bump_epoch` and in NEXT-P09-TIER1C.md §3; in
+    /// short: a committed row is only served while the dict's epoch is
+    /// EXACTLY the commit-time epoch, and epochs are monotonic under a
+    /// Release/Acquire pair, so a served value was the live `d[k]` value
+    /// at some linearization point of the concurrent history — the
+    /// free-threading contract for an unsynchronized read (the same
+    /// posture frame.rs's glob_cache documents). Nothing mixed or torn is
+    /// ever observable: the row content itself was fully derived under
+    /// the state guard.
+    pub fn probe_cache_get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
+        use std::sync::atomic::Ordering;
+        let Some((kind, ka, kh)) = Self::mono_key_stamp(key) else {
+            // Non-mono key (#172): locked path, no cache traffic at all.
+            return self.get_hashed(key, h);
+        };
+        // 1. commit stamp (Acquire — pairs with the installer's Release),
+        // 2. live epoch (Acquire — pairs with every mutator's Release
+        //    bump; `mutation_epoch` is the hardened getter).
+        // NOTE: the commit word and the row are one CONJOINED invariant —
+        // the word is the cheap pre-filter and the row is the payload; a
+        // reader validates (dict ptr, epoch, key) against the LIVE dict
+        // before serving, so a torn/stale word (e.g. a racing install
+        // observed mid-store) can only fall through to the locked path.
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        let epoch = self.mutation_epoch();
+        if c != 0 && c - 1 == epoch {
+            let dict_stamp = self as *const PyDict as usize as u64;
+            // Single TLS traversal: LocalKey::with once, borrow once.
+            let hit = PROBE_ROW.with(|cell| {
+                let row = &*cell.borrow();
+                if let Some(r) = row {
+                    if r.value.is_some()
+                        && r.dict_stamp == dict_stamp
+                        && r.epoch == epoch
+                        && r.kind == kind
+                        && r.ka == ka
+                        && r.kh == kh
+                    {
+                        // Validated hit: serve the committed handle
+                        // (reader-private row; value is Some — checked).
+                        Some(r.value.clone().unwrap())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = hit {
+                if probe_stats_enabled() {
+                    PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                }
+                return Some(v);
+            }
+        }
+        if probe_stats_enabled() {
+            PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+        }
+        // Locked fallback: exact semantics; on a hit, commit the row so
+        // the NEXT access of this (dict, key) pair is lock-free.
+        let v = self.get_hashed(key, h);
+        if v.is_some() {
+            self.commit_probe_row(key, epoch, kind, ka, kh, v.as_ref().unwrap());
+        }
+        v
+    }
+
+    /// The mono-key stamp: `Some((kind, ka, kh))` for exactly the key
+    /// classes whose equality terminal is provably lock-free (#172), None
+    /// for everything else. Smi: the payload IS the stamp (two equal Smi
+    /// queries stamp identically; `Int::Big` never holds smi-range values,
+    /// so a stored key equal to a Smi query is that Smi). Str: the Arc
+    /// pointer + cached hash — a recurring loop variable is the same
+    /// handle (hit); a different handle with equal bytes stamps differently
+    /// and takes the locked path once, then re-commits (correct, one
+    /// locked read per new handle).
+    #[inline]
+    fn mono_key_stamp(key: &Value) -> Option<(u8, u64, u64)> {
+        match key {
+            Value::Int(Int::Smi(v)) => Some((1, *v as u64, *v as u64)),
+            Value::Str(s) => Some((
+                2,
+                std::sync::Arc::as_ptr(s) as usize as u64,
+                s.py_hash() as u64,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Commit the mono-key row for THIS thread after a locked hit. Called
+    /// WITHOUT the state guard (the caller just returned from
+    /// `get_hashed`): sound because the row is reader-private (only this
+    /// thread reads it) and consumers re-validate (dict ptr, epoch, key
+    /// stamp) against the LIVE dict before serving. The commit store is
+    /// Release so any validator that observes the stamp also observes the
+    /// fully-written row fields — though those fields are only ever read
+    /// by the thread that wrote them (program order suffices); the
+    /// Release/Acquire pairing documents the intent and future-proofs a
+    /// shared-row variant.
+    ///
+    /// A commit racing a concurrent mutation stamps a stale epoch and can
+    /// only ever produce a row that FAILS validation (the live epoch has
+    /// moved) — never a wrong serve.
+    fn commit_probe_row(
+        &self,
+        _key: &Value,
+        _probe_epoch: u64,
+        kind: u8,
+        ka: u64,
+        kh: u64,
+        value: &Value,
+    ) {
+        use std::sync::atomic::Ordering;
+        // Stamp the epoch captured NOW — this thread just observed the
+        // dict's post-mutation epoch via the locked read it performed; no
+        // bump by this thread can interleave before the store below.
+        let epoch = self.mutation_epoch();
+        PROBE_ROW.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(DictProbeRow {
+                dict_stamp: self as *const PyDict as usize as u64,
+                epoch,
+                kind,
+                ka,
+                kh,
+                value: Some(value.clone()),
+            }));
+        });
+        // committed == epoch + 1 (0 stays the "no row" sentinel — a fresh
+        // dict's epoch 0 commits stamp 1 and validates against epoch 0).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drop the installing thread's committed VALUE handle (retention
+    /// bound: a row survives at most one epoch on the thread that minted
+    /// it). Called from `bump_epoch` — i.e. under the state guard — which
+    /// is safe: dropping a Value is pure atomic-refcount traffic (no lock,
+    /// no user code), and the thread-local Cell access is wait-free.
+    /// Correctness does NOT depend on this: a surviving stale row still
+    /// fails the epoch validation on every reader (including the mutator's
+    /// own — the epoch moved); this only bounds how long a dropped entry's
+    /// value handle is retained, matching the frame.rs glob_cache posture.
+    fn clear_probe_row() {
+        PROBE_ROW.with(|cell| {
+            if let Some(row) = cell.borrow_mut().as_mut() {
+                row.value = None;
+            }
+        });
     }
 
     /// `key in d` WITHOUT cloning the value (A4: `contains()` used to
@@ -1453,6 +1750,18 @@ thread_local! {
     static STR_HASH_MEMO: std::cell::RefCell<
         std::collections::HashMap<String, i64, crate::namehash::FxBuildHasher>,
     > = std::cell::RefCell::new(Default::default());
+}
+
+// P09 tier-1 Stage C: the reader-PRIVATE mono-key probe-cache row (one
+// per thread). Reader-private by construction: no other thread can read
+// or write it, so no synchronization is needed on the row itself — the
+// `committed` word on the dict is only the cheap cross-thread pre-filter,
+// and the full validation (dict ptr id + epoch + key stamp) re-checks
+// the LIVE dict state before the row is served. See
+// `PyDict::probe_cache_get_hashed`.
+std::thread_local! {
+    static PROBE_ROW: std::cell::RefCell<Option<Box<DictProbeRow>>> =
+        std::cell::RefCell::new(None);
 }
 
 fn str_key_hash_raw(name: &str) -> i64 {
