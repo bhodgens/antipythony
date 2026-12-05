@@ -148,7 +148,10 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
         // P09 Stage B: same temp span as BinOp.
         Inst::AugOp(_, a, b, dst) => pick(&[*a, *b, *dst]),
         // P09 Stage B: fused d.get.
-        Inst::DictGet(o, k, dv, dst) => pick(&[*o, *k, *dv, *dst]),
+        Inst::DictGet(o, k, dv, dst) => match dv {
+            Some(dv) => pick(&[*o, *k, *dv, *dst]),
+            None => pick(&[*o, *k, *dst]),
+        },
         Inst::Call(f, args, dst) => {
             let mut m = *dst;
             for t in args.iter().chain(std::iter::once(f)) {

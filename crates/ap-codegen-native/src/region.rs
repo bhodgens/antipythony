@@ -193,6 +193,14 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
                     return false;
                 }
             }
+            // Tier-1 loop-body leaf: `x is [not] None` over an unboxable
+            // temp is a pure register compare on the fast path (cfg.rs
+            // Inst::IsNone) — the boxed None never enters the region body.
+            Inst::IsNone(a, _, _) => {
+                if !temp_unboxable(info, *a) && !fused_dictget_isnone_covers(func, block, a) {
+                    return false;
+                }
+            }
             // Anything observable or raiseable: out. (Non-smi constants
             // — Str/Float/Bool/None — are boxed protocol values: out.)
             Inst::Call(..)
@@ -200,7 +208,6 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::LoadAttr(..)
             | Inst::StoreAttr(..)
             | Inst::Print(..)
-            | Inst::DictGet(..)
             | Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
             | Inst::MatchExc(..)
@@ -225,7 +232,7 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // (h_subscript_dict_t / h_set_subscript_dict_t) and side-exits
             // on any flip — a miss/unhashable/tuple-key deopts to the twin,
             // which recomputes with exact semantics (exact KeyError
-            // rendering included). Str-key sites fail the Mono probe here
+            // rendering there). Str-key sites fail the Mono probe here
             // (the key temp would be a boxed Str — not unboxable anyway).
             Inst::Subscript(_, k, _) => {
                 if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
@@ -234,6 +241,22 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             }
             Inst::StoreSubscript(_, k, _) => {
                 if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+            }
+            // Tier-1 loop-body leaf: the FUSED `d.get(k) is not None`
+            // superinstruction. DictGet is admitted ONLY in the exact
+            // fused shape (no default temp; its result temp feeds an
+            // IsNone(neg=true) LATER IN THE SAME BLOCK whose bit is the
+            // block terminator's Branch condition — temps are block-local
+            // so the pairing is static). The typed seam
+            // (h_dict_get_isnone_t) runs ONE probe: miss → 0, hit with the
+            // None singleton value → 0 (`is not None` is False — exact),
+            // hit with any other value → 1; unhashable/non-dict → the twin
+            // (exact TypeError/value semantics there). The boxed IsNone in
+            // the block is consumed by the emitter (clif.rs typed arm).
+            Inst::DictGet(..) => {
+                if !fused_dictget_isnone_shape(block, inst) {
                     return false;
                 }
             }
@@ -261,6 +284,75 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             block.term,
             Some(Terminator::Goto(_)) | Some(Terminator::Branch(..)) | Some(Terminator::Return(_))
         )
+}
+
+/// Tier-1 loop-body leaf: the exact FUSED `d.get(k) is not None` shape —
+/// `inst` is a DictGet with NO default whose dst feeds an IsNone(neg=true)
+/// later in the SAME block, whose bit is that block's Branch condition
+/// (temps are block-local in the statement-tree lowering, so the pairing
+/// is purely positional). Fail-closed: any other DictGet stays boxed.
+fn fused_dictget_isnone_shape(block: &crate::cfg::Block, inst: &Inst) -> bool {
+    let Inst::DictGet(_, _, dv, dst) = inst else {
+        return false;
+    };
+    if dv.is_some() {
+        return false;
+    }
+    // Scan forward from the DictGet for its consuming IsNone.
+    let mut seen = false;
+    for i in &block.insts {
+        if std::ptr::eq(i, inst) {
+            seen = true;
+            continue;
+        }
+        if seen {
+            if let Inst::IsNone(a, bit, neg) = i {
+                if a.0 == dst.0 && *neg {
+                    // The bit must be the block terminator's Branch cond.
+                    return matches!(&block.term, Some(Terminator::Branch(c, _, _)) if c.0 == bit.0);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a fused DictGet+IsNone pair covers this IsNone's operand (the
+/// operand is a BOXED temp — the DictGet result — but the pair's typed seam
+/// computes the bit, so the block stays eligible).
+fn fused_dictget_isnone_covers(
+    _func: &Func,
+    block: &crate::cfg::Block,
+    a: &crate::cfg::TempId,
+) -> bool {
+    // A fused pair exists in this block whose IsNone reads `a`.
+    for (idx, i) in block.insts.iter().enumerate() {
+        if let Inst::DictGet(..) = i {
+            if fused_dictget_isnone_shape(block, i) {
+                // The paired IsNone must be the one reading `a`.
+                for j in &block.insts[idx + 1..] {
+                    if let Inst::IsNone(aa, _, true) = j {
+                        if aa.0 == a.0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Tier-1 loop-body leaf: the for-loop HEAD signature — OsrPoll + IterNext
+/// at the top of the block (the fixed desugar cfg.rs Stmt::For mints).
+/// Used by find_regions' head-chain admission (fail-closed gate: only the
+/// exact for-head shape qualifies).
+fn block_is_for_head(func: &Func, bi: usize) -> bool {
+    matches!(func.blocks[bi].insts.first(), Some(Inst::OsrPoll))
+        && func.blocks[bi]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::IterNext(..)))
 }
 
 fn temp_unboxable(info: &InferInfo, t: crate::cfg::TempId) -> bool {
@@ -335,12 +427,32 @@ pub fn find_regions(func: &Func, info: &InferInfo) -> Vec<TypedRegion> {
         let back_edge_to_head = preds[i]
             .iter()
             .any(|&p| (p as usize) > i && (p as usize) <= j);
+        // Tier-1 loop-body leaf: the For-LOOP HEAD CHAIN admission. A
+        // for-loop lowers as a fixed chain: head (OsrPoll + IterNext),
+        // body (the eligible payload), latch (Goto head). With the payload
+        // eligible, the maximal contiguous eligible stretch can OPEN at
+        // the head block (i == loop head) whose extra predecessor is the
+        // ENTRY edge from the boxed prologue block (IterNew, always
+        // ineligible — it is a boxed host call) while the interior members
+        // close the cycle back to the head (the latch). The head chain is
+        // sound as a region BECAUSE that entry edge is the single outside
+        // edge INTO i (the region contract; any other outside pred still
+        // disqualifies via the interior check), and the latch back-edge is
+        // the already-admitted loop tolerance (the entry guard chain
+        // re-runs per back-edge arrival — the per-iteration value
+        // re-check). Without this, the for-loop's IterNext dispatch (one
+        // boxed host call per ELEMENT) stays outside every region and the
+        // bench dict get/getitem/iter rows keep their dispatch-floor FAILs.
+        let for_head_chain = block_is_for_head(func, i) && preds[i].iter().any(|&p| p == 0);
         let mut end = j;
         while end > i {
             let interior_ok = ((i + 1)..=end).all(|m| {
                 preds[m].iter().all(|&p| {
                     let p = p as usize;
-                    (p >= i && p <= end) || (back_edge_to_head && p == i)
+                    (p >= i && p <= end)
+                        || (back_edge_to_head && p == i)
+                        // The for-head's outside pred: block 0's entry Goto.
+                        || (for_head_chain && m == i && p == 0)
                 })
             });
             if interior_ok {

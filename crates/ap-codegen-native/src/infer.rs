@@ -145,12 +145,33 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                     }
                     snap_idx += 1;
                 }
+                // Tier-1 loop-body leaf: the iterated VALUE temp. IterNext's
+                // dst rides a ctx slot into the loop body; typing it
+                // SmiLocal admits the body block into a typed region with
+                // the STANDARD guard contract — h_slot_smi_v re-checks the
+                // slot on every region load and side-exits to the cold
+                // twin on any non-smi value (str-key loops run boxed,
+                // byte-exact through the baseline seam). NOT a static
+                // claim: SmiLocal is exactly the LoadLocal admission
+                // (dynamically checked, sound by guard).
+                Inst::IterNext(_, d, _) => {
+                    info.temps[d.0 as usize] = Inferred::SmiLocal;
+                }
                 Inst::Compare(op, a, b, d) => {
                     if relational(*op) && operand_ok(&info, *a) && operand_ok(&info, *b) {
                         info.temps[d.0 as usize] = Inferred::Bool;
                     }
                 }
                 Inst::Truthy(a, d) => {
+                    if operand_ok(&info, *a) {
+                        info.temps[d.0 as usize] = Inferred::Bool;
+                    }
+                }
+                // Tier-1 loop-body leaf: `x is [not] None` over an unboxable
+                // operand types EXACTLY like Truthy — a 0/1 bit (the typed
+                // emitter folds it to a register compare; see cfg.rs
+                // Inst::IsNone). A boxed operand stays Unknown.
+                Inst::IsNone(a, d, _) => {
                     if operand_ok(&info, *a) {
                         info.temps[d.0 as usize] = Inferred::Bool;
                     }
@@ -244,14 +265,22 @@ fn temps_of(inst: &Inst) -> Vec<TempId> {
         | Inst::LoadGlobal(_, d)
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
+        // Tier-1 loop-body leaf: IsNone reads the operand, writes the bit.
+        | Inst::IsNone(_, d, _)
         | Inst::Truthy(_, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
         Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
             vec![*a, *b, *d]
         }
-        // P09 Stage B: DictGet reads obj+key+default, writes dst.
-        Inst::DictGet(o, k, dv, d) => vec![*o, *k, *dv, *d],
+        // P09 Stage B: DictGet reads obj+key[+default], writes dst.
+        Inst::DictGet(o, k, dv, d) => {
+            let mut r = vec![*o, *k, *d];
+            if let Some(dv) = dv {
+                r.push(*dv);
+            }
+            r
+        }
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());
