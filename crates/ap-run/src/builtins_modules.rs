@@ -8331,14 +8331,48 @@ impl<'a> JsonParser<'a> {
             Err(json_error2(msg, self.bytes, self.pos))
         }
     }
+    /// perf-p10-intern: mint a Str Value from decoded string bytes with
+    /// the MINIMUM allocation count. Borrowed (escape-free doc-slice)
+    /// payloads: ASCII mints via `new_ascii` DIRECTLY from the doc slice
+    /// (ONE Box<str> alloc, no intermediate Vec, no UTF-8 revalidation —
+    /// ASCII bytes are valid UTF-8 by construction), non-ASCII falls to
+    /// the classic `from_wtf8(to_vec())`. OWNED (escape slow path)
+    /// payloads move their buffer into the mint — ASCII via
+    /// `String::from_utf8` (no revalidation cost beyond the checked
+    /// conversion the old from_wtf8 ALSO paid), non-ASCII via
+    /// `from_wtf8(Vec)` verbatim. Byte-identical: `new_ascii` and
+    /// `from_wtf8` classify an ASCII payload into the SAME
+    /// StrRepr::Ascii with identical lazy len/hash fills; non-ASCII
+    /// payloads keep from_wtf8's UTF-8/WTF-8 classification.
+    fn string_value(&self, s: std::borrow::Cow<'a, [u8]>) -> Value {
+        match s {
+            std::borrow::Cow::Borrowed(b) => {
+                if b.is_ascii() {
+                    let text = std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(b.to_vec()))
+                }
+            }
+            std::borrow::Cow::Owned(v) => {
+                if v.is_ascii() {
+                    let text = String::from_utf8(v).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(v))
+                }
+            }
+        }
+    }
     fn parse_value(&mut self) -> Result<Value, Flow> {
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') => self
-                .parse_string()
-                .map(|b| Value::Str(ap_obj::PyString::from_wtf8(b))),
+            Some(b'"') => {
+                let s = self.parse_string_borrowed()?;
+                Ok(self.string_value(s))
+            }
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
             Some(b'n') => self.parse_lit("null", Value::None),
@@ -8515,7 +8549,15 @@ impl<'a> JsonParser<'a> {
     ///   would hit chars().next() == None -> panic-free error return).
     /// B2/F1 step 11: returns WTF-8 bytes (a lone surrogate is one code
     /// point, never U+FFFD); the caller mints the PyString.
-    fn parse_string(&mut self) -> Result<Vec<u8>, Flow> {
+    /// perf-p10-intern: borrowed variant of `parse_string` — the
+    /// escape-free fast path returns a SLICE OF THE DOCUMENT (zero
+    /// intermediate allocation); only the escape slow path materializes
+    /// an owned buffer. The key site looks the bytes up in the memo
+    /// pool BEFORE owning them, so a recurring key pays ZERO allocations
+    /// per occurrence (the old shape `to_vec()`-ed every key occurrence
+    /// even when the memo had the handle). Values keep the owned
+    /// `parse_string` (a PyString must own its payload).
+    fn parse_string_borrowed(&mut self) -> Result<std::borrow::Cow<'a, [u8]>, Flow> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
@@ -8526,9 +8568,9 @@ impl<'a> JsonParser<'a> {
         {
             let (p, sig) = self.next_string_stop(self.pos);
             if sig == 1 {
-                let text = bytes[self.pos..p].to_vec();
+                let text = &bytes[self.pos..p];
                 self.pos = p + 1;
-                return Ok(text);
+                return Ok(std::borrow::Cow::Borrowed(text));
             }
         }
         // slow path: escapes / control chars / unterminated
@@ -8577,7 +8619,7 @@ impl<'a> JsonParser<'a> {
             }
             if sig == 1 {
                 self.pos = p + 1;
-                return Ok(out);
+                return Ok(std::borrow::Cow::Owned(out));
             }
             if sig == 3 {
                 return Err(json_error2("Invalid control character at", self.bytes, p));
@@ -8725,7 +8767,12 @@ impl<'a> JsonParser<'a> {
         // stored hashes from the key's cached py_hash).
         let hint = self.precount(b',', b'}');
         let mut d = ap_obj::dict::ParseLocalDict::new(hint);
-        let mut pairs: Vec<Value> = Vec::with_capacity(hint);
+        // perf-p10-intern: LAZY pairs vec — Vec::new() does not allocate;
+        // the old with_capacity(hint) minted a buffer for EVERY object even
+        // though the default (no object_pairs_hook) path never pushes a
+        // pair. Hook mode allocates on first push (rare; capacity growth
+        // is irrelevant there).
+        let mut pairs: Vec<Value> = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -8733,7 +8780,7 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string().map_err(|_| {
+            let key = self.parse_string_borrowed().map_err(|_| {
                 json_error2(
                     "Expecting property name enclosed in double quotes",
                     self.bytes,
@@ -8744,13 +8791,29 @@ impl<'a> JsonParser<'a> {
             let v = self.parse_value()?;
             // ppfix-json: memo hit = clone the cached key handle (hash
             // already cached on the object); miss = mint + remember.
+            // perf-p10-intern: the lookup BORROWS the decoded bytes
+            // (`HashMap<Vec<u8>, _>: Borrow<[u8]>`) — a recurring key pays
+            // ZERO allocations per occurrence (old shape to_vec()-ed the
+            // key first, then hashed the owned buffer). The pool dies with
+            // the parser (parse-local, no cross-parse retention).
             // pairs vec only materializes when object_pairs_hook is set
             // (the default path never reads it).
-            let key_v = match self.key_memo.get(&key) {
+            let key_v = match self.key_memo.get(key.as_ref()) {
                 Some(kv) => kv.clone(),
                 None => {
-                    let kv = Value::Str(ap_obj::PyString::from_wtf8(key.clone()));
-                    self.key_memo.insert(key.clone(), kv.clone());
+                    // Miss (first occurrence of this key in the parse):
+                    // mint the PyString payload, memo keyed by the same
+                    // bytes. Distinct keys only — bounded by the key set.
+                    // perf-p10-intern: ASCII keys mint via new_ascii
+                    // straight off the borrowed bytes (ONE Box<str>, no
+                    // intermediate Vec; the old shape cloned the Vec twice
+                    // — mint payload + memo key — on every first
+                    // occurrence). The memo key takes the COW'S OWNED
+                    // buffer when the slow path produced one (no re-copy);
+                    // the borrowed case re-copies (unavoidable — the pool
+                    // must own its keys to outlive the doc borrow scope).
+                    let kv = self.string_value(key.clone());
+                    self.key_memo.insert(key.into_owned(), kv.clone());
                     kv
                 }
             };

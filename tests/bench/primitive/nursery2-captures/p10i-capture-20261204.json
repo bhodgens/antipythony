@@ -1,0 +1,70 @@
+{
+ "capture": "perf-p10-intern (parse-local interned keys: borrowed-slice key pool + lazy pairs + min-alloc string mint)",
+ "generated_utc": "2026-12-04T22:20:00-07:00",
+ "tree": {
+  "branch": "perf-p10-intern",
+  "base": "origin/main 13c3512f",
+  "note": "single-file leaf on crates/ap-run/src/builtins_modules.rs"
+ },
+ "binary": {
+  "path": "target-p10i/release/antipythony",
+  "freshness": "fresh CARGO_TARGET_DIR=target-p10i release build of the leaf tree; base binary built from stashed tree into target-p10i-base in the same session",
+  "build_jobs": "CARGO_BUILD_JOBS=4 (one heavy lane policy)"
+ },
+ "reference": {
+  "python": "/opt/homebrew/bin/python3.14 (CPython 3.14.7)",
+  "same_host": true,
+  "anchor_gbs_3run": { "48KiB": [0.2052, 0.2036, 0.206], "1MiB": [0.1886, 0.1942, 0.1888] }
+ },
+ "probe": "tests/bench/primitive/probes/p10n_loads_ab.py (p10_json loads workload verbatim: make_struct + best-of-5)",
+ "rows": {
+  "base_13c3512f_median_gbs": { "48KiB": 0.1038, "1MiB": 0.1232 },
+  "base_legs_7runs_48KiB": [0.1038, 0.1045, 0.1032, 0.1044, 0.1034, 0.1026, 0.1115],
+  "base_legs_7runs_1MiB": [0.1236, 0.1197, 0.1178, 0.1211, 0.1232, 0.1235, 0.1251],
+  "intern_median_gbs": { "48KiB": 0.1224, "1MiB": 0.1463 },
+  "intern_legs_6runs_48KiB": [0.1226, 0.1263, 0.1220, 0.1225, 0.1223, 0.1196],
+  "intern_legs_6runs_1MiB": [0.1460, 0.1462, 0.1433, 0.1466, 0.1503, 0.1464],
+  "on_off_median": { "48KiB": 1.179, "1MiB": 1.187 },
+  "on_off_cross_check": "min-ON-leg / max-BASE-leg: 48KiB 1.073, 1MiB 1.145 — every ON leg beats every base leg on 1MiB; on 48KiB the two worst ON legs still beat the best base leg",
+  "vs_cpython": {
+   "48KiB": "0.506x -> 0.596x (+0.090)",
+   "1MiB": "0.653x -> 0.775x (+0.122)"
+  },
+  "load_window": "load 2.1-6.9 during the capture ( meept go lanes came and went; base/on legs INTERLEAVED to cancel drift)"
+ },
+ "design": {
+  "name": "parse-local interned keys via borrowed-slice memo lookup + min-alloc string mint (builtins_modules.rs only)",
+  "per_key_occurrence_costs_removed": [
+   "the to_vec() heap allocation EVERY key occurrence paid (escape-free keys now return a doc slice via parse_string_borrowed -> Cow; memo lookup borrows the bytes with HashMap<Vec<u8>,_>::Borrow<[u8]>)",
+   "the escape-slow-path double copy (owned buffer moved into the mint, no re-clone)",
+   "the from_wtf8 UTF-8/WTF-8 re-validation on ASCII payloads (new_ascii mints Box<str> straight off the decoded bytes — one alloc)",
+   "the pairs vec buffer minted per OBJECT even with no object_pairs_hook (lazy Vec::new(); hook mode allocates on first push)"
+  ],
+  "pool_bounds": "the pool IS the existing parse-local key_memo (HashMap<Vec<u8>, Value, FxBuildHasher>) — sized by the DISTINCT KEY SET of one parse, dropped when the JsonParser drops at json_loads return; no cross-parse retention, no global state",
+  "byte_exactness": [
+   "memo hits serve the IDENTICAL PyString handle as before (same ptr-eq probe fast path in ParseLocalDict::key_eq); only the lookup/mechanics changed",
+   "duplicate keys: LAST value wins, FIRST key object kept — unchanged (ParseLocalDict::insert semantics untouched)",
+   "escaped keys that normalize to the same bytes dedupe to ONE dict slot exactly as before (lookup is by DECODED bytes, before the escape/borrow split)",
+   "new_ascii vs from_wtf8: an ASCII payload classifies into the same StrRepr::Ascii with identical lazy len/hash fills — Python-invisible",
+   "surrogate/WTF-8 payloads keep the from_wtf8 path verbatim (is_ascii gate)"
+  ],
+  "nursery_composability": "APX_JSON_NURSERY untouched (default ON; verified byte-identical with =0, =1, unset)"
+ },
+ "gates": {
+  "fix_json_default": "146/146, 0 mismatches",
+  "fix_json_nursery0": "146/146, 0 mismatches (APX_JSON_NURSERY=0)",
+  "fix_json_nursery1": "146/146, 0 mismatches (APX_JSON_NURSERY=1)",
+  "smoke_vs_cpython": "dup-key last-wins, \\u0061/a escaped-key dedupe both orders, escaped-slash key, unicode+surrogate keys, 10k-pair 50-key-set doc, object_pairs_hook: repr byte-identical vs CPython 3.14.7",
+  "ap_obj_release": "92 passed / 0 failed",
+  "ap_gc_release": "41 passed / 0 failed",
+  "ap_run_release_serial": "675 passed / 0 failed / 1 ignored (38 suites, --test-threads=1, ABSOLUTE CARGO_TARGET_DIR)",
+  "gc_differential": "10/10 (incl. ast_getattr_identity_fence)",
+  "rootscan_gc_shim": "12/12",
+  "ap_conform_values": "53/53",
+  "ap_conform_gc": "19/20 — gc018 FAIL verified PRE-EXISTING on the BASE binary (same byte offset 81)",
+  "ap_conform_stdlib_s0": "48/50 — s016/s031 FAIL verified PRE-EXISTING on the BASE binary (same byte offsets 22/12)",
+  "clippy": "22 errors before and after (pre-existing ap-ce family); zero from the leaf file (grep builtins_modules = 0)",
+  "rustfmt": "45 drift hunks before AND after (all pre-existing base drift, same hunks line-shifted); ZERO fmt hunks inside the leaf region (lines 8300-8900)",
+  "tree_hygiene": "a stray FUZZ_SEEDS.txt hunk appeared in the worktree mid-session (sibling artifact) — reverted; commit is pathspec-explicit on builtins_modules.rs only"
+ }
+}
