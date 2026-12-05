@@ -132,6 +132,11 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),
             Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => (vec![*a, *b], vec![*d]),
+            // P09 Stage B: `x op= e` — reads BOTH operands (the old x and
+            // the rhs), writes the result temp. Same lattice as BinOp.
+            Inst::AugOp(_, a, b, d) => (vec![*a, *b], vec![*d]),
+            // P09 Stage B: fused d.get(k[, dv]) — reads all three, writes dst.
+            Inst::DictGet(o, k, dv, d) => (vec![*o, *k, *dv], vec![*d]),
             Inst::Call(f, args, d) => {
                 let mut r = vec![*f];
                 r.extend(args.iter().copied());
@@ -384,6 +389,10 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        // P09 Stage B: same read lattice as BinOp.
+        Inst::AugOp(_, a, b, d) => vec![*a, *b, *d],
+        // P09 Stage B: fused d.get — same read shape as the operands.
+        Inst::DictGet(o, k, dv, d) => vec![*o, *k, *dv, *d],
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());

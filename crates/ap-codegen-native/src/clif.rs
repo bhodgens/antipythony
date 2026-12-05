@@ -59,6 +59,9 @@ pub fn specializable(inst: &Inst) -> Option<SiteKind> {
         Inst::LoadGlobal(..) => Some(SiteKind::LoadGlobal),
         Inst::Call(..) => Some(SiteKind::Call),
         Inst::Subscript(..) => Some(SiteKind::Subscript),
+        // P09 tier-1 Stage B: the STORE site records the same
+        // (obj_tag, key_tag) pair (the emit arm consumes a slot id).
+        Inst::StoreSubscript(..) => Some(SiteKind::Subscript),
         _ => None,
     }
 }
@@ -603,9 +606,16 @@ fn i64_return(name: &str) -> bool {
     // — an I32 CLIF result would truncate the pointer and the indirect
     // call would jump to garbage (the smoke-probe segfault, fixed by
     // declaring the i64 return).
+    // P09 Stage B: the entry guards + typed dict seams use the sentinel
+    // convention (GUARD_FAIL_SENTINEL) — i64 by contract.
     matches!(
         name,
-        "apjit_h_slot_smi_v" | "apjit_h_mul_smi" | "apjit_h_osr_poll"
+        "apjit_h_slot_smi_v"
+            | "apjit_h_mul_smi"
+            | "apjit_h_osr_poll"
+            | "apjit_h_slot_dict_v"
+            | "apjit_h_subscript_dict_t"
+            | "apjit_h_set_subscript_dict_t"
     )
 }
 
@@ -643,7 +653,22 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // (slot, obj, idx, dst) — registered beside the generic helper;
         // the generic helper dispatches to it, nothing emits it directly.
         "apjit_h_subscript_dict" => &[0, 0, 0, 0],
-        "apjit_h_set_subscript" => &[0, 0, 0],
+        // P09 tier-1 Stage B: the subscript STORE gained a feedback slot
+        // param (slot, obj, idx, v) — the set seam records the same
+        // (obj_tag, key_tag) pair (Stage C consumes it; Stage B only
+        // feeds the cell, mirroring the read-site discipline).
+        "apjit_h_set_subscript" => &[0, 0, 0, 0],
+        // P09 tier-1 Stage B: the augmented-assignment value op
+        // (op, cur, rhs, dst) — routed through ap-run's shared aug body.
+        "apjit_h_augop" => &[0, 0, 0, 0],
+        // P09 tier-1 Stage B: the fused d.get(k[, dv]) (obj, k, dv, dst).
+        "apjit_h_dict_get" => &[0, 0, 0, 0],
+        // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
+        // guards are i64-returning (sentinel convention); the typed
+        // get/set carry the unboxed smi key.
+        "apjit_h_slot_dict_v" => &[0],
+        "apjit_h_subscript_dict_t" => &[0, 0, 0],
+        "apjit_h_set_subscript_dict_t" => &[0, 0, 0],
         "apjit_h_stage_arg" => &[0, 0],
         "apjit_h_truthy_bit" => &[0],
         // 02.05c typed-region helpers (extra-arg counts AFTER ctx; a
@@ -720,6 +745,15 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "apjit_h_set_subscript",
             crate::runtime::h_set_subscript as *const u8,
+        ),
+        // P09 tier-1 Stage B: AugOp + the guarded dict-subscript family.
+        ("apjit_h_augop", h_augop as *const u8),
+        ("apjit_h_dict_get", h_dict_get as *const u8),
+        ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
+        ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
+        (
+            "apjit_h_set_subscript_dict_t",
+            h_set_subscript_dict_t as *const u8,
         ),
         ("apjit_h_stage_arg", h_stage_arg as *const u8),
         ("apjit_h_truthy_bit", h_truthy_bit as *const u8),
@@ -1214,11 +1248,40 @@ fn emit_cfg_with_osr<M: Module>(
                     // dict.build loop shape). Region-ineligible by the
                     // finder (Subscript traffic is unboxable); baseline
                     // twin + tree-walker parity is the goal.
+                    // P09 tier-1 Stage B: the site gained a feedback slot
+                    // (slot, obj, idx, v) — the seam records the
+                    // (obj_tag, key_tag) pair; Stage C consumes it.
                     let f = helpers["apjit_h_set_subscript"];
+                    let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*obj));
                     let a2 = iconst!(fb, temp_slot(*idx));
                     let a3 = iconst!(fb, temp_slot(*v));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+                    check_status(fb, r, raise_target);
+                }
+                Inst::AugOp(op, a, b, dst) => {
+                    // P09 tier-1 Stage B: `x op= e` — the augmented VALUE
+                    // op. The helper routes through ap-run's shared
+                    // aug_binop_value body (S-03-26 in-place protocol), so
+                    // list += / __iadd__ semantics are byte-identical with
+                    // the tree-walker. The op encoding is the BinOp family.
+                    let f = helpers["apjit_h_augop"];
+                    let a1 = iconst!(fb, op_code(*op));
+                    let a2 = iconst!(fb, temp_slot(*a));
+                    let a3 = iconst!(fb, temp_slot(*b));
+                    let a4 = iconst!(fb, temp_slot(*dst));
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
+                    check_status(fb, r, raise_target);
+                }
+                Inst::DictGet(o, k, dv, dst) => {
+                    // P09 tier-1 Stage B: the fused d.get(k[, dv]) — the
+                    // tree fused arm's exact terminal, no BoundMethod mint.
+                    let f = helpers["apjit_h_dict_get"];
+                    let a1 = iconst!(fb, temp_slot(*o));
+                    let a2 = iconst!(fb, temp_slot(*k));
+                    let a3 = iconst!(fb, temp_slot(*dv));
+                    let a4 = iconst!(fb, temp_slot(*dst));
+                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3, a4]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::IterNew(obj, dst) => {
@@ -1792,7 +1855,15 @@ pub fn compile_tier1(
             twin.slots.len()
         )));
     }
-    let plan = crate::optimizing::plan_function(func, info, twin);
+    let plan = {
+        // P09 tier-1 Stage B: publish the snapshot slice to the region
+        // finder (thread-local carriage, one compile call — the pon
+        // snapshot-at-enqueue discipline already guarantees the compile
+        // thread owns these). The finder keys Subscript-site admission on
+        // the MONO (Dict, IntI64) probe.
+        crate::region::set_region_snapshots(snapshots.to_vec());
+        crate::optimizing::plan_function(func, info, twin)
+    };
     if !crate::optimizing::has_typed_regions(&plan) {
         return Ok(None);
     }
@@ -1931,6 +2002,9 @@ fn emit_fastpath_body(
     fn_key: u64,
 ) -> Result<(), CodegenError> {
     let i32_t = types::I32;
+    // P09 Stage B: the slot-offset closure the baseline emit uses (temps
+    // live at num_locals + t — the t1_016 slot-layout rule).
+    let temp_slot = |t: TempId| (func.num_locals + t.0) as i64;
     let Some(region) = plan.regions.first() else {
         return Ok(());
     };
@@ -2033,6 +2107,54 @@ fn emit_fastpath_body(
                     let bit = fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
                     let wide = fb.ins().uextend(types::I64, bit);
                     store_ssa_temp(dst.0, wide);
+                }
+                Inst::AugOp(op, a, b, dst) => {
+                    // P09 Stage B: `x op= e` types as the IDENTICAL smi
+                    // arithmetic (`x = x + e` reading; the finder's
+                    // unboxable admission proves both operands are smi, so
+                    // the aug-vs-plain divergence classes — list aliasing,
+                    // __iadd__, coercion — cannot be present). Exactness
+                    // checks are the BinOp ones.
+                    emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail);
+                }
+                Inst::Subscript(obj, k, dst) => {
+                    // P09 Stage B: the GUARDED dict read. The unboxed key
+                    // is the SSA register; the obj operand stays a boxed
+                    // ctx-slot read (the seam re-checks the Dict tag per
+                    // access — value-level guard convention). Returns the
+                    // RAW smi into the SSA map (the AugOp consumer reads
+                    // the register) AND boxes it into the dst slot
+                    // (write-through GC floor). Sentinel → twin (exact
+                    // KeyError there; non-smi VALUES deopt too).
+                    let f = helpers["apjit_h_subscript_dict_t"];
+                    let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                    let key_v = load_ssa_temp(k.0);
+                    let a3 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
+                    let v = fb.inst_results(call)[0];
+                    let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+                    guard_or_tail(fb, bad, tail);
+                    store_ssa_temp(dst.0, v);
+                }
+                Inst::StoreSubscript(obj, k, v) => {
+                    // P09 Stage B: the GUARDED dict store — same gate
+                    // shape as the read (per-access Dict tag re-check;
+                    // unhashable/non-dict → twin for the exact TypeError).
+                    let f = helpers["apjit_h_set_subscript_dict_t"];
+                    let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                    let key_v = load_ssa_temp(k.0);
+                    let a3 = fb.ins().iconst(types::I64, temp_slot(*v));
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
+                    let r = fb.inst_results(call)[0];
+                    let bad = fb.ins().icmp_imm_s(IntCC::Equal, r, GUARD_FAIL_SENTINEL);
+                    guard_or_tail(fb, bad, tail);
+                }
+                Inst::OsrPoll => {
+                    // Stage B: the back-edge poll is a NO-OP inside a
+                    // typed region (the fast path never OSRs out of the
+                    // code that replaced it). The twin's poll is
+                    // unchanged, so OSR into the loop still works — it
+                    // lands on the baseline shape.
                 }
                 other => {
                     return Err(CodegenError::Verify(format!(

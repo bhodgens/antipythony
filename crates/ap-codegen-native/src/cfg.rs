@@ -75,6 +75,24 @@ pub enum Inst {
     LoadGlobal(String, TempId),
     /// Binary op through ap-obj (`ops::binop`).
     BinOp(BinOp, TempId, TempId, TempId),
+    /// `x op= e` (P09 tier-1 Stage B): the AUGMENTED assignment VALUE op.
+    /// Deliberately NOT a BinOp desugar: the boxed helper routes through
+    /// ap-run's shared `aug_binop_value` body (S-03-26 in-place protocol —
+    /// list `+=` mutates in place, `__iX__` first), so aliasing/dunder
+    /// semantics stay byte-exact with the tree-walker. The TYPED fast path
+    /// lowers this inst as the literal load-x/BinOp/store-x shape (identical
+    /// smi math), which is sound because the region's value guards reject
+    /// every operand whose aug semantics differ from plain smi arithmetic
+    /// (a list/float/bool target fails the smi guard and side-exits).
+    AugOp(BinOp, TempId, TempId, TempId),
+    /// Fused `d.get(k[, d])` (P09 tier-1 Stage B): the cfg-level twin of
+    /// the tree-walker's eval_expr fused arm (issue #39) — `obj.get(key)`
+    /// as LoadAttr+Call mints a fresh BoundMethod per read through the JIT
+    /// baseline (the ~1.5us registry-insert floor). The helper runs the
+    /// composed route's exact terminal (`d.get(&k).unwrap_or(dv)` with one
+    /// enter_call/exit_call recursion-accounting pair). Region-ineligible
+    /// (boxed protocol; the tree fused arm is the byte-exactness reference).
+    DictGet(TempId, TempId, TempId, TempId),
     /// Unary op through ap-obj.
     UnaryOp(UnaryOp, TempId, TempId),
     /// Comparison chain through ap-obj.
@@ -785,7 +803,45 @@ impl<'a> Lowerer<'a> {
                 return Err(CodegenError::Unsupported("Import"))
             }
             Stmt::Match(_, _) => return Err(CodegenError::Unsupported("Match")),
-            Stmt::AugAssign(_, _, _) => return Err(CodegenError::Unsupported("AugAssign")),
+            // P09 tier-1 Stage B: `x op= e`. ONLY the non-property,
+            // non-subscript Name-target shape lowers (the bench-loop
+            // shape); attribute/subscript/tuple targets stay Unsupported —
+            // those read through StoreAttr/StoreSubscript protocols with
+            // their own error surfaces, and the tree-walker keeps them
+            // (fail-closed, never a silent semantic downgrade).
+            //
+            // Byte-exactness: the lowered shape is read-target → AugOp →
+            // store-target. The AugOp BOXED helper routes through the SAME
+            // shared `aug_binop_value` body the tree-walker's AugAssign arm
+            // calls (in-place protocol, __iX__ first), so any (op, operand)
+            // pair — including list += aliasing and user __iadd__ — is
+            // value-identical with tier-0; the plain-BinOp reading of this
+            // shape is only ever taken by the TYPED fast path, whose smi
+            // guards reject every operand class where aug != plain binop.
+            Stmt::AugAssign(target, op, value) => {
+                let ap_ir::item::Target::Name(n) = target else {
+                    return Err(CodegenError::Unsupported("AugAssign non-Name target"));
+                };
+                // Read the target (LoadLocal when bound, LoadGlobal for a
+                // module global — same resolution lower_expr::Name uses,
+                // S-02-1; an UNBOUND name resolves as a global read and
+                // raises NameError from the helper exactly like tier-0).
+                let cur_t = if self.locals.contains_key(n) {
+                    let l = self.local(n);
+                    let t = self.temp();
+                    self.push_inst(Inst::LoadLocal(l, t));
+                    t
+                } else {
+                    let t = self.temp();
+                    self.push_inst(Inst::LoadGlobal(n.clone(), t));
+                    t
+                };
+                let rhs_t = self.lower_expr(value)?;
+                let res_t = self.temp();
+                self.push_inst(Inst::AugOp(*op, cur_t, rhs_t, res_t));
+                let l = self.local(n);
+                self.push_inst(Inst::StoreLocal(res_t, l));
+            }
             Stmt::AnnAssign(_, _, _) => return Err(CodegenError::Unsupported("AnnAssign")),
             Stmt::With(_, _) => return Err(CodegenError::Unsupported("With")),
         }
@@ -1281,6 +1337,59 @@ impl<'a> Lowerer<'a> {
                 Ok(t)
             }
             Expr::Call(f, args, _) => {
+                // P09 tier-1 Stage B: the FUSED `d.get(k[, d])` shape —
+                // the cfg-level twin of the tree-walker's eval_expr fused
+                // arm (issue #39). `DICT.get(k)` lowered as LoadAttr+Call
+                // mints a FRESH BoundMethod per LoadAttr through the JIT
+                // baseline (the documented ~1.5us registry-insert floor —
+                // 4us/elem measured), dominating the bench's get row once
+                // AugAssign made it JIT-reachable. The fused inst carries
+                // (obj_temp, key_temp, default_temp) and the helper runs
+                // the EXACT terminal the composed route reaches
+                // (`d.get(&k).unwrap_or(dv)` with one enter_call/exit_call
+                // pair — the composed route's recursion accounting).
+                // Gated to the same shapes the tree fused arm serves:
+                // callee = Attribute(Name, "get"), 1-2 positional args,
+                // no star/kw. Everything else falls through to the
+                // generic LoadAttr+Call desugar below (via the shared
+                // tail: the obj/args lower FIRST so a raising receiver
+                // expression still routes through the open region's
+                // dispatch — evaluation order matches the generic route).
+                if let Expr::Attribute(obj_e, attr, _) = f.as_ref() {
+                    if attr == "get"
+                        && matches!(obj_e.as_ref(), Expr::Name(_))
+                        && matches!(
+                            args.as_slice(),
+                            [ap_ir::expr::Arg::Pos(_)]
+                                | [ap_ir::expr::Arg::Pos(_), ap_ir::expr::Arg::Pos(_)]
+                        )
+                    {
+                        let to = self.lower_expr(obj_e)?;
+                        let mut targs = Vec::new();
+                        let mut fused = true;
+                        for a in args {
+                            match a {
+                                ap_ir::expr::Arg::Pos(x) => targs.push(self.lower_expr(x)?),
+                                _ => {
+                                    fused = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if fused {
+                            let t = self.temp();
+                            let dv = if targs.len() == 2 {
+                                targs[1]
+                            } else {
+                                let t = self.temp();
+                                self.push_inst(Inst::Const(ConstValue::None, t));
+                                t
+                            };
+                            self.push_inst(Inst::DictGet(to, targs[0], dv, t));
+                            return Ok(t);
+                        }
+                    }
+                }
                 let tf = self.lower_expr(f)?;
                 let mut targs = Vec::new();
                 for a in args {

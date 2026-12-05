@@ -67,6 +67,79 @@ pub fn typed_binop(code: i64) -> bool {
     )
 }
 
+/// P09 tier-1 Stage B: the deterministic (block, inst) index a Subscript/
+/// StoreSubscript site occupies in the shared `specializable` walk —
+/// exactly the feedback-slot id the final lowering embeds as the site's
+/// first helper immediate (clif.rs `SiteCounter`, same order). The region
+/// finder consults the SNAPSHOTTED cell for that slot (the compile runs
+/// on the enqueueing thread — the snapshot-at-enqueue discipline, never
+/// a live-cell read).
+fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
+    use crate::clif::specializable;
+    let mut idx = 0usize;
+    for b in &func.blocks {
+        for i in &b.insts {
+            if specializable(i).is_some() {
+                if std::ptr::eq(i, target) {
+                    return idx;
+                }
+                idx += 1;
+            }
+        }
+    }
+    idx
+}
+
+/// P09 tier-1 Stage B admission probe: does the snapshot at this
+/// subscript site's feedback slot record a MONO (Dict, IntI64) pair?
+/// (The str-key shape stays OUT of the v0 region slice: the unboxed key
+/// is an i64 register by construction — a Str key cannot occupy it.)
+fn mono_dict_int_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
+    use crate::feedback::{FeedbackState, TypeTag};
+    // The snapshots ride the InferInfo-adjacent path: the finder has no
+    // snapshot parameter today, so Stage B threads them via a
+    // thread-local SET by compile_tier1 before plan_function (single-
+    // threaded compile: the pon snapshot discipline already guarantees
+    // the compiler thread owns them). See region_snapshots below.
+    let snaps = region_snapshots();
+    let slot = subscript_site_index(func, inst);
+    let Some(s) = snaps.get(slot) else {
+        return false;
+    };
+    s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
+}
+
+/// Stage-B snapshot carriage: compile_tier1 stores the snapshot slice
+/// before plan_function runs; the finder reads it. NOT a global mutable
+/// cell in the pon sense — it lives for one compile call on the compile
+/// thread (tiered compiles are sequential today; the driver is the only
+/// compiler and processes one request at a time).
+fn region_snapshots() -> std::vec::Vec<crate::feedback::CellSnapshot> {
+    SUBSCRIPT_SNAPSHOTS.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    static SUBSCRIPT_SNAPSHOTS: std::cell::RefCell<
+        std::vec::Vec<crate::feedback::CellSnapshot>,
+    > = std::cell::RefCell::new(std::vec::Vec::new());
+}
+
+/// Publish the snapshot slice for the NEXT plan_function call on this
+/// thread (compile_tier1 calls this immediately before plan_function).
+pub fn set_region_snapshots(snaps: std::vec::Vec<crate::feedback::CellSnapshot>) {
+    SUBSCRIPT_SNAPSHOTS.with(|s| *s.borrow_mut() = snaps);
+}
+
+/// Whether one BinOp opcode has i64-native AUGMENTED semantics (P09
+/// Stage B): `x op= e` lowers typed as the identical smi arithmetic.
+/// The aug-vs-plain divergence classes (list `+=` aliasing, `__iadd__`
+/// dunders, str/float coercion) all have NON-smi operands on at least one
+/// side — the unboxable admission below rejects them — so the typed
+/// reading of these opcodes is value-exact for every admitted pair.
+pub fn typed_augop(code: i64) -> bool {
+    typed_binop(code)
+}
+
 /// Whether a block may be a REGION MEMBER given the inferred temp types.
 fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
     let block = &func.blocks[bi];
@@ -88,6 +161,16 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // Typed arithmetic: both operands must be unboxable.
             Inst::BinOp(op, a, b, _) => {
                 if !typed_binop(op_code(*op))
+                    || !temp_unboxable(info, *a)
+                    || !temp_unboxable(info, *b)
+                {
+                    return false;
+                }
+            }
+            // P09 Stage B: `x op= e` types identically (the fast path
+            // lowers it as the same smi arithmetic; see typed_augop).
+            Inst::AugOp(op, a, b, _) => {
+                if !typed_augop(op_code(*op))
                     || !temp_unboxable(info, *a)
                     || !temp_unboxable(info, *b)
                 {
@@ -116,9 +199,8 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::LoadGlobal(..)
             | Inst::LoadAttr(..)
             | Inst::StoreAttr(..)
-            | Inst::Subscript(..)
-            | Inst::StoreSubscript(..)
             | Inst::Print(..)
+            | Inst::DictGet(..)
             | Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
             | Inst::MatchExc(..)
@@ -126,7 +208,6 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::ClearExc
             | Inst::Reraise
             | Inst::SuspendMarker
-            | Inst::OsrPoll
             // hp-forloop: iterator protocol steps are boxed host calls —
             // never region members (the for-loop's TYPED body region still
             // forms in its own blocks).
@@ -134,6 +215,37 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::IterNext(..)
             | Inst::UnaryOp(..)
             | Inst::Const(..) => return false,
+            // ---- P09 tier-1 Stage B: guarded dict-subscript admission ----
+            // Subscript/StoreSubscript become REGION-ELIGIBLE under the
+            // feasibility-study Stage B rule: the KEY temp must be
+            // unboxable (an i64 register — the smi guard proves it's a
+            // dict-int key every access) AND the site's feedback cell
+            // records MONO (Dict, IntI64). The obj operand stays a ctx-slot
+            // read: the typed seam re-checks the Dict tag PER ACCESS
+            // (h_subscript_dict_t / h_set_subscript_dict_t) and side-exits
+            // on any flip — a miss/unhashable/tuple-key deopts to the twin,
+            // which recomputes with exact semantics (exact KeyError
+            // rendering included). Str-key sites fail the Mono probe here
+            // (the key temp would be a boxed Str — not unboxable anyway).
+            Inst::Subscript(_, k, _) => {
+                if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+            }
+            Inst::StoreSubscript(_, k, _) => {
+                if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+            }
+            // The OSR back-edge poll degrades to a NO-OP inside a typed
+            // region (Stage B): the fast path never OSRs out of itself —
+            // the region IS the optimized code the poll would look for.
+            // The TWIN still executes the poll normally (its emit arm is
+            // unchanged), so OSR into the loop re-enters the baseline,
+            // which runs the boxedd shape until the next call boundary
+            // re-dispatches to the fast path. Loop coverage (below) more
+            // than compensates.
+            Inst::OsrPoll => {}
         }
     }
     // Terminator: Goto/Branch/Return are internal edges or typed exits;
@@ -206,12 +318,30 @@ pub fn find_regions(func: &Func, info: &InferInfo) -> Vec<TypedRegion> {
         }
         // Single-entry: every predecessor of an INTERIOR member (i+1..=j)
         // must itself be a member; else shrink from the right.
+        // P09 Stage B loop tolerance: a predecessor == i (the region's own
+        // entry block) is ADMITTED when it is the loop back-edge shape —
+        // some member's terminator branches back to the head. The fast
+        // path's entry guard chain re-runs on every back-edge arrival (the
+        // guards ARE the per-iteration re-check, the same value-guard
+        // convention that re-runs them per region load), so re-entry is
+        // sound; execution just re-pays the guard chain per iteration,
+        // which is exactly what the region is for. Soundness note: the
+        // pred==i edges considered here only ever depart from members
+        // (block ids are topologically lowered — the structured tree emits
+        // the back-edge from the body, which sits INSIDE this stretch by
+        // construction), so no outside path can reach a mid-region entry
+        // through this tolerance: any other external pred of an interior
+        // member still disqualifies exactly as before.
+        let back_edge_to_head = preds[i]
+            .iter()
+            .any(|&p| (p as usize) > i && (p as usize) <= j);
         let mut end = j;
         while end > i {
             let interior_ok = ((i + 1)..=end).all(|m| {
-                preds[m]
-                    .iter()
-                    .all(|p| (*p as usize) >= i && (*p as usize) <= end)
+                preds[m].iter().all(|&p| {
+                    let p = p as usize;
+                    (p >= i && p <= end) || (back_edge_to_head && p == i)
+                })
             });
             if interior_ok {
                 break;
@@ -260,9 +390,10 @@ fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static s
             Inst::LoadGlobal(..) => "global load",
             Inst::LoadAttr(..) => "attr load",
             Inst::StoreAttr(..) => "attr store",
-            Inst::Subscript(..) => "subscript",
-            Inst::StoreSubscript(..) => "subscript store",
+            Inst::Subscript(..) => "subscript (site feedback not Mono(Dict,Int))",
+            Inst::StoreSubscript(..) => "subscript store (site feedback not Mono(Dict,Int))",
             Inst::Print(..) => "print",
+            Inst::DictGet(..) => "fused dict.get",
             Inst::PushExcInfo(_) | Inst::PopExcInfo(_) | Inst::MatchExc(..) | Inst::Reraise => {
                 "exception machinery"
             }

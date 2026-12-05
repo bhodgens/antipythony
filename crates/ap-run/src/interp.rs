@@ -13983,6 +13983,14 @@ pub fn current_interp_for_bindings_pub() -> Arc<Interpreter> {
     current_interp_for_bindings()
 }
 
+/// P09 tier-1 Stage B: the JIT seam's public alias of the shared AugAssign
+/// VALUE body (jit_hook's augop closure routes through the SAME body the
+/// tree-walker arm uses — one body, no semantic duplication).
+pub fn aug_binop_value_pub(op: BinOp, cur: &Value, rhs: &Value) -> Result<Value, Flow> {
+    let interp = current_interp_for_bindings();
+    aug_binop_value(&interp, op, cur, rhs)
+}
+
 fn current_interp_for_bindings() -> Arc<Interpreter> {
     CURRENT_INTERP
         .with(|c| c.borrow().clone())

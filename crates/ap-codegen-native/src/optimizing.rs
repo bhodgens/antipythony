@@ -236,6 +236,8 @@ fn writes_of(inst: &crate::cfg::Inst) -> Option<TempId> {
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d)
         | Inst::BinOp(_, _, _, d)
+        | Inst::AugOp(_, _, _, d)
+        | Inst::DictGet(_, _, _, d)
         | Inst::Compare(_, _, _, d)
         | Inst::Call(_, _, d)
         | Inst::MatchExc(_, _, d)
@@ -255,7 +257,11 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
         | Inst::Truthy(_, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
-        Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
+            vec![*a, *b, *d]
+        }
+        // P09 Stage B: fused d.get.
+        Inst::DictGet(o, k, dv, d) => vec![*o, *k, *dv, *d],
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());
