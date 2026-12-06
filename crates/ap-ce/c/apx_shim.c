@@ -658,10 +658,22 @@ PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
         }
         case 's':
         case 'U': {
-            /* CPython's CallFunction "s" takes a UTF-8 char*. */
+            /* CPython's CallFunction "s" takes a UTF-8 char*. NULL maps to
+               None (the va 's' contract: a NULL C string converts to the
+               None singleton — numpy's dtypemeta_wrap passes alias=NULL for
+               every dtype without an alias and _add_dtype_helper(alias=None)
+               is a legal call; probed CPython 3.14.7 with a built extension:
+               CallFunction(fn, "Os", obj, NULL) hands None to the callee
+               and returns the fn's result). The pre-fix face returned NULL
+               SILENTLY here (no error state set) — the dtypemeta stop. */
             const char *s = va_arg(ap, const char *);
-            v = s ? PyUnicode_FromString(s) : NULL;
-            if (!v) { va_end(ap); return NULL; }
+            if (s) {
+                v = PyUnicode_FromString(s);
+                if (!v) { va_end(ap); return NULL; }
+            } else {
+                v = Py_None;
+                Py_INCREF(v);
+            }
             break;
         }
         case 'i':
