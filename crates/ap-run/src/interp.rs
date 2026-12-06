@@ -2465,228 +2465,32 @@ fn exec_try(
             // (tb_snapshot was taken BEFORE the body: it marks where this
             // exception's unwound frames begin.)
             let _body_tb_start = tb_snapshot;
-            let mut handled: Option<Result<(), Flow>> = None;
-            for h in &t.handlers {
-                let matches = match &h.ty {
-                    None => true, // bare except (S-02-31)
-                    Some(tyexpr) => {
-                        let tv = eval_expr(interp, frame, tyexpr, reg)?;
-                        exc_matches(&tv, &exc)?
-                    }
-                };
-                if matches {
-                    // T2 gate finding 2: CPython's traceback of a CAUGHT
-                    // exception includes the frame hosting the try
-                    // statement (the exception propagated INTO it). Our
-                    // frame-exit hooks never fire for a frame that
-                    // catches, so record the catching frame here —
-                    // outermost-first, ahead of the raise-path frames.
-                    let mut exc = exc.clone();
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
-                        eprintln!(
-                            "[APTB2] catch-exc class={} frame={}:{} name={:?}",
-                            exc.class,
-                            frame.qualname,
-                            frame.last_line.get(),
-                            h.name.as_deref().unwrap_or("-")
-                        );
-                    }
-                    {
-                        // W112: CPython's tb entry for the frame that
-                        // raised-and-caught in the same frame shows the
-                        // RAISE line, not the try-statement line. At catch
-                        // time frame.last_line points at the try stmt;
-                        // exc.raise_line holds the true raise line.
-                        let line = if exc.tb.is_empty() && exc.raise_line > 0 {
-                            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg)
-                            {
-                                eprintln!(
-                                    "[APTB3] use raise_line={} frame={}",
-                                    exc.raise_line, frame.qualname
-                                );
-                            }
-                            exc.raise_line.max(1)
-                        } else {
-                            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg)
-                            {
-                                eprintln!(
-                                    "[APTB3] use last_line={} tb_len={} raise_line={} frame={}",
-                                    frame.last_line.get(),
-                                    exc.tb.len(),
-                                    exc.raise_line,
-                                    frame.qualname
-                                );
-                            }
-                            frame.last_line.get().max(1)
-                        };
-                        let file = frame
-                            .globals
-                            .get(&Value::Str(PyString::new("__file__")))
-                            .and_then(|fv| match fv {
-                                Value::Str(s) => Some(s.as_str().to_string()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| interp.script_path.clone());
-                        let already = exc.tb.first().is_some_and(|(q, l, f)| {
-                            q == &frame.qualname && *l == line && f == &file
-                        });
-                        if !already {
-                            exc.tb
-                                .insert(0, (frame.qualname.clone(), line, file.clone()));
-                        }
-                        interp
-                            .tb_frames
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push_front((frame.qualname.clone(), line, file));
-                    }
-                    if let Some(name) = &h.name {
-                        let exc_obj = exception_instance(&exc);
-                        // CPython scope rule (aadc0ae3, restored): at MODULE
-                        // scope the except-as name is a GLOBAL binding; the
-                        // post-handler unbind must not leave a dead locals
-                        // slot that shadows later rebinding. Function scopes
-                        // keep the locals binding (co_varnames semantics).
-                        // gh #138 (RT-02): route every MODULE-scope frame —
-                        // including `exec(code, g, l)` frames whose distinct
-                        // locals ride class_ns (interp.rs exec_frame) —
-                        // through store_name, the SAME target a plain
-                        // assignment uses for this frame shape (globals for
-                        // a plain module frame, the exec LOCALS dict when
-                        // locals != globals). The old `class_ns.is_none()`
-                        // conjunct made exec frames bind into the frame's
-                        // private Loc::Slot map; the post-handler unbind
-                        // (delete_name -> frame.rs F9 empty-slot retention)
-                        // then left a dead slot that shadowed later
-                        // rebinding -> spurious UnboundLocalError. The
-                        // delete_name side needs NO change: Loc::Slot is
-                        // never created for these frames anymore, and the
-                        // class_ns/globals pop arms already remove the dict
-                        // entry.
-                        if frame.is_module {
-                            store_name(interp, frame, name, exc_obj, reg)?;
-                        } else {
-                            frame.store_local(name, exc_obj);
-                        }
-                    }
-                    let prev = interp
-                        .current_exception
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    *interp
-                        .current_exception
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
-                    // Frames pushed by the HANDLER BODY belong to any new
-                    // exception raised there; the ORIGINAL exception's frames
-                    // ([tb_snapshot..body_tb_start)) do not (CPython shows
-                    // them only in the chained "During handling" report).
-                    let _body_tb_start = interp
-                        .tb_frames
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .len();
-                    handled = Some(exec_block(interp, frame, &h.body, reg));
-                    *interp
-                        .current_exception
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = prev;
-                    if let Some(name) = &h.name {
-                        // except-as unbinds after the handler (S-02-30).
-                        frame.delete_name(name);
-                    }
-                    break;
-                }
-            }
-            match handled {
-                Some(Ok(())) => {
-                    // Handled: the raising frames die with this exception.
-                    {
-                        let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-                        let at = tb_snapshot.min(d.len());
-                        let _ = d.split_off(at);
-                    }
-                    // s042: `sys.exit(n)` latches interp.exit_code at the
-                    // builtin (`exit`) seam. CPython derives the process
-                    // exit code ONLY from an UNCAUGHT SystemExit reaching
-                    // top level — a caught SystemExit must NOT poison the
-                    // latch (argparse exit_on_error paths catch it and the
-                    // program must keep running / exit 0).
-                    if exc.class == "SystemExit" {
-                        *interp.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    }
-                    // fp-exceptions: the finally's own return/break wins
-                    // over the handled path's Next (same override pin).
-                    match exec_block(interp, frame, &t.finalbody, reg) {
-                        Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue)) => {
-                            Ok(StmtOut::Unwind(win))
-                        }
-                        r => r.map(|_| StmtOut::Next),
-                    }
-                }
-                Some(Err(f)) => {
-                    // Handler body raised: the NEW exception's traceback owns
-                    // only the handler-body frames; drop the original
-                    // exception's frames ([tb_snapshot..body_tb_start)).
-                    //
-                    // W110 FIX: a Flow::Return/Break/Continue out of the
-                    // handler lands here too. The catch-record insert (the
-                    // catching-frame entry) happened BEFORE body_tb_start,
-                    // but body_tb_start was captured after it — the drain
-                    // covers it. HOWEVER the RETURN path left the caught
-                    // exception's instance bound as current_exception's
-                    // context and, critically, the handler-body's own
-                    // frame-exit records were truncated only on the
-                    // Some(Ok) path. For a non-Raise `f` the insert we must
-                    // undo is exactly [tb_snapshot..len]: drain everything
-                    // this try pushed.
-                    {
-                        let end = interp
-                            .tb_frames
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .len();
-                        if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDebug)
-                            && tb_snapshot > end
-                        {
-                            eprintln!(
-                                "APX-TB-DEBUG: drain INVERTED snapshot={} end={} (frame {})",
-                                tb_snapshot, end, frame.qualname
-                            );
-                        }
-                        let mut tb = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
-                        tb.drain(tb_snapshot..end);
-                    }
-                    // gh #139 (RT-03): a finally-produced Flow must win over
-                    // the pending unwind on the handler-raised arm (CPython:
-                    // `finally: return 42` swallows the handler's exception;
-                    // break/continue inside finally override it too; a raise
-                    // inside finally REPLACES it). The old `let _ =` dropped
-                    // the flow and always re-raised `f` — the asymmetry with
-                    // the correct sibling arms (Some(Ok) above, Err(other)
-                    // below) left return-in-finally on this arm broken.
-                    match exec_block(interp, frame, &t.finalbody, reg) {
-                        Err(
-                            win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
-                        ) => Ok(StmtOut::Unwind(win)),
-                        _ => Ok(StmtOut::Unwind(f)),
-                    }
-                }
-                None => {
-                    // No handler matched: finally runs, exception re-raised.
-                    // gh #139 (RT-03): same override rule as the arm above —
-                    // `def f(): try: raise ValueError\n finally: return 42`
-                    // RETURNS 42 in CPython; the old `let _ =` always
-                    // propagated the ValueError.
-                    match exec_block(interp, frame, &t.finalbody, reg) {
-                        Err(
-                            win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
-                        ) => Ok(StmtOut::Unwind(win)),
-                        _ => Ok(StmtOut::Unwind(Flow::Raise(exc))),
-                    }
-                }
-            }
+            // gh #99: CPython holds the in-flight exception as the thread's
+            // current exception while the handlers/finalbody run — a raise
+            // inside the finally chains it as the implicit __context__
+            // ("During handling of the above exception") and
+            // sys.exc_info() inside the finally sees it. The tree walker
+            // only latched current_exception on the HANDLER-body path, so a
+            // finally-raise over an unhandled in-flight exception carried
+            // NO context (bytecode tier chained; the tiers diverged on the
+            // traceback). Latch prev / install exc / restore around the
+            // whole unwind. The handler-body's own set/restore (below)
+            // nests cleanly inside this outer latch.
+            let prev_exc = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            *interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
+            let out = exec_try_unwind(interp, frame, t, exc, reg, tb_snapshot);
+            *interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = prev_exc;
+            return out;
         }
         Err(other) => {
             // return/break/continue through try: finally runs (S-02-33).
@@ -2714,108 +2518,6 @@ fn exec_try(
                 _ => Ok(StmtOut::Unwind(other)),
             }
         }
-    }
-}
-
-fn exc_matches(tv: &Value, exc: &ExceptionValue) -> Result<bool, Flow> {
-    let interp = current_interp_for_bindings();
-    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
-        eprintln!(
-            "[02.03] exc_matches tv_kind={:?} tv_name={:?} exc={}",
-            match tv {
-                Value::Obj(o) => format!("{:?}", o.kind),
-                _ => "other".into(),
-            },
-            match tv {
-                Value::Obj(o) => o.name.clone(),
-                _ => "?".into(),
-            },
-            exc.class
-        );
-    }
-    match tv {
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
-            // Real class target (builtin tree or user exception class):
-            // MRO membership (S-03-31/32). A non-exception class target is
-            // the catch-time TypeError (S-03-34) — never a silent skip.
-            let t = crate::classes::type_of(&interp, tv)
-                .ok_or_else(|| raise("SystemError", "class without payload"))?;
-            if !t.flags.is_exception {
-                return Err(raise(
-                    "TypeError",
-                    "catching classes that do not inherit from BaseException is not allowed",
-                ));
-            }
-            let via_instance = exc
-                .instance
-                .as_ref()
-                .and_then(|iv| crate::classes::class_of_value(&interp, iv))
-                .is_some_and(|ec| ec.is_subclass(&t));
-            Ok(exc.class == t.name
-                || via_instance
-                || crate::classes::exc_class(&interp, &exc.class)
-                    .is_some_and(|ec| ec.is_subclass(&t))
-                || legacy_exc_is_subclass(&exc.class, &t))
-        }
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
-            // s005: native surface exception types (io.UnsupportedOperation —
-            // raised as class "io.UnsupportedOperation", caught via the
-            // interned "UnsupportedOperation" name-Type) are catchable.
-            // A-1: generalize the io-specific tail equality to ANY native
-            // module exception ("binascii.Error", "zlib.error" style): raised
-            // as class "mod.Name", caught via the module attr whose marker
-            // Type name is the bare "Name".
-            let dotted_match = exc.class.ends_with(&o.name) && exc.class.contains('.');
-            if !is_builtin_exc_name(&o.name) && !dotted_match {
-                return Err(raise(
-                    "TypeError",
-                    "catching classes that do not inherit from BaseException is not allowed",
-                ));
-            }
-            // A-3 item 2: native module exceptions (zlib.Error, binascii.Error)
-            // are raised as legacy names ("error"/"Error") but registered as
-            // real exception TypeObjects with proper MROs — walk the raised
-            // name's class payload so bare `except Exception` catches them.
-            // T2-fix: a Type-kind target without a UserClass payload
-            // (native module exception classes like json.JSONDecodeError) has
-            // no class payload to walk — fall back to the name-based check
-            // instead of SystemError-ing the catch site.
-            match crate::classes::type_of(&interp, tv) {
-                Some(target_t) => {
-                    let mro_walk = crate::classes::exc_class(&interp, &exc.class)
-                        .is_some_and(|ec| ec.is_subclass(&target_t));
-                    Ok(is_subclass(&exc.class, &target_t.name)
-                        || mro_walk
-                        || (dotted_match && exc.class.ends_with(&format!(".{}", target_t.name))))
-                }
-                None => Ok(is_subclass(&exc.class, &o.name)
-                    || (dotted_match && exc.class.ends_with(&format!(".{}", o.name)))),
-            }
-        }
-        Value::Tuple(parts) => {
-            // FLAT tuples only (A-4: nesting raises the same TypeError).
-            for p in &parts.0 {
-                match p {
-                    Value::Obj(po)
-                        if po.kind == ap_obj::ObjKind::UserClass
-                            || po.kind == ap_obj::ObjKind::Type => {}
-                    _ => {
-                        return Err(raise(
-                            "TypeError",
-                            "catching classes that do not inherit from BaseException is not allowed",
-                        ));
-                    }
-                }
-                if exc_matches(p, exc)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        _ => Err(raise(
-            "TypeError",
-            "catching classes that do not inherit from BaseException is not allowed",
-        )),
     }
 }
 
@@ -20521,6 +20223,351 @@ pub fn raise_class_pub(
 
 pub fn is_builtin_exc_name_pub(n: &str) -> bool {
     is_builtin_exc_name(n)
+}
+
+/// The exception-unwind half of exec_try, split out so the caller can latch the
+/// in-flight exception (gh #99) around it: CPython holds the raising exception as
+/// the current exception while handlers AND the finally run, so a raise inside
+/// the finally chains it as implicit __context__ ("During handling of the above
+/// exception") and sys.exc_info() inside the finally sees it. The old code
+/// latched current_exception only on the handler-body path, so a finally-raise
+/// over an unhandled in-flight exception carried NO context on the tree tier
+/// (the bytecode tier chained; the tiers diverged on the traceback).
+fn exec_try_unwind(
+    interp: &Arc<Interpreter>,
+    frame: &Arc<Frame>,
+    t: &ap_ir::item::TryStmt,
+    mut exc: ExceptionValue,
+    reg: &Arc<FnRegistry>,
+    tb_snapshot: usize,
+) -> Result<StmtOut, Flow> {
+    let _body_tb_start = tb_snapshot;
+    // (tb_snapshot was taken BEFORE the body: it marks where this
+    // exception's unwound frames begin.)
+    let _body_tb_start = tb_snapshot;
+    let mut handled: Option<Result<(), Flow>> = None;
+    for h in &t.handlers {
+        let matches = match &h.ty {
+            None => true, // bare except (S-02-31)
+            Some(tyexpr) => {
+                let tv = eval_expr(interp, frame, tyexpr, reg)?;
+                exc_matches(&tv, &exc)?
+            }
+        };
+        if matches {
+            // T2 gate finding 2: CPython's traceback of a CAUGHT
+            // exception includes the frame hosting the try
+            // statement (the exception propagated INTO it). Our
+            // frame-exit hooks never fire for a frame that
+            // catches, so record the catching frame here —
+            // outermost-first, ahead of the raise-path frames.
+            let mut exc = exc.clone();
+            if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                eprintln!(
+                    "[APTB2] catch-exc class={} frame={}:{} name={:?}",
+                    exc.class,
+                    frame.qualname,
+                    frame.last_line.get(),
+                    h.name.as_deref().unwrap_or("-")
+                );
+            }
+            {
+                // W112: CPython's tb entry for the frame that
+                // raised-and-caught in the same frame shows the
+                // RAISE line, not the try-statement line. At catch
+                // time frame.last_line points at the try stmt;
+                // exc.raise_line holds the true raise line.
+                let line = if exc.tb.is_empty() && exc.raise_line > 0 {
+                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                        eprintln!(
+                            "[APTB3] use raise_line={} frame={}",
+                            exc.raise_line, frame.qualname
+                        );
+                    }
+                    exc.raise_line.max(1)
+                } else {
+                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDbg) {
+                        eprintln!(
+                            "[APTB3] use last_line={} tb_len={} raise_line={} frame={}",
+                            frame.last_line.get(),
+                            exc.tb.len(),
+                            exc.raise_line,
+                            frame.qualname
+                        );
+                    }
+                    frame.last_line.get().max(1)
+                };
+                let file = frame
+                    .globals
+                    .get(&Value::Str(PyString::new("__file__")))
+                    .and_then(|fv| match fv {
+                        Value::Str(s) => Some(s.as_str().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| interp.script_path.clone());
+                let already = exc
+                    .tb
+                    .first()
+                    .is_some_and(|(q, l, f)| q == &frame.qualname && *l == line && f == &file);
+                if !already {
+                    exc.tb
+                        .insert(0, (frame.qualname.clone(), line, file.clone()));
+                }
+                interp
+                    .tb_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_front((frame.qualname.clone(), line, file));
+            }
+            if let Some(name) = &h.name {
+                let exc_obj = exception_instance(&exc);
+                // CPython scope rule (aadc0ae3, restored): at MODULE
+                // scope the except-as name is a GLOBAL binding; the
+                // post-handler unbind must not leave a dead locals
+                // slot that shadows later rebinding. Function scopes
+                // keep the locals binding (co_varnames semantics).
+                // gh #138 (RT-02): route every MODULE-scope frame —
+                // including `exec(code, g, l)` frames whose distinct
+                // locals ride class_ns (interp.rs exec_frame) —
+                // through store_name, the SAME target a plain
+                // assignment uses for this frame shape (globals for
+                // a plain module frame, the exec LOCALS dict when
+                // locals != globals). The old `class_ns.is_none()`
+                // conjunct made exec frames bind into the frame's
+                // private Loc::Slot map; the post-handler unbind
+                // (delete_name -> frame.rs F9 empty-slot retention)
+                // then left a dead slot that shadowed later
+                // rebinding -> spurious UnboundLocalError. The
+                // delete_name side needs NO change: Loc::Slot is
+                // never created for these frames anymore, and the
+                // class_ns/globals pop arms already remove the dict
+                // entry.
+                if frame.is_module {
+                    store_name(interp, frame, name, exc_obj, reg)?;
+                } else {
+                    frame.store_local(name, exc_obj);
+                }
+            }
+            let prev = interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            *interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(exc.clone()));
+            // Frames pushed by the HANDLER BODY belong to any new
+            // exception raised there; the ORIGINAL exception's frames
+            // ([tb_snapshot..body_tb_start)) do not (CPython shows
+            // them only in the chained "During handling" report).
+            let _body_tb_start = interp
+                .tb_frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            handled = Some(exec_block(interp, frame, &h.body, reg));
+            *interp
+                .current_exception
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = prev;
+            if let Some(name) = &h.name {
+                // except-as unbinds after the handler (S-02-30).
+                frame.delete_name(name);
+            }
+            break;
+        }
+    }
+    match handled {
+        Some(Ok(())) => {
+            // Handled: the raising frames die with this exception.
+            {
+                let mut d = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+                let at = tb_snapshot.min(d.len());
+                let _ = d.split_off(at);
+            }
+            // s042: `sys.exit(n)` latches interp.exit_code at the
+            // builtin (`exit`) seam. CPython derives the process
+            // exit code ONLY from an UNCAUGHT SystemExit reaching
+            // top level — a caught SystemExit must NOT poison the
+            // latch (argparse exit_on_error paths catch it and the
+            // program must keep running / exit 0).
+            if exc.class == "SystemExit" {
+                *interp.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            // fp-exceptions: the finally's own return/break wins
+            // over the handled path's Next (same override pin).
+            match exec_block(interp, frame, &t.finalbody, reg) {
+                Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue)) => {
+                    Ok(StmtOut::Unwind(win))
+                }
+                r => r.map(|_| StmtOut::Next),
+            }
+        }
+        Some(Err(f)) => {
+            // Handler body raised: the NEW exception's traceback owns
+            // only the handler-body frames; drop the original
+            // exception's frames ([tb_snapshot..body_tb_start)).
+            //
+            // W110 FIX: a Flow::Return/Break/Continue out of the
+            // handler lands here too. The catch-record insert (the
+            // catching-frame entry) happened BEFORE body_tb_start,
+            // but body_tb_start was captured after it — the drain
+            // covers it. HOWEVER the RETURN path left the caught
+            // exception's instance bound as current_exception's
+            // context and, critically, the handler-body's own
+            // frame-exit records were truncated only on the
+            // Some(Ok) path. For a non-Raise `f` the insert we must
+            // undo is exactly [tb_snapshot..len]: drain everything
+            // this try pushed.
+            {
+                let end = interp
+                    .tb_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len();
+                if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TbDebug)
+                    && tb_snapshot > end
+                {
+                    eprintln!(
+                        "APX-TB-DEBUG: drain INVERTED snapshot={} end={} (frame {})",
+                        tb_snapshot, end, frame.qualname
+                    );
+                }
+                let mut tb = interp.tb_frames.lock().unwrap_or_else(|p| p.into_inner());
+                tb.drain(tb_snapshot..end);
+            }
+            // gh #139 (RT-03): a finally-produced Flow must win over
+            // the pending unwind on the handler-raised arm (CPython:
+            // `finally: return 42` swallows the handler's exception;
+            // break/continue inside finally override it too; a raise
+            // inside finally REPLACES it). The old `let _ =` dropped
+            // the flow and always re-raised `f` — the asymmetry with
+            // the correct sibling arms (Some(Ok) above, Err(other)
+            // below) left return-in-finally on this arm broken.
+            match exec_block(interp, frame, &t.finalbody, reg) {
+                Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_))) => {
+                    Ok(StmtOut::Unwind(win))
+                }
+                _ => Ok(StmtOut::Unwind(f)),
+            }
+        }
+        None => {
+            // No handler matched: finally runs, exception re-raised.
+            // gh #139 (RT-03): same override rule as the arm above —
+            // `def f(): try: raise ValueError\n finally: return 42`
+            // RETURNS 42 in CPython; the old `let _ =` always
+            // propagated the ValueError.
+            match exec_block(interp, frame, &t.finalbody, reg) {
+                Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_))) => {
+                    Ok(StmtOut::Unwind(win))
+                }
+                _ => Ok(StmtOut::Unwind(Flow::Raise(exc))),
+            }
+        }
+    }
+}
+
+fn exc_matches(tv: &Value, exc: &ExceptionValue) -> Result<bool, Flow> {
+    let interp = current_interp_for_bindings();
+    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::Debug) {
+        eprintln!(
+            "[02.03] exc_matches tv_kind={:?} tv_name={:?} exc={}",
+            match tv {
+                Value::Obj(o) => format!("{:?}", o.kind),
+                _ => "other".into(),
+            },
+            match tv {
+                Value::Obj(o) => o.name.clone(),
+                _ => "?".into(),
+            },
+            exc.class
+        );
+    }
+    match tv {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // Real class target (builtin tree or user exception class):
+            // MRO membership (S-03-31/32). A non-exception class target is
+            // the catch-time TypeError (S-03-34) — never a silent skip.
+            let t = crate::classes::type_of(&interp, tv)
+                .ok_or_else(|| raise("SystemError", "class without payload"))?;
+            if !t.flags.is_exception {
+                return Err(raise(
+                    "TypeError",
+                    "catching classes that do not inherit from BaseException is not allowed",
+                ));
+            }
+            let via_instance = exc
+                .instance
+                .as_ref()
+                .and_then(|iv| crate::classes::class_of_value(&interp, iv))
+                .is_some_and(|ec| ec.is_subclass(&t));
+            Ok(exc.class == t.name
+                || via_instance
+                || crate::classes::exc_class(&interp, &exc.class)
+                    .is_some_and(|ec| ec.is_subclass(&t))
+                || legacy_exc_is_subclass(&exc.class, &t))
+        }
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            // s005: native surface exception types (io.UnsupportedOperation —
+            // raised as class "io.UnsupportedOperation", caught via the
+            // interned "UnsupportedOperation" name-Type) are catchable.
+            // A-1: generalize the io-specific tail equality to ANY native
+            // module exception ("binascii.Error", "zlib.error" style): raised
+            // as class "mod.Name", caught via the module attr whose marker
+            // Type name is the bare "Name".
+            let dotted_match = exc.class.ends_with(&o.name) && exc.class.contains('.');
+            if !is_builtin_exc_name(&o.name) && !dotted_match {
+                return Err(raise(
+                    "TypeError",
+                    "catching classes that do not inherit from BaseException is not allowed",
+                ));
+            }
+            // A-3 item 2: native module exceptions (zlib.Error, binascii.Error)
+            // are raised as legacy names ("error"/"Error") but registered as
+            // real exception TypeObjects with proper MROs — walk the raised
+            // name's class payload so bare `except Exception` catches them.
+            // T2-fix: a Type-kind target without a UserClass payload
+            // (native module exception classes like json.JSONDecodeError) has
+            // no class payload to walk — fall back to the name-based check
+            // instead of SystemError-ing the catch site.
+            match crate::classes::type_of(&interp, tv) {
+                Some(target_t) => {
+                    let mro_walk = crate::classes::exc_class(&interp, &exc.class)
+                        .is_some_and(|ec| ec.is_subclass(&target_t));
+                    Ok(is_subclass(&exc.class, &target_t.name)
+                        || mro_walk
+                        || (dotted_match && exc.class.ends_with(&format!(".{}", target_t.name))))
+                }
+                None => Ok(is_subclass(&exc.class, &o.name)
+                    || (dotted_match && exc.class.ends_with(&format!(".{}", o.name)))),
+            }
+        }
+        Value::Tuple(parts) => {
+            // FLAT tuples only (A-4: nesting raises the same TypeError).
+            for p in &parts.0 {
+                match p {
+                    Value::Obj(po)
+                        if po.kind == ap_obj::ObjKind::UserClass
+                            || po.kind == ap_obj::ObjKind::Type => {}
+                    _ => {
+                        return Err(raise(
+                            "TypeError",
+                            "catching classes that do not inherit from BaseException is not allowed",
+                        ));
+                    }
+                }
+                if exc_matches(p, exc)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Err(raise(
+            "TypeError",
+            "catching classes that do not inherit from BaseException is not allowed",
+        )),
+    }
 }
 
 // --- fp-exceptions public wrappers (bytecode_interp's exception ops route

@@ -223,6 +223,57 @@ def g():
 print(g())
 "#;
 
+// ---- gh #99 pins (the issue's own repro shapes) ----------------------------
+
+/// gh #99 shape 1: a raise inside a finally on the BREAK path replaces the
+/// pending exit (the old tier-0 printed `4`, rc=0 — the ValueError vanished).
+const P99_BREAK_LOOP: &str = r#"
+def f():
+    while True:
+        try:
+            break
+        finally:
+            raise ValueError("boom")
+    return 4
+print(f())
+"#;
+
+/// gh #99 shape 1 variant: same over a `for` loop.
+const P99_FOR_BREAK: &str = r#"
+def f():
+    for i in [1]:
+        try:
+            break
+        finally:
+            raise ValueError("boom")
+    return 41
+print(f())
+"#;
+
+/// gh #99 shape 2: finally-raise over an in-flight raise REPLACES it
+/// (semantics pin; the full-traceback chain-frame attribution has a known
+/// Class-X residual shared with the bytecode tier — see the commit message).
+const P99_RAISE_OVER_RAISE: &str = r#"
+def f():
+    try:
+        raise ValueError('inner')
+    finally:
+        raise KeyError('from finally')
+f()
+"#;
+
+/// CPython holds the in-flight exception as current while the finally runs:
+/// sys.exc_info() inside the finally sees it (both tiers).
+const P99_EXCINFO_IN_FINALLY: &str = r#"
+import sys
+def g():
+    try:
+        raise KeyError('k')
+    finally:
+        print('exc_info:', sys.exc_info()[0].__name__)
+g()
+"#;
+
 // ---- #180 surrogate-iteration triple-tier pins ----------------------------
 
 const SUR_LONE: &str = r#"
@@ -292,6 +343,26 @@ fn issue187_ov4_finally_raise_replaces_handler_raise() {
 #[test]
 fn issue187_ov6_plain_finally_keeps_return() {
     check_both_tiers("ov6", OV6_PLAIN_FINALLY_KEEPS_PENDING_RETURN);
+}
+
+#[test]
+fn issue99_break_finally_raise_replaces_exit() {
+    check_both_tiers("p99_break_loop", P99_BREAK_LOOP);
+}
+
+#[test]
+fn issue99_for_break_finally_raise_replaces_exit() {
+    check_both_tiers("p99_for_break", P99_FOR_BREAK);
+}
+
+#[test]
+fn issue99_finally_raise_replaces_inflight() {
+    check_both_tiers("p99_raise_over_raise", P99_RAISE_OVER_RAISE);
+}
+
+#[test]
+fn issue99_exc_info_visible_in_finally() {
+    check_both_tiers("p99_excinfo", P99_EXCINFO_IN_FINALLY);
 }
 
 #[test]
