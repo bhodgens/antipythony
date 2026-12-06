@@ -737,7 +737,12 @@ pub fn init_tier(explicit: Option<&str>) {
     // bookkeeping per element. Any deviation (odd id = generator,
     // non-cursor state, non-smi key) answers RawSmiStep::Boxed and the
     // unchanged boxed body below keeps every protocol behavior.
-    ap_codegen_native::runtime::set_iter_next_smi_fn(Some(iter_next_smi_pull));
+    // APX_NO_RAW_ITER=1 skips the install (A/B bench lever + a
+    // guaranteed-boxed differential mode; the boxed path alone is the
+    // pre-D7 binary).
+    if std::env::var("APX_NO_RAW_ITER").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_iter_next_smi_fn(Some(iter_next_smi_pull));
+    }
 }
 
 /// D7: per-iterator cache entry for the raw dict-cursor pull. Holds the
@@ -1252,6 +1257,13 @@ pub fn report_line() {
     let elem_steps = ap_codegen_native::runtime::tier1_elem_steps();
     if elem_steps > 0 {
         eprintln!("[TIER1-ELEM-STEPS] steps={elem_steps}");
+    }
+    // P09 D7 (raw-smi dict-cursor pull): the raw-path selection counter
+    // (advances once per element the raw seam CLAIMED). Flat under
+    // APX_NO_RAW_ITER=1 while ELEM-STEPS advances — the A/B proof.
+    let raw_steps = ap_codegen_native::runtime::tier1_raw_steps();
+    if raw_steps > 0 {
+        eprintln!("[TIER1-RAW-STEPS] steps={raw_steps}");
     }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
     // lock-free-serve share of eligible dict reads).

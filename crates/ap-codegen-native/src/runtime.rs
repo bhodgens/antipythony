@@ -2013,6 +2013,20 @@ pub const ITER_EXH_BIT: i64 = 1 << 62;
 /// helper-call count drops (see the D5 report).
 pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// D7: the RAW-path selection counter — advances once per element the
+/// raw seam CLAIMED (RawSmiStep::Smi returned to h_iter_next_t). The
+/// A/B proof pin: with the raw seam wired, TIER1_RAW_STEPS advances
+/// by exactly nkeys per dict.iter loop (the elements went through
+/// next_key_raw, zero boxed Values); with APX_NO_RAW_ITER=1 it stays
+/// flat while TIER1_ELEM_STEPS still advances (the boxed fast path
+/// served them). Read by the [TIER1-RAW-STEPS] stats line.
+pub static TIER1_RAW_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// D7: `(raw_steps,)` — read by the stats line + the bench pins.
+pub fn tier1_raw_steps() -> u64 {
+    TIER1_RAW_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[export_name = "apjit_h_iter_next_t"]
 pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
     // D5: the cached pointer read (one atomic load) — no RwLock guard
@@ -2036,6 +2050,7 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
                 // the st slot write stays dropped on the produced path
                 // (the same D5 contract the boxed fast arm keeps).
                 TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return k;
             }
             RawSmiStep::Exhausted => {
