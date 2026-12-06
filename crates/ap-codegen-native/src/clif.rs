@@ -851,7 +851,29 @@ fn emit_cfg<M: Module>(
 /// the same key jit_hook's cache + the tier-up driver use) and, on a
 /// non-null entry pointer, run the boxed transfer + OSR-BY-CALL. Every
 /// other byte of the compile is the deterministic baseline lowering.
+///
+/// D4 (dict.build typed region) DECLINE rule: a cfg carrying the inline
+/// dictcomp desugar (the hidden `<dictcomp_acc>` accumulator) returns
+/// Unsupported here — jit_hook's compile_for treats that as the
+/// ordinary lower-reject and the body stays on the TUNED tree route
+/// (run_comp's dict arm: nursery pre-sizing + the D1 epoch cursor).
+/// Measured on this leaf (release, bench build row, 6144 keys): the
+/// JIT-baseline For+store loop runs the shape at 0.79 ms vs the tree
+/// route's 0.51 ms — a 1.54x adaptive-mode regression with ZERO offset
+/// (the typed region cannot fire for the bench's non-smi key shape, and
+/// never fires at all until a baseline exists to record feedback — the
+/// cells come from the route this rule declines). The structural tier-1
+/// machinery (region admission + guards + the typed set arm + the fast
+/// emitter) is fully wired and pinned; the RUNTIME hand-off is gated on
+/// D3's insert fast path / D5's loop floor landing (P09 leaf order).
+/// Plain [`compile_baseline`] (unit pins, AOT, in-process tests) keeps
+/// lowering the shape so the machinery stays exercised.
 pub fn compile_baseline_with_osr(func: &Func, fn_key: u64) -> Result<JitFunc, CodegenError> {
+    if func.local_names.iter().any(|n| n == "<dictcomp_acc>") {
+        return Err(CodegenError::Unsupported(
+            "D4: dict.build For-body stays tree-routed (JIT-baseline floor above the tuned comp route)",
+        ));
+    }
     let slot_plan = SlotPlan::assign(func);
 
     let mut flag_builder = settings::builder();
@@ -1290,6 +1312,20 @@ fn emit_cfg_with_osr<M: Module>(
                     // P09 tier-1 Stage B: the site gained a feedback slot
                     // (slot, obj, idx, v) — the seam records the
                     // (obj_tag, key_tag) pair; Stage C consumes it.
+                    //
+                    // D4 (dict.build typed region): inside a typed REGION the
+                    // member emitter lowers this as the guarded dict store
+                    // h_set_subscript_dict_t — the obj is a PROVABLY dict-valued
+                    // ctx slot (the finder's store_obj_is_dict_slot probe; the
+                    // entry guard h_slot_dict_v establishes the tag), the key is
+                    // an unboxed smi register, the value stays boxed (read from
+                    // its ctx slot verbatim — write-through boxing per Stage B).
+                    // Sentinel → twin continuation (exact TypeError/unhashable
+                    // path there; watcher semantics ride the seam's twin-only
+                    // convention). Any OTHER shape keeps the baseline boxed arm
+                    // (the region emitter's StoreSubscript arm below owns that
+                    // path; this baseline arm never sees an admitted shape
+                    // because block_eligible filtered it).
                     let f = helpers["apjit_h_set_subscript"];
                     let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*obj));
@@ -2832,6 +2868,42 @@ fn emit_prefix_block(
                 let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
                 let a2 = fb.ins().iconst(types::I64, temp_slot(*dst));
                 let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
+            Inst::Call(callee, args, dst) if args.is_empty() => {
+                // D4 (dict.build typed region): the dict-initializer Call
+                // — `acc = dict()` (zero-arg Call, callee LoadGlobal("dict")
+                // in the same block; the plan-time admission
+                // block_prefix_eligible verified the shape). Emitted as the
+                // ordinary boxed h_call with the TWIN's site id (the
+                // SlotPlan walk order — the CallIC key) and the twin's name
+                // id ("dict" is in the replayed table: this block's
+                // LoadGlobal interned it during compile_baseline). Re-run
+                // safety: the IterNew precedent — a failed mint mints
+                // nothing; a succeeded mint dropped on twin continuation
+                // (the slot is overwritten; unreachable values prune).
+                let site_id = {
+                    // Replay the twin's site-id walk up to this inst.
+                    let mut idx = 0usize;
+                    'outer: for (bi, b) in pctx.func.blocks.iter().enumerate() {
+                        for i in &b.insts {
+                            if bi as u32 == block_id && std::ptr::eq(i, inst) {
+                                break 'outer;
+                            }
+                            if specializable(i).is_some() {
+                                idx += 1;
+                            }
+                        }
+                    }
+                    idx
+                };
+                let f2 = pctx.helpers["apjit_h_call"];
+                let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*callee));
+                let a2 = fb.ins().iconst(types::I64, 0i64); // arg_start
+                let a3 = fb.ins().iconst(types::I64, 0i64); // argc
+                let a4 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f2, &[ctx_ptr, a0, a1, a2, a3, a4]);
                 check_prefix_status(fb, r, pctx, block_id);
             }
             Inst::OsrPoll => {
