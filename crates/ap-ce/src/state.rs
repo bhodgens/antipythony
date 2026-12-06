@@ -517,6 +517,22 @@ pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
         .map(|(_, b)| *b)
 }
 
+/// t5-scalar round 4 (live-lldb grounded 2026-12-06): the SINGLETON DESCR
+/// registered for a numpy DType class name (the block's PyArray_DTypeMeta
+/// tail @0x3A8 — the real, fully-wired descr numpy's own
+/// legacy_dtype_default_new would return). None when the name is not a
+/// registered DType class or its singleton is unwired (< 0x1000). The
+/// from_value UserClass face consumes this: answering the singleton keeps
+/// numpy's descriptor caches clean (a token stored as descriptors[0]
+/// crashed PyArray_Pack+100 — `ldr x8,[x23+0x3C8]` read 0 on the token).
+pub fn dtypemeta_singleton_for_class(name: &str) -> Option<usize> {
+    let block = dtypemeta_class_block(name)?;
+    // SAFETY: block is a live dtypemeta static recorded at classify time;
+    // the singleton offset is the probed PyArray_DTypeMeta tail.
+    let s = unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
+    (s > 0x1000).then_some(s)
+}
+
 /// t5-scalar: the most recently classified numpy DTypeMeta block (the
 /// metaclass-route alloc face has no name to resolve — the descr instance
 /// it mints belongs to whichever DType class the runtime touched last).
@@ -799,6 +815,20 @@ pub fn from_value(v: &Value) -> CeHandle {
             // block_class_values cache (the to_value heaptype arm's cache).
             if let Some(block) = heaptype_block_for_class_value(o) {
                 return block;
+            }
+            // t5-scalar round 4 (live-lldb grounded 2026-12-06): a REGISTERED
+            // numpy DType class answers ITS SINGLETON DESCR, never a token.
+            // The token mint below served every other chain byte-exactly,
+            // but numpy's default_descr path stores the round-tripped class
+            // as the ufunc's descriptors[0] and later walks it AS A DESCR
+            // (PyArray_Pack+100: `ldr x8,[x23+0x3C8]` — dt_slots — then blr
+            // through it; a token's zeroed tail = the rc=139 SIGSEGV,
+            // 5/5-stable). On CPython the class call returns the singleton;
+            // from_value answering the same object keeps numpy's caches
+            // clean. The token mint stays for every NON-DType class.
+            if let Some(singleton) = crate::state::dtypemeta_singleton_for_class(&o.name.clone())
+            {
+                return singleton as CeHandle;
             }
             // Class Values round-trip as Type handles (spec reverse lookup
             // by class name; single-spec-per-name is the S0 contract).

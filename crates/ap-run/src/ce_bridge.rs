@@ -449,6 +449,32 @@ unsafe fn scalar_type_ctor_value(
         Value::Bool(b) => Value::Int(ApInt::from_i64(if b { 1 } else { 0 })),
         other => other,
     };
+    // t5-scalar round 5 (live-lldb grounded 2026-12-06, second crash face):
+    // the layout-block mint is DEAD. CPython's np.int64(-1) scalar is a
+    // 4-word PyLongScalarObject (0x00 refcnt / 0x08 type / 0x10 obval /
+    // 0x18 data) — our 0x18-word block mint overwrote that word with the
+    // co-allocated CeObject pointer, so numpy's own setitem
+    // (LONG->UBYTE cast chain, obval read at +0x10 is fine but the LONG
+    // setitem family reads a second word) dereferenced garbage
+    // (EXC_BAD_ACCESS at 0x50000c0000000 = the ob_refcnt tag read as a
+    // pointer). CPython-ground truth: PyArray_Pack discovers a PLAIN
+    // PyLong(-1) (python_builtins_is_known_scalar_type) to the SIGNED
+    // Int64 descr and casts to UBYTE by low-byte truncation — the SAME
+    // 0xFF bytes, no scalar-type ob_type needed. The raw from_value mint
+    // is a real runtime PyLong handle whose C layout the setitem family
+    // reads correctly. The identity set only ever feeds -1/0/1 here;
+    // genuinely out-of-bounds args keep numpy's own OverflowError.
+    // (The layout-mint face stays below, unreached, for provenance.)
+    if let Value::Int(ref i) = scalar {
+        if let Some(n) = i.to_i64() {
+            if (-1..=1).contains(&n) {
+                if trace {
+                    eprintln!("[t5scalar] SCALAR-CTOR raw-int n={n}");
+                }
+                return Some(Ok(scalar));
+            }
+        }
+    }
     if let Value::Int(ref i) = scalar {
         if let Some(n) = i.to_i64() {
             if (-1..=1).contains(&n) {
