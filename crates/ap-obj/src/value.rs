@@ -29,6 +29,15 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
 }
 
+/// Issue #174 (OOM-campaign G-series fence): cap for `INTERNED_NAMES`,
+/// mirrored from the sibling `STR_HASH_MEMO_CAP` fence in dict.rs. The
+/// interner is keyed by *runtime-derived* names at 23+ ap-run call sites
+/// (getattr name args, w112_attr_fallback, ...), so without a fence
+/// `for i in range(N): getattr(obj, gen(i))` pins one `Gc<PyString>` per
+/// distinct name in the worker thread's map forever — unbounded static
+/// growth per thread, exactly the class fenced after OOM campaign #2.
+const INTERNED_NAMES_CAP: usize = 65_536;
+
 /// The interned `Gc<PyString>` handle for a process-static name. Same
 /// content as `PyString::new(name)`, cached hash included (PyString caches
 /// its hash lazily on first use, so a shared handle amortizes the siphash
@@ -40,16 +49,42 @@ pub fn interned_str(name: &'static str) -> Gc<PyString> {
 /// A4: interned handle for a BORROWED name — hot-path attr/dict probes
 /// (MRO lookups take `&str` of runtime lifetime) get one Arc bump + the
 /// handle's CACHED hash, replacing the per-probe `PyString::new` alloc and
-/// full siphash. A miss allocates once per distinct name per thread.
+/// full siphash. A miss allocates once per distinct name per thread, up to
+/// `INTERNED_NAMES_CAP` (issue #174; see the cap docs).
 pub fn interned_str_ref(name: &str) -> Gc<PyString> {
+    interned_str_ref_capped(name, INTERNED_NAMES_CAP)
+}
+
+/// `interned_str_ref` with the cap as a parameter, so unit tests can
+/// exercise the above-cap path relative to the thread's current map size
+/// without 65k+ allocations. Return type is a `Gc<PyString>` clone (not a
+/// borrow), so the fence is *stop-inserting*, never evicting: entries are
+/// pinned permanently once inserted, keeping the contract that a
+/// within-cap name's handle is identity-stable for the thread's lifetime
+/// (callers rely on `Arc::ptr_eq` reuse; see the
+/// `interned_str_handles_are_reused_and_content_equal` pin).
+fn interned_str_ref_capped(name: &str, cap: usize) -> Gc<PyString> {
     INTERNED_NAMES.with(|c| {
         if let Some(s) = c.borrow().get(name) {
             return s.clone();
+        }
+        // Above the cap: compute/allocate WITHOUT inserting (the STR_HASH_MEMO
+        // miss-above-cap shape, dict.rs) — fresh handle, correct content,
+        // zero map growth.
+        if c.borrow().len() >= cap {
+            return PyString::new(name);
         }
         let s = PyString::new(name);
         c.borrow_mut().insert(name.to_string(), s.clone());
         s
     })
+}
+
+/// Test-only: current `INTERNED_NAMES` map length for this thread (issue
+/// #174 fence asserts).
+#[cfg(test)]
+fn interned_names_len() -> usize {
+    INTERNED_NAMES.with(|c| c.borrow().len())
 }
 
 /// The interned handle wrapped as a dict-key `Value` (spares callers the
@@ -243,6 +278,23 @@ impl PyString {
         };
         Gc::new(PyString {
             repr,
+            cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
+            cached_hash: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+
+    /// fp-join-fast (perf-p06): mint an ASCII string WITHOUT the `is_ascii`
+    /// rescan `new` pays. Caller MUST have proven every byte ASCII (the
+    /// join writer's all-ASCII lane proves sep + every piece before
+    /// calling). Debug assertion pins the contract; release builds skip
+    /// the scan (a 1MiB join was paying a third full-buffer scan — after
+    /// the writer's pre-check and the push_str — for a fact already
+    /// established).
+    pub fn new_ascii(s: impl Into<Box<str>>) -> Gc<PyString> {
+        let s = s.into();
+        debug_assert!(s.is_ascii(), "new_ascii called with non-ASCII payload");
+        Gc::new(PyString {
+            repr: StrRepr::Ascii(s),
             cached_len: std::sync::atomic::AtomicUsize::new(LEN_UNKNOWN),
             cached_hash: std::sync::atomic::AtomicI64::new(0),
         })
@@ -734,6 +786,22 @@ impl PyList {
         l
     }
 
+    /// perf-p10-nursery (APX_JSON_NURSERY): UNREGISTERED mint from a fully
+    /// built element vector — the json.loads nursery path for INNER arrays.
+    /// Same soundness argument as PyDict::new_nursery_sized: cycle-free DAG
+    /// edge-internal to the registered root, no user hooks on the path,
+    /// `edges_of`'s push_tracked filter keeps the collector's view exact.
+    /// Elements are already classified (a parse tree's arrays carry Values;
+    /// an all-Smi array stays boxed here — smi_demote would fire on the
+    /// first mutation exactly as before).
+    pub fn from_vec_nursery(items: Vec<Value>) -> Gc<PyList> {
+        let (storage, _) = smi_storage_of(items);
+        Gc::new(PyList {
+            items: Mutex::new(storage),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
     #[allow(clippy::len_without_is_empty)] // is_empty would extend the public surface beyond the CPython-parity API
     pub fn len(&self) -> usize {
         self.items.lock().unwrap_or_else(|p| p.into_inner()).len()
@@ -762,6 +830,25 @@ impl PyList {
             &*self.items.lock().unwrap_or_else(|p| p.into_inner()),
             ListStorage::Smi(_)
         )
+    }
+
+    /// P08 sort lever: if the storage is UNBOXED Smi, clone the raw i64
+    /// array (a memcpy — no per-element `Value` boxing). `None` on Boxed
+    /// storage (caller falls back to the boxed snapshot path).
+    pub fn raw_smi_snapshot(&self) -> Option<Vec<i64>> {
+        match &*self.items.lock().unwrap_or_else(|p| p.into_inner()) {
+            ListStorage::Smi(s) => Some(s.clone()),
+            ListStorage::Boxed(_) => None,
+        }
+    }
+
+    /// P08 sort lever: replace the storage with a PRE-CLASSIFIED raw i64
+    /// array in ONE lock acquisition. The caller must have proven every
+    /// element was `Value::Int(Int::Smi(_))` (raw_smi_snapshot returned
+    /// Some and only i64 moves happened since) — the unboxed fence
+    /// invariant (zero internal GC edges) is preserved by construction.
+    pub fn replace_smi_raw(&self, raw: Vec<i64>) {
+        *self.items.lock().unwrap_or_else(|p| p.into_inner()) = ListStorage::Smi(raw);
     }
 
     /// CPython's over-allocation formula (listobject.c list_resize):
@@ -910,6 +997,20 @@ impl PyList {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// P08 sort lever: replace ALL items in ONE lock acquisition (the
+    /// `l.clear()` + N×`l.append(x)` rebuild pattern paid N mutex
+    /// acquisitions + the C7 release/re-grow per sort). Storage
+    /// classification is the caller's job — use [`PyList::replace_smi_raw`]
+    /// when the payload is proven all-Smi; this entry takes the boxed arm
+    /// unconditionally (same semantics as clear+append of these exact
+    /// values, one critical section).
+    pub fn replace_items(&self, new_items: Vec<Value>) {
+        let n = new_items.len();
+        *self.items.lock().unwrap_or_else(|p| p.into_inner()) = ListStorage::Boxed(new_items);
+        self.allocated
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Shared `repr` recursion helper: format with CPython punctuation
     /// (`[a, b]`), cycle-protecting self-references with `[...]` (S-01-44).
     /// 02.09c: an unboxed list cannot self-reference (raw i64s hold no
@@ -1048,6 +1149,55 @@ mod unit_tests {
         assert_eq!(a.as_str(), b.as_str());
         let c = PyString::new("<<intern_test_name>>");
         assert_eq!(&*a, &*c, "interned == fresh (content)");
+    }
+
+    #[test]
+    fn interned_names_cap_stops_growth_above_cap() {
+        // Issue #174 fence: above the cap, misses allocate WITHOUT inserting
+        // (the STR_HASH_MEMO miss-above-cap shape) — the map never grows past
+        // the cap, entries are never evicted, and content stays correct.
+        // Exercised via the `interned_str_ref_capped` seam with the cap set at
+        // the thread's CURRENT map length: every fresh name in the flood is
+        // then above-cap, regardless of what other tests inserted on this
+        // thread first (the map is thread-local and tests share threads).
+        // Filling the real 65_536 cap would add ~66k allocations for no extra
+        // coverage of the branch.
+        assert_eq!(
+            INTERNED_NAMES_CAP, 65_536,
+            "sibling STR_HASH_MEMO_CAP fence value"
+        );
+
+        let cap = interned_names_len();
+        let n = cap + 1_000; // the issue's cap+1000 growth shape
+
+        for i in 0..n {
+            let name = format!("<<i174_dyn_{i}>>");
+            let s = interned_str_ref_capped(&name, cap);
+            assert_eq!(s.as_str(), name, "above-cap handle has correct content");
+            let again = interned_str_ref_capped(&name, cap);
+            assert_eq!(&*s, &*again, "above-cap repeats are content-equal");
+            assert!(
+                !std::sync::Arc::ptr_eq(&s, &again),
+                "above-cap misses are allocated fresh, never inserted"
+            );
+        }
+        assert_eq!(
+            interned_names_len(),
+            cap,
+            "map len pinned: no growth after cap+1000 distinct names"
+        );
+
+        // Zero behaviour change BELOW the cap: a name already pinned in the
+        // map still hits the interner with an identity-stable handle.
+        if cap > 0 {
+            let pinned =
+                INTERNED_NAMES.with(|m| m.borrow().values().next().expect("non-empty").clone());
+            let again = interned_str_ref_capped(pinned.as_str(), cap);
+            assert!(
+                std::sync::Arc::ptr_eq(&pinned, &again),
+                "within-cap repeat must return the pinned handle"
+            );
+        }
     }
 
     // ------------------------------------------------------------- 02.09c

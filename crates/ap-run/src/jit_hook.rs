@@ -44,6 +44,19 @@ use crate::interp::attr_get_public;
 // Tier mode (the seam state)
 // ===========================================================================
 
+/// P09 tier-1 Stage C: the mono-key probe-cache kill-switch (A/B + gate
+/// runs). Default ON; APX_DICT_PROBE_CACHE=0 routes the dict-specialized
+/// subscript/d.get helpers to the locked `get_hashed` verbatim (the
+/// Stage-B body), byte-identical.
+pub fn probe_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_PROBE_CACHE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Which execution tier function bodies route through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TierMode {
@@ -389,6 +402,76 @@ pub fn init_tier(explicit: Option<&str>) {
             Err(_) => Err("SystemError: non-raise Flow in JIT subscript".to_string()),
         }
     });
+    // P09 tier-1 Stage A: the dict-specialized subscript read — the JIT's
+    // h_subscript dispatches here off a MONO (Dict, IntI64|Str) feedback
+    // cell. The closure mirrors methods::subscript_get's dict arm exactly:
+    // py_hash once (the unhashable TypeError carries the same CPython
+    // phrasing via the same helpers), NaN-key identity scan (V053), then
+    // get_hashed; a miss raises KeyError(key) — the same ExceptionValue the
+    // tree-walker builds, so py_str's repr rendering (and therefore the
+    // parked text) is byte-identical. The (class, msg) flattening below is
+    // the same rendering the generic seam produces from the Flow::Raise.
+    ap_codegen_native::runtime::set_host_subscript_dict(Some(|o, k| {
+        // Tag gate: only Value::Dict routes here (the dispatch key is the
+        // recorded (Dict, _) tag pair); defensive re-check keeps a stale
+        // mono cell from taking this path after a type flip.
+        let Value::Dict(d) = o else {
+            return Err(format!(
+                "TypeError: 'subscript_dict' dispatch got non-dict {}",
+                o.type_name()
+            ));
+        };
+        // Unhashable keys: the same TypeError the dict arm of
+        // subscript_get raises (V043 phrasing; shared helpers).
+        let h = match ap_obj::ops::hash(k) {
+            Ok(h) => h as u64,
+            Err(_) => {
+                let inner = crate::methods::first_unhashable_type(k)
+                    .unwrap_or_else(|| crate::methods::key_type_name(k));
+                return Err(format!(
+                    "TypeError: cannot use '{}' as a dict key (unhashable type: '{}')",
+                    crate::methods::key_type_name(k),
+                    inner
+                ));
+            }
+        };
+        // V053: identity-before-equality for NaN keys (floats are inline
+        // copies in the Value repr — any stored NaN key answers a NaN
+        // lookup). Same documented approximation as subscript_get.
+        if matches!(k, Value::Float(f) if f.is_nan()) {
+            for (kk, v) in d.items() {
+                if matches!(kk, Value::Float(f) if f.is_nan()) {
+                    return Ok(v);
+                }
+            }
+        }
+        // P09 tier-1 Stage C: the mono-key probe cache (the boxed path's
+        // lock-free terminal). Same contract as get_hashed (hash
+        // pre-validated above; V053 NaN scan already done); Smi/Str keys
+        // take the epoch-validated row, everything else is the locked
+        // probe verbatim. APX_DICT_PROBE_CACHE=0 disables (A/B + gates).
+        if probe_cache_enabled() {
+            match d.probe_cache_get_hashed(k, h) {
+                Some(v) => Ok(v),
+                None => {
+                    let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                    Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+                }
+            }
+        } else {
+            match d.get_hashed(k, h) {
+                Some(v) => Ok(v),
+                None => {
+                    // KeyError rendering: ExceptionValue::py_str prints the
+                    // REPR of args[0] for KeyError — building the identical
+                    // ExceptionValue the tree-walker raises keeps the text
+                    // byte-exact ("KeyError: <repr(key)>", same py_str).
+                    let probe = crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                    Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()))
+                }
+            }
+        }
+    }));
     // 02.05c: the membership seam (`a in b`) — same pattern; the JIT'd
     // h_compare routes CMP_IN/CMP_NOTIN through interp::contains.
     ap_codegen_native::runtime::set_host_contains(|o, k| match crate::interp::contains(o, k) {
@@ -422,6 +505,136 @@ pub fn init_tier(explicit: Option<&str>) {
             }
             Err(_) => Err("SystemError: non-raise Flow in JIT subscript store".to_string()),
         }
+    }));
+    // P09 tier-1 Stage B: the AUGMENTED-assignment VALUE seam — the JIT's
+    // h_augop routes through the SAME shared body the tree-walker's
+    // AugAssign arm calls (aug_binop_value: the S-03-26 in-place protocol,
+    // list += aliasing, __iX__ first), so boxed-tier aug semantics are
+    // byte-identical with tier-0. op is the BinOp encoding table.
+    ap_codegen_native::runtime::set_host_augop(Some(|op, cur, rhs| {
+        let bop = match op {
+            ap_codegen_native::runtime::OP_ADD => ap_ir::expr::BinOp::Add,
+            ap_codegen_native::runtime::OP_SUB => ap_ir::expr::BinOp::Sub,
+            ap_codegen_native::runtime::OP_MUL => ap_ir::expr::BinOp::Mul,
+            ap_codegen_native::runtime::OP_DIV => ap_ir::expr::BinOp::Div,
+            ap_codegen_native::runtime::OP_FLOORDIV => ap_ir::expr::BinOp::FloorDiv,
+            ap_codegen_native::runtime::OP_MOD => ap_ir::expr::BinOp::Mod,
+            ap_codegen_native::runtime::OP_POW => ap_ir::expr::BinOp::Pow,
+            ap_codegen_native::runtime::OP_MATMUL => ap_ir::expr::BinOp::MatMul,
+            ap_codegen_native::runtime::OP_LSHIFT => ap_ir::expr::BinOp::LShift,
+            ap_codegen_native::runtime::OP_RSHIFT => ap_ir::expr::BinOp::RShift,
+            ap_codegen_native::runtime::OP_BOR => ap_ir::expr::BinOp::BitOr,
+            ap_codegen_native::runtime::OP_BXOR => ap_ir::expr::BinOp::BitXor,
+            ap_codegen_native::runtime::OP_BAND => ap_ir::expr::BinOp::BitAnd,
+            _ => return Err("SystemError: unknown JIT aug op".to_string()),
+        };
+        match crate::interp::aug_binop_value_pub(bop, cur, rhs) {
+            Ok(v) => Ok(v),
+            Err(crate::Flow::Raise(ev)) => {
+                let class = intern_class(&ev.class);
+                let probe = crate::exc_hier::ExceptionValue::new(class, ev.args.clone());
+                Err(format!(
+                    "{}: {}",
+                    ev.class,
+                    probe.py_str().unwrap_or_default()
+                ))
+            }
+            Err(_) => Err("SystemError: non-raise Flow in JIT augop".to_string()),
+        }
+    }));
+    // P09 tier-1 Stage B: the FUSED d.get seam — the cfg-level DictGet
+    // inst runs the EXACT terminal the tree fused arm (issue #39) runs:
+    // enter_call parity, then `d.get(&k).unwrap_or(dv)`. A receiver that
+    // is NOT a dict at runtime falls through to the GENERIC composed
+    // route (attr mint + call_value) — the tree fused arm does exactly
+    // this (`if let Value::Dict(d) = eval(...)` with a fall-through),
+    // so `os.environ.get(...)`-style receivers with real .get methods
+    // keep their composed semantics (the fused lowering commits to the
+    // shape statically because the receiver is a Name; the runtime type
+    // check lives HERE).
+    // The non-dict fallback (receiver whose runtime type has a real
+    // .get — os.environ etc.): the composed route with the EXECUTING
+    // frame, byte-identical with the tree generic path. ctx rides in so
+    // the frame/interp come from the executing JIT body's HostState.
+    ap_codegen_native::runtime::set_host_dict_get_fallback(Some(|ctx, o, k, dv, dst| {
+        let interp = {
+            let h = host(ctx);
+            h.interp.clone()
+        };
+        let m = crate::interp::attr_get_public(&interp, o, "get").map_err(flow_to_py)?;
+        let m = m.ok_or_else(|| {
+            PyException::new(
+                "AttributeError",
+                format!("'{}' object has no attribute 'get'", o.type_name()),
+            )
+        })?;
+        let frame = {
+            let h = host(ctx);
+            h.frame.clone()
+        };
+        let v =
+            crate::interp::call_value_frame_pub(&interp, &frame, &m, &[k.clone(), dv.clone()], &[])
+                .map_err(flow_to_py)?;
+        ctx.slots[dst as usize] = v;
+        Ok(())
+    }));
+    ap_codegen_native::runtime::set_host_dict_get_method(Some(|o, k, dv| {
+        let Value::Dict(d) = o else {
+            // Non-dict receiver: h_dict_get routes to the fallback seam.
+            return Err("\u{0}FALLBACK".to_string());
+        };
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        interp.enter_call().map_err(|f| flow_flat(&f))?;
+        let v = d.get(k).unwrap_or_else(|| dv.clone());
+        interp.exit_call();
+        Ok(v)
+    }));
+    // P09 tier-1 Stage B: the GUARDED smi-key dict read/write (the typed
+    // region's dict-subscript members). Both bodies run the #172-safe
+    // probe (probe_safe + guard-released replay inside PyDict) and defer
+    // every miss/unhashable/tag-flip to the twin via the sentinel — the
+    // fast path never raises, so the exact KeyError/TypeError rendering
+    // comes from the twin's h_subscript / h_set_subscript arms.
+    ap_codegen_native::runtime::set_host_dict_get_i64(Some(|o, key| {
+        let ap_obj::value::Value::Dict(d) = o else {
+            return Err("TypeError: dict-get-i64 seam got non-dict".to_string());
+        };
+        // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
+        // an int is the identity (except -1 -> -2) — the exact hash the
+        // tree-walker's py_hash would produce, no Int reify needed.
+        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+            (if key == -1 { -2 } else { key }) as u64
+        } else {
+            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                Ok(v) => v as u64,
+                Err(_) => return Err("TypeError: unhashable".to_string()),
+            }
+        };
+        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+        match d.probe_cache_get_hashed(&kv, h) {
+            Some(v) => Ok(v),
+            None => Err("KeyError: (miss)".to_string()),
+        }
+    }));
+    ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
+        let ap_obj::value::Value::Dict(d) = o else {
+            return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
+        };
+        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+            (if key == -1 { -2 } else { key }) as u64
+        } else {
+            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                Ok(x) => x as u64,
+                Err(_) => return Err("TypeError: unhashable".to_string()),
+            }
+        };
+        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+        // The #172-respecting set path: PyDict::set_hashed runs
+        // find_or_claim_safe under the state guard and ABSTAINS to its own
+        // replay when a blocking eq pair is probed — this closure holds NO
+        // other lock.
+        d.set_hashed(kv, v.clone(), h);
+        Ok(())
     }));
     // pp2-tier1 (s023 finding): the FULL compare protocol seam — the
     // JIT'd h_compare routes ordering ops through compare_values_pub
@@ -818,7 +1031,7 @@ pub fn report_line() {
     if let Some(line) = seam_stats_line() {
         eprintln!("{line}");
     }
-    if !tier_stats() {
+    if !tier_stats() && !ap_obj::dict::probe_stats_enabled() {
         return;
     }
     eprintln!(
@@ -827,6 +1040,19 @@ pub fn report_line() {
         JIT_FALLBACKS.load(Ordering::Relaxed),
         JIT_EXECS.load(Ordering::Relaxed),
     );
+    // P09 tier-1 Stage A: the subscript helper-dispatch split (how many
+    // Subscript sites ran the dict-specialized helper vs the generic
+    // host seam — the before/after evidence line for the leaf report).
+    let (dict_hits, generic) = ap_codegen_native::runtime::subscript_dispatch_stats();
+    if dict_hits > 0 || generic > 0 {
+        eprintln!("[SUBSCRIPT-DISPATCH] dict_helper={dict_hits} generic={generic}");
+    }
+    // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
+    // lock-free-serve share of eligible dict reads).
+    if ap_obj::dict::probe_stats_enabled() {
+        let (h, m) = ap_obj::dict::probe_cache_stats();
+        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m}");
+    }
     // 02.05e: the background driver's tier-state histogram (only when the
     // driver was actually started this run).
     if let Some(line) = tierup::stats_line() {
@@ -904,6 +1130,19 @@ fn host(ctx: &mut ExecCtx) -> &mut HostState {
     unsafe {
         let p = ctx.host_data as *mut HostState;
         &mut *p
+    }
+}
+
+/// Flatten a Flow into the seam error string (the same rendering the
+/// other JIT seams produce: "Class: message" via ExceptionValue::py_str).
+fn flow_flat(f: &crate::Flow) -> String {
+    match f {
+        crate::Flow::Raise(ev) => {
+            let class = intern_class(&ev.class);
+            let probe = crate::exc_hier::ExceptionValue::new(class, ev.args.clone());
+            format!("{}: {}", ev.class, probe.py_str().unwrap_or_default())
+        }
+        _ => "SystemError: non-raise Flow in JIT dict.get".to_string(),
     }
 }
 
@@ -994,6 +1233,50 @@ fn jit_call(
         cell.record(ap_codegen_native::feedback::TypeTag::of(&callee), None);
     }
     let args: Vec<Value> = ctx.args[arg_start as usize..(arg_start + argc) as usize].to_vec();
+    // P09 tier-1 Stage B: the FUSED `d.get(k[, d])` dispatch — the same
+    // disease the tree-walker fixed in its eval_expr Call arm (issue #39):
+    // the composed route mints a FRESH BoundMethod per LoadAttr (~1.5us,
+    // the documented registry-insert floor) then walks FOUR dispatch
+    // levels for what is a dict probe. Once AugAssign lowering made the
+    // bench's get row JIT-reachable, that floor dominated the row (13x
+    // slower than the tree-walk). This arm runs the EXACT terminal the
+    // composed route reaches — methods::call_method's (Dict, "get") arm,
+    // `d.get(&k).unwrap_or(dv)` — with the SAME recursion accounting the
+    // tree fused arm pays (one enter_call/exit_call pair, mirroring the
+    // one call_value the composed route runs). Gated to the exact shapes
+    // the composed route serves: a BoundMethod marker (func == None —
+    // user bound methods skip the table) named "get" over a Dict
+    // receiver, 1-2 positional args, no kwargs (the JIT host call has no
+    // kwargs — the cfg lowering stages positional args only).
+    if argc >= 1 && argc <= 2 {
+        if let Value::Obj(m) = &callee {
+            if m.kind == ap_obj::ObjKind::BoundMethod
+                && m.name == "get"
+                && m.func.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+            {
+                if let Some(Value::Dict(d)) = m
+                    .self_value
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    let interp = {
+                        let h = host(ctx);
+                        h.interp.clone()
+                    };
+                    interp.enter_call().map_err(flow_to_py)?;
+                    let r = {
+                        let k = &args[0];
+                        let dv = args.get(1).cloned().unwrap_or(Value::None);
+                        d.get(k).unwrap_or(dv)
+                    };
+                    interp.exit_call();
+                    ctx.slots[dst_slot as usize] = r;
+                    return Ok(());
+                }
+            }
+        }
+    }
     let res = {
         let h = host(ctx);
         // NOTE: the caller frame passed here is the EXECUTING function's

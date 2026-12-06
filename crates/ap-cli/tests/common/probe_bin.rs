@@ -1,31 +1,22 @@
-//! Shared resolution of the `ap-run-probe` helper binary for ap-cli fence
-//! suites, plus the profile-aware probe deadline (issue #50).
+//! `ap-run-probe` resolution + the profile-aware probe deadline for the ap-cli
+//! fence suites (issue #50, issue #71).
 //!
-//! Why this file exists: Cargo integration tests under `tests/` are separate
-//! crates, so this cannot be a plain path-dep crate (same constraint as
-//! `tests/common/mod.rs`). It lives in `tests/common/` so every ap-cli suite
-//! that spawns the probe resolves it ONE way instead of keeping a private
-//! copy of the `CARGO_TARGET_DIR` / `target-0304c` ladder. Include it with
+//! Path resolution is NOT implemented here any more: it delegates to the ONE
+//! shared resolver, `crates/ap-run/tests/common/helper_bin.rs`, which prefers
+//! `CARGO_BIN_EXE_*`, makes `CARGO_TARGET_DIR` absolute, asserts the helper
+//! exists AND is fresh, and panics with a SETUP message naming the exact build
+//! command instead of letting a missing/stale probe read as a product hang
+//! (gh #71). This file keeps only the ap-cli-specific policy on top:
 //!
-//! ```ignore
-//! #[path = "common/probe_bin.rs"]
-//! mod probe_bin;
-//! ```
-//!
-//! The ladder is the one `crates/ap-run/tests/common/mod.rs::ap_run_probe_bin`
-//! already documents (CARGO_BIN_EXE_ap-run-probe, then CARGO_TARGET_DIR, then
-//! the workspace's `.cargo/config.toml` redirect `target-0304c`), extended
-//! with the release-profile preference this fence needs:
-//!
-//!   1. `<root>/release/ap-run-probe` — strict deadline (release is the
-//!      profile the 600 s default was calibrated against).
-//!   2. `CARGO_BIN_EXE_ap-run-probe` — the cargo-fresh debug bin, when the
-//!      running package owns the binary.
-//!   3. `<root>/debug/ap-run-probe` — `cargo test --workspace` builds it;
-//!      runs with the documented ~10x debug deadline.
-//!   4. none of the above — a SETUP error naming the exact build command.
-//!      Never a "probe exceeded Ns (hang ...)" verdict: that text accuses the
-//!      runtime of a hang when the real problem is a missing helper binary.
+//!   1. `CARGO_BIN_EXE_ap-run-probe` — when cargo built it for this package.
+//!   2. `<root>/release/ap-run-probe` — the profile the 600 s default was
+//!      calibrated against, so the strict deadline still applies whenever a
+//!      fresh release probe exists.
+//!   3. `<root>/debug/ap-run-probe` — the debug probe, run with the documented
+//!      ~10x debug deadline.
+//!   4. none usable — SETUP error naming both build commands. Never a
+//!      "probe exceeded Ns (hang ...)" verdict: that text accuses the runtime
+//!      of a hang when the real problem is a missing helper binary.
 //!
 //! Deadline policy: `AP_AST_FENCE_DEADLINE_SECS` always wins. Otherwise the
 //! release profile keeps the strict 600 s default, and the debug profile gets
@@ -36,18 +27,21 @@
 
 #![allow(dead_code)] // each suite target compiles the subset it uses
 
+#[path = "../../../ap-run/tests/common/helper_bin.rs"]
+mod helper_bin;
+
 use std::path::{Path, PathBuf};
 
 /// Bin name of the fenced interpreter probe (`crates/ap-run/src/bin/ap_run_probe.rs`).
-pub const PROBE_BIN: &str = "ap-run-probe";
+pub const PROBE_BIN: &str = helper_bin::PROBE.name;
 
 /// The exact command that builds the strict-deadline release probe. Named in
 /// every diagnostic this module emits so the reader can act instead of
 /// hunting the build profile.
-pub const RELEASE_BUILD_CMD: &str = "cargo build --release -p ap-run --bin ap-run-probe";
+pub const RELEASE_BUILD_CMD: &str = helper_bin::PROBE.build_cmds[1].1;
 
 /// The debug build command (`cargo test --workspace` builds this implicitly).
-pub const DEBUG_BUILD_CMD: &str = "cargo build -p ap-run --bin ap-run-probe";
+pub const DEBUG_BUILD_CMD: &str = helper_bin::PROBE.build_cmds[0].1;
 
 /// Deadline for the release probe: the value the suite was calibrated at.
 pub const RELEASE_DEADLINE_SECS: u64 = 600;
@@ -71,24 +65,32 @@ impl ProbeProfile {
             ProbeProfile::Debug => "debug",
         }
     }
+
+    fn from_shared(p: helper_bin::Profile) -> Self {
+        match p {
+            helper_bin::Profile::Release => ProbeProfile::Release,
+            helper_bin::Profile::Debug => ProbeProfile::Debug,
+        }
+    }
 }
 
-/// Target dir the probe was (or would have been) built into.
-///
-/// `CARGO_TARGET_DIR` first (shared-target builds), else the workspace's
-/// `.cargo/config.toml` redirect `target-0304c` — cargo does NOT export that
-/// redirect to test processes, so the fallback must name it (the old
-/// `target/` default ENOENT'd on CI, 2026-11-25 fix_pass gate).
+/// Target dir the probe was (or would have been) built into: absolute
+/// `CARGO_TARGET_DIR` (a RELATIVE one is resolved against this test process's
+/// cwd, gh #71 bug 3), else the workspace's `.cargo/config.toml` redirect
+/// `target-0304c` — cargo does NOT export that redirect to test processes.
 pub fn target_root() -> PathBuf {
-    if let Ok(d) = std::env::var("CARGO_TARGET_DIR") {
-        return PathBuf::from(d);
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("probe_bin.rs: manifest dir has a parent")
-        .parent()
-        .expect("probe_bin.rs: workspace root above the crate dir")
-        .join("target-0304c")
+    let inputs = helper_bin::Inputs::from_env(&helper_bin::PROBE);
+    inputs.target_root()
+}
+
+/// Resolution order for the ap-cli fence: cargo-fresh bin, then release
+/// (strict deadline), then debug (scaled deadline).
+fn order() -> [helper_bin::Cand; 3] {
+    [
+        helper_bin::Cand::CargoBin,
+        helper_bin::Cand::Profile(helper_bin::Profile::Release),
+        helper_bin::Cand::Profile(helper_bin::Profile::Debug),
+    ]
 }
 
 /// Resolve the probe under an explicit target root.
@@ -96,8 +98,7 @@ pub fn target_root() -> PathBuf {
 /// Split from `target_root()` so the resolution order and the setup-error text
 /// are unit-testable without spawning the (multi-minute) probe.
 pub fn resolve_in(root: &Path) -> Result<(PathBuf, ProbeProfile), String> {
-    let cargo_bin = std::env::var_os("CARGO_BIN_EXE_ap-run-probe").map(PathBuf::from);
-    resolve_with(root, cargo_bin)
+    resolve_with(root, None)
 }
 
 /// `resolve_in` with the cargo-provided bin path injected, so the pins are
@@ -106,38 +107,20 @@ pub fn resolve_with(
     root: &Path,
     cargo_bin: Option<PathBuf>,
 ) -> Result<(PathBuf, ProbeProfile), String> {
-    let release = root.join("release").join(PROBE_BIN);
-    if release.exists() {
-        return Ok((release, ProbeProfile::Release));
+    let mut inputs = helper_bin::Inputs::from_env(&helper_bin::PROBE);
+    inputs.target_dir = Some(root.to_path_buf());
+    if cargo_bin.is_some() {
+        inputs.cargo_bin = cargo_bin;
     }
-    // cargo provides the bin-fresh debug path to integration tests of the
-    // package that owns the bin (ap-run); ap-cli suites get the target-dir
-    // ladder below instead.
-    if let Some(p) = cargo_bin {
-        if p.exists() {
-            return Ok((p, ProbeProfile::Debug));
-        }
-    }
-    let debug = root.join("debug").join(PROBE_BIN);
-    if debug.exists() {
-        return Ok((debug, ProbeProfile::Debug));
-    }
-    Err(setup_error(root))
+    let found = helper_bin::resolve(&helper_bin::PROBE, &order(), &inputs)?;
+    Ok((found.path, ProbeProfile::from_shared(found.profile)))
 }
 
-/// The SETUP error: no probe anywhere. Names both build commands, says which
+/// The SETUP error: no usable probe. Names both build commands, says which
 /// one is the strict path, and says explicitly that no probe ran — otherwise
-/// the failure reads like a product hang (issue #50).
+/// the failure reads like a product hang (issues #50, #71).
 pub fn setup_error(root: &Path) -> String {
-    format!(
-        "SETUP error (ast fence): no `{PROBE_BIN}` binary under {} \
-         (looked for release/{PROBE_BIN} and debug/{PROBE_BIN}); NO probe was run, \
-         so this is a missing test helper, not a runtime hang. Build the strict \
-         release probe with:\n    {RELEASE_BUILD_CMD}\nor the debug probe (runs with the \
-         {DEBUG_DEADLINE_MULTIPLIER}x debug deadline) with:\n    {DEBUG_BUILD_CMD}\n\
-         (`cargo test --workspace` builds the debug probe implicitly.)",
-        root.display()
-    )
+    helper_bin::setup_error(&helper_bin::PROBE, root, &[])
 }
 
 /// Effective probe deadline: an explicit `AP_AST_FENCE_DEADLINE_SECS` override

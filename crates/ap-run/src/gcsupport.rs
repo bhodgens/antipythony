@@ -2076,7 +2076,19 @@ pub fn install_worker_thread() {
 /// 02.09b P7: worker exit — retire the census entry + this thread's channel
 /// handle (the receiver stays in the table until the next drain finds it
 /// empty; the table never grows per-run beyond the thread count).
+///
+/// Issue #173 (companion): flush this thread's gc_register ledger into the
+/// process-global registry FIRST. A worker-run collect drains peer
+/// registrations through the bridge-drain seam via gc_register, which
+/// LEDGERS rows on the COLLECTING thread (thread_local PENDING); if that
+/// thread exits, its PENDING drop frees those objects without the registry
+/// ever seeing them — the finalizer/weakref surfaces are silently lost
+/// forever (same class as the bridge-less sweep this issue covers). The
+/// flush hands the rows to the shared registry, where the no-bridge
+/// deferral gate keeps `__del__`-bearing / callback-weakref rows registered
+/// for the bridge-owner thread's next pass.
 pub fn uninstall_worker_thread() {
+    ap_gc::flush_thread_ledger();
     ap_gc::unregister();
     MY_REG.with(|m| *m.borrow_mut() = None);
 }

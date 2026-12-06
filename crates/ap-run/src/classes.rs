@@ -3472,12 +3472,14 @@ pub fn attr_get_opt(
                 // slot/attr reads survive class-weakref drops in
                 // long pytest flows (unraisable collector family).
                 None => {
-                    if let Some(v) = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
-                    {
+                    // Issue #172: never hold the attrs guard across a
+                    // generic dict probe — the replayed values_eq can
+                    // re-lock this instance's attrs (self-keyed dict).
+                    let attrs = {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.clone()
+                    }; // attrs guard released here
+                    if let Some(v) = attrs.get(&Value::Str(PyString::new(name))) {
                         return Ok(Some(v));
                     }
                     return Ok(None);

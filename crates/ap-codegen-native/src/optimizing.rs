@@ -42,10 +42,16 @@ use crate::region::{plan_regions, RegionPlan, TypedRegion};
 /// guard (`h_slot_smi_v`). The guard order is slot-index ascending
 /// (deterministic emission); `constants` pins the in-region smi literals
 /// (documented; they need no runtime guard — statically exact).
+/// The boxed-prefix lever adds `dict_slots`: slots holding DICTS (the
+/// operands of the region's Subscript/DictGet seams) — guarded with
+/// h_slot_dict_v, never the smi guard (a dict would sentinel instantly).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EntryGuards {
-    /// ctx slot indices loaded through the guard, ascending.
+    /// ctx slot indices loaded through the smi guard, ascending.
     pub guarded_slots: Vec<u32>,
+    /// ctx slot indices loaded through the dict guard, ascending (the
+    /// boxed-prefix lever: dict-aware entry admission).
+    pub dict_slots: Vec<u32>,
     /// In-region smi literals (temp id → literal), ascending by temp.
     pub constants: Vec<(u32, i64)>,
 }
@@ -72,6 +78,12 @@ pub struct OptimizingPlan {
     pub boxed_blocks: Vec<(u32, &'static str)>,
     /// The inference input (retained for tests/verification).
     pub infer_info: InferInfo,
+    /// The boxed-prefix lever: for plan.regions[0], the CFG blocks [0, E)
+    /// the fast path executes through the EXISTING boxed helper arms
+    /// before the region-entry guard chain (empty when E == 0 — the
+    /// historical entry==0 shapes keep the old layout). None = the region
+    /// was NOT prefix-admissible and was demoted (the old behavior).
+    pub prefix_blocks: Option<Vec<u32>>,
 }
 
 /// Build the full OptimizingPlan (pon `plan_function` analogue).
@@ -85,22 +97,28 @@ pub fn plan_function(
         mut regions,
         boxed_blocks,
     } = plan_regions(func, &info);
-    // FAST-ENTRY SOUNDNESS (02.05c gate fix): the typed fast path enters
-    // the region AT ITS ENTRY BLOCK from the function entry — value guards
-    // establish TYPES, but they cannot establish the BRANCH CONDITION that
-    // guards a mid-function entry (e.g. the `count = 0` then-arm of
-    // `if count is None`). A region whose entry is a branch target would
-    // execute unconditionally on the fast path, corrupting control flow
-    // (live repro: functools/argparse corpus, two-region bodies flipping
-    // results on call 2). pon enters typed regions ONLY at function entry
-    // (guards on parameters); we adopt the same discipline: keep regions
-    // rooted at block 0, demote everything else to the twin. The finder's
-    // other regions remain REPORTED (never silently dropped).
-    regions.retain(|r| r.entry.0 == 0);
+    // FAST-ENTRY SOUNDNESS (02.05c gate fix) — now SUPERSEDED by the
+    // boxed-prefix lever, not weakened. The old rule demoted every region
+    // whose entry E != 0 because value guards cannot establish the BRANCH
+    // CONDITION guarding a mid-function entry. The prefix emitter closes
+    // exactly that hole: for an admissible region the fast path EXECUTES
+    // blocks [0, E) through the same boxed helper arms the twin runs
+    // (identical branches computed on identical values), so the region is
+    // entered only after the real conditions are computed — no speculation
+    // crosses into the region. A region that is NOT prefix-admissible
+    // (prefix block carries a re-execution-unsafe inst, or an outside
+    // predecessor of E other than block 0) is still demoted, exactly as
+    // the old rule did.
+    regions.retain(|r| region_prefix_admissible(func, r));
     let mut guards = Vec::with_capacity(regions.len());
     let mut typed_temps_set = std::collections::BTreeSet::new();
     for region in &regions {
-        let guarded = guarded_slots(func, region, &info);
+        let smi = guarded_slots(func, region, &info);
+        let dict = crate::region::dict_guard_slots(func, region);
+        // A slot classified BOTH ways is fail-closed to the smi guard
+        // (the conservative arm; the seams re-check the Dict tag per
+        // access either way).
+        let smi: Vec<u32> = smi.into_iter().filter(|s| !dict.contains(s)).collect();
         let constants = region_constants(func, region, &info);
         for t in region_temps(func, region) {
             if temp_unboxable(&info, t) {
@@ -108,10 +126,16 @@ pub fn plan_function(
             }
         }
         guards.push(EntryGuards {
-            guarded_slots: guarded,
+            guarded_slots: smi,
+            dict_slots: dict,
             constants,
         });
     }
+    // The prefix blocks of the FIRST region (the emitter executes only
+    // plan.regions[0] — unchanged contract).
+    let prefix_blocks = regions
+        .first()
+        .map(|r| crate::region::boxed_prefix(func, r.entry.0).unwrap_or_default());
     OptimizingPlan {
         regions,
         fast_path: FastPathMeta {
@@ -121,21 +145,92 @@ pub fn plan_function(
         cold_twin,
         boxed_blocks,
         infer_info: info,
+        prefix_blocks,
     }
+}
+
+/// The boxed-prefix admission rule for one region (SUPERSEDES the
+/// entry==0 demotion):
+/// 1. entry == 0: admissible with an EMPTY prefix (the historical shape).
+/// 2. entry E > 0: every block in [0, E) must be prefix-eligible
+///    (pure-or-idempotent insts; re-executable by the twin continuation)
+///    AND every non-member predecessor of E must be block 0 (the entry
+///    edge comes from the prefix's own fall-through). Anything else stays
+///    demoted to the twin — the old rule's conservative arm, unchanged.
+fn region_prefix_admissible(func: &Func, region: &TypedRegion) -> bool {
+    if region.entry.0 == 0 {
+        return true;
+    }
+    let Some(prefix) = crate::region::boxed_prefix(func, region.entry.0) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    // Every prefix block must be re-executable boxed code.
+    if !prefix
+        .iter()
+        .all(|&b| crate::region::block_prefix_eligible(&func.blocks[b as usize]))
+    {
+        return false;
+    }
+    // The region entry's outside predecessors: the for-head-chain shape's
+    // only outside pred is block 0 (the finder admits exactly that edge);
+    // any other region shape with E > 0 keeps the old demotion.
+    // Compute predecessor sets (same walk as find_regions).
+    let n = func.blocks.len();
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut add = |t: u32| {
+            if !preds[t as usize].contains(&(bi as u32)) {
+                preds[t as usize].push(bi as u32);
+            }
+        };
+        match &b.term {
+            Some(crate::cfg::Terminator::Goto(t)) => add(t.0),
+            Some(crate::cfg::Terminator::Branch(_, t, f)) => {
+                add(t.0);
+                add(f.0);
+            }
+            _ => {}
+        }
+    }
+    let outside: Vec<u32> = preds[region.entry.0 as usize]
+        .iter()
+        .copied()
+        .filter(|p| !region.contains(*p))
+        .collect();
+    crate::region::entry_reachable_from_prefix(region, &outside)
 }
 
 /// The ctx slot indices the region loads through the guard: locals read by
 /// `LoadLocal` inside the region (the SmiLocal admission is guard-backed).
+/// Boxed-prefix lever: locals the region ITSELF stores (StoreLocal
+/// targets — the For-target `k`, the loop counter) are EXCLUDED — they
+/// are UNBOUND at region entry (None) and the body's per-load guard
+/// (the LoadLocal arm's h_slot_smi_v) covers them on every iteration;
+/// an entry guard on them would sentinel instantly and demote every
+/// For-loop shape to the twin.
 fn guarded_slots(func: &Func, region: &TypedRegion, _info: &InferInfo) -> Vec<u32> {
     let mut slots = std::collections::BTreeSet::new();
+    let mut region_written = std::collections::BTreeSet::new();
     for &b in &region.blocks {
         for inst in &func.blocks[b as usize].insts {
-            if let crate::cfg::Inst::LoadLocal(src, _) = inst {
-                slots.insert(src.0);
+            match inst {
+                crate::cfg::Inst::LoadLocal(src, _) => {
+                    slots.insert(src.0);
+                }
+                crate::cfg::Inst::StoreLocal(_, dst) => {
+                    region_written.insert(dst.0);
+                }
+                _ => {}
             }
         }
     }
-    slots.into_iter().collect()
+    slots
+        .into_iter()
+        .filter(|s| !region_written.contains(s))
+        .collect()
 }
 
 /// In-region smi literals (temp id → literal), deterministic order.
@@ -236,6 +331,8 @@ fn writes_of(inst: &crate::cfg::Inst) -> Option<TempId> {
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d)
         | Inst::BinOp(_, _, _, d)
+        | Inst::AugOp(_, _, _, d)
+        | Inst::DictGet(_, _, _, d)
         | Inst::Compare(_, _, _, d)
         | Inst::Call(_, _, d)
         | Inst::MatchExc(_, _, d)
@@ -253,9 +350,21 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d) => vec![*d],
+        // Tier-1 loop-body leaf: IsNone reads the operand, writes the bit.
+        Inst::IsNone(_, d, _) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
-        Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
+            vec![*a, *b, *d]
+        }
+        // P09 Stage B: fused d.get.
+        Inst::DictGet(o, k, dv, d) => {
+            let mut r = vec![*o, *k, *d];
+            if let Some(dv) = dv {
+                r.push(*dv);
+            }
+            r
+        }
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());

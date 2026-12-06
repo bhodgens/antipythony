@@ -32,12 +32,10 @@ PROBE_FILES = {
 # (master.md P01/P02 rows name b2a_base64/a2b_base64 alongside the
 # base64 module wrappers) — user ruling 2026-11-28: target = upstream
 # SOTA, not shipped CPython.
-B64_TARGETS = {
-    "base64.b64encode": (24.0, "CPython PR #162443 (NEON)"),
-    "base64.b64decode": (14.0, "CPython PR #162443 (NEON)"),
-    "binascii.b2a_base64": (24.0, "CPython PR #162443 (NEON)"),
-    "binascii.a2b_base64": (14.0, "CPython PR #162443 (NEON)"),
-}
+# Owner ruling 2026-12-04: the pass bar is same-hardware CPython parity - the
+# PR #162443 NEON targets were measured on M5-Max and are not a valid gate on
+# other silicon. All rows now target same-host CPython like every other family.
+B64_TARGETS = {}
 
 TIMEOUT = 120  # seconds per probe run
 LINE_RE = re.compile(r"^\{.*\}$")

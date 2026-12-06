@@ -57,6 +57,7 @@ fn set_subscript_helper_fails_closed_without_host() {
         store_attr: |_c, _s, _n, _v| Err(ap_obj::PyException::new("SystemError", "no host")),
     };
     let mut ctx = ExecCtx::new(4, host);
-    let rc = h_set_subscript(&mut ctx, 0, 1, 2);
+    // P09 Stage B: the helper gained the leading feedback-slot param.
+    let rc = h_set_subscript(&mut ctx, 0, 0, 1, 2);
     assert_ne!(rc, 0, "setitem without a host fn must fail-closed");
 }

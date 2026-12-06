@@ -1,0 +1,59 @@
+{
+  "capture": "perf-p10-nursery",
+  "generated_utc": "2026-12-03T19:20:00Z",
+  "tree": {"branch": "perf-p10-nursery", "base": "origin/main d1dfe3c5 (rebased onto a1e71b27 P05 crypto-ffi landing)", "status": "uncommitted working tree at capture time; commits follow"},
+  "binary": {"path": "target-0304c/release/antipythony", "freshness": "fresh release build after rebase onto a1e71b27; rebuild verified after every gate/stash cycle"},
+  "reference": {"python": "/opt/homebrew/bin/python3.14 (CPython 3.14.7)", "same_host": true},
+  "probe": "tests/bench/primitive/probes/p10n_loads_ab.py (p10_json loads workload verbatim: make_struct + best-of-5)",
+  "flag": {"name": "APX_JSON_NURSERY", "default": "ON (1)", "opt_out": "APX_JSON_NURSERY=0", "hook_guard": "parse_float/object_pairs_hook/cls present -> silent classic fallback"},
+  "exploratory_leg": {
+    "load_1min": [6.13, 5.72, 6.42],
+    "note": "meept go e2e lane owned the host most of the window; exploratory legs waited for <10"
+  },
+  "quiet_window_gate": {
+    "load_1min": [3.69, 3.47, 6.89],
+    "legs": {
+      "off_48KiB_gbs": [0.0912, 0.0975, 0.0939],
+      "on_48KiB_gbs": [0.1006, 0.1015, 0.0977],
+      "off_1MiB_gbs": [0.098, 0.0984, 0.0922],
+      "on_1MiB_gbs": [0.1142, 0.1097, 0.110],
+      "cpython_48KiB_gbs": [0.1984, 0.2042, 0.2122],
+      "cpython_1MiB_gbs": [0.1732, 0.1863, 0.1824]
+    },
+    "on_off_median": {"48KiB": 1.041, "1MiB": 1.165},
+    "on_off_leg_ratios_1MiB": [1.165, 1.115, 1.193],
+    "vs_cpython": {"48KiB_off": 0.460, "48KiB_on": 0.493, "1MiB_off": 0.537, "1MiB_on": 0.603}
+  },
+  "post_rebase_confirmation": {
+    "load_1min": 6.42,
+    "default_vs_0": {
+      "1MiB_on_gbs": [0.1086, 0.1086, 0.1113],
+      "1MiB_off_gbs": [0.0912, 0.0939, 0.0912],
+      "on_off_median": 1.191,
+      "48KiB_on_off_median": 1.044
+    },
+    "vs_cpython_quiet_anchor": {"1MiB_on": 0.595, "1MiB_off": 0.500, "48KiB_on": 0.474, "48KiB_off": 0.454}
+  },
+  "sibling_nursery2_reference": {
+    "source": "tests/bench/primitive/nursery2-captures/n2_formal_r2.json (#81)",
+    "loads_rows_on_off": {"48KiB": 0.951, "1MiB": 0.971},
+    "verdict_there": "0/8 rows land; PyObject-shaped proxy mint never on the json path"
+  },
+  "gates": {
+    "fix_json_default": "146/146, 0 mismatches",
+    "fix_json_optout": "146/146, 0 mismatches",
+    "fix_json_pre_rebase_on": "146/146, 0 mismatches",
+    "ap_obj_release": "92 passed / 0 failed",
+    "ap_gc_release": "41 passed / 0 failed",
+    "ap_run_release_serial": "656 passed / 0 failed (full battery, --test-threads=1)",
+    "ap_run_release_parallel": "371-373 passed, 1-3 failed = issue179 gh-#192 parallel flake (fails on BASE tree too; serial green every time)",
+    "gc_differential": "10/10 (incl. ast_getattr_identity_fence, gc-cycle-count)",
+    "rootscan_gc_shim": "12/12",
+    "ap_conform_values": "53/53",
+    "ap_conform_stdlib_s0": "48/50 (s016 + s031 FAIL = PRE-EXISTING on base d1dfe3c5, verified by stash)",
+    "ap_conform_gc": "19/20 (gc018 FAIL = PRE-EXISTING documented drift, verified on base)",
+    "clippy": "no new errors from leaf files",
+    "cargo_fmt": "leaf files clean; ap-run/interp.rs drift PRE-EXISTING on base"
+  },
+  "verdict": "LAND DEFAULT-ON: 1MiB row 1.165x median quiet-window on/off (all legs >= 1.0) clears the >=1.15x rows-measured rule pre-registered in plans/hot-path-parity/NEXT-NURSERY-DESIGN.md; 48KiB 1.041x below bar but no row regressed."
+}

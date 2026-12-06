@@ -130,6 +130,13 @@ tier-0 walk floor (tier-1 = Plan 02.05), str.join/split, sha256/md5
 backend class. Queued not-dispatched: hp-inlinecache, hp-typeddict
 (gated on re-measure), hp-micro.
 
+## PERF-P10 series (primitive-perf/PRICED leaves, worktree .wt/perf-p10-fastpath)
+
+| leaf | status |
+|---|---|
+| p10-nursery (PyDict-shaped nursery) | MERGED (parent chain; report plans/primitive-perf/PERF-P10-NURSERY-REPORT.md — 48KiB 1.041x / 1MiB 1.165x on/off, prices the insert fast path) |
+| p10-fastpath (parse-local uncontended insert) | DONE on branch perf-p10-fastpath (d04d936b perf + e5cf1d52 docs) — ParseLocalDict parse-local builder (ap-obj dict.rs) + json parse_object/finish_object rewire: per-insert Mutex try_lock + #172 abstention probe + replay + epoch bump + key/value clones replaced by plain-array open addressing with the growth path's EXACT table shape, sealed once per object; APX_JSON_NURSERY composable at the seal site (classic registers / nursery defers to root registration). Rows (3-run median, load <= 7.1): 48KiB 1.070x on/off (0.0969 -> 0.1037 GB/s, 0.478x -> 0.512x vs CPython), 1MiB 1.099x (0.1100 -> 0.1209 GB/s, 0.607x -> 0.667x) — all legs >= 1.0 both rows. Gates: fix_json 146/146 x3 modes (default / NURSERY=0 / NURSERY=1 forced), smoke byte-identical vs CPython 3.14.7 (dup-key, unicode/surrogate, 50-deep, 100k-key wide), ap-obj 92/0, ap-gc 41/0, ap-run serial 673/0/1i, gc_differential 10/10, rootscan 12/12, conform values 53/53 (gc018 + s016/s031 pre-existing, base-verified). Verdict WIN (lock+probe share collected: +0.034/+0.060 vs CPython, below the +0.15-0.25 projection which bundled the scanner residual); NEXT priced lever = scanner-interned keys + Str interning pool. Report plans/primitive-perf/PERF-P10-FASTPATH-REPORT.md, capture nursery2-captures/p10f-capture-20261204.json |
+
 ## FAST-PATH plan (plans/fast-path/) — bytecode lowering to kill the walk floor
 
 New hierarchical plan created 2026-11-26 (commit 08b8bed). 8 leaves in

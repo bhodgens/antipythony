@@ -1146,7 +1146,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
 
 /// A-4 item 1: observable type name for dict-key errors — bytearray Objs
 /// report 'bytearray', not the Opaque fallback 'object'.
-pub(crate) fn key_type_name(v: &Value) -> String {
+pub fn key_type_name(v: &Value) -> String {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" {
             return "bytearray".to_string();
@@ -1750,6 +1750,140 @@ pub fn builtin_method_routed(name: &str) -> bool {
     )
 }
 
+/// gh #86: Levenshtein distance capped at `max` (early-out on rows all >max).
+fn lev_lte(a: &str, b: &str, max: usize) -> bool {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.len().abs_diff(bv.len()) > max {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    for (i, &ca) in av.iter().enumerate() {
+        let mut cur = vec![i + 1; bv.len() + 1];
+        for (j, &cb) in bv.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        if cur.iter().min().map_or(true, |m| *m > max) {
+            return false;
+        }
+        prev = cur;
+    }
+    prev[bv.len()] <= max
+}
+
+/// gh #86: bind `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` keyword args into positional slots, reproducing CPython's exact
+/// TypeErrors (arity, name/position duplication, duplicate keyword, and the
+/// unexpected-keyword text with the 3.12+ did-you-mean suggestion).
+pub fn bind_codec_kwargs(
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Vec<Value>, Flow> {
+    let total = args.len() + kwargs.len();
+    if total > 2 {
+        let kind = if args.is_empty() {
+            "keyword arguments"
+        } else {
+            "arguments"
+        };
+        return Err(raise(
+            "TypeError",
+            format!("{name}() takes at most 2 {kind} ({total} given)"),
+        ));
+    }
+    let slots = ["encoding", "errors"];
+    let mut bound: [Option<Value>; 2] = [None, None];
+    for (idx, v) in args.iter().enumerate().take(2) {
+        bound[idx] = Some(v.clone());
+    }
+    for (k, v) in kwargs {
+        let slot = match k.as_str() {
+            "encoding" => 0usize,
+            "errors" => 1usize,
+            other => {
+                let sugg = slots
+                    .iter()
+                    .find(|s| lev_lte(other, s, 2))
+                    .map(|s| format!(". Did you mean '{s}'?"))
+                    .unwrap_or_default();
+                return Err(raise(
+                    "TypeError",
+                    format!("{name}() got an unexpected keyword argument '{other}'{sugg}"),
+                ));
+            }
+        };
+        if bound[slot].is_some() {
+            // occupied by a POSITIONAL arg = name+position collision; by an
+            // earlier kw = duplicate keyword (CPython's two distinct texts).
+            let is_pos = slot < args.len();
+            return Err(raise(
+                "TypeError",
+                if is_pos {
+                    format!(
+                        "argument for {name}() given by name ('{k}') and position ({})",
+                        slot + 1
+                    )
+                } else {
+                    format!("got multiple values for keyword argument '{k}'")
+                },
+            ));
+        }
+        bound[slot] = Some(v.clone());
+    }
+    // Emit up to the LAST bound slot; an unset encoding with errors set
+    // (decode(errors='replace')) is carried as Value::None, which every
+    // downstream arm reads as "absent/default".
+    let mut merged: Vec<Value> = Vec::with_capacity(2);
+    match (bound[0].take(), bound[1].take()) {
+        (Some(v), None) => merged.push(v),
+        (Some(v0), Some(v1)) => {
+            merged.push(v0);
+            merged.push(v1);
+        }
+        (None, Some(v1)) => {
+            merged.push(Value::None);
+            merged.push(v1);
+        }
+        (None, None) => {}
+    }
+    Ok(merged)
+}
+
+/// gh #86: CPython's `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` binding for keyword args. The v0 arms below read the handler
+/// positionally ONLY, so `errors='replace'` as a KEYWORD silently ran strict
+/// (the decoder arms in mbc.rs are handler-aware but never saw the handler).
+/// This merges kwargs into the positional slots AFTER reproducing CPython's
+/// exact TypeErrors (arity, name/position duplication, unexpected-keyword
+/// with the 3.12+ did-you-mean suggestion, Levenshtein <= 2 vs the two
+/// allowed names). Returns None when the receiver/name is out of scope so
+/// the caller takes the plain positional route unchanged.
+pub fn call_method_kw(
+    interp: &Interpreter,
+    obj: &Value,
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Option<MResult> {
+    if kwargs.is_empty() || !matches!(name, "decode" | "encode") {
+        return call_method(interp, obj, name, args);
+    }
+    let scoped = matches!(
+        (obj, name),
+        (Value::Bytes(_), "decode") | (Value::Str(_), "encode")
+    );
+    if !scoped {
+        return call_method(interp, obj, name, args);
+    }
+    let merged = match bind_codec_kwargs(name, args, kwargs) {
+        Ok(m) => m,
+        Err(f) => return Some(Err(f)),
+    };
+    call_method(interp, obj, name, &merged)
+}
+
 pub fn call_method(
     interp: &Interpreter,
     obj: &Value,
@@ -1837,22 +1971,8 @@ pub fn call_method(
                 }
             })
         }
-        (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
-        (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
+        (Value::Str(s), "upper") => Some(Ok(Value::Str(str_case_fast(&s, true)))),
+        (Value::Str(s), "lower") => Some(Ok(Value::Str(str_case_fast(&s, false)))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
             // join input and needs none of the iterable protocol — read
@@ -1871,13 +1991,19 @@ pub fn call_method(
                 // the mutable-alias hazard of a joined str subclass cannot
                 // materialize (join never calls back into Python).
                 let items = l.items();
-                let mut refs: Vec<&Value> = Vec::with_capacity(items.len());
+                // perf-p06: iterate the item slice DIRECTLY (two passes:
+                // size+shape check, then write) instead of materializing a
+                // Vec<&Value> mirror first — a 48KiB join carries ~860
+                // pieces, and the mirror was a heap alloc + second copy of
+                // every pointer on the hottest row. The TypeError shape
+                // (index + type_name message) is identical.
                 let mut total = 0usize;
+                let mut all_ascii = s.is_ascii();
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
                             total += x.as_bytes().len();
-                            refs.push(p);
+                            all_ascii &= x.is_ascii();
                         }
                         other => {
                             return Some(Err(raise(
@@ -1891,7 +2017,7 @@ pub fn call_method(
                         }
                     }
                 }
-                return Some(Ok(str_join_writer(s, &refs, total)));
+                return Some(Ok(str_join_writer_items(s, &items, total, all_ascii)));
             }
             // Generic iterable path (unchanged): accepts generators, tuples,
             // dicts, and any user iterable via the public protocol.
@@ -2336,11 +2462,30 @@ pub fn call_method(
             // tuples) falls through to the generic arm UNCHANGED — its
             // exact TypeError texts are gate-pinned.
             use crate::sortcmp::Homog;
+            // P08 Smi fast path FIRST: unboxed storage means every element
+            // is `Value::Int(Int::Smi)` by the 02.09c write-gate invariant
+            // (bools/Bigs demote on write) — Homog::AllInt with an all-Smi
+            // payload is PROVEN without a boxing pass. Sort the raw i64
+            // array (no Value materialization anywhere; distinct i64s are
+            // totally ordered so an unstable sort is observationally
+            // identical — equal elements are the same value) and swap the
+            // storage back in one lock acquisition. This skips BOTH the
+            // double boxed materialization below AND the comparator
+            // entirely.
+            if let Some(mut raw) = l.raw_smi_snapshot() {
+                raw.sort_unstable();
+                l.replace_smi_raw(raw);
+                return Some(Ok(Value::None));
+            }
+            // P08: ONE materialization. The old body did `l.items()` for
+            // the classify pass, dropped it, then `l.items().to_vec()` —
+            // for an unboxed list EACH acquisition materializes a full
+            // boxed snapshot, so every sort paid the boxing twice.
             let items_snap = l.items();
             match crate::sortcmp::classify(&items_snap) {
                 Homog::AllInt | Homog::AllStr | Homog::AllFloat | Homog::MixedNumeric => {
+                    let mut items = items_snap.to_vec();
                     drop(items_snap);
-                    let mut items = l.items().to_vec();
                     let cmp = match crate::sortcmp::classify(&items) {
                         Homog::AllInt => crate::sortcmp::SortCmp::RawInt,
                         Homog::AllStr => crate::sortcmp::SortCmp::RawStr,
@@ -2363,10 +2508,10 @@ pub fn call_method(
                     if let Some(f) = cmp_err {
                         return Some(Err(f));
                     }
-                    l.clear();
-                    for it in items {
-                        l.append(it);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append = N+1
+                    // lock acquisitions). Boxed arm: the sorted Vec<Value>
+                    // IS the new storage.
+                    l.replace_items(items);
                     return Some(Ok(Value::None));
                 }
                 crate::sortcmp::Homog::Other => {
@@ -2648,9 +2793,16 @@ pub fn call_method(
                 None => Some(Err(raise("KeyError", format!("{k:?}")))),
             }
         }
-        (Value::Dict(d), "__contains__") => {
+        (Value::Dict(_), "__contains__") => {
             let k = one_arg(args)?;
-            Some(Ok(Value::Bool(d.get(k).is_some())))
+            // Issue #83: route through the SAME membership engine as the
+            // `k in d` op (interp::contains Dict arm: hash-once, strict
+            // zero-mint probes, borrowed identity scan, CPython's exact
+            // dict-key TypeError text — the old arm called d.get(k),
+            // cloning the whole value handle per probe AND silently
+            // swallowing unhashable keys CPython raises for; parity with
+            // the `in` operator is now by construction).
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
         (Value::Tuple(t), "__len__") => {
@@ -2669,13 +2821,103 @@ pub fn call_method(
     r
 }
 
-/// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
-/// homogeneous-list fast path and the generic iterable path hand it the
-/// same borrowed pieces, so output bytes cannot diverge between them.
-fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+/// fp-ascii-fast (issue #136): `str.upper`/`str.lower` with a pure-ASCII
+/// guard. An all-ASCII payload (cheap `is_ascii` byte scan) maps byte-wise
+/// with no `Vec<u32>` code-point materialization — CPython's ASCII case
+/// maps are exactly `to_ascii_{upper,lower}` (ASCII has no special-case
+/// expansions). Every non-ASCII input (latin-1 accents, astral pairs, lone
+/// surrogates) keeps the B2/F1 surrogate-exact code-point walk unchanged,
+/// because only that walk can represent U+D800..U+DFFF in a Rust `char`.
+fn str_case_fast(s: &Gc<PyString>, upper: bool) -> Gc<PyString> {
+    if s.is_ascii() {
+        // O(1) repr check — an Ascii payload is pure ASCII (all bytes
+        // < 0x80) by construction, and its code points are its bytes.
+        let text = s.as_str(); // Ascii repr: a `str` by construction
+        let mapped: String = if upper {
+            text.to_ascii_uppercase()
+        } else {
+            text.to_ascii_lowercase()
+        };
+        return PyString::new(mapped);
+    }
+    PyString::from_code_points(s.code_points().into_iter().flat_map(|cp| {
+        match char::from_u32(cp) {
+            Some(c) if upper => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            None => vec![cp],
+        }
+    }))
+}
+
+/// fp-join-fast (perf-p06): the LIST-path writer. Takes the item slice
+/// behind the ItemsRef guard directly plus the caller-computed total byte
+/// length and all-ASCII verdict (one pass computed both), so the join pays
+/// no Vec<&Value> mirror alloc and no second ASCII scan. Byte output is
+/// identical to `str_join_writer`'s lanes: the ASCII lane writes the same
+/// pre-sized String, the general lane the same WTF-8 buffer.
+fn str_join_writer_items(
+    sep: &Gc<PyString>,
+    items: &[Value],
+    total: usize,
+    all_ascii: bool,
+) -> Value {
+    if all_ascii {
+        // issue #98 lane: every piece + sep proven ASCII — no surrogate is
+        // constructible, so skip the from_wtf8 UTF-8 validation. new_ascii
+        // pins the already-established fact (skips `new`'s full-buffer
+        // is_ascii rescan — a third pass over a 1MiB join).
+        let sep_s = sep.as_str();
+        let mut out = String::with_capacity(total + sep_s.len() * items.len().saturating_sub(1));
+        for (n, piece) in items.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        return Value::Str(PyString::new_ascii(out));
+    }
     // B2/F1 step 11: pieces are WTF-8 BYTES (a piece may carry a lone
-    // surrogate; a `&str` cannot). Every non-surrogate piece lands
+    // surrogate; a `str` cannot). Every non-surrogate piece lands
     // byte-identical to the old writer.
+    let sep_b = sep.as_bytes();
+    let mut out = Vec::with_capacity(total + sep_b.len() * items.len().saturating_sub(1));
+    for (n, piece) in items.iter().enumerate() {
+        if n > 0 {
+            out.extend_from_slice(sep_b);
+        }
+        if let Value::Str(x) = piece {
+            out.extend_from_slice(x.as_bytes());
+        }
+    }
+    Value::Str(PyString::from_wtf8(out))
+}
+
+/// fp-join-fast: the shared pre-sized writer for `str.join` (GENERIC
+/// iterable path: generators/tuples/dicts/user iterables via collect).
+/// The homogeneous-list path uses `str_join_writer_items` (no mirror Vec).
+/// Byte output of the two writers is identical for identical pieces.
+fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+    let sep_s = sep.as_str();
+    let ascii = sep.is_ascii()
+        && parts
+            .iter()
+            .all(|p| matches!(p, Value::Str(x) if x.is_ascii()));
+    if ascii {
+        let mut out = String::with_capacity(total + sep_s.len() * parts.len().saturating_sub(1));
+        for (n, piece) in parts.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        // perf-p06: the lane PROVED sep + every piece ASCII; new_ascii
+        // skips `new`'s redundant full-buffer is_ascii rescan.
+        return Value::Str(PyString::new_ascii(out));
+    }
     let sep = sep.as_bytes();
     let mut out = Vec::with_capacity(total + sep.len() * parts.len().saturating_sub(1));
     for (n, piece) in parts.iter().enumerate() {
@@ -2691,6 +2933,8 @@ fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value 
 
 /// B2/F1 step 11: first byte offset of `needle` in `hay` (WTF-8 safe — the
 /// needle is a valid sequence, so a match never starts mid-code-point).
+/// fp-ascii-fast (issue #136): memchr's SIMD finders answer the same
+/// offsets as the old byte-at-a-time window scan.
 fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -2698,7 +2942,10 @@ fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+    if needle.len() == 1 {
+        return memchr::memchr(needle[0], hay);
+    }
+    memchr::memmem::find(hay, needle)
 }
 
 fn one_arg(args: &[Value]) -> Option<&Value> {
@@ -3086,7 +3333,7 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
 }
 /// The type name of the first unhashable element reachable in a tuple/list
 /// (CPython's dict-key error scans members; V043 pins tuple-with-list).
-fn first_unhashable_type(key: &Value) -> Option<String> {
+pub fn first_unhashable_type(key: &Value) -> Option<String> {
     match key {
         Value::Tuple(t) => {
             for e in &t.0 {

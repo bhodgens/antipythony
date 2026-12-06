@@ -97,6 +97,9 @@ pub fn payload_alloc(key: usize, spec: usize, basicsize: usize) -> *mut c_void {
     // a previous payload_alloc malloc and its slot was just removed under
     // the lock, so no alias remains — the free is single. The returned block
     // is owned by the ce payload registry and released via payload_take.
+    // SAFETY: stale (when non-zero) is exactly one malloc from a previous
+    // payload_alloc whose registry slot was removed under this lock moments ago
+    // — single-owner free, no alias; malloc takes a non-zero size (.max(1)).
     let data = unsafe {
         if stale != 0 {
             libc::free(stale as *mut c_void);

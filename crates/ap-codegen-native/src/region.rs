@@ -10,7 +10,7 @@
 //! A REGION is a maximal stretch of blocks B_i..B_j such that:
 //! 1. every member block is ELIGIBLE (only unboxable traffic: smi
 //!    constants, LoadLocal/StoreLocal across unboxable temps, typed BinOp
-//!    (add/sub/mul/div/floordiv/mod), relational Compare, Truthy), and
+//!    (add/sub/mul/floordiv/mod), relational Compare, Truthy), and
 //! 2. the only edge from OUTSIDE the stretch into a member lands on B_i
 //!    (single entry — checked over predecessor sets).
 //!
@@ -33,6 +33,78 @@ use crate::clif::op_code;
 use crate::infer::{InferInfo, Inferred};
 use crate::runtime as rt;
 
+// ---------------------------------------------------------------------------
+// Boxed-prefix fast-path entry (the filed NEXT-TIER1-LOOPBODY lever).
+//
+// A region whose entry E > 0 can EXECUTE tier-1 if the fast-path function
+// emits blocks [0, E) through the EXISTING boxed helper-call arms (the
+// prefix is boxed-EXACT — the same helpers the twin runs — so no
+// branch-condition speculation crosses into the region: the prefix computes
+// the real conditions, which SUPERSEDES the plan-time entry==0 demotion
+// without weakening it). Prefix blocks must be RE-EXECUTABLE by the twin
+// (the failure continuation parks twin_start at the failing block) — every
+// admitted inst is pure-or-idempotent, fail-closed below.
+// ---------------------------------------------------------------------------
+
+/// Whether one inst is admissible in a BOXED PREFIX block. The prefix runs
+/// the baseline helpers, but the guard-failure / raise continuation re-runs
+/// the failing BLOCK in the twin, so every inst in it must be pure or
+/// idempotent (no user-visible side effects on re-execution). Calls, attr
+/// traffic, subscript traffic, print, and exception machinery all fail this
+/// rule (a re-run Call could double user side effects) — a body whose
+/// prefix carries one stays demoted to the twin exactly as today.
+fn prefix_eligible_inst(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Const(..)
+            | Inst::LoadLocal(..)
+            | Inst::StoreLocal(..)
+            | Inst::LoadGlobal(..)
+            // iter(obj): re-running a FAILED IterNew mints nothing; the
+            // re-run of a block whose LATER inst failed mints a second
+            // iterator only when the first succeeded — the first is then
+            // unreachable (the ctx slot is overwritten) and unreachable
+            // iterators are pruned from the host table (G1 discipline).
+            | Inst::IterNew(..)
+            | Inst::OsrPoll
+    )
+}
+
+/// Whether a block may appear in a boxed prefix (insts allowlisted above;
+/// terminator must be an internal edge, a return, or an explicit raise —
+/// all three route exactly).
+pub fn block_prefix_eligible(block: &crate::cfg::Block) -> bool {
+    block.insts.iter().all(prefix_eligible_inst)
+        && matches!(
+            block.term,
+            Some(Terminator::Goto(_))
+                | Some(Terminator::Branch(..))
+                | Some(Terminator::Return(_))
+                | Some(Terminator::Raise(..))
+        )
+}
+
+/// The boxed prefix of a region rooted at block E > 0: blocks [0, E).
+/// None when the region is rooted at 0 (no prefix) or E is out of range.
+pub fn boxed_prefix(func: &Func, entry: u32) -> Option<Vec<u32>> {
+    if entry == 0 || entry as usize > func.blocks.len() {
+        return if entry == 0 { Some(Vec::new()) } else { None };
+    }
+    Some((0..entry).collect())
+}
+
+/// Whether a region entry E > 0 satisfies the SUPERSEDED-fast-entry rule:
+/// every predecessor of E that is not a member of the region's own
+/// stretch-of-interest is block 0 (the prefix's entry edge). The prefix
+/// computes the real branch conditions in boxed code, so entering the
+/// region at E after running [0, E) is exactly the twin's control flow.
+pub fn entry_reachable_from_prefix(region: &TypedRegion, outside_preds: &[u32]) -> bool {
+    if region.entry.0 == 0 {
+        return true;
+    }
+    outside_preds.iter().all(|&p| p == 0)
+}
+
 /// One typed region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedRegion {
@@ -48,15 +120,150 @@ impl TypedRegion {
     }
 }
 
-/// Whether one BinOp opcode has i64-native typed semantics (the +-*/ plus
+/// Whether one BinOp opcode has i64-native typed semantics (the +,-,*,
 /// floordiv/mod family; div-zero and range failures side-exit). Shifts and
 /// bitops are excluded from the v0 slice (rhs-range guards are subtler;
 /// they land behind a dedicated probe later).
+///
+/// Issue #177: `OP_DIV` (Python `/`) is EXCLUDED. CPython `/` is always
+/// true division (S-01-6): `7 / 2 == 3.5`, never the truncated integer
+/// quotient `sdiv` would produce. There is no smi-exact i64 lowering for
+/// it — the boxed twin's `h_binop` `TrueDiv` arm (runtime.rs `decode_binop:
+/// OP_DIV => TrueDiv` → `true_div_int_int`) owns int/int `/` and is
+/// CPython-exact. Admitting Div here made the tier-1 fast path silently
+/// return an Int where CPython returns a Float.
 pub fn typed_binop(code: i64) -> bool {
     matches!(
         code,
-        rt::OP_ADD | rt::OP_SUB | rt::OP_MUL | rt::OP_DIV | rt::OP_FLOORDIV | rt::OP_MOD
+        rt::OP_ADD | rt::OP_SUB | rt::OP_MUL | rt::OP_FLOORDIV | rt::OP_MOD
     )
+}
+
+/// P09 tier-1 Stage B: the deterministic (block, inst) index a Subscript/
+/// StoreSubscript site occupies in the shared `specializable` walk —
+/// exactly the feedback-slot id the final lowering embeds as the site's
+/// first helper immediate (clif.rs `SiteCounter`, same order). The region
+/// finder consults the SNAPSHOTTED cell for that slot (the compile runs
+/// on the enqueueing thread — the snapshot-at-enqueue discipline, never
+/// a live-cell read).
+fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
+    use crate::clif::specializable;
+    let mut idx = 0usize;
+    for b in &func.blocks {
+        for i in &b.insts {
+            if specializable(i).is_some() {
+                if std::ptr::eq(i, target) {
+                    return idx;
+                }
+                idx += 1;
+            }
+        }
+    }
+    idx
+}
+
+/// P09 tier-1 Stage B admission probe: does the snapshot at this
+/// subscript site's feedback slot record a MONO (Dict, IntI64) pair?
+/// (The str-key shape stays OUT of the v0 region slice: the unboxed key
+/// is an i64 register by construction — a Str key cannot occupy it.)
+pub fn mono_dict_int_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
+    use crate::feedback::{FeedbackState, TypeTag};
+    // The snapshots ride the InferInfo-adjacent path: the finder has no
+    // snapshot parameter today, so Stage B threads them via a
+    // thread-local SET by compile_tier1 before plan_function (single-
+    // threaded compile: the pon snapshot discipline already guarantees
+    // the compiler thread owns them). See region_snapshots below.
+    let snaps = region_snapshots();
+    let slot = subscript_site_index(func, inst);
+    let Some(s) = snaps.get(slot) else {
+        return false;
+    };
+    s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
+}
+
+/// Boxed-prefix lever: is this LoadGlobal site's snapshot Mono(Dict, _)?
+/// The deterministic site walk is the shared `specializable` order (the
+/// same counter SlotPlan::assign and subscript_site_index use).
+pub fn mono_dict_global_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
+    use crate::feedback::{FeedbackState, TypeTag};
+    let snaps = region_snapshots();
+    let slot = subscript_site_index(func, inst);
+    let Some(s) = snaps.get(slot) else {
+        return false;
+    };
+    s.state == FeedbackState::Mono && matches!(s.tags, Some((TypeTag::Dict, _)))
+}
+
+/// Whether this LoadGlobal's dst temp feeds ONLY Subscript/DictGet obj
+/// operands within its own block (temps are block-local — the statement-
+/// tree lowering defines and consumes each temp in one block).
+fn global_feeds_dict_operands(block: &crate::cfg::Block, inst: &crate::cfg::Inst) -> bool {
+    let Inst::LoadGlobal(_, dst) = inst else {
+        return false;
+    };
+    let mut seen = false;
+    for i in &block.insts {
+        if std::ptr::eq(i, inst) {
+            seen = true;
+            continue;
+        }
+        if seen {
+            match i {
+                Inst::Subscript(o, k, d) | Inst::DictGet(o, k, _, d) => {
+                    if o.0 == dst.0 {
+                        continue;
+                    }
+                    if k.0 == dst.0 || d.0 == dst.0 {
+                        return false;
+                    }
+                }
+                other => {
+                    if inst_touches_temp(other, dst.0) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Whether one inst touches temp `t` in ANY position (conservative).
+fn inst_touches_temp(inst: &Inst, t: u32) -> bool {
+    let mut reads = Vec::new();
+    collect_read_temps(inst, &mut reads);
+    reads.contains(&t)
+}
+
+/// Stage-B snapshot carriage: compile_tier1 stores the snapshot slice
+/// before plan_function runs; the finder reads it. NOT a global mutable
+/// cell in the pon sense — it lives for one compile call on the compile
+/// thread (tiered compiles are sequential today; the driver is the only
+/// compiler and processes one request at a time).
+fn region_snapshots() -> std::vec::Vec<crate::feedback::CellSnapshot> {
+    SUBSCRIPT_SNAPSHOTS.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    static SUBSCRIPT_SNAPSHOTS: std::cell::RefCell<
+        std::vec::Vec<crate::feedback::CellSnapshot>,
+    > = std::cell::RefCell::new(std::vec::Vec::new());
+}
+
+/// Publish the snapshot slice for the NEXT plan_function call on this
+/// thread (compile_tier1 calls this immediately before plan_function).
+pub fn set_region_snapshots(snaps: std::vec::Vec<crate::feedback::CellSnapshot>) {
+    SUBSCRIPT_SNAPSHOTS.with(|s| *s.borrow_mut() = snaps);
+}
+
+/// Whether one BinOp opcode has i64-native AUGMENTED semantics (P09
+/// Stage B): `x op= e` lowers typed as the identical smi arithmetic.
+/// The aug-vs-plain divergence classes (list `+=` aliasing, `__iadd__`
+/// dunders, str/float coercion) all have NON-smi operands on at least one
+/// side — the unboxable admission below rejects them — so the typed
+/// reading of these opcodes is value-exact for every admitted pair.
+pub fn typed_augop(code: i64) -> bool {
+    typed_binop(code)
 }
 
 /// Whether a block may be a REGION MEMBER given the inferred temp types.
@@ -71,6 +278,23 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
                     return false;
                 }
             }
+            // Boxed-prefix lever: a DICT-valued global load. The bench
+            // get/getitem bodies read the receiver (a module global)
+            // INSIDE the loop body; a blanket LoadGlobal poison kept the
+            // body block out of the head chain forever. Admitted ONLY in
+            // the exact dict-operand shape: the site's feedback snapshot
+            // is Mono(Dict, _) (a dict-valued global) AND the dst temp
+            // feeds only Subscript/DictGet obj operands (the typed seams
+            // read the temp's ctx slot and re-check the Dict tag PER
+            // ACCESS — a global rebinding to a non-dict between the load
+            // and the access side-exits to the twin, exact). Failure
+            // route: the load itself raises NameError → twin continuation
+            // at the block (exact).
+            Inst::LoadGlobal(..) => {
+                if !mono_dict_global_site(func, inst) || !global_feeds_dict_operands(block, inst) {
+                    return false;
+                }
+            }
             Inst::StoreLocal(s, _) => {
                 if !temp_unboxable(info, *s) {
                     return false;
@@ -80,6 +304,16 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // Typed arithmetic: both operands must be unboxable.
             Inst::BinOp(op, a, b, _) => {
                 if !typed_binop(op_code(*op))
+                    || !temp_unboxable(info, *a)
+                    || !temp_unboxable(info, *b)
+                {
+                    return false;
+                }
+            }
+            // P09 Stage B: `x op= e` types identically (the fast path
+            // lowers it as the same smi arithmetic; see typed_augop).
+            Inst::AugOp(op, a, b, _) => {
+                if !typed_augop(op_code(*op))
                     || !temp_unboxable(info, *a)
                     || !temp_unboxable(info, *b)
                 {
@@ -102,14 +336,20 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
                     return false;
                 }
             }
+            // Tier-1 loop-body leaf: `x is [not] None` over an unboxable
+            // temp is a pure register compare on the fast path (cfg.rs
+            // Inst::IsNone) — the boxed None never enters the region body.
+            Inst::IsNone(a, _, _) => {
+                if !temp_unboxable(info, *a) && !fused_dictget_isnone_covers(func, block, a) {
+                    return false;
+                }
+            }
             // Anything observable or raiseable: out. (Non-smi constants
             // — Str/Float/Bool/None — are boxed protocol values: out.)
+            // LoadGlobal is handled ABOVE (the dict-operand admission).
             Inst::Call(..)
-            | Inst::LoadGlobal(..)
             | Inst::LoadAttr(..)
             | Inst::StoreAttr(..)
-            | Inst::Subscript(..)
-            | Inst::StoreSubscript(..)
             | Inst::Print(..)
             | Inst::PushExcInfo(_)
             | Inst::PopExcInfo(_)
@@ -118,14 +358,72 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             | Inst::ClearExc
             | Inst::Reraise
             | Inst::SuspendMarker
-            | Inst::OsrPoll
             // hp-forloop: iterator protocol steps are boxed host calls —
-            // never region members (the for-loop's TYPED body region still
-            // forms in its own blocks).
-            | Inst::IterNew(..)
-            | Inst::IterNext(..)
-            | Inst::UnaryOp(..)
-            | Inst::Const(..) => return false,
+            // never region members EXCEPT the tier-1 loop-body lever's
+            // TYPED IterNext: the fixed For-head desugar shape (OsrPoll +
+            // IterNext first in the block) lowers through the typed seam
+            // h_iter_next_t (raw smi value out / st slots written;
+            // non-smi value, exhaustion, and exceptions route exactly —
+            // see clif.rs's IterNext arm). Any OTHER IterNext stays out.
+            | Inst::IterNew(..) => {
+                // handled below for IterNext; IterNew always out
+                return false;
+            }
+            | Inst::UnaryOp(..) => return false,
+            Inst::IterNext(..) => {
+                if !block_is_for_head(func, bi) {
+                    return false;
+                }
+            }
+            // Any other non-smi constant (the classic region poison).
+            Inst::Const(..) => return false,
+            // ---- P09 tier-1 Stage B: guarded dict-subscript admission ----
+            // Subscript/StoreSubscript become REGION-ELIGIBLE under the
+            // feasibility-study Stage B rule: the KEY temp must be
+            // unboxable (an i64 register — the smi guard proves it's a
+            // dict-int key every access) AND the site's feedback cell
+            // records MONO (Dict, IntI64). The obj operand stays a ctx-slot
+            // read: the typed seam re-checks the Dict tag PER ACCESS
+            // (h_subscript_dict_t / h_set_subscript_dict_t) and side-exits
+            // on any flip — a miss/unhashable/tuple-key deopts to the twin,
+            // which recomputes with exact semantics (exact KeyError
+            // rendering there). Str-key sites fail the Mono probe here
+            // (the key temp would be a boxed Str — not unboxable anyway).
+            Inst::Subscript(_, k, _) => {
+                if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+            }
+            Inst::StoreSubscript(_, k, _) => {
+                if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+            }
+            // Tier-1 loop-body leaf: the FUSED `d.get(k) is not None`
+            // superinstruction. DictGet is admitted ONLY in the exact
+            // fused shape (no default temp; its result temp feeds an
+            // IsNone(neg=true) LATER IN THE SAME BLOCK whose bit is the
+            // block terminator's Branch condition — temps are block-local
+            // so the pairing is static). The typed seam
+            // (h_dict_get_isnone_t) runs ONE probe: miss → 0, hit with the
+            // None singleton value → 0 (`is not None` is False — exact),
+            // hit with any other value → 1; unhashable/non-dict → the twin
+            // (exact TypeError/value semantics there). The boxed IsNone in
+            // the block is consumed by the emitter (clif.rs typed arm).
+            Inst::DictGet(..) => {
+                if !fused_dictget_isnone_shape(block, inst) {
+                    return false;
+                }
+            }
+            // The OSR back-edge poll degrades to a NO-OP inside a typed
+            // region (Stage B): the fast path never OSRs out of itself —
+            // the region IS the optimized code the poll would look for.
+            // The TWIN still executes the poll normally (its emit arm is
+            // unchanged), so OSR into the loop re-enters the baseline,
+            // which runs the boxedd shape until the next call boundary
+            // re-dispatches to the fast path. Loop coverage (below) more
+            // than compensates.
+            Inst::OsrPoll => {}
         }
     }
     // Terminator: Goto/Branch/Return are internal edges or typed exits;
@@ -141,6 +439,75 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             block.term,
             Some(Terminator::Goto(_)) | Some(Terminator::Branch(..)) | Some(Terminator::Return(_))
         )
+}
+
+/// Tier-1 loop-body leaf: the exact FUSED `d.get(k) is not None` shape —
+/// `inst` is a DictGet with NO default whose dst feeds an IsNone(neg=true)
+/// later in the SAME block, whose bit is that block's Branch condition
+/// (temps are block-local in the statement-tree lowering, so the pairing
+/// is purely positional). Fail-closed: any other DictGet stays boxed.
+fn fused_dictget_isnone_shape(block: &crate::cfg::Block, inst: &Inst) -> bool {
+    let Inst::DictGet(_, _, dv, dst) = inst else {
+        return false;
+    };
+    if dv.is_some() {
+        return false;
+    }
+    // Scan forward from the DictGet for its consuming IsNone.
+    let mut seen = false;
+    for i in &block.insts {
+        if std::ptr::eq(i, inst) {
+            seen = true;
+            continue;
+        }
+        if seen {
+            if let Inst::IsNone(a, bit, neg) = i {
+                if a.0 == dst.0 && *neg {
+                    // The bit must be the block terminator's Branch cond.
+                    return matches!(&block.term, Some(Terminator::Branch(c, _, _)) if c.0 == bit.0);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a fused DictGet+IsNone pair covers this IsNone's operand (the
+/// operand is a BOXED temp — the DictGet result — but the pair's typed seam
+/// computes the bit, so the block stays eligible).
+fn fused_dictget_isnone_covers(
+    _func: &Func,
+    block: &crate::cfg::Block,
+    a: &crate::cfg::TempId,
+) -> bool {
+    // A fused pair exists in this block whose IsNone reads `a`.
+    for (idx, i) in block.insts.iter().enumerate() {
+        if let Inst::DictGet(..) = i {
+            if fused_dictget_isnone_shape(block, i) {
+                // The paired IsNone must be the one reading `a`.
+                for j in &block.insts[idx + 1..] {
+                    if let Inst::IsNone(aa, _, true) = j {
+                        if aa.0 == a.0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Tier-1 loop-body leaf: the for-loop HEAD signature — OsrPoll + IterNext
+/// at the top of the block (the fixed desugar cfg.rs Stmt::For mints).
+/// Used by find_regions' head-chain admission (fail-closed gate: only the
+/// exact for-head shape qualifies).
+fn block_is_for_head(func: &Func, bi: usize) -> bool {
+    matches!(func.blocks[bi].insts.first(), Some(Inst::OsrPoll))
+        && func.blocks[bi]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::IterNext(..)))
 }
 
 fn temp_unboxable(info: &InferInfo, t: crate::cfg::TempId) -> bool {
@@ -198,12 +565,50 @@ pub fn find_regions(func: &Func, info: &InferInfo) -> Vec<TypedRegion> {
         }
         // Single-entry: every predecessor of an INTERIOR member (i+1..=j)
         // must itself be a member; else shrink from the right.
+        // P09 Stage B loop tolerance: a predecessor == i (the region's own
+        // entry block) is ADMITTED when it is the loop back-edge shape —
+        // some member's terminator branches back to the head. The fast
+        // path's entry guard chain re-runs on every back-edge arrival (the
+        // guards ARE the per-iteration re-check, the same value-guard
+        // convention that re-runs them per region load), so re-entry is
+        // sound; execution just re-pays the guard chain per iteration,
+        // which is exactly what the region is for. Soundness note: the
+        // pred==i edges considered here only ever depart from members
+        // (block ids are topologically lowered — the structured tree emits
+        // the back-edge from the body, which sits INSIDE this stretch by
+        // construction), so no outside path can reach a mid-region entry
+        // through this tolerance: any other external pred of an interior
+        // member still disqualifies exactly as before.
+        let back_edge_to_head = preds[i]
+            .iter()
+            .any(|&p| (p as usize) > i && (p as usize) <= j);
+        // Tier-1 loop-body leaf: the For-LOOP HEAD CHAIN admission. A
+        // for-loop lowers as a fixed chain: head (OsrPoll + IterNext),
+        // body (the eligible payload), latch (Goto head). With the payload
+        // eligible, the maximal contiguous eligible stretch can OPEN at
+        // the head block (i == loop head) whose extra predecessor is the
+        // ENTRY edge from the boxed prologue block (IterNew, always
+        // ineligible — it is a boxed host call) while the interior members
+        // close the cycle back to the head (the latch). The head chain is
+        // sound as a region BECAUSE that entry edge is the single outside
+        // edge INTO i (the region contract; any other outside pred still
+        // disqualifies via the interior check), and the latch back-edge is
+        // the already-admitted loop tolerance (the entry guard chain
+        // re-runs per back-edge arrival — the per-iteration value
+        // re-check). Without this, the for-loop's IterNext dispatch (one
+        // boxed host call per ELEMENT) stays outside every region and the
+        // bench dict get/getitem/iter rows keep their dispatch-floor FAILs.
+        let for_head_chain = block_is_for_head(func, i) && preds[i].iter().any(|&p| p == 0);
         let mut end = j;
         while end > i {
             let interior_ok = ((i + 1)..=end).all(|m| {
-                preds[m]
-                    .iter()
-                    .all(|p| (*p as usize) >= i && (*p as usize) <= end)
+                preds[m].iter().all(|&p| {
+                    let p = p as usize;
+                    (p >= i && p <= end)
+                        || (back_edge_to_head && p == i)
+                        // The for-head's outside pred: block 0's entry Goto.
+                        || (for_head_chain && m == i && p == 0)
+                })
             });
             if interior_ok {
                 break;
@@ -252,16 +657,18 @@ fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static s
             Inst::LoadGlobal(..) => "global load",
             Inst::LoadAttr(..) => "attr load",
             Inst::StoreAttr(..) => "attr store",
-            Inst::Subscript(..) => "subscript",
-            Inst::StoreSubscript(..) => "subscript store",
+            Inst::Subscript(..) => "subscript (site feedback not Mono(Dict,Int))",
+            Inst::StoreSubscript(..) => "subscript store (site feedback not Mono(Dict,Int))",
             Inst::Print(..) => "print",
+            Inst::DictGet(..) => "fused dict.get",
             Inst::PushExcInfo(_) | Inst::PopExcInfo(_) | Inst::MatchExc(..) | Inst::Reraise => {
                 "exception machinery"
             }
             Inst::StageExc(_) | Inst::ClearExc => "exception state",
             Inst::SuspendMarker => "generator suspend",
             Inst::OsrPoll => "osr poll",
-            Inst::IterNew(..) | Inst::IterNext(..) => "iterator protocol",
+            Inst::IterNew(..) => "iterator protocol",
+            Inst::IterNext(..) => "iter-next (not the For-head shape)",
             Inst::Const(..) => "non-smi constant",
             Inst::BinOp(op, ..) if !typed_binop(op_code(*op)) => "untyped binop",
             Inst::BinOp(_, a, ..) if !temp_unboxable(info, *a) => "untyped binop operand",
@@ -274,5 +681,123 @@ fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static s
         Some(Terminator::Suspend(..)) => "suspend edge",
         Some(Terminator::Unreachable) | None => "unterminated",
         _ => "mixed eligibility",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dict-aware slot classification (the boxed-prefix lever's entry-guard
+// half). A ctx slot whose region loads feed ONLY Subscript/DictGet obj
+// operands holds a DICT at runtime — the smi entry guard would sentinel on
+// the first iteration and the whole region would never run. Those slots
+// are guarded with h_slot_dict_v at entry (and their in-region LoadLocal
+// emits no smi guard: the typed seams read the obj from the ctx slot and
+// re-check the Dict tag PER ACCESS — the value-level guard convention).
+// ---------------------------------------------------------------------------
+
+/// The ctx slots the region loads through the DICT guard: locals read by
+/// LoadLocal inside the region whose dst temp feeds ONLY Subscript /
+/// StoreSubscript / DictGet obj operands. A slot that ALSO feeds anything
+/// else (arith, store, other consumers) stays on the smi-guard list —
+/// fail-closed (the seam reads the slot either way; the guard choice only
+/// decides which failure the first bad value takes).
+pub fn dict_guard_slots(func: &Func, region: &TypedRegion) -> Vec<u32> {
+    // obj-operand temps: what Subscript/DictGet read positionally.
+    let mut obj_temps: Vec<u32> = Vec::new();
+    for &b in &region.blocks {
+        for inst in &func.blocks[b as usize].insts {
+            match inst {
+                Inst::Subscript(o, ..) | Inst::DictGet(o, ..) => {
+                    if !obj_temps.contains(&o.0) {
+                        obj_temps.push(o.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // For each LoadLocal: its dst is dict-only when it is an obj temp AND
+    // no other inst consumes it in a non-obj position. The fail-closed
+    // conservative filter: enumerate EVERY positional read of the temp
+    // (temps are block-local, so one pass over the region suffices).
+    let mut slots = std::collections::BTreeSet::new();
+    for &b in &region.blocks {
+        for inst in &func.blocks[b as usize].insts {
+            if let Inst::LoadLocal(src, d) = inst {
+                if obj_temps.contains(&d.0) && temp_reads_all_non_obj(func, region, d.0) {
+                    slots.insert(src.0);
+                }
+            }
+        }
+    }
+    slots.into_iter().collect()
+}
+
+/// Whether every positional read of temp `t` in the region is a
+/// Subscript/DictGet OBJ operand (the obj position of those seams).
+fn temp_reads_all_non_obj(func: &Func, region: &TypedRegion, t: u32) -> bool {
+    for &b in &region.blocks {
+        for inst in &func.blocks[b as usize].insts {
+            match inst {
+                Inst::Subscript(o, _, _) | Inst::DictGet(o, _, _, _) => {
+                    if o.0 == t {
+                        continue; // the obj position — fine
+                    }
+                    // key/dst positions must not read t either
+                    if inst_reads_temp(inst, t) {
+                        return false;
+                    }
+                }
+                other => {
+                    if inst_reads_temp(other, t) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether one inst reads temp `t` in ANY operand position (conservative:
+/// includes dst positions — a re-read of the dst is still a read).
+fn inst_reads_temp(inst: &Inst, t: u32) -> bool {
+    let mut reads = Vec::new();
+    collect_read_temps(inst, &mut reads);
+    reads.contains(&t)
+}
+
+fn collect_read_temps(inst: &Inst, out: &mut Vec<u32>) {
+    match inst {
+        Inst::LoadLocal(_, d) | Inst::Const(_, d) => out.push(d.0),
+        Inst::StoreLocal(s, _) => out.push(s.0),
+        Inst::LoadGlobal(_, d) => out.push(d.0),
+        Inst::IsNone(a, d, _) | Inst::Truthy(a, d) => {
+            out.push(a.0);
+            out.push(d.0);
+        }
+        Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
+            out.push(a.0);
+            out.push(b.0);
+            out.push(d.0);
+        }
+        Inst::UnaryOp(_, a, d) => {
+            out.push(a.0);
+            out.push(d.0);
+        }
+        Inst::Subscript(o, k, d) | Inst::DictGet(o, k, _, d) => {
+            out.push(o.0);
+            out.push(k.0);
+            out.push(d.0);
+        }
+        Inst::IterNext(it, d, st) => {
+            out.push(it.0);
+            out.push(d.0);
+            out.push(st.0);
+        }
+        Inst::IterNew(s, d) => {
+            out.push(s.0);
+            out.push(d.0);
+        }
+        _ => {}
     }
 }

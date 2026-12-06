@@ -46,6 +46,14 @@ pub enum IterState {
     /// G1: tuple variant (immutable; the Arc shares the backing Vec).
     SharedTuple(Gc<Tuple>, usize),
     /// range: integer cursor with start/stop/step.
+    ///
+    /// #176: `big` is the DORMANT bigint-cursor escape hatch (zero writers
+    /// today — `builtin_range` clamps bigint bounds to the i64 extremes, the
+    /// documented v0 divergence). The i64 cursor is CPython-exact WITHOUT it:
+    /// every reachable stop is an i64 (clamped), and the pull arm terminates
+    /// the iteration the moment `cur + step` would overflow i64 (see the
+    /// domain argument there). Wiring `big` would only matter if bigint
+    /// stop values became representable — residual, tracked in #176.
     Range {
         cur: i64,
         stop: i64,
@@ -53,7 +61,26 @@ pub enum IterState {
         big: Option<(Int, Int, Int)>,
     },
     /// Dict key iteration (insertion order).
-    DictKeys(std::vec::IntoIter<Value>),
+    ///
+    /// D1 (P09): LIVE epoch-validated cursor — replaced the old
+    /// `DictKeys(std::vec::IntoIter<Value>)` full-Vec snapshot (one lock
+    /// + N Value clones at iter() time, amortized per pull; the P09 iter
+    /// row's 144 ns/elem). The cursor walks `PyDict::next_key`'s pull
+    /// API in place: one lock + one Value clone PER PULL, validated
+    /// against the Stage C mutation epoch + live count.
+    ///
+    /// Error channel: `next_key` can reject (CPython's
+    /// `RuntimeError: dictionary changed size during iteration` at the
+    /// pull boundary). `PyIterator::next` returns `Option<Value>`, so
+    /// the rejection parks in `DictCursorError` on the iterator (see
+    /// `PyIterator::take_dict_error`) and the PULL SITES convert it:
+    /// interp.rs pull_iter_inner / bytecode_interp.rs ForNext fast path
+    /// / builtins.rs next_registered map it to Flow::Raise — the
+    /// state is STICKY, so every later pull of this iterator errs
+    /// again (probed CPython 3.14.7 behavior). Exhaustion disarms the
+    /// cursor (done flag inside DictCursor) and re-pulls answer None
+    /// — no error, mutation-after-exhaustion included.
+    DictCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
     /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
     /// eagerly minted one PyString per code point at iter() time (a 10MB
     /// string cost 10M GC allocations before the for-loop's first step).
@@ -118,6 +145,12 @@ pub struct PyIterator {
     /// values its state pins (the old full-container Seq snapshot) instead
     /// of pinning them for process life.
     pub table_id: std::cell::Cell<Option<u64>>,
+    /// D1: parked dict-cursor rejection (see IterState::DictCursor).
+    /// Some = the LAST pull was rejected (CPython's RuntimeError
+    /// boundary). The pull sites take() it and raise; it is NOT
+    /// refreshed by later pulls (the cursor is sticky-poisoned inside
+    /// DictCursor, so the pull answer itself carries the state).
+    pub dict_error: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -183,7 +216,19 @@ impl PyIterator {
             range_cursor: std::sync::atomic::AtomicI64::new(cur),
             range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
+            dict_error: std::cell::Cell::new(false),
         })
+    }
+
+    /// D1: take the parked dict-cursor rejection, if any. The PULL
+    /// SITES call this when a pull answered None: Some means the pull
+    /// was CPython's `dictionary changed size during iteration`
+    /// boundary (raise instead of exhaustion). Cell take keeps the
+    /// sticky behavior inside DictCursor (its poisoned flag makes every
+    /// later pull park again), so re-reading this is only needed once
+    /// per rejected pull.
+    pub fn take_dict_error(&self) -> bool {
+        self.dict_error.replace(false)
     }
 
     /// Build an iterator over any iterable Value. Returns Err for
@@ -197,8 +242,16 @@ impl PyIterator {
             Value::Str(s) => Ok(PyIterator::new(IterState::StrChars(s.clone(), 0))),
             Value::Bytes(b) => Ok(PyIterator::new(IterState::BytesCursor(b.clone(), 0))),
             Value::Dict(d) => {
-                let keys = d.keys();
-                Ok(PyIterator::new(IterState::DictKeys(keys.into_iter())))
+                // D1 (P09): LIVE cursor — the old arm snapshotted
+                // d.keys() (full Vec of Value clones) here. The cursor
+                // stamps (epoch, used) under the state guard and pulls
+                // entries in place; a size change mid-iteration parks
+                // the sticky rejection the pull sites convert to
+                // CPython's exact RuntimeError.
+                Ok(PyIterator::new(IterState::DictCursor(
+                    d.clone(),
+                    d.dict_cursor(),
+                )))
             }
             Value::Set(s) | Value::Frozen(s) => {
                 Ok(PyIterator::new(IterState::SetCursor(s.clone(), None, 0)))
@@ -363,13 +416,60 @@ impl PyIterator {
                 };
                 if cont {
                     let v = *cur;
-                    *cur += *step;
-                    Some(Value::Int(Int::Smi(v)))
+                    // #176: the advance was unchecked (`*cur += *step`) — in
+                    // release i64 wrapping made a past-stop cursor negative,
+                    // the next cont-check passed, and the loop cycled through
+                    // wrong values forever (`range(0, 2**63-1, 2**62)` yielded
+                    // 0, 2**62, -2**62, 0, ...). Terminate on overflow instead,
+                    // which is CPython-EXACT for this cursor design:
+                    //   * step > 0 (forward cont-check `cur < stop` passed):
+                    //     cur + step > i64::MAX, and every reachable stop is
+                    //     an i64 (builtin_range clamps bigint bounds), so the
+                    //     true next value > i64::MAX >= stop — CPython's
+                    //     bigint-indexed range would fail its own `v < stop`
+                    //     check on the very next element. Stop = correct.
+                    //   * step < 0 is symmetric: cur + step < i64::MIN <= stop
+                    //     (i64-domain stop), CPython also terminates.
+                    //   * step == 0 is impossible here (range() rejects it).
+                    // The overflow only fires on the FINAL advance (the value
+                    // already yielded as `v` passed the cont-check, and the
+                    // proof above shows no in-bounds value follows), so no
+                    // legitimate element is ever dropped.
+                    match cur.checked_add(*step) {
+                        Some(next) => {
+                            *cur = next;
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                        None => {
+                            // Final element delivered: park the cursor at the
+                            // extreme so every future pull fails the
+                            // cont-check (stop is an i64, so `i64::MAX < stop`
+                            // / `i64::MIN > stop` are both false) and the
+                            // iterator reports exhaustion from here on.
+                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                    }
                 } else {
                     None
                 }
             }
-            IterState::DictKeys(it) => it.next(),
+            IterState::DictCursor(d, cur) => {
+                // D1: epoch-validated in-place pull. A size-change
+                // rejection parks the sticky marker on the iterator
+                // (Cell — the state Mutex guard must not be held across
+                // the caller's error handling) and answers None HERE so
+                // the plain Option pull sites see exhaustion-shaped
+                // silence; the pull sites (pull_iter_inner / ForNext /
+                // next_registered) consult take_dict_error() and raise.
+                match d.next_key(cur) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
             // M05: lazy str char iteration — decode exactly one char per pull
             // (byte-offset cursor; the WTF-8/surrogate domain is the raw str,
             // and Rust's char_indices-style decode matches the old
@@ -487,7 +587,7 @@ impl PyIterator {
             // special-case handles it before this method is consulted.
             IterState::CallFn { .. } => None,
         };
-        if out.is_none() {
+        if out.is_none() && !self.dict_error.get() {
             // Fence-perf fix 2026-11-06: exhausted iterator — detach own
             // table entry NOW. The table holds a STRONG handle, so the F5
             // Drop hook can never fire for table-inserted iterators; a
@@ -497,6 +597,10 @@ impl PyIterator {
             // iterations). Removing at exhaustion is safe: a later pull on
             // an exhausted iterator is None either way; pulls for def-gens
             // route through gen_pull (generator registry), not this table.
+            //
+            // D1: NOT on a dict-cursor rejection — the poisoned iterator
+            // is still live in CPython (di_used = -1; later next()s keep
+            // raising), so its table entry must survive.
             if let Some(id) = self.table_id.get() {
                 // Defer via DEAD_ITER_IDS (inline removal here can race the
                 // caller's interp.iterators borrow). The next iterable_of /

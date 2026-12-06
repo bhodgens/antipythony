@@ -136,6 +136,20 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),
             Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => (vec![*a, *b], vec![*d]),
+            // P09 Stage B: `x op= e` — reads BOTH operands (the old x and
+            // the rhs), writes the result temp. Same lattice as BinOp.
+            Inst::AugOp(_, a, b, d) => (vec![*a, *b], vec![*d]),
+            // P09 Stage B: fused d.get — same read shape as the operands.
+            Inst::DictGet(o, k, dv, d) => {
+                let mut r = vec![*o, *k, *d];
+                if let Some(dv) = dv {
+                    r.push(*dv);
+                }
+                (r, vec![*d])
+            }
+            // Tier-1 loop-body leaf: `x is [not] None` — reads the operand,
+            // writes the bit.
+            Inst::IsNone(a, d, _) => (vec![*a], vec![*d]),
             Inst::Call(f, args, d) => {
                 let mut r = vec![*f];
                 r.extend(args.iter().copied());
@@ -382,12 +396,24 @@ fn reads_of(i: &Inst) -> Vec<TempId> {
         | Inst::LoadGlobal(_, d)
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
+        // Tier-1 loop-body leaf: IsNone reads the operand, writes the bit.
+        | Inst::IsNone(_, d, _)
         | Inst::Truthy(_, d)
         | Inst::UnaryOp(_, _, d) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::StoreAttr(o, _, v) => vec![*o, *v],
         Inst::StoreSubscript(o, k, v) => vec![*o, *k, *v],
         Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        // P09 Stage B: same read lattice as BinOp.
+        Inst::AugOp(_, a, b, d) => vec![*a, *b, *d],
+        // P09 Stage B: fused d.get — same read shape as the operands.
+        Inst::DictGet(o, k, dv, d) => {
+            let mut r = vec![*o, *k, *d];
+            if let Some(dv) = dv {
+                r.push(*dv);
+            }
+            r
+        }
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());
@@ -419,6 +445,8 @@ fn writes_of(i: &Inst) -> Vec<TempId> {
         | Inst::LoadGlobal(_, d)
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
+        // Tier-1 loop-body leaf: fresh bool def.
+        | Inst::IsNone(_, d, _)
         | Inst::Truthy(_, d)
         | Inst::UnaryOp(_, _, d)
         | Inst::BinOp(_, _, _, d)

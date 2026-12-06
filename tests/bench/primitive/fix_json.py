@@ -130,7 +130,20 @@ def build_cases():
             "-", "-x", ".5", "tru", "nul", "fals", "undefined",
             "[1,2", '"\\u12g4"', '"\\u12"', "[1,2]]", "x", "[}",
             "[01]", "01", "1e", "1e+", "1.", '"abc',
-            '{"a":1 "b":2}', "{'single': 1}"]
+            '{"a":1 "b":2}', "{'single': 1}",
+            # issue #67 (span scanner): control byte BEFORE the closing
+            # quote (memchr2 hits the quote; the SWAR control check must
+            # win with "Invalid control character" at the control pos)
+            '"ab\tcd"', '["x\ny"]', '{"k":"\x01"}',
+            # long digit runs crossing SWAR word boundaries (len%8 shapes)
+            "12345678901234567890123", "0.123456789012345678901234567890",
+            "1e1234567890", "12345678", "123456789", "-123456789012345678901",
+            # whitespace-heavy docs (skip_ws bulk path) + ws before EOF
+            "  [ 1 , 2 ]  ", "{\n \"a\" : 1\n}", "\t\ttru",
+            '"abc"   ', "1 \t\n\r",
+            # escape-run + adjacent structural seeking (precount jumps)
+            '"\\u0041\\u0042\\u0043"', '{"a\\tb":[1,{"c\\nd":[2,3]}]}',
+            '["\\\\"', '["]"]', '["\\"]"]']
     for i, t in enumerate(errs):
         cases.append(("G.err.%d" % i, "err", t))
 

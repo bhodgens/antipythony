@@ -188,3 +188,33 @@ a profiler run (sample on the parallel leg), not another lock removal.
 fix-t121-2 parked: 4-file overlap with the sibling staged set
 (builtins/frame/generators/interp) blocks the main ff, same as the other
 three parked branches.
+
+## T121 PROFILE WAVE LANDED (2026-12-04): the 1.14x mystery solved + fixed
+
+The profiler leaf (macOS sample on the parallel leg) EXONERATED every
+static-sweep suspect except one: the dominant owner (61% of worker
+self-time) was the eval_binop generic type-gauntlet, not locks. Four
+iterations landed on branch prof-t121 (tip 5c0af721, supersedes main —
+main merged in at 5c0af721):
+1. a01cb666 int/bool binop fast path ahead of the type gauntlet
+2. 4ff37ffb lock-free Range iterator pull + #[repr(align(64))] PyIterator
+   (false-sharing killer)
+3. d909aa0f per-thread frame-top-line mirror (fix-t121-2 removed the
+   mutex but kept a per-statement SHARED atomic store)
+4. 49426f53 marker-tracked frames skip the legacy ordinal path
+
+PARENT-VERIFIED interleaved A/B (same window, 4 pairs, fresh release
+binaries both sides): BASE median ratio 0.87x / FIX median 1.42x;
+parallel absolute 2.56s -> 1.03s (-60%). Profiler leaf quiet-window:
+3.949x (serial 0.716s / parallel 0.181s — -80% off the 0.889s floor).
+Byte-exact gates on the merged prof tree: name_resolution 29/0,
+gc 12/0(+1ign), fix_pass 34/0, method_surface 26/0, surrogate_repr 29/0,
+values 53/53; t10 pytest 118/0.
+
+Composed landing stack: fix-189 (T5 #188+#189) merged prof-t121 — tip is
+the single landable superset of main (auto-merge clean; numpy/detach
+differentials + ap-ce 25 suites green on the composed tip).
+Attribution table + iteration log:
+plans/antipythony/02-native-backend/T121-PROF-REPORT.md.
+Residual: par4 floor 0.27-0.36s vs ~0.18 ideal — memory-bandwidth/
+dispatch territory (tier-1 02.05 is the recorded mover).

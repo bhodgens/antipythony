@@ -5183,7 +5183,12 @@ fn container_contains(c: &Value, v: &Value) -> Result<bool, Flow> {
         Value::List(l) => Ok(l.items().iter().any(|x| py_eq(x, v))),
         Value::Tuple(t) => Ok(t.0.iter().any(|x| py_eq(x, v))),
         Value::Set(x) | Value::Frozen(x) => Ok(x.contains(v).map_err(Flow::from_py)?),
-        Value::Dict(d) => Ok(d.get(v).is_some()),
+        // Issue #83: route the dict arm through the SAME membership engine
+        // as the `k in d` op (interp::contains: strict zero-mint probes +
+        // the exact unhashable dict-key TypeError). The old d.get(v)
+        // cloned the value handle per probe and answered False for
+        // unhashable queries where CPython raises.
+        Value::Dict(_) => crate::interp::contains(v, c),
         Value::Bytes(b) => Ok((**b).contains(&(as_int_i64(v)? as u8))),
         other => {
             let items = snapshot(other)?;
@@ -6765,7 +6770,13 @@ fn cp_byte_offset(b: &[u8], i: usize) -> usize {
 
 /// First (or last) byte offset of `needle` in `hay`; `None` when absent.
 /// `needle` is a valid WTF-8 sequence, so a match can never start inside
-/// another code point.
+/// another code point (WTF-8 is self-synchronizing: a needle's first byte
+/// is never a continuation byte).
+///
+/// fp-ascii-fast (issue #136): the B2/F1 rewrite made this a byte-at-a-time
+/// window scan (O(n·m) memcmps); memchr's SIMD finders answer the same
+/// offsets — the scan is representation-agnostic, so the surrogate-exact
+/// semantics are untouched.
 fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.is_empty() {
         return Some(if from_end { hay.len() } else { 0 });
@@ -6773,24 +6784,55 @@ fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    let last = hay.len() - needle.len();
+    if needle.len() == 1 {
+        return if from_end {
+            memchr::memrchr(needle[0], hay)
+        } else {
+            memchr::memchr(needle[0], hay)
+        };
+    }
     if from_end {
-        (0..=last)
-            .rev()
-            .find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::rfind(hay, needle)
     } else {
-        (0..=last).find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::find(hay, needle)
     }
 }
 
 /// B2/F1 step 11: CPython-exact `str.replace` over WTF-8 bytes. `count` < 0
 /// means "all". An empty `old` inserts `new` before every code point and at
 /// the end (CPython's boundary rule).
+///
+/// fp-ascii-fast (issue #136): the non-empty-needle arm scans with
+/// `find_bytes` (memchr) instead of a byte-at-a-time window — the offsets
+/// are identical, so surrogate payloads stay byte-exact. The empty-needle
+/// arm keeps the code-point walk, but an all-ASCII payload maps code points
+/// 1:1 to bytes, so it takes a single memcpy-free byte pass.
 fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0usize;
-    let mut done = 0i64;
     if old.is_empty() {
+        if hay.is_ascii() && new.is_ascii() {
+            // ASCII: every byte is its own code point, so CPython's
+            // boundary rule is "insert before every byte, plus one final
+            // insert when the count budget still allows it".
+            let max_reps = if count < 0 {
+                hay.len() + 1
+            } else {
+                (count as usize).min(hay.len() + 1)
+            };
+            let mut out = Vec::with_capacity(hay.len() + new.len() * max_reps);
+            for (i, &b) in hay.iter().enumerate() {
+                if i < max_reps {
+                    out.extend_from_slice(new);
+                }
+                out.push(b);
+            }
+            if max_reps > hay.len() {
+                out.extend_from_slice(new);
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(hay.len());
+        let mut i = 0usize;
+        let mut done = 0i64;
         while i < hay.len() {
             if count < 0 || done < count {
                 out.extend_from_slice(new);
@@ -6805,20 +6847,56 @@ fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
         }
         return out;
     }
+    if new.is_empty() && (count < 0) {
+        // Pure deletion: one memmem-driven pass.
+        let mut out = Vec::with_capacity(hay.len());
+        let mut pos = 0usize;
+        while let Some(off) = find_at(hay, old, pos) {
+            out.extend_from_slice(&hay[pos..off]);
+            pos = off + old.len();
+        }
+        out.extend_from_slice(&hay[pos..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0usize;
+    let mut done = 0i64;
     while i < hay.len() {
-        if (count < 0 || done < count)
-            && i + old.len() <= hay.len()
-            && &hay[i..i + old.len()] == old
-        {
-            out.extend_from_slice(new);
-            i += old.len();
-            done += 1;
-        } else {
-            out.push(hay[i]);
-            i += 1;
+        if count >= 0 && done >= count {
+            // Replacement budget exhausted: copy the remainder verbatim
+            // (CPython stops replacing, never re-scans).
+            out.extend_from_slice(&hay[i..]);
+            break;
+        }
+        match find_at(hay, old, i) {
+            Some(off) if off == i => {
+                out.extend_from_slice(new);
+                i += old.len();
+                done += 1;
+            }
+            Some(off) => {
+                // fp-ascii-fast: copy the gap up to the next occurrence in
+                // ONE pass instead of re-testing every byte (the old
+                // byte-at-a-time window compare was the replace hot-loop
+                // regression).
+                out.extend_from_slice(&hay[i..off]);
+                i = off;
+            }
+            None => {
+                out.extend_from_slice(&hay[i..]);
+                break;
+            }
         }
     }
     out
+}
+
+/// Byte offset of the first `needle` occurrence at or after `from`.
+fn find_at(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= hay.len() {
+        return None;
+    }
+    find_bytes(&hay[from..], needle, false).map(|p| p + from)
 }
 
 /// B2/F1 (issue #48): CPython's filesystem-encoding refusal for a str that
@@ -8141,8 +8219,46 @@ struct JsonParser<'a> {
     /// per record); re-serving the SAME PyString handle keeps its
     /// cached_hash warm and dict probes hit the identical-Arc eq fast
     /// path instead of siphash-per-key.
-    key_memo: std::collections::HashMap<Vec<u8>, Value>,
+    /// issue #67: object-key memo served through a non-cryptographic Fx
+    /// hasher (the default SipHash cost ~50ns/key dominates memo hits on
+    /// key-heavy docs). Purely internal (capacity memo), so key VALUES and
+    /// parse output are unaffected.
+    key_memo: std::collections::HashMap<Vec<u8>, Value, FxBuildHasher>,
+    /// perf-p10-nursery: NURSERY mode (APX_JSON_NURSERY=1, requires no
+    /// parse_float / object_pairs_hook / cls). Inner containers mint
+    /// UNREGISTERED + pre-sized (PyDict::new_nursery_sized /
+    /// PyList::from_vec_nursery); the ROOT container is registered ONCE
+    /// here at parse end (instead of ~1 registration per container).
+    /// Soundness: the parse tree is a cycle-free DAG whose edges are all
+    /// internal to the root; `edges_of`'s push_tracked filter makes
+    /// unregistered children invisible to the collector (they die by pure
+    /// Arc when the root dies); a mid-parse error drops the partial tree
+    /// unregistered — same pure-Arc story. Output VALUES are identical
+    /// in both modes; only registration observability of inner containers
+    /// differs (gc.is_tracked), which is why this is flag-gated.
+    nursery: bool,
 }
+
+/// issue #67: FxHash (multiply-xor, the RustPython/rustc-internal family)
+/// for the json key memo only.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(FX_SEED);
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 
 // ---------------------------------------------------------------------------
 // ppfix-json (W6b): static byte-classifier table, no-dep.
@@ -8171,20 +8287,103 @@ fn is_json_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 
+/// issue #67: SWAR helper — advance `p` past the run of ASCII digits at
+/// `bytes[p..]` eight bytes per word. Per lane: c = b ^ 0x30 is a digit
+/// iff its high nibble is 0 and its low nibble <= 9 (low+6 stays inside
+/// the nibble, no cross-lane carry); the two failure bits are lifted to
+/// the lane's high bit with pure OR/AND/shift (no borrow). Byte-identical
+/// to `while p < len && bytes[p].is_ascii_digit()`.
+#[inline]
+fn digit_run_end(bytes: &[u8], mut p: usize) -> usize {
+    while p + 8 <= bytes.len() {
+        let x = u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap());
+        let c = x ^ 0x3030_3030_3030_3030;
+        // low nibble + 6 overflows the nibble iff the low nibble was > 9
+        let lo6 = (c & 0x0F0F_0F0F_0F0F_0F0F).wrapping_add(0x0606_0606_0606_0606);
+        // any high-nibble bit, folded toward the lane's top bits
+        let hi80 = (c & 0xC0C0_C0C0_C0C0_C0C0)
+            | ((c & 0x2020_2020_2020_2020) << 2)
+            | ((c & 0x1010_1010_1010_1010) << 3);
+        let stop = hi80 | ((lo6 & 0x1010_1010_1010_1010) << 3);
+        if stop != 0 {
+            return p + (stop.trailing_zeros() as usize >> 3);
+        }
+        p += 8;
+    }
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    p
+}
+
+/// issue #67: SWAR helper — first control byte (< 0x20) in `s`, if any.
+/// Eight bytes per word via the Hacker's-Digit "any byte < k" trick:
+/// `(x - 0x2020..) & !x & 0x8080..` has the high bit set exactly in each
+/// byte lane whose value is < 0x20. Used by the string scanners: memchr2
+/// finds the next quote/backslash in bulk; this verifies the span carries
+/// no control byte (the third stop class), keeping the stop-set of the
+/// old byte-at-a-time loop byte-identical.
+#[inline]
+fn first_control(s: &[u8]) -> Option<usize> {
+    let mut chunks = s.chunks_exact(8);
+    for (k, ch) in chunks.by_ref().enumerate() {
+        let x = u64::from_le_bytes(ch.try_into().ok()?);
+        let t = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if t != 0 {
+            return Some(k * 8 + (t.trailing_zeros() as usize >> 3));
+        }
+    }
+    let tail = chunks.remainder();
+    let base = s.len() - tail.len();
+    for (j, &b) in tail.iter().enumerate() {
+        if b < 0x20 {
+            return Some(base + j);
+        }
+    }
+    None
+}
+
 impl<'a> JsonParser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-    /// ppfix-json: bulk whitespace skip — slice-memchr-free plain u8 scan
-    /// with a ptr-advance (same shape as CPython's py_skip_whitespace).
+    /// issue #67: whitespace skip. Byte-identical to the old loop. A
+    /// scalar walk (memchr has no public "not-in-set" free fn; the SWAR
+    /// eq trick has adjacent-lane false positives — a ws byte followed by
+    /// byte^1 e.g. ' ' '!' would wrongly skip the '!'). Compact JSON —
+    /// the hot P10 shape — takes the immediate early-exit; the walk cost
+    /// only materializes on deliberately-indented documents.
     fn skip_ws(&mut self) {
-        let bytes = self.bytes;
-        let mut p = self.pos;
-        // SAFETY: p < bytes.len() is guaranteed by the short-circuit && guard preceding this read; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-        while p < bytes.len() && is_json_ws(unsafe { *bytes.get_unchecked(p) }) {
-            p += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !is_json_ws(b) {
+                break;
+            }
+            self.pos += 1;
         }
-        self.pos = p;
+    }
+    /// issue #67: find the first byte at/after `from` that stops a
+    /// string-content scan: a quote (sig 1), a backslash (sig 2), or an
+    /// unescaped control byte < 0x20 (sig 3) — WHICHEVER comes first,
+    /// exactly the stop set of the old byte-at-a-time loop. memchr2 does
+    /// the quote/backslash bulk search; first_control (SWAR, fuzz-verified
+    /// identical) checks the pre-stop span for a control byte. Measured
+    /// (microbench on the P10 token shapes): memchr2 beats a scalar walk
+    /// even at the 40-byte blob tokens. Returns (absolute index, sig)
+    /// with sig 0 = no stop before EOF.
+    #[inline]
+    fn next_string_stop(&self, from: usize) -> (usize, u8) {
+        let rest = &self.bytes[from..];
+        let qb = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
+        // A control byte is never itself a quote/backslash, so only the
+        // strictly-pre-stop span can yield an earlier (sig 3) stop.
+        if let Some(j) = first_control(&rest[..qb]) {
+            return (from + j, 3);
+        }
+        if qb < rest.len() {
+            (from + qb, if rest[qb] == b'"' { 1 } else { 2 })
+        } else {
+            (from + rest.len(), 0)
+        }
     }
     fn expect(&mut self, b: u8, msg: &str) -> Result<(), Flow> {
         self.skip_ws();
@@ -8195,14 +8394,48 @@ impl<'a> JsonParser<'a> {
             Err(json_error2(msg, self.bytes, self.pos))
         }
     }
+    /// perf-p10-intern: mint a Str Value from decoded string bytes with
+    /// the MINIMUM allocation count. Borrowed (escape-free doc-slice)
+    /// payloads: ASCII mints via `new_ascii` DIRECTLY from the doc slice
+    /// (ONE Box<str> alloc, no intermediate Vec, no UTF-8 revalidation —
+    /// ASCII bytes are valid UTF-8 by construction), non-ASCII falls to
+    /// the classic `from_wtf8(to_vec())`. OWNED (escape slow path)
+    /// payloads move their buffer into the mint — ASCII via
+    /// `String::from_utf8` (no revalidation cost beyond the checked
+    /// conversion the old from_wtf8 ALSO paid), non-ASCII via
+    /// `from_wtf8(Vec)` verbatim. Byte-identical: `new_ascii` and
+    /// `from_wtf8` classify an ASCII payload into the SAME
+    /// StrRepr::Ascii with identical lazy len/hash fills; non-ASCII
+    /// payloads keep from_wtf8's UTF-8/WTF-8 classification.
+    fn string_value(&self, s: std::borrow::Cow<'a, [u8]>) -> Value {
+        match s {
+            std::borrow::Cow::Borrowed(b) => {
+                if b.is_ascii() {
+                    let text = std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(b.to_vec()))
+                }
+            }
+            std::borrow::Cow::Owned(v) => {
+                if v.is_ascii() {
+                    let text = String::from_utf8(v).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(v))
+                }
+            }
+        }
+    }
     fn parse_value(&mut self) -> Result<Value, Flow> {
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') => self
-                .parse_string()
-                .map(|b| Value::Str(ap_obj::PyString::from_wtf8(b))),
+            Some(b'"') => {
+                let s = self.parse_string_borrowed()?;
+                Ok(self.string_value(s))
+            }
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
             Some(b'n') => self.parse_lit("null", Value::None),
@@ -8247,9 +8480,8 @@ impl<'a> JsonParser<'a> {
         if p < bytes.len() && bytes[p] == b'0' {
             p += 1;
         } else {
-            while p < bytes.len() && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
+            // issue #67: SWAR digit-run scan (byte-identical stop position)
+            p = digit_run_end(bytes, p);
         }
         // '-' alone / '-' followed by non-digit: CPython "Expecting value"
         // at the minus (G.err.9 shape); no digits scanned at all.
@@ -8263,10 +8495,7 @@ impl<'a> JsonParser<'a> {
             // value=1, then Extra data at the dot)
             if p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
                 is_float = true;
-                p += 2;
-                while p < bytes.len() && bytes[p].is_ascii_digit() {
-                    p += 1;
-                }
+                p = digit_run_end(bytes, p + 2);
             } else {
                 let text = num_span(doc, start, int_end);
                 return self.finish_int(&text, neg, start, int_end);
@@ -8279,10 +8508,8 @@ impl<'a> JsonParser<'a> {
             }
             if q < bytes.len() && bytes[q].is_ascii_digit() {
                 is_float = true;
-                q += 1;
-                while q < bytes.len() && bytes[q].is_ascii_digit() {
-                    q += 1;
-                }
+                // issue #67: SWAR digit-run scan (byte-identical stop position)
+                q = digit_run_end(bytes, q + 1);
                 p = q;
             } else {
                 // '1e'/'1e+' with no exponent digits: CPython scans only
@@ -8385,54 +8612,38 @@ impl<'a> JsonParser<'a> {
     ///   would hit chars().next() == None -> panic-free error return).
     /// B2/F1 step 11: returns WTF-8 bytes (a lone surrogate is one code
     /// point, never U+FFFD); the caller mints the PyString.
-    fn parse_string(&mut self) -> Result<Vec<u8>, Flow> {
+    /// perf-p10-intern: borrowed variant of `parse_string` — the
+    /// escape-free fast path returns a SLICE OF THE DOCUMENT (zero
+    /// intermediate allocation); only the escape slow path materializes
+    /// an owned buffer. The key site looks the bytes up in the memo
+    /// pool BEFORE owning them, so a recurring key pays ZERO allocations
+    /// per occurrence (the old shape `to_vec()`-ed every key occurrence
+    /// even when the memo had the handle). Values keep the owned
+    /// `parse_string` (a PyString must own its payload).
+    fn parse_string_borrowed(&mut self) -> Result<std::borrow::Cow<'a, [u8]>, Flow> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
-        // ppfix-json fast path: escape-free string = scan to the closing
-        // quote and return the doc slice directly (zero intermediate
-        // buffer; one alloc when the caller owns it via PyString::new).
+        // issue #67 fast path: escape-free string = memchr2 bulk scan to the
+        // closing quote (control-validated via SWAR) and return the doc slice
+        // directly (zero intermediate buffer; one alloc when the caller owns
+        // it via PyString::new).
         {
-            let mut p = self.pos;
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b == b'"' {
-                    let text = bytes[self.pos..p].to_vec();
-                    self.pos = p + 1;
-                    return Ok(text);
-                }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                p += 1;
+            let (p, sig) = self.next_string_stop(self.pos);
+            if sig == 1 {
+                let text = &bytes[self.pos..p];
+                self.pos = p + 1;
+                return Ok(std::borrow::Cow::Borrowed(text));
             }
         }
         // slow path: escapes / control chars / unterminated
         let mut out: Vec<u8> = Vec::new();
         loop {
-            // --- bulk scan for the next significant byte
+            // --- issue #67: bulk scan for the next significant byte
+            // (memchr2 + SWAR control check; same stop set as the old
+            // byte-at-a-time classifier loop)
             let span_start = self.pos;
-            let mut p = self.pos;
-            let mut sig = 0u8; // 0=end, 1=quote, 2=backslash, 3=control
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b >= 0x20 {
-                    if b == b'"' {
-                        sig = 1;
-                        break;
-                    }
-                    if b == b'\\' {
-                        sig = 2;
-                        break;
-                    }
-                    p += 1;
-                } else {
-                    sig = 3;
-                    break;
-                }
-            }
+            let (p, sig) = self.next_string_stop(self.pos);
             if sig == 0 {
                 // unterminated: CPython reports the opening quote
                 return Err(json_error2(
@@ -8471,7 +8682,7 @@ impl<'a> JsonParser<'a> {
             }
             if sig == 1 {
                 self.pos = p + 1;
-                return Ok(out);
+                return Ok(std::borrow::Cow::Owned(out));
             }
             if sig == 3 {
                 return Err(json_error2("Invalid control character at", self.bytes, p));
@@ -8571,7 +8782,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(list(items));
+            return Ok(self.finish_array(items));
         }
         loop {
             items.push(self.parse_value()?);
@@ -8591,18 +8802,40 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(list(items));
+                    return Ok(self.finish_array(items));
                 }
                 _ => return Err(json_error2("Expecting ',' delimiter", self.bytes, self.pos)),
             }
         }
     }
+    /// perf-p10-nursery: the one place an array Value is minted. Nursery
+    /// mode: UNREGISTERED (from_vec_nursery). Classic mode: registered
+    /// from_vec — byte-identical shapes, only registration differs.
+    fn finish_array(&self, items: Vec<Value>) -> Value {
+        if self.nursery {
+            Value::List(PyList::from_vec_nursery(items))
+        } else {
+            list(items)
+        }
+    }
     fn parse_object(&mut self) -> Result<Value, Flow> {
         self.expect(b'{', "Expecting value")?;
-        let d = PyDict::new();
-        // ppfix-json: pre-size the pairs vec (precount on ',' vs '}').
+        // perf-p10-nursery: pre-size from the pre-scan hint (the hint was
+        // already computed for the pairs vec). perf-p10-fastpath: the
+        // object now builds through the PARSE-LOCAL ParseLocalDict —
+        // plain local arrays, no Mutex/epoch per insert (the per-insert
+        // lock+probe floor ~10-25ns the nursery report priced); the
+        // post-build table is bit-identical to the growth path (same
+        // capacity_for mint, same load check, same probe recurrence,
+        // stored hashes from the key's cached py_hash).
         let hint = self.precount(b',', b'}');
-        let mut pairs: Vec<Value> = Vec::with_capacity(hint);
+        let mut d = ap_obj::dict::ParseLocalDict::new(hint);
+        // perf-p10-intern: LAZY pairs vec — Vec::new() does not allocate;
+        // the old with_capacity(hint) minted a buffer for EVERY object even
+        // though the default (no object_pairs_hook) path never pushes a
+        // pair. Hook mode allocates on first push (rare; capacity growth
+        // is irrelevant there).
+        let mut pairs: Vec<Value> = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -8610,7 +8843,7 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string().map_err(|_| {
+            let key = self.parse_string_borrowed().map_err(|_| {
                 json_error2(
                     "Expecting property name enclosed in double quotes",
                     self.bytes,
@@ -8621,19 +8854,54 @@ impl<'a> JsonParser<'a> {
             let v = self.parse_value()?;
             // ppfix-json: memo hit = clone the cached key handle (hash
             // already cached on the object); miss = mint + remember.
+            // perf-p10-intern: the lookup BORROWS the decoded bytes
+            // (`HashMap<Vec<u8>, _>: Borrow<[u8]>`) — a recurring key pays
+            // ZERO allocations per occurrence (old shape to_vec()-ed the
+            // key first, then hashed the owned buffer). The pool dies with
+            // the parser (parse-local, no cross-parse retention).
             // pairs vec only materializes when object_pairs_hook is set
             // (the default path never reads it).
-            let key_v = match self.key_memo.get(&key) {
+            let key_v = match self.key_memo.get(key.as_ref()) {
                 Some(kv) => kv.clone(),
                 None => {
-                    let kv = Value::Str(ap_obj::PyString::from_wtf8(key.clone()));
-                    self.key_memo.insert(key.clone(), kv.clone());
+                    // Miss (first occurrence of this key in the parse):
+                    // mint the PyString payload, memo keyed by the same
+                    // bytes. Distinct keys only — bounded by the key set.
+                    // perf-p10-intern: ASCII keys mint via new_ascii
+                    // straight off the borrowed bytes (ONE Box<str>, no
+                    // intermediate Vec; the old shape cloned the Vec twice
+                    // — mint payload + memo key — on every first
+                    // occurrence). The memo key takes the COW'S OWNED
+                    // buffer when the slow path produced one (no re-copy);
+                    // the borrowed case re-copies (unavoidable — the pool
+                    // must own its keys to outlive the doc borrow scope).
+                    let kv = self.string_value(key.clone());
+                    self.key_memo.insert(key.into_owned(), kv.clone());
                     kv
                 }
             };
-            let _ = d.set(key_v.clone(), v.clone());
-            if self.object_pairs_hook.is_some() {
+            // ppfix-json: memo hit = serve the cached key handle; miss =
+            // mint + remember. perf-p10-fastpath: the DEFAULT path (no
+            // object_pairs_hook) MOVES the served handle + value into
+            // the parse-local dict — ZERO Arc bumps on the hot path
+            // (old path: key_v.clone() into set + one into the entry +
+            // v.clone() that set dropped after storing). The hook path
+            // clones (the pairs tuple needs both handles too).
+            let hook_mode = self.object_pairs_hook.is_some();
+            let kh = match &key_v {
+                Value::Str(ps) => ps.py_hash(),
+                // Defensive (the parser mints Str keys exclusively);
+                // PyException -> Flow via from_py, same as set's surface.
+                _ => match ap_obj::hash::py_hash(&key_v) {
+                    Ok(h) => h,
+                    Err(e) => return Err(Flow::from_py(e)),
+                },
+            };
+            if hook_mode {
+                d.insert(key_v.clone(), v.clone(), kh);
                 pairs.push(tuple(vec![key_v, v]));
+            } else {
+                d.insert(key_v, v, kh);
             }
             self.skip_ws();
             match self.peek() {
@@ -8663,6 +8931,10 @@ impl<'a> JsonParser<'a> {
     /// common case: it stops at the FIRST `term` at nesting level 0 and
     /// bails out (returning the count so far) past a scan window or on
     /// quote/escape complexity; wrong hints are harmless — capacity only).
+    /// issue #67 tuning note: a memchr-jump variant of this loop was
+    /// MEASURED SLOWER on the P10 corpus (two memchr3 setups per ~10-byte
+    /// structural gap, and the top-level precount walks the whole 1MiB doc
+    /// regardless) — the original byte-walk shape is kept unchanged.
     fn precount(&self, sep: u8, term: u8) -> usize {
         let bytes = self.bytes;
         let mut p = self.pos;
@@ -8691,7 +8963,16 @@ impl<'a> JsonParser<'a> {
                         }
                         depth -= 1;
                     }
-                    _ if b == sep && depth == 0 => count += 1,
+                    _ if b == sep && depth == 0 => {
+                        count += 1;
+                        // issue #67: the hint saturates at 4096, so once the
+                        // cap is reached the walk can stop early — the
+                        // returned hint is 4096 for ANY continuation. Kills
+                        // the residual top-level walk on big arrays.
+                        if count >= 4096 {
+                            return 4096;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -8700,10 +8981,31 @@ impl<'a> JsonParser<'a> {
         count.min(4096)
     }
 
-    fn finish_object(&self, d: Gc<PyDict>, pairs: Vec<Value>) -> Result<Value, Flow> {
+    /// perf-p10-fastpath: SEAL the parse-local builder into the returned
+    /// dict. The APX_JSON_NURSERY flag stays composable and now acts at
+    /// exactly ONE site per object (the seal): classic mode registers
+    /// here (=`new_sized`'s per-mint registration), nursery mode leaves
+    /// the container unregistered (=`new_nursery_sized`) — the root's
+    /// single end-of-parse registration in json_loads remains the only
+    /// ledger row for the whole tree, byte-identical semantics in both
+    /// modes; only registration observability (gc.is_tracked) differs,
+    /// as documented on the nursery leaf.
+    fn finish_object(
+        &self,
+        d: ap_obj::dict::ParseLocalDict,
+        pairs: Vec<Value>,
+    ) -> Result<Value, Flow> {
         match &self.object_pairs_hook {
-            None => Ok(Value::Dict(d)),
-            Some(hook) => call_named(hook, &[list(pairs)]),
+            None => Ok(Value::Dict(d.seal(self.nursery == false))),
+            Some(hook) => {
+                // perf-p10-fastpath: a hook-bearing call receives the
+                // BUILT dict (CPython's object_pairs_hook contract:
+                // the hook replaces the fully constructed object). The
+                // classic build registered every dict at mint; seal
+                // registered this one above in classic mode, so the
+                // observable registration behavior is unchanged.
+                call_named(hook, &[list(pairs)])
+            }
         }
     }
 }
@@ -8749,17 +9051,50 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let object_pairs_hook = kw(kwargs, "object_pairs_hook")
         .map(callable_name_pub)
         .transpose()?;
+    // perf-p10-nursery: nursery mode gates on the absence of every
+    // mid-parse user hook (a hook receives parsed sub-trees while the
+    // root is still being built — the only way a reference to an
+    // unregistered child can escape the tree edge set, which is the
+    // invariant root-only registration rests on). Hooks present ->
+    // silent fallback to the classic per-container-tracked shape.
+    // DEFAULT ON (perf-p10-nursery gate legs 2026-12-03, quiet window
+    // load 3.5, 3-run median on/off: 1MiB 1.165x (legs 1.115/1.165/1.193,
+    // all >= 1.0), 48KiB 1.041x — the >=1.15x-rows-measured land rule
+    // from the #81 pre-registration fires on the 1MiB row).
+    // APX_JSON_NURSERY=0 opts out (restores per-container registration);
+    // =1 forces it on the hook-free path (same as default).
+    let nursery_flag = match std::env::var_os("APX_JSON_NURSERY") {
+        None => true,
+        Some(v) => v != *"0",
+    };
+    let nursery = nursery_flag && parse_float.is_none() && object_pairs_hook.is_none();
     let mut p = JsonParser {
         bytes: doc_bytes,
         pos: 0,
         parse_float,
         object_pairs_hook,
-        key_memo: std::collections::HashMap::new(),
+        key_memo: std::collections::HashMap::default(),
+        nursery,
     };
     let out = p.parse_value()?;
     p.skip_ws();
     if p.pos != doc_bytes.len() {
         return Err(json_error2("Extra data", doc_bytes, p.pos));
+    }
+    // perf-p10-nursery: the single root registration (the classic path
+    // registered every container as it was minted — including the root;
+    // in nursery mode the root mint skipped registration too, so the
+    // ledger never sees this parse at all until here). Container roots
+    // only: scalar/str roots are untracked in BOTH modes (the classic
+    // mints never registered them), and registering a str would flip
+    // gc.is_tracked on it.
+    if nursery
+        && matches!(
+            out,
+            Value::Dict(_) | Value::List(_) | Value::Set(_) | Value::Frozen(_)
+        )
+    {
+        ap_obj::gc_gate::gc_register_pub(&out);
     }
     Ok(out)
 }
@@ -14347,6 +14682,17 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
 
 fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     match alg {
+        // perf-p05-sha: sha256/md5 route through the system-crypto backend
+        // when the `crypto-ffi` feature is on (CommonCrypto on macOS /
+        // OpenSSL elsewhere; ruling #191 item 2). Digests are standard, so
+        // the backend is byte-identical to the pure-Rust crates (the
+        // crypto_backend unit test cross-checks them on every build).
+        "md5" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::md5_hex(data),
+        "sha256" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha256_hex(data),
+        // gh #197 (HW policy): sha1 through the crypto backend too (FEAT_SHA1
+        // sha1-asm kernel on aarch64 macOS / OpenSSL elsewhere; the default
+        // no-ffi build keeps the sha1 crate below).
+        "sha1" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha1_hex(data),
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
@@ -14434,6 +14780,73 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     }
 }
 
+/// perf-p05-sha: RAW digest bytes for the hasher-object surface. The
+/// `digest()` method used to compute hex_digest_of then hex_bytes() it —
+/// a pointless 64-chars-per-32-bytes encode + re-decode loop per call.
+/// With `crypto-ffi` the backend returns raw bytes directly; the pure-Rust
+/// fallback keeps the (correct, slower) hex round-trip.
+/// perf-p05-wrap: public one-shot forms for the interp.rs fused chain arm —
+/// `hashlib.<alg>(<arg>).digest()/hexdigest()` has NO observable intermediate
+/// hasher object (nobody can call update() on it), so the fused arm computes
+/// straight off the input bytes: no PyObject mint, no attrs dict, no locks,
+/// no repr format. The digest functions are the EXACT terminals the composed
+/// route reaches (hex_digest_of / digest_bytes_of), so outputs stay
+/// byte-identical. `one_shot_arg_bytes` preserves the ctor's accept/reject
+/// surface: Bytes borrowed ZERO-COPY (digest never retains), Str encoded,
+/// every other shape -> Err so the caller falls through to the composed
+/// route's exact TypeError.
+
+pub fn fused_digest_bytes(alg: &str, data: &[u8]) -> Vec<u8> {
+    digest_bytes_of(alg, data)
+}
+
+pub fn fused_hex_digest(alg: &str, data: &[u8]) -> String {
+    hex_digest_of(alg, data)
+}
+
+/// perf-p05-wrap2: FIXED-SIZE hexdigest for the fused chain arm. sha256/md5
+/// return through crypto_backend's 512-entry two-chars-per-byte table encode
+/// (single pass, no per-char push; the payload is lowercase hex => proven
+/// ASCII, so the arm mints it with PyString::new_ascii — no is_ascii rescan).
+/// Every other algorithm keeps the generic hex_digest_of (variable sizes,
+/// shake, etc.) — those shapes don't ride the hot rows.
+pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "sha256" => Some(crate::crypto_backend::sha256_hex_fixed(data)),
+            "md5" => Some(crate::crypto_backend::md5_hex_fixed(data)),
+            // gh #197: sha1 is fixed-size (40 hex chars) — ride the table.
+            "sha1" => Some(crate::crypto_backend::sha1_hex_fixed(data)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg;
+        let _ = data;
+        None
+    }
+}
+
+fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "md5" => crate::crypto_backend::md5_digest(data).to_vec(),
+            "sha256" => crate::crypto_backend::sha256_digest(data).to_vec(),
+            // gh #197 (HW policy): sha1 rides the backend like md5/sha256.
+            "sha1" => crate::crypto_backend::sha1_digest(data).to_vec(),
+            _ => hex_bytes(&hex_digest_of(alg, data)),
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg; // used only via hex_digest_of below
+        hex_bytes(&hex_digest_of(alg, data))
+    }
+}
+
 fn bytes_arg(v: &Value) -> Result<Vec<u8>, Flow> {
     match v {
         Value::Bytes(b) => Ok((**b).clone()),
@@ -14453,7 +14866,18 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         match name {
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // perf-p05-sha: zero-copy ctor fast path. bytes_arg CLONES the
+                // whole input (bytes_arg(Value::Bytes) -> (**b).clone()); for a
+                // Bytes argument we can share the caller's Gc handle instead —
+                // one Arc refcount bump, no memcpy. A plain str arg still goes
+                // through bytes_arg (it must encode first, which allocates a
+                // fresh buffer anyway). Buffer aliases are SAFE here: hasher
+                // state is append-only via Arc::try_unwrap-or-clone (see the
+                // update arm below); digest/hexdigest only read.
+                let data_val = match required(args, name)? {
+                    v @ Value::Bytes(_) => v.clone(),
+                    v => Value::Bytes(Gc::new(bytes_arg(&v)?)),
+                };
                 // Issue #5: REAL hasher object model — the accumulated data
                 // rides <data> (like the shake XOF arm) so update()/copy()
                 // are live; digest/hexdigest COMPUTE per call instead of
@@ -14461,7 +14885,7 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    let _ = attrs.set(s("<data>"), data_val);
                     let _ = attrs.set(s("<alg>"), s(name));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(
@@ -16031,18 +16455,22 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             "b64encode" => {
                 // B9: CPython b64encode requires bytes-like (str is a
                 // TypeError); the old bytes_like_ref accepted str.
-                let data = match required(args, "b64encode")? {
-                    Value::Bytes(b) => (**b).clone(),
-                    other => {
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "a bytes-like object is required, not '{}'",
-                                other.type_name()
-                            ),
-                        ))
-                    }
+                // P01: bytes borrow (no clone of the whole input); any other
+                // type must still raise the exact TypeError, so peek first.
+                let peek = required(args, "b64encode")?;
+                if !matches!(peek, Value::Bytes(_)) {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            peek.type_name()
+                        ),
+                    ));
+                }
+                let Value::Bytes(b) = peek else {
+                    unreachable!("checked above")
                 };
+                let data: &[u8] = &**b;
                 // B9: altchars is positional-or-keyword in CPython
                 // (b64encode(s, altchars=None)); the old code only read kwargs.
                 let altchars = altchars_arg(args, kwargs);
@@ -16579,7 +17007,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // Leaf 01-base64-simd: the encoder body moved to
             // b2a_base64_impl (shared with the base64-module wrappers).
             "b2a_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let newline = match kw(kwargs, "newline") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -16604,7 +17041,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // which call it as a2b(s, strict_mode=validate) exactly like
             // Lib/base64.py does).
             "a2b_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let strict_mode = match kw(kwargs, "strict_mode") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -19049,6 +19495,21 @@ fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
     }
 }
 
+/// perf-p05-wrap: public form for the interp.rs fused-hashlib arm — the
+/// Name-receiver gating check must exclude shake XOFs (their digest/
+/// hexdigest take a REQUIRED length and answer through a different
+/// marker shape).
+pub fn alg_is_shake_pub(attrs: &ap_obj::dict::PyDict) -> bool {
+    alg_is_shake(attrs)
+}
+
+/// perf-p05-sha: pop the hasher's `<data>` state out of the receiver's attrs
+/// (the dict refcount drops — enabling the Arc::try_unwrap in-place append).
+fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
+    let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    attrs.pop(&s("<data>"))
+}
+
 /// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
 /// marker dispatch reads/mutates the receiver's live <data> buffer).
 fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
@@ -19118,6 +19579,17 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             _ => Err(raise("SystemError", "hasher state lost")),
         }
     };
+    // perf-p05-sha: BORROWED read for digest/hexdigest — the old data_of()
+    // path CLONED the whole accumulated buffer per digest call (a full memcpy
+    // of a 1MiB row before hashing it). The closure hands the backend a
+    // slice borrowed from the attrs lock guard, dropping the guard after.
+    let with_data = |f: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>, Flow>| -> Result<Vec<u8>, Flow> {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&s("<data>")) {
+            Some(Value::Bytes(b)) => f(b.as_ref()),
+            _ => Err(raise("SystemError", "hasher state lost")),
+        }
+    };
     let set_data = |new: Vec<u8>| {
         let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(new)));
@@ -19129,18 +19601,37 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             hex_digest_of(&alg, data)
         }
     };
+    // perf-p05-sha: raw-byte digest path (sha256/md5 + crypto-ffi skip the
+    // hex encode/re-decode round-trip the old shape paid per digest() call).
+    let compute_raw = |data: &[u8]| -> Vec<u8> {
+        if is_blake {
+            hex_bytes(&blake2_variable_hex(&alg, data, ds, &key, &salt, &person))
+        } else {
+            digest_bytes_of(&alg, data)
+        }
+    };
     let r: BResult = (|| -> BResult {
         match op {
             "hexdigest" => {
-                let data = data_of()?;
-                Ok(s(compute_hex(&data)))
+                let mut out: Option<String> = None;
+                with_data(&mut |data| {
+                    out = Some(compute_hex(data));
+                    Ok(Vec::new())
+                })?;
+                Ok(s(out.unwrap_or_default()))
             }
             "digest" => {
-                let data = data_of()?;
-                Ok(Value::Bytes(Gc::new(hex_bytes(&compute_hex(&data)))))
+                let out = with_data(&mut |data| Ok(compute_raw(data)))?;
+                Ok(Value::Bytes(Gc::new(out)))
             }
             "update" => {
-                let mut data = data_of()?;
+                // perf-p05-sha: in-place append (the F3 stream-write pattern):
+                // when the hash object's dict is the ONLY holder of the state
+                // Gc, take the Vec out via Arc::try_unwrap, extend in place,
+                // re-set — zero copies while appending. Aliased buffers (e.g.
+                // the ctor's zero-copy share of the caller's bytes when a live
+                // b"" reference still holds the same Gc) fall back to
+                // clone+extend, byte-identical either way.
                 let chunk = match args.get(1) {
                     Some(Value::Bytes(b)) => b.as_ref().clone(),
                     // CPython 3.14 update(str): "Strings must be encoded
@@ -19165,6 +19656,16 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                             "HASH.update() takes exactly one argument (0 given)",
                         ))
                     }
+                };
+                // In-place append: pop the old state (the dict ref drops),
+                // take the Vec when uniquely held, extend, re-set.
+                let popped = attrs_pop_data(&recv);
+                let mut data = match popped {
+                    Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
+                        Ok(v) => v,
+                        Err(b) => b.as_ref().clone(),
+                    },
+                    _ => Vec::new(),
                 };
                 data.extend_from_slice(&chunk);
                 set_data(data);
@@ -21339,8 +21840,8 @@ pub fn call_builtin_values(
                 // (was: both copied in full before splitting).
                 // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
                 // one character (and never whitespace).
-                let cps: Vec<u32> = match &recv {
-                    Value::Str(x) => x.code_points(),
+                let x = match &recv {
+                    Value::Str(x) => x.clone(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -21353,18 +21854,163 @@ pub fn call_builtin_values(
                     }
                 };
                 let sep_v = a(1);
+                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
+                // fp-split-ascii (issue #136 remainder): pure-ASCII payloads
+                // map code points 1:1 to BYTES, so the whole code-point
+                // materialization (`Vec<u32>` + per-piece `Vec<u32>` +
+                // per-piece WTF-8 re-encode — 4 allocations per piece) is
+                // dead weight. An all-ASCII receiver (O(1) repr-arm check,
+                // the fp-ascii-fast idiom) with an ASCII-or-absent separator
+                // runs the identical state machines over `&str` slices and
+                // mints each piece with ONE `PyString::new` copy (the
+                // fp-split-fuse single-materialization shape: pieces land
+                // straight in the final Vec<Value>, no intermediate
+                // Vec<String>). Every ASCII byte comparison here agrees with
+                // the code-point walk below (is_ascii_ws_byte replicates
+                // char::is_whitespace for c < 128 exactly), so the fast
+                // lane's output is byte-identical. Non-ASCII / surrogate
+                // payloads keep the unchanged B2/F1 code-point walk.
+                if x.is_ascii() {
+                    let ascii_sep: Option<&str> = match &sep_v {
+                        Some(Value::Str(sp)) if sp.is_ascii() => Some(sp.as_str()),
+                        Some(Value::Str(_)) => None, // non-ASCII sep never
+                        // matches an ASCII receiver, but keep the exact
+                        // empty-sep ValueError + no-match shape on the
+                        // generic lane (rare; also covers maxsplit errors
+                        // identically since parsing ran above).
+                        _ => None,
+                    };
+                    let is_nonascii_sep = matches!(&sep_v, Some(Value::Str(sp)) if !sp.is_ascii());
+                    if !is_nonascii_sep {
+                        let s = x.as_str(); // Ascii repr: a `str` by construction
+                        let ws_byte = |b: u8| (0x09..=0x0D).contains(&b) || b == 0x20;
+                        let rsplit = fname == "rsplit";
+                        let mut parts: Vec<Value> = Vec::new();
+                        match ascii_sep {
+                            None => {
+                                let mut left = maxsplit;
+                                if !rsplit {
+                                    let n = s.len();
+                                    let mut i = 0usize;
+                                    while i < n {
+                                        while i < n && ws_byte(s.as_bytes()[i]) {
+                                            i += 1;
+                                        }
+                                        if i >= n {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            // remainder incl. trailing ws,
+                                            // CPython's exact rule
+                                            parts.push(Value::Str(PyString::new(&s[i..])));
+                                            break;
+                                        }
+                                        let start = i;
+                                        while i < n && !ws_byte(s.as_bytes()[i]) {
+                                            i += 1;
+                                        }
+                                        parts.push(Value::Str(PyString::new(&s[start..i])));
+                                        left -= 1;
+                                    }
+                                } else {
+                                    let mut end = s.len();
+                                    while end > 0 {
+                                        while end > 0 && ws_byte(s.as_bytes()[end - 1]) {
+                                            end -= 1;
+                                        }
+                                        if end == 0 {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            parts.push(Value::Str(PyString::new(&s[..end])));
+                                            break;
+                                        }
+                                        let stop = end;
+                                        while end > 0 && !ws_byte(s.as_bytes()[end - 1]) {
+                                            end -= 1;
+                                        }
+                                        parts.push(Value::Str(PyString::new(&s[end..stop])));
+                                        left -= 1;
+                                    }
+                                    parts.reverse();
+                                }
+                            }
+                            Some(sp) => {
+                                if sp.is_empty() {
+                                    return Err(raise("ValueError", "empty separator"));
+                                }
+                                let spb = sp.as_bytes();
+                                let n = s.len();
+                                if !rsplit {
+                                    let mut i = 0usize;
+                                    let mut start = 0usize;
+                                    let mut left = maxsplit;
+                                    while i + spb.len() <= n {
+                                        // memchr-backed hop (fp-ascii-fast's
+                                        // find_at): same offsets as the
+                                        // byte-at-a-time window compare.
+                                        match find_at(s.as_bytes(), spb, i) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[start..off],
+                                                )));
+                                                i = off + spb.len();
+                                                start = i;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[start..])));
+                                } else {
+                                    let mut end = n;
+                                    let mut left = maxsplit;
+                                    while end >= spb.len() {
+                                        match memchr::memmem::rfind(s[..end].as_bytes(), spb) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[off + spb.len()..end],
+                                                )));
+                                                end = off;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[..end])));
+                                    parts.reverse();
+                                }
+                            }
+                        }
+                        return Ok(list(parts));
+                    }
+                }
+                // Generic (non-ASCII / surrogate / non-ASCII-sep) lane: the
+                // unchanged B2/F1 code-point walk, with the fp-split-fuse
+                // single-materialization shape (pieces mint straight into
+                // the final Vec<Value> instead of an intermediate
+                // Vec<Vec<u32>> re-encoded after the fact).
+                let cps: Vec<u32> = x.code_points();
                 let sep: Option<Vec<u32>> = match &sep_v {
-                    Some(Value::Str(x)) => Some(x.code_points()),
+                    Some(Value::Str(sp)) => Some(sp.code_points()),
                     _ => None,
                 };
-                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
                 let is_ws = |c: u32| {
                     char::from_u32(c)
                         .map(|ch| ch.is_whitespace())
                         .unwrap_or(false)
                 };
                 let n = cps.len();
-                let mut parts: Vec<Vec<u32>> = Vec::new();
+                let mut parts: Vec<Value> = Vec::new();
+                let push = |p: &[u32], parts: &mut Vec<Value>| {
+                    parts.push(Value::Str(PyString::from_code_points(p.iter().copied())));
+                };
                 match sep {
                     None => {
                         let mut left = maxsplit;
@@ -21378,14 +22024,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[i..].to_vec());
+                                    push(&cps[i..], &mut parts);
                                     break;
                                 }
                                 let start = i;
                                 while i < n && !is_ws(cps[i]) {
                                     i += 1;
                                 }
-                                parts.push(cps[start..i].to_vec());
+                                push(&cps[start..i], &mut parts);
                                 left -= 1;
                             }
                         } else {
@@ -21398,14 +22044,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[..end].to_vec());
+                                    push(&cps[..end], &mut parts);
                                     break;
                                 }
                                 let stop = end;
                                 while end > 0 && !is_ws(cps[end - 1]) {
                                     end -= 1;
                                 }
-                                parts.push(cps[end..stop].to_vec());
+                                push(&cps[end..stop], &mut parts);
                                 left -= 1;
                             }
                             parts.reverse();
@@ -21424,7 +22070,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[start..i].to_vec());
+                                    push(&cps[start..i], &mut parts);
                                     i += sp.len();
                                     start = i;
                                     left -= 1;
@@ -21432,7 +22078,7 @@ pub fn call_builtin_values(
                                     i += 1;
                                 }
                             }
-                            parts.push(cps[start..].to_vec());
+                            push(&cps[start..], &mut parts);
                         } else {
                             let mut end = n;
                             let mut i = n;
@@ -21446,7 +22092,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[i..end].to_vec());
+                                    push(&cps[i..end], &mut parts);
                                     end = j;
                                     i = j;
                                     left -= 1;
@@ -21454,17 +22100,12 @@ pub fn call_builtin_values(
                                     i -= 1;
                                 }
                             }
-                            parts.push(cps[..end].to_vec());
+                            push(&cps[..end], &mut parts);
                             parts.reverse();
                         }
                     }
                 }
-                Ok(list(
-                    parts
-                        .into_iter()
-                        .map(|p| Value::Str(PyString::from_code_points(p)))
-                        .collect(),
-                ))
+                Ok(list(parts))
             }
             ("pystr", "replace") => {
                 // B2/F1 step 11: byte-level replace (old/new may carry a
@@ -21482,6 +22123,43 @@ pub fn call_builtin_values(
                     None => -1,
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): an all-ASCII receiver with
+                    // all-ASCII args and no count limit is the pre-#136
+                    // lane — std str::replace (it advances past each match,
+                    // CPython's exact rule). Non-empty `old` only; the
+                    // empty-needle boundary insert stays on replace_bytes.
+                    if count < 0
+                        && x.is_ascii()
+                        && !old_b.is_empty()
+                        && old_b.is_ascii()
+                        && new_b.is_ascii()
+                    {
+                        // is_ascii() guarantees valid UTF-8 (surrogate-free
+                        // by construction), so the checked conversions
+                        // cannot fail here.
+                        let old_s = std::str::from_utf8(&old_b).unwrap_or("");
+                        let new_s = std::str::from_utf8(&new_b).unwrap_or("");
+                        return Ok(Value::Str(PyString::new(x.as_str().replace(old_s, new_s))));
+                    }
+                    // issue #98 (generalization of the #136 lane above):
+                    // all-ASCII shapes with a count limit or an empty needle
+                    // still have byte==code-point matching, so std
+                    // replace/replacen stays exact here (replacen's count
+                    // semantics match CPython's). Everything else (non-ASCII
+                    // / surrogate payloads) falls through to the WTF-8
+                    // replace_bytes walk below.
+                    if x.is_ascii() && old_b.is_ascii() && new_b.is_ascii() {
+                        let src = x.as_str();
+                        let old_s =
+                            std::str::from_utf8(&old_b).expect("ascii-checked old is utf-8");
+                        let new_s =
+                            std::str::from_utf8(&new_b).expect("ascii-checked new is utf-8");
+                        return Ok(Value::Str(PyString::new(if count < 0 {
+                            src.replace(old_s, new_s)
+                        } else {
+                            src.replacen(old_s, new_s, count as usize)
+                        })));
+                    }
                     return Ok(Value::Str(PyString::from_wtf8(replace_bytes(
                         x.as_bytes(),
                         &old_b,
@@ -21514,6 +22192,49 @@ pub fn call_builtin_values(
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // issue #98: ASCII receiver + ASCII needle — byte
+                    // indices ARE code-point indices, so the pre-B2 slice
+                    // arithmetic and the memchr-backed str::find/rfind are
+                    // exact here (the B2/F1 byte walk below re-derived the
+                    // same answer at ~10x the cost via cp_byte_offset).
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        let window = &src[lo..hi];
+                        let pos = if fname == "rfind" || fname == "rindex" {
+                            window.rfind(sub_s)
+                        } else {
+                            window.find(sub_s)
+                        };
+                        return Ok(match pos {
+                            Some(p) => i((lo + p) as i64),
+                            None => {
+                                if fname == "index" || fname == "rindex" {
+                                    return Err(raise("ValueError", "substring not found"));
+                                }
+                                i(-1)
+                            }
+                        });
+                    }
                     // CPython slice semantics for the optional [start[, end]]
                     // bounds (negative -> from the end, clamped). The bounds
                     // and the answer are CODE-POINT indices.
@@ -21541,6 +22262,11 @@ pub fn call_builtin_values(
                     let window = &src[lo..hi];
                     let pos = find_bytes(window, &sub, fname == "rfind" || fname == "rindex");
                     return Ok(match pos {
+                        // fp-ascii-fast (issue #136): in an ASCII payload
+                        // byte offsets ARE code-point offsets — skip the
+                        // prefix cp_len walk. Surrogate payloads keep the
+                        // exact code-point conversion.
+                        Some(p) if x.is_ascii() => i((lo_cp + p) as i64),
                         Some(p) => i((lo_cp + ap_obj::wtf8::cp_len(&window[..p])) as i64),
                         None => {
                             if fname == "index" || fname == "rindex" {
@@ -21573,6 +22299,32 @@ pub fn call_builtin_values(
                 };
                 if let Value::Str(x) = &recv {
                     // Optional [start[, end]] slice bounds, same shape as find.
+                    // issue #98: ASCII receiver + ASCII needle — byte ==
+                    // code-point arithmetic, pre-B2 str::matches path.
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        return Ok(i(src[lo..hi].matches(sub_s).count() as i64));
+                    }
                     let src = x.as_bytes();
                     let n = x.len() as i64;
                     let bound = |v: Option<i64>, dflt: i64| -> usize {
@@ -21599,15 +22351,15 @@ pub fn call_builtin_values(
                         // CPython: "abc".count("") == 4 (code points + 1).
                         ap_obj::wtf8::cp_len(slab) + 1
                     } else {
+                        // fp-ascii-fast (issue #136): hop between
+                        // occurrences with memchr instead of a byte-at-a-time
+                        // window compare (find_bytes answers the same
+                        // offsets, surrogate payloads included).
                         let mut cnt = 0usize;
                         let mut p = 0usize;
-                        while p + sub.len() <= slab.len() {
-                            if &slab[p..p + sub.len()] == sub.as_slice() {
-                                cnt += 1;
-                                p += sub.len();
-                            } else {
-                                p += 1;
-                            }
+                        while let Some(off) = find_at(slab, &sub, p) {
+                            cnt += 1;
+                            p = off + sub.len();
                         }
                         cnt
                     };
@@ -21731,6 +22483,37 @@ pub fn call_builtin_values(
             }
             ("pystr", "title") | ("pystr", "capitalize") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): for an all-ASCII payload
+                    // the code-point walk is a byte walk (no ASCII char
+                    // case-maps multi-code-point, no ASCII char is a
+                    // surrogate), so the byte-wise map is byte-exact.
+                    if x.is_ascii() {
+                        let src = x.as_str().as_bytes();
+                        let mut out = String::with_capacity(src.len());
+                        if fname == "capitalize" {
+                            for (i, &b) in src.iter().enumerate() {
+                                let c = if i == 0 {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                            }
+                        } else {
+                            let mut prev_alpha = false;
+                            for &b in src {
+                                let alpha = b.is_ascii_alphabetic();
+                                let c = if alpha && !prev_alpha {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                                prev_alpha = alpha;
+                            }
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT; a lone surrogate maps to
                     // itself and is never alphabetic.
                     let cps = x.code_points();
@@ -21922,6 +22705,46 @@ pub fn call_builtin_values(
             }
             ("pylist", "sort") => {
                 if let Value::List(l) = &recv {
+                    // P08: single materialization + Smi raw arm. Unboxed
+                    // storage PROVES an all-`Int(Smi)` payload (02.09c
+                    // write gate demotes on any bool/Big/non-int write),
+                    // so the keyless no-reverse sort is a raw i64
+                    // `sort_unstable` (distinct i64s are totally ordered
+                    // — equal elements are the same value, stability is
+                    // unobservable) with NO Value boxing and NO
+                    // comparator, one snapshot memcpy + one storage swap.
+                    // reverse=True is a post-sort slice reverse (ties are
+                    // identical values). EVERY other route (key=,
+                    // cmp_to_key, mixed types, non-Smi storage) material-
+                    // izes the boxed snapshot exactly once below.
+                    let key_kw = kw(kwargs, "key").and_then(|v| match v {
+                        // ppfix-sort: key=None means NO key here
+                        // (listobject.c; the callable check is below).
+                        Value::None => None,
+                        kv => Some(kv.clone()),
+                    });
+                    let key_none = matches!(kw(kwargs, "key"), Some(Value::None));
+                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
+                    // ppfix-sort: CPython's exact bad-kwarg text
+                    // (typeobject.c list_sort kwlist rejection).
+                    for (k, _) in kwargs {
+                        if k != "key" && k != "reverse" {
+                            return Err(raise(
+                                "TypeError",
+                                format!("sort() got an unexpected keyword argument '{k}'"),
+                            ));
+                        }
+                    }
+                    if key_kw.is_none() && !key_none {
+                        if let Some(mut raw) = l.raw_smi_snapshot() {
+                            raw.sort_unstable();
+                            if reverse {
+                                raw.reverse();
+                            }
+                            l.replace_smi_raw(raw);
+                            return Ok(Value::None);
+                        }
+                    }
                     let mut items = l.items().to_vec();
                     // 02.04: functools.cmp_to_key key — order via the parked
                     // cmp on the wrapper (the wrapper call parks the item).
@@ -22000,40 +22823,29 @@ pub fn call_builtin_values(
                             return Ok(Value::None);
                         }
                     }
-                    let keyf = match kw(kwargs, "key") {
-                        // ppfix-sort: CPython treats key=None as NO key
-                        // (listobject.c; never reaches the callable check).
-                        Some(Value::None) => None,
-                        Some(kv) => Some(callable_name(kv)?),
-                        None => None,
-                    };
-                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
-                    // ppfix-sort: CPython's exact bad-kwarg text
-                    // (typeobject.c list_sort kwlist rejection).
-                    for (k, _) in kwargs {
-                        if k != "key" && k != "reverse" {
-                            return Err(raise(
-                                "TypeError",
-                                format!("sort() got an unexpected keyword argument '{k}'"),
-                            ));
-                        }
-                    }
                     // pp2-sort (audit Fix B): KEYLESS arm through the hoisted
-                    // comparator. This IS the arm every `l.sort()` reaches
-                    // (the attr layer binds the "pylist.sort" marker —
-                    // dbg: `l.sort.__name__ == 'pylist.sort'`); before this
-                    // change every compare paid py_lt (4x MRO special_lookup
-                    // per compare). classify() routes all-int/all-str/
+                    // comparator (non-Smi storage / key=None hit here with
+                    // the boxed snapshot; the Smi raw arm above already
+                    // returned). classify() routes all-int/all-str/
                     // all-float/numeric-mix to the RAW arms (the methods.rs
                     // v0 strategy); user-instance lists resolve __lt__ once
                     // per sort (single-class, reflected-free); mixed shapes
                     // keep the exact per-compare py_lt semantics (TypeError
-                    // texts are gate-pinned). key=None == no key (ppfix-sort).
+                    // texts are gate-pinned).
+                    let keyf = if key_none {
+                        None
+                    } else {
+                        match key_kw {
+                            Some(kv) => Some(callable_name(&kv)?),
+                            None => None,
+                        }
+                    };
                     if keyf.is_none() {
                         // pp2-sort: reverse=True via decorate-reverse-sort-
                         // reverse (CPython reverses the keys array pre-merge
                         // — equal-key ties KEEP input order under reverse).
                         // ppfix-sort scheme, applied to the raw-arm path.
+                        let mut items = items;
                         if reverse {
                             items.reverse();
                         }
@@ -22057,10 +22869,8 @@ pub fn call_builtin_values(
                         if reverse {
                             items.reverse();
                         }
-                        l.clear();
-                        for x in items {
-                            l.append(x);
-                        }
+                        // P08: one-lock rebuild (was clear + N×append).
+                        l.replace_items(items);
                         return Ok(Value::None);
                     }
                     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
@@ -22119,12 +22929,9 @@ pub fn call_builtin_values(
                         }
                         keyed.reverse();
                     }
-                    l.clear();
-                    // ppfix-sort: keyed is now in FINAL order (reverse
-                    // applied above when requested) — append in order.
-                    for (_, v) in keyed.into_iter() {
-                        l.append(v);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append).
+                    let keyed_final: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+                    l.replace_items(keyed_final);
                     return Ok(Value::None);
                 }
                 Err(raise(
@@ -22273,6 +23080,11 @@ pub fn call_builtin_values(
             // ==== 02.08-full part 1: str extras ====
             ("pystr", "casefold") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII casefold is exactly
+                    // ASCII lowercase (no ASCII char folds multi-code-point).
+                    if x.is_ascii() {
+                        return Ok(Value::Str(PyString::new(x.as_str().to_ascii_lowercase())));
+                    }
                     // CPython casefold = full case folding; lowercase covers
                     // the v1 corpus (ß -> ss special case).
                     // B2/F1 step 11: per CODE POINT (a surrogate folds to
@@ -22298,6 +23110,23 @@ pub fn call_builtin_values(
             }
             ("pystr", "swapcase") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII swapcase never
+                    // expands (no multi-code-point ASCII pairs), so the
+                    // byte-wise map equals the code-point walk.
+                    if x.is_ascii() {
+                        let mut out = String::with_capacity(x.as_bytes().len());
+                        for b in x.as_str().bytes() {
+                            let c = if b.is_ascii_uppercase() {
+                                b + 32
+                            } else if b.is_ascii_lowercase() {
+                                b - 32
+                            } else {
+                                b
+                            };
+                            out.push(c as char);
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT.
                     let mut out: Vec<u32> = Vec::new();
                     for cp in x.code_points() {
@@ -22682,7 +23511,10 @@ pub fn call_builtin_values(
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast: ASCII payloads map byte offsets 1:1 to
+                    // code-point indices (see the find arm).
                     return match find_bytes(x.as_bytes(), &sub, true) {
+                        Some(p) if x.is_ascii() => Ok(i(p as i64)),
                         Some(p) => Ok(i(ap_obj::wtf8::cp_len(&x.as_bytes()[..p]) as i64)),
                         None => Err(raise("ValueError", "substring not found")),
                     };
@@ -23385,6 +24217,18 @@ pub fn call_builtin_values(
                 ))
             }
             ("pybytes", "decode") => {
+                // gh #86: `b.decode(codec, errors='replace')` — the caller
+                // hands the handler as a KEYWORD; bind it into the second
+                // positional slot (with CPython's exact TypeErrors) before
+                // forwarding, so the decoder arms see the handler instead
+                // of silently running strict.
+                let bound = crate::methods::bind_codec_kwargs("decode", &args[1..], kwargs)?;
+                let args = {
+                    let mut v = vec![recv.clone()];
+                    v.extend(bound);
+                    v
+                };
+                let a = |i: usize| args.get(i).cloned();
                 let codec = match a(1) {
                     Some(Value::Str(x)) => x.as_str().to_string(),
                     Some(Value::None) | None => "utf-8".to_string(),

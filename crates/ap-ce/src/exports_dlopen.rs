@@ -134,6 +134,8 @@ fn is_cpython_layout_def(def: usize) -> bool {
         return false;
     }
     let name_ptr =
+        // SAFETY: def is a PyModuleDef pointer from a successfully dlopen'd image
+        // (RTLD_NOW — the whole image is mapped); m_name word read at its ABI offset.
         unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) } as usize;
     if name_ptr < 4096 {
         return false;
@@ -155,6 +157,8 @@ fn is_cpython_layout_def(def: usize) -> bool {
 // SAFETY: def passed is_cpython_layout_def; m_methods is NULL or a
 // NULL-terminated PyMethodDef array (the PyModuleDef contract).
 unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
+    // SAFETY: def passed is_cpython_layout_def — m_methods lies inside the
+    // mapped image; NULL handled immediately below.
     let methods = unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_METHODS) as *const u64) }
         as *const crate::api::ApxCMethodDef;
     if methods.is_null() {
@@ -184,6 +188,8 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
 // {slot, pfunc} array terminated by slot==0 (the PyModuleDef contract).
 unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String> {
     let slots =
+        // SAFETY: def passed is_cpython_layout_def — m_slots lies inside the mapped
+        // image; 0 (absent) handled below.
         unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_SLOTS) as *const u64) } as usize;
     if slots == 0 {
         return Ok(());
@@ -191,10 +197,13 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
     // PyModuleDef_Slot = { int slot; void *pfunc; } — 16-byte stride.
     let mut row = slots;
     for _ in 0..64 {
+        // SAFETY: row walks the mapped, NULL-terminated PyModuleDef_Slot array
+        // (16-byte stride) with a 64-row bound; the c_int slot word is in bounds.
         let slot_id = unsafe { *((row) as *const c_int) };
         if slot_id == 0 {
             break;
         }
+        // SAFETY: same bounded walk; +8 is the pfunc word of the current slot row.
         let pfunc = unsafe { std::ptr::read_unaligned((row + 8) as *const u64) } as usize;
         match slot_id {
             CPY_MOD_CREATE => {
@@ -355,6 +364,8 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
     unsafe {
         install_methods_cpython_layout(h, def);
     }
+    // SAFETY: def passed is_cpython_layout_def above — the callee's precondition
+    // (mapped def, NULL-terminated slots) holds.
     if let Err(e) = unsafe { run_slots_cpython_layout(h, def) } {
         rollback(h as usize, &name);
         return Err((
@@ -395,6 +406,10 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
     // dlerror() is read immediately per the C API; the handle is leaked
     // for process lifetime (CPython never dlcloses extension modules —
     // their statics stay referenced).
+    // SAFETY: cpath is a live CString; dlopen/dlsym/dlerror are libc C APIs with
+    // documented contracts — dlerror is read immediately after the failing call,
+    // the returned handle is deliberately leaked for process lifetime (CPython
+    // never dlcloses extensions), and each pointer is null-checked in-block.
     unsafe {
         let h = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if h.is_null() {
