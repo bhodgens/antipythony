@@ -153,6 +153,31 @@ fn value_at(state: &DictState, probe: &Probe) -> Option<Value> {
 /// reference lives inside another container). The whole state is one
 /// `RefCell<DictState>` so probes can't observe half-mutations; 02.07 picks
 /// the concurrent wrapper.
+
+/// D1: size-stable error marker for `next_key` (zero-cost channel;
+/// the caller maps it to the CPython-exact RuntimeError text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterMutated;
+
+/// D1: live dict-iteration cursor. Carries NO heap Values — only
+/// integers + flags — so an armed iterator pins nothing beyond the
+/// dict handle it already shares with the program (the old full-Vec
+/// snapshot pinned every key for the iterator's life).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictCursor {
+    /// Next entry-vector slot to examine (deletion holes skipped).
+    pub slot: usize,
+    /// Stage C mutation epoch observed at iter()/the last
+    /// successful pull (Acquire read).
+    pub epoch: u64,
+    /// Live entry count observed alongside `epoch`.
+    pub used: usize,
+    /// Clean exhaustion seen — DISARMED (CPython di->di_dict = NULL).
+    pub done: bool,
+    /// Sticky RuntimeError state (CPython di_used = -1 sentinel).
+    pub poisoned: bool,
+}
+
 #[derive(Default)]
 pub struct PyDict {
     /// 02.09b P7 (decision 2): Mutex — the dict/set state is multi-word
@@ -1667,6 +1692,118 @@ impl PyDict {
 
     pub fn keys(&self) -> Vec<Value> {
         self.items().into_iter().map(|(k, _)| k).collect()
+    }
+
+    // ------------------------------------------------------------------
+    // D1 (P09 dict.iter pricing): epoch-validated LIVE pull API.
+    //
+    // The old dict.iter path snapshotted the whole key Vec at iter()
+    // time (`PyIterator::of` -> `d.keys() -> items()`): one lock
+    // acquisition + N Value clones BEFORE pull 0 — the P09 iter row paid
+    // the O(n) pre-clone amortized per pull (144 ns/elem vs CPython
+    // 15.5). The cursor below walks the dense entries vector IN PLACE:
+    // one lock + one Value clone PER PULL, validated against the Stage C
+    // mutation epoch (`mutation_epoch()` — reused, never a second
+    // counter) plus the live entry count.
+    //
+    // CPython-exactness contract (probed on 3.14.7, dictiter_iternext):
+    //   * set() on an EXISTING key is NOT a size change — iteration
+    //     continues (ma_used unchanged; CPython only compares di_used
+    //     vs ma_used). Our epoch DOES bump on overwrite, so the check
+    //     is epoch-primary + size-validated: an epoch change with an
+    //     unchanged live count re-stamps and continues.
+    //   * insert / del / popitem / clear mid-iteration raise
+    //     `RuntimeError: dictionary changed size during iteration` at
+    //     the NEXT pull (never yielding past the mutation), and the
+    //     state is STICKY (CPython sets di_used = -1): later pulls keep
+    //     raising even if the size is restored.
+    //   * pop() of an ABSENT key is not a mutation (no bump here — the
+    //     miss paths return before bump_epoch) and raises nothing.
+    //   * a CLEAN exhaustion DISARMS the cursor (CPython: di->di_dict =
+    //     NULL at exhaustion): later pulls return Ok(None) without
+    //     validation, even after mutations.
+    //   * del + reinsert (net size unchanged) resumes and yields the
+    //     re-appended entry at the END (entries is append-only between
+    //     resizes; the live count restored to the stamped value).
+    //
+    // Stage C ordering discipline (probe-cache precedent): the getter
+    // is ACQUIRE, bumps are RELEASE, and this reader validates while
+    // HOLDING the state guard — any completed mutation is visible, and
+    // no bump can interleave mid-read. A concurrent mutation that
+    // raced the stamp can only fail the (epoch, used) validation ->
+    // Err, never a torn or skipped entry.
+    // ------------------------------------------------------------------
+
+    /// D1: stamp a cursor for key iteration over this dict. The
+    /// (epoch, used) pair is observed HERE (iter() time) — a
+    /// mutation between iter() and the first pull is detected at
+    /// pull 0, exactly CPython's di_used stamped by dict_iter.
+    pub fn dict_cursor(&self) -> DictCursor {
+        let state = self.lock_state_bounded();
+        DictCursor {
+            slot: 0,
+            epoch: self.mutation_epoch(),
+            used: state.used,
+            done: false,
+            poisoned: false,
+        }
+    }
+
+    /// D1: pull the next key (a COPY of the entry's key handle —
+    /// snapshot-on-pull, one Value per pull, not per iteration
+    /// round). Ok(None) = exhausted (or disarmed). Err(IterMutated)
+    /// = CPython's `dictionary changed size during iteration`
+    /// boundary; the cursor is sticky-poisoned, so every later pull
+    /// errs again until dropped.
+    pub fn next_key(&self, c: &mut DictCursor) -> Result<Option<Value>, IterMutated> {
+        // Disarmed at clean exhaustion: CPython released the dict at
+        // exhaustion; later mutations raise nothing on re-pulls.
+        if c.done {
+            return Ok(None);
+        }
+        // Sticky: once a size change was detected, every later pull
+        // raises again (probed: re-pull after RuntimeError errs).
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        // Stage C discipline: Acquire read AFTER taking the guard —
+        // pairs with every mutator's Release bump (all bumps run
+        // under the guard, so a completed mutation is visible and
+        // none can interleave while we hold it).
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                // Size changed mid-iteration: poison sticky + err.
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            // Size-neutral mutation(s): set() on an EXISTING key
+            // bumps the epoch but not the live count — CPython-legal
+            // (probed: iteration continues). Re-stamp and continue.
+            // Reachable only via value overwrites: entries is
+            // append-only between resizes and every insert/pop
+            // changes `used`, so unchanged used + held guard proves
+            // the entry positions this cursor walks are stable.
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let v = e.key.clone();
+                    c.slot += 1;
+                    return Ok(Some(v));
+                }
+                // Deletion hole: skipped (never yielded). A hole can
+                // only appear from pop/popitem (size changed ->
+                // poisoned above), never under a live cursor.
+                None => c.slot += 1,
+            }
+        }
+        // Clean exhaustion: disarm BEFORE returning (CPython sets
+        // di->di_dict = NULL here — later pulls never re-validate).
+        c.done = true;
+        Ok(None)
     }
 
     /// D5 (memperf audit 2026-11-06): borrow-guarded entry iteration —
