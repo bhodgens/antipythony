@@ -679,12 +679,7 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
     // before any use of raw.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "str mint: alloc_zeroed failed");
-<<<<<<< HEAD
-    // SAFETY: raw is non-null (asserted) and sized head + data + NUL + CeObject +
-    // 64 pad; the word stores below stay inside that region (write_unaligned).
-=======
     let is_ascii = s.is_ascii();
->>>>>>> 5f6664fb (fix(ap-ce): bughunt-2026-12-01 — string alignment, heaptype tp_new, allocators, guard order, pycmethod identity, module state, loader rollback)
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: 1.

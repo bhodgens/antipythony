@@ -879,28 +879,6 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
         None
     };
     let Some(idx) = spec else {
-<<<<<<< HEAD
-        // T5 reprdef-family: a HEAPTYPE block (allocated by the PyType_Type
-        // +0x130 tp_new face — pybind's make_static_property_type output)
-        // passed as the alloc type. CPython's PyType_GenericAlloc honors the
-        // type's tp_basicsize; mirror that: allocate a zeroed block of the
-        // heaptype size (pybind writes its instance payload through the same
-        // layout dialect it allocated the type with) and hand it back.
-        if crate::state::is_heaptype_block(h) {
-            // SAFETY: heaptype_alloc_pub mints a fresh zeroed PyType_Type-shaped block
-            // (its own SAFETY pins); a null return is handled immediately below.
-            let raw = unsafe { crate::exports_typelayout::heaptype_alloc_pub() };
-            if raw.is_null() {
-                err_set(
-                    "SystemError",
-                    "PyType_GenericAlloc: heaptype allocation failed",
-                );
-                return std::ptr::null_mut();
-            }
-            return raw as PyObjPtr;
-        }
-=======
->>>>>>> 5f6664fb (fix(ap-ce): bughunt-2026-12-01 — string alignment, heaptype tp_new, allocators, guard order, pycmethod identity, module state, loader rollback)
         // T5 reprdef-family: a type OBJECT we did not mint — a FOREIGN
         // static PyTypeObject (torch/pybind's C++ static-init types —
         // unminted, never FromSpec'd; ob_type may even be 0 pre-Ready).

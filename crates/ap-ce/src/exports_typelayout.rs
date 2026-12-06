@@ -423,7 +423,6 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// the +0x130 word; a zero slot is `blr` through NULL (the pc=0 SIGSEGV
 /// inside type_caster_generic::cast under the torch enum registration).
 /// CPython semantics (probed live 3.14.7): EVERY slot in the family is
-<<<<<<< HEAD
 /// non-null after FromSpec/Ready (inherited from object). The same pointer
 /// seeds alloc (+0x130, (type, nitems)) and new (+0x138, (type, args,
 /// kwds)) — the signature pun holds at the ABI level; init/free/dealloc get
@@ -434,8 +433,6 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// Callers (this crate's exports band) pass the pointer args as live
 /// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
 /// payload borrows stay short (worker-serialization protocol).
-=======
-/// non-null after FromSpec/Ready (inherited from object).
 /// gh #103 (CE-04) correction: the alloc/new signature pun does NOT hold
 /// when a normal 3-arg tp_new call lands on the allocfunc — the args-tuple
 /// POINTER arrives in the nitems register and the allocator multiplies
@@ -445,7 +442,6 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// tp_new (+0x138, (type, args, kwds)) gets the dedicated 3-arg face
 /// `heaptype_tp_new_face` below. init/free/dealloc keep the safe-noop
 /// (tp_init's int-0-success pun: NULL == 0 == success).
->>>>>>> 5f6664fb (fix(ap-ce): bughunt-2026-12-01 — string alignment, heaptype tp_new, allocators, guard order, pycmethod identity, module state, loader rollback)
 pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     use std::sync::atomic::AtomicU64;
     // t5-heapaudit: the INSTANCE face — allocations through a heaptype
