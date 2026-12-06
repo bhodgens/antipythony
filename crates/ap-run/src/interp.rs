@@ -2739,10 +2739,20 @@ fn exec_try(
             // continuation outward (the pending `other` is discarded);
             // any OUTER exec_try unwinds it the same way (S-02-33
             // cascade). A plain-completing finally keeps `other`.
+            // gh #187 (g1/g3/g4/g7/g8 anchors): a RAISE inside the finally
+            // also REPLACES the pending non-local exit — CPython unwinds
+            // the finally's exception, discarding the in-flight
+            // break/continue/return. The old arm listed only
+            // Return/Break/Continue, so a finally raise over a pending
+            // break/continue/return was silently dropped and the pending
+            // exit won (the ValueError vanished: g1 printed 'f\nafter'
+            // instead of 'f\ncaught v\nafter'; g3 returned 1 instead of
+            // raising). Bytecode tier + the sibling handler arms already
+            // listed Flow::Raise in their override sets.
             match exec_block(interp, frame, &t.finalbody, reg) {
-                Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue)) => {
-                    Ok(StmtOut::Unwind(win))
-                }
+                Err(
+                    win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
+                ) => Ok(StmtOut::Unwind(win)),
                 _ => Ok(StmtOut::Unwind(other)),
             }
         }
