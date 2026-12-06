@@ -1057,7 +1057,7 @@ pub fn tier1_stats_enabled() -> bool {
 /// Flattened host subscript-reader signature: `Err` carries the rendered
 /// "Class: message" text (the Flow::Raise rendering flattened — the
 /// codegen seam reconstructs the Python exception from it).
-type HostSubscriptGet =
+pub type HostSubscriptGet =
     fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
 
 /// Subscript read (S-01-15) — routed through the host seam via the ctx

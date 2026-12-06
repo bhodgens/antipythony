@@ -205,16 +205,32 @@ fn region_prefix_admissible(func: &Func, region: &TypedRegion) -> bool {
 
 /// The ctx slot indices the region loads through the guard: locals read by
 /// `LoadLocal` inside the region (the SmiLocal admission is guard-backed).
+/// Boxed-prefix lever: locals the region ITSELF stores (StoreLocal
+/// targets — the For-target `k`, the loop counter) are EXCLUDED — they
+/// are UNBOUND at region entry (None) and the body's per-load guard
+/// (the LoadLocal arm's h_slot_smi_v) covers them on every iteration;
+/// an entry guard on them would sentinel instantly and demote every
+/// For-loop shape to the twin.
 fn guarded_slots(func: &Func, region: &TypedRegion, _info: &InferInfo) -> Vec<u32> {
     let mut slots = std::collections::BTreeSet::new();
+    let mut region_written = std::collections::BTreeSet::new();
     for &b in &region.blocks {
         for inst in &func.blocks[b as usize].insts {
-            if let crate::cfg::Inst::LoadLocal(src, _) = inst {
-                slots.insert(src.0);
+            match inst {
+                crate::cfg::Inst::LoadLocal(src, _) => {
+                    slots.insert(src.0);
+                }
+                crate::cfg::Inst::StoreLocal(_, dst) => {
+                    region_written.insert(dst.0);
+                }
+                _ => {}
             }
         }
     }
-    slots.into_iter().collect()
+    slots
+        .into_iter()
+        .filter(|s| !region_written.contains(s))
+        .collect()
 }
 
 /// In-region smi literals (temp id → literal), deterministic order.
