@@ -7734,7 +7734,22 @@ fn call_bytearray_method(
                 call_builtin_values("pybytes", fname, &a2, kwargs)
                     .unwrap_or_else(|| Err(raise("SystemError", "pybytes arm unbound")))
             }
-            "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "replace" | "center" => {
+            // gh #201: bytearray.zfill — the pad arm returns Bytes, re-wrapped
+            // bytearray-typed (CPython: mutable methods return bytearray).
+            "zfill" => {
+                let mut a2: Vec<Value> = vec![Value::Bytes(Gc::new(data))];
+                a2.extend_from_slice(rest);
+                match call_builtin_values("pybytes", "zfill", &a2, kwargs) {
+                    Some(Ok(Value::Bytes(b))) => Ok(make_bytearray(b.as_ref().clone())),
+                    other => {
+                        other.unwrap_or_else(|| Err(raise("SystemError", "pybytes arm unbound")))
+                    }
+                }
+            }
+            // gh #201: bytearray ljust/rjust pad via the pybytes arms
+            // (bytearray-typed results re-wrapped below).
+            "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "replace" | "center" | "ljust"
+            | "rjust" => {
                 let mut a2: Vec<Value> = vec![Value::Bytes(Gc::new(data))];
                 a2.extend_from_slice(rest);
                 match call_builtin_values("pybytes", fname, &a2, kwargs) {
@@ -20127,7 +20142,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "append" | "extend" | "insert" | "pop" | "remove" | "reverse" | "clear"
                         | "copy" | "hex" | "decode" | "upper" | "lower" | "strip" | "lstrip"
                         | "rstrip" | "replace" | "split" | "rsplit" | "splitlines" | "join"
-                        | "startswith" | "endswith" | "find" | "rfind" | "index" | "count" => {
+                        | "startswith" | "endswith" | "find" | "rfind" | "index" | "count"
+                        // gh #201: the pad names (ljust/rjust were the
+                        // AttributeError; center/zfill route through the
+                        // same pybytes arms via call_bytearray_method).
+                        | "ljust" | "rjust" | "center" | "zfill" => {
                             format!("bytearray.{name}")
                         }
                         _ => return None,
@@ -20641,6 +20660,10 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             | ("pybytes", "index")
             | ("pybytes", "rindex")
             | ("pybytes", "count")
+            // gh #201: bytes pad surface (ljust/rjust were table-missing —
+            // AttributeError at attr time; gh #201).
+            | ("pybytes", "ljust")
+            | ("pybytes", "rjust")
             | ("pybytes", "center")
             | ("pybytes", "zfill")
             | ("pybytes", "title")
@@ -23160,12 +23183,44 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; a width it cannot
                     // allocate raises MemoryError, it never aborts.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    // gh #201: METH_FASTCALL — kwargs refused ("str.center()
+                    // takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("str.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201 + B2/F1: the fill is ONE code point (may be a
+                    // surrogate). CPython validates BEFORE the pad: a given
+                    // fill must be exactly one character ("The fill character
+                    // must be exactly one character long"); a non-str fill
+                    // raises "The fill character must be a unicode character,
+                    // not {type}" (NoneType spelled out). Probed vs 3.14.7.
                     let fill: u32 = match a(2) {
+                        None => b' ' as u32,
                         Some(Value::Str(f)) => {
-                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                            let cps = f.code_points();
+                            if cps.len() == 1 {
+                                cps[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    "The fill character must be exactly one character long",
+                                ));
+                            }
                         }
-                        _ => b' ' as u32,
+                        Some(other) => {
+                            let tn = if matches!(other, Value::None) {
+                                "NoneType".to_string()
+                            } else {
+                                other.type_name().to_string()
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!("The fill character must be a unicode character, not {tn}"),
+                            ));
+                        }
                     };
                     let len = x.len();
                     let src = x.as_bytes();
@@ -23244,12 +23299,40 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; an unallocatable
                     // width raises MemoryError instead of aborting.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    // gh #201: METH_FASTCALL — kwargs refused ("str.ljust()
+                    // takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("str.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201 + B2/F1: same fill validation as the pystr
+                    // center arm (one code point; exact CPython TypeErrors).
                     let fill: u32 = match a(2) {
+                        None => b' ' as u32,
                         Some(Value::Str(f)) => {
-                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                            let cps = f.code_points();
+                            if cps.len() == 1 {
+                                cps[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    "The fill character must be exactly one character long",
+                                ));
+                            }
                         }
-                        _ => b' ' as u32,
+                        Some(other) => {
+                            let tn = if matches!(other, Value::None) {
+                                "NoneType".to_string()
+                            } else {
+                                other.type_name().to_string()
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!("The fill character must be a unicode character, not {tn}"),
+                            ));
+                        }
                     };
                     let len = x.len();
                     let src = x.as_bytes();
@@ -24141,42 +24224,142 @@ pub fn call_builtin_values(
                     ),
                 ))
             }
-            ("pybytes", "center") | ("pybytes", "zfill") => {
+            // gh #201: bytes.ljust/rjust — the fill-arg pad surface. CPython
+            // routes ljust/rjust/center through one shared validation
+            // (bytes_center_impl / do_string_format padding): fill must be a
+            // bytes-LIKE of length exactly 1 (bytes/bytearray accepted,
+            // anything else TypeError), else raise before any padding.
+            ("pybytes", "center")
+            | ("pybytes", "ljust")
+            | ("pybytes", "rjust")
+            | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
                     // A2: same width guard as the str pad arms (CPython's
                     // bytes width is a Py_ssize_t too: b''.center(2**62) ->
                     // MemoryError, never abort).
-                    let width_i = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
+                    // gh #201: METH_FASTCALL — kwargs refused (b'ab'.ljust
+                    // (width=5) -> "bytes.ljust() takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("bytes.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201: width is REQUIRED (b'ab'.ljust() ->
+                    // "ljust expected at least 1 argument, got 0").
+                    let width_i = match a(1) {
+                        Some(v) => as_int_i64(&v)?,
+                        None => {
+                            return Err(raise(
+                                "TypeError",
+                                format!("{fname} expected at least 1 argument, got 0"),
+                            ));
+                        }
+                    };
+                    // gh #201: CPython-exact fill validation (probed vs
+                    // 3.14.7): bytes/bytearray of length 1 pad; length != 1
+                    // raises "{fname}(): argument 2 must be a byte string of
+                    // length 1, not a {bytes|bytearray} object of length N"
+                    // (COLON form); any other type raises "{fname}() argument
+                    // 2 must be a byte string of length 1, not {type}" (no
+                    // colon). Both BEFORE the width<=len early return — the
+                    // fill is validated even when no padding happens.
                     let fill = match a(2) {
-                        Some(Value::Bytes(f)) if !f.is_empty() => f[0],
-                        _ => b' ',
+                        None => b' ',
+                        Some(Value::Bytes(f)) => {
+                            if f.len() == 1 {
+                                f[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "{fname}(): argument 2 must be a byte string of \
+                                         length 1, not a bytes object of length {}",
+                                        f.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(Value::Obj(o))
+                            if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" =>
+                        {
+                            let data = bytearray_state(&a(2).unwrap())?;
+                            if data.len() == 1 {
+                                data[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "{fname}(): argument 2 must be a byte string of \
+                                         length 1, not a bytearray object of length {}",
+                                        data.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(other) => {
+                            // CPython bytes_pad_kind names None "None" here
+                            // (the str-side message says NoneType — probed
+                            // 3.14.7 both ways).
+                            let tn = match other {
+                                Value::None => "None".to_string(),
+                                _ => other.type_name().to_string(),
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "{fname}() argument 2 must be a byte string of length 1, \
+                                     not {tn}"
+                                ),
+                            ));
+                        }
                     };
                     let len = b.len();
                     let out: Vec<u8> = if width_i <= len as i64 {
                         b.to_vec()
-                    } else {
-                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
-                        if fname == "zfill" {
-                            let mut out = Vec::with_capacity(width);
-                            let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
-                                Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
-                                _ => (Vec::new(), b.to_vec()),
-                            };
-                            out.extend_from_slice(&sign);
-                            out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
-                            out.extend_from_slice(&body);
-                            out
-                        } else {
-                            // CPython bytes_center_impl parity (see the pystr
-                            // arm): left = total/2 + (total & width & 1).
-                            let total = width - len;
-                            let left = total / 2 + (total & width & 1);
-                            let mut out = Vec::with_capacity(width);
-                            out.extend(std::iter::repeat_n(fill, left));
+                    } else if fname == "ljust" || fname == "rjust" {
+                        // gh #201: CPython stringlib pad — ljust pads right,
+                        // rjust pads left, all with the one validated byte.
+                        // A2: the pad count is bounded before any allocation
+                        // (MemoryError, never an abort / an unbounded spin).
+                        let pad = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let mut out = Vec::with_capacity(pad);
+                        if fname == "rjust" {
+                            out.extend(std::iter::repeat_n(fill, pad - len));
                             out.extend_from_slice(b);
-                            out.extend(std::iter::repeat_n(fill, total - left));
-                            out
+                        } else {
+                            out.extend_from_slice(b);
+                            out.extend(std::iter::repeat_n(fill, pad - len));
                         }
+                        out
+                    } else if fname == "zfill" {
+                        // A2: the pad count is bounded before any allocation
+                        // (MemoryError, not an abort — and NOT a repeat loop
+                        // on an unbounded count: the legacy pre-pad_capacity
+                        // shape fed a usize-cast negative width straight into
+                        // repeat().take(...), which spun forever; that path is
+                        // dead, every pad arm goes through pad_capacity).
+                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let mut out = Vec::with_capacity(width);
+                        let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
+                            Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
+                            _ => (Vec::new(), b.to_vec()),
+                        };
+                        out.extend_from_slice(&sign);
+                        out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
+                        out.extend_from_slice(&body);
+                        out
+                    } else {
+                        // CPython bytes_center_impl parity (see the pystr
+                        // arm): left = total/2 + (total & width & 1).
+                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let total = width - len;
+                        let left = total / 2 + (total & width & 1);
+                        let mut out = Vec::with_capacity(width);
+                        out.extend(std::iter::repeat_n(fill, left));
+                        out.extend_from_slice(b);
+                        out.extend(std::iter::repeat_n(fill, total - left));
+                        out
                     };
                     return Ok(Value::Bytes(Gc::new(out)));
                 }
