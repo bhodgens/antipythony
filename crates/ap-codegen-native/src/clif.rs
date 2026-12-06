@@ -617,6 +617,8 @@ fn i64_return(name: &str) -> bool {
             | "apjit_h_subscript_dict_t"
             | "apjit_h_set_subscript_dict_t"
             | "apjit_h_dict_get_isnone_t"
+            // Boxed-prefix lever: the typed IterNext seam (raw value/flags).
+            | "apjit_h_iter_next_t"
     )
 }
 
@@ -711,6 +713,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // hp-forloop: iter_new(ctx, obj, dst); iter_next(ctx, it, dst, st).
         "apjit_h_iter_new" => &[0, 0],
         "apjit_h_iter_next" => &[0, 0, 0],
+        // Boxed-prefix lever: typed IterNext seam (it, dst, st) -> i64 flags.
+        "apjit_h_iter_next_t" => &[0, 0, 0],
+        // Boxed-prefix lever: the fast-path exec attribution counter.
+        "apjit_h_fastpath_exec_note" => &[],
         _ => &[],
     }
 }
@@ -789,6 +795,15 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "apjit_h_iter_next",
             crate::runtime::h_iter_next as *const u8,
+        ),
+        // Boxed-prefix lever: the typed IterNext seam + exec counter.
+        (
+            "apjit_h_iter_next_t",
+            crate::runtime::h_iter_next_t as *const u8,
+        ),
+        (
+            "apjit_h_fastpath_exec_note",
+            crate::runtime::h_fastpath_exec_note as *const u8,
         ),
     ]
 }
@@ -2081,29 +2096,138 @@ fn emit_fastpath_body(
     // twin). All side-exits funnel here. (Filled LAST; block created here
     // but the cursor returns to the entry for the guard chain.)
     let tail = fb.create_block();
-    fb.switch_to_block(entry);
-
-    // Entry edge (CURRENT block = the layout entry): guard every ctx slot
-    // the region loads (ascending), then jump into the region entry block.
-    // Failure → tail (twin restart).
+    // The guard landing: the block the guard chain lives in. Created
+    // BEFORE the prefix emission so prefix-block terminators can jump to
+    // it (block handles may be referenced before their body is filled).
+    // When the region entry is block 0 the prefix is empty and the guard
+    // chain emits straight into the layout `entry` block (the historical
+    // layout, bit-for-bit).
+    let prefix = plan.prefix_blocks.clone().unwrap_or_default();
+    if region.entry.0 != 0 && prefix.is_empty() {
+        // Defensive: a non-zero entry without a prefix cannot happen
+        // (plan_function only retains prefix-admissible regions).
+        return Err(CodegenError::Verify(
+            "fast path: region entry > 0 but no prefix blocks (plan bug)".to_string(),
+        ));
+    }
     let Some(guards) = plan.fast_path.guards.first() else {
         return Ok(());
     };
+    let guard_landing = if prefix.is_empty() {
+        entry
+    } else {
+        fb.create_block()
+    };
+
+    // ---- Boxed-prefix fast-path entry (the NEXT-TIER1-LOOPBODY lever) ----
+    // For a region rooted at E > 0 the fast path first EXECUTES blocks
+    // [0, E) through the EXISTING boxed helper arms (emit_prefix_block),
+    // then runs the guard chain, then enters the region. The prefix is
+    // boxed-EXACT (same helpers, same slots, same feedback-cell site ids
+    // as the twin — the replay tables below), so no branch-condition
+    // speculation crosses into the region: the prefix computes the real
+    // conditions, which SUPERSEDES the plan-time entry==0 demotion.
+    // Prefix failures (a raising helper or an explicit raise terminator)
+    // CONTINUE in the twin at the failing block via h_set_twin_start +
+    // status 2 — never a restart (a restart would re-run prior side
+    // effects AND re-iterate a consumed iterator).
+    if !prefix.is_empty() {
+        // The prefix's name table: a replay of the twin's deterministic
+        // first-appearance interning walk. ctx.names is the TWIN's table
+        // at runtime — the prefix must index it with twin-identical ids
+        // or name lookups (and the GlobalIC key, which is the site id)
+        // diverge.
+        let prefix_names = twin_name_table(func);
+        // CLIF homes for the prefix blocks: block 0 lives in the layout
+        // `entry` (the function's first block — ABI params land there);
+        // the rest get their own CLIF blocks.
+        let mut prefix_home: HashMap<u32, Block> = HashMap::new();
+        for (i, &pb) in prefix.iter().enumerate() {
+            let home = if i == 0 { entry } else { fb.create_block() };
+            prefix_home.insert(pb, home);
+        }
+        let pctx = PrefixEmitCtx {
+            func,
+            names: &prefix_names,
+            ctx_ptr,
+            helpers,
+            tail,
+            guard_landing,
+            entry_block: region.entry.0,
+        };
+        for &pb in &prefix {
+            let blk = &func.blocks[pb as usize];
+            fb.switch_to_block(prefix_home[&pb]);
+            emit_prefix_block(fb, &pctx, blk, pb, &prefix_home)?;
+        }
+    }
+
+    // ---- Region-entry guard chain ----
+    fb.switch_to_block(guard_landing);
+    // Dict-aware entry guards FIRST (the boxed-prefix lever): slots the
+    // region reads as dict operands (Subscript/DictGet obj) — the smi
+    // guard would sentinel on the first iteration and the region would
+    // never execute.
+    for slot in &guards.dict_slots {
+        let f = helpers["apjit_h_slot_dict_v"];
+        let a = fb.ins().iconst(types::I64, *slot as i64);
+        let call = fb.ins().call(f, &[ctx_ptr, a]);
+        let v = fb.inst_results(call)[0];
+        let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
+        guard_or_cont(fb, bad, tail, ctx_ptr, helpers, region.entry.0);
+    }
+    // The smi entry guards (existing 02.05c contract).
     for slot in &guards.guarded_slots {
         let f = helpers["apjit_h_slot_smi_v"];
         let a = fb.ins().iconst(types::I64, *slot as i64);
         let call = fb.ins().call(f, &[ctx_ptr, a]);
         let v = fb.inst_results(call)[0];
         let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
-        guard_or_tail(fb, bad, tail);
+        // Entry-guard failure parks twin_start = entry: for E == 0 that
+        // is the historical twin-from-top (zero observable progress);
+        // for the prefix shapes it re-runs the (boxed-EXACT) region
+        // entry block in the twin.
+        guard_or_cont(fb, bad, tail, ctx_ptr, helpers, region.entry.0);
     }
-    let entry_clif = member[&region.entry.0];
-    fb.ins().jump(entry_clif, &[]);
+    if !prefix.is_empty() {
+        // Attribution: the fast path reached the region-entry guards —
+        // one exec counted per PREFIXED fast-path invocation (the bench
+        // pin only needs execs > 0; unprefixed shapes keep the old
+        // counter behavior).
+        let f = helpers["apjit_h_fastpath_exec_note"];
+        fb.ins().call(f, &[ctx_ptr]);
+    }
+    fb.ins().jump(member[&region.entry.0], &[]);
 
     // Member blocks, in region order (deterministic emission).
+    // The dict-guard slots: LoadLocals whose temp feeds only Subscript /
+    // DictGet obj operands — the seams read the obj from the ctx slot and
+    // re-check the Dict tag per access, so these loads emit no smi guard.
+    let dict_load_slots = &guards.dict_slots;
+    // The typed IterNext's remaining-block home: when the head block's
+    // IterNext arm splits (fast value vs slow classification), the rest of
+    // the head block (usually just the st Branch) emits into `fast_b` and
+    // the slow class block is filled after the loop. One region member per
+    // emit pass can split (the for-head); a second would be a finder bug.
+    let mut head_rest: Option<Block> = None;
+    let mut head_slow: Option<Block> = None;
+    let mut head_st_t: Option<TempId> = None;
+    let mut head_iter_ret: Option<Value> = None;
+    // The For-head's st Branch block id (the split head's own id) — the
+    // slow-class block needs its Branch targets.
+    let mut head_block: Option<u32> = None;
+    // The current CLIF block the member emitter writes into (switched to
+    // fast_b when the typed IterNext splits the head).
+    let mut current_emit_home: Option<Block> = None;
     for &b in &region.blocks {
         let blk = &func.blocks[b as usize];
-        fb.switch_to_block(member[&b]);
+        if let Some(home) = current_emit_home.take() {
+            // Continue the split head block: the remaining insts + the
+            // terminator of block `b` emit into `home`.
+            fb.switch_to_block(home);
+        } else {
+            fb.switch_to_block(member[&b]);
+        }
         for inst in &blk.insts {
             match inst {
                 Inst::Const(ConstValue::Int(v), dst) => {
@@ -2111,14 +2235,26 @@ fn emit_fastpath_body(
                     store_ssa_temp(dst.0, v);
                 }
                 Inst::LoadLocal(src, dst) => {
+                    // Dict-slot loads (the boxed-prefix lever): the temp
+                    // feeds only Subscript/DictGet obj operands, whose
+                    // typed seams re-check the Dict tag per access — a
+                    // per-load smi guard here would sentinel on the first
+                    // iteration (the slot holds a dict). No guard; the
+                    // consumers read the ctx slot themselves.
+                    if dict_load_slots.contains(&src.0) {
+                        continue;
+                    }
                     // Guard-load (region RE-ENTRY shape): the local may
                     // hold any boxed value since the last fast run.
+                    // Failure → twin CONTINUATION at this block (never a
+                    // restart: a mid-For-loop restart would re-iterate a
+                    // consumed iterator).
                     let f = helpers["apjit_h_slot_smi_v"];
                     let a = fb.ins().iconst(types::I64, src.0 as i64);
                     let call = fb.ins().call(f, &[ctx_ptr, a]);
                     let v = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
-                    guard_or_tail(fb, bad, tail);
+                    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b);
                     store_ssa_temp(dst.0, v);
                 }
                 Inst::StoreLocal(src, dst) => {
@@ -2130,7 +2266,7 @@ fn emit_fastpath_body(
                     fb.ins().call(f, &[ctx_ptr, a, v]);
                 }
                 Inst::BinOp(op, a, b, dst) => {
-                    emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail);
+                    emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail, b.0);
                 }
                 Inst::Compare(cop, a, b, dst) => {
                     let va = load_ssa_temp(a.0);
@@ -2146,24 +2282,6 @@ fn emit_fastpath_body(
                     let wide = fb.ins().uextend(types::I64, bit);
                     store_ssa_temp(dst.0, wide);
                 }
-                Inst::IsNone(a, dst, neg) => {
-                    // Tier-1 loop-body leaf: the typed fold of `x is
-                    // [not] None` is `x != 0` (the boxed repr's None
-                    // sentinel is 0; every smi is Some — 0 is int zero,
-                    // never None). SOUND ONLY over a guarded smi register:
-                    // the region admission (region.rs IsNone arm) rejects
-                    // any non-unboxable operand, and the operand's own
-                    // defining guard ran before this inst on every path.
-                    // `is` folds to == 0, `is not` to != 0.
-                    let v = load_ssa_temp(a.0);
-                    let bit = if *neg {
-                        fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
-                    } else {
-                        fb.ins().icmp_imm_s(IntCC::Equal, v, 0)
-                    };
-                    let wide = fb.ins().uextend(types::I64, bit);
-                    store_ssa_temp(dst.0, wide);
-                }
                 Inst::AugOp(op, a, b, dst) => {
                     // P09 Stage B: `x op= e` types as the IDENTICAL smi
                     // arithmetic (`x = x + e` reading; the finder's
@@ -2171,7 +2289,7 @@ fn emit_fastpath_body(
                     // the aug-vs-plain divergence classes — list aliasing,
                     // __iadd__, coercion — cannot be present). Exactness
                     // checks are the BinOp ones.
-                    emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail);
+                    emit_typed_binop(fb, *op, a.0, b.0, dst.0, ctx_ptr, helpers, tail, b.0);
                 }
                 Inst::DictGet(o, k, dv, dst) => {
                     // Tier-1 loop-body leaf: the FUSED `d.get(k) is not
@@ -2195,7 +2313,7 @@ fn emit_fastpath_body(
                     let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
                     let v = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
-                    guard_or_tail(fb, bad, tail);
+                    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b);
                     store_ssa_temp(isnone_bit.0, v);
                     fused_consumed.insert(isnone_bit.0);
                 }
@@ -2234,7 +2352,7 @@ fn emit_fastpath_body(
                     let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
                     let v = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
-                    guard_or_tail(fb, bad, tail);
+                    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b);
                     store_ssa_temp(dst.0, v);
                 }
                 Inst::StoreSubscript(obj, k, v) => {
@@ -2248,7 +2366,7 @@ fn emit_fastpath_body(
                     let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3]);
                     let r = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, r, GUARD_FAIL_SENTINEL);
-                    guard_or_tail(fb, bad, tail);
+                    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b);
                 }
                 Inst::OsrPoll => {
                     // Stage B: the back-edge poll is a NO-OP inside a
@@ -2256,6 +2374,96 @@ fn emit_fastpath_body(
                     // code that replaced it). The twin's poll is
                     // unchanged, so OSR into the loop still works — it
                     // lands on the baseline shape.
+                }
+                Inst::LoadGlobal(name, dst) => {
+                    // Boxed-prefix lever: the DICT-valued global receiver
+                    // (region.rs admission: Mono(Dict,_) snapshot + the
+                    // dst feeds only Subscript/DictGet obj operands). The
+                    // load runs the REAL boxed helper (exact: fresh global
+                    // lookup, same site id, same name id as the twin) —
+                    // the typed seams re-check the Dict tag per access, so
+                    // a rebinding to a non-dict side-exits exactly. A load
+                    // failure (NameError) → twin continuation at this
+                    // block (the twin re-runs the load and raises there).
+                    let f = helpers["apjit_h_load_global"];
+                    let a0 = fb
+                        .ins()
+                        .iconst(types::I64, region_site_id(func, b, inst) as i64);
+                    let a1 = fb.ins().iconst(types::I64, twin_name_id(func, name) as i64);
+                    let a2 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                    let call = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                    let r = fb.inst_results(call)[0];
+                    let bad = fb.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b);
+                }
+                Inst::IterNext(it, val_t, st_t) => {
+                    // Boxed-prefix lever: the TYPED For-head protocol
+                    // step (h_iter_next_t). The helper runs the SAME
+                    // host stepper the boxed helper runs and ALWAYS
+                    // writes the boxed value into dst and the boxed
+                    // exhausted bool into st (write-through — the twin
+                    // continuation sees identical slot state). The i64
+                    // return classifies the step:
+                    //   raw smi (bits 61+ clear) → value in SSA; run the
+                    //       region body member block.
+                    //   ITER_EXH_BIT → exhausted; take the st branch's
+                    //       exhausted edge (the region exit).
+                    //   GUARD_FAIL_SENTINEL → a NON-smi value was
+                    //       produced (str-key loops): slots are already
+                    //       correct — branch BOXED on truthy(st): st
+                    //       true → exit (exhaustion), st false → twin
+                    //       CONTINUATION at the body block (never a
+                    //       restart — the step already consumed exactly
+                    //       one element).
+                    //   ITER_EXC_BIT → a real exception is parked; the
+                    //       fast path returns status 1 (exact
+                    //       propagation — the iterator already advanced;
+                    //       any twin re-run would re-step it).
+                    let f = helpers["apjit_h_iter_next_t"];
+                    let a1 = fb.ins().iconst(types::I64, temp_slot(*it));
+                    let a2 = fb.ins().iconst(types::I64, temp_slot(*val_t));
+                    let a3 = fb.ins().iconst(types::I64, temp_slot(*st_t));
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let r = fb.inst_results(call)[0];
+                    // Classify: slow = any of bits 61/62/63 set (sign bit
+                    // → all-ones via arithmetic shift; a pure bit test).
+                    let exc_bit = fb.ins().iconst(types::I64, rt::ITER_EXC_BIT);
+                    let exh_bit = fb.ins().iconst(types::I64, rt::ITER_EXH_BIT);
+                    let has_exc = fb.ins().band(r, exc_bit);
+                    let has_exh = fb.ins().band(r, exh_bit);
+                    let sign = fb.ins().sshr_imm(r, 63);
+                    let neg1 = fb.ins().iconst(types::I64, -1);
+                    let has_sent = fb.ins().band(sign, neg1);
+                    let slow_a = fb.ins().bor(has_exc, has_exh);
+                    let slow_bits = fb.ins().bor(slow_a, has_sent);
+                    let slow = fb.ins().icmp_imm_s(IntCC::NotEqual, slow_bits, 0);
+                    let slow_b = fb.create_block();
+                    let fast_b = fb.create_block();
+                    fb.ins().brif(slow, slow_b, &[], fast_b, &[]);
+                    // --- fast path: a raw smi was produced ---
+                    fb.switch_to_block(fast_b);
+                    let zero_v = fb.ins().iconst(types::I64, 0);
+                    store_ssa_temp(st_t.0, zero_v);
+                    store_ssa_temp(val_t.0, r);
+                    // The rest of this member block (the st Branch — and
+                    // anything the finder ever admits after the head
+                    // signature) emits into fast_b; the slow-class block
+                    // is filled after the member loop (it needs the st
+                    // Branch targets, resolved there).
+                    if head_rest.is_some() {
+                        return Err(CodegenError::Verify(
+                            "typed region contains TWO IterNext head splits — finder bug"
+                                .to_string(),
+                        ));
+                    }
+                    head_rest = Some(fast_b);
+                    head_slow = Some(slow_b);
+                    head_st_t = Some(*st_t);
+                    head_iter_ret = Some(r);
+                    head_block = Some(b);
+                    // Record which member block we are splitting (the
+                    // cursor stays in fast_b for the remaining insts).
+                    current_emit_home = Some(fast_b);
                 }
                 other => {
                     return Err(CodegenError::Verify(format!(
@@ -2301,6 +2509,75 @@ fn emit_fastpath_body(
                     "typed region terminator {other:?} — finder bug"
                 )))
             }
+        }
+        // The split head's terminator landed in fast_b — the split is
+        // consumed; the NEXT member block switches to its own member home.
+        current_emit_home = None;
+    }
+
+    // The typed IterNext's slow-class block: EXH → branch on the st bit
+    // (the split head's own Branch, evaluating the REAL st bit: true →
+    // exhausted exit, false → unreachable-but-exact re-branch); SENTINEL
+    // → boxed truthy(st) branch (st true → exhausted exit, st false →
+    // twin continuation AT THE BODY BLOCK — the step already consumed
+    // exactly one element, so a restart would re-iterate); EXC → return
+    // status 1 (the exception is already parked — exact propagation).
+    if let (Some(slow_b), Some(st_t), Some(r), Some(hb)) =
+        (head_slow, head_st_t, head_iter_ret, head_block)
+    {
+        if let Some(Terminator::Branch(_, exhausted_t, produced_f)) =
+            func.blocks[hb as usize].term.clone()
+        {
+            fb.switch_to_block(slow_b);
+            // 1. exception parked? → status 1 (no twin, no re-step).
+            let exc_bit = fb.ins().iconst(types::I64, rt::ITER_EXC_BIT);
+            let has_exc = fb.ins().band(r, exc_bit);
+            let exc_b = fb.create_block();
+            let next1 = fb.create_block();
+            fb.ins().brif(has_exc, exc_b, &[], next1, &[]);
+            fb.switch_to_block(exc_b);
+            let one = fb.ins().iconst(i32_t, 1);
+            fb.ins().return_(&[one]);
+            // 2. exhausted (ITER_EXH_BIT)? → the st Branch's exhausted
+            //    edge directly (the helper wrote st == True).
+            fb.switch_to_block(next1);
+            let exh_bit = fb.ins().iconst(types::I64, rt::ITER_EXH_BIT);
+            let has_exh = fb.ins().band(r, exh_bit);
+            let exh_b = fb.create_block();
+            let next2 = fb.create_block();
+            fb.ins().brif(has_exh, exh_b, &[], next2, &[]);
+            fb.switch_to_block(exh_b);
+            let exhausted_clif = if region.contains(exhausted_t.0) {
+                member[&exhausted_t.0]
+            } else {
+                exits[&exhausted_t.0]
+            };
+            fb.ins().jump(exhausted_clif, &[]);
+            // 3. sentinel (sign bit): a NON-smi value was produced. The
+            //    slots are already correct — branch BOXED on truthy(st).
+            fb.switch_to_block(next2);
+            let f = helpers["apjit_h_truthy_bit"];
+            let a1 = fb.ins().iconst(types::I64, temp_slot(st_t));
+            let call = fb.ins().call(f, &[ctx_ptr, a1]);
+            let bit_v = fb.inst_results(call)[0];
+            // st true (bit set) → the exhausted edge; st false → twin
+            // continuation at the produced/body block. NOTE: produced_f
+            // is a region member (the body), so the continuation target
+            // is the TWIN's copy of it via the twin-start seam — never
+            // the fast-path member (re-entering the fast member would
+            // skip the value re-guard; the twin re-guards by
+            // construction).
+            let cont_b = fb.create_block();
+            fb.ins().brif(bit_v, exhausted_clif, &[], cont_b, &[]);
+            fb.switch_to_block(cont_b);
+            let f = helpers["apjit_h_set_twin_start"];
+            let a = fb.ins().iconst(types::I64, produced_f.0 as i64);
+            fb.ins().call(f, &[ctx_ptr, a]);
+            fb.ins().jump(tail, &[]);
+        } else {
+            return Err(CodegenError::Verify(
+                "split For-head block does not end in a Branch — finder bug".to_string(),
+            ));
         }
     }
 
@@ -2357,8 +2634,13 @@ fn fused_pair_bit(_func: &Func, block: &crate::cfg::Block, dictget_dst: &TempId)
     None
 }
 
-/// Guard-or-tail: branch on a failure bit to the deopt tail (via a fresh
-/// landing block, keeping brif's two-target shape).
+/// Guard-or-tail (legacy shape, E == 0 entry-guard equivalent): branch on
+/// a failure bit to a landing that jumps the deopt tail. No longer used by
+/// the region body emitters (they take the continuation form below — a
+/// mid-For-loop restart would re-iterate a consumed iterator); kept only
+/// as the doc anchor for the continuation's behavioral delta. Dead unless
+/// a future caller needs the restart form.
+#[allow(dead_code)]
 fn guard_or_tail(fb: &mut FunctionBuilder, bad: Value, tail: Block) {
     let fail_b = fb.create_block();
     let cont_b = fb.create_block();
@@ -2366,6 +2648,326 @@ fn guard_or_tail(fb: &mut FunctionBuilder, bad: Value, tail: Block) {
     fb.switch_to_block(fail_b);
     fb.ins().jump(tail, &[]);
     fb.switch_to_block(cont_b);
+}
+
+/// Guard-or-CONTINUATION (the boxed-prefix lever): on failure, park
+/// `ctx.twin_start = fail_block` and hand off through `tail` (deopt note
+/// + status 2) — the twin CONTINUES at the failing block instead of
+/// restarting. Sound because region blocks read only ctx slots (kept
+/// write-through fresh) and temps are block-local (the twin recomputes
+/// them); mid-For-loop failures therefore never re-iterate a consumed
+/// iterator. For E == 0 entry guards, fail_block == 0 == the historical
+/// twin-from-top behavior, bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+fn guard_or_cont(
+    fb: &mut FunctionBuilder,
+    bad: Value,
+    tail: Block,
+    ctx_ptr: Value,
+    helpers: &HashMap<&'static str, FuncRef>,
+    fail_block: u32,
+) {
+    let fail_b = fb.create_block();
+    let cont_b = fb.create_block();
+    fb.ins().brif(bad, fail_b, &[], cont_b, &[]);
+    fb.switch_to_block(fail_b);
+    let f = helpers["apjit_h_set_twin_start"];
+    let a = fb.ins().iconst(types::I64, fail_block as i64);
+    fb.ins().call(f, &[ctx_ptr, a]);
+    fb.ins().jump(tail, &[]);
+    fb.switch_to_block(cont_b);
+}
+
+// ===========================================================================
+// Boxed-prefix fast-path entry (the NEXT-TIER1-LOOPBODY lever): the prefix
+// emitter. Blocks [0, E) of a prefix-admissible region run through the
+// EXISTING boxed helper arms inside the fast-path function — byte-exact
+// with the twin's lowering for those blocks (same helpers, same ctx slot
+// indices, same feedback-cell site ids, same name ids), with TWO edge
+// differences:
+//   1. every failure edge (helper status != 0 or an explicit raise) parks
+//      ctx.twin_start = the failing block and hands off via the shared
+//      tail (status 2) — the twin CONTINUES there; the failing helper
+//      re-runs exactly once in the twin (prefix insts are pure or
+//      idempotent — the plan-time admission proved this);
+//   2. the edge into the region entry lands on the guard landing (every
+//      arrival into E runs the value guard chain).
+// ===========================================================================
+
+/// Per-call state for the prefix emitter.
+struct PrefixEmitCtx<'a> {
+    func: &'a Func,
+    /// The twin's replayed name table (first-appearance order) — ctx.names
+    /// is this exact table at runtime.
+    names: &'a Vec<String>,
+    ctx_ptr: Value,
+    helpers: &'a HashMap<&'static str, FuncRef>,
+    /// The shared hand-off tail (deopt note + status 2).
+    tail: Block,
+    /// The guard-chain landing (the target of every edge into E).
+    guard_landing: Block,
+    /// The region entry block id (E).
+    entry_block: u32,
+}
+
+/// Emit one prefix block through the boxed arms. `home` is the CLIF block
+/// the terminator emits into (already current on the builder).
+fn emit_prefix_block(
+    fb: &mut FunctionBuilder,
+    pctx: &PrefixEmitCtx<'_>,
+    blk: &crate::cfg::Block,
+    block_id: u32,
+    homes: &HashMap<u32, Block>,
+) -> Result<(), CodegenError> {
+    let ctx_ptr = pctx.ctx_ptr;
+    let temp_slot = |t: TempId| (pctx.func.num_locals + t.0) as i64;
+    // Site ids: the specializable-inst count in deterministic block order
+    // (the SlotPlan::assign walk). The prefix runs BEFORE the region in
+    // block order, so a running counter seeded at 0 and walked in prefix
+    // order matches the twin's ids for the prefix's own sites (site ids
+    // are GLOBAL across the function — the walk order IS the block order).
+    let mut site_cursor = 0usize;
+    for (bi, b) in pctx.func.blocks.iter().enumerate() {
+        if bi as u32 >= block_id {
+            break;
+        }
+        site_cursor += b
+            .insts
+            .iter()
+            .filter(|i| specializable(i).is_some())
+            .count();
+    }
+    // Exception dispatch: prefix blocks are admitted only when they carry
+    // NO exception machinery, so raise_dispatch must be None (a helper
+    // failure in an unenclosed block exits the frame with pending_exc —
+    // which the TWIN re-derives when it re-runs the failing helper).
+    let raise_target: Option<Block> = None;
+    for inst in &blk.insts {
+        match inst {
+            Inst::Const(c, dst) => {
+                let dst_i = temp_slot(*dst);
+                match c {
+                    ConstValue::None => {
+                        let f = pctx.helpers["apjit_h_const_none"];
+                        let a1 = fb.ins().iconst(types::I64, dst_i);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1]);
+                        check_prefix_status(fb, r, pctx, block_id);
+                    }
+                    ConstValue::Bool(v) => {
+                        let f = pctx.helpers["apjit_h_const_bool"];
+                        let a1 = fb.ins().iconst(types::I64, dst_i);
+                        let a2 = fb.ins().iconst(types::I64, *v as i64);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        check_prefix_status(fb, r, pctx, block_id);
+                    }
+                    ConstValue::Int(v) => {
+                        let f = pctx.helpers["apjit_h_const_int"];
+                        let a1 = fb.ins().iconst(types::I64, dst_i);
+                        let a2 = fb.ins().iconst(types::I64, *v);
+                        let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                        check_prefix_status(fb, r, pctx, block_id);
+                    }
+                    // Float/Str/Wtf8 constants need static-data objects the
+                    // prefix emitter does not build (module-scoped data
+                    // definitions) — the plan-time admission keeps them
+                    // OUT (they are not in the allowlist), so this arm is
+                    // unreachable; fail loud if a finder change widens it.
+                    other => {
+                        return Err(CodegenError::Verify(format!(
+                            "prefix block {block_id}: non-admissible const {other:?} — plan bug"
+                        )));
+                    }
+                }
+            }
+            Inst::LoadLocal(src, dst) => {
+                let f = pctx.helpers["apjit_h_load_local"];
+                let a1 = fb.ins().iconst(types::I64, src.0 as i64);
+                let a2 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                fb.ins().call(f, &[ctx_ptr, a1, a2]);
+            }
+            Inst::StoreLocal(src, dst) => {
+                let f = pctx.helpers["apjit_h_store_local"];
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*src));
+                let a2 = fb.ins().iconst(types::I64, dst.0 as i64);
+                fb.ins().call(f, &[ctx_ptr, a1, a2]);
+            }
+            Inst::LoadGlobal(name, dst) => {
+                // Site id must equal the twin's GlobalIC slot for this
+                // inst (the replay walk above); the name id must index
+                // ctx.names (the twin's replayed table).
+                let f = pctx.helpers["apjit_h_load_global"];
+                let a0 = fb.ins().iconst(types::I64, site_cursor as i64);
+                let name_idx = pctx.names.iter().position(|n| n == name).ok_or_else(|| {
+                    CodegenError::Verify(format!(
+                        "prefix LoadGlobal {name:?} missing from the twin name table — replay bug"
+                    ))
+                })? as i64;
+                let a1 = fb.ins().iconst(types::I64, name_idx);
+                let a2 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
+            Inst::IterNew(obj, dst) => {
+                let f = pctx.helpers["apjit_h_iter_new"];
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                let a2 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
+            Inst::OsrPoll => {
+                // The fast path never OSRs out of itself (the region IS
+                // the optimized code); the twin's poll is unchanged.
+            }
+            other => {
+                return Err(CodegenError::Verify(format!(
+                    "prefix block {block_id}: non-admissible inst {other:?} — plan bug"
+                )));
+            }
+        }
+        if specializable(inst).is_some() {
+            site_cursor += 1;
+        }
+    }
+    // Terminator edges.
+    match &blk.term {
+        Some(Terminator::Goto(t)) => {
+            let target = prefix_edge_target(*t, pctx, homes)?;
+            fb.ins().jump(target, &[]);
+        }
+        Some(Terminator::Branch(c, t, f)) => {
+            // Boxed truthiness through h_truthy_bit — identical to the
+            // baseline terminator arm.
+            let bit_f = pctx.helpers["apjit_h_truthy_bit"];
+            let a1 = fb.ins().iconst(types::I64, temp_slot(*c));
+            let bit = fb.ins().call(bit_f, &[ctx_ptr, a1]);
+            let bit_v = fb.inst_results(bit)[0];
+            let t_clif = prefix_edge_target(*t, pctx, homes)?;
+            let f_clif = prefix_edge_target(*f, pctx, homes)?;
+            fb.ins().brif(bit_v, t_clif, &[], f_clif, &[]);
+        }
+        Some(Terminator::Return(v)) => {
+            let f = pctx.helpers["apjit_h_return"];
+            let a1 = fb.ins().iconst(types::I64, temp_slot(*v));
+            fb.ins().call(f, &[ctx_ptr, a1]);
+            let zero = fb.ins().iconst(types::I32, 0);
+            fb.ins().return_(&[zero]);
+        }
+        Some(Terminator::Raise(v, _)) => {
+            // Explicit raise: h_raise parks the instance in ctx.ret and
+            // returns 1 WITHOUT pending_exc — the fast path cannot express
+            // the Raised outcome, so hand off to the twin AT THIS BLOCK:
+            // the twin re-runs the (idempotent) block and its h_raise,
+            // exiting with the exact Raised semantics + dispatch.
+            let f = pctx.helpers["apjit_h_raise"];
+            let a1 = fb.ins().iconst(types::I64, temp_slot(*v));
+            fb.ins().call(f, &[ctx_ptr, a1]);
+            let f2 = pctx.helpers["apjit_h_set_twin_start"];
+            let a = fb.ins().iconst(types::I64, block_id as i64);
+            fb.ins().call(f2, &[ctx_ptr, a]);
+            fb.ins().jump(pctx.tail, &[]);
+        }
+        other => {
+            return Err(CodegenError::Verify(format!(
+                "prefix block {block_id}: non-admissible terminator {other:?} — plan bug"
+            )));
+        }
+    }
+    let _ = raise_target;
+    Ok(())
+}
+
+/// The CLIF target of a prefix-block edge: into the region entry → the
+/// guard landing; into another prefix block → its home; anything else is
+/// a plan bug (the prefix is straight-line [0, E) with all edges internal
+/// or into E).
+fn prefix_edge_target(
+    t: crate::cfg::BlockId,
+    pctx: &PrefixEmitCtx<'_>,
+    homes: &HashMap<u32, Block>,
+) -> Result<Block, CodegenError> {
+    if t.0 == pctx.entry_block {
+        return Ok(pctx.guard_landing);
+    }
+    if let Some(&h) = homes.get(&t.0) {
+        return Ok(h);
+    }
+    Err(CodegenError::Verify(format!(
+        "prefix edge escapes [0, E) to block {} — plan bug",
+        t.0
+    )))
+}
+
+/// Prefix helper-status check: 0 → continue; anything else → twin
+/// CONTINUATION at the failing block (h_set_twin_start + the shared tail).
+/// The twin re-runs the failing helper with exact baseline semantics —
+/// including its exception dispatch (prefix blocks carry no exception
+/// machinery, so the failure exits the frame exactly as tier-0 would).
+fn check_prefix_status(
+    fb: &mut FunctionBuilder,
+    call: cranelift::codegen::ir::Inst,
+    pctx: &PrefixEmitCtx<'_>,
+    block_id: u32,
+) {
+    let status = fb.inst_results(call)[0];
+    let raise_b = fb.create_block();
+    let cont_b = fb.create_block();
+    fb.ins().brif(status, raise_b, &[], cont_b, &[]);
+    fb.switch_to_block(raise_b);
+    let f = pctx.helpers["apjit_h_set_twin_start"];
+    let a = fb.ins().iconst(types::I64, block_id as i64);
+    fb.ins().call(f, &[pctx.ctx_ptr, a]);
+    fb.ins().jump(pctx.tail, &[]);
+    fb.switch_to_block(cont_b);
+}
+
+/// Replay the twin's deterministic name-interning walk (first-appearance
+/// order of LoadGlobal/LoadAttr names over blocks in order) — the exact
+/// table `name_id` builds during compile_baseline. The prefix emitter
+/// indexes ctx.names (this table) with the positions computed here.
+fn twin_name_table(func: &Func) -> Vec<String> {
+    let mut table: Vec<String> = Vec::new();
+    let mut intern = |table: &mut Vec<String>, n: &str| {
+        if !table.iter().any(|x| x == n) {
+            table.push(n.to_string());
+        }
+    };
+    for b in &func.blocks {
+        for i in &b.insts {
+            match i {
+                Inst::LoadGlobal(n, _) => intern(&mut table, n),
+                Inst::LoadAttr(_, n, _) => intern(&mut table, n),
+                _ => {}
+            }
+        }
+    }
+    table
+}
+
+/// The twin's name id for one name (position in the replayed table).
+fn twin_name_id(func: &Func, name: &str) -> i64 {
+    twin_name_table(func)
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("name {name:?} missing from the twin name table — replay bug"))
+        as i64
+}
+
+/// The twin's feedback-slot id for one inst: the count of specializable
+/// insts preceding it in the deterministic (block, inst) walk — the same
+/// order SlotPlan::assign and the prefix emitter's site cursor use.
+fn region_site_id(func: &Func, block: u32, inst: &Inst) -> usize {
+    let mut idx = 0usize;
+    'outer: for (bi, b) in func.blocks.iter().enumerate() {
+        for i in &b.insts {
+            if bi as u32 == block && std::ptr::eq(i, inst) {
+                break 'outer;
+            }
+            if specializable(i).is_some() {
+                idx += 1;
+            }
+        }
+    }
+    idx
 }
 
 // ===========================================================================
@@ -2571,9 +3173,10 @@ fn emit_typed_binop(
     a: u32,
     b: u32,
     dst: u32,
-    _ctx_ptr: Value,
+    ctx_ptr: Value,
     helpers: &HashMap<&'static str, FuncRef>,
     tail: Block,
+    fail_block: u32,
 ) {
     use ap_ir::expr::BinOp;
     let va = load_ssa_temp(a);
@@ -2592,7 +3195,7 @@ fn emit_typed_binop(
             let call = fb.ins().call(f, &[va, vb]);
             let r = fb.inst_results(call)[0];
             let bad = fb.ins().icmp_imm_s(IntCC::Equal, r, GUARD_FAIL_SENTINEL);
-            guard_or_tail(fb, bad, tail);
+            guard_or_cont(fb, bad, tail, ctx_ptr, helpers, fail_block);
             r
         }
         BinOp::FloorDiv => {
@@ -2606,13 +3209,13 @@ fn emit_typed_binop(
             // boxed twin (h_binop TrueDiv), never a silent truncation.
             let zero = fb.ins().iconst(types::I64, 0);
             let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
-            guard_or_tail(fb, is_zero, tail);
+            guard_or_cont(fb, is_zero, tail, ctx_ptr, helpers, fail_block);
             fb.ins().sdiv(va, vb)
         }
         BinOp::Mod => {
             let zero = fb.ins().iconst(types::I64, 0);
             let is_zero = fb.ins().icmp(IntCC::Equal, vb, zero);
-            guard_or_tail(fb, is_zero, tail);
+            guard_or_cont(fb, is_zero, tail, ctx_ptr, helpers, fail_block);
             let q = fb.ins().sdiv(va, vb);
             let prod = fb.ins().imul(q, vb);
             fb.ins().isub(va, prod)
@@ -2624,7 +3227,7 @@ fn emit_typed_binop(
             return;
         }
     };
-    check_smi_range_or_tail(fb, result, tail);
+    check_smi_range_or_tail(fb, result, tail, ctx_ptr, helpers, fail_block);
     if matches!(op, BinOp::FloorDiv | BinOp::Mod) {
         // Python floor semantics: signs differ AND remainder nonzero ⇒
         // floordiv = trunc-1, mod = rem+divisor. The two edges merge
@@ -2655,7 +3258,7 @@ fn emit_typed_binop(
         } else {
             fb.ins().iadd(result, vb)
         };
-        check_smi_range_or_tail(fb, fixed, tail);
+        check_smi_range_or_tail(fb, fixed, tail, ctx_ptr, helpers, fail_block);
         fb.ins().jump(done_b, &[BlockArg::Value(fixed)]);
         // Merge: store whichever edge arrived.
         fb.switch_to_block(done_b);
@@ -2665,10 +3268,18 @@ fn emit_typed_binop(
     store_ssa_temp(dst, result);
 }
 
-/// Range-check `v` in the smi domain; out → twin (bigint recomputation).
-/// All ops are explicitly i64-typed (icmp picks its type from the first
-/// operand; the constants are iconst i64 so the compare stays i64).
-fn check_smi_range_or_tail(fb: &mut FunctionBuilder, v: Value, tail: Block) {
+/// Range-check `v` in the smi domain; out → twin continuation at
+/// `fail_block` (bigint recomputation). All ops are explicitly i64-typed
+/// (icmp picks its type from the first operand; the constants are iconst
+/// i64 so the compare stays i64).
+fn check_smi_range_or_tail(
+    fb: &mut FunctionBuilder,
+    v: Value,
+    tail: Block,
+    ctx_ptr: Value,
+    helpers: &HashMap<&'static str, FuncRef>,
+    fail_block: u32,
+) {
     let lo = fb.ins().iconst(types::I64, ap_obj::int::SMI_MIN);
     let hi = fb.ins().iconst(types::I64, ap_obj::int::SMI_MAX);
     let ge = fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, v, lo);
@@ -2678,7 +3289,7 @@ fn check_smi_range_or_tail(fb: &mut FunctionBuilder, v: Value, tail: Block) {
     // against a dynamically-typed zero; icmp_imm_s keeps the immediate
     // sign-extended and the type from the value operand).
     let bad = fb.ins().icmp_imm_s(IntCC::Equal, in_range, 0);
-    guard_or_tail(fb, bad, tail);
+    guard_or_cont(fb, bad, tail, ctx_ptr, helpers, fail_block);
 }
 
 fn cmp_cc(op: ap_ir::expr::CmpOp) -> IntCC {

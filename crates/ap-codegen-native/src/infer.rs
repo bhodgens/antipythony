@@ -102,8 +102,24 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
         for inst in &block.insts {
             // Risk-5 lockstep: the site count uses the SAME shared
             // predicate the SlotPlan assign walk uses (one definition).
+            // Boxed-prefix lever fix: snap_idx must advance for EVERY
+            // specializable inst, not just Subscript — the deterministic
+            // site walk counts ALL specializable sites (LoadGlobal /
+            // LoadAttr / BinOp / Call / Subscript), so a Subscript that
+            // follows a LoadGlobal site in walk order must read the
+            // snapshot at ITS index. The old per-arm increment misaligned
+            // the snapshot read for any body whose Subscript had sites
+            // before it (the bench get/getitem shapes: LoadGlobal sites
+            // in the prefix/head) and silently typed the dst boxed.
             if specializable(inst).is_some() {
                 info.site_count += 1;
+                if !matches!(inst, Inst::Subscript(..)) {
+                    // Non-Subscript sites consume a snapshot index too —
+                    // the walk is shared with SlotPlan::assign. (No
+                    // `continue`: the per-arm typing below must still run
+                    // for BinOp/LoadGlobal/etc.)
+                    snap_idx += 1;
+                }
             }
             match inst {
                 Inst::Const(ConstValue::Int(v), d) if is_smi(*v) => {
@@ -136,6 +152,8 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 // same deterministic walk (snap_idx mirrors the site
                 // count incremented above).
                 Inst::Subscript(_, _, d) => {
+                    // snap_idx is positioned by the site bookkeeping above
+                    // (every specializable inst consumed its index).
                     let hot = snapshots.get(snap_idx).is_some_and(|s| {
                         s.state == FeedbackState::Mono
                             && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
@@ -207,10 +225,18 @@ pub fn relational(op: ap_ir::expr::CmpOp) -> bool {
 /// the AugOp value op carries no slot, so the dict site IS the hotness
 /// signal for the bench's getitem/get rows). Called on the enqueueing
 /// thread with fresh snapshots (pon snapshot discipline).
+///
+/// Boxed-prefix lever addition: a MONO Dict SINGLE-tag cell (a global
+/// name load that resolved to a dict — the fused `d.get(k)` / iter
+/// rows' only sites) is ALSO a hotness signal. The bench's get/iter
+/// rows carry NO (obj, key) subscript site — the receiver is a module
+/// global loaded through a single-tag LoadGlobal cell — and without
+/// this arm the rows never enqueue a tier-1 compile at all.
 pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
     snapshots.iter().any(|s| match s.tags {
         Some((TypeTag::IntI64, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
         Some((TypeTag::Dict, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
+        Some((TypeTag::Dict, TypeTag::Other)) => s.state == FeedbackState::Mono,
         _ => false,
     })
 }

@@ -1836,6 +1836,91 @@ pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> 
     }
 }
 
+// --- Boxed-prefix lever: the TYPED IterNext seam ---------------------------
+//
+// One protocol step for a region's For-head. The helper runs the SAME host
+// stepper body h_iter_next runs (byte-exact protocol behavior) and ALWAYS
+// writes the boxed value into `dst` and the boxed exhausted bool into `st`
+// (write-through — the twin continuation and the GC floor see the same
+// slot state). The RETURN VALUE classifies the step for the typed emitter:
+//
+//   bits 61/62/63 all clear  -> a RAW smi was produced (value in bits 0..60;
+//                               smis live in [-2^59, 2^59) so bits 61+ are
+//                               structurally free)
+//   bit 62 (ITER_EXH)        -> exhausted (no value; st == True written)
+//   bit 63 (the i64::MIN
+//   GUARD_FAIL_SENTINEL)     -> a NON-smi value was produced (str-key
+//                               loops etc. — slots written; the emitter
+//                               branches boxed on truthy(st) and hands the
+//                               BODY to the twin at the next block, never
+//                               re-iterating)
+//   bit 61 (ITER_EXC)        -> a REAL exception is parked in
+//                               ctx.pending_exc (the emitter returns
+//                               status 1 — exact propagation, no twin
+//                               re-run: the iterator is already advanced)
+//
+pub const ITER_EXC_BIT: i64 = 1 << 61;
+pub const ITER_EXH_BIT: i64 = 1 << 62;
+
+#[export_name = "apjit_h_iter_next_t"]
+pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
+    let h = ctx.slots[it as usize].clone();
+    let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        // Unwired seam (unit tests): behave exactly like the boxed helper's
+        // failure — park and signal the exception bit.
+        park_exc(
+            ctx,
+            PyException::new("SystemError", "iter-next: host fn not installed"),
+        );
+        return ITER_EXC_BIT;
+    };
+    match f(&h) {
+        Ok(Some(v)) => {
+            ctx.slots[dst as usize] = v.clone();
+            ctx.slots[st as usize] = Value::Bool(false);
+            match v {
+                Value::Int(ap_obj::Int::Smi(s)) => s,
+                _ => GUARD_FAIL_SENTINEL, // boxed value; branch on truthy(st)
+            }
+        }
+        Ok(None) => {
+            ctx.slots[st as usize] = Value::Bool(true);
+            ITER_EXH_BIT
+        }
+        Err(class_msg) => {
+            ctx.slots[st as usize] = Value::Bool(false);
+            park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+            ITER_EXC_BIT
+        }
+    }
+}
+
+/// Fast-path EXEC counter (the boxed-prefix lever's attribution pin): one
+/// increment per fast-path function invocation that EXECUTED at least the
+/// prefix/guard chain (the emitter's entry calls it; the host's stats line
+/// prints it under APX_TIER_STATS). execs == 0 on a bench row means the
+/// row measured noise, not a fast-path win.
+pub static TIER1_FAST_EXECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[export_name = "apjit_h_fastpath_exec_note"]
+pub extern "C" fn h_fastpath_exec_note(_ctx: &mut ExecCtx) -> HelperStatus {
+    TIER1_FAST_EXECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// `(installs, regions, side_exits, fast_execs)` snapshot for tests and
+/// the bench attribution pins.
+pub fn tier1_stats_with_execs() -> (u64, u64, u64, u64) {
+    let (i, r, s) = tier1_stats();
+    (
+        i,
+        r,
+        s,
+        TIER1_FAST_EXECS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Stage one call argument into ctx.args[k] (clif.rs Call lowering).
 #[export_name = "apjit_h_stage_arg"]
 pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStatus {
