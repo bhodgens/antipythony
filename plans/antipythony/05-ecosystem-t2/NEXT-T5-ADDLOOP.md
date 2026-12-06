@@ -173,3 +173,15 @@ LANDABLE-class walls.
 - crates/ap-cli/tests/t5_strdtype_differential.rs (pin 3 re-word)
 - crates/ap-run/src/classes.rs (type_of synthesis + instantiate token arm)
 - plans/antipythony/05-ecosystem-t2/NEXT-T5-ADDLOOP.md (this record)
+
+## CLARIFICATION (2026-12-03, parent verification pass)
+
+The exec-slot failure at numpy/_core/__init__.py:24 (`from . import
+multiarray` -> "exec slot failed") is PRESENT on both the pre-merge
+(fix-t5-strdtype tip) and post-merge (fix-189 tip) binaries — it is the
+NEXT wall after this leaf's advance, not a merge regression. The chain
+state after this leaf: exec slot runs through the capsule, the 51-call
+PyType_Ready family, numpy.dtypes (16+ DType classes registered, 24
+distinct DType classes observed), and dies at the multiarray re-import's
+exec slot. The t5 differential suites pin the wall ADVANCE (dtypes band
+reached), which holds; `import numpy` succeeding was never the bar.
