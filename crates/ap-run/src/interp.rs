@@ -1544,9 +1544,21 @@ fn exec_stmt(
                 }
                 return Ok(StmtOut::Next);
             }
-            let id = register_iter(interp, &iterable)?;
+            // gh #200: the registration is TRACKED — `aliased` is true when
+            // the loop registered a PRE-EXISTING iterator object the user
+            // still holds (iter(d) passed to the for; register_iter resolved
+            // its gen_id instead of minting a fresh wrapper). Only a FRESH
+            // registration may be pruned at the early exits below: a fresh
+            // id is unreachable from user code (the iterable was consumed
+            // inline), so removing it is observable to nobody — while an
+            // ALIASED id models the user's iterator object, and CPython
+            // keeps that object live + resumable (and sticky-poisoned after
+            // a mid-loop mutation) across a break. Removing it here made
+            // the next explicit next() answer a FRESH EMPTY iterator (raw
+            // StopIteration) instead of the poisoned cursor's sticky
+            // RuntimeError — the issue's exact symptom.
+            let (id, aliased) = register_iter_tracked(interp, &iterable)?;
             let mut broke = false;
-            // Issue #66: per-loop iterator handle cache (see pull_iter_cached).
             let mut it_handle: Option<Gc<crate::iter::PyIterator>> = None;
             // G1 (oom-bughunt 2026-11-06 static audit): a break/exception out
             // of the loop used to leave the registered iterator id in
@@ -1570,11 +1582,14 @@ fn exec_stmt(
                     LoopOut::Escape(f) => break Err(f),
                 }
             };
-            // Prune on ANY early exit (break or unwind). Exhaustion is
-            // already pruned inside pull_iter. A generator id (odd) routes
-            // pulls through gen_pull and keeps its own retirement path —
-            // never remove those here (send()/close() still need the frame).
-            if id % 2 == 0 {
+            // Prune on ANY early exit (break or unwind) — FRESH registrations
+            // only (gh #200: an ALIASED id is the user's iterator object;
+            // CPython keeps it resumable + sticky-poisoned across a break,
+            // so its entry must survive). Exhaustion is already pruned
+            // inside pull_iter. A generator id (odd) routes pulls through
+            // gen_pull and keeps its own retirement path — never remove
+            // those here (send()/close() still need the frame).
+            if id % 2 == 0 && !aliased {
                 // issue #30 en-route: was a `loop { ...; break; }` spin-retry
                 // from the RefCell era; under std Mutex lock() blocks instead
                 // of failing, so the retry never loops — flattened (clippy
@@ -13485,16 +13500,28 @@ fn collect_iter(it: &Gc<PyIterator>) -> Vec<Value> {
 /// Register an iterable, returning the interpreter-side id. Generators and
 /// iterators pass through with their own ids.
 fn register_iter(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Flow> {
+    register_iter_tracked(interp, v).map(|(id, _aliased)| id)
+}
+
+/// gh #200 companion to [`register_iter`]: also reports whether the
+/// returned id ALIASES a pre-existing iterator object the caller still
+/// holds (Iterator/Generator values resolve their own gen_id — the user
+/// can resume/observe that exact iterator later) or is a FRESH mint over
+/// an inline iterable (nobody else can reach the id; the Stmt::For
+/// early-exit prune may remove it — the G1 break-pin fix stays intact
+/// for `for k in d:` shapes). Every other call site ignores the flag.
+fn register_iter_tracked(interp: &Arc<Interpreter>, v: &Value) -> Result<(u64, bool), Flow> {
     if let Value::Obj(o) = v {
         if matches!(
             o.kind,
             ap_obj::ObjKind::Iterator | ap_obj::ObjKind::Generator
         ) {
-            return o
+            let id = o
                 .gen_id
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .ok_or_else(|| raise("TypeError", "iterator without state"));
+                .ok_or_else(|| raise("TypeError", "iterator without state"))?;
+            return Ok((id, true));
         }
     }
     // T2 (pytest WeakSet/__iter__-generator): a UserInstance whose __iter__
@@ -13528,13 +13555,13 @@ fn register_iter(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Flow> {
                     if let Value::Obj(g) = &r {
                         if g.kind == ap_obj::ObjKind::Generator {
                             if let Some(id) = *g.gen_id.lock().unwrap_or_else(|p| p.into_inner()) {
-                                return Ok(id);
+                                return Ok((id, true));
                             }
                         }
                     }
                     // Non-generator result: fall through to the generic path
                     // with the returned value as the iterable.
-                    return register_iter(interp, &r);
+                    return register_iter_tracked(interp, &r);
                 }
             }
         }
@@ -13558,7 +13585,7 @@ fn register_iter(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Flow> {
         it.table_id.set(Some(id));
         its.insert(id, it);
     }
-    Ok(id)
+    Ok((id, false))
 }
 
 /// F5 (oom-bughunt 2026-11-06): remove registry entries whose PyIterator
