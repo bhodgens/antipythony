@@ -2199,19 +2199,45 @@ pub fn call_method(
         }
         (Value::Bytes(_), "from_bytes") | (Value::Int(_), "from_bytes") => None,
         (Value::Str(s), "encode") => {
-            let codec = args
-                .first()
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "utf-8".to_string());
+            // gh #186: str.encode signature (encoding='utf-8',
+            // errors='strict') — same validation family as bytes.decode.
+            if args.len() > 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "encode() takes at most 2 arguments ({} given)",
+                        args.len()
+                    ),
+                )));
+            }
+            let codec = match args.first() {
+                None => "utf-8".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "encode() argument 'encoding' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
             // Issue #13: pass the errors handler through to the mbc engine
             // (str.encode(codec, errors='replace'|'ignore'|...) on the CJK
             // codecs must NOT strict-raise).
             let errors = match args.get(1) {
+                None => "strict".to_string(),
                 Some(Value::Str(x)) => x.as_str().to_string(),
-                _ => "strict".to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "encode() argument 'errors' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
             };
             let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
             if name == "utf_7" {
@@ -2411,20 +2437,69 @@ pub fn call_method(
                 let kinds: Vec<String> = args.iter().map(|v| v.type_name().to_string()).collect();
                 eprintln!("[DECDBG] args={} kinds={:?}", args.len(), kinds);
             }
-            let codec = args
-                .first()
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "utf-8".to_string());
-            let errors = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "strict".to_string());
+            // gh #186: CPython's bytes.decode is METH_FASTCALL with the
+            // argument clinic signature (encoding='utf-8', errors='strict'):
+            // a >2-arg call raises "decode() takes at most 2 arguments (N
+            // given)"; encoding/errors accept ONLY str (exact message
+            // decode() argument 'encoding' must be str, not <type>).
+            // bind_codec_kwargs carries an UNSET encoding as Value::None
+            // (marker for "absent, later slot bound") — that marker must
+            // default, not raise; a GIVEN None still raises (probed gh186:
+            // decode(errors=None) -> must be str, not None).
+            if args.len() > 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "decode() takes at most 2 arguments ({} given)",
+                        args.len()
+                    ),
+                )));
+            }
+            let codec = match args.first() {
+                None => "utf-8".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                // bind_codec_kwargs carries an UNSET encoding (errors=
+                // given by keyword) as Value::None — that marker means
+                // "absent/default", NOT a literal None argument.
+                Some(Value::None) => "utf-8".to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "decode() argument 'encoding' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
+            let errors = match args.get(1) {
+                None => "strict".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                Some(Value::None) if args.first().is_none()
+                    || matches!(args.first(), Some(Value::None)) =>
+                {
+                    // marker-None in slot 0 + None slot 1 = the unset-
+                    // encoding marker case (errors= bound by keyword with
+                    // encoding absent); a GIVEN errors=None raises
+                    // (probed gh186) only when encoding was GIVEN.
+                    "strict".to_string()
+                }
+                Some(Value::None) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "decode() argument 'errors' must be str, not None",
+                    )))
+                }
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "decode() argument 'errors' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
             Some(decode_bytes_err(b, &codec, &errors))
         }
         (Value::List(l), "append") => {
@@ -2849,6 +2924,20 @@ fn str_case_fast(s: &Gc<PyString>, upper: bool) -> Gc<PyString> {
     }))
 }
 
+/// gh #186: the PYTHON type name of a value for argument-clinic error text
+/// (`type(v).__name__`). Static values use the fast path; Obj values report
+/// through PyObject::type_name (user classes named, probed CPython text
+/// "must be str, not Weird").
+pub fn value_py_type_name(v: &Value) -> String {
+    match v {
+        // gh #186 probe: the arg-clinic text prints None as "None", not the
+        // type name "NoneType".
+        Value::None => "None".to_string(),
+        Value::Obj(o) => o.type_name(),
+        other => other.type_name().to_string(),
+    }
+}
+
 /// fp-join-fast (perf-p06): the LIST-path writer. Takes the item slice
 /// behind the ItemsRef guard directly plus the caller-computed total byte
 /// length and all-ASCII verdict (one pass computed both), so the join pays
@@ -3112,7 +3201,26 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 out.push(x as char);
             } else if errors == "replace" {
                 out.push('\u{fffd}');
-            } else if errors != "ignore" && errors != "backslashreplace" {
+            } else if errors == "backslashreplace" {
+                // gh #186: decode backslashreplace emits \xNN PER BYTE.
+                out.push_str(&format!("\\x{:02x}", x));
+            } else if errors != "ignore" {
+                // gh #186 probe: an unknown handler name raises LookupError
+                // at the first error (CPython:
+                // "unknown error handler name '<name>'").
+                if !matches!(
+                    errors,
+                    "replace"
+                        | "backslashreplace"
+                        | "ignore"
+                        | "surrogateescape"
+                        | "surrogatepass"
+                ) {
+                    return Err(raise(
+                        "LookupError",
+                        format!("unknown error handler name '{errors}'"),
+                    ));
+                }
                 return Err(raise(
                     "UnicodeDecodeError",
                     format!("'ascii' codec can't decode byte 0x{:02x}", x),

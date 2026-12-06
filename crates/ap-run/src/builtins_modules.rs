@@ -24228,6 +24228,8 @@ pub fn call_builtin_values(
                 // positional slot (with CPython's exact TypeErrors) before
                 // forwarding, so the decoder arms see the handler instead
                 // of silently running strict.
+                let pos_given = args.len() > 1; // a POSITIONAL encoding exists pre-bind
+                let pos_errors_given = args.len() > 2; // a POSITIONAL errors exists pre-bind
                 let bound = crate::methods::bind_codec_kwargs("decode", &args[1..], kwargs)?;
                 let args = {
                     let mut v = vec![recv.clone()];
@@ -24235,16 +24237,56 @@ pub fn call_builtin_values(
                     v
                 };
                 let a = |i: usize| args.get(i).cloned();
+                // gh #186: CPython's bytes.decode is METH_FASTCALL with the
+                // arg-clinic signature (encoding='utf-8', errors='strict') —
+                // encoding/errors accept ONLY str; a LITERAL None argument
+                // raises "must be str, not None" (None prints as None, not
+                // NoneType). bind_codec_kwargs carries an UNSET encoding as
+                // Value::None only when it was NEVER GIVEN (the unset
+                // marker); a given None (positional decode(None) or
+                // encoding=None) flows through identically, so provenance
+                // is recovered from the pre-bind slots: the marker case is
+                // exactly "nothing was bound for encoding".
+                let codec_given = kwargs.iter().any(|(k, _)| k == "encoding") || pos_given;
+                let errors_given =
+                    kwargs.iter().any(|(k, _)| k == "errors") || pos_errors_given;
                 let codec = match a(1) {
+                    None => "utf-8".to_string(),
+                    Some(Value::None) if !codec_given => "utf-8".to_string(),
                     Some(Value::Str(x)) => x.as_str().to_string(),
-                    Some(Value::None) | None => "utf-8".to_string(),
-                    _ => "utf-8".to_string(),
+                    Some(Value::None) => {
+                        return Err(raise(
+                            "TypeError",
+                            "decode() argument 'encoding' must be str, not None",
+                        ))
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "decode() argument 'encoding' must be str, not {}",
+                                crate::methods::value_py_type_name(&other)
+                            ),
+                        ))
+                    }
                 };
                 // Issue #13: pass the errors handler through (b.decode(codec,
                 // errors) must honor replace/ignore on the CJK codecs).
+                // Probed (gh186 pin): positional errors=None NO-RAISEs to
+                // strict in CPython, while a non-None non-str raises.
                 let errors = match a(2) {
+                    None => "strict".to_string(),
                     Some(Value::Str(x)) => x.as_str().to_string(),
-                    _ => "strict".to_string(),
+                    Some(Value::None) if !errors_given => "strict".to_string(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "decode() argument 'errors' must be str, not {}",
+                                crate::methods::value_py_type_name(&other)
+                            ),
+                        ))
+                    }
                 };
                 let interp = crate::builtins_modules::current_interp()
                     .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
