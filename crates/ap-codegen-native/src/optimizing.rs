@@ -151,6 +151,25 @@ pub fn plan_function(
         let (res, undef) = residency_plan(func, region, &entry_guards, &info);
         entry_guards.resident_slots = res;
         entry_guards.entry_undefined_slots = undef;
+        // D5: a resident slot whose loads can see its ENTRY value (NOT
+        // entry-undefined — the loop counter `n` shape: bound before the
+        // loop, loaded before the in-region store) must be
+        // ENTRY-ESTABLISHED: guard it in the entry chain (h_slot_smi_v)
+        // so the raw smi can park in its register home. The historical
+        // rule excluded ALL written slots from the chain (they'd be
+        // unbound at entry); the residency analysis refines that: only
+        // the truly-undefined ones (the For-target `k`) stay excluded —
+        // for those the register is born at the first in-region store.
+        for s in &entry_guards.resident_slots {
+            if !entry_guards.entry_undefined_slots.contains(s)
+                && !entry_guards.guarded_slots.contains(s)
+                && !entry_guards.dict_slots.contains(s)
+            {
+                entry_guards.guarded_slots.push(*s);
+            }
+        }
+        entry_guards.guarded_slots.sort_unstable();
+        entry_guards.guarded_slots.dedup();
         for s in &entry_guards.resident_slots {
             typed_temps_set.insert(*s);
         }
@@ -350,7 +369,7 @@ fn residency_plan(
     }
     // Per-slot unboxability (recompute precisely: a slot is resident only
     // if all ITS loads/stores carry unboxable temps).
-    let slot_unboxable = |slot: u32, sites: &[(u32, usize)], is_load: bool| -> bool {
+    let slot_unboxable = |_slot: u32, sites: &[(u32, usize)], is_load: bool| -> bool {
         for &(b, i) in sites {
             let inst = &func.blocks[b as usize].insts[i];
             let t = match (inst, is_load) {

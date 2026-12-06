@@ -1047,6 +1047,14 @@ pub fn report_line() {
     if dict_hits > 0 || generic > 0 {
         eprintln!("[SUBSCRIPT-DISPATCH] dict_helper={dict_hits} generic={generic}");
     }
+    // P09 D5 (unboxed-slot region body): the per-element typed-loop
+    // counter (advances once per smi IterNext step on the fast path).
+    // Emitted only when nonzero (shapes without typed loops print
+    // nothing, keeping the line set stable for existing parsers).
+    let elem_steps = ap_codegen_native::runtime::tier1_elem_steps();
+    if elem_steps > 0 {
+        eprintln!("[TIER1-ELEM-STEPS] steps={elem_steps}");
+    }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
     // lock-free-serve share of eligible dict reads).
     if ap_obj::dict::probe_stats_enabled() {

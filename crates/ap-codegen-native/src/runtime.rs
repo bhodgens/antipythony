@@ -1899,6 +1899,15 @@ pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> 
 pub const ITER_EXC_BIT: i64 = 1 << 61;
 pub const ITER_EXH_BIT: i64 = 1 << 62;
 
+/// D5 (unboxed-slot region body): the PER-ELEMENT execution counter.
+/// TIER1_FAST_EXECS counts fast-path INVOCATIONS (a single dict-loop call
+/// is one exec covering 32k elements — useless for a per-element proof);
+/// this counter advances once per IterNext step that returned a raw smi
+/// (i.e. per loop element actually executed on the typed fast path).
+/// The D5 pin: ELEM_STEPS advances by exactly nkeys while the
+/// helper-call count drops (see the D5 report).
+pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[export_name = "apjit_h_iter_next_t"]
 pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
     let h = ctx.slots[it as usize].clone();
@@ -1917,7 +1926,11 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
             ctx.slots[dst as usize] = v.clone();
             ctx.slots[st as usize] = Value::Bool(false);
             match v {
-                Value::Int(ap_obj::Int::Smi(s)) => s,
+                Value::Int(ap_obj::Int::Smi(s)) => {
+                    // D5: one step = one element proven on the typed path.
+                    TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s
+                }
                 _ => GUARD_FAIL_SENTINEL, // boxed value; branch on truthy(st)
             }
         }
@@ -1956,6 +1969,12 @@ pub fn tier1_stats_with_execs() -> (u64, u64, u64, u64) {
         s,
         TIER1_FAST_EXECS.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// D5: `(elem_steps,)` — the per-element typed-loop execution counter
+/// (see [`TIER1_ELEM_STEPS`]). Read directly by the D5 pin.
+pub fn tier1_elem_steps() -> u64 {
+    TIER1_ELEM_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Stage one call argument into ctx.args[k] (clif.rs Call lowering).
