@@ -787,13 +787,14 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // walk within the type window stays in bounds.
                     let h = crate::exports_pyfunc::mint_type_token_block(idx);
                     // (Subsumes issue #87/gh #96 AND the ce-92 leaf's manual tp_name/
-// tp_flags word seeding: this full-shaped block seeds tp_name@0x18
-// with the leaked NUL-terminated spec name and tp_flags@0xa8 inside
-// mint_type_token_block_named, and additionally carries the +0x130
-// tp_alloc window that later crashed gh #100.)
+                    // tp_flags word seeding: this full-shaped block seeds tp_name@0x18
+                    // with the leaked NUL-terminated spec name and tp_flags@0xa8 inside
+                    // mint_type_token_block_named, and additionally carries the +0x130
+                    // tp_alloc window that later crashed gh #100.)
                     // T5-RELSGV: register so the to_value foreign-type sniff
                     // does not borrow a CeObject as a C type block.
-                    note_type_token(h as usize);                    h
+                    note_type_token(h as usize);
+                    h
                 }
                 // gh #100 round 3: a NO-SPEC class (e.g. a metaclass object
                 // pybind receives via py::metaclass(handle)) round-trips as a
@@ -946,6 +947,8 @@ fn bump_refcnt(h: CeHandle) {
         || crate::exports_pyfunc::is_pymodule_block(h)
         // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
         || crate::exports_pyfunc::is_pytuple_block(h)
+        // t5-addloop: list blocks ditto (ob_size/allocated words).
+        || crate::exports_pyfunc::is_pylist_block(h)
         || crate::state::is_heaptype_block(h)
     {
         return;
@@ -981,6 +984,8 @@ pub fn ce_xdecref(h: CeHandle) {
         || crate::exports_pyfunc::is_pymodule_block(h)
         // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
         || crate::exports_pyfunc::is_pytuple_block(h)
+        // t5-addloop: list blocks ditto (ob_size/allocated words).
+        || crate::exports_pyfunc::is_pylist_block(h)
         || is_heaptype_block(h)
     {
         return;
@@ -1129,6 +1134,8 @@ fn read_refcnt(h: CeHandle) -> isize {
         || crate::exports_pyfunc::is_pymodule_block(h)
         // gh #100: tuple blocks carry an ob_size word, not a refcnt model.
         || crate::exports_pyfunc::is_pytuple_block(h)
+        // t5-addloop: list blocks ditto (ob_size/allocated words).
+        || crate::exports_pyfunc::is_pylist_block(h)
         || is_heaptype_block(h)
     {
         return isize::MAX;

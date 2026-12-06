@@ -941,6 +941,25 @@ pub unsafe extern "C" fn PySequence_Concat(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_InPlaceConcat(a: PyObjPtr, b: PyObjPtr) -> PyObjPtr {
     let h = a as CeHandle;
+    // t5-addloop: the list BLOCK face (registry-cell items, no payload lock).
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        let Some(Value::List(r)) = value_of(b) else {
+            err_set(
+                "TypeError",
+                format!(
+                    "can only concatenate list (not \"{}\") to list",
+                    type_name_of(b)
+                ),
+            );
+            return std::ptr::null_mut();
+        };
+        for item in r.items().iter() {
+            // SAFETY: h passed is_pylist_block (the mint gate).
+            unsafe { crate::exports_pyfunc::pylist_block_append(h, from_value(item)) };
+        }
+        ce_newref(h);
+        return a;
+    }
     let is_list = !h.is_null()
         && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::List(_))) };
     if is_list {
@@ -978,6 +997,22 @@ pub unsafe extern "C" fn PySequence_Repeat(o: PyObjPtr, count: isize) -> PyObjPt
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_InPlaceRepeat(o: PyObjPtr, count: isize) -> PyObjPtr {
     let h = o as CeHandle;
+    // t5-addloop: the list BLOCK face (registry-cell items, no payload lock).
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        let n = if count < 0 { 0 } else { count as usize };
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        let orig = unsafe { crate::exports_pyfunc::pylist_block_items(h) }.unwrap_or_default();
+        // CPython sq_inplace_repeat RESIZES to len*n (clear first).
+        let mut fresh: Vec<usize> = Vec::with_capacity(orig.len() * n);
+        for _ in 0..n {
+            fresh.extend(orig.iter().map(|x| *x as usize));
+        }
+        let len = fresh.len();
+        crate::exports_pyfunc::pylist_block_replace(h, fresh);
+        std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, len as u64);
+        ce_newref(h);
+        return o;
+    }
     let is_list = !h.is_null()
         && unsafe { matches!((&*h).payload.borrow().as_ref(), Some(CePayload::List(_))) };
     if is_list {

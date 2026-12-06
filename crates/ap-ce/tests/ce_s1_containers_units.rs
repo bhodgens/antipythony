@@ -617,3 +617,71 @@ fn getitem_masks_errors() {
         "unhashable GetItem must MASK (NULL, no error)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// t5-addloop probe: the packed tuple's BLOCK words (the AddLoop macro face).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tuple_pack_block_layout() {
+    err_clear();
+    let a = long_handle(1);
+    let b = str_handle("x");
+    let args = [
+        a as ap_ce::ffi_types::PyObjPtr,
+        b as ap_ce::ffi_types::PyObjPtr,
+    ];
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let t = unsafe { ap_ce::exports_containers::apx_PyTuple_Pack(2, args.as_ptr()) };
+    let base = t as usize;
+    let read = |off: usize| -> usize {
+        // SAFETY: t is a live minted block (the pack face); word reads at
+        // the CPython tuple offsets, bounded to the 5-word probe window.
+        unsafe { std::ptr::read_unaligned((base + off) as *const usize) }
+    };
+    let tuple_cell = ap_ce::exports_alias::cell_address("PyTuple_Type").unwrap();
+    assert_eq!(read(0), 1, "ob_refcnt must be 1");
+    assert_eq!(read(8), tuple_cell, "ob_type must be the PyTuple_Type cell");
+    assert_eq!(read(0x10), 2, "ob_size must be 2");
+    // t5-addloop: ob_item[0] is at +0x20 on 3.14 (PYTUPLE_ITEM0_OFFSET), not
+    // the 3.11-era +0x18 — numpy's AddLoop macro walk pins this on real
+    // 3.14 memory.
+    let item0 = ap_ce::exports_pyfunc::PYTUPLE_ITEM0_OFFSET;
+    assert_eq!(read(item0), a as usize, "slot0 must be handle a");
+    assert_eq!(read(item0 + 8), b as usize, "slot1 must be handle b");
+    assert!(
+        ap_ce::exports_pyfunc::is_pytuple_block(t as ap_ce::state::CeHandle),
+        "the pack face must register the block"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// t5-addloop probe 2: the pack face block +0x18 header word + ob_size walk
+// (the AddLoop macro sequence: Size@0x10, GetItem at ITEM0_OFFSET).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tuple_pack_size_roundtrip() {
+    err_clear();
+    let a = long_handle(7);
+    let b = str_handle("y");
+    let args = [
+        a as ap_ce::ffi_types::PyObjPtr,
+        b as ap_ce::ffi_types::PyObjPtr,
+    ];
+    // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
+    let t = unsafe { ap_ce::exports_containers::apx_PyTuple_Pack(2, args.as_ptr()) };
+    // SAFETY: t is the live packed block minted above; the S0 size/item faces
+    // (exports.rs owners, routed by symbol).
+    let sz = unsafe { ap_ce::exports::PyTuple_Size(t) };
+    assert_eq!(
+        sz, 2,
+        "PyTuple_Size on the packed block must answer ob_size"
+    );
+    // SAFETY: same live block; the C-ABI item face.
+    let g0 = unsafe { ap_ce::exports::PyTuple_GetItem(t, 0) };
+    assert_eq!(g0 as usize, a as usize, "GetItem(0) must answer slot0");
+    // SAFETY: same live block.
+    let g1 = unsafe { ap_ce::exports::PyTuple_GetItem(t, 1) };
+    assert_eq!(g1 as usize, b as usize, "GetItem(1) must answer slot1");
+}

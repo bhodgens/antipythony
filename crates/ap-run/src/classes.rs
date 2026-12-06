@@ -323,11 +323,44 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
 /// The TypeObject payload behind a class Value (None for non-classes).
 pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
     match v {
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => o
-            .class_ref
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone(),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            let cached = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if cached.is_some() {
+                return cached;
+            }
+            // t5-addloop: a class-less FOREIGN-TYPE class token (the to_value
+            // foreign arm's UserClass mint keyed by the foreign type-image
+            // address — e.g. numpy's np.int64 descr singleton crossing back
+            // through from_value) that gets CALLED (np.int64(5)) or
+            // isinstance/attr-walked. Synthesize an object-derived TypeRef
+            // and cache it ON the token — the t5-detach base_type_ref
+            // posture — so instantiation/super/isinstance resolve (CPython:
+            // the descr's metaclass tp_new; the object-derived instance is
+            // the pattern-side approximation).
+            if ap_ce::state::is_foreign_type_class_value(o) {
+                let flags = TypeFlags {
+                    slots: None,
+                    is_exception: false,
+                    builtin_exc: false,
+                };
+                if let Ok(t) = TypeObject::create(
+                    o.name.clone(),
+                    o.name.clone(),
+                    vec![object_class(_interp)],
+                    PyDict::new(),
+                    flags,
+                    None,
+                ) {
+                    *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                    return Some(t);
+                }
+            }
+            cached
+        }
         // T2 (wave-39): stream-derived instances are Opaque carrying the
         // user class ref; super()/isinstance must see the user class.
         Value::Obj(o)
@@ -345,7 +378,6 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
         _ => None,
     }
 }
-
 /// The class of a VALUE: instances via their Weak back-pointer, exception
 /// instances via the interned exception classes, builtin values via the
 /// interned builtin pseudo-classes (only where a class exists).
@@ -5533,6 +5565,30 @@ pub fn instantiate(
     // the interned module-type payload. Same allocation as the subclass path.
     let is_module_type =
         t.name == "module" || t.mro.lock().unwrap().iter().any(|b| b.name == "module");
+    // t5-addloop: a FOREIGN-TYPE class token (the to_value foreign arm's
+    // UserClass mint — numpy's np.int64 descr singletons et al) called with
+    // args. CPython constructs the scalar through the descr's metaclass
+    // tp_new; the pattern-side face stores the arg as the instance's
+    // __value__ (the same backing the GenericAlloc ce-instance arm parks)
+    // so the import chain's scalar constructions don't error out.
+    let is_foreign_class_token = new_f.is_none()
+        && init_f.is_none()
+        && !args.is_empty()
+        && matches!(cls, Value::Obj(vo) if ap_ce::state::is_foreign_type_class_value(vo));
+    if is_foreign_class_token {
+        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+        *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+            Some(std::sync::Arc::downgrade(t));
+        *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+        if let Some(first) = args.first() {
+            let _ = io
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("__value__")), first.clone());
+        }
+        return Ok(Value::Obj(io));
+    }
     if is_module_type && new_f.is_none() && init_f.is_none() {
         // Allocate a REAL module object (six.moves must pass ObjKind::Module
         // checks in the importer's submodule adoption + attr protocol);

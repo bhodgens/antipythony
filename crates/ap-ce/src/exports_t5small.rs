@@ -299,6 +299,44 @@ pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
     if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
         return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
     }
+    // t5-addloop (gh #189 band): numpy's PyArrayMethod_FromSpec_int
+    // allocates the ArrayMethod OBJECT with _PyObject_New(&PyArrayMethod_Type)
+    // and then writes its FIELDS at the CPython struct offsets it knows:
+    // dtypes_met@+0x10 (the PyMem_Malloc'd DType** array), n_dtypes@+0x18,
+    // ... the info tuple's second slot IS this object and AddLoop hands it
+    // to IsSubtype(x, PyArrayMethod_Type) — a +0x8 word read. A CeObject
+    // token's ob_type is the CeKind discriminant => AddLoop crashed at the
+    // load (far=0x9). Face: mint a ZEROED CPYTHON-LAYOUT BLOCK (the
+    // funrec-instance posture): ob_refcnt@0 = 1, ob_type@+0x8 = the type
+    // argument AS PASSED (numpy's static PyArrayMethod_Type — IsSubtype's
+    // identity/tp_base walk then answers on real memory), +0x10/+0x18 and
+    // the whole tail ZEROED — numpy writes dtypes_met@+0x10 itself right
+    // after (the FromSpec_int store sequence). Registered minted + a
+    // heaptype-INSTANCE-style opaque registration so to_value answers the
+    // token face (never a payload borrow on block-shaped memory).
+    if !_type.is_null() && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle) {
+        // 0x60: PyArrayMethodObject_tag head window (numpy writes through
+        // +0x58; a 0x100 zeroed window covers every early-field write).
+        let total = 0x100usize;
+        let layout = std::alloc::Layout::from_size_align(total, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_New: block allocation failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed; two word writes in bounds.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(
+                raw.add(0x8) as *mut u64,
+                _type as usize as u64, // ob_type = the caller's type object
+            );
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_New_block");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
+    }
     // A bare object of type `object` carrying no payload. The C caller
     // initializes the payload via its own layout knowledge — which under
     // our ABI contract (payload is OURS, apx_python.h) means the caller
@@ -324,6 +362,30 @@ pub unsafe extern "C" fn _PyObject_GC_New(_type: PyObjPtr) -> PyObjPtr {
     // GC/tracked distinction does not exist at the block layer).
     if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
         return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
+    }
+    // t5-addloop: FOREIGN TYPE arm — mirrors _PyObject_New's block face.
+    // numpy allocates the UFUNC objects with _PyObject_GC_New(&PyUFUNC_Type)
+    // (a STATIC type) and then writes its C struct (n_types@+0x18 ..
+    // loops@+0xe0) straight through the pointer; a plain CeObject mint
+    // gets its payload region clobbered (the measured garbage-CFunction
+    // marker_for memmove crash in InitOperators' SetItemString).
+    if !_type.is_null() && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle) {
+        let total = 0x100usize;
+        let layout = std::alloc::Layout::from_size_align(total, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_GC_New: block allocation failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed; two word writes in bounds.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64);
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_GC_New_block");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
     }
     // SAFETY/owner: same new_handle route as _PyObject_New (documented
     // equivalence — see the section header). Null type is tolerated like
