@@ -670,7 +670,22 @@ impl<'a> Lowerer<'a> {
                 self.func.blocks[self.cur.0 as usize].line = Some(*line);
             }
             Stmt::ExprStmt(e) => {
-                let _ = self.lower_expr(e)?;
+                // gh #196 (harness-shape work): a bare STRING-LITERAL
+                // expression statement (the docstring shape) lowers to
+                // NOTHING. The evaluated value is discarded by the
+                // statement form; a literal cannot raise; no state is
+                // touched — so the boxed Const(Str) mint in block 0 is
+                // pure region poison (prefix_eligible_inst rejects
+                // non-smi consts) for zero observable effect. The
+                // `__doc__` surface does NOT depend on executing this
+                // statement: def-binding parks it by scanning the IR
+                // body (interp.rs's s013 ExprStmt(LitStr) find_map),
+                // which still sees the statement. Every other ExprStmt
+                // (calls, attribute traffic — anything observable)
+                // lowers exactly as before.
+                if !matches!(e, ap_ir::expr::Expr::LitStr(_)) {
+                    let _ = self.lower_expr(e)?;
+                }
             }
             Stmt::Assign(targets, value) => {
                 let v = self.lower_expr(value)?;
@@ -1735,10 +1750,11 @@ impl<'a> Lowerer<'a> {
             // un-masked pre-existing bug is FILED for its own leaf (the
             // JIT `global` store path — run_size-shaped bodies stay
             // lower-reject there, byte-identical with base).
-            Expr::DictComp(key, val, clauses) if clauses.len() == 1
-                && matches!(clauses[0].target, Expr::Name(_))
-                && clauses[0].ifs.is_empty()
-                && !fn_declares_globals(self.fn_def) =>
+            Expr::DictComp(key, val, clauses)
+                if clauses.len() == 1
+                    && matches!(clauses[0].target, Expr::Name(_))
+                    && clauses[0].ifs.is_empty()
+                    && !fn_declares_globals(self.fn_def) =>
             {
                 let acc = self.hidden_local("<dictcomp_acc>");
                 let tgt = self.hidden_local("<dictcomp_tgt>");
