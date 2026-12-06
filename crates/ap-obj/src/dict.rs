@@ -159,6 +159,21 @@ fn value_at(state: &DictState, probe: &Probe) -> Option<Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IterMutated;
 
+/// D7: the raw-pull (`next_key_raw`) classification error. `Mutated`
+/// carries the SAME sticky-poison state machine as the boxed path's
+/// `IterMutated`; `NonSmiKey` parks the cursor ON the non-smi entry
+/// (slot NOT advanced) so the boxed fallback pulls exactly that entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawKeyPull {
+    /// Size changed mid-iteration (CPython RuntimeError boundary; the
+    /// cursor is sticky-poisoned exactly like the boxed path).
+    Mutated,
+    /// The next live entry's key is not a smi — the boxed path must
+    /// pull it. The cursor is parked on the entry (no slot advance,
+    /// no state change), so next_key() answers this exact element.
+    NonSmiKey,
+}
+
 /// D1: live dict-iteration cursor. Carries NO heap Values — only
 /// integers + flags — so an armed iterator pins nothing beyond the
 /// dict handle it already shares with the program (the old full-Vec
@@ -1988,6 +2003,71 @@ impl PyDict {
         }
         // Clean exhaustion: disarm BEFORE returning (CPython sets
         // di->di_dict = NULL here — later pulls never re-validate).
+        c.done = true;
+        Ok(None)
+    }
+
+    /// D7: RAW pull the next key — the boxed-free twin of [`Self::next_key`].
+    /// Identical cursor protocol (epoch validation, sticky poison, disarm),
+    /// but the answer is the unboxed classification instead of a Value:
+    ///
+    ///   Ok(Some(k))   the key was a smi (raw value handed out — ZERO
+    ///                 allocation: no Value, no Gc write-through)
+    ///   Ok(None)      exhausted (cursor disarmed — same as next_key)
+    ///   Err(IterMutated)   size changed mid-iteration (cursor sticky-
+    ///                 poisoned, same as next_key)
+    ///   Err(NonSmiKey)    the next live entry's key is NOT a smi — the
+    ///                 cursor is parked ON that entry (slot NOT advanced)
+    ///                 and the boxed path must pull it (the twin
+    ///                 continuation re-reads the boxed slot the boxed
+    ///                 helper then writes). Allocating nothing here is
+    ///                 what makes the fallback free: next_key re-walks
+    ///                 at most the same hole slots once.
+    ///
+    /// The validation block below is byte-for-byte the next_key block —
+    /// keep the two in lockstep (CPython-exact epoch semantics live in
+    /// BOTH; a differential battery pins each).
+    pub fn next_key_raw(&self, c: &mut DictCursor) -> Result<Option<i64>, RawKeyPull> {
+        // Disarmed at clean exhaustion (same as next_key).
+        if c.done {
+            return Ok(None);
+        }
+        // Sticky: once a size change was detected, every later pull errs.
+        if c.poisoned {
+            return Err(RawKeyPull::Mutated);
+        }
+        let state = self.lock_state_bounded();
+        // Stage C discipline: Acquire read AFTER taking the guard (same
+        // as next_key — see the epoch-comment block above dict_cursor).
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(RawKeyPull::Mutated);
+            }
+            // Size-neutral mutation: re-stamp and continue (same as
+            // next_key — only value overwrites reach this).
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => match &e.key {
+                    // Smi key: advance + hand out the raw value. The
+                    // tag test is the ONLY per-element work — no Value
+                    // mint, no Gc allocation.
+                    Value::Int(Int::Smi(k)) => {
+                        let k = *k;
+                        c.slot += 1;
+                        return Ok(Some(k));
+                    }
+                    // Non-smi key: park ON this entry and hand the pull
+                    // to the boxed path (which advances normally).
+                    _ => return Err(RawKeyPull::NonSmiKey),
+                },
+                None => c.slot += 1,
+            }
+        }
+        // Clean exhaustion: disarm BEFORE returning (same as next_key).
         c.done = true;
         Ok(None)
     }

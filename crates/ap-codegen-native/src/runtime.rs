@@ -1814,6 +1814,65 @@ pub fn set_iter_next_fn(f: Option<HostIterNext>) {
     }
 }
 
+// --- D7 (raw-smi dict-cursor pull): the RAW first-try seam ---------------
+//
+// The boxed stepper's per-element cost is ONE boxed Value mint (Gc
+// allocation + write-through) that h_iter_next_t immediately unboxes.
+// The raw seam answers the same classification WITHOUT the box: ap-run's
+// closure claims the shape (a live dict-cursor iterator) and pulls the
+// key as a raw i64 through dict.next_key_raw. The encoding is the SAME
+// one h_iter_next_t already consumes (raw smi in bits 0..60, ITER_EXH on
+// exhaustion, GUARD_FAIL_SENTINEL on a non-smi, ITER_EXC + parked exc on
+// a real exception) — the emitter is untouched (clif.rs stays byte-stable).
+
+/// D7: ap-run's raw-pull classification (the closure's answer type).
+pub enum RawSmiStep {
+    /// A raw smi was pulled (the loop body's unboxed value).
+    Smi(i64),
+    /// Exhausted (the loop's exit edge; st==True semantics).
+    Exhausted,
+    /// A real exception, already flattened "Class: msg" (parked by the
+    /// consumer exactly like the boxed Err arm).
+    Exc(String),
+    /// NOT the raw-claimed shape — the consumer must fall back to the
+    /// boxed stepper for this pull (which owns all bookkeeping).
+    Boxed,
+}
+
+/// D7: the raw pull closure type (same handle borrow contract as
+/// HostIterNext — `&Value` iterator handle, no clone).
+type HostIterNextSmi = fn(&ap_obj::value::Value) -> RawSmiStep;
+
+static ITER_NEXT_SMI_FN: std::sync::RwLock<Option<HostIterNextSmi>> =
+    std::sync::RwLock::new(None);
+
+/// D7: atomic CACHE of the installed raw-seam pointer (same discipline
+/// as ITER_NEXT_FAST — one relaxed load per element, no RwLock guard).
+static ITER_NEXT_SMI_FAST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Install the raw iterator stepper (ap-run calls once at JIT init).
+pub fn set_iter_next_smi_fn(f: Option<HostIterNextSmi>) {
+    if let Ok(mut g) = ITER_NEXT_SMI_FN.write() {
+        *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_SMI_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// D7: the cached raw-seam pointer (None when unwired).
+#[inline]
+fn iter_next_smi_fast() -> Option<HostIterNextSmi> {
+    let raw = ITER_NEXT_SMI_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNextSmi` fn pointer
+        // by set_iter_next_smi_fn; fn pointers are Copy, process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNextSmi>(raw) })
+    }
+}
+
 /// D5: the cached seam pointer (None when unwired).
 #[inline]
 fn iter_next_fast() -> Option<HostIterNext> {
@@ -1958,6 +2017,43 @@ pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
     // D5: the cached pointer read (one atomic load) — no RwLock guard
     // per element.
+    // D7: the RAW first-try. When the raw seam is wired AND claims this
+    // pull (a live dict-cursor iterator over a smi run of keys), the
+    // answer comes back as a classification with NO boxed Value mint —
+    // the boxed pull below (whose Gc allocation per element is the cost
+    // this lever kills) never runs on the claimed shape. The exhausted
+    // arm here writes st and returns ITER_EXH_BIT exactly like the boxed
+    // Ok(None) arm below (st semantics byte-identical); the Exc arm
+    // parks the identical interned-class exception and returns
+    // ITER_EXC_BIT exactly like the boxed Err arm; the Boxed answer
+    // falls through to the unchanged boxed body (fall-back contract).
+    if let Some(raw_f) = iter_next_smi_fast() {
+        match raw_f(&ctx.slots[it as usize]) {
+            RawSmiStep::Smi(k) => {
+                // One step = one element on the raw path. No boxed Value
+                // is minted at all: the raw smi goes straight to the SSA
+                // home (bits 0..60, the emitter's fast-edge contract) and
+                // the st slot write stays dropped on the produced path
+                // (the same D5 contract the boxed fast arm keeps).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::Exhausted => {
+                ctx.slots[st as usize] = Value::Bool(true);
+                return ITER_EXH_BIT;
+            }
+            RawSmiStep::Exc(class_msg) => {
+                ctx.slots[st as usize] = Value::Bool(false);
+                park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+                return ITER_EXC_BIT;
+            }
+            RawSmiStep::Boxed => {
+                // Not the raw-claimed shape: fall through to the boxed
+                // stepper (which owns every protocol behavior and all
+                // bookkeeping — the fall-back contract).
+            }
+        }
+    }
     let Some(f) = iter_next_fast() else {
         // Unwired seam (unit tests): behave exactly like the boxed helper's
         // failure — park and signal the exception bit.
