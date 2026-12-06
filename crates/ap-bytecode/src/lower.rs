@@ -1076,8 +1076,7 @@ impl Lowerer {
         // Inner arcs: one per matcher (span = body+orelse) AND the outer
         // arc (span = everything up to the normal epilogue — catches
         // exceptions raised inside handler bodies / matchers, which
-        // CPython routes through finally too).
-        //
+        // CPython routes through finally too).        //
         // Issue #178 restructure (vs trunk): the outer arc used to end AT
         // the unwinding epilogue, so it also guarded the NORMAL epilogue
         // copy — a raise from a completed normal-path finally re-dispatched
@@ -1086,8 +1085,7 @@ impl Lowerer {
         // through) reaches the unwind copy, whose entered-guard skips it
         // when a non-local-exit inline copy already ran the finally. The
         // matcher heads get the same guard jumping past self-catch: CPython
-        // never guards a finally with its own except.
-        let outer_start = self.instrs.len() as u32;
+        // never guards a finally with its own except.        let outer_start = self.instrs.len() as u32;
         let outer_depth = self.try_depth;
         let outer_opdepth = self.operand_depth;
         self.try_depth += 1;
