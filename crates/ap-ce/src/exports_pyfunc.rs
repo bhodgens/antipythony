@@ -270,6 +270,16 @@ pub fn mint_layout_pycfunc(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(def as *const RawMethodDef as usize, raw as usize);
+    // gh #106 (CE-07): the method-registry-row -> block identity map — the
+    // dispatch side needs (row index -> block -> m_self) to call a
+    // PyCMethod with its REAL receiver instead of a fabricated module self
+    // (the pre-fix conversion dropped both the block identity and the
+    // meth_index, so equal-named methods all dispatched to the FIRST
+    // registry row with Py_None as self).
+    pycmethod_blocks_by_index()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(meth_index, raw as usize);
     // The block address AND the co-allocated CeObject are both minted
     // handles (the to_value gate answers both — pybind sees the BLOCK).
     crate::state::note_minted_tag(raw as usize, "pycfunc_block");
@@ -282,6 +292,20 @@ pub fn mint_layout_pycfunc(
 /// same PyCFunctionObject for the same object; the pybind sibling walk
 /// re-fetches the fn through the scope and chains off GET_SELF).
 pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<CeHandle> {
+    // gh #106 (CE-07): with a REAL meth_index (the marker now carries the
+    // block's registry-row identity end-to-end), dispatch by INDEX — the
+    // scan below resolves only first-match (module, name), which conflated
+    // equal-named PyCMethods registered in different scopes.
+    if meth_index != usize::MAX {
+        if let Some(block) = pycmethod_blocks_by_index()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&meth_index)
+            .copied()
+        {
+            return Some(block as CeHandle);
+        }
+    }
     if module != "__pycmethod__" {
         return None;
     }
@@ -306,6 +330,41 @@ pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<
         }
     }
     None
+}
+
+/// gh #106 (CE-07): method-registry row index -> the minted PyCFunction
+/// block (identity; the last mint for a row wins, rows are append-only).
+/// The dispatch side resolves a `__pycmethod__.<name>` marker whose name
+/// carries `#<meth_index>` back to its block, reads m_self from the
+/// block's CPython-layout slot (+0x18), and calls the ROW's fn pointer
+/// with the block's REAL receiver instead of the first name-match's
+/// fabricated module self.
+fn pycmethod_blocks_by_index() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The block minted for method-registry row `idx` (gh #106).
+pub fn pycmethod_block_for_index(idx: usize) -> Option<CeHandle> {
+    pycmethod_blocks_by_index()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&idx)
+        .copied()
+        .map(|a| a as CeHandle)
+}
+
+/// The m_self word of a minted PyCFunction block (block + 0x18 — the
+/// CPython PyCFunctionObject field, written by mint_layout_pycfunc).
+/// Returns 0 for NULL self (PyCFunction_NewEx(mod, NULL) shapes).
+///
+/// # Safety
+/// Raw slot read: `h` passed is_pyfunc_block (a live minted block).
+pub fn pycmethod_block_self(h: CeHandle) -> usize {
+    // SAFETY: h is a live minted block (registry-exact membership).
+    unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +476,10 @@ pub fn pycfunc_doc_for(module: &str, name: &str) -> Option<String> {
 // consumers read length@0x10/state@0x20/data@0x28). CPython 3.14 arm64
 // probed layout: ob_refcnt@0x0, ob_type@0x8, length@0x10, hash@0x18,
 // state u32@0x20, compact-ascii data @0x28 (NUL-terminated), allocation
-// 0x28 + len + 1.
+// 0x28 + len + 1 ROUNDED UP so the co-allocated CeObject is 8-aligned
+// (gh #102; the old raw 0x28 + len + 1 put the Rust object on an odd
+// boundary for every length != 7 mod 8 — an unaligned `ptr::write` of a
+// type containing atomics + an RwLock is UB).
 //
 // ONLY text (CePayload::Str) tokens take this face; the BytesMarker /
 // SetMarker str tokens keep the plain CeObject face (their consumers read
@@ -425,8 +487,30 @@ pub fn pycfunc_doc_for(module: &str, name: &str) -> Option<String> {
 // the string allocation so to_value restores the exact Value.
 // ---------------------------------------------------------------------------
 
-/// PEP-393 state word for a compact-ascii 1-byte-kind string.
+/// PEP-393 state word for a compact-ascii 1-byte-kind string:
+/// kind=1(bit 2)|compact(bit 5)|ascii(bit 6) = 0x64 (3.14 packs the
+/// state as interned:2 | kind:3 | compact:1 | ascii:1, kind LSB = bit 2).
 const PYASCII_STATE_COMPACT_ASCII: u32 = 0x64;
+/// gh #109 (CE-10): compact, 1-byte kind, ASCII BIT CLEARED:
+/// kind=1(bit 2)|compact(bit 5)|ascii=0 = 0x24. The pre-fix minter wrote 0x64
+/// UNCONDITIONALLY, so every non-ASCII string advertised a canonical
+/// compact-ASCII (UTF-8-byte) representation — `PyUnicode_IS_ASCII`
+/// answered true and an inline `PyUnicode_READ_CHAR(op, 0)` on "é"
+/// returned 0xC3, the first UTF-8 byte, not U+00E9.
+///
+/// HONEST SCOPE: 0x24 alone is still NOT full PEP-393. A real compact
+/// non-ASCII object uses PyCompactUnicodeObject (head 0x40: the base +
+/// utf8_length@0x28 + utf8-cache ptr@0x30) with the CANONICAL (kind-sized)
+/// array at +0x40 and the UTF-8 only as a cache. Full PEP-393 needs: the
+/// 0x40-byte compact head, a per-kind canonical data array (1/2/4 bytes
+/// per code point chosen by max scalar), a separately malloc'd/owned
+/// NUL-terminated UTF-8 cache, utf8_length wiring, and PyUnicode_AsUTF8 /
+/// PyUnicode_KIND readers over it. Until that lands, non-ASCII mints
+/// carry kind-1 data at +0x28 whose bytes are UTF-8 — documented
+/// divergence — but no longer LIE about being ASCII, and every in-tree
+/// consumer (AsUTF8AndSize, to_value, str_block_value) reads them via
+/// the length-bearing APIs, never via the inline ASCII macros.
+const PYASCII_STATE_COMPACT_1BYTE: u32 = 0x24;
 /// sizeof(PyASCIIObject) on arm64 3.14: 40 bytes (data follows inline).
 pub const PYASCII_HEAD_BYTES: usize = 0x28;
 
@@ -452,6 +536,18 @@ fn note_str_block(addr: usize) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(addr);
+}
+
+/// gh #108 (CE-09): block base -> EXACT utf-8 byte length (excluding the
+/// NUL). The CPython header's length@0x10 is the CODE-POINT count, so the
+/// byte length is not derivable from the visible layout once the data may
+/// carry interior NULs; the minter records it here and str_block_byte_len
+/// reads it back. Same lifetime as the str registry (process-pinned
+/// allocations, never freed).
+fn str_block_len_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// The layout-backed module BLOCK registry (T5-RELSGV): same exactness
@@ -491,19 +587,31 @@ pub fn is_pystr_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
-/// The byte length of a str block's inline data (scan to the NUL — utf-8
-/// string data carries no interior NUL bytes; the mint writes exactly one).
-/// Bounded: a corrupt block cannot scan past the allocation since the
-/// length word is validated first.
+/// The byte length of a str block's inline data (exact, not NUL-scanned).
+/// gh #108 (CE-09): the pre-fix reader strlen'd the data, so a string
+/// minted through `PyUnicode_FromStringAndSize("a\0b", 3)` reported byte
+/// length 1 to every reader while the header length word still said 2 —
+/// a truncated round trip and an internally contradictory object. The
+/// minter records the exact UTF-8 byte length in a side registry keyed by
+/// block base (the same registry pattern every other block face uses);
+/// this reader returns it. Blocks absent from the length registry (never
+/// a mint_layout_str output) fall back to the old bounded scan.
 fn str_block_byte_len(h: CeHandle) -> usize {
-    // SAFETY: h passed is_pystr_block (a live minted block).
-    let codepoints = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const u64) };
-    debug_assert!(codepoints < (1 << 24));
+    if let Some(len) = str_block_len_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied()
+    {
+        return len;
+    }
+    // Defensive fallback: scan to the NUL (exact only for NUL-free data).
     let base = h as usize + 0x28;
     let mut n = 0usize;
     loop {
-        // SAFETY: the mint's allocation extends past every NUL-terminated
-        // prefix of the data (the mint wrote NUL at byte len).
+        // SAFETY: h passed is_pystr_block (a live minted block); the mint's
+        // allocation extends past every NUL-terminated prefix of the data
+        // (the mint wrote NUL at byte len).
         let b = unsafe { std::ptr::read_unaligned((base + n) as *const u8) };
         if b == 0 || n > (1 << 24) {
             return n;
@@ -513,10 +621,24 @@ fn str_block_byte_len(h: CeHandle) -> usize {
 }
 
 /// The CeObject co-allocated after a str block's data.
+/// gh #102 (CE-01): the offset is the mint's ALIGNED payload offset —
+/// `(PYASCII_HEAD_BYTES + byte_len + 1).next_multiple_of(8)` — NOT the raw
+/// `head + len + 1`. The old odd residues (e.g. "hello" -> 46) placed the
+/// CeObject (atomics + RwLock, align 8) on a misaligned address and
+/// `ptr::write`d it there: UB at the write itself. `str_block_byte_len` is
+/// exact (gh #108), so this derivation matches the minter's for every
+/// length residue.
 pub fn str_block_ce_object(h: CeHandle) -> CeHandle {
     // SAFETY: h passed is_pystr_block; the CeObject rides after the
-    // NUL-terminated data.
-    unsafe { (h as *mut u8).add(PYASCII_HEAD_BYTES + str_block_byte_len(h) + 1) as CeHandle }
+    // NUL-terminated data at the mint's aligned offset.
+    unsafe { (h as *mut u8).add(str_block_data_area_bytes(str_block_byte_len(h))) as CeHandle }
+}
+
+/// Offset (from block base) of the co-allocated CeObject = the data area
+/// (utf-8 bytes + NUL) rounded up to the CeObject alignment. Shared by the
+/// minter and `str_block_ce_object` so they can never disagree.
+fn str_block_data_area_bytes(byte_len: usize) -> usize {
+    (PYASCII_HEAD_BYTES + byte_len + 1).next_multiple_of(8)
 }
 
 /// The string behind a str block (the to_value arm reads it).
@@ -531,23 +653,38 @@ pub fn str_block_value(h: CeHandle) -> Option<String> {
     String::from_utf8(bytes.to_vec()).ok()
 }
 
-/// Mint a layout-backed compact-ascii str block for a text payload.
-/// Multi-byte strings still ride the face (the DATA is utf-8; CPython's
-/// `ascii` bit would be wrong for them, so non-ascii tokens keep state
-/// compact+1byte-kind with the utf-8 bytes — the C consumers we serve
-/// (PyUnicode_Check / AsUTF8AndSize) read length + data and do not
-/// branch on the ascii bit). The CeObject follows the data.
+/// Mint a layout-backed str block for a text payload.
+/// Multi-byte strings still ride the face (the DATA is utf-8). gh #109
+/// (CE-10): the state word now reflects reality — compact+ascii+1byte
+/// (0x64) ONLY when every scalar is ASCII; non-ASCII payloads clear the
+/// ascii bit (0x24), so `PyUnicode_IS_ASCII` no longer lies. The data is
+/// still UTF-8 bytes (a kind-1 canonical array), NOT the canonical
+/// code-point array PEP 393 mandates for non-ASCII — that full fix needs
+/// the PyCompactUnicodeObject head (0x40) + per-kind array + utf8 cache
+/// (documented in PYASCII_STATE_COMPACT_1BYTE). The in-tree consumers
+/// (PyUnicode_Check / AsUTF8AndSize / to_value) read length + data through
+/// the length-bearing APIs and are unaffected.
+///
+/// gh #102 (CE-01): the CeObject offset is `str_block_data_area_bytes`
+/// (head + len + 1 rounded up to 8) — the pre-fix `head + len + 1` wrote
+/// an align-8 Rust object at an unaligned address (UB) for every length
+/// not 7 mod 8. gh #108 (CE-09): the exact byte length rides the side
+/// registry so readers never strlen the data.
 pub fn mint_layout_str(s: &str) -> CeHandle {
-    let data_bytes = s.len() + 1; // NUL-terminated
-    let total = PYASCII_HEAD_BYTES + data_bytes + std::mem::size_of::<CeObject>() + 64;
+    let area = str_block_data_area_bytes(s.len());
+    let total = area + std::mem::size_of::<CeObject>() + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
     // SAFETY: layout is size/align-valid; a NULL return hits the assert below
     // before any use of raw.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "str mint: alloc_zeroed failed");
+<<<<<<< HEAD
     // SAFETY: raw is non-null (asserted) and sized head + data + NUL + CeObject +
     // 64 pad; the word stores below stay inside that region (write_unaligned).
+=======
+    let is_ascii = s.is_ascii();
+>>>>>>> 5f6664fb (fix(ap-ce): bughunt-2026-12-01 — string alignment, heaptype tp_new, allocators, guard order, pycmethod identity, module state, loader rollback)
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: 1.
@@ -558,12 +695,20 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
         std::ptr::write_unaligned(words.add(2), s.chars().count() as u64);
         // hash@0x18: -1 (not yet computed).
         std::ptr::write_unaligned(words.add(3), (-1isize) as u64);
-        // state@0x20 (u32): compact + ascii + 1-byte kind.
-        std::ptr::write_unaligned(raw.add(0x20) as *mut u32, PYASCII_STATE_COMPACT_ASCII);
+        // state@0x20 (u32): compact + 1-byte kind; ascii ONLY for ascii
+        // payloads (gh #109).
+        std::ptr::write_unaligned(
+            raw.add(0x20) as *mut u32,
+            if is_ascii {
+                PYASCII_STATE_COMPACT_ASCII
+            } else {
+                PYASCII_STATE_COMPACT_1BYTE
+            },
+        );
         // data@0x28: utf-8 bytes + NUL (alloc_zeroed leaves the NUL).
         std::ptr::copy_nonoverlapping(s.as_ptr(), raw.add(0x28), s.len());
-        // The CeObject payload after the data.
-        let ce = raw.add(PYASCII_HEAD_BYTES + data_bytes) as *mut CeObject;
+        // The CeObject payload after the data, at the ALIGNED offset.
+        let ce = raw.add(area) as *mut CeObject;
         std::ptr::write(
             ce,
             CeObject {
@@ -577,8 +722,13 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
     }
     // SAFETY: raw is the mint's pinned allocation; the CeObject offset is
     // the mint's own layout math.
-    let ce_addr = unsafe { raw.add(PYASCII_HEAD_BYTES + data_bytes) as usize };
+    let ce_addr = unsafe { raw.add(area) as usize };
     note_str_block(raw as usize);
+    // gh #108: the EXACT byte length for str_block_byte_len / readers.
+    str_block_len_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, s.len());
     crate::state::note_minted_tag(raw as usize, "str_block");
     crate::state::note_minted_tag(ce_addr, "str_coce");
     raw as CeHandle
@@ -1549,8 +1699,40 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
     } else {
         32 // the FromSpec default when a spec carried 0
     };
-    let n = if nitems <= 0 { 1 } else { nitems as usize };
-    let mut total = basicsize.saturating_mul(n).max(16);
+    // gh #104 (CE-05a): tp_itemsize@0x28 (CPython 3.14 arm64 field order:
+    // tp_basicsize, tp_itemsize — offsetof-probed). The pre-fix allocator
+    // never read it and computed `basicsize * max(n,1)` — for a
+    // variable-sized type (basicsize 24, itemsize 8, n=1) that is 24 bytes
+    // where CPython's _PyObject_VAR_SIZE demands 32, so a caller writing
+    // the declared tail ran off the allocation. CPython's
+    // PyType_GenericAlloc: `tp_basicsize + tp_itemsize * n` (n irrelevant
+    // when itemsize==0), ob_size = n for VAR types.
+    let raw_is = std::ptr::read_unaligned((type_cell as usize + 0x28) as *const usize);
+    let itemsize = if raw_is <= (1 << 16) { raw_is } else { 0 };
+    let n = if nitems <= 0 { 0 } else { nitems as usize };
+    let mut total = if itemsize == 0 {
+        // Fixed-size type: CPython allocates EXACTLY tp_basicsize — n is
+        // ignored. (The pre-fix `basicsize * max(n,1)` grew the block for
+        // no CPython reason; harmless but not the contract.) The
+        // caller_is_type window bump below still floors metaclass-route
+        // type allocations.
+        basicsize
+    } else {
+        // Variable-size: CHECKED basicsize + itemsize*n — an absurd
+        // request fails closed with MemoryError + NULL (CPython behavior),
+        // never a saturating under-allocation.
+        match itemsize
+            .checked_mul(n)
+            .and_then(|tail| basicsize.checked_add(tail))
+        {
+            Some(t) if t <= (1usize << 30) => t,
+            _ => {
+                crate::state::err_set("MemoryError", "PyType_GenericAlloc: item count too large");
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    total = total.max(16);
     // gh #100 round 2b: a TYPE allocation through a metaclass (pybind's
     // make_new_python_type) is a PyHeapTypeObject — pybind pokes tp_flags/
     // tp_base/tp_bases/slots (+0xa8..+0x358) into the block right after the
@@ -1576,6 +1758,12 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
         words.add(1),
         std::sync::atomic::AtomicU64::new(type_cell as u64),
     );
+    // gh #104 (CE-05): a VARIABLE-sized allocation records the item count
+    // in ob_size@0x10 (CPython: `obj->ob_size = size` when itemsize != 0);
+    // the pre-fix path never initialized it.
+    if itemsize != 0 {
+        std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(n as u64));
+    }
     // T5-PYIDENT (gh #87/95 caster wall, round 4): the METACLASS-ROUTE
     // discriminator. pybind's make_new_python_type allocates every pybind
     // CLASS/enum type object through `metaclass->tp_alloc(metaclass, 0)`
