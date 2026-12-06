@@ -3049,18 +3049,56 @@ fn emit_prefix_block(
                 let r = fb.ins().call(f, &[ctx_ptr, a1, a2]);
                 check_prefix_status(fb, r, pctx, block_id);
             }
+            Inst::LoadAttr(obj, name, dst) => {
+                // gh #259: the `d.values()` attribute read. Emitted as the
+                // ordinary boxed h_load_attr with the TWIN's site id (the
+                // SlotPlan walk order — the AttrIC key) and the twin's name
+                // id (the name is in the replayed table: twin_name_table
+                // interns LoadAttr names). A pure read — nothing to re-run.
+                let site_id = {
+                    // Replay the twin's site-id walk up to this inst.
+                    let mut idx = 0usize;
+                    'outer_attr: for (bi, b) in pctx.func.blocks.iter().enumerate() {
+                        for i in &b.insts {
+                            if bi as u32 == block_id && std::ptr::eq(i, inst) {
+                                break 'outer_attr;
+                            }
+                            if specializable(i).is_some() {
+                                idx += 1;
+                            }
+                        }
+                    }
+                    idx
+                };
+                let f = pctx.helpers["apjit_h_load_attr"];
+                let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                let name_idx = pctx.names.iter().position(|n| n == name).ok_or_else(|| {
+                    CodegenError::Verify(format!(
+                        "prefix LoadAttr {name:?} missing from the twin name table — replay bug"
+                    ))
+                })? as i64;
+                let a2 = fb.ins().iconst(types::I64, name_idx);
+                let a3 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
             Inst::Call(callee, args, dst) if args.is_empty() => {
                 // D4 (dict.build typed region): the dict-initializer Call
                 // — `acc = dict()` (zero-arg Call, callee LoadGlobal("dict")
                 // in the same block; the plan-time admission
-                // block_prefix_eligible verified the shape). Emitted as the
-                // ordinary boxed h_call with the TWIN's site id (the
-                // SlotPlan walk order — the CallIC key) and the twin's name
-                // id ("dict" is in the replayed table: this block's
-                // LoadGlobal interned it during compile_baseline). Re-run
-                // safety: the IterNew precedent — a failed mint mints
-                // nothing; a succeeded mint dropped on twin continuation
-                // (the slot is overwritten; unreachable values prune).
+                // block_prefix_eligible verified the shape). gh #259: ALSO
+                // the `d.values()` view mint (zero-arg Call, callee a
+                // same-block LoadAttr result — the admission's second
+                // shape). Emitted as the ordinary boxed h_call with the
+                // TWIN's site id (the SlotPlan walk order — the CallIC key)
+                // and the twin's name id ("dict" is in the replayed table:
+                // this block's LoadGlobal interned it during
+                // compile_baseline; the LoadAttr route needs no name).
+                // Re-run safety: the IterNew precedent — a failed mint
+                // mints nothing; a succeeded mint dropped on twin
+                // continuation (the slot is overwritten; unreachable
+                // values prune).
                 let site_id = {
                     // Replay the twin's site-id walk up to this inst.
                     let mut idx = 0usize;

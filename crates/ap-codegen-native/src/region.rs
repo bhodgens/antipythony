@@ -49,9 +49,8 @@ use crate::runtime as rt;
 /// Whether one inst is admissible in a BOXED PREFIX block. The prefix runs
 /// the baseline helpers, but the guard-failure / raise continuation re-runs
 /// the failing BLOCK in the twin, so every inst in it must be pure or
-/// idempotent (no user-visible side effects on re-execution). Calls, attr
-/// traffic, subscript traffic, print, and exception machinery all fail this
-/// rule (a re-run Call could double user side effects) — a body whose
+/// idempotent (no user-visible side effects on re-execution). Subscript
+/// traffic, print, and exception machinery fail this rule — a body whose
 /// prefix carries one stays demoted to the twin exactly as today.
 ///
 /// D4 (dict.build typed region) exception — the dict-initializer Call:
@@ -63,6 +62,24 @@ use crate::runtime as rt;
 /// first dict is dropped (the same unreachable-value prune discipline the
 /// IterNew admission records). Block-level verification lives in
 /// [`block_prefix_eligible`] (the pairing is positional within the block).
+///
+/// gh #259 (the values() tier-up): LoadAttr and POSITIONAL-ARG method
+/// Calls are admitted — `for v in d.values():` lowers its block 0 as
+/// LoadLocal(d) + LoadAttr("values") + Call(view) + IterNew(view), and
+/// without these the prefix is ineligible, the for-head region is
+/// demoted, and the values harness never tiers up (disabled=1; the keys
+/// shape's block 0 is just LoadLocal + IterNew and always admitted).
+/// Re-run safety:
+///   * LoadAttr: a pure read — the twin re-run answers the identical
+///     value (dict views are stable objects; a FAILED attr read minted
+///     nothing).
+///   * positional-arg Call: the bound-method terminal (`d.values()`) is
+///     a pure VIEW mint — the same IterNew/dict() precedent (failed mint
+///     mints nothing; a succeeded mint is dropped on the twin
+///     continuation, its slot overwritten, unreachable values pruned).
+///     Fail-closed: kwargs-bearing or star-arg calls NEVER reach this
+///     cfg inst (the lowering rejects them); the emitter handles only
+///     the positional shape and the plan admission matches it exactly.
 fn prefix_eligible_inst(inst: &Inst) -> bool {
     matches!(
         inst,
@@ -70,6 +87,8 @@ fn prefix_eligible_inst(inst: &Inst) -> bool {
             | Inst::LoadLocal(..)
             | Inst::StoreLocal(..)
             | Inst::LoadGlobal(..)
+            // d.values() / d.keys() — a pure attribute read (gh #259).
+            | Inst::LoadAttr(..)
             // iter(obj): re-running a FAILED IterNew mints nothing; the
             // re-run of a block whose LATER inst failed mints a second
             // iterator only when the first succeeded — the first is then
@@ -81,38 +100,54 @@ fn prefix_eligible_inst(inst: &Inst) -> bool {
 }
 
 /// Whether a block may appear in a boxed prefix (insts allowlisted above —
-/// PLUS the D4 dict-initializer Call shape; terminator must be an internal
-/// edge, a return, or an explicit raise — all three route exactly).
+/// PLUS the D4 dict-initializer Call shape and the gh #259 zero-arg
+/// method-view mint; terminator must be an internal edge, a return, or an
+/// explicit raise — all three route exactly).
 pub fn block_prefix_eligible(block: &crate::cfg::Block) -> bool {
     // The dict-init Call shapes of this block: dst temps minted by a
     // zero-arg Call whose callee is a LoadGlobal("dict") result in the
-    // SAME block (the desugar's exact construction; anything else —
-    // user callables, arg'd calls, cross-block callees — stays
-    // ineligible, fail-closed).
+    // SAME block (the desugar's exact construction).
     let dict_init_dsts: std::collections::BTreeSet<u32> = block
         .insts
         .iter()
-        .filter_map(|i| match i {
-            Inst::Call(callee, args, dst)
-                if args.is_empty()
-                    && block.insts.iter().any(|p| {
-                        matches!(p, Inst::LoadGlobal(n, cd) if *n == "dict" && cd.0 == callee.0)
-                    }) =>
-            {
-                Some(dst.0)
+        .filter_map(|i| {
+            match i {
+                Inst::Call(callee, args, dst)
+                    if args.is_empty()
+                        && block.insts.iter().any(|p| {
+                            matches!(p, Inst::LoadGlobal(n, cd) if *n == "dict" && cd.0 == callee.0)
+                        }) =>
+                {
+                    Some(dst.0)
+                }
+                _ => None,
             }
-            _ => None,
         })
         .collect();
     block.insts.iter().all(|inst| match inst {
+        // D4 + gh #259 Call admissions (re-run safety per the
+        // prefix_eligible_inst notes):
+        //   * the zero-arg Call whose callee is a same-block
+        //     LoadGlobal("dict") — the D4 dict-init shape, OR
+        //   * ANY zero-arg Call whose callee came from a same-block
+        //     LoadAttr — the `d.values()` / `d.keys()` view mint (gh
+        //     #259): a BoundMethod terminal over a stable receiver, a
+        //     pure mint under the IterNew precedent (failed mint mints
+        //     nothing; a succeeded mint is dropped on the twin
+        //     continuation — slot overwritten, unreachable values
+        //     pruned). Arg'd calls and cross-block callees stay
+        //     ineligible, fail-closed.
         Inst::Call(callee, args, _) if args.is_empty() => {
-            // Admitted only when it IS a dict-init (its dst registered
-            // above) — re-run safety per prefix_eligible_inst's note.
-            let dst_of = block.insts.iter().find_map(|p| match p {
-                Inst::Call(c, _, d) if c.0 == callee.0 && args.is_empty() => Some(d.0),
-                _ => None,
+            let is_dict_init = block.insts.iter().any(|p| {
+                matches!(p, Inst::Call(c, a, d)
+                    if c.0 == callee.0 && a.is_empty()
+                        && dict_init_dsts.contains(&d.0))
             });
-            matches!(dst_of, Some(d) if dict_init_dsts.contains(&d))
+            is_dict_init
+                || block
+                    .insts
+                    .iter()
+                    .any(|p| matches!(p, Inst::LoadAttr(_, _, ad) if ad.0 == callee.0))
         }
         other => prefix_eligible_inst(other),
     }) && matches!(
