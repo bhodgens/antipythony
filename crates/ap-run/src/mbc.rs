@@ -99,6 +99,23 @@ fn decode_err_msg(canon: &str, b: &[u8], start: usize, end: usize, reason: &str)
     }
 }
 
+/// Codec-name-driven form of [`decode_err`] for engines without a
+/// `CodecTables` (utf-7 keeps its own canon `'utf7'`, the C-level name
+/// CPython reports). Same tuple shape: full input as `.object`.
+fn decode_err_raw(canon: &str, b: &[u8], start: usize, end: usize, reason: &str) -> crate::Flow {
+    let msg = decode_err_msg(canon, b, start, end, reason);
+    crate::exc_hier::unicode_error_flow(
+        "UnicodeDecodeError",
+        msg,
+        canon,
+        Value::Bytes(Gc::new(b.to_vec())),
+        start as i64,
+        end as i64,
+        reason,
+    )
+}
+
+
 /// gh #70: decode-error raise with the FULL input bytes as `.object` (what
 /// CPython reports) plus the (start, end) span and reason that CPython's
 /// five-field tuple carries.

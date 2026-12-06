@@ -172,6 +172,9 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
         // of range.
         Inst::IterNew(src, dst) => pick(&[*src, *dst]),
         Inst::IterNext(it, dst, st) => pick(&[*it, *dst, *st]),
+        // t1loop: the boxed IsNone reads its operand temp; no dst (bit is
+        // consumed by the block terminator / fused seam).
+        Inst::IsNone(a, _, _) => *a,
         // No temp operands or defs. Listed explicitly (no catch-all) so a
         // future Inst addition is a compile error here, never a silent
         // TempId(0) that under-counts the slot space.
