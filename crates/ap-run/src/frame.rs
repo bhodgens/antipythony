@@ -1104,6 +1104,7 @@ impl Interpreter {
     /// buffered append — no unchecked UTF-8 anywhere.
     pub fn write_out_bytes(&self, s: &[u8]) {
         const STDOUT_FLUSH_THRESHOLD: usize = 1 << 20; // 1MB (G6)
+
         // gh-t5-stdout-order: PYTHONUNBUFFERED write-through — CPython's
         // TextIOWrapper under -u pushes every write straight to fd 1, which
         // keeps the PY-level stream ordered against the extension's C-level

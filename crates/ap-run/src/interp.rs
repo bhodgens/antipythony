@@ -2708,9 +2708,9 @@ fn exec_try(
             // raising). Bytecode tier + the sibling handler arms already
             // listed Flow::Raise in their override sets.
             match exec_block(interp, frame, &t.finalbody, reg) {
-                Err(
-                    win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_)),
-                ) => Ok(StmtOut::Unwind(win)),
+                Err(win @ (Flow::Return(_) | Flow::Break | Flow::Continue | Flow::Raise(_))) => {
+                    Ok(StmtOut::Unwind(win))
+                }
                 _ => Ok(StmtOut::Unwind(other)),
             }
         }

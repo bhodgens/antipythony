@@ -60,11 +60,7 @@ fn check_both_tiers(name: &str, src: &str) {
     check_both_tiers_tail(name, src, last_line);
 }
 
-fn check_both_tiers_tail(
-    name: &str,
-    src: &str,
-    tail_fn: fn(&str) -> String,
-) {
+fn check_both_tiers_tail(name: &str, src: &str, tail_fn: fn(&str) -> String) {
     let py = match common::reference_or_skip() {
         Some(py) => py,
         None => return,
