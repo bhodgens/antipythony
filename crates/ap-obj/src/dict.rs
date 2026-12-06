@@ -613,6 +613,145 @@ impl PyDict {
         read(&snap, &probe)
     }
 
+    // -------------------------------------------------------------------
+    // D2/D3 (P09-DICT-CORE-PRICING): the smi-key specialized read/insert
+    // terminal. Both arms walk the CPython probe recurrence under ONE
+    // `lock_state_bounded` acquisition, comparing ONLY Value::Int(Smi)
+    // entries by inline payload equality; ANY other entry kind aborts
+    // the arm (returning the caller to the generic path, no mutation
+    // done) because True==1 / 1.0==1 / IntEnum payloads can legally
+    // equal an int query and only the generic `values_eq` machinery
+    // owns those verdicts. #172-safety is structural (no blocking eq
+    // pair is ever evaluated — see get_hashed's header comment).
+    // -------------------------------------------------------------------
+
+    /// The kill-switch: APX_DICT_SMI_TERMINAL=0 disables BOTH smi arms
+    /// (get + set) and the dict.build fast route, byte-identically
+    /// (the old bodies run verbatim). Default ON. Read once per process
+    /// (hash.rs:106 / jit_hook.rs:53 precedent — env reads are not
+    /// free on the hot path and the knob is an A/B gate, not a runtime
+    /// control).
+    fn smi_terminal_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("APX_DICT_SMI_TERMINAL")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Is `h` exactly `hash(smi v)`? All smis (|v| <= 2^59) sit inside
+    /// hash_i64's identity band (|x| < 2^61-1), so the canonical hash is
+    /// `v` with the -1 -> -2 remap (CPython probed live: hash(42)==42,
+    /// hash(-42)==-42, hash(-1)==-2). A caller passing anything else
+    /// falls back to the generic path — bit-identity for ANY (key, h)
+    /// pair is preserved by construction.
+    #[inline]
+    fn smi_hash_is(v: i64, h: u64) -> bool {
+        let canon = if v == -1 { -2i64 } else { v };
+        canon as u64 == h
+    }
+
+    /// D2 read arm. `Ok(Some(v))` = hit (exact), `Ok(None)` = definitive
+    /// miss, `Err(())` = ABORT — the chain met a non-Smi entry (or a
+    /// contended acquire was declined below); the caller replays the
+    /// generic locked path. Runs entirely under one state-guard hold.
+    fn smi_get_arm(&self, v: i64, h: u64) -> Result<Option<Value>, ()> {
+        // #175 posture: a contended acquire is not a miss — abort to the
+        // generic path (which runs lock_state_bounded). Poisoned unwraps
+        // via into_inner (house idiom).
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Ok(None),
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Smi-vs-Smi: pure i64 payload equality —
+                            // no lock possible, no abstain needed.
+                            Value::Int(Int::Smi(kv)) => {
+                                if *kv == v {
+                                    return Ok(Some(entry.value.clone()));
+                                }
+                            }
+                            // Bool == smi / float collapse / IntEnum
+                            // payload (int-payload Obj): NOT decidable
+                            // here — the generic probe owns the verdict.
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// D2/D3 insert arm. `true` = committed (insert or overwrite,
+    /// CPython-exact: overwrite keeps the FIRST key object + insertion
+    /// position); `false` = aborted BEFORE any mutation — the caller
+    /// re-runs the generic body from the top (its load-check sees the
+    /// arm's pre-growth as satisfied and skips, so no double resize).
+    fn smi_set_arm(&self, v: i64, value: &Value, h: u64) -> bool {
+        let mut state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false, // #175: contended -> generic body
+        };
+        // Same load check + growth policy as find_or_claim_safe — run
+        // FIRST so the claim never re-enters resize mid-arm.
+        if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
+            Self::resize(&mut state);
+        }
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => {
+                    // Definitive miss: claim exactly like find_or_claim.
+                    let slot = state.entries.len();
+                    state.entries.push(Some(Entry {
+                        key: Value::Int(Int::Smi(v)),
+                        value: value.clone(),
+                        hash: h as i64,
+                    }));
+                    state.indices[i] = slot as isize;
+                    state.used += 1;
+                    self.bump_epoch();
+                    return true;
+                }
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get_mut(slot) {
+                        match &entry.key {
+                            Value::Int(Int::Smi(kv)) => {
+                                if *kv == v {
+                                    // Overwrite: keep the FIRST key
+                                    // object + its position (S-01-23).
+                                    entry.value = value.clone();
+                                    self.bump_epoch();
+                                    return true;
+                                }
+                            }
+                            _ => return false, // undecidable -> generic body
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
     /// Issue #172: the Obj-kind/name gate — which
     /// `values_eq` / `py_hash` Obj arms lock anything:
     /// - `UserInstance`: `int_payload`/`str_payload`/`str_payload_of_obj`
@@ -860,6 +999,28 @@ impl PyDict {
     /// Same #172/#175 discipline as `set`: find_or_claim_safe under the
     /// guard, abstain → snapshot replay with the structural re-checks.
     pub fn set_hashed(&self, key: Value, value: Value, h: u64) {
+        // D2/D3 (P09-DICT-CORE-PRICING): the smi-key insert terminal.
+        // Kill-switch contract (probe-cache precedent, APX_DICT_PROBE_
+        // CACHE): APX_DICT_SMI_TERMINAL=0 routes EVERY key to the generic
+        // body below VERBATIM — the smi arm is dead code, byte-identical
+        // A/B. Default ON. The smi arm only COMMITS when the whole probe
+        // chain resolved under pure i64/payload compares; the moment it
+        // meets an entry it cannot statically conclude, it returns false
+        // having mutated NOTHING, and the generic body re-runs from the
+        // top (its resize re-check sees the arm's pre-growth as a no-op).
+        if Self::smi_terminal_enabled() {
+            if let Value::Int(Int::Smi(v)) = &key {
+                if Self::smi_hash_is(*v, h) && self.smi_set_arm(*v, &value, h) {
+                    return;
+                }
+            }
+        }
+        self.set_hashed_generic(key, value, h);
+    }
+
+    /// The pre-D2 `set_hashed` body, verbatim (the kill-switch-OFF and
+    /// smi-arm-fallthrough path — the #172 abstain/replay insert loop).
+    fn set_hashed_generic(&self, key: Value, value: Value, h: u64) {
         let h = h as i64;
         // Issue #172: the find_or_claim probe terminal (values_eq) CAN
         // lock a KEY's payload dict — the under-guard probe ABSTAINS on
@@ -1018,6 +1179,31 @@ impl PyDict {
     /// shape hashed twice — hash_int's 2^61-1 modulo was a visible leaf).
     /// Bit-identical to `get` for the same (key, h) pair.
     pub fn get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
+        // D2 (P09-DICT-CORE-PRICING): the smi-key read terminal. Same
+        // kill-switch contract as `set_hashed` (APX_DICT_SMI_TERMINAL=0
+        // == the generic body verbatim). The smi arm runs the probe
+        // chain under ONE bounded state-lock acquisition with NO
+        // per-entry eq_pair_can_block pre-check and NO abstain/replay:
+        // a probe key of Value::Int(Smi) can only compare equal to a
+        // stored Smi (pure i64 ==), and Smi-vs-Smi equality takes no
+        // lock — `values_eq`'s (Int, Int) arm is payload arithmetic and
+        // a Smi carries no attrs/payload dict. The arm therefore cannot
+        // re-enter the #172 lock-order hazard BY CONSTRUCTION (both the
+        // query and every entry it compares against are inline i64
+        // payloads; there is no UserInstance/attrs on either side).
+        // Any non-Smi entry (Bool/Float/Obj: True==1, IntEnum payloads,
+        // 1.0 collapse — all CPython-legal equal-shapes for an int
+        // query) or a caller-supplied non-canonical hash routes to the
+        // generic locked path, which owns the full exactness machinery.
+        if Self::smi_terminal_enabled() {
+            if let Value::Int(Int::Smi(v)) = key {
+                if Self::smi_hash_is(*v, h) {
+                    if let Ok(answer) = self.smi_get_arm(*v, h) {
+                        return answer;
+                    }
+                }
+            }
+        }
         // Issue #172: guard-safe probe + guard-released snapshot replay.
         self.read_with_replay(key, h, value_at)
     }
