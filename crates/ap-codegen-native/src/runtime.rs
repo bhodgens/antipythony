@@ -1843,13 +1843,11 @@ pub enum RawSmiStep {
 /// HostIterNext — `&Value` iterator handle, no clone).
 type HostIterNextSmi = fn(&ap_obj::value::Value) -> RawSmiStep;
 
-static ITER_NEXT_SMI_FN: std::sync::RwLock<Option<HostIterNextSmi>> =
-    std::sync::RwLock::new(None);
+static ITER_NEXT_SMI_FN: std::sync::RwLock<Option<HostIterNextSmi>> = std::sync::RwLock::new(None);
 
 /// D7: atomic CACHE of the installed raw-seam pointer (same discipline
 /// as ITER_NEXT_FAST — one relaxed load per element, no RwLock guard).
-static ITER_NEXT_SMI_FAST: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ITER_NEXT_SMI_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Install the raw iterator stepper (ap-run calls once at JIT init).
 pub fn set_iter_next_smi_fn(f: Option<HostIterNextSmi>) {
@@ -2022,9 +2020,22 @@ pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// served them). Read by the [TIER1-RAW-STEPS] stats line.
 pub static TIER1_RAW_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// gh #196: the RAW VALUES-path selection counter — advances once per
+/// element the raw seam claimed on the DictValuesCursor shape
+/// (`for v in d.values()`). The A/B proof pin pairs with
+/// TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS does for keys
+/// ([TIER1-RAWVAL-STEPS] stats line; APX_NO_RAW_ITER=1 keeps it flat
+/// while ELEM-STEPS advances — pure path-selection delta).
+pub static TIER1_RAW_VAL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// D7: `(raw_steps,)` — read by the stats line + the bench pins.
 pub fn tier1_raw_steps() -> u64 {
     TIER1_RAW_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
+pub fn tier1_raw_val_steps() -> u64 {
+    TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[export_name = "apjit_h_iter_next_t"]

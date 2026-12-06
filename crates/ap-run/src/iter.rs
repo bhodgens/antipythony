@@ -81,6 +81,17 @@ pub enum IterState {
     /// cursor (done flag inside DictCursor) and re-pulls answer None
     /// — no error, mutation-after-exhaustion included.
     DictCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
+    /// gh #196 (raw-pull extension): dict VALUES iteration — the
+    /// `for v in d.values()` shape. The old route (builtins_modules
+    /// native_iter's dict-view arm) snapshotted the full values Vec at
+    /// iter() time (one lock + N Value clones BEFORE pull 0 — the
+    /// exact pre-D1 cost dict.iter paid). This arm keeps the LIVE
+    /// epoch-validated cursor over the entry VALUE column instead:
+    /// same D1 protocol (sticky RuntimeError boundary, disarm at
+    /// exhaustion), one lock + one Value clone PER PULL. The cursor
+    /// is column-agnostic (CPython shares di_used across the three
+    /// view types), so the SAME dict_cursor() stamp serves.
+    DictValuesCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
     /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
     /// eagerly minted one PyString per code point at iter() time (a 10MB
     /// string cost 10M GC allocations before the for-loop's first step).
@@ -410,6 +421,19 @@ impl PyIterator {
                 // silence; the pull sites (pull_iter_inner / ForNext /
                 // next_registered) consult take_dict_error() and raise.
                 match d.next_key(cur) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
+            IterState::DictValuesCursor(d, cur) => {
+                // gh #196: same protocol as the DictCursor arm, over the
+                // entry VALUE column (next_value — the byte-identical
+                // validation block twin). Sticky rejection parks through
+                // the same dict_error Cell; exhaustion disarms.
+                match d.next_value(cur) {
                     Ok(v) => v,
                     Err(_) => {
                         self.dict_error.set(true);

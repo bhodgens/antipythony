@@ -174,6 +174,20 @@ pub enum RawKeyPull {
     NonSmiKey,
 }
 
+/// gh #196: the raw-pull (`next_value_raw`) classification for VALUES
+/// iteration — identical state machine to [`RawKeyPull`], over the
+/// entry VALUE column. `NonSmiValue` parks the cursor on the entry so
+/// the boxed values pull takes exactly that element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawValuePull {
+    /// Size changed mid-iteration (sticky-poisoned, same as boxed).
+    Mutated,
+    /// The next live entry's value is not a smi — the cursor is parked
+    /// on the entry (no slot advance, no state change), so the boxed
+    /// values pull answers this exact element.
+    NonSmiValue,
+}
+
 /// D1: live dict-iteration cursor. Carries NO heap Values — only
 /// integers + flags — so an armed iterator pins nothing beyond the
 /// dict handle it already shares with the program (the old full-Vec
@@ -2083,6 +2097,105 @@ impl PyDict {
         for e in state.entries.iter().flatten() {
             f(&e.key, &e.value);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // gh #196: VALUES-iteration live pull API (the D1 protocol applied
+    // to the entry VALUE column).
+    //
+    // CPython 3.14.7 probed live (2026-12-06, d196_cp_truth.py): the
+    // values()/items() views iterate the SAME dictobject entries with
+    // the SAME dictiter_iternext boundary semantics as the keys view —
+    //   * insert/del/popitem/clear mid-iteration => RuntimeError at the
+    //     NEXT pull, sticky (values insert-mutate raised with ['a']
+    //     yielded; del+reinsert same-size resumed with the re-appended
+    //     entry at the END: ['a', 'c', 'B']).
+    //   * set-existing mid-iteration continues (overwrite: ['a', 'b']).
+    //   * clean exhaustion disarms (a view re-iter() re-snapshots —
+    //     list(v) twice sees the later insertion).
+    // So the boxed twin of next_key is next_value (a COPY of the
+    // entry's value handle per pull) with a BYTE-IDENTICAL validation
+    // block, and the raw twin is next_value_raw. The SAME DictCursor
+    // stamps/disarms/poisons for all three views — a cursor from
+    // dict_cursor() is column-agnostic (CPython shares di_used).
+    // ------------------------------------------------------------------
+
+    /// gh #196: pull the next VALUE (a copy of the entry's value
+    /// handle). The validation block is byte-identical to
+    /// [`Self::next_key`] — keep the three pull APIs in lockstep.
+    pub fn next_value(&self, c: &mut DictCursor) -> Result<Option<Value>, IterMutated> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let v = e.value.clone();
+                    c.slot += 1;
+                    return Ok(Some(v));
+                }
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
+    }
+
+    /// gh #196: RAW pull the next VALUE — the boxed-free twin of
+    /// [`Self::next_value`], identical protocol to [`Self::next_key_raw`]:
+    ///
+    ///   Ok(Some(v))   the value was a smi (raw i64 handed out — zero
+    ///                 allocation)
+    ///   Ok(None)      exhausted (cursor disarmed)
+    ///   Err(RawValuePull::Mutated)   sticky-poisoned
+    ///   Err(RawValuePull::NonSmiValue)  cursor parked ON the entry
+    ///                 (slot NOT advanced); the boxed pull takes it.
+    ///
+    /// The validation block is byte-identical to next_key_raw /
+    /// next_value — keep the three in lockstep.
+    pub fn next_value_raw(&self, c: &mut DictCursor) -> Result<Option<i64>, RawValuePull> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(RawValuePull::Mutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(RawValuePull::Mutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => match &e.value {
+                    Value::Int(Int::Smi(v)) => {
+                        let v = *v;
+                        c.slot += 1;
+                        return Ok(Some(v));
+                    }
+                    _ => return Err(RawValuePull::NonSmiValue),
+                },
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
     }
 
     /// Order-independent equality (S-01-22).

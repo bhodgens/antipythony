@@ -25228,6 +25228,17 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&s("<dict>"));
+            // gh #196: a LIVE dict_values view iterates as the epoch-
+            // validated cursor over the entry VALUE column (the D1
+            // protocol; replaces the old full-Vec snapshot — one lock +
+            // N clones at iter() time). CPython's values view is dynamic
+            // and shares the keys view's boundary semantics; the cursor
+            // is column-agnostic, so dict_cursor() stamps it.
+            if let (Some(Value::Dict(d)), "dict_values") = (&live, o.name.as_str()) {
+                return Some(crate::iter::PyIterator::new(
+                    crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
+                ));
+            }
             let payload = match live {
                 Some(Value::Dict(d)) => {
                     let items: Vec<(Value, Value)> = d.items();
