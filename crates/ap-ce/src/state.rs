@@ -481,6 +481,70 @@ pub fn block_class_values(
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// t5-scalar (the identity-packing leaf): numpy DTypeMeta class name ->
+/// the block address. The to_value foreign-classify face records every
+/// DType-class block it synthesizes a UserClass for; ap-run's runtime_pycall
+/// class-token call arm reads the block back and answers its singleton
+/// descr (the wired CPython tp_new answer) instead of an opaque instance.
+pub fn note_dtypemeta_class(name: &str, block: usize) {
+    dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(name.to_string(), block);
+}
+
+pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
+    let m = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // Exact key, then last-segment match: the dtypemeta block's tp_name is
+    // the SCALAR type's name ("numpy.int64") while the round-tripped Type
+    // token carries the CLASS name ("numpy.dtypes.Int64DType") — numpy's
+    // wrap names the metaclass after its scalar type, so the final segment
+    // ("Int64DType" vs "int64") differs too. Match on the shared suffix of
+    // the last segment ("64DType"): the DType family's class names are
+    // <Base>DType, so a suffix match on "DType"-terminated segments is
+    // unique per family on this image.
+    if let Some(b) = m.get(name) {
+        return Some(*b);
+    }
+    let last_seg = name.rsplit('.').next().unwrap_or(name);
+    m.iter()
+        .find(|(k, _)| {
+            let kseg = k.rsplit('.').next().unwrap_or(k);
+            kseg.ends_with(last_seg) || last_seg.ends_with(kseg)
+        })
+        .map(|(_, b)| *b)
+}
+
+/// t5-scalar: the most recently classified numpy DTypeMeta block (the
+/// metaclass-route alloc face has no name to resolve — the descr instance
+/// it mints belongs to whichever DType class the runtime touched last).
+pub fn set_last_dtypemeta_block(block: usize) {
+    let mut cell = last_dtypemeta_block_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *cell = Some(block);
+}
+
+pub fn last_dtypemeta_block() -> Option<usize> {
+    *last_dtypemeta_block_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn last_dtypemeta_block_cell() -> &'static std::sync::Mutex<Option<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Option<usize>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn dtypemeta_class_blocks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// T5-PYIDENT: the REVERSE bridge — the block whose cached class Value is
 /// exactly this object (Arc identity, not a clone). from_value answers the
 /// SAME PyObject* pybind recorded on every Value->handle crossing.
@@ -794,13 +858,24 @@ pub fn from_value(v: &Value) -> CeHandle {
                     // T5-RELSGV: register so the to_value foreign-type sniff
                     // does not borrow a CeObject as a C type block.
                     note_type_token(h as usize);
+                    // t5-scalar: the class-token call arm keys on is_minted;
+                    // register the token so numpy's default_descr class call
+                    // resolves to the singleton descr face.
+                    note_minted_tag(h as usize, "type_token");
                     h
                 }
                 // gh #100 round 3: a NO-SPEC class (e.g. a metaclass object
                 // pybind receives via py::metaclass(handle)) round-trips as a
                 // FULL PyTypeObject-shaped block — the Opaque token (168
                 // bytes) used as a metaclass walks OOB at +0x130 (pc=0).
-                _ => crate::exports_pyfunc::mint_type_token_block_no_spec(&name, o),
+                _ => {
+                    let h = crate::exports_pyfunc::mint_type_token_block_no_spec(&name, o);
+                    // t5-scalar: register no-spec Type tokens minted too (the
+                    // Int64DType class round-trips through this arm).
+                    note_type_token(h as usize);
+                    note_minted_tag(h as usize, "type_token");
+                    h
+                }
             }
         }
         other => {

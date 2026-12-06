@@ -27,6 +27,19 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if !is_plausible_handle(h) {
         return None;
     }
+    // t5-scalar: the CPython-layout PyLong BLOCK (the identity-packing
+    // scalar-construction mint — ob_refcnt/ob_type/lv_tag/digit at the
+    // CPython offsets; the Int payload CeObject co-allocated at +0x20).
+    // MUST run before the unminted-synthesis arms below: the block start
+    // is deliberately NOT minted (its +0x10 is the lv_tag word, never a
+    // PayloadSlot — borrowing it as a RefCell produces garbage Values).
+    // Restore the Int from the mapped payload CeObject instead.
+    if crate::exports_pyfunc::is_pylong_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pylong_block_payload(h) {
+            return to_value(ce);
+        }
+        return Some(Value::Int(ap_obj::int::Int::from_i64(0)));
+    }
     // T5 reprdef leaf: the membership gate. Foreign PyObject pointers (real
     // libtorch objects arriving through pybind's repr/str walk) are NOT
     // CeObjects; borrowing their words produced the garbage-payload SIGBUS
@@ -52,6 +65,45 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         }
         let name =
             crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        // t5-scalar round 2 (live-lldb grounded 2026-12-06): the numpy
+        // DType CLASSES (numpy.dtypes.Int64DType etc.) reach this face as
+        // UNMINTED foreign blocks directly — their tp_name IS the class
+        // name. Register (class name -> block) HERE (not only on the
+        // scalar-named wrap posture below): numpy's default_descr path
+        // later CALLS the round-tripped Type token by this name, and the
+        // answering face needs the (name -> singleton descr) map.
+        if name.ends_with("DType") || name.ends_with("DTypeMeta") {
+            crate::state::note_dtypemeta_class(&name, h as usize);
+            crate::state::set_last_dtypemeta_block(h as usize);
+        }
+        // t5-scalar: a numpy DTypeMeta block round-trips to a UserClass
+        // Value whose from_value mints a Type TOKEN (block identity does
+        // not survive). numpy's default_descr path CALLS that token — the
+        // answer must be the block's singleton descr (the real, wired
+        // descr CPython's tp_new returns). Record (class name -> block)
+        // here; ap-run's runtime_pycall reads the block's singleton.
+        // The dtypemeta's tp_name is the SCALAR type's name (numpy.wrap
+        // posture: "numpy.int64"); the round-tripped token carries the
+        // class name ("numpy.dtypes.Int64DType"). Register the DType-
+        // suffixed variant of the scalar name so the token lookup matches.
+        crate::state::set_last_dtypemeta_block(h as usize);
+        if name.ends_with("DType") || name.ends_with("DTypeMeta") {
+            crate::state::note_dtypemeta_class(&name, h as usize);
+        } else if name.starts_with("numpy.") && !name.ends_with("type") {
+            let scalar = name.rsplit('.').next().unwrap_or(&name);
+            // The wrap's class names are CamelCase: int64 -> Int64DType.
+            let mut cc = scalar.to_string();
+            if let Some(first) = cc.chars().next() {
+                let up = first.to_uppercase().to_string();
+                cc = format!("{}{}", up, cc[1..].to_string());
+            }
+            crate::state::note_dtypemeta_class(
+                &format!("numpy.dtypes.{}DType", cc),
+                h as usize,
+            );
+            crate::state::note_dtypemeta_class(&format!("numpy.{}DType", cc), h as usize);
+            crate::state::note_dtypemeta_class(&format!("numpy.{}", cc), h as usize);
+        }
         let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
         crate::state::block_class_values()
             .lock()
@@ -366,6 +418,8 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if crate::exports_pyfunc::is_pystr_block(h) {
         return crate::exports_pyfunc::str_block_value(h).map(|s| Value::Str(PyString::new(s)));
     }
+    // (t5-scalar pylong blocks answered at the top of this fn — before the
+    // unminted-synthesis arms; the block start is deliberately not minted.)
     // T5 pyfunc round-2b: layout-backed module blocks restore the Module.
     if crate::exports_pyfunc::is_pymodule_block(h) {
         return crate::exports_pyfunc::module_block_ns(h).map(|(name, ns)| {

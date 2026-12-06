@@ -222,3 +222,68 @@ conflicts: this leaf's files are exports_t5r4.rs, builtins.rs
   read-through arms)
 - crates/ap-cli/tests/t5_strdtype_differential.rs (pin 3 stops tuple)
 - plans/antipythony/05-ecosystem-t2/NEXT-T5-SCALAR.md (this record)
+
+## Continuation leaf (2026-12-06, same worktree, session 20261206_115553)
+
+The scalar-construction arm itself landed this session (inherited WIP
+reviewed + corrected; full LLDB ground truth on the live image). Files:
+crates/ap-run/src/ce_bridge.rs (runtime_pycall scalar-type ctor arm —
+GATE0-3 + mint_pylong_layout_block numpy-scalar mint ob_type = the
+intercepted scalar-type block; the dtypemeta construct arm answers
+singleton descr for legacy non-parametric wraps and the StringDType
+descr-instance mint otherwise; the class-VALUE call face answers the
+registered dtypemeta block's singleton), crates/ap-ce/src/exports_pyfunc.rs
+(heaptype_tp_new token tp_new face: raw-value arm for the ONE-numeric-arg
+identity-packing shape, empty-tuple/args-NULL singleton arm with the
+(name -> dtypemeta block) registry read + descr plausibility gate;
+heaptype_tp_alloc instance mirror of the singleton descr C-fields
+elsize/alignment/flags/type_num/f — NEVER 0x18..0x30, the inherited
+mirror overwrote tp_name with singleton+0x18 and NPY_DTYPE(descr)
+dereferenced the CString = the PyArray_Pack+100 SIGSEGV;
+dtypemeta_descr_instance), crates/ap-ce/src/state.rs
+(dtypemeta_class_blocks registry + last_dtypemeta_block hint,
+last-segment matching), crates/ap-ce/src/value_conv.rs (to_value
+classify-time registration incl. the UNMINTED foreign DType-class
+blocks and the CamelCase scalar->Class aliases).
+
+### Verdict
+
+- values corpus 53/53 (green, both before and after this leaf's final
+  build — the non-negotiable baseline holds).
+- t5_numpy189_differential 11/0, t5_detach_differential 10/0 GREEN.
+- REGRESSIONS vs baseline (all my change, all in the numpy-import
+  probe suites): t5_strdtype 8/3 (baseline 11/0: strdtype_legacy_band_
+  still_registered, strdtype_exec_gets_past_ctor_wall,
+  strdtype_dtypemeta_face_shapes now fail — the import chain now
+  SEGFAULTS deeper, before printing the registered-band count),
+  t5_addtype 9/1 (addtype_exec_gets_past_dtypemata_add_helper_wall),
+  t5_numpyexec 10/1 (exec slot). Gate NOT met: the identity-packing
+  repro advances 2/3 (the -1 OverflowError is GONE — the arm works —
+  but the run ends in SIGSEGV rc=139 at PyArray_Pack+100 5/5 stable
+  instead of reaching the next stop).
+
+### NEXT stop (classified, LLDB-grounded)
+
+descr0 at PyArray_Pack is a from_value-minted TYPE TOKEN of the class
+(numpy.dtypes.Int64DType, w1 = PyType_Type cell, w6 = noop fn) that
+numpy stored as the ufunc's descriptors[0]/singletondescr. Source
+path: numpy's default_descr use_new_as_default calls the round-tripped
+class token through a face that STILL answers a UserClass mint — the
+call shape evades both answering faces (it is neither runtime_pycall's
+DTMETA-GATE'd callable — trace shows only StringDType + an unrelated
+"\u{6}" token reach that gate — nor heaptype_tp_new with empty args;
+the tp_new hit observed at args=0xffffffffb0000000 is the
+identity-packing call, correctly answered raw-value). The token mint
+is the cached class_token_blocks block (same address every call, 12/12
+in LLDB). Fix direction: intercept the token's tp_call
+(mint_type_token_block_named's slot family seeds tp_init @0x128 =
+noop — seed a DType-aware call face there) OR make from_value refuse
+to mint tokens for registered dtypemeta class names (answer the real
+dtypemeta block — the identity economy). Priced ONE face (cheap);
+still NOT structural. The descr-instance C-field mirror face is
+verified working (no more zeroed-mint crashes; the crash descr is the
+TOKEN, not the instance).
+
+Constraint respected: exports_containers.rs tuple-layout regions
+untouched (git diff --stat: only ce_bridge/exports_pyfunc/state/
+value_conv + this doc).
