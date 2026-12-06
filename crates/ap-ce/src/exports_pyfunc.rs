@@ -1101,7 +1101,27 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
         let alloc_fn = heaptype_tp_alloc as *const () as u64;
         let new_fn = heaptype_tp_new as *const () as u64;
         let noop_fn = heaptype_tp_noop as *const () as u64;
+        // t5-scalar round 4 (live-lldb grounded 2026-12-06): a DType-class
+        // token is CALLED by numpy's default_descr path
+        // (use_new_as_default -> PyArray_Pack's discover walk reaches the
+        // token through PyObject_Vectorcall on its tp_call slot @0x30).
+        // The generic noop call face made numpy read the token AS descr0
+        // (ob_type=PyType_Type cell, @0x3C8=0) and PyArray_Pack+100 blr'd
+        // NULL — the rc=139 5/5-stable SIGSEGV. When this token's name is a
+        // REGISTERED numpy DType class, seed tp_call with the DType-aware
+        // call face: a 1-numeric-arg call answers the raw numeric value
+        // (the identity-packing shape, CPython np.int64(-1) posture), a
+        // 0-arg call answers the registered dtypemeta block's SINGLETON
+        // descr (the use_new_as_default shape — a real, fully-wired numpy
+        // descr). Non-DType tokens keep the noop (every other chain is
+        // byte-exact-verified on this face).
+        let call_fn: u64 = if crate::state::dtypemeta_class_block(&name).is_some() {
+            dtype_class_tp_call as *const () as u64
+        } else {
+            noop_fn
+        };
         for (off, v) in [
+            (0x30usize, call_fn),
             (0x128usize, noop_fn),
             (0x130, alloc_fn),
             (0x138, new_fn),
@@ -1156,6 +1176,111 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
         }
     }
     raw as CeHandle
+}
+
+/// The DType-aware tp_call face for DType-class Type tokens (t5-scalar
+/// round 4, live-lldb grounded 2026-12-06). numpy's default_descr path
+/// CALLS the round-tripped Int64DType class token through its tp_call
+/// slot (@0x30) — a shape that reaches neither runtime_pycall (the token
+/// is unminted) nor heaptype_tp_new (the vectorcall path never enters
+/// type_call). CPython answers the call through the DTypeMeta's tp_new:
+///   - 1 numeric arg (get_initial_from_ufunc's identity conversion,
+///     CallFunctionObjArgs(&PyLongArrType_Type, -1)): a REAL np.int64
+///     scalar — answer the raw numeric handle; numpy's own
+///     safe_pyint_setitem stays the authority for genuinely out-of-bounds
+///     args (CPython-exact OverflowError preserved — no added range check;
+///     the identity set only ever feeds -1/0/1).
+///   - 0 args / NULL (use_new_as_default): the registered dtypemeta
+///     block's SINGLETON descr (legacy_dtype_default_new's non-parametric
+///     arm) — a real, fully-wired numpy descr. Never a runtime mint.
+/// Anything else: NULL + a CPython-plausible TypeError (the token is not
+/// constructible from that shape on this image).
+///
+/// # Safety
+/// FFI slot: callable is the token block (a live mint; the seeder only
+/// binds this face on registered DType-class tokens), args is a live
+/// tuple block or NULL. All derefs are read_unaligned through the
+/// standard plausibility-gated posture.
+unsafe extern "C" fn dtype_class_tp_call(
+    callable: crate::ffi_types::PyObjPtr,
+    args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    // Arg extraction: a minted tuple block carries the handles in its
+    // payload; anything else (NULL/unminted/non-tuple) degrades to no args
+    // (the sibling runtime_pycall posture — never deref an unvalidated C
+    // pointer).
+    let arg_handles: Vec<crate::state::CeHandle> = if !args.is_null()
+        && crate::state::is_minted(args as crate::state::CeHandle)
+    {
+        tuple_payload_handles(args as crate::state::CeHandle).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if trace {
+        eprintln!(
+            "[t5scalar] DTYPE-TOKEN-CALL callable={:#x} n_args={}",
+            callable as usize,
+            arg_handles.len()
+        );
+    }
+    // Arm 1: the ONE-numeric-arg identity-packing shape -> the raw value.
+    if arg_handles.len() == 1 {
+        if let Some(v) = crate::value_conv::to_value(arg_handles[0]) {
+            match v {
+                ap_obj::value::Value::Int(i) => {
+                    if trace {
+                        eprintln!("[t5scalar] DTYPE-TOKEN-CALL -> int");
+                    }
+                    return crate::state::from_value(&ap_obj::value::Value::Int(i))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Float(f) => {
+                    return crate::state::from_value(&ap_obj::value::Value::Float(f))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Bool(b) => {
+                    let n = ap_obj::int::Int::from_i64(if b { 1 } else { 0 });
+                    return crate::state::from_value(&ap_obj::value::Value::Int(n))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Arm 2: the 0-arg use_new_as_default shape -> the registered
+    // dtypemeta block's singleton descr (a REAL numpy descr — the exact
+    // object CPython's legacy_dtype_default_new returns; never a runtime
+    // mint, so PyArray_Pack's descr walk reads wired C-fields).
+    if arg_handles.is_empty() {
+        if let Some(name) = foreign_type_name(callable as crate::state::CeHandle) {
+            if let Some(block) = crate::state::dtypemeta_class_block(&name) {
+                // SAFETY: block is a live dtypemeta static (the registry
+                // records classified blocks only); the singleton offset is
+                // the probed PyArray_DTypeMeta tail (0x3A8).
+                let singleton =
+                    unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
+                if singleton > 0x1000 {
+                    if trace {
+                        eprintln!(
+                            "[t5scalar] DTYPE-TOKEN-CALL -> singleton {singleton:#x}"
+                        );
+                    }
+                    return singleton as crate::ffi_types::PyObjPtr;
+                }
+            }
+        }
+    }
+    // Unanswered shape: CPython-plausible TypeError (err face), NULL
+    // return (the C error convention).
+    let name = foreign_type_name(callable as crate::state::CeHandle)
+        .unwrap_or_else(|| "DType".to_string());
+    crate::state::err_set(
+        "TypeError",
+        format!("cannot convert '{name}' to the requested dtype from this shape"),
+    );
+    std::ptr::null_mut()
 }
 
 /// Mint a CPython-layout tuple BLOCK holding `items` (ob_size + inline
