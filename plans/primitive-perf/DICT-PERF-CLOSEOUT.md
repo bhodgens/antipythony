@@ -74,3 +74,20 @@ Every leaf: pins + differential battery byte-exact vs live CPython 3.14.7
 leaf tree, orchestrator re-ran the decisive suites first-hand before push.
 Counter-proven path attribution on every claimed gain (TIER1_ELEM_STEPS,
 TIER1_RAW_STEPS, TIER1_FAST_EXECS, boxed-alloc-at-zero pin).
+
+
+## Build-data convention (added at close, 2026-12-06)
+
+Measured: per-worktree target dirs had grown to ~123G (85G debug + 38G release),
+of which 67G was duplicated dependency artifacts and 20G incremental caches.
+Reclaimed 60G+ at close. Standing rules:
+1. The repo default target dir is the SHARED cache
+   (.cargo/config.toml -> /Volumes/tmp/target-0304c). Use it (no
+   CARGO_TARGET_DIR override) for any leaf whose risk profile allows shared
+   state; per-leaf overrides are the EXCEPTION (fence/wasm/bench-capture
+   probes needing isolation).
+2. Prune debug/incremental + debug/build of stale worktrees before starting
+   new waves; keep the thin profile binaries. `cargo clean --target-dir
+   <dir>` or rm -rf of just those two subdirs.
+3. Never delete a sibling session's target dir while its lane is live
+   (check `ps` for cargo + target-dir mtime first).
