@@ -439,6 +439,92 @@ pub fn exc_class_value(interp: &Interpreter, name: &str) -> Option<Value> {
         .cloned()
 }
 
+/// gh #204: the module-qualified display name of an exception class for
+/// repr/traceback faces. CPython renders module exceptions qualified
+/// (`binascii.Incomplete: msg` in a traceback, `<class 'binascii.Error'>`)
+/// while builtins stay bare (`ValueError: msg`) — qualification comes from
+/// the class payload's __module__ ("builtins" suppresses, anything else
+/// prefixes `module.`). Resolving through the SAME exc_classes table the
+/// raise path uses (bare + dotted keys) keeps this generic — no per-module
+/// name list. Bare legacy raises ("Incomplete", "Error") hit their dotted
+/// sibling payloads via the __module__ dict, so both spellings qualify.
+pub fn exc_qualified_name(interp: &Interpreter, class_name: &str) -> String {
+    // "mod.Name" raised names already carry the qualifier — trust them only
+    // when the module part isn't "builtins".
+    if let Some((module, bare)) = class_name.rsplit_once('.') {
+        if module != "builtins" {
+            let _ = bare;
+            return class_name.to_string();
+        }
+    }
+    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+    // Direct hit (bare or dotted key), then the dotted sibling of a bare
+    // raise name (any "X.<name>" entry in the table).
+    let class_v = table.get(class_name).cloned().or_else(|| {
+        table
+            .keys()
+            .find(|k| k.rsplit('.').next() == Some(class_name))
+            .and_then(|k| table.get(k).cloned())
+    });
+    drop(table);
+    if let Some(cv) = class_v {
+        // make_class_value stores the payload under class_ref (not
+        // type_ref — that field is the Type-kind intern backing).
+        let t = match &cv {
+            Value::Obj(cvo) => cvo
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        };
+        if let Some(t) = t {
+            if let Some(Value::Str(m)) = t.dict.get_str("__module__") {
+                let m = m.as_str().to_string();
+                if m != "builtins" {
+                    return format!("{}.{}", m, class_name);
+                }
+            }
+        }
+    }
+    class_name.to_string()
+}
+
+/// gh #204: qualifier for a CLASS OBJECT (not a raised name) already known
+/// to be an exc_classes payload — the bare/dotted keys may not equal the
+/// class's own bare name (e.g. binascii.Error registers under "Error" +
+/// "binascii.Error", both map to the same payload whose bare name is
+/// "Error"). Resolves __module__ off the payload directly.
+pub fn exc_qualified_name_for_class(interp: &Interpreter, class_name: &str) -> String {
+    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+    let class_v = table.get(class_name).cloned().or_else(|| {
+        table
+            .values()
+            .find(|cv| matches!(cv, Value::Obj(cvo) if cvo.name == class_name))
+            .cloned()
+    });
+    drop(table);
+    if let Some(cv) = class_v {
+        let t = match &cv {
+            Value::Obj(cvo) => cvo
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        };
+        if let Some(t) = t {
+            if let Some(Value::Str(m)) = t.dict.get_str("__module__") {
+                let m = m.as_str().to_string();
+                if m != "builtins" {
+                    return format!("{}.{}", m, class_name);
+                }
+            }
+        }
+    }
+    class_name.to_string()
+}
+
 /// Class Value for an exception INSTANCE's class (for type(e) etc.).
 pub fn class_value_of_exc(interp: &Interpreter, name: &str) -> Option<Value> {
     exc_class_value(interp, name)

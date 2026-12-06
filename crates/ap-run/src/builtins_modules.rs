@@ -16428,18 +16428,19 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         // change the identity of a previously-raised class). Incomplete has
         // no raise site that registers it — mint it now as before.
         let err_reused = crate::classes::exc_class_value(&interp, "binascii.Error");
-        let base_for_incomplete = err_reused
-            .as_ref()
-            .and_then(|v| crate::classes::type_of(&interp, v))
-            .or_else(|| {
-                crate::classes::exc_class_value(&interp, "ValueError")
-                    .and_then(|v| crate::classes::type_of(&interp, &v))
-            })
+        // gh #204: CPython 3.14 — binascii.Incomplete is a DIRECT Exception
+        // subclass, NOT a binascii.Error subclass (live-verified
+        // 3.14.7: Incomplete.__bases__ == (Exception,), Error.__bases__ ==
+        // (ValueError,); issubclass(Incomplete, Error) is False). The old
+        // base_for_incomplete = Error posture inverted the hierarchy and
+        // made `except binascii.Error` catch Incomplete.
+        let exc_base = crate::classes::exc_class_value(&interp, "Exception")
+            .and_then(|v| crate::classes::type_of(&interp, &v))
             .unwrap_or_else(|| crate::classes::object_class(&interp));
         let t = ap_obj::classes::TypeObject::create(
             "Incomplete".to_string(),
             "Incomplete".to_string(),
-            vec![base_for_incomplete],
+            vec![exc_base],
             PyDict::new(),
             ap_obj::classes::TypeFlags {
                 slots: None,
@@ -16449,17 +16450,27 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             None,
         )
         .expect("binascii.Incomplete MRO");
-        // CPython: Incomplete ⊂ Error, NOT ⊂ Exception's ValueError chain
-        // beyond that (binascii.Incomplete is a binascii.Error subclass).
-        // The bare raised-name registration keeps the catch path working.
-        interp
-            .exc_classes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
+        let table_key = "binascii.Incomplete".to_string();
+        {
+            let mut table = interp
+                .exc_classes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Bare-name key: pre-existing legacy contract — the qp/uu faces
+            // raise class "Incomplete" (RustPython donor posture) and the
+            // catch path resolves raised names directly through this table.
+            table.insert(
                 "Incomplete".to_string(),
                 ap_obj::classes::make_class_value(t.clone()),
             );
+            // Dotted key: the module-qualified raised/caught spelling, so
+            // eager catch-before-import and repr qualification see the SAME
+            // class payload (gh #203 posture for the Error face).
+            table.insert(
+                table_key,
+                ap_obj::classes::make_class_value(t.clone()),
+            );
+        }
         let _ = t
             .dict
             .set(Value::Str(PyString::new("__module__")), s("binascii"));
@@ -17800,6 +17811,9 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                 let data = bytes_arg(required(args, "a2b_uu")?)?;
                 match a2b_uu(&data) {
                     Ok(out) => Ok(Value::Bytes(Gc::new(out))),
+                    Err(UuError::MissingLengthByte) => {
+                        Err(raise("binascii.Error", "Missing length byte"))
+                    }
                     Err(UuError::TrailingGarbage) => {
                         Err(raise("binascii.Error", "Trailing garbage"))
                     }
@@ -17817,7 +17831,9 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                     .unwrap_or(false);
                 match b2a_uu(&data, backtick) {
                     Ok(out) => Ok(Value::Bytes(Gc::new(out))),
-                    Err(_) => Err(raise("binascii.Error", "At most 45 bytes at a time")),
+                    // gh #204 probe: CPython 3.14's message is "at once"
+                    // (not "at a time").
+                    Err(_) => Err(raise("binascii.Error", "At most 45 bytes at once")),
                 }
             }
             _ => Err(raise("SystemError", format!("binascii fn {name} unbound"))),
@@ -18074,34 +18090,54 @@ pub(crate) fn a2b_uu(b: &[u8]) -> Result<Vec<u8>, UuError> {
         }
         Ok((c - b' ') & 0x3f)
     };
-    for chunk in b.get(1..).unwrap_or_default().chunks(4) {
-        let mut chars: Vec<u8> = chunk
-            .iter()
-            .map(|&x| uu_read(x))
-            .collect::<Result<Vec<_>, _>>()?;
-        while chars.len() < 4 {
-            chars.push(0);
+    // gh #204 probe (byte-exact vs CPython 3.14 a2b_uu): the C loop decodes
+    // 4-char groups ONLY while the quota (length bytes) is not yet met —
+    // missing chars in the final group zero-fill silently. Once the quota is
+    // met, EVERY remaining input char triggers TrailingGarbage WITHOUT being
+    // validated (b' ab' -> Trailing, not Illegal). The donor loop instead
+    // walked ALL remaining chunks and validated every char, so a
+    // quota-exhausted run with junk tail reported Illegal where CPython
+    // reports Trailing.
+    //
+    // Chars consumed for L output bytes (live-probed over L=0..9): exactly
+    // K = 4*(L/3) + (L%3 ? L%3+1 : 0) — i.e. full groups for whole triples
+    // plus only the USED chars of the final partial group ('!' L=1 consumes
+    // 2 chars, '!!' L=1 consumes 2; b'\x21!!!' ok but b'\x21!!!!' Trailing).
+    let mut pos = 1usize;
+    let quota_chars = 4 * (length / 3) + if length % 3 != 0 { length % 3 + 1 } else { 0 };
+    while res.len() < length && pos < b.len() {
+        let mut chars = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 && pos < b.len() && pos - 1 < quota_chars {
+            chars[got] = uu_read(b[pos])?;
+            pos += 1;
+            got += 1;
         }
         let (char_a, char_b, char_c, char_d) = (chars[0], chars[1], chars[2], chars[3]);
         if res.len() < length {
             res.push((char_a << 2) | (char_b >> 4));
-        } else if char_a != 0 || char_b != 0 {
-            return Err(UuError::TrailingGarbage);
         }
         if res.len() < length {
             res.push(((char_b & 0xf) << 4) | (char_c >> 2));
-        } else if char_c != 0 {
-            return Err(UuError::TrailingGarbage);
         }
         if res.len() < length {
             res.push(((char_c & 0x3) << 6) | char_d);
-        } else if char_d != 0 {
-            return Err(UuError::TrailingGarbage);
         }
     }
-    let remaining_length = length - res.len();
-    if remaining_length > 0 {
-        res.extend(std::iter::repeat_n(0, remaining_length));
+    // Short input: CPython zero-fills the OUTPUT to the declared length
+    // (b'\x21' -> b'\x00', L=4 zero chars -> 4 zero bytes).
+    if res.len() < length {
+        res.resize(length, 0);
+    }
+    // Quota met (or input exhausted): every REMAINING char is trailing
+    // garbage if nonzero — validated as DATA never (CPython checks only
+    // nonzero-ness here; illegal chars after the quota are Trailing).
+    while pos < b.len() {
+        let c = b[pos];
+        if c != b'\r' && c != b'\n' && (c - b' ') & 0x3f != 0 {
+            return Err(UuError::TrailingGarbage);
+        }
+        pos += 1;
     }
     Ok(res)
 }
