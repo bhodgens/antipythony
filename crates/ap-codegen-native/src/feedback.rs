@@ -228,15 +228,28 @@ impl FeedbackCell {
     /// Full snapshot for the tier-1 compiler (called on the ENQUEUEING
     /// thread only — the compiler never reads live cells concurrently,
     /// pon discipline).
+    ///
+    /// Boxed-prefix lever: a single-tag Mono record (LoadGlobal/LoadAttr
+    /// sites record only tag_a) snapshots as `Some((a, Other))` instead
+    /// of collapsing to `None` — the dict-valued global receiver
+    /// admission (region.rs `mono_dict_global_site`) needs the Dict-ness
+    /// of the receiver tag. Sound: the pair-shape consumers (BinOp
+    /// (IntI64, IntI64), Subscript (Dict, IntI64)) never see a synthetic
+    /// `Other` second tag — those sites always record two tags — and the
+    /// single-tag consumers only read tag_a.
     pub fn snapshot(&self) -> CellSnapshot {
         match self.read() {
             Some((FeedbackState::Mono, a, Some(b))) => CellSnapshot {
                 state: FeedbackState::Mono,
                 tags: Some((a, b)),
             },
+            Some((FeedbackState::Mono, a, None)) => CellSnapshot {
+                state: FeedbackState::Mono,
+                tags: Some((a, TypeTag::Other)),
+            },
             Some((state, _a, _b)) => CellSnapshot {
-                // POLY/MEGA/Empty, or mono without a second tag: no
-                // speculation admitted (conservative snapshot).
+                // POLY/MEGA/Empty: no speculation admitted (conservative
+                // snapshot).
                 state,
                 tags: None,
             },

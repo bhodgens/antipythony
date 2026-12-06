@@ -2306,6 +2306,19 @@ fn emit_fastpath_body(
                         )));
                     };
                     let _ = dv;
+                    // Boxed-prefix lever correctness fix: the seam reads
+                    // the KEY from the key temp's CTX SLOT, but the key's
+                    // defining LoadLocal wrote only the SSA map — the slot
+                    // holds a stale temp value (None) and every probe
+                    // missed. Refresh the slot from the guarded SSA
+                    // register first (write-through, same convention as
+                    // StoreLocal).
+                    {
+                        let key_v = load_ssa_temp(k.0);
+                        let f = helpers["apjit_h_store_smi"];
+                        let s = fb.ins().iconst(types::I64, temp_slot(*k));
+                        fb.ins().call(f, &[ctx_ptr, s, key_v]);
+                    }
                     let f = helpers["apjit_h_dict_get_isnone_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*o));
                     let a2 = fb.ins().iconst(types::I64, temp_slot(*k));
@@ -2323,18 +2336,25 @@ fn emit_fastpath_body(
                     if fused_consumed.contains(&dst.0) {
                         continue;
                     }
-                    // Normal shape: the operand is unboxable (region.rs
-                    // admission) — its SSA register holds the guarded smi.
-                    // Fold: `is` → == 0, `is not` → != 0 (None sentinel 0;
-                    // every smi is Some).
-                    let v = load_ssa_temp(a.0);
-                    let bit = if *neg {
-                        fb.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
-                    } else {
-                        fb.ins().icmp_imm_s(IntCC::Equal, v, 0)
-                    };
-                    let wide = fb.ins().uextend(types::I64, bit);
+                    // Boxed-prefix lever correctness fix: the old fold
+                    // (`is not None` → `x != 0`) was UNSOUND for the int
+                    // value 0 — d[0] = 0 must count as not-None, but the
+                    // raw register cannot distinguish int zero from a
+                    // None sentinel. The exact constant fold: every value
+                    // a region register can hold is a REAL smi — the
+                    // guards sentinel on None (h_slot_smi_v), the typed
+                    // seams deopt on None values (h_subscript_dict_t
+                    // matches only Ok(Smi)), and non-smi constants never
+                    // enter — so `x is None` is provably FALSE for every
+                    // reachable state and `x is not None` provably TRUE.
+                    // (The fused DictGet pair is the exception — its
+                    // operand CAN be None — and that IsNone is consumed
+                    // by the seam above, never reaches this arm; the
+                    // finder's admission guarantees it.)
+                    let bit = if *neg { 1i64 } else { 0i64 };
+                    let wide = fb.ins().iconst(types::I64, bit);
                     store_ssa_temp(dst.0, wide);
+                    let _ = a;
                 }
                 Inst::Subscript(obj, k, dst) => {
                     // P09 Stage B: the GUARDED dict read. The unboxed key
