@@ -718,6 +718,60 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     if unsafe { apx_foreign_cpython_type(a) } == 1 {
         // Foreign CPython-layout type: compare against b only when b is our
         // layout-backed cell or a foreign type (identity posture for now).
+        // t5-strdtype: numpy's PyArray_DescrCheck(op) =
+        // PyObject_TypeCheck(op, &PyArrayDescr_Type) -> PyType_IsSubtype(
+        // Py_TYPE(op), descr_type) lands HERE with both sides foreign numpy
+        // statics (a = the dtypemeta block, b = PyArrayDescr_TypeFull).
+        // CPython contract: walk a's tp_mro (+0x158, a real numpy-built
+        // tuple after ITS PyType_Ready) for pointer identity with b —
+        // CPython's own subtype machinery on REAL numpy memory, not our
+        // minted handles; the identity-only posture answered 0 and
+        // use_new_as_default rejected the descr instance
+        // ("did not return a dtype instance" — the exec-slot stop).
+        if a != b {
+            // CPython subtype walk, tolerant of an unbuilt tp_mro (numpy's
+            // PyType_Ready is OUR export and does not mint MRO tuples for
+            // foreign statics — the tuple word at +0x158 can be garbage).
+            // Walk 1: a real mro tuple when present (ob_size@0x10 /
+            // ob_item@0x18, item words type-plausible).
+            let mro = unsafe { std::ptr::read_unaligned((a as usize + 0x158) as *const usize) };
+            if mro >= 0x1000 {
+                let ob_size =
+                    unsafe { std::ptr::read_unaligned((mro + 0x10) as *const usize) };
+                let ob_item =
+                    unsafe { std::ptr::read_unaligned((mro + 0x18) as *const usize) };
+                if ob_item >= 0x1000 && ob_size >= 1 && ob_size <= 64 {
+                    let item0 =
+                        unsafe { std::ptr::read_unaligned(ob_item as *const usize) };
+                    if item0 >= 0x1000 {
+                        for i in 0..ob_size {
+                            let item = unsafe {
+                                std::ptr::read_unaligned((ob_item + i * 8) as *const usize)
+                            };
+                            if item == b as usize {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // Walk 2: the tp_base chain (+0x100) — ground-truthed 2026-12-06:
+            // the StringDType wall's PyArray_DescrCheck(op) lands here with
+            // a=dtypemeta (mro word a non-tuple), and CPython's REAL base
+            // chain lives in numpy's statics: dtypemeta.tp_base =
+            // PyArrayDescr_TypeFull == b. Identity along the base chain is
+            // the CPython subtype answer for these foreign statics.
+            let mut cur = a as usize;
+            for _ in 0..8 {
+                cur = unsafe { std::ptr::read_unaligned((cur + 0x100) as *const usize) };
+                if cur < 0x1000 {
+                    break;
+                }
+                if cur == b as usize {
+                    return 1;
+                }
+            }
+        }
         let same = a == b;
         return same as c_int;
     }

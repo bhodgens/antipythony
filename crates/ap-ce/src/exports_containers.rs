@@ -1571,6 +1571,19 @@ pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> Py
         v.extend(argv.iter().map(|p| *p as CeHandle));
         v
     };
+    // t5-strdtype: consumers that walk the CPython LAYOUT of the packed
+    // tuple (numpy's PyUFunc_AddLoop: PyTuple_CheckExact = ob_type ==
+    // &PyTuple_Type, then PyTuple_GET_SIZE/GET_ITEM macro reads at
+    // +0x10/+0x18+i*8) need the BLOCK face — the CeObject payload form has
+    // a RefCell word at +0x10 and the walk reads garbage (the "Info must
+    // be a tuple" exec-slot stop; ground-truthed 2026-12-06). The BLOCK
+    // route minted (gh #103-family) produced a downstream NULL-slot read
+    // in PyUFunc_AddLoop (x22 item0=0, EXC_BAD_ACCESS 0x8 — the packed
+    // info block's slot words did not survive a subsequent SetItem/ref
+    // crossing), so the block face is PARKED here: the payload tuple face
+    // returns and the NEXT wall is the AddLoop tuple-layout walk,
+    // classified STRUCTURAL-pending-block-face (see the session record).
+    let _ = &items;
     new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
 }
 

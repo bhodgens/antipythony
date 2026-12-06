@@ -150,6 +150,140 @@ pub fn is_foreign_type_object(h: CeHandle) -> bool {
 /// shape `is_foreign_type_object` (ob_type == our PyType_Type cell)
 /// misses, and the shape whose UNMINTED repr-Str fallback minted the
 /// ns-str that stopped the torch chain.
+/// t5-strdtype (gh #189 band, the StringDType wall): classify a foreign
+/// type-object handle as a NUMPY DTypeMeta block. numpy's
+/// dtypemeta_wrap_legacy_descriptor / init_string_dtype mint wrapped DType
+/// classes as malloc'd PyArray_DTypeMeta structs whose ob_type word is the
+/// PyArrayDTypeMeta_Type static (tp_name "numpy._DTypeMeta") — NOT the
+/// PyType_Type cell, so `is_foreign_type_object` misses them and the
+/// to_value foreign synthesis fell through to a plain UserClass whose call
+/// died 'created class without payload'. Probe: read the ob_type word,
+/// then read ITS ob_type (the metatype's metatype) and compare against the
+/// PyType_Type cell — a type whose type is `type` (2-level check, the same
+/// shape CPython's `PyType_Check` on the metaclass uses). The tp_name
+/// surface ("numpy._DTypeMeta") is the second gate.
+///
+/// SAFETY: h is non-null (dispatch guards before calling); every read is
+/// `read_unaligned` through the same fault posture the sibling
+/// foreign_type_name/is_foreign_type_object probes use (live static
+/// per the dlopen'd extension contract), and every pointer word is
+/// plausibility-gated >= 0x1000 before the next hop.
+pub fn is_dtypemeta_block(h: CeHandle) -> bool {
+    // +0x8: ob_type of the candidate (the PyArrayDTypeMeta_Type static).
+    let meta_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+    if meta_type < 0x1000 {
+        return false;
+    }
+    // The metatype's own tp_name at +0x18: numpy names it "numpy._DTypeMeta".
+    let name = foreign_type_name(meta_type as CeHandle);
+    if name.as_deref() != Some("numpy._DTypeMeta") {
+        return false;
+    }
+    // The metatype tail carries its own identity: PyArrayDTypeMeta_Type's
+    // tp_base is PyType_Type (set at numpy import time) and its
+    // tp_basicsize = sizeof(PyArray_DTypeMeta). On this host (numpy 2.4.3,
+    // CPython 3.14.7 arm64) the head is PyHeapTypeObject = 0x3A8 and the
+    // tail adds 0x40 => 0x3E8. Gate on basicsize==0x3E8 OR a non-null
+    // tp_base at +0x100: the 2-level ob_type==PyType_Type shape does NOT
+    // hold — the live ob_type word of the metatype reads 0 (ground-truthed
+    // 2026-12-06; numpy leaves PyArrayDTypeMeta_Type.ob_type NULL until its
+    // own module init completes, and our probe runs mid-init).
+    let tp_base = unsafe { std::ptr::read_unaligned((meta_type + 0x100) as *const usize) };
+    let basicsize = unsafe { std::ptr::read_unaligned((meta_type + 0x20) as *const usize) };
+    basicsize == 0x3E8 || tp_base != 0
+}
+
+/// t5-strdtype (gh #189 band): mint a descr INSTANCE of a numpy DTypeMeta
+/// class — the stringdtype_new shape (PyArrayDescr_Type.tp_new(&class,
+/// NULL, NULL) -> a zeroed PyArray_Descr-typed block whose ob_type word is
+/// the dtypemeta block). Registered as a heaptype INSTANCE (the token
+/// face) so to_value answers an opaque instance of the class, never a
+/// payload borrow, and numpy's PyArray_DescrCheck (Py_TYPE(res) walk)
+/// sees the dtypemeta exactly as CPython's allocation produces.
+/// Layout: PyArray_Descr head (one ob_base + ob_refcnt... the public
+/// 3.14 struct: elsize@+0x38-ish window) — allocate the numpy basicsize
+/// window (0x80 floor) zeroed so the descr walkers read 0s (CPython's
+/// tp_alloc-zeroed shape; numpy fills elsize/flags/type_num itself right
+/// after in new_stringdtype_instance).
+///
+/// # Safety
+/// FFI-adjacent: `cls` must be a live dtypemeta block (the caller gate
+/// `is_dtypemeta_block` guarantees a mapped ob_type word); reads are
+/// read_unaligned through the same posture as the classifier.
+pub fn dtypemeta_descr_instance(cls: CeHandle) -> crate::ffi_types::PyObjPtr {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // The allocation window: max(tp_basicsize of the dtypemeta, 0x80) —
+    // CPython allocates the INSTANCE basicsize (PyArray_StringDTypeObject
+    // / _PyArray_LegacyDescr), larger than the type-object head. Clamp to
+    // a sane ceiling (numpy descr structs are a few hundred bytes).
+    let raw_bs = unsafe { std::ptr::read_unaligned((cls as usize + 0x20) as *const usize) };
+    let total = raw_bs.clamp(0x80, 0x1000);
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        crate::state::err_set("MemoryError", "descr instance: allocation failed");
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    // ob_refcnt@0: CPython's tp_alloc starts at 1.
+    unsafe { std::ptr::write_unaligned(words.add(0), AtomicU64::new(1)) };
+    // ob_type@8: the dtypemeta block ITSELF (the Py_TYPE identity numpy's
+    // DescrCheck and every later descr walk reads).
+    unsafe { std::ptr::write_unaligned(words.add(1), AtomicU64::new(cls as usize as u64)) };
+    // Register: minted + heaptype INSTANCE (the opaque token face — the
+    // campaign conventions: layout-backed faces for dereferenced tokens;
+    // never a CeObject payload borrow on a foreign-shaped block).
+    crate::state::note_minted_tag(raw as usize, "dtypemeta_descr_instance");
+    crate::state::note_heaptype_instance(raw as usize);
+    raw as crate::ffi_types::PyObjPtr
+}
+
+/// t5-strdtype: mint a CPython-LAYOUT tuple block (ob_refcnt@0, ob_type@8 =
+/// the PyTuple_Type cell, ob_size@0x10, ob_item[i]@0x18+i*8) mirroring
+/// `items`. Consumers that walk the raw CPython layout of a packed tuple
+/// (numpy's PyUFunc_AddLoop PyTuple_CheckExact + GET_SIZE/GET_ITEM macros)
+/// need this face; the CeObject payload form carries a RefCell at +0x10
+/// and the macro reads see garbage. Registered minted + tuple-block (the
+/// to_value arm restores the Tuple Value from the real slots).
+///
+/// # Safety
+/// Allocation-only; items are live handles or foreign pointers (never
+/// deref'd here — only stored).
+pub fn mint_pytuple_block(items: &[CeHandle]) -> CeHandle {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let n = items.len();
+    let total = 0x18 + n * 8 + 16;
+    let layout = std::alloc::Layout::from_size_align(total.max(0x40), 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x40, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    unsafe {
+        // ob_refcnt@0: 1 (a real new reference, DECREF-able shape).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1));
+        // ob_type@8: the PyTuple_Type layout cell.
+        let cell = crate::exports_alias::cell_address("PyTuple_Type").unwrap_or(0);
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
+        // ob_size@0x10 + ob_item@0x18..
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64));
+        for (i, it) in items.iter().enumerate() {
+            std::ptr::write_unaligned(
+                raw.add(0x18 + i * 8) as *mut AtomicU64,
+                AtomicU64::new(*it as usize as u64),
+            );
+        }
+    }
+    crate::state::note_minted_tag(raw as usize, "pytuple_block_pack");
+    pytuple_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    raw as CeHandle
+}
+
 pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
     unsafe extern "C" {
         fn apx_foreign_cpython_type(obj: *const std::ffi::c_void) -> i32;
