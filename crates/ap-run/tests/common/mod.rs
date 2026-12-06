@@ -295,22 +295,6 @@ pub fn antipythony_release_bin() -> std::path::PathBuf {
     helper_bin::antipythony_release()
 }
 
-pub fn ap_run_eval_bin() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_ap-run-eval") {
-        return p.into();
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("mod.rs: crates dir above manifest")
-        .parent()
-        .expect("mod.rs: workspace root above crate dir")
-        .to_path_buf();
-    match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
-        None => root.join("target-0304c/debug/ap-run-eval"),
-    }
-}
-
 /// Preflight memory-pressure gate (2026-11-06 mitigation 5): refuse to start
 /// a heavy interpreter probe when the machine is already under memory
 /// pressure — the 2026-11-05 events show a probe STARTING while the box was
