@@ -4345,7 +4345,7 @@ pub(crate) fn eval_expr(
             // ---- arm 1: `hashlib.<alg>(<arg>)` ctor call ----------------
             if matches!(
                 f.as_ref(),
-                Expr::Attribute(_, attr, _) if attr == "sha256" || attr == "md5"
+                Expr::Attribute(_, attr, _) if attr == "sha256" || attr == "md5" || attr == "sha1"
             ) && matches!(args.as_slice(), [Arg::Pos(_)])
             {
                 if let Expr::Attribute(obj_e, alg, attr_line) = f.as_ref() {

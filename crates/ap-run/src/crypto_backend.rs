@@ -57,6 +57,18 @@ pub fn md5_hex(data: &[u8]) -> String {
     hex_of(&md5_bytes(data))
 }
 
+/// gh #197 (HW policy): one-shot sha1 over `data`; 20 raw digest bytes.
+/// aarch64 macOS routes through the FEAT_SHA1 sha1-asm kernel; every
+/// other host keeps the sha1 crate (soft on aarch64, SHA-NI on x86_64).
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    sha1_bytes(data).into()
+}
+
+/// One-shot sha1 over `data`, lowercase hex (40 chars).
+pub fn sha1_hex(data: &[u8]) -> String {
+    hex_of(&sha1_bytes(data))
+}
+
 /// Which backend the digest functions resolve to ("commoncrypto",
 /// "openssl", or "rust"). Diagnostic only — never exposed to Python.
 pub fn backend_name() -> &'static str {
@@ -111,7 +123,6 @@ mod imp {
     #[derive(Clone, Copy)]
     pub struct CcCtx([u64; 40]); // 320B zeroed scratch: > any real CC_*_CTX
 
-
     impl CcCtx {
         fn zeroed() -> Self {
             CcCtx([0u64; 40])
@@ -125,6 +136,10 @@ mod imp {
         fn CC_MD5_Init(ctx: *mut CcCtx) -> i32;
         fn CC_MD5_Update(ctx: *mut CcCtx, data: *const core::ffi::c_void, len: u32) -> i32;
         fn CC_MD5_Final(md: *mut u8, ctx: *mut CcCtx) -> i32;
+        // gh #197: SHA1 binding kept as the non-FEAT_SHA1 fallback arm.
+        fn CC_SHA1_Init(ctx: *mut CcCtx) -> i32;
+        fn CC_SHA1_Update(ctx: *mut CcCtx, data: *const core::ffi::c_void, len: u32) -> i32;
+        fn CC_SHA1_Final(md: *mut u8, ctx: *mut CcCtx) -> i32;
     }
 
     /// Walk `data` through `update` in CC_LONG (u32) chunks. 4 GiB inputs
@@ -182,6 +197,75 @@ mod imp {
         }
         out
     }
+
+    /// gh #197 (HW policy): sha1 through the FEAT_SHA1 sha1-asm kernel when
+    /// the CPU has FEAT_SHA1 (OnceLock-cached, same pattern as the sha256
+    /// kernel gate). CC_SHA1 stays available but the HW assembly wins the
+    /// policy ruling; measured comparison lives in the sha1_kernel module
+    /// doc + the gh-197 report.
+    pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::sync::OnceLock;
+            static SHA1_HW: OnceLock<bool> = OnceLock::new();
+            if *SHA1_HW.get_or_init(|| crate::sha1_kernel::aarch64::sha1_kernel_available()) {
+                // SAFETY (padding path): pure Rust block loop below; FEAT_SHA1
+                // verified by the sysctl check above.
+                return sha1_pad_and_compress(data);
+            }
+        }
+        let mut ctx = CcCtx::zeroed();
+        let mut out = [0u8; 20];
+        // SAFETY: same ownership/bounds contract as md5_bytes above
+        // (20-byte `out`, SHA1-sized context, same scratch struct).
+        unsafe {
+            CC_SHA1_Init(&mut ctx);
+            update_chunked(&mut ctx, CC_SHA1_Update, data);
+            CC_SHA1_Final(out.as_mut_ptr(), &mut ctx);
+        }
+        out
+    }
+
+    /// FIPS 180-1 padding + block walk over the kernel compress.
+    /// (Pure Rust around the HW block function; chunking is digest-neutral.)
+    #[cfg(target_arch = "aarch64")]
+    fn sha1_pad_and_compress(data: &[u8]) -> [u8; 20] {
+        let mut state: [u32; 5] = [
+            0x6745_2301,
+            0xefcd_ab89,
+            0x98ba_dcfe,
+            0x1032_5476,
+            0xc3d2_e1f0,
+        ];
+        let n = data.len();
+        let nblocks = n / 64;
+        let base = data.as_ptr();
+        for i in 0..nblocks {
+            // SAFETY: bp points at 64 in-bounds bytes of `data`.
+            let bp = unsafe { base.add(i * 64) } as *const [u8; 64];
+            // SAFETY: same in-bounds slice; compress reads it as blocks.
+            crate::sha1_kernel::aarch64::compress(&mut state, unsafe { &[*bp] });
+        }
+        let remn = n % 64;
+        let mut tail = [0u8; 128];
+        tail[..remn].copy_from_slice(&data[nblocks * 64..]);
+        tail[remn] = 0x80;
+        let bitlen = (n as u64) * 8;
+        let padded_len = if remn + 9 <= 64 { 64 } else { 128 };
+        tail[padded_len - 8..padded_len].copy_from_slice(&bitlen.to_be_bytes());
+        let mut off = 0;
+        while off < padded_len {
+            let mut b = [0u8; 64];
+            b.copy_from_slice(&tail[off..off + 64]);
+            crate::sha1_kernel::aarch64::compress(&mut state, &[b]);
+            off += 64;
+        }
+        let mut out = [0u8; 20];
+        for (i, w) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
 }
 
 #[cfg(all(feature = "crypto-ffi", not(target_os = "macos")))]
@@ -201,6 +285,17 @@ mod imp {
         let d = openssl::hash::hash(openssl::hash::MessageDigest::md5(), data)
             .expect("openssl md5 one-shot (in-memory input: cannot fail)");
         let mut out = [0u8; 16];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+
+    /// gh #197 (HW policy): sha1 via system OpenSSL (its aarch64 build uses
+    /// FEAT_SHA1 assembly; x86_64 uses SHA-NI). NEEDS-OTHER-HOST: not
+    /// measurable on the M2-Ultra authoring host.
+    pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+        let d = openssl::hash::hash(openssl::hash::MessageDigest::sha1(), data)
+            .expect("openssl sha1 one-shot (in-memory input: cannot fail)");
+        let mut out = [0u8; 20];
         out.copy_from_slice(d.as_ref());
         out
     }
@@ -224,9 +319,22 @@ mod imp {
         h.update(data);
         h.finalize().into()
     }
+
+    /// gh #197 (HW policy): default builds keep the sha1 crate — its x86_64
+    /// arm already uses SHA-NI intrinsics; its aarch64 arm is soft (the
+    /// FEAT_SHA1 kernel lives in the crypto-ffi macOS arm via sha1-asm).
+    /// Linux aarch64 + FEAT_SHA1 could take the same sha1-asm kernel with a
+    /// getauxval HWCAP_SHA1 check — NEEDS-OTHER-HOST, filed in the gh-197
+    /// report.
+    pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+        use sha1::Digest;
+        let mut h = sha1::Sha1::new();
+        h.update(data);
+        h.finalize().into()
+    }
 }
 
-use imp::{md5_bytes, sha256_bytes};
+use imp::{md5_bytes, sha1_bytes, sha256_bytes};
 
 fn hex_of(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -284,6 +392,11 @@ pub fn md5_hex_fixed(data: &[u8]) -> String {
     hex_of_fixed(&md5_bytes(data))
 }
 
+/// gh #197: one-shot sha1 -> hex String via the fixed table (40 chars).
+pub fn sha1_hex_fixed(data: &[u8]) -> String {
+    hex_of_fixed(&sha1_bytes(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,8 +427,17 @@ mod tests {
             let data = &blob[..n];
             assert_eq!(sha256_digest(data), rust_sha256(data), "sha256 n={n}");
             assert_eq!(md5_digest(data), rust_md5(data), "md5 n={n}");
+            // gh #197: sha1 rides the backend (FEAT_SHA1 kernel on aarch64
+            // macOS) — cross-check against the sha1 crate on every build.
+            fn rust_sha1(data: &[u8]) -> [u8; 20] {
+                use sha1::Digest;
+                let mut h = sha1::Sha1::new();
+                h.update(data);
+                h.finalize().into()
+            }
+            assert_eq!(sha1_digest(data), rust_sha1(data), "sha1 n={n}");
         }
-        // Known vectors (FIPS 180-2 / RFC 1321).
+        // Known vectors (FIPS 180-2 / RFC 1321 / FIPS 180-1).
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -326,6 +448,8 @@ mod tests {
         );
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
     }
 
     #[test]

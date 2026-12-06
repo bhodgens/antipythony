@@ -101,6 +101,14 @@ crypto-ffi = ["dep:openssl"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# gh #197 (HW policy): FEAT_SHA1 assembly for hashlib.sha1 on aarch64
+# (RustCrypto asm-hashes, MIT — see THIRD_PARTY_NOTICES). Target-gated:
+# sha1-asm compile_error!s on any arch other than x86/x86_64/aarch64 (and on
+# Windows), and wasm32 is neither — the default/wasm32 build never references
+# it (only the macOS crypto-ffi sha1 arm does).
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+sha1-asm = "0.5.3"
+
 [lints]
 workspace = true  # robustness-ci 02.01 - see root Cargo.toml [workspace.lints]
 

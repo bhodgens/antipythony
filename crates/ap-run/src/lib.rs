@@ -38,6 +38,10 @@ pub mod crypto_backend;
 // verdict is NO-WIN, see the module doc).
 #[cfg(all(feature = "crypto-ffi", target_os = "macos"))]
 pub mod sha256_kernel;
+// gh #197 (HW policy): FEAT_SHA1 aarch64 kernel for hashlib.sha1 (sha1-asm,
+// MIT). Runtime-gated by the sysctl FEAT_SHA1 check; see the module doc.
+#[cfg(all(feature = "crypto-ffi", target_os = "macos", target_arch = "aarch64"))]
+pub mod sha1_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
