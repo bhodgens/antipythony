@@ -47,6 +47,11 @@ pub enum SiteKind {
     /// helper. Region eligibility is UNCHANGED (Subscript stays
     /// region-ineligible — Stage B owns that).
     Subscript,
+    /// D5: an IterNext site records `(val_tag, IterVal)` — the hotness
+    /// signal for loop shapes whose body has no other specializable site
+    /// (the dedicated dict.iter bench shape). The slot id is otherwise
+    /// unused (the baseline helper records; nothing speculates on it).
+    IterNext,
 }
 
 /// The shared specializable-site predicate: the ONE definition of "this
@@ -62,6 +67,8 @@ pub fn specializable(inst: &Inst) -> Option<SiteKind> {
         // P09 tier-1 Stage B: the STORE site records the same
         // (obj_tag, key_tag) pair (the emit arm consumes a slot id).
         Inst::StoreSubscript(..) => Some(SiteKind::Subscript),
+        // D5: the loop-step hotness site (see SiteKind::IterNext).
+        Inst::IterNext(..) => Some(SiteKind::IterNext),
         _ => None,
     }
 }
@@ -712,7 +719,7 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_reraise" => &[],
         // hp-forloop: iter_new(ctx, obj, dst); iter_next(ctx, it, dst, st).
         "apjit_h_iter_new" => &[0, 0],
-        "apjit_h_iter_next" => &[0, 0, 0],
+        "apjit_h_iter_next" => &[0, 0, 0, 0],
         // Boxed-prefix lever: typed IterNext seam (it, dst, st) -> i64 flags.
         "apjit_h_iter_next_t" => &[0, 0, 0],
         // Boxed-prefix lever: the fast-path exec attribution counter.
@@ -1386,12 +1393,16 @@ fn emit_cfg_with_osr<M: Module>(
                     // (st, boxed bool); status 0 covers produced AND
                     // exhausted (the branch on st is the loop's exit
                     // edge), status 1 = a real exception on the raise
-                    // edge.
+                    // edge. D5: slot 0 carries the feedback site id — the
+                    // helper records (val_tag, IterVal) so loop shapes
+                    // with no other specializable site accumulate
+                    // hotness.
                     let f = helpers["apjit_h_iter_next"];
+                    let a0 = iconst!(fb, state.site_counter.next() as i64);
                     let a1 = iconst!(fb, temp_slot(*it));
                     let a2 = iconst!(fb, temp_slot(*dst));
                     let a3 = iconst!(fb, temp_slot(*st));
-                    let r = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
                     check_status(fb, r, raise_target);
                 }
                 Inst::PushExcInfo(region) => {

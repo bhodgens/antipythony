@@ -239,6 +239,16 @@ fn ic_record_tag(ctx: &ExecCtx, slot: u32, a: &Value, b: Option<&Value>) {
     }
 }
 
+/// D5: record an explicit tag PAIR where the second tag is a MARKER
+/// (IterVal) not derivable from a Value. Same cell state machine.
+#[inline]
+fn ic_record_tag2(ctx: &ExecCtx, slot: u32, a: &Value, b: TypeTag) {
+    if let Some(cell) = ctx.ic_cell(slot) {
+        let ta = TypeTag::of(a);
+        cell.record(ta, Some(b));
+    }
+}
+
 /// BinOp through ap_obj::ops::binop (clauses S-01-3..S-03-25 preserved by
 /// that surface — the JIT adds no semantics of its own). 02.05b: `slot`
 /// carries the feedback slot id; both operand tags feed the cell.
@@ -1787,10 +1797,33 @@ type HostIterNext = fn(&ap_obj::value::Value) -> Result<Option<ap_obj::value::Va
 
 static ITER_NEXT_FN: std::sync::RwLock<Option<HostIterNext>> = std::sync::RwLock::new(None);
 
+/// D5: atomic CACHE of the installed [`ITER_NEXT_FN`] pointer — the typed
+/// loop hot path reads this (one relaxed load) instead of taking the
+/// RwLock read guard per ELEMENT. Written under the RwLock write guard at
+/// install/retire; a stale-cache race is impossible in practice (the seam
+/// installs once at JIT init, before any typed region can execute) and
+/// benign regardless: the cached pointer is a process-lifetime item fn.
+static ITER_NEXT_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Install the host iterator stepper (ap-run calls once at JIT init).
 pub fn set_iter_next_fn(f: Option<HostIterNext>) {
     if let Ok(mut g) = ITER_NEXT_FN.write() {
         *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// D5: the cached seam pointer (None when unwired).
+#[inline]
+fn iter_next_fast() -> Option<HostIterNext> {
+    let raw = ITER_NEXT_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNext` fn pointer by
+        // set_iter_next_fn; fn pointers are Copy and process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNext>(raw) })
     }
 }
 
@@ -1847,12 +1880,25 @@ pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperSta
 /// here (CPython bytecode: FOR_ITER jumps on the stack-empty condition).
 /// Returns 0 on both produced and exhausted; 1 = real exception parked.
 #[export_name = "apjit_h_iter_next"]
-pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> HelperStatus {
+pub extern "C" fn h_iter_next(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    it: u32,
+    dst: u32,
+    st: u32,
+) -> HelperStatus {
     let h = ctx.slots[it as usize].clone();
     let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
     match f {
         Some(f) => match f(&h) {
             Ok(Some(v)) => {
+                // D5: the loop-step hotness record (val_tag, IterVal) —
+                // the ONLY writer of the IterVal marker tag, so the
+                // (IntI64, IterVal) Mono pair unambiguously means "a
+                // loop yielding smi values ran here" (see
+                // has_int_hotness). Recording only on PRODUCED steps
+                // (not exhaustion) keeps the Mono state value-shape.
+                ic_record_tag2(ctx, slot, &v, TypeTag::IterVal);
                 ctx.slots[dst as usize] = v;
                 ctx.slots[st as usize] = Value::Bool(false);
                 0
@@ -1910,9 +1956,9 @@ pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 #[export_name = "apjit_h_iter_next_t"]
 pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
-    let h = ctx.slots[it as usize].clone();
-    let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
-    let Some(f) = f else {
+    // D5: the cached pointer read (one atomic load) — no RwLock guard
+    // per element.
+    let Some(f) = iter_next_fast() else {
         // Unwired seam (unit tests): behave exactly like the boxed helper's
         // failure — park and signal the exception bit.
         park_exc(
@@ -1921,17 +1967,34 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
         );
         return ITER_EXC_BIT;
     };
-    match f(&h) {
+    // D5 hot-path form: BORROW the iterator handle (no Rc clone) and pull
+    // through it; the borrow ends before the slot writes (the pulled value
+    // is owned by the match arms below, so the aliasing is gone).
+    let step = f(&ctx.slots[it as usize]);
+    match step {
         Ok(Some(v)) => {
-            ctx.slots[dst as usize] = v.clone();
-            ctx.slots[st as usize] = Value::Bool(false);
-            match v {
-                Value::Int(ap_obj::Int::Smi(s)) => {
-                    // D5: one step = one element proven on the typed path.
-                    TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    s
+            // D5: MOVE the pulled value into the slot (the old `v.clone()`
+            // double-counted an Rc bump per element); classify on the
+            // borrowed tag first.
+            let is_smi = matches!(v, Value::Int(ap_obj::Int::Smi(_)));
+            ctx.slots[dst as usize] = v;
+            // The st slot write on the PRODUCED path is dropped (D5 hot
+            // path): every st reader either (a) runs after a LATER helper
+            // call that writes st itself (the slow-class truthy(st) read
+            // follows the sentinel/exhaustion write in the SAME call), or
+            // (b) is the fast-path emitter's register store (no slot
+            // read), or (c) is the twin — whose temps are block-local
+            // and recompute st at its own head. The exhaustion and
+            // exception paths below still write st (their contract).
+            if is_smi {
+                // D5: one step = one element proven on the typed path.
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match &ctx.slots[dst as usize] {
+                    Value::Int(ap_obj::Int::Smi(s)) => *s,
+                    _ => unreachable!("checked above"),
                 }
-                _ => GUARD_FAIL_SENTINEL, // boxed value; branch on truthy(st)
+            } else {
+                GUARD_FAIL_SENTINEL // boxed value; branch on truthy(st)
             }
         }
         Ok(None) => {

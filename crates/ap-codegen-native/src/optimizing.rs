@@ -385,6 +385,21 @@ fn residency_plan(
     };
     // Dict slots are never resident (the region reads them through the
     // per-access tag-rechecking seams, not as smi registers).
+    // STORE-ONLY slots (the For-target `k` shape in `for k in d: n += 1`:
+    // stored every iteration, never loaded in-region) are resident +
+    // entry-undefined: the register is born at the store, the ctx slot is
+    // flushed on exit, and no in-region load can ever see staleness.
+    for (slot, ssites) in &stored {
+        if guards.dict_slots.contains(slot) || loaded.contains_key(slot) {
+            continue;
+        }
+        if !slot_unboxable(*slot, ssites, false) {
+            continue;
+        }
+        resident.push(*slot);
+        entry_undefined.push(*slot);
+    }
+    // LOADED-AND-STORED slots: the classic resident shape.
     for (slot, lsites) in &loaded {
         if guards.dict_slots.contains(slot) {
             continue;
@@ -405,6 +420,10 @@ fn residency_plan(
             entry_undefined.push(*slot);
         }
     }
+    resident.sort_unstable();
+    resident.dedup();
+    entry_undefined.sort_unstable();
+    entry_undefined.dedup();
     (resident, entry_undefined)
 }
 

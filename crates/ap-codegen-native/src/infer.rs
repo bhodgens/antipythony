@@ -258,6 +258,12 @@ pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
         Some((TypeTag::IntI64, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
         Some((TypeTag::Dict, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
         Some((TypeTag::Dict, TypeTag::Other)) => s.state == FeedbackState::Mono,
+        // D5: the loop-step hotness site — (val_tag, IterVal) Mono means
+        // an IterNext here produced smi values (the dedicated `for k in d:
+        // n += 1` bench shape has NO other specializable site). Only
+        // h_iter_next writes the IterVal marker, so no other site shape
+        // can collide with this arm.
+        Some((TypeTag::IntI64, TypeTag::IterVal)) => s.state == FeedbackState::Mono,
         _ => false,
     })
 }

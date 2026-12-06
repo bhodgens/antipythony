@@ -35,6 +35,12 @@ pub enum TypeTag {
     /// never unboxable — the specialized dict helper reads through the
     /// boxed handle).
     Dict = 6,
+    /// D5 marker tag (never produced by `TypeTag::of`): the SECOND tag an
+    /// IterNext site records `(val_tag, IterVal)` — a hotness signal for
+    /// loop shapes with no other specializable site (the dedicated
+    /// `for k in d: n += 1` bench shape). Nothing else writes this tag,
+    /// so the (IntI64, IterVal) Mono pair is unambiguous.
+    IterVal = 7,
 }
 
 impl TypeTag {
@@ -72,6 +78,7 @@ impl TypeTag {
             4 => TypeTag::Float,
             5 => TypeTag::Str,
             6 => TypeTag::Dict,
+            7 => TypeTag::IterVal,
             _ => TypeTag::Other,
         }
     }
