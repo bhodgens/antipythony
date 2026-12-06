@@ -49,6 +49,40 @@ fn value_of(o: PyObjPtr) -> Option<Value> {
     crate::value_conv::to_value(o as CeHandle)
 }
 
+/// t5-scalar (gh #189 band, the InitOperators scalar-construction wall):
+/// unwrap a foreign-token scalar WRAPPER — the instantiate foreign-token arm
+/// (classes.rs is_foreign_class_token) parks the construction arg under
+/// `__value__` on a plain UserInstance (np.int64(5) -> instance
+/// `__value__=5`). CPython's descr tp_new returns a REAL int64 scalar whose
+/// nb_int IS PyLong's own, so PyNumber_Long/Float/IsTrue on it read the
+/// scalar directly. Our wrapper needs the same read-through: pull the
+/// `__value__` attr and, when it is a runtime scalar, answer THAT (falls
+/// through to the wrapper Value otherwise). Non-scalar / missing payload is
+/// returned unchanged so error faces keep their CPython texts.
+fn unwrap_scalar_wrapper(v: Value) -> Value {
+    if let Value::Obj(o) = &v {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            let parked = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(ap_obj::value::PyString::new("__value__")));
+            if matches!(
+                parked,
+                Some(Value::Int(_)) | Some(Value::Float(_)) | Some(Value::Bool(_))
+            ) {
+                return parked.expect("matched Some above");
+            }
+        }
+    }
+    v
+}
+
+/// value_of + the scalar-wrapper unwrap (the PyNumber_* band's operand face).
+fn number_value_of(o: PyObjPtr) -> Option<Value> {
+    value_of(o).map(unwrap_scalar_wrapper)
+}
+
 /// Mint a NEW-reference handle for a runtime Value.
 fn new_ref(v: &Value) -> PyObjPtr {
     let h = crate::state::from_value(v);
@@ -1909,7 +1943,9 @@ pub unsafe extern "C" fn PyNumber_Invert(a: PyObjPtr) -> PyObjPtr {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
-    match value_of(a) {
+    // t5-scalar: the foreign-token wrapper face (unwrap_scalar_wrapper) —
+    // np.float64(x) instances park the scalar under __value__.
+    match number_value_of(a) {
         Some(Value::Float(x)) => new_ref(&Value::Float(x)),
         Some(Value::Int(i)) => match i.to_f64() {
             Some(x) => new_ref(&Value::Float(x)),
@@ -1946,58 +1982,95 @@ pub unsafe extern "C" fn PyNumber_Float(a: PyObjPtr) -> PyObjPtr {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_Long(o: PyObjPtr) -> PyObjPtr {
-    let Some(v) = value_of(o) else {
-        err_set("SystemError", "PyNumber_Long: NULL operand");
-        return std::ptr::null_mut();
-    };
-    match v {
-        Value::Int(_) => new_ref(&v),
-        Value::Bool(b) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(if b {
-            1
-        } else {
-            0
-        }))),
-        Value::Float(x) => {
-            // PyNumber_Long on a float TRUNCATES toward zero (measured).
-            let t = x.trunc();
-            if !x.is_finite() {
-                err_set(
-                    "OverflowError",
-                    "cannot convert float infinity/nan to integer",
-                );
-                return std::ptr::null_mut();
-            }
-            if t >= i64::MAX as f64 || t <= i64::MIN as f64 {
-                // Exact big route (the FromDouble decomposition).
-                // SAFETY: PyLong_FromDouble takes an f64 by value — no pointer preconditions;
-                // the C-ABI boundary marker is the extern fn itself.
-                return unsafe { PyLong_FromDouble(t) };
-            }
-            new_ref(&Value::Int(ap_obj::int::Int::from_i64(t as i64)))
+    // t5-scalar: the foreign-token wrapper face (unwrap_scalar_wrapper) —
+    // np.int64(5) instances park the scalar under __value__; the UBYTE_setitem
+    // int() conversion of the identity reached the wrapper as an Opaque
+    // ('object') and TypeError'd. CPython reads nb_int on the REAL scalar;
+    // we read the parked scalar.
+    match number_value_of(o) {
+        None => {
+            err_set("SystemError", "PyNumber_Long: NULL operand");
+            return std::ptr::null_mut();
         }
-        Value::Str(s) => {
-            // int(str) parses (base 10); CPython raises ValueError on junk.
-            match s.as_str().trim().parse::<i64>() {
-                Ok(n) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(n))),
-                Err(_) => {
+        Some(v) => match v {
+            Value::Int(_) => new_ref(&v),
+            Value::Bool(b) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(if b {
+                1
+            } else {
+                0
+            }))),
+            Value::Float(x) => {
+                // PyNumber_Long on a float TRUNCATES toward zero (measured).
+                let t = x.trunc();
+                if !x.is_finite() {
                     err_set(
-                        "ValueError",
-                        format!("invalid literal for int() with base 10: '{}'", s.as_str()),
+                        "OverflowError",
+                        "cannot convert float infinity/nan to integer",
                     );
-                    std::ptr::null_mut()
+                    return std::ptr::null_mut();
+                }
+                if t >= i64::MAX as f64 || t <= i64::MIN as f64 {
+                    // Exact big route (the FromDouble decomposition).
+                    // SAFETY: PyLong_FromDouble takes an f64 by value — no pointer preconditions;
+                    // the C-ABI boundary marker is the extern fn itself.
+                    return unsafe { PyLong_FromDouble(t) };
+                }
+                new_ref(&Value::Int(ap_obj::int::Int::from_i64(t as i64)))
+            }
+            Value::Str(s) => {
+                // int(str) parses (base 10); CPython raises ValueError on junk.
+                match s.as_str().trim().parse::<i64>() {
+                    Ok(n) => new_ref(&Value::Int(ap_obj::int::Int::from_i64(n))),
+                    Err(_) => {
+                        err_set(
+                            "ValueError",
+                            format!("invalid literal for int() with base 10: '{}'", s.as_str()),
+                        );
+                        std::ptr::null_mut()
+                    }
                 }
             }
-        }
-        other => {
-            err_set(
-                "TypeError",
-                format!(
-                    "int() argument must be a string or a number, not '{}'",
-                    other.type_name()
-                ),
-            );
-            std::ptr::null_mut()
-        }
+            other => {
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    let ob_type =
+                        unsafe { std::ptr::read_unaligned((o as usize + 0x8) as *const usize) };
+                    let vt_repr = match value_of(o) {
+                        Some(v) => ap_obj::ops::repr(&v).unwrap_or_else(|_| "<?repr?>".to_string()),
+                        None => "<no value>".to_string(),
+                    };
+                    let cell = crate::exports_typelayout::LAYOUT_NAMES
+                        .iter()
+                        .find(|n| {
+                            crate::exports_alias::cell_address(n)
+                                .map(|a| a == ob_type)
+                                .unwrap_or(false)
+                        })
+                        .copied();
+                    eprintln!(
+                    "[t5scalar] PyNumber_Long FAIL operand type={} repr={vt_repr:?} h={:#x} ob_type={:#x} cell={cell:?} tp_name={:?} minted={} htinst={} origin={:?}",
+                    other.type_name(),
+                    o as usize,
+                    ob_type,
+                    crate::exports_pyfunc::foreign_type_name(ob_type as CeHandle),
+                    crate::state::is_minted(o as CeHandle),
+                    crate::state::is_heaptype_instance(o as CeHandle),
+                    crate::state::mint_origin_of(o as usize),
+                );
+                    let bt = std::backtrace::Backtrace::force_capture().to_string();
+                    for l in bt.lines().skip(1).take(8) {
+                        eprintln!("[t5scalar]   {}", l.trim());
+                    }
+                }
+                err_set(
+                    "TypeError",
+                    format!(
+                        "int() argument must be a string or a number, not '{}'",
+                        other.type_name()
+                    ),
+                );
+                std::ptr::null_mut()
+            }
+        },
     }
 }
 

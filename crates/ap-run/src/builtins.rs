@@ -999,6 +999,24 @@ pub fn builtin_int(interp: &Interpreter, args: &[Value]) -> BResult {
         }
         1 => {
             let v = &args[0];
+            // t5-scalar (gh #189 band): a foreign-token scalar WRAPPER (the
+            // classes.rs is_foreign_class_token instantiate arm parks the
+            // construction arg under __value__ — np.int64(5) etc). CPython's
+            // int() reads nb_int on the real scalar; read the parked scalar.
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    let parked = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__value__")));
+                    if let Some(pv @ (Value::Int(_) | Value::Float(_) | Value::Bool(_))) =
+                        parked.clone()
+                    {
+                        return builtin_int(interp, std::slice::from_ref(&pv));
+                    }
+                }
+            }
             match v {
                 // W111: int-derived instances (IntEnum members) int() to
                 // their __ap_int__ payload (CPython int.__int__); WITHOUT a
@@ -1172,6 +1190,20 @@ fn parse_int_str(interp: &Interpreter, text: &str, base: u32) -> BResult {
 
 /// float(v): str parse (inf/nan/underscores), int conversion (OverflowError).
 pub fn builtin_float(args: &[Value]) -> BResult {
+    // t5-scalar (gh #189 band): the foreign-token __value__ wrapper face
+    // (np.float64(x) instances — mirror the int() arm above).
+    if let Some(Value::Obj(o)) = args.first() {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            let parked = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__value__")));
+            if let Some(pv @ (Value::Int(_) | Value::Float(_) | Value::Bool(_))) = parked.clone() {
+                return builtin_float(&[pv]);
+            }
+        }
+    }
     match args.first() {
         None => Ok(Value::Float(0.0)),
         Some(Value::Float(f)) => Ok(Value::Float(*f)),
@@ -1211,6 +1243,26 @@ fn parse_float_str(text: &str) -> BResult {
 
 /// bool(v): truthiness; with no args False.
 pub fn builtin_bool(args: &[Value]) -> BResult {
+    // t5-scalar (gh #189 band): the foreign-token __value__ wrapper face —
+    // bool(np.bool_(True)) / bool(np.int64(0)) read the parked scalar
+    // (CPython: nb_bool on the real scalar).
+    if let Some(Value::Obj(o)) = args.first() {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            let parked = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__value__")));
+            if let Some(pv @ (Value::Int(_) | Value::Float(_) | Value::Bool(_))) = parked.clone() {
+                return Ok(Value::Bool(match &pv {
+                    Value::Bool(b) => *b,
+                    Value::Int(i) => !matches!(i.to_i64(), Some(0) | None),
+                    Value::Float(f) => *f != 0.0,
+                    _ => unreachable!("matched scalar above"),
+                }));
+            }
+        }
+    }
     if let Some(Value::Obj(o)) = args.first() {
         // 02.04 completion: weak containers are falsy when empty.
         if o.kind == ap_obj::ObjKind::Opaque && crate::gcsupport::is_weak_container(&o.name) {

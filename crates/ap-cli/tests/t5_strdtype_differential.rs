@@ -179,11 +179,16 @@ except Exception as e:
     print("DTYPES-REGISTERED", len(registered))
     # The t5-addloop gate: the exec slot must be PAST BOTH the ctor wall
     # ("created class without payload") AND the AddLoop tuple-layout wall
-    # ("Info must be a tuple"). The classified next stop is the numpy
-    # scalar-construction semantics wall (np.int64(5) -> int() semantics
-    # inside InitOperators) — surfaced as "int() argument must be a string
-    # or a number" through the import error text.
-    stops = ("created class without payload", "Info must be a tuple")
+    # ("Info must be a tuple"). The t5-scalar leaf moved the stop again:
+    # the scalar-construction wall ("int() argument must be a string or a
+    # number") is GONE; the chain now stops at PyArray_Pack's identity
+    # range check ("Python integer -1 out of bounds for <foreign object>")
+    # — the descrfunc band's next leaf.
+    stops = (
+        "created class without payload",
+        "Info must be a tuple",
+        "int() argument must be a string or a number",
+    )
     print("NEXT-WALL", "PAST-ADDLOOP" if not any(s in chain for s in stops) else "WALL")
 "#,
         sp = site_packages(),
