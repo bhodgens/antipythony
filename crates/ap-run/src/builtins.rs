@@ -3111,9 +3111,22 @@ fn int_arg(args: &[Value], name: &str) -> Result<Int, Flow> {
 fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
     use num_bigint::BigUint;
     use num_traits::Zero;
-    let mag: BigUint = match i {
-        ap_obj::Int::Smi(v) => BigUint::from(v.unsigned_abs()),
-        ap_obj::Int::Big(b) => b.magnitude().clone(),
+    let mag: &BigUint = match i {
+        ap_obj::Int::Smi(v) => {
+            // Small values: format directly, no BigUint allocation (the old
+            // path built one per hex() call even for an i64).
+            if base == 16 {
+                return format!("{:x}", v.unsigned_abs());
+            }
+            if base == 8 {
+                return format!("{:o}", v.unsigned_abs());
+            }
+            return format!("{:b}", v.unsigned_abs());
+        }
+        // Int::Big invariant: never holds an smi-range value, so the
+        // magnitude is non-zero. Borrow without cloning (lifecycle fix: the
+        // old path deep-cloned the whole BigUint per call).
+        ap_obj::Int::Big(b) => b.magnitude(),
     };
     if mag.is_zero() {
         return "0".to_string();
@@ -3124,15 +3137,46 @@ fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
         8 => 3usize,
         _ => 1usize,
     };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let total_bits = mag.bits() as usize;
     let ndigits = total_bits.div_ceil(bits);
-    let mut out = vec![b'0'; ndigits];
-    // Materialize the limbs once and index per output digit: digit d lives at
-    // global bits [d*bits, d*bits+bits), so extraction is O(1) per digit and
-    // O(n) overall. (Do NOT iterate limbs and scatter — digits straddle limb
-    // boundaries whenever bits does not divide 32, e.g. octal, which is where
-    // the first cut went wrong; and do NOT call .nth(k) on the forward-only
-    // limb iterator per step — that re-walks from the start, O(n^2).)
+    if base == 16 {
+        // Fast path (hex): one pass, exact length, nibble table, no straddle
+        // case (4 | 64). The top limb holds the MOST significant digits:
+        // its low nibble sits at out[15 - top_skip]... rather, its nibbles
+        // occupy out[0..16-top_skip) with out[0] most-significant; each
+        // lower limb fills the next full 16-slot block left-to-right.
+        let limbs: Vec<u64> = mag.iter_u64_digits().collect();
+        let nlimbs = limbs.len();
+        let top_bits = total_bits - (nlimbs - 1) * 64; // 1..=64
+        let top_skip = (64 - top_bits) / 4; // leading zero nibbles of top limb
+        debug_assert_eq!(ndigits, (nlimbs - 1) * 16 + (16 - top_skip));
+        let mut out = vec![0u8; ndigits];
+        let mut top = limbs[nlimbs - 1];
+        let mut pos = 16 - top_skip;
+        while pos > 0 {
+            pos -= 1;
+            out[pos] = HEX[(top & 0xf) as usize];
+            top >>= 4;
+        }
+        let mut start = 16 - top_skip;
+        for limb in (0..nlimbs - 1).rev() {
+            let mut v = limbs[limb];
+            let mut pos = start + 16;
+            while pos > start {
+                pos -= 1;
+                out[pos] = HEX[(v & 0xf) as usize];
+                v >>= 4;
+            }
+            start += 16;
+        }
+        debug_assert_eq!(start, ndigits);
+        return String::from_utf8(out).unwrap_or_else(|_| "0".to_string());
+    }
+    // Generic path (bin/oct): digit d lives at global bits [d*bits,
+    // d*bits+bits); O(1) per digit, straddle-safe. Do NOT iterate limbs and
+    // scatter — digits straddle limb boundaries when bits does not divide 64
+    // (octal), and do NOT .nth(k) the forward-only iterator per step (O(n^2)).
     let limbs = mag.to_u32_digits();
     let nlimbs = limbs.len();
     let limb_at = |idx: usize| -> u32 {
@@ -3142,6 +3186,7 @@ fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
             0
         }
     };
+    let mut out = vec![b'0'; ndigits];
     for d in 0..ndigits {
         let bit_lo = d * bits;
         let lb = bit_lo / 32;
