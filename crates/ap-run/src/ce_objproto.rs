@@ -137,7 +137,7 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
                 if let Value::Obj(to) = obj {
                     eprintln!(
                         "[t5on] C-FACE-ATTR-MISS kind={:?} obj_name={} attr={}",
-                        to.kind, to.name, name
+                        to.kind, to.name, name,
                     );
                 } else {
                     eprintln!(

@@ -29,7 +29,33 @@
 // ap-run/tests/common; share it here by path so both crates use one helper.
 #[path = "../../../ap-run/tests/common/diagnostic_env.rs"]
 pub mod diagnostic_env;
+// ONE shared helper-binary resolver (gh #71), same deal: ap-run owns the file,
+// ap-cli includes it by path. No crate keeps a private ladder any more.
 mod gate_watchdog;
+#[path = "../../../ap-run/tests/common/helper_bin.rs"]
+pub mod helper_bin;
+
+/// `antipythony` (debug) — see `helper_bin`.
+pub fn antipythony_bin() -> std::path::PathBuf {
+    helper_bin::antipythony()
+}
+
+/// `antipythony` (release).
+pub fn antipythony_release_bin() -> std::path::PathBuf {
+    helper_bin::antipythony_release()
+}
+
+/// `ap-run-eval` (debug).
+pub fn ap_run_eval_bin() -> std::path::PathBuf {
+    helper_bin::eval()
+}
+
+/// `ap-run-probe` (cargo-fresh debug, else release-with-strict-deadline, else
+/// debug). Fence suites that need the profile/deadline policy use
+/// `common/probe_bin.rs`, which wraps this.
+pub fn probe_bin_path() -> std::path::PathBuf {
+    helper_bin::probe()
+}
 
 use std::os::fd::AsFd as _;
 use std::os::fd::AsRawFd as _;
@@ -106,6 +132,82 @@ pub fn reference_or_skip() -> Option<&'static str> {
         panic!("reference interpreter not found (AP_REQUIRE_REFERENCE=1)");
     }
     eprintln!("SKIP: python3.14 not found");
+    None
+}
+
+/// CPython build flags (`--includes` / `--ldflags --embed`) for the
+/// reference-compile arm of the dual-build differential suites.
+///
+/// Issue #115 (fail-closed prerequisite): the old per-suite copies returned
+/// `None` on ANY config failure and the caller silently `return`ed, so a
+/// runner with the interpreter but no usable config tool (or a config that
+/// exits nonzero) reported GREEN without exercising the extension behavior.
+/// Under `AP_REQUIRE_REFERENCE=1` (CI) a missing/failing config is now a hard
+/// failure; locally it prints a visible `SKIP:` line first. This honors the
+/// same master.md "Skip policy" contract as `reference_or_skip`.
+///
+/// Tool discovery mirrors build_ext_gate's CI-proven policy: try the PATH
+/// `python3.14-config` first, then the sibling of the resolved reference
+/// interpreter (`{py}-config`) — hostedtoolcache layouts put the config tool
+/// next to the binary but not always on PATH (Linux CI run 46742552497
+/// greened build_ext_gate exactly through this fallback).
+pub fn cpy_compile_args_or_prereq() -> Option<(String, String)> {
+    static CFG: OnceLock<Option<(String, String)>> = OnceLock::new();
+    let cached = CFG.get_or_init(|| {
+        let mut progs: Vec<String> = vec!["python3.14-config".to_string()];
+        if let Some(py) = discover() {
+            let derived = format!("{py}-config");
+            if !progs.contains(&derived) {
+                progs.push(derived);
+            }
+        }
+        let mut last_err = String::from("no python3.14-config candidate resolved");
+        for prog in progs {
+            let inc = std::process::Command::new(&prog).arg("--includes").output();
+            let ld = std::process::Command::new(&prog)
+                .arg("--ldflags")
+                .arg("--embed")
+                .output();
+            match (inc, ld) {
+                (Ok(inc), Ok(ld)) if inc.status.success() && ld.status.success() => {
+                    return Some((
+                        String::from_utf8_lossy(&inc.stdout).trim().to_string(),
+                        String::from_utf8_lossy(&ld.stdout).trim().to_string(),
+                    ));
+                }
+                (Ok(inc), Ok(ld)) => {
+                    last_err = format!(
+                        "{prog} exited nonzero: --includes rc={:?} stderr={} | --ldflags --embed rc={:?} stderr={}",
+                        inc.status.code(),
+                        String::from_utf8_lossy(&inc.stderr).trim(),
+                        ld.status.code(),
+                        String::from_utf8_lossy(&ld.stderr).trim(),
+                    );
+                }
+                (inc, ld) => {
+                    if let Err(e) = inc {
+                        last_err = format!("{prog} --includes spawn failed: {e}");
+                    }
+                    if let Err(e) = ld {
+                        last_err = format!("{prog} --ldflags --embed spawn failed: {e}");
+                    }
+                }
+            }
+        }
+        eprintln!("cpython config prerequisite unavailable: {last_err}");
+        None
+    });
+    if cached.is_some() {
+        return cached.clone();
+    }
+    if require_reference() {
+        panic!(
+            "python3.14-config unavailable or failing (AP_REQUIRE_REFERENCE=1) — \
+             the CPython reference-compile arm cannot run; install the python3.14 \
+             dev headers/config tool (issue #115 fail-closed policy)"
+        );
+    }
+    eprintln!("SKIP: python3.14-config not available");
     None
 }
 

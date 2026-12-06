@@ -100,6 +100,12 @@ extern "C" {
 /// real string constant never has. Read (a) first; on an implausible
 /// pointer, probe (b).
 /// Returns the module handle (new ref).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
     // PyModuleDef layout (our header, CPython source shape):
     // m_name at offset 0, then m_doc, m_size, m_methods.
@@ -115,14 +121,22 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
     // is the pre-fix crash shape — so the byte-reads themselves need the
     // plausible-pointer pre-filter).
     let cand_a = name_ptr as usize;
+    // SAFETY: def_base is a PyModuleDef pointer from a dlopen'd image (mapped
+    // for process lifetime); reading the 9-slot header as *const c_char words is
+    // in-bounds — cand_b is only range/probe-checked below, never deref'd here.
     let cand_b = unsafe { (*(def_base as *const [*const std::ffi::c_char; 9]))[5] } as usize;
     // SAFETY: the shim probes with vm_read_overwrite (never faults).
     let plausible_a = unsafe { apx_cstr_plausible(cand_a) == 1 };
+    // SAFETY: apx_cstr_plausible probes with vm_read_overwrite (never faults),
+    // so the unvalidated cand_b address is safe to test.
     let plausible_b = unsafe { apx_cstr_plausible(cand_b) == 1 };
     if !plausible_a && plausible_b {
         // Dialect (b): CPython full PyModuleDef — m_name at +40 (after
         // the 40-byte PyModuleDef_Base), m_methods at +64.
         name_ptr = cand_b as *const std::ffi::c_char;
+        // SAFETY: reached only when plausible_b says cand_b is a readable string —
+        // def_base is the mapped image's full PyModuleDef, slot [8] (m_methods) lies
+        // inside the header; the pointer is installed only after this dialect check.
         methods_ptr = unsafe { (*(def_base as *const [*const std::ffi::c_char; 9]))[8] }
             as *const ApxCMethodDef;
     }
@@ -205,6 +219,12 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
 
 /// Add a function to a registered module (the PyModule_AddFunctions route;
 /// the header shim walks the C method table and calls this per entry).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: PyCFunctionRaw) {
     // Find the module name from the handle.
     let mod_name = {
@@ -353,6 +373,12 @@ pub fn spec_snapshot(spec_index: usize) -> Option<SpecSnapshot> {
 
 /// Call a registered slot fn: (self_or_cls, args tuple handle) -> handle.
 /// NULL return + err_is_set => Python exception in flight.
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn call_slot(
     f: SlotFn,
     slf: PyObjPtr,

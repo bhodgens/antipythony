@@ -720,6 +720,8 @@ pub extern "C" fn PyEval_GetFrameLocals() -> PyObjPtr {
 
 /// CPython's Py_tracefunc: (PyObject *obj, PyFrameObject *frame, int what,
 /// PyObject *arg) -> int.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed/read as CPython's tstate trace function pointer.
 pub type PyTracefunc = Option<unsafe extern "C" fn(usize, usize, c_int, usize) -> c_int>;
 
 /// The recorded profile hook (process cell; no dispatch path exists —
@@ -846,6 +848,8 @@ fn mint_thread_state() -> *mut u64 {
     // instead we mint HERE and push the row so both faces share one dict).
     let layout = std::alloc::Layout::from_size_align(64, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+    // SAFETY: 64/8 layout is size/align-valid; the null case takes the Box
+    // fallback below, so raw is only used non-null.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     if raw.is_null() {
         let b = Box::new(0u64);
@@ -860,6 +864,8 @@ fn mint_thread_state() -> *mut u64 {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push((raw as usize, cell as usize));
+    // SAFETY: raw is the live 64-byte allocation above (null path returned);
+    // +0x10 is inside it and cell is a live minted dict-handle address.
     unsafe { *(raw.add(0x10) as *mut usize) = cell as usize };
     raw as *mut u64
 }
@@ -1275,8 +1281,12 @@ pub extern "C" fn apx_gilstate_depth() -> usize {
 // ---------------------------------------------------------------------------
 
 /// CPython's visitproc: int (*)(PyObject *, void *).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the GC visitproc shape handed to foreign traverse callers.
 pub type Visitproc = Option<unsafe extern "C" fn(usize, usize) -> c_int>;
 /// CPython's freefunc: void (*)(void *).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the obj free-function slot shape.
 pub type Freefunc = Option<unsafe extern "C" fn(*mut std::ffi::c_void)>;
 
 /// The attrs Gc<PyDict> behind a handle (the managed dict), or None when
@@ -1297,6 +1307,13 @@ fn managed_dict_of(obj: PyObjPtr) -> Option<std::sync::Arc<ap_obj::dict::PyDict>
 ///
 /// Empty the managed dict (the attrs store). NULL obj: CPython never sees
 /// it (callers deref); we no-op defensively.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_ClearManagedDict`
+/// must uphold the CPython contract this symbol implements.
+/// obj: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through managed_dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_ClearManagedDict(obj: PyObjPtr) {
     if obj.is_null() {
@@ -1532,6 +1549,8 @@ pub extern "C" fn apx_tryincref_enabled(op: PyObjPtr) -> c_int {
 /// CPython's _PyFrameEvalFunction: PyObject *(*)(PyThreadState *,
 /// _PyInterpreterFrame *, int). The frame token is opaque (identity only —
 /// no C consumer can deref our frame stubs).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the _PyInterpreterState frame-eval hook shape.
 pub type PyFrameEvalFunction = Option<unsafe extern "C" fn(usize, usize, c_int) -> PyObjPtr>;
 
 /// The recorded eval-frame hook (process cell; 0 == unset == the default
@@ -1693,7 +1712,16 @@ pub fn module_get_name_cstr_audit(h: crate::state::CeHandle) -> *const std::ffi:
     let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match name {
         Some(n) => {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            // gh #87 / t5_heapaudit pin: Rust str boxes are NOT
+            // NUL-terminated, so leaking into_boxed_str() handed C consumers
+            // (pybind def_submodule -> strlen) a pointer that reads off the
+            // exact-fit block. Leak an explicit terminator byte instead.
+            // (CString would reject embedded NULs; CPython module names are
+            // NUL-free by construction, and strlen semantics want the first
+            // NUL anyway, so the push-0 slice is the faithful shape.)
+            let mut bytes = n.into_bytes();
+            bytes.push(0);
+            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
             leaked.as_ptr() as *const std::ffi::c_char
         }
         None => std::ptr::null(),

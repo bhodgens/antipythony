@@ -187,6 +187,16 @@ pub extern "C" fn PyLong_GetNativeLayout() -> *const PyLongLayout {
 ///   digits = pointer to a leaked-per-export LSB-first u32 snapshot
 ///   (process-lifetime, the tracing-GC ownership posture; FreeExport
 ///   no-ops it), reserved = 0 (we never handed out a real ref).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_Export`
+/// must uphold the CPython contract this symbol implements.
+/// obj: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
+/// export_long: caller-allocated PyLongExport with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_Export(obj: PyObjPtr, export_long: *mut PyLongExport) -> c_int {
     let h = obj as CeHandle;
@@ -255,6 +265,13 @@ fn signed_value(neg: &bool, mag: &num_bigint::BigInt) -> Option<i64> {
 /// PyLong_FreeExport — on OUR arm the digits snapshot is process-lifetime;
 /// reserved is always 0, so this is a no-op (identical observable behavior
 /// to CPython's DECREF on the reserved arm: nothing the caller can probe).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FreeExport`
+/// must uphold the CPython contract this symbol implements.
+/// _export_long: caller-allocated PyLongExport with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FreeExport(_export_long: *mut PyLongExport) {
     // CPython drops the _reserved NEW ref. We never set one (digits are
@@ -310,6 +327,13 @@ pub fn fits_in_n_bits(v: i64, n: usize) -> bool {
 ///   adjustments (negative 0x80...00 and positive-MSB under UNS).
 /// All n bytes are written unless an error is raised (CPython's stated
 /// invariant); on Overflow res still names the needed size.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_AsNativeBytes`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator; the int_parts expect ABORTS
+/// only if the expect_int guard above is defeated (a checked invariant).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsNativeBytes(
     vv: PyObjPtr,
@@ -538,6 +562,12 @@ unsafe fn compact_path(
 /// signed?)` where signed = !(flags == -1 || flags & UNS). n == 0 -> int 0.
 /// The signed interpretation is CPython's 2's-complement reader: sign from
 /// the MSB of the top byte, leading-significant-byte trim, sign-extension.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromNativeBytes`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromNativeBytes(
     buffer: *const c_void,
@@ -557,6 +587,12 @@ pub unsafe extern "C" fn PyLong_FromNativeBytes(
 }
 
 /// PyLong_FromUnsignedNativeBytes — always unsigned.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromUnsignedNativeBytes`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromUnsignedNativeBytes(
     buffer: *const c_void,
@@ -654,6 +690,12 @@ unsafe fn from_byte_array(
 /// process-global table; 0 on failure). The digits area is a heap Vec the
 /// caller fills through the returned pointer (u32 digits, 30-bit values,
 /// LSB first).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLongWriter_Create`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLongWriter_Create(
     negative: c_int,
@@ -710,6 +752,15 @@ pub unsafe extern "C" fn PyLongWriter_Create(
 
 /// PyLongWriter_Finish: normalize (trim leading zero digits), build the
 /// signed bigint, retire the writer. Returns the int handle.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLongWriter_Finish`
+/// must uphold the CPython contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyLongWriter_Finish(writer: usize) -> PyObjPtr {
     // The caller wrote digits through the raw pointer handed out at
@@ -745,6 +796,14 @@ pub unsafe extern "C" fn PyLongWriter_Finish(writer: usize) -> PyObjPtr {
 }
 
 /// PyLongWriter_Discard: retire without building.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLongWriter_Discard`
+/// must uphold the CPython contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyLongWriter_Discard(writer: usize) {
     let mut g = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
@@ -782,10 +841,15 @@ static WRITERS: std::sync::Mutex<Vec<WriterState>> = std::sync::Mutex::new(Vec::
 // ===========================================================================
 
 /// The C traverse fn ABI (CPython traverseproc): (self, visit, arg) -> 0.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — values come only from gc_traverse_register (the FromSpec band's
+// own tp_traverse registrations) and are called with a live self handle.
 pub type TraverseProc =
     unsafe extern "C" fn(self_h: PyObjPtr, visit: TraverseVisit, arg: *mut c_void) -> c_int;
 
 /// The visit fn we hand the C traverse: (visited, closure) -> 0.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — handed to C tp_traverse as the visit callback (gc_visit_fn's shape).
 pub type TraverseVisit = unsafe extern "C" fn(visited: PyObjPtr, closure: *mut c_void) -> c_int;
 
 /// One visit callback record. The closure carries the payload key; visits
@@ -803,6 +867,11 @@ thread_local! {
 
 /// The visit fn handed to C traverse calls. Resolves the visited handle to
 /// its runtime object address (the GC registry key shape) and records it.
+// SAFETY: invoked ONLY as the `visit` argument of a C tp_traverse (the
+// traverse site pins that contract): `visited` is a live ce handle (traverse
+// walks our own references) and null is skipped below; `closure` is the
+// &mut VisitCtx this crate passed in — the only alias, single-threaded under
+// the worker-serialization protocol.
 unsafe extern "C" fn gc_visit_fn(visited: PyObjPtr, closure: *mut c_void) -> c_int {
     let ctx = &mut *(closure as *mut VisitCtx);
     let h = visited as CeHandle;
@@ -910,6 +979,14 @@ pub fn traverse_registered_keys() -> Vec<usize> {
 /// handle layer (no raw C memory holds heap pointers by construction —
 /// the visitor bridge makes the EDGES visible instead). The return is an
 /// untracked-at-birth handle (CPython: GC_NEW is untracked until Track).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GC_New`
+/// must uphold the CPython contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GC_New(basicsize: isize) -> PyObjPtr {
     // CPython's PyObject_GC_New(type) takes a TYPE; the FromSpec emission
@@ -924,20 +1001,46 @@ pub unsafe extern "C" fn PyObject_GC_New(basicsize: isize) -> PyObjPtr {
 
 /// PyObject_GC_Track — a no-op on the handle layer (handles are process-
 /// lifetime; tracking = "the GC may see me", which is always true here).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GC_Track`
+/// must uphold the CPython contract this symbol implements.
+/// _o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GC_Track(_o: PyObjPtr) {}
 
 /// PyObject_GC_UnTrack — no-op (see Track).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GC_UnTrack`
+/// must uphold the CPython contract this symbol implements.
+/// _o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GC_UnTrack(_o: PyObjPtr) {}
 
 /// PyObject_GC_Del — no-op free (tracing GC owns memory; the handle layer
 /// never frees, matching the S0 DECREF posture).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GC_Del`
+/// must uphold the CPython contract this symbol implements.
+/// _o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GC_Del(_o: PyObjPtr) {}
 
 /// PyObject_GC_UnRegister — apx extension (the conservation probe's
 /// unregister seam; not a CPython symbol).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_GC_TraverseRegister`
+/// must uphold the CPython/pybind11 contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn apx_GC_TraverseRegister(
     payload_key: usize,
@@ -947,6 +1050,14 @@ pub unsafe extern "C" fn apx_GC_TraverseRegister(
     0
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_GC_TraverseUnregister`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn apx_GC_TraverseUnregister(payload_key: usize) -> c_int {
     gc_traverse_unregister(payload_key);

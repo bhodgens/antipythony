@@ -479,6 +479,36 @@ impl Int {
         }
     }
 
+    /// P08: Python ordering WITHOUT cloning payloads — the P08 sort leaf's
+    /// reference comparator. `cmp_int` above deep-clones both BigInts
+    /// (`to_big`) per comparison; this version compares `Big: Ord` through
+    /// the shared Arcs and resolves the mixed Smi/Big arms exactly WITHOUT
+    /// allocation via the `Int::Big` normalization invariant (a Big is
+    /// never within [-2^59, 2^59), so any Smi outranks every negative Big
+    /// and ranks under every non-negative Big). Semantically identical to
+    /// `cmp_int` on every input.
+    #[must_use]
+    pub fn cmp_ref(&self, other: &Int) -> Ordering {
+        match (self, other) {
+            (Int::Smi(a), Int::Smi(b)) => a.cmp(b),
+            (Int::Big(a), Int::Big(b)) => (**a).cmp(&**b),
+            (Int::Smi(_), Int::Big(b)) => {
+                if b.is_negative() {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Int::Big(a), Int::Smi(_)) => {
+                if a.is_negative() {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        }
+    }
+
     /// Python `==` (exact across widths; `2**60 == 2**60` regardless of arm).
     pub fn eq_int(&self, other: &Int) -> bool {
         self.cmp_int(other) == Ordering::Equal

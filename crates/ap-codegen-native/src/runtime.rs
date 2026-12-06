@@ -1040,6 +1040,21 @@ static TIER1_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static TIER1_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TIER1_SIDE_EXITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// P09 tier-1 Stage A: subscript helper-dispatch counters (probe surface
+// for the before/after report; Relaxed — never read in the hot path).
+static SUBSCRIPT_DICT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBSCRIPT_GENERIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of the subscript dispatch counters `(dict_hits, generic)` for
+/// probes/tests (APX_TIER1_STATS reads these via [`tier1_stats_line`]).
+pub fn subscript_dispatch_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        SUBSCRIPT_DICT_HITS.load(Ordering::Relaxed),
+        SUBSCRIPT_GENERIC.load(Ordering::Relaxed),
+    )
+}
+
 /// Snapshot of the tier-1 counters `(installs, regions, side_exits)` for
 /// tests and probes. Installs/regions are compile-time counts (one install
 /// per Tier1Func with a non-empty typed region); side_exits is the runtime
@@ -1079,7 +1094,7 @@ pub fn tier1_stats_enabled() -> bool {
 /// Flattened host subscript-reader signature: `Err` carries the rendered
 /// "Class: message" text (the Flow::Raise rendering flattened — the
 /// codegen seam reconstructs the Python exception from it).
-type HostSubscriptGet =
+pub type HostSubscriptGet =
     fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
 
 /// Subscript read (S-01-15) — routed through the host seam via the ctx
@@ -1137,14 +1152,26 @@ pub fn set_subscript_set_fn(f: Option<HostSubscriptSet>) {
 
 /// `obj[key] = v` — boxed protocol store (dict.build loop shape).
 #[export_name = "apjit_h_set_subscript"]
-pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32) -> HelperStatus {
+pub extern "C" fn h_set_subscript(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    v: u32,
+) -> HelperStatus {
     let o = ctx.slots[obj as usize].clone();
     let k = ctx.slots[idx as usize].clone();
     let val = ctx.slots[v as usize].clone();
     let f = SUBSCRIPT_SET_FN.read().ok().and_then(|g| *g);
     match f {
         Some(f) => match f(&o, &k, &val) {
-            Ok(()) => 0,
+            Ok(()) => {
+                // P09 tier-1 Stage B: record the (obj_tag, key_tag) pair
+                // on success — the same feedback the read site feeds
+                // (Stage C consumes store-site cells).
+                ic_record_tag(ctx, slot, &o, Some(&k));
+                0
+            }
             Err(class_msg) => {
                 // class_msg is "Class: message" (the Flow::Raise rendering
                 // convention — same as h_subscript's reader). Class-name
@@ -1180,32 +1207,176 @@ pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32)
     }
 }
 
+// ---------------------------------------------------------------------------
+// P09 tier-1 Stage A — dict-specialized subscript read.
+//
+// The Subscript site now owns a feedback slot (SiteKind::Subscript) that
+// records the (obj_tag, key_tag) pair on the SUCCESS path of the generic
+// helper. Dispatch is snapshot-keyed, same shape as the BinOp site: the
+// recorded pair is (TypeTag, u8) packed into the fn-pointer key —
+// (Dict, IntI64) | (Dict, Str) → the specialized helper; anything else →
+// the generic host seam. The specialized helper reads the Gc<PyDict>
+// DIRECTLY (no fn-pointer RwLock per call, no Key enum mint, no
+// unhashable scan), reusing the dict.rs get_hashed probe and the exact
+// Flow::Raise KeyError rendering so error text stays byte-identical with
+// methods::subscript_get.
+// ---------------------------------------------------------------------------
+
+/// Specialized-helper fn-pointer key: obj tag (8 bits) | key tag (8 bits).
+/// (TypeTag::Dict, TypeTag::IntI64) = 6 | (2<<8); (Dict, Str) = 6 | (5<<8).
+const SUBSCRIPT_DICT_INT_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::IntI64 as u64) << 8);
+const SUBSCRIPT_DICT_STR_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::Str as u64) << 8);
+
+/// Specialized dict subscript read: `Err` carries "Class: message".
+type HostSubscriptDict =
+    fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
+
+static SUBSCRIPT_DICT_FN: std::sync::RwLock<Option<HostSubscriptDict>> =
+    std::sync::RwLock::new(None);
+
+/// Lock-free mirror of SUBSCRIPT_DICT_FN for the hot path: the fn pointer
+/// is written ONCE at JIT init (before any JIT'd body runs), so a relaxed
+/// AtomicPtr load replaces the RwLock read the dispatch would otherwise
+/// pay per call (Stage A spec: no fn-pointer RwLock in the helper path).
+/// 0 = unwired (dispatch falls back to the generic seam).
+static SUBSCRIPT_DICT_PTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the dict-specialized subscript reader (ap-run calls once at
+/// JIT init; None = unwired → the generic seam handles every site).
+pub fn set_host_subscript_dict(f: Option<HostSubscriptDict>) {
+    if let Ok(mut g) = SUBSCRIPT_DICT_FN.write() {
+        *g = f;
+        let raw = match f {
+            // Keep the Option value alive forever once installed (the
+            // RwLock owns it; the AtomicU64 only mirrors the address).
+            Some(func) => func as usize as u64,
+            None => 0,
+        };
+        SUBSCRIPT_DICT_PTR.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The wired specialized reader, read lock-free (None while unwired or
+/// before init — both route to the generic seam).
+#[inline]
+fn subscript_dict_fn() -> Option<HostSubscriptDict> {
+    let raw = SUBSCRIPT_DICT_PTR.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was minted from a `fn` pointer stored by
+    // set_host_subscript_dict and never uninstalled (fn pointers are
+    // plain addresses; transmuting the same usize back is identity).
+    Some(unsafe { std::mem::transmute::<u64, HostSubscriptDict>(raw) })
+}
+
+/// Snapshot-keyed dispatch probe: does the recorded (obj_tag, key_tag)
+/// pair at this site admit the dict-specialized helper? (Wiring is
+/// checked by the caller against the SAME lock-free pointer load —
+/// one Acquire load per dispatch, no locks.)
+#[inline]
+fn subscript_dict_key_hot(cell: Option<&FeedbackCell>) -> bool {
+    let Some(cell) = cell else {
+        return false;
+    };
+    let Some((state, a, Some(b))) = cell.read() else {
+        return false;
+    };
+    if state != crate::feedback::FeedbackState::Mono {
+        return false;
+    }
+    let key = a as u64 | ((b as u64) << 8);
+    key == SUBSCRIPT_DICT_INT_KEY || key == SUBSCRIPT_DICT_STR_KEY
+}
+
+/// The dict-specialized read itself lives in ap-run (methods.rs dict arm);
+/// ap-run installs it via [`set_host_subscript_dict`]. This helper is the
+/// boxed entry the dispatch target points at; it exists as a symbol so the
+/// helper table stays complete (nothing emits a direct call to it).
+#[export_name = "apjit_h_subscript_dict"]
+pub extern "C" fn h_subscript_dict(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
+    let Some(f) = subscript_dict_fn() else {
+        // Unwired (unit tests): fail over to the generic seam rather than
+        // parking — the generic path IS the correct semantics.
+        return h_subscript(ctx, slot, obj, idx, dst);
+    };
+    let o = ctx.slots[obj as usize].clone();
+    let k = ctx.slots[idx as usize].clone();
+    match f(&o, &k) {
+        Ok(v) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Same (class, msg) split as the generic seam: class_msg is
+            // the Flow::Raise rendering "Class: message" flattened.
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("KeyError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Class-name interning for the subscript helpers (the same leak-intern
+/// pattern jit_hook::intern_class uses — the error class vocabulary is
+/// small and closed). Lifted from inside h_subscript so BOTH arms share
+/// one table.
+fn intern_class_name(class: &str) -> &'static str {
+    thread_local! {
+        static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    INTERNED.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(s) = m.get(class) {
+            return *s;
+        }
+        let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
+        m.insert(class.to_string(), leaked);
+        leaked
+    })
+}
+
 #[export_name = "apjit_h_subscript"]
-pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -> HelperStatus {
+pub extern "C" fn h_subscript(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
     // Class-name interning: PyException::new takes a &'static str (the
     // same leak-intern pattern jit_hook::intern_class uses — the error
     // class vocabulary is small and closed).
-    fn intern_class(class: &str) -> &'static str {
-        thread_local! {
-            static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
-                std::cell::RefCell::new(std::collections::HashMap::new());
-        }
-        INTERNED.with(|m| {
-            let mut m = m.borrow_mut();
-            if let Some(s) = m.get(class) {
-                return *s;
-            }
-            let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
-            m.insert(class.to_string(), leaked);
-            leaked
-        })
-    }
     let o = ctx.slots[obj as usize].clone();
     let k = ctx.slots[idx as usize].clone();
+    // P09 tier-1 Stage A: snapshot-keyed dispatch — a MONO (Dict, Int|Str)
+    // cell routes to the specialized helper (which also records); any
+    // other state runs the generic host seam (which records too). First
+    // execution of a site is always generic (cell EMPTY → not hot). The
+    // wiring check is the SAME lock-free pointer load the helper body
+    // uses (one Acquire load per dispatch, no locks).
+    if subscript_dict_key_hot(ctx.ic_cell(slot)) && subscript_dict_fn().is_some() {
+        return h_subscript_dict(ctx, slot, obj, idx, dst);
+    }
     let f = SUBSCRIPT_GET_FN.read().ok().and_then(|g| *g);
+    SUBSCRIPT_GENERIC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match f {
         Some(f) => match f(&o, &k) {
             Ok(v) => {
+                // Stage-A feedback: record (obj_tag, key_tag) on success —
+                // the pair the dispatch probe keys on.
+                ic_record_tag(ctx, slot, &o, Some(&k));
                 ctx.slots[dst as usize] = v;
                 0
             }
@@ -1216,7 +1387,7 @@ pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -
                     Some((c, m)) => (c.to_string(), m.to_string()),
                     None => ("KeyError".to_string(), class_msg),
                 };
-                park_exc(ctx, PyException::new(intern_class(&class), msg))
+                park_exc(ctx, PyException::new(intern_class_name(&class), msg))
             }
         },
         None => park_exc(
@@ -1229,6 +1400,361 @@ pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -
                 ),
             ),
         ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P09 tier-1 Stage B — AugOp (augmented-assignment value op) + the guarded
+// dict-subscript family for region-eligible Subscript sites.
+//
+// AUGOP: the boxed helper routes through the SAME shared aug body the
+// tree-walker's AugAssign arm calls (ap-run's `aug_binop_value` — the
+// S-03-26 in-place protocol, __iX__ first), installed via the inverted
+// host seam (`set_host_augop`). Unwired (unit tests) → the plain binop
+// surface is used, which is the exact value for every operand pair whose
+// aug semantics do not differ (the typed fast path's guard admits only
+// those pairs; a list target's aliasing behavior lives only on the twin,
+// which takes the wired seam).
+//
+// GUARDED DICT FAMILY (region-member Subscript): four ctx-less or
+// slot-scoped helpers with the GUARD_FAIL_SENTINEL convention so the
+// typed emitter folds them into the guard_or_tail edges:
+//   - h_slot_dict_v: entry guard — a ctx slot must HOLD a dict.
+//   - h_global_dict_guard: entry guard for a global-name dict operand.
+//   - h_subscript_dict_t: the guarded get — obj slot must be a Dict AND
+//     the key must be an unboxed smi; on a hit the boxed value is cloned
+//     into the dst slot (write-through, the GC floor is preserved);
+//     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
+//   - h_set_subscript_dict_t: the guarded set over the same gate.
+// #172 discipline: the seam bodies take NO dict lock across a lockable-eq
+// pair — probe_safe's abstention replay (dict.rs) owns the lock story.
+// ---------------------------------------------------------------------------
+
+/// Host augmented-binop VALUE body (ap-run's shared `aug_binop_value`).
+type HostAugOp = fn(
+    op: i64,
+    cur: &ap_obj::value::Value,
+    rhs: &ap_obj::value::Value,
+) -> Result<ap_obj::value::Value, String>;
+
+static AUGOP_FN: std::sync::RwLock<Option<HostAugOp>> = std::sync::RwLock::new(None);
+
+/// Install the host aug body (ap-run calls once at JIT init).
+pub fn set_host_augop(f: Option<HostAugOp>) {
+    if let Ok(mut g) = AUGOP_FN.write() {
+        *g = f;
+    }
+}
+
+/// The augmented assignment VALUE op (`x op= e` lowering, P09 Stage B).
+/// `op` is a BinOp encoding ([`OP_ADD`] family). Success stores the result
+/// in `dst`; failure parks the exact tree-walker exception.
+#[export_name = "apjit_h_augop"]
+pub extern "C" fn h_augop(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) -> HelperStatus {
+    let cur = ctx.slots[a as usize].clone();
+    let rhs = ctx.slots[b as usize].clone();
+    let f = AUGOP_FN.read().ok().and_then(|g| *g);
+    let result = match f {
+        Some(f) => f(op, &cur, &rhs),
+        // Unwired (unit tests / AOT pre-init): the plain binop surface.
+        // Value-exact for every pair whose aug == plain (the only pairs
+        // the typed path admits); the twin owns the wired seam.
+        None => ap_obj::ops::binop(&cur, decode_binop(op), &rhs)
+            .map_err(|e| format!("{}: {}", e.class, e.message)),
+    };
+    match result {
+        Ok(v) => {
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("TypeError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Guard: ctx slot `idx` must HOLD a boxed dict (region-entry check for
+/// a subscript site whose obj operand is a local OR a global pre-loaded
+/// into the slot by the ordinary boxed `h_load_global` — the emitter
+/// emits that load first; a failed/absent global leaves `None` here, so
+/// the guard fails and the twin raises the exact NameError/TypeError).
+#[export_name = "apjit_h_slot_dict_v"]
+pub extern "C" fn h_slot_dict_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
+    match &ctx.slots[idx as usize] {
+        Value::Dict(_) => 1,
+        _ => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Host GUARDED dict get: obj (already re-checked Dict by the caller's tag
+/// load — the seam re-checks defensively), an UNBOXED smi key, boxed value
+/// out. `Err(msg)` → sentinel path. #172-safe: the dict reader body is
+/// probe_safe + replay (dict.rs owns the lock discipline).
+type HostDictGetI64 = fn(&ap_obj::value::Value, i64) -> Result<ap_obj::value::Value, String>;
+
+static DICT_GET_I64_FN: std::sync::RwLock<Option<HostDictGetI64>> = std::sync::RwLock::new(None);
+
+/// Install the guarded smi-key dict reader (ap-run at JIT init).
+pub fn set_host_dict_get_i64(f: Option<HostDictGetI64>) {
+    if let Ok(mut g) = DICT_GET_I64_FN.write() {
+        *g = f;
+    }
+}
+
+/// The GUARDED dict read (typed-region member): obj slot must be a Dict
+/// (re-checked HERE — the value-level guard convention: nothing is cached
+/// across executions), key must be an unboxed smi. HIT + smi value:
+/// returns the RAW i64 (the caller's SSA register — `total += d[i]` reads
+/// it directly) AND writes the boxed value into `dst` (write-through —
+/// the GC floor and the twin's recompute both see the same slot state).
+/// MISS / non-smi value / unhashable / non-dict → GUARD_FAIL_SENTINEL →
+/// the twin re-executes the block with exact semantics (exact KeyError
+/// text there; a non-smi VALUE deopts too — the typed aug consumer is
+/// smi-only by construction).
+#[export_name = "apjit_h_subscript_dict_t"]
+pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // smi domain: the unboxed key is an i64 register; a value outside the
+    // smi domain cannot exist here (producers are range-checked), but the
+    // defensive re-check keeps the seam total.
+    if !(ap_obj::int::SMI_MIN..=ap_obj::int::SMI_MAX).contains(&key) {
+        return GUARD_FAIL_SENTINEL;
+    }
+    let f = DICT_GET_I64_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key) {
+        // Only a smi-valued hit stays on the fast path (the SSA consumer
+        // is typed smi arithmetic); anything else → twin (exact).
+        Ok(Value::Int(ap_obj::Int::Smi(v))) => {
+            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::Smi(v));
+            v
+        }
+        _ => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Tier-1 loop-body leaf: the FUSED `d.get(k) is not None` typed seam.
+/// ONE probe: miss → bit 0; hit whose value is the None singleton → bit 0
+/// (`is not None` is False — exact); hit with any other value → bit 1.
+/// Non-dict receiver / unhashable key / seam unwired → GUARD_FAIL_SENTINEL
+/// (the cold twin recomputes the block with exact semantics). The result
+/// NEVER boxes: the bit feeds the region's Branch directly (the typed fast
+/// path's DictGet+IsNone pair folds to this call; see region.rs admission).
+#[export_name = "apjit_h_dict_get_isnone_t"]
+pub extern "C" fn h_dict_get_isnone_t(ctx: &mut ExecCtx, obj: u32, k: u32, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let key = ctx.slots[k as usize].clone();
+    let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // The composed route's exact terminal with default=None:
+    // d.get(&k).unwrap_or(None). The enter/exit_call recursion accounting
+    // pair rides the seam body (the tree fused arm runs the same pair).
+    match f(&Value::Dict(d.clone()), &key, &Value::None) {
+        Ok(v) => {
+            // Identity against the None singleton — a stored None IS the
+            // singleton (Value::None is a unit repr), so a discriminant
+            // check is the exact a_ptr_eq this shape needs.
+            let bit = if matches!(v, Value::None) { 0 } else { 1 };
+            // Write-through: the twin's recompute and the GC floor see the
+            // same slot state (the boxed d.get result the block produced).
+            ctx.slots[dst as usize] = v;
+            bit
+        }
+        Err(_) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// `x is None` / `x is not None` (tier-1 loop-body leaf): the boxed
+/// baseline arm. The SAME identity surface h_compare's CMP_IS/CMP_ISNOT
+/// arm uses (`a_ptr_eq`), negated for `is not` — byte-identical with the
+/// pre-existing Compare route for this exact shape (which compared against
+/// the boxed None singleton through the same function). The typed fast
+/// path never reaches here (its IsNone arm is a register compare; see
+/// clif.rs emit_fastpath_body).
+#[export_name = "apjit_h_is_none"]
+pub extern "C" fn h_is_none(ctx: &mut ExecCtx, a: u32, dst: u32, neg: i64) -> HelperStatus {
+    let v = ctx.slots[a as usize].clone();
+    let same = a_ptr_eq(&v, &Value::None);
+    ctx.slots[dst as usize] = Value::Bool(if neg != 0 { !same } else { same });
+    0
+}
+
+/// Host fused d.get body (ap-run's methods::call_method (Dict, "get")
+/// arm — `d.get(&k).unwrap_or(dv)`, the composed route's exact terminal).
+type HostDictGetMethod = fn(
+    &ap_obj::value::Value,
+    &ap_obj::value::Value,
+    &ap_obj::value::Value,
+) -> Result<ap_obj::value::Value, String>;
+
+static DICT_GET_METHOD_FN: std::sync::RwLock<Option<HostDictGetMethod>> =
+    std::sync::RwLock::new(None);
+
+/// Host fused d.get FALLBACK: a receiver whose runtime value is NOT a
+/// dict (os.environ etc. carry real .get methods) runs the composed
+/// route (attr mint + call) with the EXECUTING frame — byte-identical
+/// with the tree generic path. ctx rides in so the fallback reads the
+/// executing body's frame/interp from the HostState.
+pub type HostDictGetFallback = fn(
+    ctx: &mut ExecCtx,
+    obj: &ap_obj::value::Value,
+    k: &ap_obj::value::Value,
+    dv: &ap_obj::value::Value,
+    dst_slot: u32,
+) -> Result<(), PyException>;
+
+static DICT_GET_FALLBACK_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the non-dict fallback (ap-run calls once at JIT init; None =
+/// unwired → non-dict receivers park a fail-closed SystemError).
+pub fn set_host_dict_get_fallback(f: Option<HostDictGetFallback>) {
+    let raw = match f {
+        Some(func) => func as usize as u64,
+        None => 0,
+    };
+    DICT_GET_FALLBACK_FN.store(raw, std::sync::atomic::Ordering::Release);
+}
+
+/// The wired fallback, read lock-free (same minted-once discipline as
+/// SUBSCRIPT_DICT_PTR — never uninstalled).
+#[inline]
+fn dict_get_fallback_fn() -> Option<HostDictGetFallback> {
+    let raw = DICT_GET_FALLBACK_FN.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was minted from a `fn` pointer by
+    // set_host_dict_get_fallback and never uninstalled (transmuting the
+    // same usize back is identity).
+    Some(unsafe { std::mem::transmute::<u64, HostDictGetFallback>(raw) })
+}
+
+/// Install the fused d.get body (ap-run calls once at JIT init).
+pub fn set_host_dict_get_method(f: Option<HostDictGetMethod>) {
+    if let Ok(mut g) = DICT_GET_METHOD_FN.write() {
+        *g = f;
+    }
+}
+
+/// The FUSED `d.get(k[, dv])` (cfg `Inst::DictGet` lowering, P09 Stage B).
+/// (obj, key, dv, dst). Unwired (unit tests) → `d.get(k)` via the PyDict
+/// surface with the None default — the value-exact fast case; the wired
+/// seam (ap-run) replicates the tree fused arm's recursion accounting.
+#[export_name = "apjit_h_dict_get"]
+pub extern "C" fn h_dict_get(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    k: u32,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> HelperStatus {
+    let o = ctx.slots[obj as usize].clone();
+    let key = ctx.slots[k as usize].clone();
+    // Tier-1 loop-body leaf: the 1-arg shape carries no default slot — the
+    // None default is materialized HERE (the CFG used to mint Const(None)
+    // into the loop body, which poisoned the typed-region finder).
+    let default = if has_dv != 0 {
+        ctx.slots[dv as usize].clone()
+    } else {
+        Value::None
+    };
+    let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
+    let result = match f {
+        Some(f) => f(&o, &key, &default),
+        // Unwired: the direct PyDict::get probe. Byte-exact for the
+        // (Dict, hashable-key) shapes; an unhashable key must raise the
+        // dict TypeError — route those through the seam-only path by
+        // probing hashability first (mirrors hash_of's error text via
+        // the same PyException the tree raises).
+        None => match &o {
+            Value::Dict(d) => match ap_obj::ops::hash(&key) {
+                Ok(_) => Ok(d.get(&key).unwrap_or_else(|| default.clone())),
+                Err(e) => Err(format!("{}: {}", e.class, e.message)),
+            },
+            // Non-dict receiver at the fused inst (a Name receiver whose
+            // runtime value is a list/str/… — the bind-list shapes): the
+            // composed route's surface; unwired unit tests fail-closed.
+            _ => Err("SystemError: dict_get seam unwired for non-dict".to_string()),
+        },
+    };
+    // P09 Stage B: the "\0FALLBACK" marker — the wired seam found a
+    // non-dict receiver (os.environ etc.): run the composed route
+    // (attr mint + call) through the host fallback with the executing
+    // frame. Byte-identical with the tree generic path.
+    if matches!(&result, Err(m) if m == "\u{0}FALLBACK") {
+        return match dict_get_fallback_fn() {
+            Some(fb) => match fb(ctx, &o, &key, &default, dst) {
+                Ok(()) => 0,
+                Err(e) => park_exc(ctx, e),
+            },
+            None => park_exc(
+                ctx,
+                PyException::new(
+                    "SystemError",
+                    "dict_get fallback unwired for non-dict receiver",
+                ),
+            ),
+        };
+    }
+    match result {
+        Ok(v) => {
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("TypeError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Host GUARDED dict set: same gate shape as the get.
+type HostDictSetI64 = fn(&ap_obj::value::Value, i64, &ap_obj::value::Value) -> Result<(), String>;
+
+static DICT_SET_I64_FN: std::sync::RwLock<Option<HostDictSetI64>> = std::sync::RwLock::new(None);
+
+/// Install the guarded smi-key dict writer (ap-run at JIT init).
+pub fn set_host_dict_set_i64(f: Option<HostDictSetI64>) {
+    if let Ok(mut g) = DICT_SET_I64_FN.write() {
+        *g = f;
+    }
+}
+
+/// The GUARDED dict store (typed-region member): identical gate; the
+/// boxed value comes from `v` slot. Watcher events fire on the twin ONLY —
+/// the fast path stores through the seam that fires them (parity with
+/// subscript_set's dict arm), so behavior is identical.
+#[export_name = "apjit_h_set_subscript_dict_t"]
+pub extern "C" fn h_set_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, v: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    if !(ap_obj::int::SMI_MIN..=ap_obj::int::SMI_MAX).contains(&key) {
+        return GUARD_FAIL_SENTINEL;
+    }
+    let f = DICT_SET_I64_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, &ctx.slots[v as usize]) {
+        Ok(()) => 1,
+        Err(_) => GUARD_FAIL_SENTINEL,
     }
 }
 
@@ -1345,6 +1871,91 @@ pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> 
             PyException::new("SystemError", "iter-next: host fn not installed"),
         ),
     }
+}
+
+// --- Boxed-prefix lever: the TYPED IterNext seam ---------------------------
+//
+// One protocol step for a region's For-head. The helper runs the SAME host
+// stepper body h_iter_next runs (byte-exact protocol behavior) and ALWAYS
+// writes the boxed value into `dst` and the boxed exhausted bool into `st`
+// (write-through — the twin continuation and the GC floor see the same
+// slot state). The RETURN VALUE classifies the step for the typed emitter:
+//
+//   bits 61/62/63 all clear  -> a RAW smi was produced (value in bits 0..60;
+//                               smis live in [-2^59, 2^59) so bits 61+ are
+//                               structurally free)
+//   bit 62 (ITER_EXH)        -> exhausted (no value; st == True written)
+//   bit 63 (the i64::MIN
+//   GUARD_FAIL_SENTINEL)     -> a NON-smi value was produced (str-key
+//                               loops etc. — slots written; the emitter
+//                               branches boxed on truthy(st) and hands the
+//                               BODY to the twin at the next block, never
+//                               re-iterating)
+//   bit 61 (ITER_EXC)        -> a REAL exception is parked in
+//                               ctx.pending_exc (the emitter returns
+//                               status 1 — exact propagation, no twin
+//                               re-run: the iterator is already advanced)
+//
+pub const ITER_EXC_BIT: i64 = 1 << 61;
+pub const ITER_EXH_BIT: i64 = 1 << 62;
+
+#[export_name = "apjit_h_iter_next_t"]
+pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
+    let h = ctx.slots[it as usize].clone();
+    let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        // Unwired seam (unit tests): behave exactly like the boxed helper's
+        // failure — park and signal the exception bit.
+        park_exc(
+            ctx,
+            PyException::new("SystemError", "iter-next: host fn not installed"),
+        );
+        return ITER_EXC_BIT;
+    };
+    match f(&h) {
+        Ok(Some(v)) => {
+            ctx.slots[dst as usize] = v.clone();
+            ctx.slots[st as usize] = Value::Bool(false);
+            match v {
+                Value::Int(ap_obj::Int::Smi(s)) => s,
+                _ => GUARD_FAIL_SENTINEL, // boxed value; branch on truthy(st)
+            }
+        }
+        Ok(None) => {
+            ctx.slots[st as usize] = Value::Bool(true);
+            ITER_EXH_BIT
+        }
+        Err(class_msg) => {
+            ctx.slots[st as usize] = Value::Bool(false);
+            park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+            ITER_EXC_BIT
+        }
+    }
+}
+
+/// Fast-path EXEC counter (the boxed-prefix lever's attribution pin): one
+/// increment per fast-path function invocation that EXECUTED at least the
+/// prefix/guard chain (the emitter's entry calls it; the host's stats line
+/// prints it under APX_TIER_STATS). execs == 0 on a bench row means the
+/// row measured noise, not a fast-path win.
+pub static TIER1_FAST_EXECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[export_name = "apjit_h_fastpath_exec_note"]
+pub extern "C" fn h_fastpath_exec_note(_ctx: &mut ExecCtx) -> HelperStatus {
+    TIER1_FAST_EXECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// `(installs, regions, side_exits, fast_execs)` snapshot for tests and
+/// the bench attribution pins.
+pub fn tier1_stats_with_execs() -> (u64, u64, u64, u64) {
+    let (i, r, s) = tier1_stats();
+    (
+        i,
+        r,
+        s,
+        TIER1_FAST_EXECS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Stage one call argument into ctx.args[k] (clif.rs Call lowering).

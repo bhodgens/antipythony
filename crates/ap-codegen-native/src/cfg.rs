@@ -75,6 +75,29 @@ pub enum Inst {
     LoadGlobal(String, TempId),
     /// Binary op through ap-obj (`ops::binop`).
     BinOp(BinOp, TempId, TempId, TempId),
+    /// `x op= e` (P09 tier-1 Stage B): the AUGMENTED assignment VALUE op.
+    /// Deliberately NOT a BinOp desugar: the boxed helper routes through
+    /// ap-run's shared `aug_binop_value` body (S-03-26 in-place protocol —
+    /// list `+=` mutates in place, `__iX__` first), so aliasing/dunder
+    /// semantics stay byte-exact with the tree-walker. The TYPED fast path
+    /// lowers this inst as the literal load-x/BinOp/store-x shape (identical
+    /// smi math), which is sound because the region's value guards reject
+    /// every operand whose aug semantics differ from plain smi arithmetic
+    /// (a list/float/bool target fails the smi guard and side-exits).
+    AugOp(BinOp, TempId, TempId, TempId),
+    /// Fused `d.get(k[, d])` (P09 tier-1 Stage B): the cfg-level twin of
+    /// the tree-walker's eval_expr fused arm (issue #39) — `obj.get(key)`
+    /// as LoadAttr+Call mints a fresh BoundMethod per read through the JIT
+    /// baseline (the ~1.5us registry-insert floor). The helper runs the
+    /// composed route's exact terminal (`d.get(&k).unwrap_or(dv)` with one
+    /// enter_call/exit_call recursion-accounting pair). Region-ineligible
+    /// (boxed protocol; the tree fused arm is the byte-exactness reference).
+    /// Tier-1 loop-body leaf: the default is an OPTION — the 1-arg shape
+    /// (`d.get(k)`, the bench get row) lowers WITHOUT the dv `Const(None)`
+    /// that used to poison the loop-body block (a non-smi constant is
+    /// region-ineligible); the boxed emitter materializes the None default
+    /// at the seam instead (has_dv flag on the helper).
+    DictGet(TempId, TempId, Option<TempId>, TempId),
     /// Unary op through ap-obj.
     UnaryOp(UnaryOp, TempId, TempId),
     /// Comparison chain through ap-obj.
@@ -87,6 +110,16 @@ pub enum Inst {
     StoreAttr(TempId, String, TempId),
     /// `obj[key]`.
     Subscript(TempId, TempId, TempId),
+    /// `x is None` / `x is not None` (tier-1 loop-body leaf, SINGLE-term
+    /// shape only — the bench dict get/getitem For-body condition). The
+    /// boxed lowering routes through the same identity surface
+    /// (`a_ptr_eq`) h_compare's CMP_IS/CMP_ISNOT arm uses, so value
+    /// behavior is byte-identical with the pre-existing Compare lowering
+    /// for this shape. In a TYPED REGION the fast path lowers it as
+    /// `x != 0`: the boxed repr's None sentinel is 0 and every smi is
+    /// Some (0 = int zero, never None), so over a guarded smi register
+    /// the identity test IS the != 0 bit. The `neg` flag carries `is not`.
+    IsNone(TempId, TempId, bool),
     /// `obj[key] = v` (pp2-tier1: dict/list subscript stores — the
     /// dict.build loop shape — were Unsupported and never reached any
     /// compiled path). Boxed protocol via the host SUBSCRIPT_SET_FN.
@@ -346,9 +379,16 @@ struct Lowerer<'a> {
 struct LoopCtx {
     cont: BlockId,
     brk: BlockId,
+    /// Issue #85 (a): `Lowerer::cleanups.len()` at loop entry, i.e. the
+    /// exception scopes that ENCLOSE the loop. A break/continue leaves
+    /// exactly the scopes opened after this depth (a `break` out of an inner
+    /// loop must not pop an outer `try`'s record, and a `continue` whose
+    /// `try` wraps the loop runs that `finally` ONCE, on the region's own
+    /// normal-exit copy, not at the jump).
+    cleanups: usize,
 }
 
-/// One exception scope a `return` must unwind (issue #74).
+/// One exception scope an exit must unwind (issue #74, extended by #85).
 #[derive(Debug, Clone)]
 struct Cleanup {
     /// The region whose record / `finally` this scope owns.
@@ -362,6 +402,14 @@ struct Cleanup {
     /// time: the statement borrow inside `lower_try` is shorter than the
     /// lifetime the block-lowering loop would need.
     finalbody: Vec<Stmt>,
+    /// Issue #85 (b): for a HANDLER body, the unwind trampoline a HELPER
+    /// FAILURE (or an explicit `raise`) in the body must jump to — it stages
+    /// the in-flight exception, runs the try's owed `finally`, then re-raises
+    /// outward. `None` for a protected body (its failures go to its own
+    /// dispatch, which already runs the `finally` on the unwind path, #69)
+    /// and for a handler body with no `finally` (nothing is owed, so the
+    /// enclosing dispatch is the right target — issue #69 pin 14).
+    unwind: Option<BlockId>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -397,17 +445,43 @@ impl<'a> Lowerer<'a> {
     }
 
     fn push_inst(&mut self, inst: Inst) {
-        let b = &mut self.func.blocks[self.cur.0 as usize];
+        let cur = self.cur.0 as usize;
+        let first = self.func.blocks[cur].insts.is_empty();
+        let target = if first { self.failure_target() } else { None };
+        let b = &mut self.func.blocks[cur];
         // Issue #69: the FIRST instruction lowered into a block fixes the
         // block's helper-failure dispatch, from the semantic region stack
         // open right here (see `Block::raise_dispatch`). First-wins on
         // purpose: the tail of a protected body is lowered after the region
         // is popped (`PopExcInfo`), and that must not downgrade the block's
         // failure edge to the enclosing region.
-        if b.insts.is_empty() {
-            b.raise_dispatch = self.regions.last().map(|(_, d)| *d);
+        //
+        // Issue #85 (b): inside a HANDLER body that owes a `finally` the
+        // answer is the handler's unwind trampoline, not the enclosing
+        // dispatch — a helper failure there must run the `finally` before
+        // the exception leaves the frame.
+        if first {
+            b.raise_dispatch = target;
         }
         b.insts.push(inst);
+    }
+
+    /// The block a HELPER FAILURE (or an explicit `raise`) in the block being
+    /// lowered must jump to — issue #69's `Block::raise_dispatch`, refined by
+    /// #85 (b).
+    ///
+    /// Innermost scope first: a protected body's own dispatch already runs
+    /// that region's `finally` on its unwind path, so it stays the target. A
+    /// handler body has no dispatch of its own (its record is popped at
+    /// entry, and routing there would re-enter the same handler — a re-match
+    /// loop), so a failure belongs to the enclosing scope — UNLESS the
+    /// handler still owes this try's `finally`, in which case it must run
+    /// first, via the trampoline the cleanups entry carries.
+    fn failure_target(&self) -> Option<BlockId> {
+        match self.cleanups.last() {
+            Some(c) if !c.pop && c.unwind.is_some() => c.unwind,
+            _ => self.regions.last().map(|(_, d)| *d),
+        }
     }
 
     fn set_term(&mut self, term: Terminator) {
@@ -551,6 +625,7 @@ impl<'a> Lowerer<'a> {
                 self.loops.push(LoopCtx {
                     cont: cond_b,
                     brk: brk_b,
+                    cleanups: self.cleanups.len(),
                 });
                 self.lower_stmts(body)?;
                 self.loops.pop();
@@ -594,7 +669,24 @@ impl<'a> Lowerer<'a> {
                 } else {
                     ctx.cont
                 };
-                self.set_term(Terminator::Goto(target));
+                // Issue #85 (a): the jump is a frame-block-stack exit, not a
+                // bare Goto. Every exception scope opened INSIDE this loop
+                // body is left by the edge, so its `PushExcInfo` record must
+                // be popped and its owed `finally` run — otherwise (i) the
+                // edge leaves the region live and the cfg verifier rejects
+                // the whole body ("region N: block M exits protected region
+                // without PopExcInfo" → tier-0 fallback, the issue's
+                // symptom) and (ii) a `break` inside `try/finally` silently
+                // skips the `finally` (the wrong-answer half). Scopes that
+                // ENCLOSE the loop (`ctx.cleanups`) are untouched: the jump
+                // lands inside them, and a `try` wrapping the loop rides to
+                // its own normal-exit copy.
+                if !self.unwind_cleanups(ctx.cleanups)? {
+                    self.set_term(Terminator::Goto(target));
+                }
+                // A `finally` that raised or returned already terminated the
+                // path (and discarded the pending jump); the continuation
+                // block below is then dead code, exactly like `return`.
                 let b = self.func.new_block();
                 self.cur = b;
                 self.func.blocks[b.0 as usize].region = self.cur_region();
@@ -639,6 +731,7 @@ impl<'a> Lowerer<'a> {
                 self.loops.push(LoopCtx {
                     cont: head_b,
                     brk: brk_b,
+                    cleanups: self.cleanups.len(),
                 });
                 self.lower_stmts(body)?;
                 self.loops.pop();
@@ -731,7 +824,89 @@ impl<'a> Lowerer<'a> {
                 return Err(CodegenError::Unsupported("Import"))
             }
             Stmt::Match(_, _) => return Err(CodegenError::Unsupported("Match")),
-            Stmt::AugAssign(_, _, _) => return Err(CodegenError::Unsupported("AugAssign")),
+            // P09 tier-1 Stage B: `x op= e`. ONLY the non-property,
+            // non-subscript Name-target shape lowers (the bench-loop
+            // shape); attribute/subscript/tuple targets stay Unsupported —
+            // those read through StoreAttr/StoreSubscript protocols with
+            // their own error surfaces, and the tree-walker keeps them
+            // (fail-closed, never a silent semantic downgrade).
+            //
+            // Byte-exactness: the lowered shape is read-target → AugOp →
+            // store-target. The AugOp BOXED helper routes through the SAME
+            // shared `aug_binop_value` body the tree-walker's AugAssign arm
+            // calls (in-place protocol, __iX__ first), so any (op, operand)
+            // pair — including list += aliasing and user __iadd__ — is
+            // value-identical with tier-0; the plain-BinOp reading of this
+            // shape is only ever taken by the TYPED fast path, whose smi
+            // guards reject every operand class where aug != plain binop.
+            // P09 tier-1 Stage C: Attribute/Subscript aug targets were the
+            // last whole-body lower-rejects on the bench's get/getitem
+            // shapes (`hit += 1` against a local is fine — the ROW-KILLER
+            // was any aug whose target is `obj[k]`/`obj.a`; a For body
+            // containing one never compiled, so its Subscript sites never
+            // saw a JIT). Lowering: compute the IN-PLACE VALUE via the
+            // shared aug body (exactly the boxed AugOp arm — __iX__ first,
+            // list += aliasing included), then reuse assign_target's
+            // ordinary store path (StoreAttr / StoreSubscript with their
+            // existing seams). NOT the same shape as Name-aug: a subscript
+            // target evaluates obj once (Python evaluates the target
+            // expressions once per S-03-26; the value op reads the OLD
+            // element and the store writes it back — getitem/setitem
+            // parity with tier-0's AugAssign arm, which routes through the
+            // same aug_binop_value + assign sequence).
+            Stmt::AugAssign(target, op, value) => {
+                let (cur_t, store_target) = match target {
+                    ap_ir::item::Target::Name(n) => {
+                        // Read the target (LoadLocal when bound, LoadGlobal
+                        // for a module global — same resolution
+                        // lower_expr::Name uses, S-02-1; an UNBOUND name
+                        // resolves as a global read and raises NameError
+                        // from the helper exactly like tier-0).
+                        let cur_t = if self.locals.contains_key(n) {
+                            let l = self.local(n);
+                            let t = self.temp();
+                            self.push_inst(Inst::LoadLocal(l, t));
+                            t
+                        } else {
+                            let t = self.temp();
+                            self.push_inst(Inst::LoadGlobal(n.clone(), t));
+                            t
+                        };
+                        (cur_t, None)
+                    }
+                    ap_ir::item::Target::Attribute(obj, attr) => {
+                        let o = self.lower_expr(obj)?;
+                        let t = self.temp();
+                        self.push_inst(Inst::LoadAttr(o, attr.clone(), t));
+                        (t, Some(target.clone()))
+                    }
+                    ap_ir::item::Target::Subscript(obj, idx) => {
+                        let o = self.lower_expr(obj)?;
+                        let k = self.lower_expr(idx)?;
+                        let t = self.temp();
+                        self.push_inst(Inst::Subscript(o, k, t));
+                        (t, Some(target.clone()))
+                    }
+                    ap_ir::item::Target::Tuple(_) | ap_ir::item::Target::Starred(_) => {
+                        return Err(CodegenError::Unsupported("AugAssign tuple/starred target"));
+                    }
+                };
+                let rhs_t = self.lower_expr(value)?;
+                let res_t = self.temp();
+                self.push_inst(Inst::AugOp(*op, cur_t, rhs_t, res_t));
+                match store_target {
+                    None => {
+                        // Name arm (the original shape): n is bound by the
+                        // match above — re-extract for the store.
+                        let ap_ir::item::Target::Name(n) = target else {
+                            unreachable!("store_target None implies Name target");
+                        };
+                        let l = self.local(n);
+                        self.push_inst(Inst::StoreLocal(res_t, l));
+                    }
+                    Some(t) => self.assign_target(&t, res_t)?,
+                }
+            }
             Stmt::AnnAssign(_, _, _) => return Err(CodegenError::Unsupported("AnnAssign")),
             Stmt::With(_, _) => return Err(CodegenError::Unsupported("With")),
         }
@@ -754,12 +929,39 @@ impl<'a> Lowerer<'a> {
     /// A return inside a HANDLER body did lower (the handler entry pops the
     /// record) but silently skipped the try's `finally`.
     fn lower_return(&mut self, value: TempId) -> Result<(), CodegenError> {
-        if self.cleanups.is_empty() {
-            self.return_now(value);
+        // A `finally` on the way out may have raised or returned: the parked
+        // value is then dropped, like CPython's RETURN_VALUE never reached.
+        if self.unwind_cleanups(0)? {
             return Ok(());
         }
+        self.return_now(value);
+        Ok(())
+    }
+
+    /// Unwind the open exception scopes down to `keep` (innermost last in
+    /// `self.cleanups`), popping each live record and running each owed
+    /// `finally` body — the shared shape of every non-local transfer out of a
+    /// protected region: `return` (#74) and `break`/`continue` (#85a).
+    ///
+    /// Order is CPython's block-stack unwind: innermost scope first, and a
+    /// scope's `finally` runs AFTER that scope's record is popped, because
+    /// the `finally` is no longer protected BY the region it belongs to (a
+    /// raise or helper failure inside it belongs to the enclosing scope —
+    /// which is why the region stack is truncated to the surviving `pop`
+    /// scopes before the body is lowered, and `Block::raise_dispatch` stamped
+    /// in the fresh block derives from that prefix).
+    ///
+    /// Returns `Ok(true)` when a `finally` terminated the current block (it
+    /// raised, returned or broke out again), i.e. the CALLER must not emit
+    /// its own edge: the pending transfer is dead, exactly like CPython's
+    /// unwinding being overridden.
+    fn unwind_cleanups(&mut self, keep: usize) -> Result<bool, CodegenError> {
+        if self.cleanups.len() <= keep {
+            return Ok(false);
+        }
         let saved_regions = self.regions.clone();
-        for i in (0..self.cleanups.len()).rev() {
+        let mut terminated = false;
+        for i in (keep..self.cleanups.len()).rev() {
             let (id, pop, finalbody) = {
                 let c = &self.cleanups[i];
                 (c.id, c.pop, c.finalbody.clone())
@@ -769,14 +971,14 @@ impl<'a> Lowerer<'a> {
             // ENCLOSING scope. `self.regions` mirrors the `pop` cleanups in
             // order, so truncating to their prefix is the enclosing stack
             // that `raise_to_enclosing` and the block tag must see.
-            let keep = self.cleanups[..i].iter().filter(|c| c.pop).count();
-            self.regions.truncate(keep);
+            let keep_regions = self.cleanups[..i].iter().filter(|c| c.pop).count();
+            self.regions.truncate(keep_regions);
             if pop {
                 self.push_inst(Inst::PopExcInfo(id));
             } else {
-                // Leaving a handler body by returning completes the handler:
-                // POP_EXCEPT, so a bare `raise` in a following `finally` is
-                // RuntimeError rather than a re-raise (CPython 3.14 probe).
+                // Leaving a handler body completes the handler: POP_EXCEPT,
+                // so a bare `raise` in a following `finally` is RuntimeError
+                // rather than a re-raise (CPython 3.14 probe).
                 self.push_inst(Inst::ClearExc);
             }
             if finalbody.is_empty() {
@@ -800,16 +1002,12 @@ impl<'a> Lowerer<'a> {
             self.cleanups.extend(hidden);
             self.inflight_slot = saved_inflight;
             if self.func.blocks[self.cur.0 as usize].term.is_some() {
-                // The finally overrode the pending return (or raised): the
-                // parked value is dropped, like CPython's RETURN_VALUE never
-                // reached.
-                self.regions = saved_regions;
-                return Ok(());
+                terminated = true;
+                break;
             }
         }
         self.regions = saved_regions;
-        self.return_now(value);
-        Ok(())
+        Ok(terminated)
     }
 
     /// Terminate the current block with `return value` and open the (dead)
@@ -863,6 +1061,7 @@ impl<'a> Lowerer<'a> {
             id: region,
             pop: true,
             finalbody: t.finalbody.clone(),
+            unwind: None,
         });
         self.lower_stmts(&t.body)?;
         self.cleanups.pop();
@@ -955,17 +1154,35 @@ impl<'a> Lowerer<'a> {
 
                 self.cur = h_b;
                 self.func.blocks[h_b.0 as usize].region = Some(region);
-                self.push_inst(Inst::PopExcInfo(region));
                 let saved = self.inflight_slot;
                 self.inflight_slot = Some(exc_slot);
+                // Issue #85 (b): the handler body owes the try's `finally` on
+                // a HELPER FAILURE (or an explicit `raise`) too, not only on a
+                // `return`. Reserve the unwind trampoline now — its block id
+                // must exist before the body is lowered so `raise_dispatch`
+                // can point at it — and fill it below.
+                let unwind_b = if has_finally {
+                    Some(self.func.new_block())
+                } else {
+                    None
+                };
                 // The handler body still owes the try's `finally` on a
                 // `return` (issue #74); its record is already popped above, so
                 // the cleanup must not pop it again.
+                //
+                // PUSH ORDER MATTERS (#85b): `push_inst` stamps the block's
+                // helper-failure dispatch FIRST-WINS, and the handler block's
+                // first instruction is the entry `PopExcInfo` below — stamping
+                // it from the enclosing stack (before this cleanup exists)
+                // would send every helper failure in the body PAST the owed
+                // finally, which is exactly gap (b).
                 self.cleanups.push(Cleanup {
                     id: region,
                     pop: false,
                     finalbody: t.finalbody.clone(),
+                    unwind: unwind_b,
                 });
+                self.push_inst(Inst::PopExcInfo(region));
                 self.lower_stmts(&h.body)?;
                 self.cleanups.pop();
                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
@@ -998,6 +1215,27 @@ impl<'a> Lowerer<'a> {
                     }
                     if self.func.blocks[self.cur.0 as usize].term.is_none() {
                         self.set_term(Terminator::Goto(exit_b));
+                    }
+                }
+                if let Some(unwind_b) = unwind_b {
+                    // The unwind path out of the handler body: reached ONLY by
+                    // an exception edge (a helper failure at status 1, or an
+                    // explicit `raise`; both land here via `raise_dispatch` /
+                    // `Terminator::Raise`). Stage the in-flight exception so a
+                    // bare `raise` in the finally forwards it, run the try's
+                    // owed finally with that exception riding, then re-raise
+                    // outward — CPython unwinds the same way, which is why the
+                    // finally sees the NEW exception and not the handled one.
+                    self.cur = unwind_b;
+                    self.func.blocks[unwind_b.0 as usize].region = self.cur_region();
+                    let unwind_slot = self.temp();
+                    self.push_inst(Inst::StageExc(unwind_slot));
+                    let saved = self.inflight_slot;
+                    self.inflight_slot = Some(unwind_slot);
+                    self.lower_stmts(&t.finalbody)?;
+                    self.inflight_slot = saved;
+                    if self.func.blocks[self.cur.0 as usize].term.is_none() {
+                        self.raise_to_enclosing(unwind_slot);
                     }
                 }
                 self.inflight_slot = saved;
@@ -1040,8 +1278,15 @@ impl<'a> Lowerer<'a> {
     /// a re-match loop. The block tag also drives the clif helper-failure
     /// edge through `Terminator::Raise(_, Some(t))`, so helper failures in a
     /// handler body land on the enclosing handler for the same reason.
+    ///
+    /// Issue #85 (b): "the enclosing handler's dispatch" is only right while
+    /// nothing is owed. A `raise` out of a handler body that still owes the
+    /// try's `finally` must unwind that scope first (CPython pops the
+    /// exception state, runs the `finally`, propagates) — [`Self::failure_target`]
+    /// returns the handler's unwind trampoline in exactly that case, so the
+    /// explicit-raise edge and the helper-failure edge agree.
     fn raise_to_enclosing(&mut self, v: TempId) {
-        let target = self.regions.last().map(|(_, d)| *d);
+        let target = self.failure_target();
         self.set_term(Terminator::Raise(v, target));
     }
 
@@ -1164,6 +1409,28 @@ impl<'a> Lowerer<'a> {
                 if ops.len() != 1 || terms.len() != 2 {
                     return Err(CodegenError::Unsupported("chained Compare"));
                 }
+                // Tier-1 loop-body leaf: the bench dict get/getitem For-body
+                // condition is `<expr> is not None` — a SINGLE comparison
+                // against the None LITERAL. Lowering it as Compare would
+                // mint a Const(None) into the loop body's only eligible
+                // block, and a non-smi constant is region-POISON (the
+                // finder's `Inst::Const(..) => return false` arm) — the
+                // whole loop body stays tree-walk, which is exactly the
+                // documented dispatch-floor FAIL on those rows. IsNone
+                // carries the shape without boxing None into the body: the
+                // boxed emitter runs the same identity surface h_compare's
+                // CMP_IS/CMP_ISNOT arm runs (a_ptr_eq + negate), and the
+                // typed fast path folds it to a register compare.
+                // Byte-exactness: the pre-existing Compare route for this
+                // exact shape IS the identity test against the None
+                // singleton — IsNone computes the same predicate through
+                // the same surface (boxed) or by the repr invariant (typed).
+                if matches!(ops[0], CmpOp::Is | CmpOp::IsNot) && matches!(terms[1], Expr::LitNone) {
+                    let ta = self.lower_expr(&terms[0])?;
+                    let t = self.temp();
+                    self.push_inst(Inst::IsNone(ta, t, matches!(ops[0], CmpOp::IsNot)));
+                    return Ok(t);
+                }
                 let ta = self.lower_expr(&terms[0])?;
                 let tb = self.lower_expr(&terms[1])?;
                 let t = self.temp();
@@ -1171,6 +1438,61 @@ impl<'a> Lowerer<'a> {
                 Ok(t)
             }
             Expr::Call(f, args, _) => {
+                // P09 tier-1 Stage B: the FUSED `d.get(k[, d])` shape —
+                // the cfg-level twin of the tree-walker's eval_expr fused
+                // arm (issue #39). `DICT.get(k)` lowered as LoadAttr+Call
+                // mints a FRESH BoundMethod per LoadAttr through the JIT
+                // baseline (the documented ~1.5us registry-insert floor —
+                // 4us/elem measured), dominating the bench's get row once
+                // AugAssign made it JIT-reachable. The fused inst carries
+                // (obj_temp, key_temp, default_temp) and the helper runs
+                // the EXACT terminal the composed route reaches
+                // (`d.get(&k).unwrap_or(dv)` with one enter_call/exit_call
+                // pair — the composed route's recursion accounting).
+                // Gated to the same shapes the tree fused arm serves:
+                // callee = Attribute(Name, "get"), 1-2 positional args,
+                // no star/kw. Everything else falls through to the
+                // generic LoadAttr+Call desugar below (via the shared
+                // tail: the obj/args lower FIRST so a raising receiver
+                // expression still routes through the open region's
+                // dispatch — evaluation order matches the generic route).
+                if let Expr::Attribute(obj_e, attr, _) = f.as_ref() {
+                    if attr == "get"
+                        && matches!(obj_e.as_ref(), Expr::Name(_))
+                        && matches!(
+                            args.as_slice(),
+                            [ap_ir::expr::Arg::Pos(_)]
+                                | [ap_ir::expr::Arg::Pos(_), ap_ir::expr::Arg::Pos(_)]
+                        )
+                    {
+                        let to = self.lower_expr(obj_e)?;
+                        let mut targs = Vec::new();
+                        let mut fused = true;
+                        for a in args {
+                            match a {
+                                ap_ir::expr::Arg::Pos(x) => targs.push(self.lower_expr(x)?),
+                                _ => {
+                                    fused = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if fused {
+                            let t = self.temp();
+                            // Tier-1 loop-body leaf: 1-arg shape carries NO
+                            // default temp — the dv Const(None) used to be
+                            // minted into the loop body (region poison);
+                            // the boxed seam materializes None instead.
+                            let dv = if targs.len() == 2 {
+                                Some(targs[1])
+                            } else {
+                                None
+                            };
+                            self.push_inst(Inst::DictGet(to, targs[0], dv, t));
+                            return Ok(t);
+                        }
+                    }
+                }
                 let tf = self.lower_expr(f)?;
                 let mut targs = Vec::new();
                 for a in args {

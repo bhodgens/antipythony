@@ -145,6 +145,13 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
         | Inst::Subscript(_, _, dst)
         | Inst::Truthy(_, dst) => *dst,
         Inst::BinOp(_, a, b, dst) | Inst::Compare(_, a, b, dst) => pick(&[*a, *b, *dst]),
+        // P09 Stage B: same temp span as BinOp.
+        Inst::AugOp(_, a, b, dst) => pick(&[*a, *b, *dst]),
+        // P09 Stage B: fused d.get.
+        Inst::DictGet(o, k, dv, dst) => match dv {
+            Some(dv) => pick(&[*o, *k, *dv, *dst]),
+            None => pick(&[*o, *k, *dst]),
+        },
         Inst::Call(f, args, dst) => {
             let mut m = *dst;
             for t in args.iter().chain(std::iter::once(f)) {
@@ -409,8 +416,11 @@ mod tests {
     fn lowering_accepts_for_and_still_fails_closed_on_unsupported() {
         // hp-forloop FLIP: `for` at module-level-def scope NOW lowers (the
         // iterator-protocol desugaring) — the old tree-walk drop is gone.
-        // The fail-closed contract survives on genuinely unsupported
-        // statement kinds (AugAssign), which still land on the list.
+        // P09 tier-1 Stage B FLIP: the Name-target AugAssign shape NOW
+        // lowers too (the Inst::AugOp VALUE op through the shared aug
+        // body) — the bench `hit += 1` rows became JIT-reachable. The
+        // fail-closed contract survives on the REMAINING unsupported
+        // statement kinds (non-Name AugAssign targets, With, Match, …).
         let for_src = "def f(n):\n    for i in range(n):\n        print(i)\n\nf(2)\n";
         let module = probe_module(for_src);
         let (fns, tree_walk) = lower_module_functions(&module).expect("lower");
@@ -419,11 +429,15 @@ mod tests {
             "for-loop body must lower now (fns={} fn(s), tree_walk={tree_walk:?})",
             fns.len()
         );
+        // AugAssign (Name target) now lowers — it must NOT tree-walk.
         let aug_src = "def g(n):\n    x = 0\n    x += n\n    return x\n\nprint(g(1))\n";
         let module2 = probe_module(aug_src);
         let (fns2, tree_walk2) = lower_module_functions(&module2).expect("lower");
-        assert!(fns2.is_empty());
-        assert_eq!(tree_walk2, vec!["g".to_string()]);
+        assert!(
+            fns2.len() == 1 && tree_walk2.is_empty(),
+            "Name-target AugAssign must lower now (fns={} fn(s), tree_walk={tree_walk2:?})",
+            fns2.len()
+        );
     }
 
     #[test]

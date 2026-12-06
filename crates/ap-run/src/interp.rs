@@ -13,9 +13,9 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
+use ap_obj::value::{PyList, PyString, Tuple, Value, interned_str, interned_str_ref};
 
-use crate::exc_hier::{is_subclass, ExceptionValue};
+use crate::exc_hier::{ExceptionValue, is_subclass};
 
 // 02.09a P3 (the two allowed interp.rs declaration moves — SPLIT-02.09.md
 // file-ownership note): CELL_BACKING / CELL_BACKING_PINS /
@@ -28,10 +28,10 @@ use crate::exc_hier::{is_subclass, ExceptionValue};
 use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
-use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
+use crate::{RunOutcome, builtins, builtins_modules, importer, methods};
+use ap_ir::Module;
 use ap_ir::expr::{Arg, BinOp, BoolOp, CmpOp, Conversion, Expr, FStrPart, UnaryOp};
 use ap_ir::item::{FnDef, Param, ParamKind, Pattern, Stmt, Target};
-use ap_ir::Module;
 use ap_parse::ScopeInfoModule;
 
 type EResult = Result<Value, Flow>;
@@ -199,11 +199,7 @@ pub fn run_module(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        if d.is_empty() {
-            ".".to_string()
-        } else {
-            d
-        }
+        if d.is_empty() { ".".to_string() } else { d }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
 
@@ -2917,7 +2913,7 @@ thread_local! {
 /// Byte-exactness: with no APX flag set, LAST_PY_LOC was never read, so
 /// skipping the write is unobservable.
 pub fn note_py_loc(interp: &Arc<Interpreter>) {
-    use ap_obj::debug_flags::{debug_flag, ApxFlag};
+    use ap_obj::debug_flags::{ApxFlag, debug_flag};
     let armed = debug_flag(ApxFlag::IdxDebug)
         || debug_flag(ApxFlag::TbDbg)
         || debug_flag(ApxFlag::GenDebug);
@@ -4143,6 +4139,440 @@ pub(crate) fn eval_expr(
                     }
                 }
             }
+            // perf-p06 (fp-join-fast tier 2): fused `str.join(iterable)` on a
+            // side-effect-free receiver expression. Same disease issue #39
+            // fixed for `d.get`: the generic route walks attr_get's full
+            // ~1200-line walk (the Str receiver is NOT fast-path-eligible at
+            // the top arm) to the flat mint — a FRESH BoundMethod + GC
+            // registry insert per read (the documented ~1.5us mint floor) —
+            // then four dispatch levels (call_value -> BoundMethod arm ->
+            // call_method_kw -> join arm) for what CPython compiles to a
+            // LOAD_METHOD/CALL pair that allocates nothing. Measured: join
+            // dispatch floor 2.7us vs CPython 0.032us (empty-list join
+            // micro-probe, release). The fused arm runs the EXACT same
+            // terminal the composed route did: the `(Value::Str, "join")`
+            // arm of methods::call_method. Gated to: no kwargs, exactly 1
+            // positional arg, attr name "join", and a receiver expression
+            // whose re-evaluation has no observable side effects (Name or a
+            // str Constant — the two shapes every hot join rides: sep is a
+            // global/Name or a literal). The receiver Value must be EXACTLY
+            // Value::Str (str subclasses keep the composed route: their
+            // str_derived_payload unwrap + payload rebinding is not
+            // replicated here). Eval order matches the generic route:
+            // receiver, then args; the TypeError for a non-str arg piece is
+            // raised by the SAME arm, with the same message/index.
+            if matches!(f.as_ref(), Expr::Attribute(_, attr, _) if attr == "join")
+                && matches!(args.as_slice(), [Arg::Pos(_)])
+            {
+                if let Expr::Attribute(obj_e, _, attr_line) = f.as_ref() {
+                    let side_effect_free = matches!(
+                        obj_e.as_ref(),
+                        Expr::Name(_) | Expr::LitStr(_) | Expr::LitWtf8(_)
+                    );
+                    if side_effect_free {
+                        if let Value::Str(evaluated_sep_value) =
+                            eval_expr(interp, frame, obj_e, reg)?
+                        {
+                            // s016c parity: publish the ATTRIBUTE line after
+                            // receiver eval, before args (mirrors the #39 arm).
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let Arg::Pos(piece_e) = &args[0] else {
+                                unreachable!("gated exactly-1-positional")
+                            };
+                            let argv = eval_expr(interp, frame, piece_e, reg)?;
+                            // Recursion-accounting parity: the composed route
+                            // paid one call_value (enter/exit) for the
+                            // BoundMethod call; mirror it so a user __iter__ /
+                            // __getitem__ recursing through the iterable sees
+                            // the same guard-frame depth (the #39 discipline).
+                            // perf-p06 gate: a LIST arg runs NO user code
+                            // inside join (fp-join-fast reads the storage
+                            // directly; a non-str piece raises TypeError
+                            // without any callback), so the guard frame is
+                            // unobservable there — skip its mutex hop. Every
+                            // other iterable (generators, dict views, user
+                            // __iter__) keeps the exact composed parity.
+                            let list_fast = matches!(argv, Value::List(_));
+                            if !list_fast {
+                                interp.enter_call()?;
+                            }
+                            let sep_v = Value::Str(evaluated_sep_value);
+                            let r = crate::methods::call_method(
+                                interp,
+                                &sep_v,
+                                "join",
+                                std::slice::from_ref(&argv),
+                            );
+                            if !list_fast {
+                                interp.exit_call();
+                            }
+                            // call_method returns Some(Ok/Err) for every
+                            // (Value::Str, "join") shape (arity errors, item
+                            // TypeErrors included); None is unreachable for a
+                            // Str receiver + "join" — fall through to the
+                            // generic route if it somehow is (defensive, keeps
+                            // behavior byte-identical).
+                            if let Some(r) = r {
+                                return r;
+                            }
+                            return Err(raise(
+                                "AttributeError",
+                                "'str' object has no attribute 'join'",
+                            ));
+                        }
+                    }
+                }
+            }
+            // Path proof: APX_FUSED_SPLIT=1 prints one [FUSED-SPLIT] line per
+            // fused-arm hit to stderr (env-gated, zero cost off — the
+            // APX_FUSED_HASHLIB idiom).
+            let fused_split_trace = std::env::var_os("APX_FUSED_SPLIT").is_some();
+            // perf-p06 (fp-split-ascii tier 2): fused `str.split([sep[, maxsplit]])`
+            // / `str.rsplit(...)` on a side-effect-free receiver expression.
+            // Same disease the #39 `d.get` and fp-join-fast `str.join` arms
+            // fixed: the generic route walks attr_get's full ~1200-line walk
+            // (the Str receiver is NOT fast-path-eligible at the top arm) to
+            // the flat mint — a FRESH BoundMethod + GC registry insert per
+            // read (the documented ~1.5us mint floor) — then four dispatch
+            // levels (call_value -> BoundMethod arm -> call_value(dotted
+            // marker) -> call_builtin_dotted -> pystr arm) for what CPython
+            // compiles to a LOAD_METHOD/CALL pair that allocates nothing.
+            // Measured: empty-split dispatch floor 4.6us vs CPython 0.10us
+            // (micro-probe, release). The fused arm runs the EXACT same
+            // terminal the composed route did: the `("pystr", "split")`
+            // arm of builtins_modules::call_builtin_values — the fp-split-
+            // ascii fast path — with the receiver riding args[0], so byte
+            // output is unchanged by construction. Gated to: no kwargs, 0-2
+            // ALL-positional args, attr name "split"/"rsplit", a receiver
+            // expression whose re-evaluation has no observable side effects
+            // (Name or a str constant), and the evaluated receiver EXACTLY
+            // Value::Str (a str-subclass receiver is a Value::Obj whose
+            // BoundMethod mint can dispatch an override — it keeps the
+            // composed route). A non-str arg piece raises through the SAME
+            // arm as the composed route (call_builtin_values answers
+            // Some(Ok/Err) for every (pystr, split/rsplit) shape: arity,
+            // maxsplit-int, empty-sep ValueError included; the wrong-type-
+            // sep TypeError divergence is a PRE-EXISTING terminal-arm gap,
+            // not introduced here — the fused route cannot change it).
+            // Eval order matches the generic route: receiver, then args in
+            // order; the ATTRIBUTE line publishes after receiver eval
+            // (s016c parity, the #39/join discipline).
+            if matches!(
+                f.as_ref(),
+                Expr::Attribute(_, attr, _) if attr == "split" || attr == "rsplit"
+            ) && matches!(
+                args.as_slice(),
+                [] | [Arg::Pos(_)] | [Arg::Pos(_), Arg::Pos(_)]
+            ) {
+                if let Expr::Attribute(obj_e, attr_name, attr_line) = f.as_ref() {
+                    let side_effect_free = matches!(
+                        obj_e.as_ref(),
+                        Expr::Name(_) | Expr::LitStr(_) | Expr::LitWtf8(_)
+                    );
+                    if side_effect_free {
+                        if let Value::Str(recv_s) = eval_expr(interp, frame, obj_e, reg)? {
+                            // s016c parity: publish the ATTRIBUTE line after
+                            // receiver eval, before args (mirrors #39/join).
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let mut argv: Vec<Value> = Vec::with_capacity(3);
+                            argv.push(Value::Str(recv_s));
+                            for a in args {
+                                let Arg::Pos(ae) = a else {
+                                    unreachable!("gated 0-2 positional")
+                                };
+                                argv.push(eval_expr(interp, frame, ae, reg)?);
+                            }
+                            // Recursion-accounting parity: the composed route
+                            // paid one call_value (enter/exit) for the
+                            // BoundMethod call. Split NEVER runs user code
+                            // inside its terminal (a pure scan + mint walk;
+                            // even error paths raise without a callback), so
+                            // the guard frame is unobservable on every shape
+                            // — skip its mutex hop entirely (the join
+                            // list_fast discipline, generalized: here the
+                            // no-user-code property holds for ALL args).
+                            let r = crate::builtins_modules::call_builtin_values(
+                                "pystr",
+                                if attr_name == "split" {
+                                    "split"
+                                } else {
+                                    "rsplit"
+                                },
+                                &argv,
+                                &[],
+                            );
+                            // call_builtin_values returns Some(Ok/Err) for
+                            // every (pystr, split/rsplit) shape (its pystr
+                            // match arm is total); None would mean the recv
+                            // arg vanished — unreachable for a 1-arg slice.
+                            // Fall through to the generic route if it somehow
+                            // is (defensive, keeps behavior byte-identical).
+                            if let Some(r) = r {
+                                if fused_split_trace {
+                                    eprintln!("[FUSED-SPLIT] {attr_name} argc={}", argv.len() - 1);
+                                }
+                                return r;
+                            }
+                        }
+                    }
+                }
+            }
+            // perf-p05-wrap: fused hashlib dispatch — the same disease the
+            // issue #39 `d.get` and fp-join-fast `str.join` arms fixed, on
+            // the P05 hasher shapes. The composed routes pay attr_get's
+            // walk + a FRESH marker mint per read (ctor: a dotted
+            // "hashlib.sha256" BuiltinFn mint; methods: a BoundMethod +
+            // inner marker mint — the documented ~1.5us mint floor each)
+            // before multi-level marker dispatch; CPython compiles each to
+            // a LOAD_* / CALL pair that allocates nothing. Every arm's
+            // terminal is the EXACT function the composed route reaches:
+            // builtins_modules::call_hashlib / call_hashlib_hasher.
+            // Gating discipline (the #39/join precedent, all three arms):
+            // Name receivers only, no kwargs, no *args, and a module/
+            // object-identity check that falls through to the untouched
+            // generic route on ANY mismatch (shadowed `hashlib` binding,
+            // non-buffer arg, shake XOF, …) so semantics stay
+            // byte-identical. Eval order matches the generic route:
+            // receiver, then args.
+            //
+            // Path proof: APX_FUSED_HASHLIB=1 prints one [FUSED-HASHLIB]
+            // line per fused-arm hit to stderr (env-gated, zero cost off).
+            let fused_hashlib_trace = std::env::var_os("APX_FUSED_HASHLIB").is_some();
+            // ---- arm 1: `hashlib.<alg>(<arg>)` ctor call ----------------
+            if matches!(
+                f.as_ref(),
+                Expr::Attribute(_, attr, _) if attr == "sha256" || attr == "md5"
+            ) && matches!(args.as_slice(), [Arg::Pos(_)])
+            {
+                if let Expr::Attribute(obj_e, alg, attr_line) = f.as_ref() {
+                    if matches!(obj_e.as_ref(), Expr::Name(_)) {
+                        // Module identity gate: the Name must evaluate to
+                        // the live hashlib MODULE object (a user shadow
+                        // keeps the generic route — its observable behavior
+                        // incl. any side effects is preserved by never
+                        // touching this arm).
+                        let mod_v = eval_expr(interp, frame, obj_e, reg)?;
+                        let is_hashlib_mod = matches!(
+                            &mod_v,
+                            Value::Obj(mo)
+                                if mo.kind == ap_obj::ObjKind::Module && mo.name == "hashlib"
+                        );
+                        if is_hashlib_mod {
+                            let Arg::Pos(data_e) = &args[0] else {
+                                unreachable!("gated exactly-1-positional")
+                            };
+                            // s016c parity: publish the ATTRIBUTE line after
+                            // receiver eval, before args (mirrors the #39 arm).
+                            if *attr_line > 0 {
+                                frame.last_line.set(*attr_line);
+                            }
+                            let argv = eval_expr(interp, frame, data_e, reg)?;
+                            // Recursion-accounting parity: the composed route
+                            // paid one call_value (enter/exit_call) for the
+                            // marker call; mirror it (no user code runs
+                            // inside call_hashlib for these shapes, so the
+                            // guard frame is unobservable — same reasoning
+                            // as the join list_fast gate).
+                            interp.enter_call()?;
+                            let r = crate::builtins_modules::call_hashlib(
+                                alg.as_str(),
+                                std::slice::from_ref(&argv),
+                                &[],
+                            );
+                            interp.exit_call();
+                            if fused_hashlib_trace {
+                                eprintln!("[FUSED-HASHLIB] ctor {alg}");
+                            }
+                            // call_hashlib answers every name it dispatches
+                            // (arity + argument TypeErrors included); None
+                            // is unreachable for sha256/md5 — fall through
+                            // to the generic route if it somehow is
+                            // (defensive, keeps behavior byte-identical).
+                            if let Some(r) = r {
+                                return r;
+                            }
+                        }
+                        // non-module hashlib binding: fall through with the
+                        // receiver already evaluated — the generic route
+                        // re-evaluates the Name (a Name read has no side
+                        // effects, so evaluating twice is unobservable).
+                    }
+                }
+            }
+            // ---- arm 2: `<hasher>.hexdigest()/.digest()` on a Name -------
+            // The receiver Name must hold a fixed-size _HASH object with a
+            // live <data> buffer (shake XOFs + stale attrs keep the
+            // composed route). The receiver is evaluated BEFORE the gating
+            // type check — a Name read has no side effects, so the
+            // double-read on the fall-through path is unobservable.
+            if matches!(f.as_ref(), Expr::Attribute(_, meth, _) if meth == "hexdigest" || meth == "digest")
+                && args.is_empty()
+            {
+                if let Expr::Attribute(obj_e, meth, attr_line) = f.as_ref() {
+                    if matches!(obj_e.as_ref(), Expr::Name(_)) {
+                        let recv_v = eval_expr(interp, frame, obj_e, reg)?;
+                        let hasher = matches!(
+                            &recv_v,
+                            Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque
+                                && o.name.ends_with("_HASH")
+                        );
+                        if hasher {
+                            if let Value::Obj(ho) = &recv_v {
+                                let gated = {
+                                    let attrs = ho.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                    attrs.get(&Value::Str(PyString::new("<data>"))).is_some()
+                                        && !crate::builtins_modules::alg_is_shake_pub(&attrs)
+                                };
+                                if gated {
+                                    if *attr_line > 0 {
+                                        frame.last_line.set(*attr_line);
+                                    }
+                                    // Same single-call parity as arm 1: one
+                                    // call_value was paid composed, one here.
+                                    interp.enter_call()?;
+                                    let full = format!("<hashlib.hasher.{meth}>");
+                                    let r = crate::builtins_modules::call_hashlib_hasher(
+                                        full.as_str(),
+                                        std::slice::from_ref(&recv_v),
+                                    );
+                                    interp.exit_call();
+                                    if fused_hashlib_trace {
+                                        eprintln!("[FUSED-HASHLIB] method {meth}");
+                                    }
+                                    // call_hashlib_hasher answers these ops
+                                    // (incl. arity/str TypeErrors); None is
+                                    // unreachable for the gated shape —
+                                    // fall through defensively if it somehow
+                                    // fires (byte-identical fallback).
+                                    if let Some(Some(r)) = r {
+                                        return r;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // ---- arm 3: the chained one-shot -----------------------------
+            // `hashlib.<alg>(<arg>).hexdigest()/.digest()` — the shape every
+            // hot row rides; arms 1+2 composed still pays TWO mints and a
+            // temp, CPython's LOAD_METHOD/CALL chain pays none. The OUTER
+            // call carries ZERO args (fixed-size digest()/hexdigest() are
+            // nullary; a length arg is the shake XOF shape, which the module
+            // gate's sha256/md5 attr check already excludes).
+            if matches!(f.as_ref(), Expr::Attribute(_, meth, _) if meth == "hexdigest" || meth == "digest")
+                && args.is_empty()
+            {
+                if let Expr::Attribute(obj_e, meth, attr_line) = f.as_ref() {
+                    if matches!(obj_e.as_ref(), Expr::Call(..)) {
+                        if let Expr::Call(ctor_e, ctor_args, _call_line) = obj_e.as_ref() {
+                            if matches!(ctor_args.as_slice(), [Arg::Pos(_)]) {
+                                if let Expr::Attribute(hm_obj_e, alg, _) = ctor_e.as_ref() {
+                                    let alg_ok = alg == "sha256" || alg == "md5";
+                                    if alg_ok && matches!(hm_obj_e.as_ref(), Expr::Name(_)) {
+                                        let mod_v = eval_expr(interp, frame, hm_obj_e, reg)?;
+                                        let is_hashlib_mod = matches!(
+                                            &mod_v,
+                                            Value::Obj(mo) if mo.kind
+                                                == ap_obj::ObjKind::Module
+                                                && mo.name == "hashlib"
+                                        );
+                                        if is_hashlib_mod {
+                                            if *attr_line > 0 {
+                                                frame.last_line.set(*attr_line);
+                                            }
+                                            let Arg::Pos(data_e) = &ctor_args[0] else {
+                                                unreachable!("gated exactly-1-positional")
+                                            };
+                                            let data_v = eval_expr(interp, frame, data_e, reg)?;
+                                            // ONE-SHOT: the intermediate hasher
+                                            // object is unobservable here (no name
+                                            // binds it, nobody can update() it), so
+                                            // compute straight off the input — no
+                                            // PyObject mint, no attrs dict, no
+                                            // locks, no repr format. The Bytes arm
+                                            // borrows ZERO-COPY (digest never
+                                            // retains the slice; the composed
+                                            // route's ctor shared the same Gc
+                                            // handle). Non-buffer shapes fall
+                                            // through to the composed route, which
+                                            // raises the ctor's exact TypeError
+                                            // (bytes_arg's "Unicode-objects must be
+                                            // encoded..." surface — probed live vs
+                                            // CPython 3.14 by the P05 leaf).
+                                            // ONE enter/exit pair: the composed
+                                            // route paid one call_value for the
+                                            // ctor AND one for the method; the
+                                            // terminal functions run no user code
+                                            // for these shapes, so a single guard
+                                            // frame preserves the observable
+                                            // recursion floor (the join list_fast
+                                            // reasoning).
+                                            let data_bytes: Option<&[u8]> = match &data_v {
+                                                // ZERO-copy: digest never retains the
+                                                // slice; the Gc handle stays alive in
+                                                // data_v for the whole arm.
+                                                Value::Bytes(b) => Some(b.as_ref().as_ref()),
+                                                Value::Str(st) => Some(st.as_str().as_bytes()),
+                                                _ => None,
+                                            };
+                                            if let Some(data) = data_bytes {
+                                                interp.enter_call()?;
+                                                let r = if meth == "digest" {
+                                                    Ok(Value::Bytes(Gc::new(
+                                                        crate::builtins_modules::fused_digest_bytes(
+                                                            alg.as_str(),
+                                                            data,
+                                                        ),
+                                                    )))
+                                                } else {
+                                                    // perf-p05-wrap2: the fixed-size
+                                                    // rows (sha256/md5) encode hex
+                                                    // via the 512-entry table and
+                                                    // mint with new_ascii (payload
+                                                    // proven ASCII by the table);
+                                                    // other algs keep the generic
+                                                    // path (both byte-identical).
+                                                    match crate::builtins_modules::fused_hex_digest_fixed(
+                                                        alg.as_str(),
+                                                        data,
+                                                    ) {
+                                                        Some(hex) => Ok(Value::Str(
+                                                            ap_obj::PyString::new_ascii(hex),
+                                                        )),
+                                                        None => Ok(Value::Str(PyString::new(
+                                                            crate::builtins_modules::fused_hex_digest(
+                                                                alg.as_str(),
+                                                                data,
+                                                            )
+                                                            .as_str(),
+                                                        ))),
+                                                    }
+                                                };
+                                                interp.exit_call();
+                                                if fused_hashlib_trace {
+                                                    eprintln!("[FUSED-HASHLIB] chain {alg}.{meth}");
+                                                }
+                                                return r;
+                                            }
+                                            // not a Bytes/Str arg: the composed route
+                                            // raises bytes_arg's TypeError ("Unicode-
+                                            // objects must be encoded...") — fall
+                                            // through with receiver + arg already
+                                            // evaluated (both side-effect-free
+                                            // re-reads; same reasoning as arm 1).
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // T1 (typing_extensions): `abc.ABCMeta.__new__(mcls, ...)` — an
             // UNBOUND user function fetched off a class. Zero-arg super()
             // inside it needs the defining class staged; bound-method
@@ -4789,7 +5219,7 @@ pub(crate) fn eval_expr(
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner())
                                             .take()
-                                            .unwrap_or(Value::None)
+                                            .unwrap_or(Value::None);
                                     }
                                 }
                             }
@@ -5493,6 +5923,42 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             Ok(false)
         }
         Value::Dict(d) => {
+            // Issue #83: hash the query ONCE. The old shape ran
+            // ops::hash(a) for the unhashable-TypeError check and then
+            // d.contains(a) -> contains_key -> hash_of AGAIN — every
+            // `k in d` step paid the key-class hash twice (for Tuple keys
+            // that is a full element-walk + xxHash fold per step; for
+            // Frozen keys it was a full element snapshot + rehash, twice).
+            // `contains_hashed` is bit-identical to `contains_key` for the
+            // same (key, h): same recurrence, same values_eq terminal.
+            // The unhashable check stays BEFORE any probe (CPython raises
+            // from dict_contains via PyObject_Hash with the DICT-KEY
+            // phrasing — `cannot use 'list' as a dict key (unhashable
+            // type: 'list')`, V043's display/subscript sibling), NOT the
+            // bare `unhashable type: 'list'` py_hash text (pre-existing
+            // divergence on this arm, corrected here to CPython's text).
+            let h = match ap_obj::ops::hash(a) {
+                Ok(h) => h,
+                // CPython dict_contains: a TypeError from PyObject_Hash is
+                // re-raised with the dict-key phrasing; the container scan
+                // names the FIRST unhashable member (V043's
+                // tuple-with-list sibling) as the inner type. Non-TypeError
+                // hash failures (writable memoryview -> ValueError, probed
+                // on 3.14) propagate with their own class+text.
+                Err(e) if e.class == "TypeError" => {
+                    let outer = crate::methods::key_type_name(a);
+                    let inner = crate::methods::first_unhashable_type(a)
+                        .unwrap_or_else(|| outer.clone());
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                            outer, inner
+                        ),
+                    ));
+                }
+                Err(e) => return Err(Flow::from_py(e)),
+            };
             // Identity-before-equality probe (S-01-33: nan in {nan} finds
             // the SAME object even though nan != nan).
             // Issue #66: the old path took d.items() — a FULL snapshot
@@ -5511,7 +5977,33 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
             // List/Dict/Set/Tuple/Bytes ptr_eq implies content-eq), so the
             // probe answers the SAME bool. Scan runs iff the scan could
             // matter; the fast arm skips it entirely.
-            if matches!(a, Value::Float(f) if f.is_nan()) || matches!(a, Value::Obj(_)) {
+            // Issue #83 (Obj refinement): the old shape snapshot-cloned
+            // EVERY key per step for the identity scan. The answer is the
+            // OR of (identity scan hit, generic hash probe hit) — order
+            // independent for the boolean — so the cheap probe now runs
+            // FIRST and the (still O(n) on true misses) scan runs only on
+            // probe-miss, BORROWED via foreach (no per-key Value clone).
+            // A ptr-equal key/query pair is always values_eq-equal AND
+            // py_hash-pure, so the probe alone answers every identity hit
+            // except hash-DRIFT shapes (payload attr reassigned after
+            // insert) — which the replayed scan still catches, exactly as
+            // before. (Raising the TypeError before the scan is safe: an
+            // Obj hashable at insert can never become unhashable through
+            // any user-visible surface — the unhashable Obj kinds are
+            // pinned at mint (bytearray/writable-memoryview).)
+            if matches!(a, Value::Obj(_)) {
+                if d.contains_hashed(a, h as u64) {
+                    return Ok(true);
+                }
+                let mut found = false;
+                d.foreach(|k, _v| {
+                    if !found && value_is(k, a) {
+                        found = true;
+                    }
+                });
+                return Ok(found);
+            }
+            if matches!(a, Value::Float(f) if f.is_nan()) {
                 for (k, _) in d.items() {
                     if value_is(&k, a)
                         || matches!((&k, a), (Value::Float(f), Value::Float(g)) if f.is_nan() && g.is_nan())
@@ -5520,8 +6012,18 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                     }
                 }
             }
-            ap_obj::ops::hash(a).map_err(Flow::from_py)?;
-            Ok(d.contains(a))
+            // Str / Int / Bool / Tuple / Frozen / Bytes / None / Ellipsis
+            // queries: the general PRE-HASHED strict probe in ONE lock
+            // pass — the query hashed once (the old shape hashed twice:
+            // ops::hash for the TypeError check + contains_key again; for
+            // a Tuple-of-n / Frozen-of-n that re-walk was the entire
+            // per-step cost), and abstain (an Obj key in the probe chain)
+            // replays the EXACT generic probe — bit-identical by
+            // construction.
+            if let Some(hit) = d.contains_hashed_decidable(a, h as u64) {
+                return Ok(hit);
+            }
+            Ok(d.contains_hashed(a, h as u64))
         }
         Value::Set(s) | Value::Frozen(s) => {
             for e in s.iter() {
@@ -5976,12 +6478,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             BinOp::BitAnd => ("__and__", "__rand__", "&", "__iand__"),
         };
         let _ = iop_name; // augmented ops route through exec_stmt's AugAssign
-                          // Union types: X | Y on class values (S-03-31 isinstance union form).
-                          // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
-                          // `|` valid across ALL class-like operands — builtin Types, user
-                          // classes, existing unions (flatten), and typing._GenericAlias
-                          // placeholders (`Any | Sequence[bytes]`). Previously only the
-                          // UserClass|UserClass pair unioned; everything else TypeErrored.
+        // Union types: X | Y on class values (S-03-31 isinstance union form).
+        // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
+        // `|` valid across ALL class-like operands — builtin Types, user
+        // classes, existing unions (flatten), and typing._GenericAlias
+        // placeholders (`Any | Sequence[bytes]`). Previously only the
+        // UserClass|UserClass pair unioned; everything else TypeErrored.
         if op == BinOp::BitOr {
             let is_classlike = |v: &Value| match v {
                 Value::Obj(o)
@@ -7803,7 +8305,7 @@ fn call_value_inner_impl(
                                 return Err(raise(
                                     "TypeError",
                                     "unbound method type.mro() needs a class as first argument",
-                                ))
+                                ));
                             }
                         };
                         let mro = t.mro.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -9774,7 +10276,14 @@ fn call_value_inner_impl(
                             .unwrap_or_else(|p| p.into_inner())
                             .clone()
                         {
-                            if let Some(r) = methods::call_method(interp, &recv, &o.name, args) {
+                            // gh #86: bytes.decode/str.encode bind their
+                            // `errors` handler as a KEYWORD; the plain
+                            // call_method below only reads positional slots,
+                            // so call_method_kw merges kwargs first (with
+                            // CPython's exact binding TypeErrors).
+                            if let Some(r) =
+                                methods::call_method_kw(interp, &recv, &o.name, args, kwargs)
+                            {
                                 return r;
                             }
                             // T1-d: dotted markers (bytes.fromhex) dispatch
@@ -9800,12 +10309,13 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
-                    let mut full: Vec<Value> = vec![o
-                        .self_value
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                        .unwrap_or(Value::None)];
+                    let mut full: Vec<Value> = vec![
+                        o.self_value
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ];
                     full.extend_from_slice(args);
                     if let (Some(owner_t), Some(recv)) = (
                         owner,
@@ -13633,7 +14143,7 @@ fn pattern_match(
                         return Err(raise(
                             "TypeError",
                             "__match_args__ elements must be strings (not str, for str)",
-                        ))
+                        ));
                     }
                     _ => vec![],
                 }
@@ -13721,6 +14231,14 @@ pub fn install_current_interp(interp: &Arc<Interpreter>) {
 /// 02.05a-residual: interpreter access for jit_hook's slot sync-back.
 pub fn current_interp_for_bindings_pub() -> Arc<Interpreter> {
     current_interp_for_bindings()
+}
+
+/// P09 tier-1 Stage B: the JIT seam's public alias of the shared AugAssign
+/// VALUE body (jit_hook's augop closure routes through the SAME body the
+/// tree-walker arm uses — one body, no semantic duplication).
+pub fn aug_binop_value_pub(op: BinOp, cur: &Value, rhs: &Value) -> Result<Value, Flow> {
+    let interp = current_interp_for_bindings();
+    aug_binop_value(&interp, op, cur, rhs)
 }
 
 fn current_interp_for_bindings() -> Arc<Interpreter> {
@@ -16260,20 +16778,39 @@ fn user_compare_value(
 /// turns the miss into an AttributeError.
 fn w112_attr_fallback(o: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(io) = o {
-        if let Some(v) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(interned_str_ref(name)))
-        {
-            return Some(v.clone());
+        // Issue #172 (ABBA/self-reentrancy half): the attrs Mutex must
+        // NEVER be held across a container probe. The instance dict can
+        // carry instance keys (`d = c.__dict__; d[c] = 0`); resolving
+        // those inside `get` runs `values_eq` payload reads which lock
+        // THIS same attrs mutex (std Mutex is not reentrant -> hard hang;
+        // cross-thread the mirror order vs dict-thread replay is the
+        // audit's ABBA). Clone the dict HANDLES under the guard (Arc bump,
+        // no probe), release it, then probe — every dict method takes
+        // only its own state lock and never blocks while holding it.
+        let (direct, backing) = {
+            let attrs = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            // .clone() on the guard derefs to the Gc<PyDict> handle — an
+            // Arc bump, NOT a deep dict copy (PyDict's own Clone clones
+            // the state; Gc's does not). The __ap_dict__ read rides
+            // get_str: the decidable str fast path NEVER locks key
+            // payloads (str-subclass-payload keys fold to abstain -> the
+            // generic replay outside the guard below cannot match them
+            // by payload anyway for a runtime-parked exact str key).
+            (
+                Some(attrs.clone()),
+                match attrs.get_str("__ap_dict__") {
+                    Some(Value::Dict(d)) => Some(d.clone()),
+                    _ => None,
+                },
+            )
+        };
+        // attrs guard RELEASED here — probe outside the lock
+        if let Some(attrs) = direct {
+            if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
+                return Some(v.clone());
+            }
         }
-        if let Some(Value::Dict(d)) = io
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&Value::Str(PyString::new("__ap_dict__")))
-        {
+        if let Some(d) = backing {
             return d.get(&Value::Str(interned_str_ref(name)));
         }
     }
@@ -18574,7 +19111,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     );
                 }
                 let (origin, attrs_hit) = {
-                    let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Issue #172: clone the dict handle under the guard and
+                    // probe OUTSIDE it (the guard must never be held across
+                    // a generic dict probe — replayed values_eq re-locks
+                    // payload attrs).
+                    let at = {
+                        let g = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        g.clone()
+                    }; // attrs guard released here
                     (
                         at.get(&Value::Str(PyString::new("__origin__")))
                             .map(|v| v.clone()),
@@ -19792,7 +20336,14 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         // 02.03b-fix: dynamic attr writes on interned types
                         // (ast.py: Tuple.dims = property(...)) store on the
                         // PyObject; reads must see them.
-                        if let Some(v) = o.attrs.lock().unwrap_or_else(|p| p.into_inner()).get(&Value::Str(interned_str_ref(name))) {
+                        // Issue #172: release the attrs guard before the
+                        // generic probe (never lock attrs across a dict
+                        // probe — replayed values_eq re-locks payloads).
+                        let attrs = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.clone()
+                        }; // attrs guard released here
+                        if let Some(v) = attrs.get(&Value::Str(interned_str_ref(name))) {
                             return Ok(Some(v));
                         }
                         if builtin_method_exists(name) {

@@ -106,11 +106,19 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 if std::env::var_os("APX_HASHDBG").is_some() {
                     eprintln!("[HASHDBG] py_hash user-instance {}", o.name);
                 }
-                if let Some(crate::Value::Int(n)) = o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&crate::Value::Str(crate::PyString::new("__ap_int__")))
+                // Issue #172: clone the attrs dict HANDLE under the attrs
+                // guard, release it, THEN probe. The generic `.get()` can
+                // guard-release-replay its probe, whose values_eq payload
+                // arms re-lock this instance's attrs — holding the guard
+                // across get() self-deadlocks a self-keyed instance dict
+                // (`d = c.__dict__; d[c] = 0; hash(c)` / any re-hash).
+                // With the guard down, `get`'s own replay is lock-safe.
+                let attrs = {
+                    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    a.clone()
+                }; // attrs guard released here
+                if let Some(crate::Value::Int(n)) =
+                    attrs.get(&crate::Value::Str(crate::PyString::new("__ap_int__")))
                 {
                     return hash_int(&n);
                 }
@@ -123,17 +131,9 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 // self-deadlock on ANY instance without _value_ (every plain
                 // user instance hashed → hang). Sequence the two probes so
                 // each guard drops before the next lock.
-                let str_payload = {
-                    let via_value = {
-                        let a1 = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        a1.get(&crate::Value::Str(crate::PyString::new("_value_")))
-                    };
-                    // a1 dropped above — safe to re-lock for __ap_str__.
-                    via_value.or_else(|| {
-                        let a2 = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        a2.get(&crate::Value::Str(crate::PyString::new("__ap_str__")))
-                    })
-                };
+                let str_payload = attrs
+                    .get(&crate::Value::Str(crate::PyString::new("_value_")))
+                    .or_else(|| attrs.get(&crate::Value::Str(crate::PyString::new("__ap_str__"))));
                 if let Some(crate::Value::Str(s)) = str_payload {
                     return Ok(s.py_hash());
                 }

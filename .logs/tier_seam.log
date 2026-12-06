@@ -1,0 +1,978 @@
+   Compiling hashbrown v0.17.1
+   Compiling smallvec v1.16.3
+   Compiling syn v2.0.119
+   Compiling proc-macro-utils v0.10.0
+   Compiling syn v3.0.9
+   Compiling libc v0.2.190
+   Compiling indexmap v2.14.2
+   Compiling wasmtime-internal-core v47.0.4
+   Compiling manyhow-macros v0.11.4
+   Compiling getrandom v0.2.17
+   Compiling cranelift-codegen-meta v0.134.4
+   Compiling rand_core v0.6.4
+   Compiling cranelift-bitset v0.134.4
+   Compiling manyhow v0.11.4
+   Compiling cranelift-entity v0.134.4
+   Compiling rand_chacha v0.3.1
+   Compiling derive-where v1.7.0
+   Compiling quote-use-macros v0.8.4
+   Compiling gimli v0.33.0
+   Compiling quote-use v0.8.4
+   Compiling cranelift-codegen v0.134.4
+   Compiling attribute-derive-macro v0.10.5
+   Compiling regalloc2 v0.15.2
+   Compiling attribute-derive v0.10.5
+   Compiling cc v1.10.0
+   Compiling rand v0.8.8
+   Compiling cranelift-bforest v0.134.4
+   Compiling phf_generator v0.11.3
+   Compiling get-size-derive2 v0.10.3
+   Compiling ordermap v1.2.2
+   Compiling phf_codegen v0.11.3
+warning: unused import: `std::sync::Mutex`
+  --> crates/ap-obj/src/classes.rs:26:5
+   |
+26 | use std::sync::Mutex;
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `mul_big` is never used
+   --> crates/ap-obj/src/int.rs:868:8
+    |
+140 | impl Int {
+    | -------- method in this implementation
+...
+868 |     fn mul_big(&self, other: &Int) -> Int {
+    |        ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-obj` (lib) generated 2 warnings (run `cargo fix --lib -p ap-obj` to apply 1 suggestion)
+   Compiling sha2-asm v0.6.4
+   Compiling unicode_names2_generator v1.3.0
+   Compiling get-size2 v0.10.1
+   Compiling thiserror-impl v2.0.21
+   Compiling ruff_text_size v0.0.4
+   Compiling unicode_names2 v1.3.0
+   Compiling ruff_source_file v0.0.4
+   Compiling object v0.39.1
+   Compiling bitflags v2.13.2
+   Compiling ruff_python_trivia v0.0.4
+   Compiling thiserror v2.0.21
+   Compiling is-macro v0.3.8
+   Compiling ruff_python_ast v0.0.4
+warning: field `seq` is never read
+   --> crates/ap-gc/src/gcmod.rs:421:5
+    |
+419 | struct PendingRow {
+    |        ---------- field in this struct
+420 |     addr: usize,
+421 |     seq: u64,
+    |     ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-gc` (lib) generated 1 warning
+   Compiling ap-ce v0.1.0 (/Users/caimlas/.git/worktrees/main-lineage-reconcile/crates/ap-ce)
+   Compiling clap_derive v4.6.7
+   Compiling wasmtime-internal-jit-icache-coherence v47.0.4
+   Compiling clap v4.6.7
+   Compiling ruff_python_parser v0.0.4
+   Compiling sha2 v0.10.9
+   Compiling ap-pack v0.1.0 (/Users/caimlas/.git/worktrees/main-lineage-reconcile/crates/ap-pack)
+warning: unused imports: `CeKind` and `new_handle`
+ --> crates/ap-ce/src/api.rs:7:29
+  |
+7 | use crate::state::{err_set, new_handle, slot_registry, CeHandle, CeKind, CePayload};
+  |                             ^^^^^^^^^^                           ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Ordering`
+   --> crates/ap-ce/src/exports.rs:653:40
+    |
+653 |     use std::sync::atomic::{AtomicU64, Ordering};
+    |                                        ^^^^^^^^
+
+warning: unused imports: `GetterRaw` and `SetterRaw`
+    --> crates/ap-ce/src/exports.rs:1042:28
+     |
+1042 |     use crate::ffi_types::{GetterRaw, InitRaw, PyCFunctionRaw, SetterRaw};
+     |                            ^^^^^^^^^                           ^^^^^^^^^
+
+warning: unused import: `ap_obj::value::Value`
+  --> crates/ap-ce/src/exports_dlopen.rs:64:5
+   |
+64 | use ap_obj::value::Value;
+   |     ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `CeKind`
+  --> crates/ap-ce/src/exports_dlopen.rs:67:30
+   |
+67 | use crate::state::{CeHandle, CeKind};
+   |                              ^^^^^^
+
+warning: unused import: `PyString`
+  --> crates/ap-ce/src/exports_errtb.rs:39:21
+   |
+39 | use ap_obj::value::{PyString, Value};
+   |                     ^^^^^^^^
+
+warning: unused doc comment
+   --> crates/ap-ce/src/exports_method_mem.rs:665:1
+    |
+665 | / /// PyGILState_Check — 1 when this thread holds the interpreter. CPython
+666 | | /// (measured pin4): 1 both nested and AFTER full release on the main
+667 | | /// thread — the attaching thread keeps its GIL-state once attached (the
+668 | | /// auto-Ensure at interpreter entry). We mirror: any thread that has
+669 | | /// EVER Ensured stays "attached" (the no-GIL runtime's attached set).
+    | |_---------------------------------------------------------------------^
+    |   |
+    |   rustdoc does not generate documentation for macro invocations
+    |
+    = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+    = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Ordering`
+  --> crates/ap-ce/src/exports_typelayout.rs:22:36
+   |
+22 | use std::sync::atomic::{AtomicU64, Ordering};
+   |                                    ^^^^^^^^
+
+warning: unused import: `Ordering`
+   --> crates/ap-ce/src/exports_typelayout.rs:469:40
+    |
+469 |     use std::sync::atomic::{AtomicU64, Ordering};
+    |                                        ^^^^^^^^
+
+warning: unused import: `Ordering`
+   --> crates/ap-ce/src/exports_typelayout.rs:551:40
+    |
+551 |     use std::sync::atomic::{AtomicU64, Ordering};
+    |                                        ^^^^^^^^
+
+warning: unused import: `ap_obj::int::Gc`
+  --> crates/ap-ce/src/slots.rs:24:5
+   |
+24 | use ap_obj::int::Gc;
+   |     ^^^^^^^^^^^^^^^
+
+warning: unused import: `Ordering`
+ --> crates/ap-ce/src/state.rs:6:38
+  |
+6 | use std::sync::atomic::{AtomicIsize, Ordering};
+  |                                      ^^^^^^^^
+
+warning: unused import: `CeKind`
+ --> crates/ap-ce/src/value_conv.rs:6:20
+  |
+6 | use crate::state::{CeKind, CePayload};
+  |                    ^^^^^^
+
+warning: unused attribute
+   --> crates/ap-ce/src/exports.rs:651:1
+    |
+651 | #[no_mangle]
+    | ^^^^^^^^^^^^ help: remove this attribute
+    |
+note: attribute also specified here
+   --> crates/ap-ce/src/exports.rs:635:1
+    |
+635 | #[no_mangle]
+    | ^^^^^^^^^^^^
+    = note: `#[warn(unused_attributes)]` (part of `#[warn(unused)]`) on by default
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<isize>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/ap-ce/src/state.rs:831:19
+    |
+831 |         let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+831 -         let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+831 +         let _ = r.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<isize>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/ap-ce/src/state.rs:968:19
+    |
+968 |         let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+    |                   ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+968 -         let _ = r.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+968 +         let _ = r.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+    |
+
+warning: unused variable: `v`
+   --> crates/ap-ce/src/exports_buffer.rs:262:9
+    |
+262 |     let v = match crate::value_conv::to_value(h) {
+    |         ^ help: if this is intentional, prefix it with an underscore: `_v`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `v`
+   --> crates/ap-ce/src/exports_buffer.rs:478:9
+    |
+478 |     let v = match crate::value_conv::to_value(h) {
+    |         ^ help: if this is intentional, prefix it with an underscore: `_v`
+
+warning: unused variable: `v`
+   --> crates/ap-ce/src/exports_buffer.rs:543:9
+    |
+543 |     let v = match crate::value_conv::to_value(h) {
+    |         ^ help: if this is intentional, prefix it with an underscore: `_v`
+
+warning: variable does not need to be mutable
+    --> crates/ap-ce/src/exports_containers.rs:1114:14
+     |
+1114 |     let Some(mut items) = list_items_of(o as CeHandle) else {
+     |              ----^^^^^
+     |              |
+     |              help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+    --> crates/ap-ce/src/exports_pydantic.rs:1336:9
+     |
+1328 |         Some(Value::Obj(ob)) => matches!(
+     |         -------------------- matches all the relevant values
+...
+1336 |         Some(Value::Obj(_)) => 0,
+     |         ^^^^^^^^^^^^^^^^^^^ no value can reach this
+     |
+     = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/ap-ce/src/slots.rs:145:9
+    |
+145 |     let mut ns = dict;
+    |         ----^^
+    |         |
+    |         help: remove this `mut`
+
+   Compiling ap-parse v0.1.0 (/Users/caimlas/.git/worktrees/main-lineage-reconcile/crates/ap-parse)
+warning: field `released` is never read
+  --> crates/ap-ce/src/exports_buffer.rs:95:5
+   |
+87 | struct BufExport {
+   |        --------- field in this struct
+...
+95 |     released: bool,
+   |     ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `type_name_ce` is never used
+  --> crates/ap-ce/src/exports_capsule.rs:36:4
+   |
+36 | fn type_name_ce(h: CeHandle) -> String {
+   |    ^^^^^^^^^^^^
+
+warning: function `list_of` is never used
+  --> crates/ap-ce/src/exports_containers.rs:56:4
+   |
+56 | fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
+   |    ^^^^^^^
+
+warning: function `type_name_of` is never used
+   --> crates/ap-ce/src/exports_containers.rs:104:4
+    |
+104 | fn type_name_of(h: CeHandle) -> String {
+    |    ^^^^^^^^^^^^
+
+warning: function `sync_list_from_value` is never used
+   --> crates/ap-ce/src/exports_containers.rs:127:4
+    |
+127 | fn sync_list_from_value(h: CeHandle, l: &ap_obj::int::Gc<PyList>) {
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: field `path` is never read
+  --> crates/ap-ce/src/exports_dlopen.rs:88:5
+   |
+86 | struct DlInitEntry {
+   |        ----------- field in this struct
+87 |     /// The dlopen'd absolute path (dedupe key).
+88 |     path: String,
+   |     ^^^^
+
+warning: function `tb_snapshot_handle` is never used
+   --> crates/ap-ce/src/exports_errtb.rs:832:4
+    |
+832 | fn tb_snapshot_handle() -> CeHandle {
+    |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `funcrec_type_name` is never used
+   --> crates/ap-ce/src/exports_pyfunc.rs:603:4
+    |
+603 | fn funcrec_type_name() -> *const std::ffi::c_char {
+    |    ^^^^^^^^^^^^^^^^^
+
+warning: function `apx_foreign_cpython_object` is never used
+   --> crates/ap-ce/src/exports_t5r4.rs:860:8
+    |
+860 |     fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `basicsize` is never read
+  --> crates/ap-ce/src/payloads.rs:38:5
+   |
+33 | struct PayloadSlot {
+   |        ----------- field in this struct
+...
+38 |     basicsize: usize,
+   |     ^^^^^^^^^
+
+warning: constant `PyBUF_SIMPLE` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:72:11
+   |
+72 | pub const PyBUF_SIMPLE: c_int = 0;
+   |           ^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_SIMPLE`
+   |
+   = note: `#[warn(non_upper_case_globals)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: constant `PyBUF_WRITABLE` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:73:11
+   |
+73 | pub const PyBUF_WRITABLE: c_int = 0x0001;
+   |           ^^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_WRITABLE`
+
+warning: constant `PyBUF_FORMAT` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:74:11
+   |
+74 | pub const PyBUF_FORMAT: c_int = 0x0004;
+   |           ^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_FORMAT`
+
+warning: constant `PyBUF_ND` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:75:11
+   |
+75 | pub const PyBUF_ND: c_int = 0x0008;
+   |           ^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_ND`
+
+warning: constant `PyBUF_STRIDES` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:76:11
+   |
+76 | pub const PyBUF_STRIDES: c_int = 0x0010 | PyBUF_ND;
+   |           ^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_STRIDES`
+
+warning: constant `PyBUF_C_CONTIGUOUS` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:77:11
+   |
+77 | pub const PyBUF_C_CONTIGUOUS: c_int = 0x0020 | PyBUF_STRIDES;
+   |           ^^^^^^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_C_CONTIGUOUS`
+
+warning: constant `PyBUF_F_CONTIGUOUS` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:78:11
+   |
+78 | pub const PyBUF_F_CONTIGUOUS: c_int = 0x0040 | PyBUF_STRIDES;
+   |           ^^^^^^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_F_CONTIGUOUS`
+
+warning: constant `PyBUF_ANY_CONTIGUOUS` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:79:11
+   |
+79 | pub const PyBUF_ANY_CONTIGUOUS: c_int = 0x0080 | PyBUF_STRIDES;
+   |           ^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_ANY_CONTIGUOUS`
+
+warning: constant `PyBUF_INDIRECT` should have an upper case name
+  --> crates/ap-ce/src/exports_buffer.rs:80:11
+   |
+80 | pub const PyBUF_INDIRECT: c_int = 0x0100 | PyBUF_STRIDES;
+   |           ^^^^^^^^^^^^^^ help: convert the identifier to upper case: `PY_BUF_INDIRECT`
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+    --> crates/ap-ce/src/exports_t5small.rs:1044:9
+     |
+1044 |            drop(unsafe {
+     |   _________^    -
+     |  |______________|
+1045 | ||             std::alloc::dealloc(
+1046 | ||                 tstate as *mut u8,
+1047 | ||                 std::alloc::Layout::from_size_align(64, 8).unwrap(),
+1048 | ||             )
+1049 | ||         });
+     | ||_________-^
+     | |__________|
+     |            argument has type `()`
+     |
+     = note: `#[warn(dropping_copy_types)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+     |
+1044 ~         let _ = unsafe {
+1045 |             std::alloc::dealloc(
+ ...
+1048 |             )
+1049 ~         };
+     |
+
+warning: direct cast of function item into an integer
+    --> crates/ap-ce/src/exports_t5small.rs:1545:30
+     |
+1545 |     _PyEval_EvalFrameDefault as usize
+     |                              ^^^^^^^^
+     |
+     = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+     |
+1545 |     _PyEval_EvalFrameDefault as *const () as usize
+     |                              ++++++++++++
+
+warning: unused variable: `name`
+   --> crates/ap-bytecode/src/lower.rs:222:37
+    |
+222 |     fn alloc_hidden_slot(&mut self, name: &str) -> u16 {
+    |                                     ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `opdepth` is never read
+   --> crates/ap-bytecode/src/lower.rs:139:5
+    |
+124 | struct LoopFrame {
+    |        --------- field in this struct
+...
+139 |     opdepth: u32,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ap-bytecode` (lib) generated 2 warnings (run `cargo fix --lib -p ap-bytecode` to apply 1 suggestion)
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling regex-syntax v0.8.11
+   Compiling cranelift-module v0.134.4
+   Compiling cranelift-native v0.134.4
+   Compiling cranelift-frontend v0.134.4
+warning: `ap-ce` (lib) generated 43 warnings (run `cargo fix --lib -p ap-ce` to apply 21 suggestions)
+   Compiling cranelift v0.134.4
+   Compiling cranelift-jit v0.134.4
+   Compiling cranelift-object v0.134.4
+   Compiling unarray v0.1.4
+   Compiling ap-codegen-native v0.1.0 (/Users/caimlas/.git/worktrees/main-lineage-reconcile/crates/ap-codegen-native)
+   Compiling core_detect v1.0.0
+   Compiling proptest v1.12.0
+warning: function `reads_of` is never used
+   --> crates/ap-codegen-native/src/osr.rs:374:4
+    |
+374 | fn reads_of(i: &Inst) -> Vec<TempId> {
+    |    ^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `writes_of` is never used
+   --> crates/ap-codegen-native/src/osr.rs:411:4
+    |
+411 | fn writes_of(i: &Inst) -> Vec<TempId> {
+    |    ^^^^^^^^^
+
+   Compiling ap-run v0.1.0 (/Users/caimlas/.git/worktrees/main-lineage-reconcile/crates/ap-run)
+warning: `ap-codegen-native` (lib) generated 2 warnings
+warning: unused import: `crate::builtins_modules::raise`
+  --> crates/ap-run/src/capsules.rs:26:5
+   |
+26 | use crate::builtins_modules::raise;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `PyString`
+  --> crates/ap-run/src/ce_objproto.rs:22:21
+   |
+22 | use ap_obj::value::{PyString, Value};
+   |                     ^^^^^^^^
+
+warning: unused import: `ap_obj::value::PyString`
+    --> crates/ap-run/src/classes.rs:3345:9
+     |
+3345 |     use ap_obj::value::PyString;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::collections::HashMap`
+  --> crates/ap-run/src/embedded_stdlib.rs:17:5
+   |
+17 | use std::collections::HashMap;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::sync::OnceLock`
+  --> crates/ap-run/src/embedded_stdlib.rs:18:5
+   |
+18 | use std::sync::OnceLock;
+   |     ^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `interned_str`
+  --> crates/ap-run/src/interp.rs:16:21
+   |
+16 | use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
+   |                     ^^^^^^^^^^^^
+
+warning: unused import: `crate::builtins_modules::raise`
+ --> crates/ap-run/src/mbc_utf7.rs:1:5
+  |
+1 | use crate::builtins_modules::raise;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `core::arch::aarch64::vld1q_u8`
+   --> crates/ap-run/src/simd_encode.rs:358:9
+    |
+358 |     use core::arch::aarch64::vld1q_u8;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused doc comment
+    --> crates/ap-run/src/sre.rs:2307:1
+     |
+2307 | / /// Weak pin to the most recently minted match object (match_object sets it
+2308 | | /// right after PyObject::new, before any matching callee can run — single-
+2309 | | /// threaded under the GIL protocol, so the "last" slot is exact).
+     | |_-----------------------------------------------------------------^
+     |   |
+     |   rustdoc does not generate documentation for macro invocations
+     |
+     = help: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+     = note: `#[warn(unused_doc_comments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `s`
+  --> crates/ap-run/src/surr_codec.rs:22:41
+   |
+22 | use crate::builtins_modules::{i, raise, s, tuple};
+   |                                         ^
+
+warning: unused import: `RefCell`
+  --> crates/ap-run/src/threading.rs:45:23
+   |
+45 | use std::cell::{Cell, RefCell};
+   |                       ^^^^^^^
+
+warning: unused imports: `AttrPlan` and `CallPlan`
+  --> crates/ap-run/src/ic.rs:26:27
+   |
+26 | use ap_bytecode::caches::{AttrPlan, CallPlan, IC_MAGIC};
+   |                           ^^^^^^^^  ^^^^^^^^
+
+warning: unused variable: `k`
+    --> crates/ap-run/src/builtins_modules.rs:9829:13
+     |
+9829 |         for k in 0..6 {
+     |             ^ help: if this is intentional, prefix it with an underscore: `_k`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `p2cwrite`
+    --> crates/ap-run/src/builtins_modules.rs:9837:19
+     |
+9837 |     let (p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite) =
+     |                   ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_p2cwrite`
+
+warning: unused variable: `c2pread`
+    --> crates/ap-run/src/builtins_modules.rs:9837:29
+     |
+9837 |     let (p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite) =
+     |                             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_c2pread`
+
+warning: unused variable: `errread`
+    --> crates/ap-run/src/builtins_modules.rs:9837:48
+     |
+9837 |     let (p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite) =
+     |                                                ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_errread`
+
+warning: unreachable pattern
+     --> crates/ap-run/src/builtins_modules.rs:16681:13
+      |
+16586 |             "unhexlify" | "a2b_hex" => {
+      |             ----------------------- matches all the relevant values
+...
+16681 |             "unhexlify" | "a2b_hex" => {
+      |             ^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+      |
+      = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `x`
+     --> crates/ap-run/src/builtins_modules.rs:16551:37
+      |
+16551 |                     Some(Value::Str(x)) => {
+      |                                     ^ help: if this is intentional, prefix it with an underscore: `_x`
+
+warning: variable does not need to be mutable
+     --> crates/ap-run/src/builtins_modules.rs:17460:9
+      |
+17460 |     let mut attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+      |         ----^^^^^
+      |         |
+      |         help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `pos`
+     --> crates/ap-run/src/builtins_modules.rs:17778:68
+      |
+17778 | ...                   fd_stream_fill_until(o, |data, pos| data.len() < target);
+      |                                                      ^^^ help: if this is intentional, prefix it with an underscore: `_pos`
+
+warning: unused variable: `data`
+     --> crates/ap-run/src/builtins_modules.rs:19233:21
+      |
+19233 |                 let data = data_of()?;
+      |                     ^^^^ help: if this is intentional, prefix it with an underscore: `_data`
+
+warning: unused variable: `marker_obj`
+     --> crates/ap-run/src/builtins_modules.rs:20289:5
+      |
+20289 |     marker_obj: Option<ap_obj::Gc<ap_obj::PyObject>>,
+      |     ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_marker_obj`
+
+warning: unreachable pattern
+     --> crates/ap-run/src/builtins_modules.rs:23235:25
+      |
+23228 |                         Some(Value::Int(n)) => {
+      |                         ------------------- matches all the relevant values
+...
+23235 |                         Some(Value::Int(_)) => {
+      |                         ^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unused variable: `term_len`
+     --> crates/ap-run/src/builtins_modules.rs:21756:30
+      |
+21756 |                         let (term_len, emit_end) =
+      |                              ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_term_len`
+
+warning: unused variable: `start`
+   --> crates/ap-run/src/buffers.rs:291:9
+    |
+291 |     let start = ivalue("<start>", 0);
+    |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_start`
+
+warning: unreachable pattern
+   --> crates/ap-run/src/buffers.rs:696:33
+    |
+696 |         "c" | "b" | "B" | "?" | "?" => 1,
+    |                           ---   ^^^ no value can reach this
+    |                           |
+    |                           matches all the relevant values
+
+warning: variable `len_done` is assigned to, but never used
+   --> crates/ap-run/src/ce_objproto.rs:245:9
+    |
+245 |     let mut len_done = false;
+    |         ^^^^^^^^^^^^
+    |
+    = note: consider using `_len_done` instead
+
+warning: value assigned to `len_done` is never read
+   --> crates/ap-run/src/ce_objproto.rs:268:13
+    |
+268 |             len_done = true;
+    |             ^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `interp`
+   --> crates/ap-run/src/ce_objproto.rs:564:14
+    |
+564 |     let Some(interp) = crate::builtins_modules::current_interp() else {
+    |              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_interp`
+
+warning: unused variable: `interp`
+   --> crates/ap-run/src/ce_objproto.rs:574:14
+    |
+574 |     let Some(interp) = crate::builtins_modules::current_interp() else {
+    |              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_interp`
+
+warning: variable does not need to be mutable
+   --> crates/ap-run/src/frame.rs:556:17
+    |
+556 |             let mut locals = self.locals.borrow_mut();
+    |                 ----^^^^^^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:1662:25
+     |
+1662 |                     let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |                         ----^
+     |                         |
+     |                         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:1736:25
+     |
+1736 |                     let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |                         ----^
+     |                         |
+     |                         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:3037:13
+     |
+3037 |         let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |             ----^
+     |             |
+     |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:3088:17
+     |
+3088 |             let mut a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |                 ----^
+     |                 |
+     |                 help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:5161:9
+     |
+5161 |     let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |         ----^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> crates/ap-run/src/interp.rs:9301:33
+     |
+9301 | ...                   let mut at = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+     |                           ----^^
+     |                           |
+     |                           help: remove this `mut`
+
+warning: unused variable: `sv`
+    --> crates/ap-run/src/interp.rs:7239:59
+     |
+7239 | ...                   if let Value::Str(sv) = &av {
+     |                                         ^^ help: if this is intentional, prefix it with an underscore: `_sv`
+
+warning: unreachable pattern
+     --> crates/ap-run/src/interp.rs:11879:9
+      |
+11861 |         outcome_val => {
+      |         ----------- matches any value
+...
+11879 |         Err(Flow::Raise(e)) => {
+      |         ^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unreachable pattern
+     --> crates/ap-run/src/interp.rs:11890:9
+      |
+11861 |         outcome_val => {
+      |         ----------- matches any value
+...
+11890 |         Err(other) => Err(other),
+      |         ^^^^^^^^^^ no value can reach this
+
+warning: unused variable: `interp`
+     --> crates/ap-run/src/interp.rs:13572:5
+      |
+13572 |     interp: &Arc<Interpreter>,
+      |     ^^^^^^ help: if this is intentional, prefix it with an underscore: `_interp`
+
+warning: unused variable: `ch`
+   --> crates/ap-run/src/mbc.rs:465:13
+    |
+465 |         let ch = char::from_u32(ch_cp).unwrap_or('\u{FFFD}');
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_ch`
+
+warning: variable does not need to be mutable
+   --> crates/ap-run/src/methods.rs:676:25
+    |
+676 |                     let mut at = g.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    |                         ----^^
+    |                         |
+    |                         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/ap-run/src/methods.rs:858:21
+    |
+858 |                 let mut at = g.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    |                     ----^^
+    |                     |
+    |                     help: remove this `mut`
+
+warning: unused variable: `one`
+   --> crates/ap-run/src/methods.rs:674:25
+    |
+674 |                         one => vec![key.clone()],
+    |                         ^^^
+    |
+help: you might have meant to pattern match on the similarly named variant `None`
+    |
+674 |                         ap_obj::Value::None => vec![key.clone()],
+    |                         ++++++++++++++++
+help: if this is intentional, prefix it with an underscore
+    |
+674 |                         _one => vec![key.clone()],
+    |                         +
+
+warning: unused variable: `interp2`
+    --> crates/ap-run/src/methods.rs:1790:17
+     |
+1790 |             let interp2 = crate::builtins_modules::current_interp()?;
+     |                 ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_interp2`
+
+warning: unused variable: `tbl_hi`
+   --> crates/ap-run/src/simd_encode.rs:427:78
+    |
+427 |     pub unsafe fn encode16(in_: *const u8, out: *mut u8, tbl_lo: uint8x16_t, tbl_hi: uint8x16_t) {
+    |                                                                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_tbl_hi`
+
+warning: value assigned to `out` is never read
+   --> crates/ap-run/src/simd_encode.rs:686:28
+    |
+686 |     let mut out: Vec<u8> = Vec::with_capacity(raw.len() / 2);
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+691 |         out = out_bulk;
+    |         --- `out` is overwritten here before the previous value is read
+
+warning: unnecessary `unsafe` block
+  --> crates/ap-run/src/weakrefs.rs:74:9
+   |
+74 |         unsafe {
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/ap-run/src/bytecode_interp.rs:709:21
+    |
+709 |                 let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    |                     ----^
+    |                     |
+    |                     help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/ap-run/src/bytecode_interp.rs:765:17
+    |
+765 |             let mut a = io.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    |                 ----^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: function `just_width_to_usize` is never used
+  --> crates/ap-run/src/builtins_modules.rs:76:15
+   |
+76 | pub(crate) fn just_width_to_usize(width: i64) -> usize {
+   |               ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `split_ext` is never used
+     --> crates/ap-run/src/builtins_modules.rs:11923:4
+      |
+11923 | fn split_ext(p: &str) -> (String, String) {
+      |    ^^^^^^^^^
+
+warning: function `is_random_instance` is never used
+     --> crates/ap-run/src/builtins_modules.rs:13907:4
+      |
+13907 | fn is_random_instance(v: &Value) -> bool {
+      |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `bytes_like_arg` is never used
+     --> crates/ap-run/src/builtins_modules.rs:16306:4
+      |
+16306 | fn bytes_like_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
+      |    ^^^^^^^^^^^^^^
+
+warning: type alias `BResult` is never used
+  --> crates/ap-run/src/capsules.rs:40:6
+   |
+40 | type BResult = Result<Value, Flow>;
+   |      ^^^^^^^
+
+warning: function `set_capture_point_guarded` is never used
+  --> crates/ap-run/src/capture_guard.rs:31:15
+   |
+31 | pub(crate) fn set_capture_point_guarded(fp: usize) -> CapturePointGuard {
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `ce_instance_handle` is never used
+   --> crates/ap-run/src/ce_bridge.rs:299:4
+    |
+299 | fn ce_instance_handle(spec_index: usize, inst: &Value) -> CeHandle {
+    |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `dlopen_slot_pub` is never used
+  --> crates/ap-run/src/ctypes_mod.rs:66:15
+   |
+66 | pub(crate) fn dlopen_slot_pub(name: Option<&str>, mode: i64) -> Result<u64, String> {
+   |               ^^^^^^^^^^^^^^^
+
+warning: function `to_u128_or_panic` is never used
+   --> crates/ap-run/src/format.rs:516:4
+    |
+516 | fn to_u128_or_panic(digits: &str) -> u128 {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: function `run_gen_body` is never used
+     --> crates/ap-run/src/interp.rs:11904:4
+      |
+11904 | fn run_gen_body(
+      |    ^^^^^^^^^^^^
+
+warning: function `msg_char_escape` is never used
+  --> crates/ap-run/src/mbc.rs:62:4
+   |
+62 | fn msg_char_escape(ch: char) -> String {
+   |    ^^^^^^^^^^^^^^^
+
+warning: function `pending_str_of` is never used
+    --> crates/ap-run/src/mbc.rs:1637:4
+     |
+1637 | fn pending_str_of(text: &str, consumed_chars: usize) -> String {
+     |    ^^^^^^^^^^^^^^
+
+warning: static `MAP_HZ` is never used
+      --> crates/ap-run/src/mbc_tables.rs:153739:12
+       |
+153739 | pub static MAP_HZ: &[(&str, u32)] = &[
+       |            ^^^^^^
+
+warning: method `drain_into` is never used
+   --> crates/ap-run/src/scheduler.rs:408:8
+    |
+364 | impl RunQueue {
+    | ------------- method in this implementation
+...
+408 |     fn drain_into(&self, dst: &RunQueue) -> usize {
+    |        ^^^^^^^^^^
+
+warning: function `build__posixsubprocess` should have a snake case name
+    --> crates/ap-run/src/builtins_modules.rs:9617:4
+     |
+9617 | fn build__posixsubprocess(_i: &crate::frame::Interpreter) -> Value {
+     |    ^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `build_posixsubprocess`
+     |
+     = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: function `call__posixsubprocess` should have a snake case name
+    --> crates/ap-run/src/builtins_modules.rs:9639:8
+     |
+9639 | pub fn call__posixsubprocess(
+     |        ^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `call_posixsubprocess`
+
+warning: function `call__posixsubprocess_full` should have a snake case name
+     --> crates/ap-run/src/builtins_modules.rs:10071:8
+      |
+10071 | pub fn call__posixsubprocess_full(
+      |        ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `call_posixsubprocess_full`
+
+warning: function `None_return` should have a snake case name
+   --> crates/ap-run/src/buffers.rs:507:4
+    |
+507 | fn None_return() -> BResult {
+    |    ^^^^^^^^^^^ help: convert the identifier to snake case: `none_return`
+
+warning: `ap-run` (lib) generated 69 warnings (run `cargo fix --lib -p ap-run` to apply 41 suggestions)
+    Finished `release` profile [optimized] target(s) in 1m 04s
+     Running tests/tier_seam_differential.rs (target-lineage-reconcile/release/build/ap-run/78e0281160f5c2ca/out/tier_seam_differential-78e0281160f5c2ca)
+
+running 3 tests
+test test_bad_override_is_loud_not_silent ... ok
+test test_mixed_chain_four_threads_sorted_three_way ... ok
+test test_mixed_chain_forward_and_inverse_three_way ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+

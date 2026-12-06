@@ -25,19 +25,16 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn antipythony() -> String {
+fn antipythony() -> std::path::PathBuf {
     bin_path("antipythony")
 }
 
-/// Resolve a workspace bin honoring CARGO_TARGET_DIR (shared-target builds).
-fn bin_path(name: &str) -> String {
-    let p = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug").join(name),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/debug") // worktree target-dir convention
-            .join(name),
-    };
-    p.to_string_lossy().into_owned()
+/// Resolve a workspace bin through the ONE shared helper resolver (gh #71):
+/// `CARGO_BIN_EXE_*` first, `CARGO_TARGET_DIR` made ABSOLUTE (a relative one
+/// used to dissolve into the child's cwd), existence + freshness asserted, and
+/// a SETUP panic naming the exact build command.
+fn bin_path(name: &str) -> std::path::PathBuf {
+    common::helper_bin::resolve_named(name)
 }
 
 /// Scratch dir for one test (inside std::env::temp_dir; unique per test).

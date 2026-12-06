@@ -1,0 +1,78 @@
+RUN P01: p01_base64.py
+RUN P03: p03_hexlify.py
+RUN P04: p04_compress.py
+RUN P05: p05_hash.py
+RUN P06: p06_str.py
+RUN P07: p07_bytes_int.py
+RUN P08: p08_sort.py
+RUN P09: p09_dict.py
+RUN P10: p10_json.py
+
+== primitive bench summary ==
+id    primitive                size       cpy GB/s   apy GB/s   vs cpy verdict err?
+P01   base64.b64encode         48KiB        0.7838     3.1795    4.06x    FAIL -
+P01   base64.b64decode         48KiB        0.4212     2.6331    6.25x    FAIL -
+P01   binascii.b2a_base64      48KiB        0.7650     3.1627    4.13x    FAIL -
+P01   binascii.a2b_base64      48KiB        0.4200     2.2385    5.33x    FAIL -
+P01   base64.b64encode         1MiB         0.7327    12.1987   16.65x    FAIL -
+P01   base64.b64decode         1MiB         0.4388    10.2635   23.39x    FAIL -
+P01   binascii.b2a_base64      1MiB         0.7518     8.8988   11.84x    FAIL -
+P01   binascii.a2b_base64      1MiB         0.4398     8.1681   18.57x    FAIL -
+P03   binascii.hexlify         48KiB        0.6291     1.6685    2.65x    PASS -
+P03   binascii.unhexlify       48KiB        0.7514     3.9190    5.22x    PASS -
+P03   binascii.hexlify         1MiB         1.5965     1.9427    1.22x    PASS -
+P03   binascii.unhexlify       1MiB         1.7502     6.1878    3.54x    PASS -
+P04   zlib.compress(level=1)   48KiB        1.2250     2.9418    2.40x    PASS -
+P04   zlib.compress(level=6)   48KiB        0.5636     1.4914    2.65x    PASS -
+P04   zlib.decompress(level=1) 48KiB        4.5368     6.4819    1.43x    PASS -
+P04   zlib.decompress(level=6) 48KiB        4.5197     4.9359    1.09x    PASS -
+P04   zlib.compress(level=1)   1MiB         0.8247     3.7205    4.51x    PASS -
+P04   zlib.compress(level=6)   1MiB         0.4386     3.0947    7.06x    PASS -
+P04   zlib.decompress(level=1) 1MiB         8.6184    11.2801    1.31x    PASS -
+P04   zlib.decompress(level=6) 1MiB         8.3000    11.7873    1.42x    PASS -
+P05   hashlib.sha256           48KiB        2.4323     1.2949    0.53x    FAIL -
+P05   hashlib.md5              48KiB        0.7102     0.5451    0.77x    FAIL -
+P05   hashlib.sha256           1MiB         2.5046     1.7775    0.71x    FAIL -
+P05   hashlib.md5              1MiB         0.7171     0.6156    0.86x    FAIL -
+P06   str.find                 48KiB        1.7819     0.3968    0.22x    FAIL -
+P06   str.replace              48KiB        7.9702     0.2786    0.04x    FAIL -
+P06   str.split                48KiB        1.5340     0.1172    0.08x    FAIL -
+P06   str.join                 48KiB       13.5594     6.0184    0.44x    FAIL -
+P06   str.upper                48KiB        3.1884     0.0504    0.02x    FAIL -
+P06   str.find                 1MiB         1.7904     0.3939    0.22x    FAIL -
+P06   str.replace              1MiB         8.4166     0.2772    0.03x    FAIL -
+P06   str.split                1MiB         1.6070     0.1234    0.08x    FAIL -
+P06   str.join                 1MiB        13.8961     8.0249    0.58x    FAIL -
+P06   str.upper                1MiB         3.0471     0.0509    0.02x    FAIL -
+P07   int.from_bytes           48KiB        0.8296     1.2991    1.57x    PASS -
+P07   int.to_bytes             48KiB        1.2470     3.4493    2.77x    PASS -
+P07   int(decimal_str)         48KiB        0.0095     0.0249    2.62x    PASS -
+P07   hex(big_int)             48KiB        0.5234     0.9896    1.89x    PASS -
+P07   int.from_bytes           1MiB         0.8441     1.8816    2.23x    PASS -
+P07   int.to_bytes             1MiB         1.2754     4.8349    3.79x    PASS -
+P07   int(decimal_str)         1MiB         0.0015     0.0067    4.47x    PASS -
+P07   hex(big_int)             1MiB         0.5142     1.0785    2.10x    PASS -
+P08   sorted(list[int])        48KiB        0.0582     0.0467    0.80x    FAIL -
+P08   list.sort                48KiB        0.0560     0.0471    0.84x    FAIL -
+P08   sorted(list[int])        1MiB         0.0384     0.0348    0.91x    FAIL -
+P08   list.sort                1MiB         0.0438     0.0342    0.78x    FAIL -
+P08   sorted(list[int])_1M     1MiB         0.0248     0.0194    0.78x    FAIL -
+P08   list.sort_1M             1MiB         0.0297     0.0213    0.72x    FAIL -
+P09   dict.build               48KiB        0.4189     0.0685    0.16x    FAIL -
+P09   dict.get                 48KiB        0.2767     0.0622    0.23x    FAIL -
+P09   dict.getitem             48KiB        0.2864     0.0742    0.26x    FAIL -
+P09   dict.iter                48KiB        0.5617     0.1497    0.27x    FAIL -
+P09   dict.build               48KiB        0.4293     0.0709    0.17x    FAIL -
+P09   dict.get                 48KiB        0.2266     0.0627    0.28x    FAIL -
+P09   dict.getitem             48KiB        0.2126     0.0738    0.35x    FAIL -
+P09   dict.iter                48KiB        0.5674     0.1509    0.27x    FAIL -
+P09   dict.build_32k           48KiB        0.4255     0.0703    0.17x    FAIL -
+P09   dict.get_32k             48KiB        0.2234     0.0629    0.28x    FAIL -
+P09   dict.getitem_32k         48KiB        0.2124     0.0741    0.35x    FAIL -
+P09   dict.iter_32k            48KiB        0.5671     0.1507    0.27x    FAIL -
+P10   json.dumps               48KiB        0.2068     0.2416    1.17x    PASS -
+P10   json.loads               48KiB        0.1993     0.0884    0.44x    FAIL -
+P10   json.dumps               1MiB         0.2127     0.2618    1.23x    PASS -
+P10   json.loads               1MiB         0.1736     0.0596    0.34x    FAIL -
+
+wrote tests/bench/primitive/bench_report.json (64 rows)

@@ -6,7 +6,16 @@ Usage: python3 scripts/unsafe_scan.py [--json]
 import re, json, pathlib, sys, collections
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TARGETS = ['crates/ap-run/src', 'crates/ap-parse/src']
+# Issue #181: (1) scan EVERY crate src/ — was ap-run/ap-parse only (the
+# issue-#22 bands), so ap-ce/ap-obj/ap-gc went blind; (2) the SAFETY
+# lookback window below covers the full comment block, not 4 lines —
+# 6-line blocks ending 2+ lines above `unsafe {` were false-flagged
+# (ce_bridge.rs:98, :777, weakrefs.rs:74 on c63d4256 all carry real
+# SAFETY blocks and pass clippy's deny gate).
+TARGETS = sorted(
+    str(p.relative_to(ROOT))
+    for p in (ROOT / "crates").glob("*/src")
+)
 pat = re.compile(r'\bunsafe\s*\{')
 
 hits = collections.Counter(); details = []
@@ -17,14 +26,20 @@ for d in TARGETS:
             if pat.search(l) and 'forbid' not in l:
                 found = False
                 j, seen = i - 1, 0
-                while j >= 0 and seen < 4:
+                skipped_code = 0
+                while j >= 0 and seen < 10:
                     s = lines[j].strip()
                     if s:
                         seen += 1
                         if 'SAFETY' in s.upper():
                             found = True; break
                         if not s.startswith('//'):
-                            break
+                            # let-rhs / match-scrutinee continuations between
+                            # the comment block and `unsafe {` (issue #181):
+                            # tolerate up to 2 code lines, no more.
+                            skipped_code += 1
+                            if skipped_code > 2:
+                                break
                     j -= 1
                 if not found:
                     hits[str(p.relative_to(ROOT))] += 1

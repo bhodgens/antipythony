@@ -823,6 +823,77 @@ fn fast_smi_binop(a: &Value, op: ap_ir::BinOp, b: &Value) -> Option<Value> {
     Some(Value::Int(Int::Smi(v)))
 }
 
+/// P09 dispatch floor: raw smi x CMP y for the ORDERING comparisons whose
+/// compare_values_pub answer is exactly the machine comparison. The guard is
+/// the semantics: (Int::Smi, Int::Smi) operands can never dispatch user
+/// slots, int-subclass payloads, or bound-method identity in the shared walk
+/// — those branches all match on Obj/Float/Bool shapes. Eq/NotEq are
+/// EXCLUDED: values_eq's (Int,Int) arm is the same eq_int here, but the
+/// shared Eq path also serves the T1-d tuple-derived-instance normalization
+/// upstream of values_eq for Obj operands only — excluded anyway by the
+/// guard — so keeping Eq/NotEq on the shared helper costs nothing hot (the
+/// `is not None`/`==` rows ride Identity/Bool arms) and keeps one canonical
+/// equality route. None answer = take the shared helper.
+#[inline]
+fn fast_smi_compare(a: &Value, op: CmpOp, b: &Value) -> Option<bool> {
+    let (Value::Int(x), Value::Int(y)) = (a, b) else {
+        return None;
+    };
+    let (Int::Smi(xi), Int::Smi(yi)) = (x, y) else {
+        return None; // bigint arm: full machinery
+    };
+    // Value::Bool is a distinct variant — a matched Value::Int is never a
+    // bool, so no Bool-vs-Int cross-type shape reaches here.
+    let r = match op {
+        CmpOp::Lt => xi < yi,
+        CmpOp::LtE => xi <= yi,
+        CmpOp::Gt => xi > yi,
+        CmpOp::GtE => xi >= yi,
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// P09 dispatch floor: guarded Is/IsNot for the IMMEDIATE-operand shapes
+/// whose value_is answer is total (no Obj payload shapes — those keep the
+/// shared walk). The mirror is interp.rs's value_is, verbatim for these
+/// variants:
+/// - (None, None) = true; (Bool, Bool) = value equality;
+/// - (Int, Int) = the small-int identity rule: BOTH i64-representable AND
+///   -256..=256 (matches CPython's small-int cache semantics the corpus
+///   pins); anything else on ints = false;
+/// - any OTHER shape pair (Str/Obj/containers/...) = None -> shared walk
+///   (its NotImplemented singleton rule and ptr-eq arms stay single-sourced).
+/// The shared walk for these shapes costs ~20ns of prologue (TypeError
+/// re-spell wrapper + Eq/NotEq-gated blocks evaluated before the Is match);
+/// the guard is exactly value_is's total answer, so no semantics fork.
+#[inline]
+fn fast_identity_compare(a: &Value, op: CmpOp, b: &Value) -> Option<bool> {
+    if !matches!(op, CmpOp::Is | CmpOp::IsNot) {
+        return None;
+    }
+    let same = match (a, b) {
+        (Value::None, Value::None) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => match (x.to_i64(), y.to_i64()) {
+            (Some(xi), Some(yi)) => (-256..=256).contains(&xi) && xi == yi,
+            _ => false,
+        },
+        // Mixed IMMEDIATE pairs (Int/Bool/None/Float in any combination not
+        // matched above): value_is's fall-through arm is `false` — different
+        // immediate types are never identical (Float has no identity: two
+        // floats are `is`-false; Int/None, Bool/None, Float/None, Int/Bool
+        // likewise). Match value_is's `_ => false` verbatim.
+        (Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_),
+         Value::Int(_) | Value::Bool(_) | Value::None | Value::Float(_)) => false,
+        // NOT covered here (shared walk owns them): Str, Obj (incl. the
+        // NotImplemented singleton rule), List/Tuple/Dict/Set/Bytes ptr-eq,
+        // Ellipsis.
+        _ => return None,
+    };
+    Some(if op == CmpOp::Is { same } else { !same })
+}
+
 /// The attr_get fast_eligible arm's exact (receiver, name) -> fresh
 /// BoundMethod mint, without the deep walk. Mirrors its family gates:
 /// native_attr claims pylist/pydict/pyset method tables FIRST (those
@@ -1027,6 +1098,14 @@ fn run_frame(
     // iterator Arc, matched against the peeked stack handle by pointer
     // identity — skips the iterators-table Mutex on every loop step.
     let mut cached_it: Option<std::sync::Arc<crate::iter::PyIterator>> = None;
+    // P09 dispatch-floor: the ADDRESS of the handle PyObject this cache was
+    // seeded from. GetIter pushes a fresh wrapper whose payload is kept
+    // alive by the operand stack for the whole For..Next loop, so its
+    // payload address is a stable, unique-among-live-handles identity —
+    // one pointer compare validates the cache and the gen_id Mutex is
+    // never taken on the loop's hot steps (ids are never reassigned on a
+    // live handle: every write site is a mint site).
+    let mut cached_handle_addr: usize = 0;
     // Leaf fp-inlinecache: this thread's per-code cache table (shared Rc
     // across frames of the same body on this thread; filled on miss). The
     // local binding must stay MUTABLE and unique for fills — `ic` is the
@@ -1428,12 +1507,45 @@ fn run_frame(
             }
             Instr::Compare(op) => {
                 sync_frame_line(frame, cur_line);
+                let n = stack.len();
+                if n < 2 {
+                    break 'dispatch Err((
+                        cur_line,
+                        raise_flow("SystemError", "bytecode operand stack underflow"),
+                    ));
+                }
+                // P09 dispatch floor: guarded smi ordering fast path. The
+                // shared compare walk (compare_values_pub -> user_compare ->
+                // 4 special_lookups + unpack closures) costs ~40ns even when
+                // both operands are plain Smi ints — the guard IS the
+                // semantics here: two raw Smi ints have no user slots, no
+                // int-subclass payload, no bound-method identity; the
+                // ordering answer is the machine comparison. Everything
+                // else (bool, bigint, float, str, user objects) falls to
+                // the SAME shared helper — no semantics forked, only the
+                // already-special shape short-circuited.
+                let op_ir = cmp_ir(op);
+                {
+                    let (a_ref, b_ref) = (&stack[n - 2], &stack[n - 1]);
+                    if let Some(r) = fast_smi_compare(a_ref, op_ir, b_ref) {
+                        stack.truncate(n - 2);
+                        stack.push(Value::Bool(r));
+                        pc += 1;
+                        continue;
+                    }
+                    if let Some(r) = fast_identity_compare(a_ref, op_ir, b_ref) {
+                        stack.truncate(n - 2);
+                        stack.push(Value::Bool(r));
+                        pc += 1;
+                        continue;
+                    }
+                }
                 let b = pop!();
                 let a = pop!();
                 let r = hop!(crate::interp::compare_values_pub(
                     interp,
                     &a,
-                    cmp_ir(op),
+                    op_ir,
                     &b
                 ));
                 stack.push(Value::Bool(r));
@@ -2143,6 +2255,10 @@ fn run_frame(
                 };
                 let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
                 *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                // P09: seed the ForNext address cache. This wrapper is the
+                // handle ForNext peeks; seeding here makes the loop's FIRST
+                // step already mutex-free (no peek-lock needed to validate).
+                cached_handle_addr = ap_obj::value::addr_of(&obj);
                 stack.push(Value::Obj(obj));
                 pc += 1;
             }
@@ -2166,11 +2282,45 @@ fn run_frame(
                         raise_flow("SystemError", "bytecode operand stack underflow"),
                     ));
                 }
-                // Peek WITHOUT cloning the handle Value: gen_id is behind a
-                // Mutex inside the Obj — read through the stack ref.
-                let id = match &stack[n - 1] {
-                    Value::Obj(o) => *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()),
-                    _ => None,
+                // P09 dispatch floor: validate the handle cache by payload
+                // ADDRESS (one pointer compare) instead of taking the
+                // gen_id Mutex twice per step (the old peek + cached_ok
+                // re-read locked the same mutex for one value twice).
+                // Soundness: gen_id is only ever WRITTEN at handle-mint
+                // sites (never reassigned on a live handle), ids are
+                // monotone and never recycled, and the operand stack holds
+                // a strong Gc to the wrapper for the whole loop — so the
+                // payload address is a stable, unique identity.
+                let addr_hit = match (&cached_it, &stack[n - 1]) {
+                    (Some(it), Value::Obj(o)) => {
+                        cached_handle_addr != 0
+                            && ap_obj::value::addr_of(o) == cached_handle_addr
+                            && it.table_id.get().is_some()
+                    }
+                    _ => false,
+                };
+                if !addr_hit {
+                    // Miss: the peeked handle is NOT the wrapper this cache
+                    // was seeded from (nested loop resumed, or a handle that
+                    // did not come from this frame's GetIter). Invalidate —
+                    // a dropped wrapper's payload address can be recycled by
+                    // the allocator, so a stale address must never answer a
+                    // later foreign handle (the old gen_id compare caught
+                    // this; the invalidate is the address-check's twin).
+                    cached_handle_addr = 0;
+                }
+                let id = if addr_hit {
+                    // Mutex-free: the id rides the cached handle's table_id.
+                    cached_it
+                        .as_ref()
+                        .expect("addr_hit implies cached_it")
+                        .table_id
+                        .get()
+                } else {
+                    match &stack[n - 1] {
+                        Value::Obj(o) => *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()),
+                        _ => None,
+                    }
                 };
                 let Some(id) = id else {
                     break Err((
@@ -2183,21 +2333,11 @@ fn run_frame(
                 let mut fast: Option<Option<Value>> = None;
                 if id % 2 == 0 {
                     // Handle-cache hit: GetIter parked the Arc<PyIterator>
-                    // right after registering it. If the peeked handle is
-                    // still THAT iterator (same Arc pointer), pull straight
-                    // from the cached handle — no table lookup, no table
-                    // Mutex (only the iterator's own state Mutex, which
-                    // pull_iter takes anyway).
-                    let cached_ok = match (&cached_it, &stack[n - 1]) {
-                        (Some(it), Value::Obj(o)) => {
-                            // Identity by table id: the wrapper PyObject is
-                            // minted fresh per GetIter, but its gen_id IS
-                            // the unique registry id we cached against.
-                            *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()) == it.table_id.get()
-                                && it.table_id.get().is_some()
-                        }
-                        _ => false,
-                    };
+                    // right after registering it. P09: the ADDRESS check
+                    // above already proved the peeked handle IS the cached
+                    // iterator's wrapper (ids are never reassigned on a
+                    // live handle), so no gen_id Mutex re-read here.
+                    let cached_ok = addr_hit;
                     if cached_ok {
                         let it = cached_it.as_ref().unwrap();
                         let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2237,19 +2377,50 @@ fn run_frame(
                                 };
                                 fast = Some(if cont {
                                     let v = *cur;
-                                    *cur += *step;
-                                    Some(Value::Int(Int::Smi(v)))
+                                    // #176: same checked-advance as
+                                    // crate::iter::PyIterator::next — on
+                                    // overflow the true next value has passed
+                                    // every i64-representable stop, so end the
+                                    // iteration (CPython-exact; see the domain
+                                    // argument in iter.rs's Range arm).
+                                    match cur.checked_add(*step) {
+                                        Some(next) => {
+                                            *cur = next;
+                                            Some(Value::Int(Int::Smi(v)))
+                                        }
+                                        None => {
+                                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                                            Some(Value::Int(Int::Smi(v)))
+                                        }
+                                    }
                                 } else {
                                     None
                                 });
                             }
                             IterState::DictKeys(it2) => fast = Some(it2.next()),
                             IterState::StrChars(st, cur) => {
-                                let txt = st.as_str();
-                                if *cur < txt.len() {
-                                    let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
-                                    *cur += c.len_utf8();
-                                    fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                // Issue #180: iterate the WTF-8 BYTES like the
+                                // tree-tier twin (iter.rs StrChars) — st.as_str()
+                                // panics by contract (B2/F1 fence) on a lone
+                                // surrogate, which made `for ch in s` abort the
+                                // process under bytecode while the tree walk
+                                // yielded the surrogate as one element.
+                                // decode_at advances by the real sequence width,
+                                // so the byte cursor stays code-point aligned;
+                                // the non-surrogate construction is
+                                // byte-identical to the old as_str() path.
+                                let b = st.as_bytes();
+                                if *cur < b.len() {
+                                    let (cp, n) = ap_obj::wtf8::decode_at(b, *cur)
+                                        .unwrap_or((0xFFFD, b.len() - *cur));
+                                    *cur += n;
+                                    fast = Some(Some(Value::Str(match char::from_u32(cp) {
+                                        // Ordinary code point: the pre-B2/F1
+                                        // construction (single-char String).
+                                        Some(c) => PyString::new(c.to_string()),
+                                        // Lone surrogate: store it back as WTF-8.
+                                        None => PyString::from_code_points([cp]),
+                                    })));
                                 } else {
                                     fast = Some(None);
                                 }
@@ -2320,19 +2491,40 @@ fn run_frame(
                                     };
                                     fast = Some(if cont {
                                         let v = *cur;
-                                        *cur += *step;
-                                        Some(Value::Int(Int::Smi(v)))
+                                        // #176: checked advance + terminate on
+                                        // overflow (table-lookup twin of the
+                                        // arm above; CPython-exact per the
+                                        // domain argument in iter.rs).
+                                        match cur.checked_add(*step) {
+                                            Some(next) => {
+                                                *cur = next;
+                                                Some(Value::Int(Int::Smi(v)))
+                                            }
+                                            None => {
+                                                *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                                                Some(Value::Int(Int::Smi(v)))
+                                            }
+                                        }
                                     } else {
                                         None
                                     });
                                 }
                                 IterState::DictKeys(dk) => fast = Some(dk.next()),
                                 IterState::StrChars(st, cur) => {
-                                    let txt = st.as_str();
-                                    if *cur < txt.len() {
-                                        let c = txt[*cur..].chars().next().unwrap_or('\u{fffd}');
-                                        *cur += c.len_utf8();
-                                        fast = Some(Some(Value::Str(PyString::new(c.to_string()))));
+                                    // Issue #180: WTF-8-safe twin of the fast-pull
+                                    // arm above — mirrors iter.rs StrChars
+                                    // (as_bytes + wtf8::decode_at) so a lone
+                                    // surrogate yields one D800..DFFF element
+                                    // instead of panicking in st.as_str().
+                                    let b = st.as_bytes();
+                                    if *cur < b.len() {
+                                        let (cp, n) = ap_obj::wtf8::decode_at(b, *cur)
+                                            .unwrap_or((0xFFFD, b.len() - *cur));
+                                        *cur += n;
+                                        fast = Some(Some(Value::Str(match char::from_u32(cp) {
+                                            Some(c) => PyString::new(c.to_string()),
+                                            None => PyString::from_code_points([cp]),
+                                        })));
                                     } else {
                                         fast = Some(None);
                                     }
@@ -2376,9 +2568,13 @@ fn run_frame(
                     }
                     None => {
                         stack.pop(); // the exhausted iterator handle
-                                     // Exhaustion prune (pull_iter's 02.04 discipline —
-                                     // the fast path bypasses pull_iter, so it prunes
-                                     // here): drop the finished iterator's table entry.
+                                     // P09: the wrapper leaves the stack (its payload may
+                                     // be freed + the address recycled) — the address
+                                     // cache must not survive it.
+                        cached_handle_addr = 0;
+                        // Exhaustion prune (pull_iter's 02.04 discipline —
+                        // the fast path bypasses pull_iter, so it prunes
+                        // here): drop the finished iterator's table entry.
                         if id % 2 == 0 {
                             interp
                                 .iterators

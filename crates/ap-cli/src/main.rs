@@ -382,10 +382,39 @@ fn cmd_run(
     let mut path: Option<String> = None;
     let mut no_cache = false;
     let mut wasm = false;
+    // Flags-after-verb acceptance (gh #71-adjacent harness contract): the
+    // t08 tier harness builds `<impl> run --tier 0 <script>` — the pre-scan
+    // above `run()` only covers flags BEFORE the verb. Accept the same
+    // flags here and let the PRE-VERB value win when both are present
+    // (earlier flag wins; this local default fills the common case).
+    let mut tier = tier.map(|s| s.to_string());
+    let mut tier_seam = tier_seam.map(|s| s.to_string());
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--no-cache" => no_cache = true,
+            "--tier" => {
+                tier = Some(
+                    rest.get(i + 1)
+                        .ok_or("antipythony: --tier requires a mode (0 | bytecode)")?
+                        .to_string(),
+                );
+                i += 1;
+            }
+            other if other.starts_with("--tier=") => {
+                tier = Some(other["--tier=".len()..].to_string());
+            }
+            "--tier-seam" => {
+                tier_seam = Some(
+                    rest.get(i + 1)
+                        .ok_or("antipythony: --tier-seam requires a spec")?
+                        .to_string(),
+                );
+                i += 1;
+            }
+            other if other.starts_with("--tier-seam=") => {
+                tier_seam = Some(other["--tier-seam=".len()..].to_string());
+            }
             // 04.04: compile to wasm + execute via the embedded ap-host
             // (the Plan-04 CLI surface row; NOT the native tier-0 path —
             // the wasm backend's supported slice applies, fail-loud).

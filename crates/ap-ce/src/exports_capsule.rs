@@ -95,6 +95,12 @@ fn err_invalid(op: &str) {
 /// "PyCapsule_New called with null pointer" (probed: ValueError, not
 /// SystemError, on 3.14). name may be NULL (PyCapsule_GetName returns
 /// NULL; IsValid matches name==NULL only). destructor may be NULL.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_New`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_New(
     pointer: *mut c_void,
@@ -126,6 +132,14 @@ pub unsafe extern "C" fn PyCapsule_New(
 /// whose name matches (name==NULL matches NULL-name capsules; probed: an
 /// empty b"" name matches only an empty-STRING name, and NULL matches only
 /// NULL). Never raises for non-capsules (returns 0).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_IsValid`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through capsule_name_of, never an unvalidated deref.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> c_int {
     let Some(h) = (o as CeHandle).non_null() else {
@@ -157,6 +171,15 @@ pub unsafe extern "C" fn PyCapsule_IsValid(o: PyObjPtr, name: *const c_char) -> 
 /// successful GetPointer CONSUMES the capsule (CPython: the pointer field
 /// is NULled — a second GetPointer on the same name fails with the
 /// incorrect-name dialect through the IsValid=0 path).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_GetPointer`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_GetPointer(o: PyObjPtr, name: *const c_char) -> *mut c_void {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -189,6 +212,14 @@ pub unsafe extern "C" fn PyCapsule_GetPointer(o: PyObjPtr, name: *const c_char) 
 /// capsules; the C string is process-lifetime per the ce ownership model —
 /// the runtime stores an owned copy and exposes it via the seam-owned
 /// leak table, mirroring the S1 buffer buf-pointer discipline).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_GetName`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_GetName(o: PyObjPtr) -> *const c_char {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -200,6 +231,13 @@ pub unsafe extern "C" fn PyCapsule_GetName(o: PyObjPtr) -> *const c_char {
 }
 
 /// PyCapsule_GetContext(capsule).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_GetContext`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through capsule_context_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_GetContext(o: PyObjPtr) -> *mut c_void {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -210,6 +248,15 @@ pub unsafe extern "C" fn PyCapsule_GetContext(o: PyObjPtr) -> *mut c_void {
 }
 
 /// PyCapsule_SetContext(capsule, context) — 0.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_SetContext`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
+/// context: opaque CPython void* payloads per the paired API contract.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_SetContext(o: PyObjPtr, context: *mut c_void) -> c_int {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -223,6 +270,13 @@ pub unsafe extern "C" fn PyCapsule_SetContext(o: PyObjPtr, context: *mut c_void)
 /// PyCapsule_GetDestructor(capsule) — the raw fn pointer (0 when none;
 /// probed: CPython returns the stored pointer, NULL when unset — ctypes
 /// saw 0x0 for the no-dtor capsule).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_GetDestructor`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through capsule_destructor_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_GetDestructor(o: PyObjPtr) -> *mut c_void {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -233,6 +287,15 @@ pub unsafe extern "C" fn PyCapsule_GetDestructor(o: PyObjPtr) -> *mut c_void {
 }
 
 /// PyCapsule_SetDestructor(capsule, destructor) — 0.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_SetDestructor`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
+/// destructor: opaque CPython void* payloads per the paired API contract.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_SetDestructor(o: PyObjPtr, destructor: *mut c_void) -> c_int {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -245,6 +308,15 @@ pub unsafe extern "C" fn PyCapsule_SetDestructor(o: PyObjPtr, destructor: *mut c
 
 /// PyCapsule_SetName(capsule, name) — 0. Probed: SetName over a NULL-name
 /// capsule is LEGAL (CPython allows it; the capsule becomes named).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_SetName`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_SetName(o: PyObjPtr, name: *const c_char) -> c_int {
     let Some((v, _)) = capsule_state(o as CeHandle) else {
@@ -269,6 +341,14 @@ pub unsafe extern "C" fn PyCapsule_SetName(o: PyObjPtr, name: *const c_char) -> 
 
 /// PyCapsule_CheckExact — 1 for live capsule objects (the CPython-spelled
 /// symbol; the header macro passes through to it directly).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_CheckExact`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — non-null per the apx header contract (the C callers guard); the
+/// payload borrows are the only derefs, inside the block-level SAFETY pins.
 #[no_mangle]
 pub unsafe extern "C" fn PyCapsule_CheckExact(o: PyObjPtr) -> c_int {
     matches!(capsule_state(o as CeHandle), Some(_)) as c_int

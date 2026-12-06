@@ -3,200 +3,200 @@
 <style>.l{font-size:11px}.v{font-size:11px;fill:#333}.b{font-size:12px}</style>
 <rect width="100%" height="100%" fill="white"/>
 <text x="12" y="26" font-size="16" font-weight="bold">antipythony vs CPython 3.14.7 - speedup by primitive (log scale)</text>
-<text x="12" y="44" font-size="11" fill="#555">Source: tests/bench/primitive/bench_report.json (generated 2026-11-28T00:35:26+00:00, Mac M2 Ultra). Bars: x times faster than CPython; right of 1.0x is faster.</text>
+<text x="12" y="44" font-size="11" fill="#555">Source: tests/bench/primitive/bench_report.json (generated 2026-12-02T03:36:13+00:00, Mac M2 Ultra). Bars: x times faster than CPython; right of 1.0x is faster.</text>
 <line x1="636.6" y1="70" x2="636.6" y2="1228" stroke="#888888" stroke-dasharray="4,4"/>
 <text x="639.6" y="68" font-size="10" fill="#555">1.0x CPython</text>
 <text x="10" y="85" class="l">base64.b64decode  1MiB</text>
-<rect x="330" y="76" width="490.2" height="11" fill="#2e8b57"/>
-<text x="825.2" y="85" class="v">23.89x (FAIL)</text>
-<text x="10" y="103" class="l">base64.b64encode  1MiB</text>
-<rect x="330" y="94" width="489.8" height="11" fill="#2e8b57"/>
-<text x="824.8" y="103" class="v">23.75x (FAIL)</text>
-<text x="10" y="121" class="l">binascii.a2b_base64  1MiB</text>
-<rect x="330" y="112" width="479.4" height="11" fill="#2e8b57"/>
-<text x="814.4" y="121" class="v">19.82x (PASS)</text>
+<rect x="330" y="76" width="492.9" height="11" fill="#2e8b57"/>
+<text x="827.9" y="85" class="v">25.02x (FAIL)</text>
+<text x="10" y="103" class="l">binascii.a2b_base64  1MiB</text>
+<rect x="330" y="94" width="480.0" height="11" fill="#2e8b57"/>
+<text x="815.0" y="103" class="v">20.04x (FAIL)</text>
+<text x="10" y="121" class="l">base64.b64encode  1MiB</text>
+<rect x="330" y="112" width="474.7" height="11" fill="#2e8b57"/>
+<text x="809.7" y="121" class="v">18.30x (FAIL)</text>
 <text x="10" y="139" class="l">base64.b64decode  48KiB</text>
-<rect x="330" y="130" width="469.9" height="11" fill="#2e8b57"/>
-<text x="804.9" y="139" class="v">16.84x (FAIL)</text>
-<text x="10" y="157" class="l">binascii.a2b_base64  48KiB</text>
-<rect x="330" y="148" width="453.8" height="11" fill="#2e8b57"/>
-<text x="788.8" y="157" class="v">12.74x (PASS)</text>
-<text x="10" y="175" class="l">base64.b64encode  48KiB</text>
-<rect x="330" y="166" width="453.6" height="11" fill="#2e8b57"/>
-<text x="788.6" y="175" class="v">12.70x (FAIL)</text>
-<text x="10" y="193" class="l">binascii.b2a_base64  1MiB</text>
-<rect x="330" y="184" width="449.2" height="11" fill="#2e8b57"/>
-<text x="784.2" y="193" class="v">11.78x (PASS)</text>
+<rect x="330" y="130" width="469.6" height="11" fill="#2e8b57"/>
+<text x="804.6" y="139" class="v">16.74x (FAIL)</text>
+<text x="10" y="157" class="l">binascii.b2a_base64  1MiB</text>
+<rect x="330" y="148" width="456.4" height="11" fill="#2e8b57"/>
+<text x="791.4" y="157" class="v">13.32x (FAIL)</text>
+<text x="10" y="175" class="l">binascii.a2b_base64  48KiB</text>
+<rect x="330" y="166" width="454.3" height="11" fill="#2e8b57"/>
+<text x="789.3" y="175" class="v">12.84x (FAIL)</text>
+<text x="10" y="193" class="l">base64.b64encode  48KiB</text>
+<rect x="330" y="184" width="446.0" height="11" fill="#2e8b57"/>
+<text x="781.0" y="193" class="v">11.13x (FAIL)</text>
 <text x="10" y="211" class="l">binascii.b2a_base64  48KiB</text>
-<rect x="330" y="202" width="439.8" height="11" fill="#2e8b57"/>
-<text x="774.8" y="211" class="v">10.00x (PASS)</text>
-<text x="10" y="229" class="l">zlib.compress(level=6)  1MiB</text>
-<rect x="330" y="220" width="420.3" height="11" fill="#2e8b57"/>
-<text x="755.3" y="229" class="v">7.14x (PASS)</text>
-<text x="10" y="247" class="l">zlib.compress(level=1)  1MiB</text>
-<rect x="330" y="238" width="394.7" height="11" fill="#2e8b57"/>
-<text x="729.7" y="247" class="v">4.59x (PASS)</text>
-<text x="10" y="265" class="l">str.find  1MiB</text>
-<rect x="330" y="256" width="392.7" height="11" fill="#2e8b57"/>
-<text x="727.7" y="265" class="v">4.43x (PASS)</text>
-<text x="10" y="283" class="l">int(decimal_str)  1MiB</text>
-<rect x="330" y="274" width="391.4" height="11" fill="#2e8b57"/>
-<text x="726.4" y="283" class="v">4.33x (PASS)</text>
-<text x="10" y="301" class="l">str.upper  1MiB</text>
-<rect x="330" y="292" width="389.3" height="11" fill="#2e8b57"/>
-<text x="724.3" y="301" class="v">4.18x (PASS)</text>
-<text x="10" y="319" class="l">int.to_bytes  1MiB</text>
-<rect x="330" y="310" width="385.2" height="11" fill="#2e8b57"/>
-<text x="720.2" y="319" class="v">3.90x (PASS)</text>
-<text x="10" y="337" class="l">binascii.unhexlify  1MiB</text>
-<rect x="330" y="328" width="381.7" height="11" fill="#2e8b57"/>
-<text x="716.7" y="337" class="v">3.66x (PASS)</text>
-<text x="10" y="355" class="l">str.find  48KiB</text>
-<rect x="330" y="346" width="372.5" height="11" fill="#2e8b57"/>
-<text x="707.5" y="355" class="v">3.13x (PASS)</text>
-<text x="10" y="373" class="l">int.to_bytes  48KiB</text>
-<rect x="330" y="364" width="363.0" height="11" fill="#2e8b57"/>
-<text x="698.0" y="373" class="v">2.65x (PASS)</text>
-<text x="10" y="391" class="l">str.upper  48KiB</text>
-<rect x="330" y="382" width="362.9" height="11" fill="#2e8b57"/>
-<text x="697.9" y="391" class="v">2.65x (PASS)</text>
+<rect x="330" y="202" width="443.1" height="11" fill="#2e8b57"/>
+<text x="778.1" y="211" class="v">10.60x (FAIL)</text>
+<text x="10" y="229" class="l">str.upper  1MiB</text>
+<rect x="330" y="220" width="434.1" height="11" fill="#2e8b57"/>
+<text x="769.1" y="229" class="v">9.06x (PASS)</text>
+<text x="10" y="247" class="l">str.find  1MiB</text>
+<rect x="330" y="238" width="427.2" height="11" fill="#2e8b57"/>
+<text x="762.2" y="247" class="v">8.04x (PASS)</text>
+<text x="10" y="265" class="l">zlib.compress(level=6)  1MiB</text>
+<rect x="330" y="256" width="417.7" height="11" fill="#2e8b57"/>
+<text x="752.7" y="265" class="v">6.83x (PASS)</text>
+<text x="10" y="283" class="l">str.find  48KiB</text>
+<rect x="330" y="274" width="410.9" height="11" fill="#2e8b57"/>
+<text x="745.9" y="283" class="v">6.07x (PASS)</text>
+<text x="10" y="301" class="l">str.upper  48KiB</text>
+<rect x="330" y="292" width="396.9" height="11" fill="#2e8b57"/>
+<text x="731.9" y="301" class="v">4.77x (PASS)</text>
+<text x="10" y="319" class="l">zlib.compress(level=1)  1MiB</text>
+<rect x="330" y="310" width="393.7" height="11" fill="#2e8b57"/>
+<text x="728.7" y="319" class="v">4.51x (PASS)</text>
+<text x="10" y="337" class="l">int(decimal_str)  1MiB</text>
+<rect x="330" y="328" width="392.3" height="11" fill="#2e8b57"/>
+<text x="727.3" y="337" class="v">4.40x (PASS)</text>
+<text x="10" y="355" class="l">int.to_bytes  1MiB</text>
+<rect x="330" y="346" width="383.5" height="11" fill="#2e8b57"/>
+<text x="718.5" y="355" class="v">3.78x (PASS)</text>
+<text x="10" y="373" class="l">binascii.unhexlify  1MiB</text>
+<rect x="330" y="364" width="380.1" height="11" fill="#2e8b57"/>
+<text x="715.1" y="373" class="v">3.56x (PASS)</text>
+<text x="10" y="391" class="l">str.replace  1MiB</text>
+<rect x="330" y="382" width="375.7" height="11" fill="#2e8b57"/>
+<text x="710.7" y="391" class="v">3.30x (PASS)</text>
 <text x="10" y="409" class="l">zlib.compress(level=6)  48KiB</text>
-<rect x="330" y="400" width="361.3" height="11" fill="#2e8b57"/>
-<text x="696.3" y="409" class="v">2.58x (PASS)</text>
-<text x="10" y="427" class="l">binascii.unhexlify  48KiB</text>
-<rect x="330" y="418" width="359.9" height="11" fill="#2e8b57"/>
-<text x="694.9" y="427" class="v">2.51x (PASS)</text>
-<text x="10" y="445" class="l">int(decimal_str)  48KiB</text>
-<rect x="330" y="436" width="359.8" height="11" fill="#2e8b57"/>
-<text x="694.8" y="445" class="v">2.51x (PASS)</text>
-<text x="10" y="463" class="l">int.from_bytes  1MiB</text>
-<rect x="330" y="454" width="359.1" height="11" fill="#2e8b57"/>
-<text x="694.1" y="463" class="v">2.48x (PASS)</text>
-<text x="10" y="481" class="l">zlib.compress(level=1)  48KiB</text>
-<rect x="330" y="472" width="347.0" height="11" fill="#2e8b57"/>
-<text x="682.0" y="481" class="v">2.01x (PASS)</text>
-<text x="10" y="499" class="l">str.replace  1MiB</text>
-<rect x="330" y="490" width="344.2" height="11" fill="#2e8b57"/>
-<text x="679.2" y="499" class="v">1.92x (PASS)</text>
-<text x="10" y="517" class="l">int.from_bytes  48KiB</text>
-<rect x="330" y="508" width="332.1" height="11" fill="#2e8b57"/>
-<text x="667.1" y="517" class="v">1.56x (PASS)</text>
-<text x="10" y="535" class="l">zlib.decompress(level=6)  1MiB</text>
-<rect x="330" y="526" width="324.3" height="11" fill="#2e8b57"/>
-<text x="659.3" y="535" class="v">1.36x (PASS)</text>
-<text x="10" y="553" class="l">zlib.decompress(level=1)  1MiB</text>
-<rect x="330" y="544" width="322.3" height="11" fill="#2e8b57"/>
-<text x="657.3" y="553" class="v">1.31x (PASS)</text>
-<text x="10" y="571" class="l">zlib.decompress(level=1)  48KiB</text>
-<rect x="330" y="562" width="319.9" height="11" fill="#2e8b57"/>
-<text x="654.9" y="571" class="v">1.26x (PASS)</text>
-<text x="10" y="589" class="l">binascii.hexlify  1MiB</text>
-<rect x="330" y="580" width="315.6" height="11" fill="#2e8b57"/>
-<text x="650.6" y="589" class="v">1.17x (PASS)</text>
+<rect x="330" y="400" width="371.9" height="11" fill="#2e8b57"/>
+<text x="706.9" y="409" class="v">3.09x (PASS)</text>
+<text x="10" y="427" class="l">int.to_bytes  48KiB</text>
+<rect x="330" y="418" width="366.0" height="11" fill="#2e8b57"/>
+<text x="701.0" y="427" class="v">2.79x (PASS)</text>
+<text x="10" y="445" class="l">binascii.unhexlify  48KiB</text>
+<rect x="330" y="436" width="359.6" height="11" fill="#2e8b57"/>
+<text x="694.6" y="445" class="v">2.50x (PASS)</text>
+<text x="10" y="463" class="l">zlib.compress(level=1)  48KiB</text>
+<rect x="330" y="454" width="358.6" height="11" fill="#2e8b57"/>
+<text x="693.6" y="463" class="v">2.46x (PASS)</text>
+<text x="10" y="481" class="l">int(decimal_str)  48KiB</text>
+<rect x="330" y="472" width="358.3" height="11" fill="#2e8b57"/>
+<text x="693.3" y="481" class="v">2.45x (PASS)</text>
+<text x="10" y="499" class="l">int.from_bytes  1MiB</text>
+<rect x="330" y="490" width="358.0" height="11" fill="#2e8b57"/>
+<text x="693.0" y="499" class="v">2.43x (PASS)</text>
+<text x="10" y="517" class="l">hex(big_int)  1MiB</text>
+<rect x="330" y="508" width="344.3" height="11" fill="#2e8b57"/>
+<text x="679.3" y="517" class="v">1.92x (PASS)</text>
+<text x="10" y="535" class="l">hex(big_int)  48KiB</text>
+<rect x="330" y="526" width="343.3" height="11" fill="#2e8b57"/>
+<text x="678.3" y="535" class="v">1.89x (PASS)</text>
+<text x="10" y="553" class="l">str.replace  48KiB</text>
+<rect x="330" y="544" width="334.9" height="11" fill="#2e8b57"/>
+<text x="669.9" y="553" class="v">1.63x (PASS)</text>
+<text x="10" y="571" class="l">int.from_bytes  48KiB</text>
+<rect x="330" y="562" width="334.4" height="11" fill="#2e8b57"/>
+<text x="669.4" y="571" class="v">1.62x (PASS)</text>
+<text x="10" y="589" class="l">zlib.decompress(level=1)  48KiB</text>
+<rect x="330" y="580" width="327.6" height="11" fill="#2e8b57"/>
+<text x="662.6" y="589" class="v">1.44x (PASS)</text>
 <text x="10" y="607" class="l">json.dumps  1MiB</text>
-<rect x="330" y="598" width="309.9" height="11" fill="#2e8b57"/>
-<text x="644.9" y="607" class="v">1.06x (PASS)</text>
-<text x="10" y="625" class="l">binascii.hexlify  48KiB</text>
-<rect x="330" y="616" width="307.1" height="11" fill="#2e8b57"/>
-<text x="642.1" y="625" class="v">1.01x (PASS)</text>
-<text x="10" y="643" class="l">json.dumps  48KiB</text>
-<rect x="330" y="634" width="306.7" height="11" fill="#2e8b57"/>
-<text x="641.7" y="643" class="v">1.00x (PASS)</text>
-<text x="10" y="661" class="l">str.replace  48KiB</text>
-<rect x="330" y="652" width="306.2" height="11" fill="#c0392b"/>
-<text x="641.2" y="661" class="v">0.99x (FAIL)</text>
-<text x="10" y="679" class="l">zlib.decompress(level=6)  48KiB</text>
-<rect x="330" y="670" width="305.2" height="11" fill="#c0392b"/>
-<text x="640.2" y="679" class="v">0.98x (FAIL)</text>
-<text x="10" y="697" class="l">hashlib.md5  1MiB</text>
-<rect x="330" y="688" width="301.4" height="11" fill="#c0392b"/>
-<text x="636.4" y="697" class="v">0.91x (FAIL)</text>
-<text x="10" y="715" class="l">hashlib.md5  48KiB</text>
-<rect x="330" y="706" width="298.0" height="11" fill="#c0392b"/>
-<text x="633.0" y="715" class="v">0.86x (FAIL)</text>
-<text x="10" y="733" class="l">sorted(list[int])  1MiB</text>
-<rect x="330" y="724" width="297.1" height="11" fill="#c0392b"/>
-<text x="632.1" y="733" class="v">0.85x (FAIL)</text>
-<text x="10" y="751" class="l">hashlib.sha256  1MiB</text>
-<rect x="330" y="742" width="297.0" height="11" fill="#c0392b"/>
-<text x="632.0" y="751" class="v">0.85x (FAIL)</text>
-<text x="10" y="769" class="l">sorted(list[int])  48KiB</text>
-<rect x="330" y="760" width="295.6" height="11" fill="#c0392b"/>
-<text x="630.6" y="769" class="v">0.83x (FAIL)</text>
-<text x="10" y="787" class="l">sorted(list[int])_1M  1MiB</text>
-<rect x="330" y="778" width="294.4" height="11" fill="#c0392b"/>
-<text x="629.4" y="787" class="v">0.81x (FAIL)</text>
-<text x="10" y="805" class="l">hex(big_int)  48KiB</text>
-<rect x="330" y="796" width="292.8" height="11" fill="#c0392b"/>
-<text x="627.8" y="805" class="v">0.79x (FAIL)</text>
-<text x="10" y="823" class="l">hex(big_int)  1MiB</text>
-<rect x="330" y="814" width="292.3" height="11" fill="#c0392b"/>
-<text x="627.3" y="823" class="v">0.78x (FAIL)</text>
-<text x="10" y="841" class="l">hashlib.sha256  48KiB</text>
-<rect x="330" y="832" width="281.9" height="11" fill="#c0392b"/>
-<text x="616.9" y="841" class="v">0.65x (FAIL)</text>
-<text x="10" y="859" class="l">str.split  1MiB</text>
-<rect x="330" y="850" width="267.5" height="11" fill="#c0392b"/>
-<text x="602.5" y="859" class="v">0.51x (FAIL)</text>
-<text x="10" y="877" class="l">json.loads  48KiB</text>
-<rect x="330" y="868" width="267.5" height="11" fill="#c0392b"/>
-<text x="602.5" y="877" class="v">0.51x (FAIL)</text>
-<text x="10" y="895" class="l">str.split  48KiB</text>
-<rect x="330" y="886" width="260.5" height="11" fill="#c0392b"/>
-<text x="595.5" y="895" class="v">0.45x (FAIL)</text>
-<text x="10" y="913" class="l">json.loads  1MiB</text>
-<rect x="330" y="904" width="234.7" height="11" fill="#c0392b"/>
-<text x="569.7" y="913" class="v">0.29x (FAIL)</text>
-<text x="10" y="931" class="l">dict.get  48KiB</text>
-<rect x="330" y="922" width="232.9" height="11" fill="#c0392b"/>
-<text x="567.9" y="931" class="v">0.28x (FAIL)</text>
-<text x="10" y="949" class="l">dict.get_32k  48KiB</text>
-<rect x="330" y="940" width="232.7" height="11" fill="#c0392b"/>
-<text x="567.7" y="949" class="v">0.28x (FAIL)</text>
-<text x="10" y="967" class="l">dict.getitem_32k  48KiB</text>
-<rect x="330" y="958" width="230.4" height="11" fill="#c0392b"/>
-<text x="565.4" y="967" class="v">0.27x (FAIL)</text>
-<text x="10" y="985" class="l">dict.getitem  48KiB</text>
-<rect x="330" y="976" width="230.2" height="11" fill="#c0392b"/>
-<text x="565.2" y="985" class="v">0.27x (FAIL)</text>
-<text x="10" y="1003" class="l">dict.iter  48KiB</text>
-<rect x="330" y="994" width="229.3" height="11" fill="#c0392b"/>
-<text x="564.3" y="1003" class="v">0.26x (FAIL)</text>
-<text x="10" y="1021" class="l">dict.iter_32k  48KiB</text>
-<rect x="330" y="1012" width="228.6" height="11" fill="#c0392b"/>
-<text x="563.6" y="1021" class="v">0.26x (FAIL)</text>
-<text x="10" y="1039" class="l">dict.iter  48KiB</text>
-<rect x="330" y="1030" width="227.5" height="11" fill="#c0392b"/>
-<text x="562.5" y="1039" class="v">0.26x (FAIL)</text>
-<text x="10" y="1057" class="l">dict.get  48KiB</text>
-<rect x="330" y="1048" width="223.7" height="11" fill="#c0392b"/>
-<text x="558.7" y="1057" class="v">0.24x (FAIL)</text>
-<text x="10" y="1075" class="l">str.join  1MiB</text>
-<rect x="330" y="1066" width="221.5" height="11" fill="#c0392b"/>
-<text x="556.5" y="1075" class="v">0.23x (FAIL)</text>
-<text x="10" y="1093" class="l">dict.getitem  48KiB</text>
-<rect x="330" y="1084" width="214.9" height="11" fill="#c0392b"/>
-<text x="549.9" y="1093" class="v">0.20x (FAIL)</text>
-<text x="10" y="1111" class="l">str.join  48KiB</text>
-<rect x="330" y="1102" width="211.4" height="11" fill="#c0392b"/>
-<text x="546.4" y="1111" class="v">0.19x (FAIL)</text>
-<text x="10" y="1129" class="l">dict.build  48KiB</text>
-<rect x="330" y="1120" width="211.1" height="11" fill="#c0392b"/>
-<text x="546.1" y="1129" class="v">0.19x (FAIL)</text>
-<text x="10" y="1147" class="l">dict.build_32k  48KiB</text>
-<rect x="330" y="1138" width="211.1" height="11" fill="#c0392b"/>
-<text x="546.1" y="1147" class="v">0.19x (FAIL)</text>
-<text x="10" y="1165" class="l">dict.build  48KiB</text>
-<rect x="330" y="1156" width="207.7" height="11" fill="#c0392b"/>
-<text x="542.7" y="1165" class="v">0.18x (FAIL)</text>
-<text x="10" y="1183" class="l">list.sort  48KiB</text>
-<rect x="330" y="1174" width="203.4" height="11" fill="#c0392b"/>
-<text x="538.4" y="1183" class="v">0.17x (FAIL)</text>
-<text x="10" y="1201" class="l">list.sort_1M  1MiB</text>
-<rect x="330" y="1192" width="195.2" height="11" fill="#c0392b"/>
-<text x="530.2" y="1201" class="v">0.15x (FAIL)</text>
-<text x="10" y="1219" class="l">list.sort  1MiB</text>
-<rect x="330" y="1210" width="179.9" height="11" fill="#c0392b"/>
-<text x="514.9" y="1219" class="v">0.11x (FAIL)</text>
+<rect x="330" y="598" width="319.5" height="11" fill="#2e8b57"/>
+<text x="654.5" y="607" class="v">1.25x (PASS)</text>
+<text x="10" y="625" class="l">zlib.decompress(level=6)  1MiB</text>
+<rect x="330" y="616" width="319.0" height="11" fill="#2e8b57"/>
+<text x="654.0" y="625" class="v">1.24x (PASS)</text>
+<text x="10" y="643" class="l">binascii.hexlify  1MiB</text>
+<rect x="330" y="634" width="317.9" height="11" fill="#2e8b57"/>
+<text x="652.9" y="643" class="v">1.22x (PASS)</text>
+<text x="10" y="661" class="l">zlib.decompress(level=1)  1MiB</text>
+<rect x="330" y="652" width="317.1" height="11" fill="#2e8b57"/>
+<text x="652.1" y="661" class="v">1.20x (PASS)</text>
+<text x="10" y="679" class="l">list.sort_1M  1MiB</text>
+<rect x="330" y="670" width="314.9" height="11" fill="#2e8b57"/>
+<text x="649.9" y="679" class="v">1.16x (PASS)</text>
+<text x="10" y="697" class="l">json.dumps  48KiB</text>
+<rect x="330" y="688" width="311.8" height="11" fill="#2e8b57"/>
+<text x="646.8" y="697" class="v">1.09x (PASS)</text>
+<text x="10" y="715" class="l">zlib.decompress(level=6)  48KiB</text>
+<rect x="330" y="706" width="310.3" height="11" fill="#2e8b57"/>
+<text x="645.3" y="715" class="v">1.07x (PASS)</text>
+<text x="10" y="733" class="l">binascii.hexlify  48KiB</text>
+<rect x="330" y="724" width="308.4" height="11" fill="#2e8b57"/>
+<text x="643.4" y="733" class="v">1.03x (PASS)</text>
+<text x="10" y="751" class="l">sorted(list[int])_1M  1MiB</text>
+<rect x="330" y="742" width="305.2" height="11" fill="#c0392b"/>
+<text x="640.2" y="751" class="v">0.98x (FAIL)</text>
+<text x="10" y="769" class="l">list.sort  1MiB</text>
+<rect x="330" y="760" width="302.2" height="11" fill="#c0392b"/>
+<text x="637.2" y="769" class="v">0.93x (FAIL)</text>
+<text x="10" y="787" class="l">sorted(list[int])  1MiB</text>
+<rect x="330" y="778" width="301.0" height="11" fill="#c0392b"/>
+<text x="636.0" y="787" class="v">0.91x (FAIL)</text>
+<text x="10" y="805" class="l">str.split  1MiB</text>
+<rect x="330" y="796" width="300.7" height="11" fill="#c0392b"/>
+<text x="635.7" y="805" class="v">0.90x (FAIL)</text>
+<text x="10" y="823" class="l">hashlib.md5  1MiB</text>
+<rect x="330" y="814" width="298.1" height="11" fill="#c0392b"/>
+<text x="633.1" y="823" class="v">0.86x (FAIL)</text>
+<text x="10" y="841" class="l">hashlib.md5  48KiB</text>
+<rect x="330" y="832" width="295.6" height="11" fill="#c0392b"/>
+<text x="630.6" y="841" class="v">0.83x (FAIL)</text>
+<text x="10" y="859" class="l">str.split  48KiB</text>
+<rect x="330" y="850" width="292.3" height="11" fill="#c0392b"/>
+<text x="627.3" y="859" class="v">0.78x (FAIL)</text>
+<text x="10" y="877" class="l">sorted(list[int])  48KiB</text>
+<rect x="330" y="868" width="292.1" height="11" fill="#c0392b"/>
+<text x="627.1" y="877" class="v">0.78x (FAIL)</text>
+<text x="10" y="895" class="l">list.sort  48KiB</text>
+<rect x="330" y="886" width="290.5" height="11" fill="#c0392b"/>
+<text x="625.5" y="895" class="v">0.76x (FAIL)</text>
+<text x="10" y="913" class="l">hashlib.sha256  1MiB</text>
+<rect x="330" y="904" width="287.2" height="11" fill="#c0392b"/>
+<text x="622.2" y="913" class="v">0.71x (FAIL)</text>
+<text x="10" y="931" class="l">hashlib.sha256  48KiB</text>
+<rect x="330" y="922" width="277.2" height="11" fill="#c0392b"/>
+<text x="612.2" y="931" class="v">0.60x (FAIL)</text>
+<text x="10" y="949" class="l">str.join  1MiB</text>
+<rect x="330" y="940" width="271.8" height="11" fill="#c0392b"/>
+<text x="606.8" y="949" class="v">0.55x (FAIL)</text>
+<text x="10" y="967" class="l">str.join  48KiB</text>
+<rect x="330" y="958" width="263.2" height="11" fill="#c0392b"/>
+<text x="598.2" y="967" class="v">0.47x (FAIL)</text>
+<text x="10" y="985" class="l">json.loads  1MiB</text>
+<rect x="330" y="976" width="259.5" height="11" fill="#c0392b"/>
+<text x="594.5" y="985" class="v">0.44x (FAIL)</text>
+<text x="10" y="1003" class="l">json.loads  48KiB</text>
+<rect x="330" y="994" width="253.0" height="11" fill="#c0392b"/>
+<text x="588.0" y="1003" class="v">0.40x (FAIL)</text>
+<text x="10" y="1021" class="l">dict.getitem_32k  48KiB</text>
+<rect x="330" y="1012" width="243.1" height="11" fill="#c0392b"/>
+<text x="578.1" y="1021" class="v">0.33x (FAIL)</text>
+<text x="10" y="1039" class="l">dict.getitem  48KiB</text>
+<rect x="330" y="1030" width="239.5" height="11" fill="#c0392b"/>
+<text x="574.5" y="1039" class="v">0.31x (FAIL)</text>
+<text x="10" y="1057" class="l">dict.iter  48KiB</text>
+<rect x="330" y="1048" width="233.5" height="11" fill="#c0392b"/>
+<text x="568.5" y="1057" class="v">0.28x (FAIL)</text>
+<text x="10" y="1075" class="l">dict.iter_32k  48KiB</text>
+<rect x="330" y="1066" width="229.9" height="11" fill="#c0392b"/>
+<text x="564.9" y="1075" class="v">0.27x (FAIL)</text>
+<text x="10" y="1093" class="l">dict.iter  48KiB</text>
+<rect x="330" y="1084" width="227.3" height="11" fill="#c0392b"/>
+<text x="562.3" y="1093" class="v">0.25x (FAIL)</text>
+<text x="10" y="1111" class="l">dict.get_32k  48KiB</text>
+<rect x="330" y="1102" width="222.3" height="11" fill="#c0392b"/>
+<text x="557.3" y="1111" class="v">0.23x (FAIL)</text>
+<text x="10" y="1129" class="l">dict.get  48KiB</text>
+<rect x="330" y="1120" width="220.5" height="11" fill="#c0392b"/>
+<text x="555.5" y="1129" class="v">0.23x (FAIL)</text>
+<text x="10" y="1147" class="l">dict.getitem  48KiB</text>
+<rect x="330" y="1138" width="219.5" height="11" fill="#c0392b"/>
+<text x="554.5" y="1147" class="v">0.22x (FAIL)</text>
+<text x="10" y="1165" class="l">dict.get  48KiB</text>
+<rect x="330" y="1156" width="214.9" height="11" fill="#c0392b"/>
+<text x="549.9" y="1165" class="v">0.20x (FAIL)</text>
+<text x="10" y="1183" class="l">dict.build  48KiB</text>
+<rect x="330" y="1174" width="202.7" height="11" fill="#c0392b"/>
+<text x="537.7" y="1183" class="v">0.17x (FAIL)</text>
+<text x="10" y="1201" class="l">dict.build  48KiB</text>
+<rect x="330" y="1192" width="201.6" height="11" fill="#c0392b"/>
+<text x="536.6" y="1201" class="v">0.16x (FAIL)</text>
+<text x="10" y="1219" class="l">dict.build_32k  48KiB</text>
+<rect x="330" y="1210" width="201.2" height="11" fill="#c0392b"/>
+<text x="536.2" y="1219" class="v">0.16x (FAIL)</text>
 <text x="10" y="1252" font-size="11" fill="#333">Green = faster than CPython. Red = slower. PASS/FAIL is the benchmark target gate, not the CPython ratio.</text>
 </svg>

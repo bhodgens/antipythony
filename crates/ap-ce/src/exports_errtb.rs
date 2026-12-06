@@ -192,15 +192,21 @@ pub fn fill_frame_buf(buf: &mut Vec<FrameRow>, rows: Vec<FrameRow>) -> usize {
 /// Exception-subclass predicate: (raised class name, target class name) ->
 /// 1 when `raised` IS `target` or derives from it per the runtime's
 /// subclass semantics (builtin tree + user-class MRO edges).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the errtb table calls it on interned class-name strings only.
 pub type MatchesFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
 
 /// PyErr_NewException backend: (dotted name, base class name-or-NULL,
 /// members json-or-NULL) -> the new class as a runtime Value parked in
 /// value_map under the returned key (usize::MAX on failure).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the errtb factory table calls it with static NUL-terminated names.
 pub type NewExcFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> usize;
 
 /// Describe an exception instance Value: (class, str(exc)) — used by
 /// errtb_set_instance. Implemented as a small ABI over the runtime.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the errtb describe path calls it on live Value pointers.
 pub type DescribeFn = unsafe extern "C" fn(*const Value, *mut Value, *mut Value) -> c_int;
 
 static FRAME_QUERY: OnceLock<FrameQueryFn> = OnceLock::new();
@@ -271,6 +277,15 @@ pub fn runtime_matches(raised: &str, target: &str) -> bool {
 
 /// PyErr_Format with an argument object under %S / %s(str() form) —
 /// msg pre-rendered by the shim; class from the token handle.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_PyErr_Format_1`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// msg: NUL-terminated C string(s); the CPython contract supplies them non-null.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn apx_PyErr_Format_1(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
     apx_PyErr_Format_s(exc, msg)
@@ -278,6 +293,15 @@ pub unsafe extern "C" fn apx_PyErr_Format_1(exc: PyObjPtr, msg: *const c_char) -
 
 /// Backend: class token + fully-rendered message (the shim renders the
 /// format string from its va_args; %S/%s/%d/%zd/... resolve C-side).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_PyErr_Format_s`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// msg: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn apx_PyErr_Format_s(exc: PyObjPtr, msg: *const c_char) -> PyObjPtr {
     let m = if msg.is_null() {
@@ -345,6 +369,14 @@ unsafe fn exception_class_of_token(exc: PyObjPtr) -> String {
 /// the PyErr_Format backend both write it) — its class is what matches.
 /// The ERRTB instance only refines GivenExceptionMatches (explicit
 /// instance argument); ExceptionMatches is a pure class-pair check.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_ExceptionMatches`
+/// must uphold the CPython contract this symbol implements.
+/// exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_ExceptionMatches(exc: PyObjPtr) -> c_int {
     if !err_is_set() {
@@ -366,6 +398,14 @@ pub unsafe extern "C" fn PyErr_ExceptionMatches(exc: PyObjPtr) -> c_int {
 /// PyErr_GivenExceptionMatches(given, exc): match an EXPLICIT exception
 /// class-or-instance against a class. `given` may be a class token
 /// (Str/Opaque class) or an instance (Opaque exception instance).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_GivenExceptionMatches`
+/// must uphold the CPython contract this symbol implements.
+/// given, exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through class_name_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_GivenExceptionMatches(given: PyObjPtr, exc: PyObjPtr) -> c_int {
     if given.is_null() || exc.is_null() {
@@ -407,6 +447,11 @@ pub unsafe extern "C" fn PyErr_GivenExceptionMatches(given: PyObjPtr, exc: PyObj
 /// slot gets the frame chain snapshot encoded as an opaque FrameRow-list
 /// handle (CPython hands a traceback object; our snapshot is what the
 /// projections below read — honest about the shape: a `<tb>` marker).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_Fetch`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Fetch(
     exc_out: *mut PyObjPtr,
@@ -459,6 +504,14 @@ pub unsafe extern "C" fn PyErr_Fetch(
 }
 
 /// PyErr_Restore(exc, val, tb): moves the three back INTO the indicator.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_Restore`
+/// must uphold the CPython contract this symbol implements.
+/// exc, val, tb: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_Restore(exc: PyObjPtr, val: PyObjPtr, tb: PyObjPtr) {
     let _ = tb; // accepted for ABI shape; our indicator keeps no tb slot
@@ -530,6 +583,11 @@ fn errtb_patch_class(class: &str) {
 /// raised), so this materializes the instance when the val slot is a bare
 /// message and passes the class through — CPython semantics for the
 /// normalized shape. NULL slots pass through untouched.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_NormalizeException`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_NormalizeException(
     exc: *mut PyObjPtr,
@@ -579,6 +637,14 @@ pub unsafe extern "C" fn PyErr_NormalizeException(
 }
 
 /// PyErr_SetObject(exc, value): raise with an EXPLICIT value object.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_SetObject`
+/// must uphold the CPython contract this symbol implements.
+/// exc, value: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetObject(exc: PyObjPtr, value: PyObjPtr) {
     let class = exception_class_of_token(exc);
@@ -617,6 +683,11 @@ pub unsafe extern "C" fn PyErr_SetObject(exc: PyObjPtr, value: PyObjPtr) {
 
 /// PyErr_GetRaisedException(): MOVES the current error into a single
 /// exception-instance handle (or NULL when no error). CPython 3.14 form.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_GetRaisedException`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_GetRaisedException() -> PyObjPtr {
     let st = errtb_take();
@@ -638,6 +709,14 @@ pub unsafe extern "C" fn PyErr_GetRaisedException() -> PyObjPtr {
 
 /// PyErr_SetRaisedException(exc): set the indicator FROM an exception
 /// instance handle (the inverse of Get). NULL clears.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_SetRaisedException`
+/// must uphold the CPython contract this symbol implements.
+/// exc: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
     if exc.is_null() {
@@ -672,6 +751,11 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exc: PyObjPtr) {
 /// PyErr_NewException(name, base, dict): create a REAL exception class via
 /// the runtime's dynamic_type (a UserClass with is_exception). Returns a
 /// faithful Opaque handle carrying the class Value.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_NewException`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_NewException(
     name: *const c_char,
@@ -704,6 +788,11 @@ pub unsafe extern "C" fn PyErr_NewException(
 
 /// PyErr_NewExceptionWithDoc(name, doc, base, dict): doc lands in the
 /// class __doc__ (kept: CPython semantics — visible via help()/__doc__).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyErr_NewExceptionWithDoc`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_NewExceptionWithDoc(
     name: *const c_char,
@@ -798,6 +887,8 @@ fn code_handle_for(row: &FrameRow) -> PyObjPtr {
             // function frame.
             if row.3 > 0 {
                 let key = ap_obj::Int::from_i64(row.3);
+                // SAFETY: h is a live cached code handle (minted by this fn's own path);
+                // the in-block comment pins the deref + short borrow.
                 if let Some(CePayload::Opaque(o)) = unsafe {
                     let ptr = h as CeHandle;
                     // SAFETY: h is a live minted ce handle (Box::into_raw'd,
@@ -846,6 +937,13 @@ fn tb_snapshot_handle() -> CeHandle {
 /// py_frames index (slice_parts[0], the s016 shape; the index is the
 /// OUTERMOST-FIRST array position — the same convention frame_rows()
 /// snapshots in), so the code row is the DIRECT read.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetCode`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through frame_index_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetCode(frame: PyObjPtr) -> PyObjPtr {
     let Some(idx) = frame_index_of(frame) else {
@@ -859,6 +957,13 @@ pub unsafe extern "C" fn PyFrame_GetCode(frame: PyObjPtr) -> PyObjPtr {
 
 /// PyFrame_GetBack(frame) -> the frame one level out (new ref; NULL at
 /// the outermost).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetBack`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through frame_index_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetBack(frame: PyObjPtr) -> PyObjPtr {
     let Some(idx) = frame_index_of(frame) else {
@@ -872,16 +977,37 @@ pub unsafe extern "C" fn PyFrame_GetBack(frame: PyObjPtr) -> PyObjPtr {
 
 /// PyFrame_GetLocals/Globals/Builtins: dict handles from the live frame
 /// (locals for module frames IS globals — the runtime's own convention).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetLocals`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetLocals(frame: PyObjPtr) -> PyObjPtr {
     frame_dict_attr(frame, "f_locals")
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetGlobals`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetGlobals(frame: PyObjPtr) -> PyObjPtr {
     frame_dict_attr(frame, "f_globals")
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetBuiltins`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetBuiltins(frame: PyObjPtr) -> PyObjPtr {
     // The builtins dict surface: our runtime resolves builtins through the
@@ -906,6 +1032,13 @@ fn frame_dict_attr(frame: PyObjPtr, attr: &str) -> PyObjPtr {
 
 /// PyFrame_GetGenerator(frame): NULL on S1 (our frame chain carries no
 /// generator back-pointer; recorded finding, not a lying stub).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetGenerator`
+/// must uphold the CPython contract this symbol implements.
+/// _frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetGenerator(_frame: PyObjPtr) -> PyObjPtr {
     std::ptr::null_mut()
@@ -913,12 +1046,26 @@ pub unsafe extern "C" fn PyFrame_GetGenerator(_frame: PyObjPtr) -> PyObjPtr {
 
 /// PyFrame_GetLasti(frame): -1 (our frames carry statement granularity,
 /// not instruction offsets; CPython's own default for entry frames).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetLasti`
+/// must uphold the CPython contract this symbol implements.
+/// _frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetLasti(_frame: PyObjPtr) -> c_int {
     -1
 }
 
 /// PyFrame_GetLineNumber(frame): the frame's live line cell.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetLineNumber`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetLineNumber(frame: PyObjPtr) -> c_int {
     let h = frame as CeHandle;
@@ -944,6 +1091,14 @@ pub unsafe extern "C" fn PyFrame_GetLineNumber(frame: PyObjPtr) -> c_int {
 /// PyFrame_GetVar(frame, name) / GetVarString: the live local (new ref;
 /// raises KeyError per CPython 3.12+ on a missing name — the CPython
 /// 3.14 dialect: PyErr_SetString(PyExc_KeyError...)).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetVar`
+/// must uphold the CPython contract this symbol implements.
+/// frame, name: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetVar(frame: PyObjPtr, name: PyObjPtr) -> PyObjPtr {
     let name_text = {
@@ -990,6 +1145,15 @@ pub unsafe extern "C" fn PyFrame_GetVar(frame: PyObjPtr, name: PyObjPtr) -> PyOb
     }
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyFrame_GetVarString`
+/// must uphold the CPython contract this symbol implements.
+/// frame: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// name: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetVarString(frame: PyObjPtr, name: *const c_char) -> PyObjPtr {
     if name.is_null() {
@@ -1006,6 +1170,14 @@ pub unsafe extern "C" fn PyFrame_GetVarString(frame: PyObjPtr, name: *const c_ch
 /// PyGen_GetCode(gen): the code object of a generator's frame. Our
 /// generator objects carry gi_code (interp.rs Generator arm); the Opaque
 /// handle resolves through the runtime attr surface.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyGen_GetCode`
+/// must uphold the CPython contract this symbol implements.
+/// gen: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyGen_GetCode(gen: PyObjPtr) -> PyObjPtr {
     let h = gen as CeHandle;
@@ -1037,21 +1209,49 @@ pub unsafe extern "C" fn PyGen_GetCode(gen: PyObjPtr) -> PyObjPtr {
 
 /// PyCode_GetCode(co) -> co_code as a bytes handle (b"" — our projected
 /// code objects carry no bytecode; CPython's own answer for stub frames).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCode_GetCode`
+/// must uphold the CPython contract this symbol implements.
+/// co: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyCode_GetCode(co: PyObjPtr) -> PyObjPtr {
     code_attr_handle(co, "co_code")
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCode_GetVarnames`
+/// must uphold the CPython contract this symbol implements.
+/// co: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyCode_GetVarnames(co: PyObjPtr) -> PyObjPtr {
     code_attr_handle(co, "co_varnames")
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCode_GetCellvars`
+/// must uphold the CPython contract this symbol implements.
+/// co: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyCode_GetCellvars(co: PyObjPtr) -> PyObjPtr {
     code_attr_handle(co, "co_cellvars")
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCode_GetFreevars`
+/// must uphold the CPython contract this symbol implements.
+/// co: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyCode_GetFreevars(co: PyObjPtr) -> PyObjPtr {
     code_attr_handle(co, "co_freevars")
@@ -1089,6 +1289,12 @@ unsafe fn code_attr_handle(co: PyObjPtr, attr: &str) -> PyObjPtr {
 
 /// PyCode_NewEmpty(filename, funcname, lineno) — a fresh code marker with
 /// just the three fields (CPython's own documented semantics).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCode_NewEmpty`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyCode_NewEmpty(
     filename: *const c_char,
@@ -1121,6 +1327,14 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
 // ---------------------------------------------------------------------------
 
 /// PyBytes_Size: len(bytes) (b"" for our projected code objects).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyBytes_Size`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyBytes_Size(o: PyObjPtr) -> isize {
     let h = o as CeHandle;
@@ -1144,6 +1358,14 @@ pub unsafe extern "C" fn PyBytes_Size(o: PyObjPtr) -> isize {
 /// apx_BytesData (leaf 1006): a stable pointer to the bytes payload
 /// (PyBytes_AsString on CPython). Process-lifetime stability: the snapshot
 /// Vec leaks (the S0 str-pointer posture — probes read it immediately).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_BytesData`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn apx_BytesData(o: PyObjPtr) -> *const std::ffi::c_char {
     let h = o as CeHandle;
@@ -1164,6 +1386,14 @@ pub unsafe extern "C" fn apx_BytesData(o: PyObjPtr) -> *const std::ffi::c_char {
 }
 
 /// PyUnicode_GetLength: len(str) (code points).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyUnicode_GetLength`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_GetLength(o: PyObjPtr) -> isize {
     let h = o as CeHandle;
@@ -1213,11 +1443,21 @@ pub fn obj_text_cstr_audit(
     h: crate::state::CeHandle,
     use_repr: std::ffi::c_int,
 ) -> *const std::ffi::c_char {
+    // SAFETY: the shim's obj_text re-validates h against the handle registry
+    // (null answers a static literal) and returns a process-lifetime pointer
+    // into its leaked arena — the documented owner route for this text face.
     unsafe { apx_errtb_obj_text(h as crate::ffi_types::PyObjPtr, use_repr) }
 }
 
 /// The str()/repr() text of `o` as a C string for PyErr_Format's %s/%S
 /// conversions. Process-lifetime stable pointer into a leaked allocation.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_errtb_obj_text`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *const c_char {
     let h = o as CeHandle;
@@ -1253,6 +1493,11 @@ pub unsafe extern "C" fn apx_errtb_obj_text(o: PyObjPtr, use_repr: c_int) -> *co
 /// The shim's PyErr_Format varargs dispatcher re-export shim: the C side
 /// calls the backends directly; this fn exists so cargo test can exercise
 /// the class-token decode path.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_errtb_frame_rows_len`
+/// must uphold the CPython/pybind11 contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn apx_errtb_frame_rows_len() -> c_int {
     frame_rows().map(|r| r.len() as c_int).unwrap_or(-1)

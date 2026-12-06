@@ -385,6 +385,93 @@ fn test_mixed_chain_four_threads_sorted_three_way() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue-gate probes (corpus-driven, three-way byte compare):
+//   t1_018 = #177 typed-region '/' must stay true division on the JIT route
+//   t1_019 = #180 bytecode StrChars fast pull must not panic on lone
+//            surrogates (tree tier already handled them)
+// Deliberately NOT assert_three_way: post-fix, the issue bodies legitimately
+// admit no typed region (q is boxed by design), so the shared helper's
+// tier1>0 / tree==0 exercise pins do not apply — tier-1 INSTALLATION
+// exercise stays proven by the CHAIN_SRC tests above. These legs force the
+// BYTECODE seam on the exact functions whose fast pulls were buggy (#177's
+// adaptive:q leg is the pre-fix sdiv route; #180's bytecode:chars leg is
+// the pre-fix as_str panic) and pin stdout/stderr/rc vs CPython + tree0.
+// ---------------------------------------------------------------------------
+
+const ISSUE_PROBES: [(&str, &str, &str); 2] = [
+    // (corpus file, harness label, seam spec)
+    (
+        "t1_018_hot_truediv_value.py",
+        "#177 truediv hot route",
+        "adaptive:q,adaptive:driver",
+    ),
+    (
+        "t1_019_hot_strchars_surrogate.py",
+        "#180 strchars-surrogate bytecode route",
+        "bytecode:chars,bytecode:hot",
+    ),
+];
+
+#[test]
+fn test_issue_177_180_probes_three_way() {
+    for (file, label, spec) in ISSUE_PROBES {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/corpus/tier1-transparency")
+                .join(file),
+        )
+        .unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let probe = probe_file(file, &src);
+        let (py_out, py_err, py_rc) = run_fenced(cpython_cmd(&probe));
+        let (tree_out, tree_err, tree_rc) = run_fenced(ap_cmd("0", None, &probe, false));
+        let (mix_out, mix_err, mix_rc) = run_fenced(ap_cmd("bytecode", Some(spec), &probe, true));
+
+        eprintln!("=== {label} ===");
+        eprintln!("mixed stats stderr: {}", String::from_utf8_lossy(&mix_err));
+        assert_eq!(
+            py_rc, tree_rc,
+            "{label}: tree0 rc diverges from CPython 3.14"
+        );
+        assert_eq!(
+            py_rc, mix_rc,
+            "{label}: mixed rc diverges from CPython 3.14"
+        );
+        assert_eq!(
+            py_out, tree_out,
+            "{label}: tree0 stdout diverges from CPython"
+        );
+        assert_eq!(
+            py_out, mix_out,
+            "{label}: mixed stdout diverges from CPython"
+        );
+        assert_eq!(
+            program_stderr(&py_err),
+            program_stderr(&tree_err),
+            "{label}: tree0 stderr diverges from CPython"
+        );
+        assert_eq!(
+            program_stderr(&py_err),
+            program_stderr(&mix_err),
+            "{label}: mixed stderr diverges from CPython"
+        );
+        // Exercise: the seam leg really ran (both named functions on their
+        // overridden tiers). A 0-count here means the spec matched nothing.
+        let bc = parse_u64(&mix_err, "[TIER-SEAM-STATS]", "bytecode_execs=");
+        let jit = parse_u64(&mix_err, "[TIER-SEAM-STATS]", "adaptive_execs=");
+        let tree = parse_u64(&mix_err, "[TIER-SEAM-STATS]", "tree_execs=");
+        eprintln!("{label}: seam bc={bc} adaptive={jit} tree={tree}");
+        match file {
+            "t1_018_hot_truediv_value.py" => {
+                assert!(jit > 0, "{label}: adaptive seam leg never executed");
+            }
+            _ => {
+                assert!(bc > 0, "{label}: bytecode seam leg never executed");
+            }
+        }
+    }
+}
+
 #[test]
 fn test_bad_override_is_loud_not_silent() {
     let probe = probe_file("bad.py", CHAIN_SRC);

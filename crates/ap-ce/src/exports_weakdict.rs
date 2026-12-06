@@ -76,6 +76,14 @@ fn weakref_value(h: CeHandle) -> Option<Value> {
 /// exported symbols force it via the weakref_ctx installer's
 /// ensure hook (weakref_ctx::ensure_installed) so a first call before
 /// any PyObject_Call still reaches the runtime.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyWeakref_NewRef`
+/// must uphold the CPython contract this symbol implements.
+/// ob, callback: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyWeakref_NewRef(ob: PyObjPtr, callback: PyObjPtr) -> PyObjPtr {
     crate::weakref_ctx::ensure_installed();
@@ -106,6 +114,16 @@ pub unsafe extern "C" fn PyWeakref_NewRef(ob: PyObjPtr, callback: PyObjPtr) -> P
 /// non-weakrefs — probed 3.14.7; also accepts proxy tokens). NULL out is
 /// a caller contract violation on CPython (assert/crash); we return -1 +
 /// SystemError (strictly safer, unobservable in correct programs).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyWeakref_GetRef`
+/// must uphold the CPython contract this symbol implements.
+/// reference, out: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// out: caller-allocated PyObjPtr with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyWeakref_GetRef(reference: PyObjPtr, out: *mut PyObjPtr) -> c_int {
     crate::weakref_ctx::ensure_installed();
@@ -140,6 +158,14 @@ pub unsafe extern "C" fn PyWeakref_GetRef(reference: PyObjPtr, out: *mut PyObjPt
 /// arms). The runtime's own dealloc path does not call this symbol (its
 /// weakref clearing rides gcsupport's weakref bridge), so the
 /// unconditional dialect IS the complete byte-exact surface here.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_ClearWeakRefs`
+/// must uphold the CPython contract this symbol implements.
+/// _object: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_ClearWeakRefs(_object: PyObjPtr) {
     err_set(
@@ -165,6 +191,8 @@ pub const PYDICT_EVENT_DEALLOCATED: c_int = 5;
 /// The callback ABI (CPython dictobject.h:97): int (*)(PyDict_WatchEvent,
 /// PyObject *dict, PyObject *key, PyObject *new_value). key/new_value are
 /// NULL on clear/dealloc; new_value NULL on delete.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the dict version-tag watcher callback shape.
 pub type PyDictWatchCallback = unsafe extern "C" fn(c_int, PyObjPtr, PyObjPtr, PyObjPtr) -> c_int;
 
 /// The ce-side watcher table: watcher_id -> callback. Ids start at 1 and
@@ -235,6 +263,12 @@ pub fn fire_dict_watchers(
 /// on a NULL callback (CPython asserts; we fail loudly per the -1
 /// contract — the probed live interpreter never returns -1 for a real
 /// callback).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_AddWatcher`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_AddWatcher(callback: PyDictWatchCallback) -> c_int {
     crate::weakref_ctx::ensure_installed();
@@ -257,6 +291,14 @@ pub unsafe extern "C" fn PyDict_AddWatcher(callback: PyDictWatchCallback) -> c_i
 /// PyDict_Watch(watcher_id, dict) — 0; -1 + ValueError `Invalid dict
 /// watcher ID <id>` for unknown ids (probed). Marks the dict watched in
 /// the runtime (its own mutators then fire the callbacks).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Watch`
+/// must uphold the CPython contract this symbol implements.
+/// dict: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Watch(watcher_id: c_int, dict: PyObjPtr) -> c_int {
     crate::weakref_ctx::ensure_installed();
@@ -282,6 +324,14 @@ pub unsafe extern "C" fn PyDict_Watch(watcher_id: c_int, dict: PyObjPtr) -> c_in
 /// dialect for unknown ids (probed: Unwatch(-3) -> -1 + `Invalid dict
 /// watcher ID -3`); un-watching a dict that was never watched is SILENT
 /// (probed).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Unwatch`
+/// must uphold the CPython contract this symbol implements.
+/// dict: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_value_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Unwatch(watcher_id: c_int, dict: PyObjPtr) -> c_int {
     crate::weakref_ctx::ensure_installed();
@@ -342,6 +392,15 @@ extern "C" fn default_arena_free(_ctx: *mut c_void, ptr: *mut c_void, _size: usi
 
 /// PyObject_GetArenaAllocator(void *allocator) — void on CPython (probed
 /// against objimpl.h:71); fills {ctx, alloc, free}.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_GetArenaAllocator`
+/// must uphold the CPython contract this symbol implements.
+/// allocator: caller-allocated PyObjectArenaAllocator with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
+/// In-body prototype transmutes are the flags-selected casts CPython
+/// itself applies (METH_/slot prototypes; see ffi_types.rs notes).
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GetArenaAllocator(allocator: *mut PyObjectArenaAllocator) {
     if allocator.is_null() {
@@ -375,6 +434,13 @@ pub unsafe extern "C" fn PyObject_GetArenaAllocator(allocator: *mut PyObjectAren
 }
 
 /// PyObject_SetArenaAllocator — the in-family setter (same struct; void).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_SetArenaAllocator`
+/// must uphold the CPython contract this symbol implements.
+/// allocator: caller-allocated PyObjectArenaAllocator with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_SetArenaAllocator(allocator: *mut PyObjectArenaAllocator) {
     if allocator.is_null() {

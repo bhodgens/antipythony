@@ -124,14 +124,16 @@ Unboxed integer lists halve per-element memory (16B -> 8B).
 Full synthesis with sources and measurement conditions:
 `docs/benefits-vs-cpython.md`. Headlines (all byte-exact-gated):
 
-#### Primitive builtin throughput (closing re-run: bytecode mode, 2026-11-28)
+#### Primitive builtin throughput (post-merge re-run: bytecode mode, 2026-12-01)
 
-Native builtin speed vs CPython 3.14.7, same machine (Mac M2 Ultra, release
-binary freshly built at `e00fcb4`, best-of-5 min, 48 KiB + 1 MiB workloads,
-GB/s throughput). The stored JSON was regenerated in **candidate bytecode
-mode** (`APX_TIER=bytecode`) — 64 rows, **28 PASS / 36 FAIL / 0 ERROR**.
-Source of truth: `tests/bench/primitive/bench_report.json`; the stale
-tree-walker-era narrative is in `docs/primitive-perf-report.md`. Charts:
+Native builtin speed vs CPython 3.14.7, same machine (Mac M2 Ultra), release
+binary freshly built from the reconciled branch `main-lineage-reconcile`
+@ `417c247a` (SHA-256 `d8f3a71a…e822`, mtime 2026-12-01 11:34 MST), best-of-5
+min, 48 KiB + 1 MiB workloads, GB/s throughput. The stored JSON was
+regenerated in **candidate bytecode mode** (`APX_TIER=bytecode`) — 64 rows,
+**22 PASS / 42 FAIL / 0 ERROR**. Source of truth:
+`tests/bench/primitive/bench_report.json`; the stale tree-walker-era narrative
+is in `docs/primitive-perf-report.md`. Charts:
 `docs/primitive-perf-chart.svg` and
 `docs/fast-path-speedup-vs-cpython.svg` (both regenerated from the JSON by
 the committed generators). Full method, gate status and honest gaps:
@@ -139,32 +141,33 @@ the committed generators). Full method, gate status and honest gaps:
 (stdout AND exception text) in both tree0 and bytecode modes.
 
 **Fast-path exit gate: PARITY NOT MET (reported, not papered over).** The
-simple mean ratio vs CPython is **3.292x** (>= 1.5x floor PASS; geomean
-1.180x), but all 18 walk-bound rows remain below 1.0x: dict.getitem
-0.205-0.268x, dict.build 0.181-0.192x, `list.sort` 0.112-0.168x,
-`sorted()` 0.811-0.849x, `str.join` 0.193-0.230x, `str.split` 0.451-0.509x,
-`json.loads` 0.289-0.509x. Caveat: most probe hot loops are module-level and
-never dispatch through bytecode (function-shaped helpers do — `[BC-STATS]
-execs=79` on P09); the default tier flip stays a USER GATE.
+simple mean ratio vs CPython is **2.528x** (>= 1.5x floor PASS; geomean
+0.855x), but **0 of 18** walk-bound rows reach 1.0x: dict.getitem
+0.259-0.349x, dict.build 0.164-0.165x, `list.sort` 0.717-0.841x,
+`sorted()` 0.782-0.906x, `str.join` 0.444-0.577x, `str.split` 0.076-0.077x,
+`json.loads` 0.343-0.444x. The default tier flip stays a USER GATE.
+`str.upper`/`str.replace`/`str.find` regressed to 0.016-0.22x versus the
+pre-merge (fp-lineage) numbers because reconciled main carries the
+surrogate-exact string path (`fdf6b75f`), which allocates per code point;
+measured tier-independent and documented in `docs/fast-path-report.md`.
 
 **Antipythony faster than CPython:**
 
 | primitive | antipythony vs CPython |
 |---|---|
-| binascii.a2b_base64 | **13-20x faster** |
-| base64.b64encode | **13-24x faster** |
-| base64.b64decode | **17-24x faster** |
-| binascii.b2a_base64 | **10-12x faster** |
-| zlib.compress | **1.5-7.3x faster** |
-| str.find | **3.3-4.4x faster** |
-| str.upper | **2.9-4.1x faster** |
-| int.from_bytes | **1.8-2.5x faster** |
-| int(str), short decimal strings | **2.3x faster** |
-| zlib.decompress | **1.05-1.4x faster** |
-| binascii.unhexlify | **2.6-3.7x faster** |
-| binascii.hexlify | **1.05-1.2x faster** |
-| json.dumps | **1.06-1.09x faster** |
-| str.replace (1 MiB) | **1.9x faster** |
+| base64.b64decode | **6.3-23.4x faster** |
+| binascii.a2b_base64 | **5.3-18.6x faster** |
+| base64.b64encode | **4.1-16.6x faster** |
+| binascii.b2a_base64 | **4.1-11.8x faster** |
+| zlib.compress | **2.4-7.1x faster** |
+| binascii.unhexlify | **3.5-5.2x faster** |
+| int(str), decimal strings | **2.6-4.5x faster** |
+| int.to_bytes | **2.8-3.8x faster** |
+| binascii.hexlify | **1.2-2.7x faster** |
+| int.from_bytes | **1.6-2.2x faster** |
+| hex(big_int) | **1.9-2.1x faster** (was 0.78x — merged #68) |
+| zlib.decompress | **1.09-1.43x faster** |
+| json.dumps | **1.17-1.23x faster** |
 
 Structural wins from the same campaign: building a 100k-element int
 list dropped from 17.6s to 8.2ms (2100x — an O(n²) iterator pull and a
@@ -175,25 +178,27 @@ GC-registry bug); dict build/lookup on 32k int keys dropped from
 
 | primitive | vs CPython (bytecode re-run) | known lever |
 |---|---|---|
-| dict.get (bound method) | 0.24-0.28x (was 0.01x tier0) | BoundMethod mint ~1.5µs; function-shaped helpers now bytecode-dispatched |
-| dict.build / getitem / iter (int keys) | 0.18-0.28x (was 0.06-0.14x) | tier-0 walk floor on module-level loops; module-level bytecode entry filed |
-| list.sort | 0.11-0.17x | homogeneous int-compare fast-path arm (filed) |
-| sorted(list[int]) | 0.81-0.85x | improved from 0.36-0.42x; still under 1.0x |
-| str.join | 0.19-0.23x | homogeneous list-of-str bulk join (filed) |
-| json.loads | 0.29-0.51x | registry insert ~985ns/container — batching/nursery filed |
-| str.split | 0.45-0.51x | per-piece allocation |
-| hex()/oct()/bin() | 0.78-0.79x | result-string/Value lifecycle after W7 GC changes |
-| hashlib.sha256 | 0.65-0.85x | OpenSSL crypto-extension backend class |
-| hashlib.md5 | 0.86-0.91x | no aarch64 hw path exists in any Rust crate |
-| str.replace (48 KiB) | 0.99x | small-size dispatch overhead |
-| zlib.decompress(level=6, 48 KiB) | 0.98x | run-to-run noise (1MiB arm 1.36x PASS) |
+| dict.get (bound method) | 0.23-0.28x (was 0.07x in the 11-28 JSON) | #83 pre-hashed probe landed; BoundMethod mint ~1.5µs + walk floor remain |
+| dict.build / getitem / iter (int keys) | 0.16-0.35x (was 0.05-0.13x) | tier-0 walk floor + registry insert; batching/nursery filed |
+| list.sort | 0.72-0.84x | homogeneous int-compare fast-path arm (filed) |
+| sorted(list[int]) | 0.78-0.91x | closest row to parity; still under 1.0x |
+| str.join | 0.44-0.58x | homogeneous list-of-str bulk join (filed) |
+| json.loads | 0.34-0.44x | registry insert ~985ns/container — batching/nursery filed |
+| str.find | 0.22x | surrogate-exact path (`fdf6b75f`) |
+| str.split | 0.076-0.077x | per-piece Value/Gc allocation |
+| str.replace | 0.033-0.035x | surrogate-exact path (`fdf6b75f`) |
+| str.upper | 0.016-0.017x | surrogate-exact path allocates a Vec per code point (`methods.rs:1840`) — ASCII-scan fast path unfiled |
+| hashlib.sha256 | 0.53-0.71x | OpenSSL crypto-extension backend class |
+| hashlib.md5 | 0.77-0.86x | no aarch64 hw path exists in any Rust crate |
 
-(int.to_bytes now PASSES at 2.65-3.90x and int(str) @1MiB at 4.33x in the
-bytecode re-run — both were FAIL in the stale tree0 table.)
+(int.to_bytes PASSES at 2.77-3.79x, int(str) at 2.62-4.47x and hex(big_int)
+at 1.89-2.10x in the post-merge re-run; hex(big_int) was FAIL in every
+earlier table — the merged #68 one-pass hex kernel is the win.)
 
 (b64 encode/decode FAIL rows in the JSON are vs the upstream NEON PR
 #162443 line of 24/14 GB/s — measured on M5 Max hardware; on this M2
-Ultra antipythony is 14-25x faster than CPython-as-shipped.)
+Ultra antipythony is 4.1-23.4x faster than CPython-as-shipped, and those
+four rows FAIL the target gate, not the CPython comparison.)
 
 
 - Tier-1 JIT: 2.07x conservative geomean over tier-0 (floor 1.5x);
