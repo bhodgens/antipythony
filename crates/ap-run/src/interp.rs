@@ -292,13 +292,62 @@ pub fn run_module(
         },
         Err(exc) => {
             if exc.class == "SystemExit" {
-                // Silent, exit n (C-29).
-                let code = exc
-                    .args
-                    .first()
-                    .and_then(|v| v.as_int())
-                    .and_then(|i| i.to_i64())
-                    .unwrap_or(0) as i32;
+                // gh-195: the exit-status mapping follows CPython's
+                // handle_system_exit (pythonrun.c), probed on 3.14.7:
+                //   - no arg / None          -> 0, silent
+                //   - int fitting C long     -> the value (the OS truncates
+                //     to & 0xFF: -256 -> 0, 257 -> 1, 300 -> 44 — probed
+                //     identical to CPython's waitpid truncation)
+                //   - int NOT fitting C long -> 255, SILENT (no stderr
+                //     noise; this is the >2^63 exit-seam conversion that
+                //     used to degrade to 0 here)
+                //   - anything else (str/float/bytes/tuple/user obj)
+                //     -> str(code) + "\\n" on STDERR, status 1
+                //     (probed: 'bye' prints raw, 3.7 via str(), b'bye' and
+                //     (1, 2) via the container str==repr form).
+                let code = if exc.args.len() > 1 {
+                    // SystemExit(a, b, ...): CPython's .code is the whole
+                    // ARGS TUPLE (probed: `raise SystemExit(1, 2)` prints
+                    // `(1, 2)` and exits 1). Render the tuple form — this
+                    // arm MUST precede the first-arg match below or an
+                    // Int leading arg would swallow the multi-arg case.
+                    let tup = Value::Tuple(Gc::new(Tuple(exc.args.clone())));
+                    let text = crate::builtins::py_str_of(&tup)
+                        .map(|s| format!("{s}\n"))
+                        .unwrap_or_else(|_| "<unprintable SystemExit code>\n".to_string());
+                    let _ = stderr.write_all(text.as_bytes());
+                    1
+                } else {
+                    match exc.args.first() {
+                        None | Some(Value::None) => 0,
+                        Some(Value::Int(i)) => match i.to_i64() {
+                            Some(v) => v as i32,
+                            // C-long overflow: CPython's PyLong_AsLong
+                            // failure path leaves status 255, prints
+                            // nothing (the gh-195 contract line).
+                            None => 255,
+                        },
+                        Some(Value::Bool(b)) => {
+                            if *b {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        Some(other) => {
+                            // CPython prints str(code) through the (real)
+                            // stderr stream during finalization — after our
+                            // stdout flush above, matching that byte order.
+                            let text = crate::builtins::py_str_of(other)
+                                .map(|s| format!("{s}\n"))
+                                .unwrap_or_else(|_| {
+                                    "<unprintable SystemExit code>\n".to_string()
+                                });
+                            let _ = stderr.write_all(text.as_bytes());
+                            1
+                        }
+                    }
+                };
                 return RunOutcome {
                     stdout: out_bytes,
                     stderr: Vec::new(),

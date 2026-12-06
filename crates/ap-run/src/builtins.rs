@@ -4483,11 +4483,19 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
             Some(r)
         }
         "exit" => {
-            let code = args
-                .first()
-                .and_then(|v| v.as_int())
-                .and_then(|i| i.to_i64())
-                .unwrap_or(0) as i32;
+            // gh-195: latch the CPython-exact status mapping (probed 3.14.7,
+            // same contract as the run_module SystemExit arm in interp.rs):
+            // int fitting C long passes through (the OS truncates & 0xFF),
+            // an int beyond C long latches 255 SILENTLY (no OverflowError
+            // noise on the exit path), non-int codes latch 1 (CPython also
+            // prints str(code) to stderr at finalization — that print lives
+            // in the run_module arm, which sees the raised SystemExit).
+            let code = match args.first() {
+                None | Some(Value::None) => 0,
+                Some(Value::Int(i)) => i.to_i64().unwrap_or(255) as i32,
+                Some(Value::Bool(b)) => *b as i32,
+                Some(_) => 1,
+            };
             *interp.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
             // SystemExit unwinds: uncaught → exit code per C-29 (SystemExit
             // does NOT print a traceback).
