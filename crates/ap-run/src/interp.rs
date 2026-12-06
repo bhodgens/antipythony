@@ -14,9 +14,9 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{PyList, PyString, Tuple, Value, interned_str, interned_str_ref};
+use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
 
-use crate::exc_hier::{ExceptionValue, is_subclass};
+use crate::exc_hier::{is_subclass, ExceptionValue};
 
 // 02.09a P3 (the two allowed interp.rs declaration moves — SPLIT-02.09.md
 // file-ownership note): CELL_BACKING / CELL_BACKING_PINS /
@@ -29,10 +29,10 @@ use crate::exc_hier::{ExceptionValue, is_subclass};
 use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
-use crate::{RunOutcome, builtins, builtins_modules, importer, methods};
-use ap_ir::Module;
+use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
 use ap_ir::expr::{Arg, BinOp, BoolOp, CmpOp, Conversion, Expr, FStrPart, UnaryOp};
 use ap_ir::item::{FnDef, Param, ParamKind, Pattern, Stmt, Target};
+use ap_ir::Module;
 use ap_parse::ScopeInfoModule;
 
 type EResult = Result<Value, Flow>;
@@ -203,7 +203,11 @@ pub fn run_module(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        if d.is_empty() { ".".to_string() } else { d }
+        if d.is_empty() {
+            ".".to_string()
+        } else {
+            d
+        }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
 
@@ -2899,8 +2903,8 @@ fn frame_stack_pop(interp: &Arc<Interpreter>) {
         interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
         let v = new_top.map(|c| c.get()).unwrap_or(0);
         interp.fs_top_line.store(v, Ordering::Relaxed);
-    // T121-3: lockstep TLS mirror (call granularity).
-    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
+        // T121-3: lockstep TLS mirror (call granularity).
+        FS_TOP_LINE_LOCAL.with(|c| c.set(v));
     }
 }
 
@@ -2921,8 +2925,8 @@ pub fn frame_stack_pop_pub(interp: &Arc<Interpreter>) -> Option<Arc<RustCell<usi
         interp.fs_depth.fetch_sub(1, Ordering::Relaxed);
         let v = new_top.map(|c| c.get()).unwrap_or(0);
         interp.fs_top_line.store(v, Ordering::Relaxed);
-    // T121-3: lockstep TLS mirror (call granularity).
-    FS_TOP_LINE_LOCAL.with(|c| c.set(v));
+        // T121-3: lockstep TLS mirror (call granularity).
+        FS_TOP_LINE_LOCAL.with(|c| c.set(v));
     }
     popped
 }
@@ -2997,7 +3001,7 @@ thread_local! {
 /// Byte-exactness: with no APX flag set, LAST_PY_LOC was never read, so
 /// skipping the write is unobservable.
 pub fn note_py_loc(interp: &Arc<Interpreter>) {
-    use ap_obj::debug_flags::{ApxFlag, debug_flag};
+    use ap_obj::debug_flags::{debug_flag, ApxFlag};
     let armed = debug_flag(ApxFlag::IdxDebug)
         || debug_flag(ApxFlag::TbDbg)
         || debug_flag(ApxFlag::GenDebug);
@@ -6587,12 +6591,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             BinOp::BitAnd => ("__and__", "__rand__", "&", "__iand__"),
         };
         let _ = iop_name; // augmented ops route through exec_stmt's AugAssign
-        // Union types: X | Y on class values (S-03-31 isinstance union form).
-        // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
-        // `|` valid across ALL class-like operands — builtin Types, user
-        // classes, existing unions (flatten), and typing._GenericAlias
-        // placeholders (`Any | Sequence[bytes]`). Previously only the
-        // UserClass|UserClass pair unioned; everything else TypeErrored.
+                          // Union types: X | Y on class values (S-03-31 isinstance union form).
+                          // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
+                          // `|` valid across ALL class-like operands — builtin Types, user
+                          // classes, existing unions (flatten), and typing._GenericAlias
+                          // placeholders (`Any | Sequence[bytes]`). Previously only the
+                          // UserClass|UserClass pair unioned; everything else TypeErrored.
         if op == BinOp::BitOr {
             let is_classlike = |v: &Value| match v {
                 Value::Obj(o)
@@ -10418,13 +10422,12 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
-                    let mut full: Vec<Value> = vec![
-                        o.self_value
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                            .unwrap_or(Value::None),
-                    ];
+                    let mut full: Vec<Value> = vec![o
+                        .self_value
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .unwrap_or(Value::None)];
                     full.extend_from_slice(args);
                     if let (Some(owner_t), Some(recv)) = (
                         owner,

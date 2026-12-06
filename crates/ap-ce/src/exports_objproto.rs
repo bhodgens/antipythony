@@ -678,6 +678,27 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(o1: PyObjPtr, o2: PyObjPtr, op
             return 0;
         }
     }
+    // t5-addloop: AddLoop's dedup loop runs RichCompareBool(x27=old info
+    // tuple, x22=dtypes tuple, PY_EQ) — BOTH are our minted tuple BLOCKS
+    // (the pack fix). The old info tuple's items are the previous call's
+    // minted blocks (descr instances); sending them through the FULL
+    // runtime compare protocol re-enters the interpreter from inside the
+    // numpy C call — and the measured hang is the Append write-lock right
+    // after this compare (a runtime re-entry leaves a payload guard held
+    // on the ufunc loops list' thread path). CPython's identity shortcut
+    // for C-internal comparisons is the faithful face here: compare the
+    // block items pairwise by IDENTITY (handle equality) — no runtime.
+    if !o1.is_null()
+        && !o2.is_null()
+        && crate::exports_pyfunc::is_pytuple_block(o1 as CeHandle)
+        && crate::exports_pyfunc::is_pytuple_block(o2 as CeHandle)
+        && (op == PY_EQ || op == PY_NE)
+    {
+        let a = crate::exports_pyfunc::pytuple_block_items(o1 as CeHandle);
+        let b = crate::exports_pyfunc::pytuple_block_items(o2 as CeHandle);
+        let eq = a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y);
+        return if eq == (op == PY_EQ) { 1 } else { 0 };
+    }
     let r = rich_impl(o1, o2, op, true);
     if r.is_null() {
         return -1;
