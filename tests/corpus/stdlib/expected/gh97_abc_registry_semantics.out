@@ -1,0 +1,14 @@
+hand-poked: False
+registered: True
+hook True: True
+hook False: False
+hook NotImplemented: False
+hook beats MRO: False
+NotImplemented falls to MRO: True
+subclass-of-registered: True
+isinstance-registered: True
+reg TypeError: Can only register classes
+arg1: issubclass() arg 1 must be a class
+arg2: issubclass() arg 2 must be a class, a tuple of classes, or a union
+tuple arg: True
+self-register ok (no-op)

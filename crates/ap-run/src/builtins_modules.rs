@@ -1001,6 +1001,10 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // platform error types (epoll attribute ABSENT like CPython-darwin;
         // poll object real via libc::poll).
         ("select", build_select),
+        // Issue #97: the _abc accelerator — its existence routes vendored
+        // abc.py down the CPython C-branch (state in _abc_impl-adjacent
+        // Rust rows, hand-poked _abc_registry ignored).
+        ("_abc", crate::abc_mod::build_abc),
         ("base64", build_base64),
         ("binascii", build_binascii),
         ("io", build_io),
@@ -18700,6 +18704,8 @@ pub fn call_native(
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
         // dotted-marker dispatch.
         "_posixsubprocess" => call__posixsubprocess_full(fname, args, kwargs),
+        // Issue #97: the _abc accelerator markers (_abc.register etc).
+        "_abc" => crate::abc_mod::call_abc(fname, args),
         "posixpath" | "os.path" | "genericpath" => call_posixpath(mod_name, fname, args, kwargs),
         "stat" => call_stat(fname, args, kwargs),
         "errno" => call_errno_lookup(fname, args),
