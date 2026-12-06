@@ -122,6 +122,88 @@ singleton offset 0x3A8) and mirror type_num/elsize/f into the mint.
 NUMPY-OK remains the kill-criterion; expect 1-2 more LANDABLE walls
 after identity packing (ndarray machinery, SetItemObject on dicts).
 
+## ROOT-CAUSE CORRECTION + FIX DESIGN (2026-12-06, this session —
+
+## disassembly + numpy-2.4.3-source grounded; the fix is a FOLLOW-UP
+
+## leaf, no code landed here)
+
+The "zeroed descr instance NULL C-fields" hypothesis in the section
+above is WRONG about the operand. APX_CE_TRACE on the live import:
+
+    [t5df] PYCALL-UNMINTED callable=0x10935d828   x6
+      2: _PyObject_CallFunctionObjArgs
+      3: _get_initial_from_ufunc
+      4: _PyArray_NewLegacyWrappingArrayMethod
+    [t5docstr] UNMINTED-ID h=0x109359218 ob_type=0x84afc2800
+      tp_name=Some("numpy.dtypes.Int64DType") words=["0x50000c0000000",
+      "0x84afc2800", "0x10935d828", "0x7003d6c69", "0x0", "0x8", "0x8", "0x0"]
+
+h=0x109359218 is the Int64 SINGLETON DESCR (kind/type chars
+'i'/'l'/'|' packed in word3, elsize/alignment words 8/8); its typeobj
+word (@+0x10) = 0x10935d828 = numpy.int64 THE SCALAR TYPE
+(PyLongArrType_Type). The PYCALL callable IS 0x10935d828 — numpy is
+calling np.int64(-1), NOT packing through our zeroed descr mint.
+
+numpy 2.4.3 legacy_array_method.c get_initial_from_ufunc:287-311:
+identity = PyLong(-1); for UNSIGNED descriptors[1]->type_num +
+PyLong_CheckExact(identity), numpy converts identity via
+PyObject_CallFunctionObjArgs(&PyLongArrType_Type, -1) — a REAL
+np.int64 scalar holding -1 — and then PyArray_Pack(descr0, initial,
+that scalar). Pack (array_coercion.c:480) -> discover_dtype ->
+Int64 (np.int64's scalar_type mapping) -> tmp_descr = Int64 ->
+NPY_DT_CALL_setitem(Int64, -1) stores -1 cleanly ->
+npy_cast_raw_scalar_item(Int64 -> UBYTE) low-byte truncates to 0xFF =
+ALL-ONES. That is CPython's by-design -1->all-ones semantics for
+bitwise ufunc identities (the "hack" comment at :292).
+
+OUR runtime: the np.int64(-1) call lands in runtime_pycall ->
+classes.rs foreign-token instantiate arm -> a __value__ UserInstance
+wrapper. numpy's discover_dtype can't classify it (returns Py_None),
+Pack falls to NPY_DT_CALL_setitem(UBYTE_descr, wrapper) -> the
+wrapper eventually reaches our CE PyNumber_Long face, which the
+scalar leaf taught to UNWRAP __value__ -> a real PyLong(-1) handle ->
+numpy's own UBYTE_safe_pyint_setitem(PyLong(-1)) (arraytypes.c.src
+:289-310) -> wraparound flag -> OverflowError "Python integer -1 out
+of bounds for %S". numpy's own C code is the one raising; nothing in
+our descr mint is consulted on this path.
+
+### Fix design (one face, pattern-side, LANDABLE)
+
+In the dtypemeta face (crates/ap-run/src/ce_bridge.rs:195 block) add
+a scalar-construction arm BEFORE the descr-instance mint: when the
+call carries exactly one numeric scalar arg (Int/Float/Bool Value)
+and the dtypemeta is a non-parametric NUMERIC legacy wrap (gate: the
+singleton descr's kind char at +0x18-byte0 in 'iufb' or the
+NPY_DT_NUMERIC flag at +0x3C0), answer from_value(that scalar) — a
+REAL PyLong/PyFloat handle. Byte-exactness argument: PyArray_Pack on
+a raw PyLong(-1) with the UBYTE descr takes discover -> int IS a
+known scalar type of the SIGNED Int64 DType
+(dtypemeta.c:signed_integers_is_known_scalar_types) -> tmp_descr
+Int64 -> setitem(-1) clean -> raw low-byte cast -> 0xFF: the same
+bytes CPython's np.int64(-1)-scalar route produces. The identity
+values are only ever -1/0/1, so genuinely out-of-bounds values never
+reach this face; if any ever did, numpy's OWN safe_pyint_setitem
+range checks fire (CPython-exact OverflowError preserved — no bypass
+of numpy's checks). No-arg calls (use_new_as_default, args=NULL)
+keep the existing descr-instance mint contract.
+
+Known accepted divergence (record for pydiff, same family as the
+token-repr posture): repr(np.int64(-1)) on ours would print -1 not
+np.int64(-1) until the scalar-type faces mint real scalar instances;
+numpy's import path never formats the identity, so the import gate is
+unaffected.
+
+### Correction to the prior classification
+
+The descr-instance C-field population face (a)/(b) above is NOT the
+blocking wall for the import chain — the zeroed descr mint is only
+exercised by use_new_as_default (no-arg calls), which completed
+before this wall. Keep it as a documented face for any future
+consumer that dereferences the minted descr's fields; the identity-
+packing wall itself is the scalar-type-call face above, priced ONE
+ARM (cheap). Still NOT structural.
+
 ## Note for the orchestrator (the in-flight tuple leaf)
 
 The parked PyUFunc_AddLoop tuple-layout faces in exports_containers.rs
