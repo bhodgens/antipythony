@@ -42,6 +42,17 @@ pub mod sha256_kernel;
 // MIT). Runtime-gated by the sysctl FEAT_SHA1 check; see the module doc.
 #[cfg(all(feature = "crypto-ffi", target_os = "macos", target_arch = "aarch64"))]
 pub mod sha1_kernel;
+// gh #197 (HW policy, NEEDS-OTHER-HOST): x86-64 SHA-NI kernels for
+// sha256+sha1 — the aarch64 kernels' twins. Compiled ONLY under
+// cfg(x86_64) (aarch64/wasm never see a line of it), runtime-gated by
+// is_x86_feature_detected!("sha"); correctness pinned by the in-module
+// differential sweeps vs the sha2/sha1 crates, which run on the first
+// x86_64 host that executes the suite. Not measurable on this host; see
+// docs/gh197-hw-hash-report.md.
+#[cfg(target_arch = "x86_64")]
+pub mod sha256_x86_kernel;
+#[cfg(target_arch = "x86_64")]
+pub mod sha1_x86_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
