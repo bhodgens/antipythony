@@ -29,7 +29,14 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
     }
     let _ = ns.set(
         s("error"),
-        crate::builtins_modules::interned_type_pub("struct.error"),
+        // gh #204 sibling: bind the EAGER-registered real exception class
+        // payload (install_exception_classes mints it ⊂ Exception with
+        // __module__ == "struct"). The old interned name-Type carried no
+        // payload — calling struct.error(...) raised NameError 'error' and
+        // except struct.error fell to dotted-name matching.
+        crate::builtins_modules::current_interp()
+            .and_then(|interp| crate::classes::exc_class_value(&interp, "struct.error"))
+            .unwrap_or_else(|| crate::builtins_modules::interned_type_pub("struct.error")),
     );
     finish(m, ns)
 }

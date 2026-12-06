@@ -470,11 +470,16 @@ fn render_traceback(interp: &Arc<Interpreter>, exc: &ExceptionValue) -> String {
             out.push('\n');
         }
     }
+    // gh #204: module stdlib exceptions render module-qualified in the
+    // traceback footer (CPython: `binascii.Incomplete: tbcheck`); builtins
+    // stay bare (`ValueError: x`). One qualifier lookup at the render site
+    // — the raise/catch machinery is untouched.
+    let exc_display = crate::classes::exc_qualified_name(interp, &exc.class);
     let msg = exc.py_str().unwrap_or_default();
     if msg.is_empty() {
-        out.push_str(&exc.class);
+        out.push_str(&exc_display);
     } else {
-        out.push_str(&format!("{}: {}", exc.class, msg));
+        out.push_str(&format!("{}: {}", exc_display, msg));
     }
     out.push('\n');
     if let Some(cause) = &exc.cause {
@@ -15506,7 +15511,34 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                         }
                     }
                 }
-                out.push_str(&format!("<class '{}'>", o.name));
+                // gh #204: stdlib module exception CLASSES repr module-
+                // qualified (CPython: `<class 'binascii.Error'>`); builtins
+                // stay bare (`<class 'ValueError'>`). The same qualifier
+                // lookup the traceback face uses, matched by the class
+                // payload's own identity in exc_classes.
+                let cls_display = {
+                    let mut disp = o.name.clone();
+                    let table = interp
+                        .exc_classes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let is_exc_payload = table.values().any(|cv| match cv {
+                        Value::Obj(cvo) => std::ptr::eq(
+                            std::sync::Arc::as_ptr(cvo) as *const u8,
+                            std::sync::Arc::as_ptr(o) as *const u8,
+                        ),
+                        _ => false,
+                    });
+                    drop(table);
+                    if is_exc_payload {
+                        disp = crate::classes::exc_qualified_name_for_class(
+                            &interp,
+                            &o.name,
+                        );
+                    }
+                    disp
+                };
+                out.push_str(&format!("<class '{}'>", cls_display));
                 Ok(())
             }
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
