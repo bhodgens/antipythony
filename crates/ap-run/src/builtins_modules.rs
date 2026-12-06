@@ -16421,13 +16421,25 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
     // error/Incomplete exception classes (real Type payloads so
     // `except binascii.Error` binds + matches).
     let err_v = if let Some(interp) = current_interp() {
-        let parent = crate::classes::exc_class_value(&interp, "ValueError")
-            .and_then(|v| crate::classes::type_of(&interp, &v));
-        let base = parent.unwrap_or_else(|| crate::classes::object_class(&interp));
+        // gh #203: the eager install_exception_classes pass registers the
+        // Error payload (as "Error" + "binascii.Error") at startup so a
+        // base64-face raise before any binascii import is catchable. REUSE
+        // that payload here (never re-mint: `import binascii` must not
+        // change the identity of a previously-raised class). Incomplete has
+        // no raise site that registers it — mint it now as before.
+        let err_reused = crate::classes::exc_class_value(&interp, "binascii.Error");
+        let base_for_incomplete = err_reused
+            .as_ref()
+            .and_then(|v| crate::classes::type_of(&interp, v))
+            .or_else(|| {
+                crate::classes::exc_class_value(&interp, "ValueError")
+                    .and_then(|v| crate::classes::type_of(&interp, &v))
+            })
+            .unwrap_or_else(|| crate::classes::object_class(&interp));
         let t = ap_obj::classes::TypeObject::create(
-            "Error".to_string(),
-            "Error".to_string(),
-            vec![base],
+            "Incomplete".to_string(),
+            "Incomplete".to_string(),
+            vec![base_for_incomplete],
             PyDict::new(),
             ap_obj::classes::TypeFlags {
                 slots: None,
@@ -16436,34 +16448,28 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             },
             None,
         )
-        .expect("binascii.Error MRO");
-        // A-3 item 2: intern under the raised name (same walk as zlib.error).
+        .expect("binascii.Incomplete MRO");
+        // CPython: Incomplete ⊂ Error, NOT ⊂ Exception's ValueError chain
+        // beyond that (binascii.Incomplete is a binascii.Error subclass).
+        // The bare raised-name registration keeps the catch path working.
         interp
             .exc_classes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(
-                "Error".to_string(),
-                ap_obj::classes::make_class_value(t.clone()),
-            );
-        // The call arms raise under the dotted spelling "binascii.Error".
-        interp
-            .exc_classes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                "binascii.Error".to_string(),
+                "Incomplete".to_string(),
                 ap_obj::classes::make_class_value(t.clone()),
             );
         let _ = t
             .dict
             .set(Value::Str(PyString::new("__module__")), s("binascii"));
-        ap_obj::classes::make_class_value(t)
+        let inc_v = ap_obj::classes::make_class_value(t);
+        let _ = ns.set(s("Incomplete"), inc_v);
+        err_reused.unwrap_or_else(|| interned_type_pub("Error"))
     } else {
         interned_type_pub("Error")
     };
-    let _ = ns.set(s("Error"), err_v.clone());
-    let _ = ns.set(s("Incomplete"), err_v);
+    let _ = ns.set(s("Error"), err_v);
     finish(m, ns)
 }
 

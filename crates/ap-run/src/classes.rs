@@ -579,6 +579,76 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
             .set(Value::Str(PyString::new(name.to_string())), v);
         ap_obj::versioning::bump_builtins_version();
     }
+    // gh #203: stdlib module exceptions that a native face can raise BEFORE
+    // the defining module is imported must be registered EAGERLY — the same
+    // posture as PatternError/JSONDecodeError above (CPython loads those
+    // modules at startup; ours don't run their build faces until import).
+    // The base64 native face raises class "binascii.Error" with no binascii
+    // import in the process, and struct's call arms never register a payload
+    // at all (even post-import): the raised name missed exc_classes, the
+    // `except Exception` MRO walk found nothing, and the handler was
+    // skipped. Registering the raised NAMES (dotted) is what the catch path
+    // reads — the module namespace attrs stay untouched (build_binascii /
+    // build_struct reuse or keep their existing surfaces, byte-exact).
+    {
+        let flags = TypeFlags {
+            slots: None,
+            is_exception: true,
+            builtin_exc: true,
+        };
+        // binascii.Error ⊂ ValueError (CPython); the class NAME is the bare
+        // "Error" (type(e).__name__ == 'Error', matching CPython's qualname
+        // and the post-import build_binascii payload this reuses).
+        if !table.contains_key("binascii.Error") {
+            let value_base = table
+                .get("ValueError")
+                .and_then(|v| type_of(interp, v))
+                .expect("ValueError registered first");
+            let binerr = TypeObject::create(
+                "Error".to_string(),
+                "Error".to_string(),
+                vec![value_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("binascii.Error MRO");
+            let _ = binerr.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("binascii")),
+            );
+            let bv = ap_obj::classes::make_class_value(binerr);
+            // Both spellings: the raised name ("binascii.Error") is what
+            // exc_matches resolves; bare "Error" mirrors build_binascii's
+            // post-import table state.
+            table.insert("Error".to_string(), bv.clone());
+            table.insert("binascii.Error".to_string(), bv);
+        }
+        // struct.error ⊂ Exception (CPython). Only the raised name is
+        // registered — struct.error's module attr stays the interned
+        // name-Type (repr/issubclass surfaces byte-unchanged).
+        if !table.contains_key("struct.error") {
+            let exception_base = table
+                .get("Exception")
+                .and_then(|v| type_of(interp, v))
+                .expect("Exception registered first");
+            let structerr = TypeObject::create(
+                "error".to_string(),
+                "error".to_string(),
+                vec![exception_base],
+                PyDict::new(),
+                flags,
+                None,
+            )
+            .expect("struct.error MRO");
+            let _ = structerr.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("struct")),
+            );
+            let sv = ap_obj::classes::make_class_value(structerr);
+            table.insert("struct.error".to_string(), sv);
+        }
+    }
     // `object`/`type` as REAL class values (identity: type(A) is type,
     // c001/c014). Overrides the name-Type interned entries.
     let obj_v = class_value_for(&object_class(interp));
