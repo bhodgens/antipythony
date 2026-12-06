@@ -16,6 +16,9 @@
 //! The tier-0 tree-walking executor (leaf 02.02).
 
 pub mod aot_runtime;
+// Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
+// hand-pokeable _py_abc class attribute).
+pub mod abc_mod;
 pub mod ast_bridge;
 pub mod builtins;
 pub mod builtins_modules;

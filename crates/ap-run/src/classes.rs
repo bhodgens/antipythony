@@ -2774,6 +2774,43 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                         }
                     }
                 }
+                // Issue #97: a PRIMITIVE subject (3, "x", 1.0, ...) against
+                // a UserClass ABC target (numbers.Integral etc): CPython
+                // resolves isinstance(x, C) as type(C).__instancecheck__ —
+                // the ABCMeta C hook consults the _abc registry (numbers.py
+                // registers complex/float/int at import). Consult the
+                // class's own __instancecheck__ when its metaclass is the
+                // vendored ABCMeta (registered-integral instances).
+                if let Value::Obj(to) = t {
+                    if to.kind == ap_obj::ObjKind::UserClass {
+                        let meta_is_abc = base_type_ref(interp, t)?.and_then(|tct| {
+                            tct.metaclass
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .map(|m| m.name == "ABCMeta")
+                        });
+                        if meta_is_abc == Some(true) {
+                            let rc2 = crate::interp::current_interp_handle();
+                            if let Ok(Some(hook)) =
+                                crate::interp::attr_get_public(&rc2, t, "__instancecheck__")
+                            {
+                                // The vendored hook is a plain function on
+                                // ABCMeta resolved through the class VALUE:
+                                // attr_get returns it unbound or bound —
+                                // mirror the W112 unwrapping.
+                                let (fn_v, args2): (Value, Vec<Value>) = match &hook {
+                                    Value::Obj(f) if f.kind == ap_obj::ObjKind::BoundMethod => {
+                                        (hook.clone(), vec![x.clone()])
+                                    }
+                                    _ => (hook.clone(), vec![t.clone(), x.clone()]),
+                                };
+                                let r = crate::interp::call_value_pub(&rc2, &fn_v, &args2, &[])?;
+                                return Ok(r.is_truthy());
+                            }
+                        }
+                    }
+                }
                 return Ok(builtins::type_matches(x, type_name_of_check(t)));
             };
             let Some(tc) = base_type_ref(interp, t)? else {
