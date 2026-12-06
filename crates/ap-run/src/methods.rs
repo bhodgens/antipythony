@@ -1920,6 +1920,12 @@ pub fn call_method(
         | (Value::Bytes(_), "rstrip")
         | (Value::Bytes(_), "upper")
         | (Value::Bytes(_), "lower")
+        // gh #201: bytes pad surface — route like the other pybytes arms so
+        // methods.rs dispatch answers the same names native_attr's table does.
+        | (Value::Bytes(_), "ljust")
+        | (Value::Bytes(_), "rjust")
+        | (Value::Bytes(_), "center")
+        | (Value::Bytes(_), "zfill")
         | (Value::Bytes(_), "hex") => {
             let interp2 = crate::builtins_modules::current_interp()?;
             let mut a2: Vec<Value> = vec![obj.clone()];
