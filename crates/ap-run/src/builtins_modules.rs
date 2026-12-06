@@ -29,12 +29,12 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
-use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
+use crate::exc_hier::{ExceptionValue, os_error_subclass_for_errno};
+use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
-use ap_obj::PyObject;
 
 pub type BResult = Result<Value, Flow>;
 
@@ -74,11 +74,7 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
 /// raised at the allocation site (try_reserve), matching CPython's
 /// malloc-failure -> MemoryError behavior instead of a hard abort.
 pub(crate) fn just_width_to_usize(width: i64) -> usize {
-    if width < 0 {
-        0
-    } else {
-        width as usize
-    }
+    if width < 0 { 0 } else { width as usize }
 }
 
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
@@ -321,11 +317,7 @@ fn int_gcd(mut a: Int, mut b: Int) -> Int {
             b = b.neg();
         }
     }
-    if a.is_negative() {
-        a.neg()
-    } else {
-        a
-    }
+    if a.is_negative() { a.neg() } else { a }
 }
 
 fn int_isqrt(n: &Int) -> Int {
@@ -5696,7 +5688,7 @@ pub(crate) struct SdRegistry {
 /// `line` is the physical source line containing the token start.
 pub fn python_tokens_of(source: &str) -> Result<Vec<Value>, Flow> {
     use ruff_python_ast::token::TokenKind;
-    use ruff_python_parser::{parse_unchecked, Mode, ParseOptions};
+    use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
     use ruff_text_size::Ranged;
 
     let options = ParseOptions::from(Mode::Module);
@@ -10082,14 +10074,14 @@ fn fork_exec_impl(args: &[Value], _kwargs: &[(String, Value)]) -> BResult {
                 return Err(raise(
                     "TypeError",
                     format!("args must be a list or tuple, not {}", other.type_name()),
-                ))
+                ));
             }
         },
         None => {
             return Err(raise(
                 "TypeError",
                 "fork_exec() missing required argument 'args'",
-            ))
+            ));
         }
     };
     let mut argv: Vec<Vec<u8>> = Vec::with_capacity(py_args.len());
@@ -10117,7 +10109,7 @@ fn fork_exec_impl(args: &[Value], _kwargs: &[(String, Value)]) -> BResult {
             return Err(raise(
                 "TypeError",
                 "fork_exec() missing required argument 'executable_list'",
-            ))
+            ));
         }
     };
     let close_fds = it.next().map(truthy).unwrap_or(true);
@@ -14247,9 +14239,13 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
                 other => {
                     return Err(raise(
-                            "TypeError",
-                            format!("descriptor '{}' for 'random.Random' objects doesn't apply to a '{}' object", meth, other.type_name()),
-                        ));
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for 'random.Random' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
                 }
             };
             let rest = &args[1..];
@@ -14300,9 +14296,9 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         }
                         Some(_) => {
                             return Err(raise(
-                                    "TypeError",
-                                    "The only supported seed types are: None, int, float, str, bytes, and bytearray",
-                                ));
+                                "TypeError",
+                                "The only supported seed types are: None, int, float, str, bytes, and bytearray",
+                            ));
                         }
                     };
                     with_instance_mt(&o, |slot| {
@@ -14382,9 +14378,9 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             }
                             if st < 0 {
                                 return Err(raise(
-                                        "ValueError",
-                                        "empty range in randrange({a}, {b}, -1) — negative-step randrange is not supported",
-                                    ));
+                                    "ValueError",
+                                    "empty range in randrange({a}, {b}, -1) — negative-step randrange is not supported",
+                                ));
                             }
                             let w = match (b as i128) - (a as i128) {
                                 w if w <= 0 => {
@@ -15220,7 +15216,7 @@ fn seed_mask_u32(v: &Value) -> Result<u32, Flow> {
                     "'{}' object cannot be interpreted as an integer",
                     v.type_name()
                 ),
-            ))
+            ));
         }
     };
     let q = match n.to_i64() {
@@ -15900,11 +15896,7 @@ fn select_poll_method(m: &str, args: &[Value]) -> Option<BResult> {
                         Ok(x) => x,
                         Err(f) => return Some(Err(f)),
                     };
-                    if t < 0.0 {
-                        -1
-                    } else {
-                        t.ceil() as i32
-                    }
+                    if t < 0.0 { -1 } else { t.ceil() as i32 }
                 }
                 _ => -1, // block
             };
@@ -16055,7 +16047,7 @@ fn epoll_ctor(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                 return Err(raise(
                     "TypeError",
                     format!("epoll() got an unexpected keyword argument '{other}'"),
-                ))
+                ));
             }
         }
     }
@@ -16155,7 +16147,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                     return Some(Err(raise(
                         "TypeError",
                         format!("{m}() takes at least 1 argument (0 given)"),
-                    )))
+                    )));
                 }
             };
             let op = if m == "register" {
@@ -16206,7 +16198,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                     return Some(Err(raise(
                         "TypeError",
                         "unregister() takes exactly one argument (0 given)",
-                    )))
+                    )));
                 }
             };
             // Pre-2.6.9 kernels want a non-NULL event ptr for DEL; CPython
@@ -16242,7 +16234,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                             return Some(Err(raise(
                                 "TypeError",
                                 "timeout must be an integer or None",
-                            )))
+                            )));
                         }
                     };
                     if t < 0.0 {
@@ -16362,6 +16354,8 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
 fn build_base64(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("base64");
     // T1 (xml.parsers.expat): encodebytes/decodebytes surfaces.
+    // gh #202: complete the module surface — b32/b32hex/a85/b85/z85 +
+    // standard_b64 aliases, CPython-exact per Lib/base64.py 3.14.
     for n in [
         "b64encode",
         "b64decode",
@@ -16373,9 +16367,25 @@ fn build_base64(_i: &crate::frame::Interpreter) -> Value {
         // token encoders in site-packages deps.
         "urlsafe_b64encode",
         "urlsafe_b64decode",
+        // gh #202: the rest of the 3.14 surface.
+        "standard_b64encode",
+        "standard_b64decode",
+        "b32encode",
+        "b32decode",
+        "b32hexencode",
+        "b32hexdecode",
+        "a85encode",
+        "a85decode",
+        "b85encode",
+        "b85decode",
+        "z85encode",
+        "z85decode",
     ] {
         fn1(&ns, "base64", n);
     }
+    // gh #202: module constants CPython's base64 exposes (Lib/base64.py).
+    let _ = ns.set(s("MAXLINESIZE"), Value::Int(Int::from_i64(76)));
+    let _ = ns.set(s("MAXBINSIZE"), Value::Int(Int::from_i64(57)));
     finish(m, ns)
 }
 
@@ -16550,7 +16560,7 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         return Err(raise(
                             "TypeError",
                             format!("bool is required, not {}", v.type_name()),
-                        ))
+                        ));
                     }
                 };
                 match altchars_arg(args, kwargs) {
@@ -16607,12 +16617,618 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
                 Ok(Value::Bytes(Gc::new(out)))
             }
+            // ===========================================================================
+            // gh #202: b32 / b32hex families — exact ports of Lib/base64.py
+            // (_b32encode / _b32decode, CPython 3.14 semantics incl. the
+            // padchars ∈ {0,1,3,4,6} validity check and the partial-quanta
+            // shift-by-5*padchars finalize).
+            // ===========================================================================
+            "b32encode" => {
+                // CPython: b32encode(s, /) — exactly one positional.
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32encode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = b32_bytes_like(required(args, "b32encode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_encode_impl(&data, B32_ALPHABET))))
+            }
+            "b32hexencode" => {
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32hexencode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = b32_bytes_like(required(args, "b32hexencode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_encode_impl(
+                    &data,
+                    B32HEX_ALPHABET,
+                ))))
+            }
+            "b32decode" => {
+                // b32decode(s, casefold=False, map01=None): positional slots
+                // 1/2 + same-named kwargs; extra kwargs are a CPython-exact
+                // TypeError.
+                kwarg_guard("b32decode", kwargs, &["casefold", "map01"])?;
+                if args.len() > 3 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32decode() takes from 1 to 3 positional arguments but {} were given",
+                    ));
+                }
+                let casefold = flag_arg(kwargs, args, 1, "casefold")?;
+                let map01 = match kw(kwargs, "map01").or_else(|| args.get(2)) {
+                    None | Some(Value::None) => None,
+                    Some(v) => Some(bytes_from_decode_data(v)?),
+                };
+                let data = bytes_from_decode_data(required(args, "b32decode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_decode_impl(
+                    &data,
+                    B32_ALPHABET,
+                    casefold,
+                    map01.as_deref(),
+                    "Non-base32 digit found",
+                )?)))
+            }
+            "b32hexdecode" => {
+                // base32hex has no 0/1 mapping: b32hexdecode(s, casefold=False).
+                kwarg_guard("b32hexdecode", kwargs, &["casefold"])?;
+                let casefold = flag_arg(kwargs, args, 1, "casefold")?;
+                let data = bytes_from_decode_data(required(args, "b32hexdecode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_decode_impl(
+                    &data,
+                    B32HEX_ALPHABET,
+                    casefold,
+                    None,
+                    "Non-base32 digit found",
+                )?)))
+            }
+            // ===========================================================================
+            // gh #202: Ascii85 / base85 / z85 families — exact ports of
+            // Lib/base64.py (_85encode/a85*/b85*/z85*), CPython 3.14
+            // (keyword-only encode flags, ignorechars decode filter).
+            // ===========================================================================
+            "a85encode" => {
+                kwarg_guard(
+                    "a85encode",
+                    kwargs,
+                    &["foldspaces", "wrapcol", "pad", "adobe"],
+                )?;
+                // CPython: a85encode(b, /, *, ...) — ONE positional arg.
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "a85encode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = a85_bytes_like(required(args, "a85encode")?, "a85encode")?;
+                let foldspaces = flag_kw(kwargs, "foldspaces")?;
+                let pad = flag_kw(kwargs, "pad")?;
+                let adobe = flag_kw(kwargs, "adobe")?;
+                let wrapcol = match kw(kwargs, "wrapcol") {
+                    None => 0i64,
+                    Some(v) => as_int_i64(v)?,
+                };
+                Ok(Value::Bytes(Gc::new(a85_encode_impl(
+                    &data, foldspaces, wrapcol, pad, adobe,
+                ))))
+            }
+            "a85decode" => {
+                kwarg_guard("a85decode", kwargs, &["foldspaces", "adobe", "ignorechars"])?;
+                let foldspaces = flag_kw(kwargs, "foldspaces")?;
+                let adobe = flag_kw(kwargs, "adobe")?;
+                let ignorechars = match kw(kwargs, "ignorechars") {
+                    None => DEFAULT_A85_IGNORE.to_vec(),
+                    Some(v) => bytes_arg(v)?,
+                };
+                let data = bytes_from_decode_data(required(args, "a85decode")?)?;
+                Ok(Value::Bytes(Gc::new(a85_decode_impl(
+                    &data,
+                    foldspaces,
+                    adobe,
+                    &ignorechars,
+                )?)))
+            }
+            "b85encode" => {
+                kwarg_guard("b85encode", kwargs, &["pad"])?;
+                let data = a85_bytes_like(required(args, "b85encode")?, "b85encode")?;
+                let pad = flag_kw(kwargs, "pad")?;
+                Ok(Value::Bytes(Gc::new(b85_encode_impl(&data, pad))))
+            }
+            "b85decode" => {
+                let data = bytes_from_decode_data(required(args, "b85decode")?)?;
+                Ok(Value::Bytes(Gc::new(b85_decode_impl(&data)?)))
+            }
+            "z85encode" => {
+                // z85encode(s): b85encode + alphabet translate (no kwargs).
+                let data = a85_bytes_like(required(args, "z85encode")?, "z85encode")?;
+                let b85 = b85_encode_impl(&data, false);
+                Ok(Value::Bytes(Gc::new(translate_bytes(
+                    &b85,
+                    B85_ALPHABET,
+                    Z85_ALPHABET,
+                ))))
+            }
+            "z85decode" => {
+                let data = bytes_from_decode_data(required(args, "z85decode")?)?;
+                // Lib/base64.py: s.translate(_z85_decode_translation) maps
+                // each z85 char to its SAME-INDEX b85 alphabet char, and
+                // the b85-valid/z85-invalid chars to \x00 (which then fail
+                // b85decode with a positional error). Then decode and
+                // rewrite the error text base85 -> z85.
+                let mut translated = Vec::with_capacity(data.len());
+                for &c in &data {
+                    if let Some(idx) = Z85_ALPHABET.iter().position(|&z| z == c) {
+                        translated.push(B85_ALPHABET[idx]);
+                    } else {
+                        translated.push(0);
+                    }
+                }
+                let out = b85_decode_impl(&translated).map_err(|mut e| {
+                    if let Flow::Raise(mut ev) = e {
+                        if ev.class == "ValueError" {
+                            if let Some(Value::Str(st)) = ev.args.first() {
+                                let new_msg = st.as_str().replace("base85", "z85");
+                                ev.args = vec![Value::Str(PyString::new(new_msg))];
+                            }
+                        }
+                        e = Flow::Raise(ev);
+                    }
+                    e
+                })?;
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            "standard_b64encode" => {
+                // standard_b64encode(s) = b64encode(s).
+                let data = bytes_like_ref(required(args, "standard_b64encode")?)?;
+                let encoded = b2a_base64_std(data);
+                Ok(Value::Bytes(Gc::new(encoded)))
+            }
+            "standard_b64decode" => {
+                // standard_b64decode(s) = b64decode(s).
+                let data = bytes_from_decode_data(required(args, "standard_b64decode")?)?;
+                b64decode_std(&data, false, "standard_b64decode")
+            }
             _ => Err(raise("SystemError", format!("base64 fn {name} unbound"))),
         }
     })();
     match r {
         Err(Flow::Next) => None,
         other => Some(other),
+    }
+}
+
+// ===========================================================================
+// gh #202: base32 / a85 / b85 / z85 implementation surfaces. Exact ports of
+// CPython 3.14 Lib/base64.py (PSF license; vendoring = this repo's
+// established pattern, see vendored_stdlib/DEVIATIONS.toml).
+// ===========================================================================
+
+/// Lib/base64.py `_b32alphabet` / `_b32hexalphabet`.
+const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B32HEX_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+/// Lib/base64.py a85decode's default `ignorechars=b' \t\n\r\v'`.
+const DEFAULT_A85_IGNORE: &[u8] = b" \t\n\r\x0b";
+/// Lib/base64.py `_a85chars`-equivalent: a85 digit d renders as byte 33+d
+/// ('!'..'u'). Kept as a table so the word encoder is alphabet-generic.
+const A85_ALPHABET: &[u8; 85] = &[
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+    57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+    81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+    104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+];
+const B85_ALPHABET: &[u8; 85] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+/// Lib/base64.py `_z85alphabet` (ZeroMQ z85).
+const Z85_ALPHABET: &[u8; 85] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// `_b32encode`'s input rule: `memoryview(s).tobytes()` — the exact
+/// TypeError "memoryview: a bytes-like object is required, not 'str'"
+/// for str/int inputs (CPython: the bytes_types check routes str to
+/// memoryview, which is what raises).
+fn b32_bytes_like(v: &Value) -> Result<Vec<u8>, Flow> {
+    match v {
+        Value::Bytes(b) => Ok((**b).clone()),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+            match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<data>")))
+            {
+                Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
+                _ => Err(raise("SystemError", "bytearray without buffer")),
+            }
+        }
+        other => Err(raise(
+            "TypeError",
+            format!(
+                "memoryview: a bytes-like object is required, not '{}'",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// `_85encode`/`b85encode`'s input rule: same memoryview TypeError shape
+/// as b32 (str is rejected, NOT ascii-encoded — observed on 3.14.7).
+fn a85_bytes_like(v: &Value, _fname: &str) -> Result<Vec<u8>, Flow> {
+    b32_bytes_like(v)
+}
+
+/// Lib/base64.py `_b32encode(alphabet, s)`: big-endian 40-bit quanta,
+/// zero-padded tail with `=` filler (6/4/3/1 pads for leftovers 1/2/3/4).
+fn b32_encode_impl(data: &[u8], alphabet: &[u8; 32]) -> Vec<u8> {
+    let leftover = data.len() % 5;
+    let mut padded = data.to_vec();
+    if leftover != 0 {
+        padded.extend(std::iter::repeat_n(0u8, 5 - leftover));
+    }
+    let mut out = Vec::with_capacity(padded.len() / 5 * 8);
+    for chunk in padded.chunks_exact(5) {
+        let c = u64::from_be_bytes([0, 0, 0, chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]);
+        let c = c & 0x0000FFFFFFFFFF;
+        // 40 bits = 8 x 5-bit groups, MSB first.
+        for i in (0..8).rev() {
+            out.push(alphabet[((c >> (5 * i)) & 0x1f) as usize]);
+        }
+    }
+    // Partial-quanta filler (same shape as Lib/base64.py's tail rewrite).
+    let n = out.len();
+    match leftover {
+        1 => out[n - 6..].fill(b'='),
+        2 => out[n - 4..].fill(b'='),
+        3 => out[n - 3..].fill(b'='),
+        4 => out[n - 1..].fill(b'='),
+        _ => {}
+    }
+    out
+}
+
+/// Lib/base64.py `_b32decode(alphabet, s, casefold, map01)`: length % 8
+/// gate FIRST ('Incorrect padding'), then map01/casefold translation,
+/// rstrip '=' with padchar count, full quanta decode, and the final
+/// partial-quanta validity check `padchars in {0,1,3,4,6}` with the
+/// `acc <<= 5*padchars` finalize.
+fn b32_decode_impl(
+    data: &[u8],
+    alphabet: &[u8; 32],
+    casefold: bool,
+    map01: Option<&[u8]>,
+    bad_digit_msg: &str,
+) -> Result<Vec<u8>, Flow> {
+    if data.len() % 8 != 0 {
+        return Err(raise("binascii.Error", "Incorrect padding"));
+    }
+    let mut s = data.to_vec();
+    if let Some(m1) = map01 {
+        if m1.len() != 1 {
+            return Err(raise("AssertionError", ap_obj::str_repr::bytes_repr(m1)));
+        }
+        for b in s.iter_mut() {
+            if *b == b'0' {
+                *b = b'O';
+            } else if *b == b'1' {
+                *b = m1[0];
+            }
+        }
+    }
+    if casefold {
+        s.make_ascii_uppercase();
+    }
+    let l = s.len();
+    let stripped = s.len() - s.iter().rev().take_while(|&&b| b == b'=').count();
+    s.truncate(stripped);
+    let padchars = l - s.len();
+    // CPython 3.14 order: the FULL quantum decode loop runs over the
+    // rstripped string 8 chars at a time and RAISES on unknown digits
+    // before the trailing pad-validity check (the loop consumes the
+    // partial quantum too: `range(0, len(s), 8)` over the STRIPPED
+    // string). Decode every quantum including a short trailing window
+    // FIRST, then apply the pad validity check.
+    let mut acc_bits: Vec<u8> = Vec::with_capacity((s.len() / 8 + 1) * 5);
+    let mut partial: Option<(u64, usize)> = None; // (acc, quantum len)
+    for (qi, quanta) in s.chunks(8).enumerate() {
+        let mut acc: u64 = 0;
+        for &c in quanta {
+            match alphabet.iter().position(|&a| a == c) {
+                Some(idx) => acc = (acc << 5) | idx as u64,
+                None => return Err(raise("binascii.Error", bad_digit_msg)),
+            }
+        }
+        if quanta.len() == 8 {
+            acc_bits.extend_from_slice(&acc.to_be_bytes()[3..8]); // low 40 bits
+        } else {
+            partial = Some((acc, quanta.len()));
+            let _ = qi;
+        }
+    }
+    // Partial (final) quantum: pad validity + shift finalize.
+    if l % 8 != 0 || ![0usize, 1, 3, 4, 6].contains(&padchars) {
+        return Err(raise("binascii.Error", "Incorrect padding"));
+    }
+    if let Some((mut acc, _qlen)) = partial {
+        // Lib/base64.py: acc <<= 5*padchars, then the leading
+        // (43-5*padchars)//8 bytes of the 5-byte BE form REPLACE the tail
+        // of `decoded`.
+        acc <<= 5 * padchars as u32;
+        let last = acc.to_be_bytes()[3..8].to_vec();
+        let leftover = (43usize - 5 * padchars) / 8; // 1: 4, 3: 3, 4: 2, 6: 1
+        let keep = acc_bits.len().saturating_sub(5 - leftover);
+        acc_bits.truncate(keep);
+        acc_bits.extend_from_slice(&last[..leftover]);
+    }
+    Ok(acc_bits)
+}
+
+/// Lib/base64.py `_85encode(b, chars, chars2, pad, foldnuls, foldspaces)`:
+/// big-endian u32 words, 'z' fold for zero words (a85 only), 'y' fold for
+/// 0x20202020 (a85 only), tail truncation unless pad.
+fn a85_encode_impl(data: &[u8], foldspaces: bool, wrapcol: i64, pad: bool, adobe: bool) -> Vec<u8> {
+    let mut result = b85_a85_encode_words(data, A85_ALPHABET, true, foldspaces, pad);
+    // CPython 3.14: adobe framing happens BEFORE wrapping, and wrapping
+    // happens BEFORE the ~> trailer is appended.
+    if adobe {
+        let mut framed = b"<~".to_vec();
+        framed.extend_from_slice(&result);
+        result = framed;
+    }
+    if wrapcol != 0 {
+        let wrapcol = wrapcol.max(if adobe { 2 } else { 1 }) as usize;
+        let mut chunks: Vec<Vec<u8>> = result.chunks(wrapcol).map(|c| c.to_vec()).collect();
+        if adobe {
+            if chunks.last().map(|c| c.len()).unwrap_or(0) + 2 > wrapcol {
+                chunks.push(Vec::new());
+            }
+        }
+        let mut out = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(chunk);
+        }
+        result = out;
+    }
+    if adobe {
+        result.extend_from_slice(b"~>");
+    }
+    result
+}
+
+/// The shared word-level encoder behind a85encode/b85encode
+/// (Lib/base64.py `_85encode`); foldnuls is a85-only ('z'), foldspaces
+/// maps 0x20202020 to 'y' when requested.
+fn b85_a85_encode_words(
+    data: &[u8],
+    alphabet: &[u8; 85],
+    foldnuls: bool,
+    foldspaces: bool,
+    pad: bool,
+) -> Vec<u8> {
+    let padding = if data.len() % 4 == 0 {
+        0
+    } else {
+        4 - data.len() % 4
+    }; // (-len)%4
+    let mut padded = data.to_vec();
+    if padding != 0 {
+        padded.extend(std::iter::repeat_n(0u8, padding));
+    }
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(padded.len() / 4);
+    for word4 in padded.chunks_exact(4) {
+        let word = u32::from_be_bytes([word4[0], word4[1], word4[2], word4[3]]);
+        if foldnuls && word == 0 {
+            chunks.push(alphabet[0..1].to_vec());
+        } else if foldspaces && word == 0x20202020 {
+            chunks.push(b"y".to_vec());
+        } else {
+            // 5 MSB-first digits: (word / 85^k) % 85 for k = 4..0.
+            let w = word as u64;
+            let mut chunk = Vec::with_capacity(5);
+            for k in [4u64, 3, 2, 1, 0] {
+                chunk
+                    .push(alphabet[((w / 85u64.checked_pow(k as u32).unwrap_or(0)) % 85) as usize]);
+            }
+            chunks.push(chunk);
+        }
+    }
+    if padding != 0 && !pad {
+        let last = chunks
+            .last_mut()
+            .expect("padding implies at least one word");
+        if last.len() == 1 && last[0] == b'z' {
+            *last = vec![B85_ALPHABET[0]; 5];
+        }
+        last.truncate(last.len() - padding);
+    }
+    let mut out = Vec::new();
+    for chunk in &chunks {
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+/// Lib/base64.py `b85encode(b, pad=False)` — no folds, b85 alphabet.
+fn b85_encode_impl(data: &[u8], pad: bool) -> Vec<u8> {
+    b85_a85_encode_words(data, B85_ALPHABET, false, false, pad)
+}
+
+/// Lib/base64.py `a85decode(b, *, foldspaces, adobe, ignorechars)`: strip
+/// adobe markers (end-marker REQUIRED under adobe=True), then the
+/// stepwise char loop with z/y folds, ignorechars skip, 5-tuple
+/// accumulation (85^k) with overflow -> ValueError('Ascii85 overflow'),
+/// and the trailing `b + b'u'*4` residue handling.
+fn a85_decode_impl(
+    data: &[u8],
+    foldspaces: bool,
+    adobe: bool,
+    ignorechars: &[u8],
+) -> Result<Vec<u8>, Flow> {
+    let mut b = data.to_vec();
+    if adobe {
+        if !b.ends_with(b"~>") {
+            return Err(raise(
+                "ValueError",
+                "Ascii85 encoded byte sequences must end with b'~>'",
+            ));
+        }
+        if b.starts_with(b"<~") {
+            b = b[2..b.len() - 2].to_vec();
+        } else {
+            b = b[..b.len() - 2].to_vec();
+        }
+    }
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut curr: Vec<u8> = Vec::with_capacity(5);
+    // CPython decodes `b + b'u' * 4` (the u padding completes the final
+    // group); emulate by appending after the input loop.
+    for &x in b.iter().chain(std::iter::repeat_n(&b'u', 4)) {
+        if (b'!'..=b'u').contains(&x) {
+            curr.push(x);
+            if curr.len() == 5 {
+                let mut acc: u64 = 0;
+                for &c in &curr {
+                    acc = 85 * acc + (c - 33) as u64;
+                }
+                if acc > u32::MAX as u64 {
+                    return Err(raise("ValueError", "Ascii85 overflow"));
+                }
+                decoded.extend_from_slice(&(acc as u32).to_be_bytes());
+                curr.clear();
+            }
+        } else if x == b'z' {
+            if !curr.is_empty() {
+                return Err(raise("ValueError", "z inside Ascii85 5-tuple"));
+            }
+            decoded.extend_from_slice(b"\0\0\0\0");
+        } else if foldspaces && x == b'y' {
+            if !curr.is_empty() {
+                return Err(raise("ValueError", "y inside Ascii85 5-tuple"));
+            }
+            decoded.extend_from_slice(b"\x20\x20\x20\x20");
+        } else if ignorechars.contains(&x) {
+            continue;
+        } else {
+            // CPython: ValueError('Non-Ascii85 digit found: %c' % x).
+            return Err(raise(
+                "ValueError",
+                format!("Non-Ascii85 digit found: {}", x as char),
+            ));
+        }
+    }
+    let padding = 4usize.saturating_sub(curr.len());
+    if padding != 0 {
+        decoded.truncate(decoded.len() - padding);
+    }
+    Ok(decoded)
+}
+
+/// Lib/base64.py `b85decode(b)`: `(-len)%5` '~' padding, per-char table
+/// lookup with the positional 'bad base85 character at position %d'
+/// ValueError, and the 'base85 overflow in hunk starting at byte %d'
+/// overflow message. (Byte position is BEFORE the padding append.)
+fn b85_decode_impl(data: &[u8]) -> Result<Vec<u8>, Flow> {
+    let padding = if data.len() % 5 == 0 {
+        0
+    } else {
+        5 - data.len() % 5
+    };
+    let mut b = data.to_vec();
+    let orig_len = b.len();
+    if padding != 0 {
+        b.extend(std::iter::repeat_n(b'~', padding));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 5 * 4);
+    for (i, chunk) in b.chunks(5).enumerate() {
+        let mut acc: u64 = 0;
+        let mut bad_pos: Option<usize> = None;
+        for (j, &c) in chunk.iter().enumerate() {
+            match B85_ALPHABET.iter().position(|&a| a == c) {
+                Some(idx) => acc = acc * 85 + idx as u64,
+                None => {
+                    bad_pos = Some(i * 5 + j);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = bad_pos {
+            return Err(raise(
+                "ValueError",
+                format!("bad base85 character at position {pos}"),
+            ));
+        }
+        if acc > u32::MAX as u64 {
+            return Err(raise(
+                "ValueError",
+                format!("base85 overflow in hunk starting at byte {}", i * 5),
+            ));
+        }
+        out.extend_from_slice(&(acc as u32).to_be_bytes());
+    }
+    let _ = orig_len;
+    if padding != 0 {
+        out.truncate(out.len() - padding);
+    }
+    Ok(out)
+}
+
+/// Lib/base64.py `z85encode`: b85encode + `_z85_encode_translation`
+/// (1:1 b85 -> z85 alphabet map; same length, pure substitution).
+fn translate_bytes(data: &[u8], from: &[u8; 85], to: &[u8; 85]) -> Vec<u8> {
+    data.iter()
+        .map(|&b| {
+            from.iter()
+                .position(|&f| f == b)
+                .map(|idx| to[idx])
+                .unwrap_or(b)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// gh #202: kwargs/signature guards (CPython-exact TypeErrors for the
+// new families: unexpected-kw / too-many-positional / kw-only encode flags).
+// ---------------------------------------------------------------------------
+
+/// Reject kwargs outside `allowed` with CPython's exact
+/// "f() got an unexpected keyword argument 'k'" TypeError.
+fn kwarg_guard(fname: &str, kwargs: &[(String, Value)], allowed: &[&str]) -> Result<(), Flow> {
+    for (k, _) in kwargs {
+        if !allowed.contains(&k.as_str()) {
+            return Err(raise(
+                "TypeError",
+                format!("{fname}() got an unexpected keyword argument '{k}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Positional-or-keyword bool flag (casefold-style): slot `pos` or the
+/// same-named kwarg; None/absent -> false. CPython binds ANY object here
+/// and just calls truth() on it for casefold, so mirror truthy().
+fn flag_arg(
+    kwargs: &[(String, Value)],
+    args: &[Value],
+    pos: usize,
+    name: &str,
+) -> Result<bool, Flow> {
+    let _ = name;
+    match kw(kwargs, name).or_else(|| args.get(pos)) {
+        None | Some(Value::None) => Ok(false),
+        Some(v) => Ok(truthy(v)),
+    }
+}
+
+/// Keyword-only bool flag (a85encode/b85encode decode-side flags).
+fn flag_kw(kwargs: &[(String, Value)], name: &str) -> Result<bool, Flow> {
+    match kw(kwargs, name) {
+        None | Some(Value::None) => Ok(false),
+        Some(v) => Ok(truthy(v)),
     }
 }
 
@@ -18015,7 +18631,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             "utf-8" | "utf8" | "ascii" | "us-ascii" | "latin-1" | "latin1"
                             | "iso-8859-1" | "iso8859-1" => Some(e),
                             _ => {
-                                return Err(raise("LookupError", format!("unknown encoding: {e}")))
+                                return Err(raise("LookupError", format!("unknown encoding: {e}")));
                             }
                         }
                     }
@@ -18400,7 +19016,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         return Err(raise(
                             "TypeError",
                             format!("'{}' object is not iterable", other.type_name()),
-                        ))
+                        ));
                     }
                     None => return Err(raise("TypeError", "writelines() missing argument")),
                 };
@@ -19659,7 +20275,7 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                     // before hashing" (probed live; differs from the ctor
                     // message kept in bytes_arg).
                     Some(Value::Str(_)) => {
-                        return Err(raise("TypeError", "Strings must be encoded before hashing"))
+                        return Err(raise("TypeError", "Strings must be encoded before hashing"));
                     }
                     // CPython 3.14 update(non-buffer): "object supporting the
                     // buffer API required" (probed live).
@@ -19667,7 +20283,7 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                         return Err(raise(
                             "TypeError",
                             "object supporting the buffer API required",
-                        ))
+                        ));
                     }
                     // CPython 3.14 update(): "HASH.update() takes exactly one
                     // argument (0 given)" (probed live).
@@ -19675,7 +20291,7 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                         return Err(raise(
                             "TypeError",
                             "HASH.update() takes exactly one argument (0 given)",
-                        ))
+                        ));
                     }
                 };
                 // In-place append: pop the old state (the dict ref drops),
@@ -20387,11 +21003,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 any = true;
                             }
                         }
-                        if any {
-                            i(last)
-                        } else {
-                            Value::None
-                        }
+                        if any { i(last) } else { Value::None }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
                         let mut last: Option<usize> = None;
@@ -21123,7 +21735,7 @@ fn blake2_variable_hex(
     // Keyed/parameterized: Mac cores are generic over the output SIZE as a
     // typenum; dispatch the common sizes and clamp the rest to the max
     // (digest_size was already range-validated 1..=max by the caller).
-    use blake2::digest::consts::{U16, U20, U24, U28, U32, U48, U64, U8};
+    use blake2::digest::consts::{U8, U16, U20, U24, U28, U32, U48, U64};
     macro_rules! keyed_hex {
         ($core:ty) => {{
             use blake2::digest::FixedOutput;
@@ -21664,7 +22276,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             "'missing' object cannot be interpreted as an integer",
-                        ))
+                        ));
                     }
                 };
                 let len = len_arg.as_int().and_then(|i| i.to_i64()).ok_or_else(|| {
@@ -21706,7 +22318,7 @@ pub fn call_builtin_values(
                                 fname,
                                 recv.type_name()
                             ),
-                        ))
+                        ));
                     }
                 }
                 .map_err(|msg| raise("OverflowError", &msg))?;
@@ -22217,7 +22829,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
@@ -22323,7 +22935,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
@@ -22600,7 +23212,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
@@ -22696,11 +23308,7 @@ pub fn call_builtin_values(
                         if matches!(args.first(), Some(Value::Bytes(_)) | Some(Value::Str(_))) {
                             // UNBOUND spelling: receiver slot already carries the
                             // (empty) instance — the string arg follows it.
-                            if args.len() >= 2 {
-                                1
-                            } else {
-                                0
-                            }
+                            if args.len() >= 2 { 1 } else { 0 }
                         } else {
                             0
                         },
@@ -22836,11 +23444,7 @@ pub fn call_builtin_values(
                                 } else {
                                     std::cmp::Ordering::Equal
                                 };
-                                if reverse {
-                                    ord.reverse()
-                                } else {
-                                    ord
-                                }
+                                if reverse { ord.reverse() } else { ord }
                             });
                             items = wrapped.into_iter().map(|(_, v)| v).collect();
                             // D2: batch in-place rewrite (one clear + appends
@@ -23372,7 +23976,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if sep.is_empty() {
@@ -23596,7 +24200,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
@@ -24002,11 +24606,7 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 {
-                                0
-                            } else {
-                                nv as usize
-                            }
+                            if nv < 0 { 0 } else { nv as usize }
                         } else {
                             (v as usize).min(b.len())
                         }
@@ -24099,7 +24699,7 @@ pub fn call_builtin_values(
                             return Err(raise(
                                 "TypeError",
                                 "a bytes-like object is required, not 'int'",
-                            ))
+                            ));
                         }
                         Some(Value::Str(_)) => {
                             return Err(raise(
@@ -24120,11 +24720,7 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 {
-                                0
-                            } else {
-                                nv as usize
-                            }
+                            if nv < 0 { 0 } else { nv as usize }
                         } else {
                             (v as usize).min(b.len())
                         }
@@ -24176,43 +24772,44 @@ pub fn call_builtin_values(
             }
             ("pybytes", "startswith") | ("pybytes", "endswith") => {
                 if let Value::Bytes(b) = &recv {
-                    let hit =
-                        match a(1) {
-                            Some(Value::Bytes(p)) => {
+                    let hit = match a(1) {
+                        Some(Value::Bytes(p)) => {
+                            if fname == "startswith" {
+                                b.starts_with(&p[..])
+                            } else {
+                                b.ends_with(&p[..])
+                            }
+                        }
+                        Some(Value::Tuple(t)) => t.0.iter().any(|p| match p {
+                            Value::Bytes(x) => {
                                 if fname == "startswith" {
-                                    b.starts_with(&p[..])
+                                    b.starts_with(&x[..])
                                 } else {
-                                    b.ends_with(&p[..])
+                                    b.ends_with(&x[..])
                                 }
                             }
-                            Some(Value::Tuple(t)) => t.0.iter().any(|p| match p {
-                                Value::Bytes(x) => {
-                                    if fname == "startswith" {
-                                        b.starts_with(&x[..])
-                                    } else {
-                                        b.ends_with(&x[..])
-                                    }
-                                }
-                                _ => false,
-                            }),
-                            Some(Value::Int(_)) => return Err(raise(
+                            _ => false,
+                        }),
+                        Some(Value::Int(_)) => {
+                            return Err(raise(
                                 "TypeError",
                                 "startswith first arg must be bytes or a tuple of bytes, not int",
-                            )),
-                            Some(Value::Str(_)) => {
-                                return Err(raise(
-                                    "TypeError",
-                                    "argument should be integer or bytes-like object, not 'str'",
-                                ));
-                            }
-                            Some(Value::Float(_)) => {
-                                return Err(raise(
-                                    "TypeError",
-                                    "argument should be integer or bytes-like object, not 'float'",
-                                ));
-                            }
-                            _ => return Err(raise("TypeError", "expected a bytes argument")),
-                        };
+                            ));
+                        }
+                        Some(Value::Str(_)) => {
+                            return Err(raise(
+                                "TypeError",
+                                "argument should be integer or bytes-like object, not 'str'",
+                            ));
+                        }
+                        Some(Value::Float(_)) => {
+                            return Err(raise(
+                                "TypeError",
+                                "argument should be integer or bytes-like object, not 'float'",
+                            ));
+                        }
+                        _ => return Err(raise("TypeError", "expected a bytes argument")),
+                    };
                     return Ok(Value::Bool(hit));
                 }
                 Err(raise(
@@ -24431,8 +25028,7 @@ pub fn call_builtin_values(
                 // is recovered from the pre-bind slots: the marker case is
                 // exactly "nothing was bound for encoding".
                 let codec_given = kwargs.iter().any(|(k, _)| k == "encoding") || pos_given;
-                let errors_given =
-                    kwargs.iter().any(|(k, _)| k == "errors") || pos_errors_given;
+                let errors_given = kwargs.iter().any(|(k, _)| k == "errors") || pos_errors_given;
                 let codec = match a(1) {
                     None => "utf-8".to_string(),
                     Some(Value::None) if !codec_given => "utf-8".to_string(),
@@ -24441,7 +25037,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             "decode() argument 'encoding' must be str, not None",
-                        ))
+                        ));
                     }
                     Some(other) => {
                         return Err(raise(
@@ -24450,7 +25046,7 @@ pub fn call_builtin_values(
                                 "decode() argument 'encoding' must be str, not {}",
                                 crate::methods::value_py_type_name(&other)
                             ),
-                        ))
+                        ));
                     }
                 };
                 // Issue #13: pass the errors handler through (b.decode(codec,
@@ -24468,7 +25064,7 @@ pub fn call_builtin_values(
                                 "decode() argument 'errors' must be str, not {}",
                                 crate::methods::value_py_type_name(&other)
                             ),
-                        ))
+                        ));
                     }
                 };
                 let interp = crate::builtins_modules::current_interp()
@@ -25055,7 +25651,7 @@ pub fn call_builtin_values(
                     // CPython: str data has no buffer protocol ->
                     // TypeError("cannot convert 'str' object to bytes").
                     Value::Str(_) => {
-                        return Err(raise("TypeError", "cannot convert 'str' object to bytes"))
+                        return Err(raise("TypeError", "cannot convert 'str' object to bytes"));
                     }
                     other => {
                         // CPython int_from_bytes_iterable raises per element:
@@ -25074,7 +25670,7 @@ pub fn call_builtin_values(
                                             "'{}' object cannot be interpreted as an integer",
                                             v.type_name()
                                         ),
-                                    ))
+                                    ));
                                 }
                             };
                             match n.to_i64() {
@@ -25083,7 +25679,7 @@ pub fn call_builtin_values(
                                     return Err(raise(
                                         "ValueError",
                                         "bytes must be in range(0, 256)",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -25145,7 +25741,7 @@ pub fn call_builtin_values(
                                         return Err(raise(
                                             "KeyError",
                                             String::from_utf8_lossy(ks.as_bytes()).into_owned(),
-                                        ))
+                                        ));
                                     }
                                 },
                                 other => {
@@ -25155,7 +25751,7 @@ pub fn call_builtin_values(
                                             "format_map() argument must be a mapping, got {}",
                                             other.type_name()
                                         ),
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -25168,7 +25764,7 @@ pub fn call_builtin_values(
                                 "format_map() argument must be a mapping, not {}",
                                 other.type_name()
                             ),
-                        ))
+                        ));
                     }
                 };
                 call_native("pystr", "format", std::slice::from_ref(&recv), &entries)
@@ -25841,7 +26437,7 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                         return Err(raise(
                             "TypeError",
                             format!("reload() argument must be a module, not {}", m.type_name()),
-                        ))
+                        ));
                     }
                 };
                 if mod_name.is_empty() {
