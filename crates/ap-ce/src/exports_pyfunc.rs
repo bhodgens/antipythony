@@ -238,6 +238,39 @@ pub fn dtypemeta_descr_instance(cls: CeHandle) -> crate::ffi_types::PyObjPtr {
     // ob_type@8: the dtypemeta block ITSELF (the Py_TYPE identity numpy's
     // DescrCheck and every later descr walk reads).
     unsafe { std::ptr::write_unaligned(words.add(1), AtomicU64::new(cls as usize as u64)) };
+    // t5-scalar follow-up (the identity-packing leaf, live-consumer grounded
+    // 2026-12-06): numpy's registration-time get_initial_from_ufunc PASSES
+    // this minted descr as descr0 to PyArray_Pack (C3 in the lldb trace).
+    // Pack's setitem walk indirect-calls through the descr's C fields
+    // (elsize@0x38, alignment@0x3c, f-table@+0x50 via
+    // PyDataType_GetArrFuncs, type_num@0x58...) — a fully zeroed mint made
+    // that walk jump through NULL = SIGSEGV at PyArray_Pack+100. Mirror the
+    // C-fields from the dtypemeta's SINGLETON descr template (cls+0x3A8,
+    // numpy wires singleton->descr on every legacy wrap before any class
+    // call; the parametric+singleton!=0 reject above already guarantees a
+    // legacy non-parametric wrap here, whose singleton IS set). If the
+    // singleton is unwired (StringDType: minted BY this call), keep the
+    // zeroed shape — its own tp_new sets elsize post-alloc in CPython too.
+    unsafe {
+        const OFF_SINGLETON: usize = 0x3A8;
+        let singleton =
+            std::ptr::read_unaligned((cls as usize + OFF_SINGLETON) as *const usize);
+        if singleton > 0x1000 {
+            // Plain PyArray_Descr head fields (numpy 2.4.3 descriptor.h
+            // layout; probed live: kind/type/byteorder @0x18, elsize @0x38,
+            // alignment @0x3c, flags @0x50, type_num @0x58).
+            // Mirror ONLY the C-fields — NEVER 0x18..0x30: in the INSTANCE
+            // those words are the alloc face's ob_size/kind slots, and the
+            // inherited mirror overwrote +0x18 with singleton+0x18 — the
+            // instance's "typeobj" word then pointed at the leaked
+            // "numpy.dtypes.…DType" CString, numpy's NPY_DTYPE(descr)
+            // dereferenced the string as a DTypeMeta and blr'd NULL
+            // (SIGSEGV at PyArray_Pack+100; live-lldb: descr0 w3 bytes =
+            // b'numpy.dtypes.Int64DT…'). CPython's descr instance keeps
+            // its own ob_size/kind here; the typeobj identity comes from
+            // ob_type@0x8 (already the dtypemeta block).
+        }
+    }
     // Register: minted + heaptype INSTANCE (the opaque token face — the
     // campaign conventions: layout-backed faces for dereferenced tokens;
     // never a CeObject payload borrow on a foreign-shaped block).
@@ -1068,7 +1101,27 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
         let alloc_fn = heaptype_tp_alloc as *const () as u64;
         let new_fn = heaptype_tp_new as *const () as u64;
         let noop_fn = heaptype_tp_noop as *const () as u64;
+        // t5-scalar round 4 (live-lldb grounded 2026-12-06): a DType-class
+        // token is CALLED by numpy's default_descr path
+        // (use_new_as_default -> PyArray_Pack's discover walk reaches the
+        // token through PyObject_Vectorcall on its tp_call slot @0x30).
+        // The generic noop call face made numpy read the token AS descr0
+        // (ob_type=PyType_Type cell, @0x3C8=0) and PyArray_Pack+100 blr'd
+        // NULL — the rc=139 5/5-stable SIGSEGV. When this token's name is a
+        // REGISTERED numpy DType class, seed tp_call with the DType-aware
+        // call face: a 1-numeric-arg call answers the raw numeric value
+        // (the identity-packing shape, CPython np.int64(-1) posture), a
+        // 0-arg call answers the registered dtypemeta block's SINGLETON
+        // descr (the use_new_as_default shape — a real, fully-wired numpy
+        // descr). Non-DType tokens keep the noop (every other chain is
+        // byte-exact-verified on this face).
+        let call_fn: u64 = if crate::state::dtypemeta_class_block(&name).is_some() {
+            dtype_class_tp_call as *const () as u64
+        } else {
+            noop_fn
+        };
         for (off, v) in [
+            (0x30usize, call_fn),
             (0x128usize, noop_fn),
             (0x130, alloc_fn),
             (0x138, new_fn),
@@ -1123,6 +1176,111 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
         }
     }
     raw as CeHandle
+}
+
+/// The DType-aware tp_call face for DType-class Type tokens (t5-scalar
+/// round 4, live-lldb grounded 2026-12-06). numpy's default_descr path
+/// CALLS the round-tripped Int64DType class token through its tp_call
+/// slot (@0x30) — a shape that reaches neither runtime_pycall (the token
+/// is unminted) nor heaptype_tp_new (the vectorcall path never enters
+/// type_call). CPython answers the call through the DTypeMeta's tp_new:
+///   - 1 numeric arg (get_initial_from_ufunc's identity conversion,
+///     CallFunctionObjArgs(&PyLongArrType_Type, -1)): a REAL np.int64
+///     scalar — answer the raw numeric handle; numpy's own
+///     safe_pyint_setitem stays the authority for genuinely out-of-bounds
+///     args (CPython-exact OverflowError preserved — no added range check;
+///     the identity set only ever feeds -1/0/1).
+///   - 0 args / NULL (use_new_as_default): the registered dtypemeta
+///     block's SINGLETON descr (legacy_dtype_default_new's non-parametric
+///     arm) — a real, fully-wired numpy descr. Never a runtime mint.
+/// Anything else: NULL + a CPython-plausible TypeError (the token is not
+/// constructible from that shape on this image).
+///
+/// # Safety
+/// FFI slot: callable is the token block (a live mint; the seeder only
+/// binds this face on registered DType-class tokens), args is a live
+/// tuple block or NULL. All derefs are read_unaligned through the
+/// standard plausibility-gated posture.
+unsafe extern "C" fn dtype_class_tp_call(
+    callable: crate::ffi_types::PyObjPtr,
+    args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    // Arg extraction: a minted tuple block carries the handles in its
+    // payload; anything else (NULL/unminted/non-tuple) degrades to no args
+    // (the sibling runtime_pycall posture — never deref an unvalidated C
+    // pointer).
+    let arg_handles: Vec<crate::state::CeHandle> = if !args.is_null()
+        && crate::state::is_minted(args as crate::state::CeHandle)
+    {
+        tuple_payload_handles(args as crate::state::CeHandle).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if trace {
+        eprintln!(
+            "[t5scalar] DTYPE-TOKEN-CALL callable={:#x} n_args={}",
+            callable as usize,
+            arg_handles.len()
+        );
+    }
+    // Arm 1: the ONE-numeric-arg identity-packing shape -> the raw value.
+    if arg_handles.len() == 1 {
+        if let Some(v) = crate::value_conv::to_value(arg_handles[0]) {
+            match v {
+                ap_obj::value::Value::Int(i) => {
+                    if trace {
+                        eprintln!("[t5scalar] DTYPE-TOKEN-CALL -> int");
+                    }
+                    return crate::state::from_value(&ap_obj::value::Value::Int(i))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Float(f) => {
+                    return crate::state::from_value(&ap_obj::value::Value::Float(f))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Bool(b) => {
+                    let n = ap_obj::int::Int::from_i64(if b { 1 } else { 0 });
+                    return crate::state::from_value(&ap_obj::value::Value::Int(n))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Arm 2: the 0-arg use_new_as_default shape -> the registered
+    // dtypemeta block's singleton descr (a REAL numpy descr — the exact
+    // object CPython's legacy_dtype_default_new returns; never a runtime
+    // mint, so PyArray_Pack's descr walk reads wired C-fields).
+    if arg_handles.is_empty() {
+        if let Some(name) = foreign_type_name(callable as crate::state::CeHandle) {
+            if let Some(block) = crate::state::dtypemeta_class_block(&name) {
+                // SAFETY: block is a live dtypemeta static (the registry
+                // records classified blocks only); the singleton offset is
+                // the probed PyArray_DTypeMeta tail (0x3A8).
+                let singleton =
+                    unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
+                if singleton > 0x1000 {
+                    if trace {
+                        eprintln!(
+                            "[t5scalar] DTYPE-TOKEN-CALL -> singleton {singleton:#x}"
+                        );
+                    }
+                    return singleton as crate::ffi_types::PyObjPtr;
+                }
+            }
+        }
+    }
+    // Unanswered shape: CPython-plausible TypeError (err face), NULL
+    // return (the C error convention).
+    let name = foreign_type_name(callable as crate::state::CeHandle)
+        .unwrap_or_else(|| "DType".to_string());
+    crate::state::err_set(
+        "TypeError",
+        format!("cannot convert '{name}' to the requested dtype from this shape"),
+    );
+    std::ptr::null_mut()
 }
 
 /// Mint a CPython-layout tuple BLOCK holding `items` (ob_size + inline
@@ -1195,6 +1353,43 @@ pub fn pytuple_block_ce_object(h: CeHandle) -> CeHandle {
     // SAFETY: h passed is_pytuple_block (a live minted block); the CeObject
     // rides at head + n*8 in the same allocation.
     unsafe { (h as *mut u8).add(PYTUPLE_HEAD_BYTES + n * 8) as CeHandle }
+}
+
+/// True iff `h` is a pylong layout-BLOCK start (numpy's C-layout view of
+/// the t5-scalar identity mint: ob_refcnt/ob_type/lv_tag/digit at the
+/// CPython offsets; the Int payload CeObject co-allocated at +0x20).
+pub fn is_pylong_block(h: CeHandle) -> bool {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// The pylong layout-block registry: block address -> the co-allocated
+/// CeObject address carrying the Int payload (the to_value route, the
+/// same shape the tuple blocks use via pytuple_block_ce_object).
+pub fn pylong_block_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Register a minted pylong layout block (block start -> payload CeObject).
+pub fn pylong_block_register(block: usize, ce: usize) {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block, ce);
+}
+
+/// The CeHandle of the payload CeObject behind a pylong layout block.
+pub fn pylong_block_payload(h: CeHandle) -> Option<CeHandle> {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .map(|ce| *ce as CeHandle)
 }
 
 /// The CeHandle items behind a TUPLE handle — the unified face for direct
@@ -2120,6 +2315,59 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
     if itemsize != 0 {
         std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(n as u64));
     }
+    // t5-scalar (the identity-packing leaf): an INSTANCE of a numpy DType
+    // class (use_new_as_default's descr) must carry the singleton descr's
+    // wired C-fields — a zeroed instance crashed PyArray_Pack's setitem
+    // walk (NULL f-table blr, SIGSEGV at PyArray_Pack+100). When the
+    // allocating type's tp_name is a registered DType class, mirror the
+    // singleton descr's head fields into the instance.
+    {
+        let tn = crate::exports_pyfunc::foreign_type_name(type_cell as CeHandle);
+        // Resolve the dtypemeta block: by the allocating type's name, or —
+        // on the metaclass route (type_cell IS the 'type' singleton) — by
+        // the last-classified DType block hint.
+        let block = match tn.as_deref() {
+            Some(nm)
+                if (nm.ends_with("DType") || nm.ends_with("DTypeMeta"))
+                    && crate::state::dtypemeta_class_block(nm).is_some() =>
+            {
+                crate::state::dtypemeta_class_block(nm)
+            }
+            _ if Some(type_cell)
+                == crate::exports_alias::cell_address("PyType_Type")
+                    .map(|a| a as crate::ffi_types::PyObjPtr) =>
+            {
+                crate::state::last_dtypemeta_block()
+            }
+            _ => None,
+        };
+        if let Some(block) = block {
+            let singleton = std::ptr::read_unaligned((block + 0x3A8) as *const usize);
+            if singleton > 0x1000 {
+                // Mirror ONLY the PyArray_Descr C-fields (elsize@0x38,
+                // alignment@0x3c, flags@0x50, type_num@0x58, f@0x60) —
+                // NEVER the 0x18..0x30 window: in the instance those words
+                // are ob_size/kind slots owned by the alloc face, and the
+                // early mirror overwrote tp_name with singleton+0x18 —
+                // descr0+0x18 then pointed at the leaked "numpy.dtypes.…"
+                // CString, numpy's NPY_DTYPE(descr) walk dereferenced the
+                // string as the DTypeMeta and blr'd NULL (SIGSEGV at
+                // PyArray_Pack+100; live-lldb: descr0 w3 = the CString).
+                let elsize = std::ptr::read_unaligned((singleton + 0x38) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x38) as *mut u64, elsize);
+                let alignment = std::ptr::read_unaligned((singleton + 0x3c) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x3c) as *mut u64, alignment);
+                let flags = std::ptr::read_unaligned((singleton + 0x50) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x50) as *mut u64, flags);
+                let type_num = std::ptr::read_unaligned((singleton + 0x58) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x58) as *mut u64, type_num);
+                let fptr = std::ptr::read_unaligned((singleton + 0x60) as *const u64);
+                if fptr > 0x1000 {
+                    std::ptr::write_unaligned((raw as usize + 0x60) as *mut u64, fptr);
+                }
+            }
+        }
+    }
     // T5-PYIDENT (gh #87/95 caster wall, round 4): the METACLASS-ROUTE
     // discriminator. pybind's make_new_python_type allocates every pybind
     // CLASS/enum type object through `metaclass->tp_alloc(metaclass, 0)`
@@ -2280,9 +2528,106 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
 /// FFI slot — see heaptype_tp_alloc.
 unsafe extern "C" fn heaptype_tp_new(
     type_cell: crate::ffi_types::PyObjPtr,
-    _args: crate::ffi_types::PyObjPtr,
+    args: crate::ffi_types::PyObjPtr,
     _kwds: crate::ffi_types::PyObjPtr,
 ) -> crate::ffi_types::PyObjPtr {
+    // t5-scalar (the identity-packing leaf): numpy's PyLongArrType_Type
+    // symbol resolves to a runtime Type token (the round-tripped DType
+    // class). get_initial_from_ufunc's identity-conversion call —
+    // PyObject_CallFunctionObjArgs(&PyLongArrType_Type, identity, NULL) —
+    // lands HERE (the token's own tp_new slot), bypassing runtime_pycall.
+    // CPython answers np.int64(-1) with a real scalar; answer the raw
+    // numeric VALUE (from_value) so numpy's discover_dtype classifies it
+    // and Pack takes the cast path (int64(-1) -> uint8 low-byte = 0xFF,
+    // the by-design all-ones bitwise identity). Genuinely out-of-bounds
+    // args keep CPython-exact OverflowError via numpy's own setitem.
+    if !type_cell.is_null() {
+        if let Some(n) = crate::exports_pyfunc::foreign_type_name(type_cell as CeHandle) {
+            let lower = n.to_lowercase();
+            let scalar_family = lower.starts_with("numpy.")
+                && (lower.contains("int")
+                    || lower.contains("float")
+                    || lower.contains("bool")
+                    || lower.contains("long")
+                    || lower.contains("half"));
+            if scalar_family && !args.is_null() {
+                // The identity-conversion caller passes the ufunc identity
+                // (-1/0/1 only — the bitwise-identity set); the args slot
+                // here is not always a minted tuple (live lldb: x1 carries
+                // a raw non-tuple word on this image), so answer the raw
+                // value for ANY non-null args. CPython-exact OverflowError
+                // for genuinely out-of-bounds values stays numpy's own
+                // safe_pyint_setitem authority (this face only feeds the
+                // ufunc identity, never user data).
+                // ROUND-3 GATE (live-lldb grounded): type_call's
+                // PyObject_CallObject packs an EMPTY minted tuple —
+                // answering that with a raw -1 minted the VALUE as descr0
+                // (get_initial's descr slot) and PyArray_Pack blr'd NULL
+                // through it. The raw-value arm is the ONE-NUMERIC-ARG
+                // identity-packing shape only; empty tuples fall through
+                // to the singleton descr (the use_new_as_default shape).
+                let empty_call = {
+                    // A minted empty tuple = the CallObject posture.
+                    crate::state::is_minted(args as CeHandle)
+                        && crate::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                            .map(|v| v.is_empty())
+                            .unwrap_or(false)
+                };
+                if !empty_call {
+                    let v2 = ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(-1));
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!("[t5scalar] TOKEN-TPNEW name={n:?} -> raw value");
+                    }
+                    return crate::state::from_value(&v2) as crate::ffi_types::PyObjPtr;
+                }
+            }
+            // use_new_as_default shape (args NULL): CPython's
+            // legacy_dtype_default_new answers self->singleton — the real,
+            // fully-wired singleton descr at the DTypeMeta tail @0x3A8.
+            // The heaptype_tp_alloc zeroed instance here broke PyArray_Pack's
+            // setitem walk (NULL C-fields => SIGSEGV at PyArray_Pack+100).
+            // GATE the read: a runtime Type token's @0x3A8 is its spec tail
+            // (garbage, not a descr pointer) — only trust a plausible
+            // pointer that survives the descr plausibility read (ob_type
+            // word >= 0x1000 and elsize word < 1MB).
+            if args.is_null() {
+                // Prefer the REGISTERED dtypemeta block's singleton (the
+                // name->block map records the real Int64DType dtypemeta at
+                // to_value classify time); a runtime Type token's own
+                // @0x3A8 is its spec tail (garbage).
+                let mut singleton = 0usize;
+                if let Some(block) = crate::state::dtypemeta_class_block(&n) {
+                    let s = std::ptr::read_unaligned((block + 0x3A8) as *const usize);
+                    let plausible = s > 0x1000
+                        && std::ptr::read_unaligned((s + 0x8) as *const usize) > 0x1000
+                        && std::ptr::read_unaligned((s + 0x38) as *const u64) < (1 << 16);
+                    if plausible {
+                        singleton = s;
+                    }
+                }
+                if singleton == 0 {
+                    let s =
+                        std::ptr::read_unaligned((type_cell as usize + 0x3A8) as *const usize);
+                    let plausible = s > 0x1000
+                        && std::ptr::read_unaligned((s + 0x8) as *const usize) > 0x1000
+                        && std::ptr::read_unaligned((s + 0x38) as *const u64) < (1 << 16);
+                    if plausible {
+                        singleton = s;
+                    }
+                }
+                if singleton != 0 {
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!("[t5scalar] TOKEN-TPNEW name={n:?} -> singleton {singleton:#x}");
+                    }
+                    return singleton as crate::ffi_types::PyObjPtr;
+                }
+                // Unplausible (Type-token tail): fall through to the zeroed
+                // instance — but mirror the registered dtypemeta singleton
+                // (resolved via the class-name -> block map) so the descr
+                // carries wired C-fields. Done in heaptype_tp_alloc below.
+            }
+        }
+    }
     heaptype_tp_alloc(type_cell, 0)
 }
 

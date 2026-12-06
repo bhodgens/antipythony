@@ -120,6 +120,390 @@ fn property_ctor_handle(args: PyObjPtr) -> PyObjPtr {
     from_value(&prop) as PyObjPtr
 }
 
+/// The CPython-layout NUMPY-SCALAR BLOCK for the bitwise-identity values
+/// (-1/0/1 only — the ufunc identity set): ob_refcnt@0x0 immortal,
+/// ob_type@0x8 = the SCALAR TYPE block itself (numpy's PyLongArrType_Type
+/// static — the callable we intercepted), obval@0x10 = the i64 value
+/// (PyLongScalarObject shape: PyObject_HEAD + npy_long). The ob_type word
+/// is the DIVERGENCE-CRITICAL field: it must NOT be the PyLong_Type cell.
+/// numpy's get_initial_from_ufunc converts the raw PyLong(-1) identity
+/// through &PyLongArrType_Type precisely so PyArray_Pack's
+/// discover_dtype_from_pyobject classifies the result as the Int64 DType
+/// (via numpy's own registered scalar-type mapping) and casts
+/// int64(-1) -> uint8 by raw low-byte truncation (= 0xFF, the by-design
+/// all-ones bitwise identity). A plain-PyLong ob_type would instead pin
+/// discovery to the FIXED unsigned DType (python_builtins_are_known_
+/// scalar_types accepts PyLong_Type) and route to UBYTE_safe_pyint_setitem
+/// -> OverflowError (the wall this leaf removes). A CoObject payload is
+/// co-allocated at +0x20 (registered via the pylong-block registry) so the
+/// runtime faces (to_value, PyNumber_Long) read the SAME value the C
+/// layout shows. Returns null when the callable is null (pre-install —
+/// callers fall back to the plain from_value handle).
+fn mint_pylong_layout_block(scalar_type: usize, n: i64) -> CeHandle {
+    use ap_obj::int::Int as ApInt;
+    if scalar_type == 0 {
+        return std::ptr::null_mut();
+    }
+    // 0x20 window (PyLongScalarObject: HEAD + npy_long obval) + a CeObject
+    // payload tail (the runtime reader route).
+    let total = 0x20 + std::mem::size_of::<ap_ce::state::CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout valid (fallback pinned); alloc_zeroed => digits 0.
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut std::sync::atomic::AtomicU64;
+    // SAFETY: raw is the fresh zeroed allocation of `total` bytes; every
+    // write below lands inside the 0x20 window or the co-allocated CeObject.
+    unsafe {
+        // ob_refcnt@0x0: immortal-shared (macro INCREF/DECREF skipped).
+        std::ptr::write_unaligned(
+            words.add(0),
+            std::sync::atomic::AtomicU64::new(
+                ap_ce::exports_typelayout::PY_IMMORTAL_SHARED_REFCNT,
+            ),
+        );
+        // ob_type@0x8: the SCALAR TYPE block itself (numpy's
+        // PyLongArrType_Type static — the callable we intercepted). This is
+        // the divergence-critical word: numpy's scalar-type machinery
+        // (PyArray_IsScalar(op, Long) / Generic-subtype discovery) reads it.
+        std::ptr::write_unaligned(
+            words.add(1),
+            std::sync::atomic::AtomicU64::new(scalar_type as u64),
+        );
+        // obval@0x10: the npy_long payload (PyLongScalarObject shape).
+        std::ptr::write_unaligned(
+            words.add(2),
+            std::sync::atomic::AtomicU64::new(n as u64),
+        );
+        // The CeObject payload after the 0x20 window (the to_value route).
+        let ce = raw.add(0x20) as *mut ap_ce::state::CeObject;
+        std::ptr::write(
+            ce,
+            ap_ce::state::CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(scalar_type as u64),
+                payload: ap_ce::state::PayloadSlot::new(Some(ap_ce::state::CePayload::Int(
+                    ApInt::from_i64(n),
+                ))),
+            },
+        );
+        // ONLY the CeObject address is a runtime handle (its +0x10 is the
+        // PayloadSlot the to_value payload borrow walks). The BLOCK start
+        // (raw) is numpy's C-layout view; it is NOT registered minted —
+        // registering it would make to_value borrow the obval word as a
+        // RefCell state. The raw→ce mapping rides the pylong-block registry
+        // (ap-ce::exports_pyfunc — ap-ce owns the block registries).
+        ap_ce::state::note_minted(ce as usize);
+        ap_ce::exports_pyfunc::pylong_block_register(raw as usize, ce as usize);
+    }
+    raw as CeHandle
+}
+
+/// The DType-class -> singleton-descr registry (t5-scalar follow-up, live
+/// lldb-grounded 2026-12-06): the dtypemeta face records
+/// (dtypemeta block -> singleton descr) when it answers a construct call;
+/// the CLASS-VALUE call face reads it back. The identity chain is: the
+/// dtypemeta arm's non-parametric singleton answer lets numpy's
+/// use_new_as_default store the descr; but the class VALUE (a Type token
+/// minted via to_value->from_value round-trip, whose identity does NOT
+/// round-trip to the foreign dtypemeta block) gets CALLED by numpy's
+/// default_descr path — the generic class-call face then minted an opaque
+/// INSTANCE of the class and that instance reached PyArray_Pack as descr0
+/// (w1 = PyType_Type cell, w3 = the class's tp_name tail write), whose
+/// NULL C-fields crashed the setitem walk. When the callable is such a
+/// Type token whose class name is a registered numpy DType class, answer
+/// the ORIGINAL singleton descr instead.
+/// (kept: the registry shape may serve future faces; currently the
+/// class-VALUE call arm resolves through ap_ce::state::dtypemeta_class_block)
+fn dtype_class_singleton_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// C ABI: (callable, args tuple, kwargs dict-or-NULL) -> result handle.
+///
+/// t5-scalar (gh #189 band, the identity-packing wall): the helper below
+/// classifies a SCALAR-TYPE call — numpy's `np.int64(-1)` (the scalar type
+/// PyLongArrType_Type, called via _PyObject_CallFunctionObjArgs from
+/// _get_initial_from_ufunc identity packing) whose tp_new CPython answers
+/// with a REAL numeric scalar. Our pre-arm face answered a `__value__`
+/// UserInstance wrapper, which numpy's discover_dtype cannot classify, so
+/// Pack fell through to the raw PyLong(-1) and numpy's own wraparound
+/// range check fired OverflowError. The arm answers the raw numeric value
+/// (from_value -> a real handle); numpy's own safe_pyint_setitem stays the
+/// authority for genuinely out-of-bounds args (no added range check here).
+unsafe fn scalar_type_ctor_value(
+    callable: PyObjPtr,
+    args: PyObjPtr,
+) -> Option<Result<Value, CeHandle>> {
+    use ap_obj::int::Int as ApInt;
+    let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    if trace && !callable.is_null() {
+        let ot = unsafe { std::ptr::read_unaligned((callable as usize + 0x8) as *const usize) };
+        eprintln!(
+            "[t5scalar] GATE0 callable={:#x} minted={} ob_type={ot:#x}",
+            callable as usize,
+            ap_ce::state::is_minted(callable as CeHandle)
+        );
+    }
+    // The callable must be a FOREIGN static scalar type: an UNMINTED block
+    // whose ob_type (@+0x8) is another foreign static type (the DType
+    // class, e.g. numpy.dtypes.Int64DType), OR a MINTED Type token that
+    // round-tripped the same class (numpy's PyLongArrType_Type symbol
+    // resolves to our token; the identity-packing call
+    // CallFunctionObjArgs(&PyLongArrType_Type, -1) arrives with callable =
+    // the token). This is the exact shape of the PyLongArrType_Type
+    // family — NOT a dtypemeta (whose ob_type is the "numpy._DTypeMeta"
+    // metatype static), NOT any minted/foreign instance that merely
+    // happens to be callable (those fail the scalar-family tp_name gate).
+    if callable.is_null() {
+        return None;
+    }
+    let minted_callable = ap_ce::state::is_minted(callable as CeHandle);
+    let ob_type = unsafe { std::ptr::read_unaligned((callable as usize + 0x8) as *const usize) };
+    if trace {
+        eprintln!(
+            "[t5scalar] GATE1 ob_type={ob_type:#x} minted={minted_callable}",
+            minted_callable = minted_callable
+        );
+    }
+    // TWO ground-truthed image shapes for the failing scalar-type call:
+    //  (a) ob_type == the metatype static (tp_name "numpy._DTypeMeta") —
+    //      the wrap face some images produce;
+    //  (b) ob_type == 0 — the raw .so static's relocated ob_type word
+    //      never wired on our image (ground-truthed 2026-12-06: GATE1
+    //      ob_type=0x0 on the failing np.int64 call, 6x). For (b) the
+    //      callable's own tp_name (@+0x18) is the scalar-family name
+    //      ("numpy.int64"/"numpy.float64"… — CPython-image measured).
+    //  (c) MINTED Type token (ob_type = the PyType_Type cell; the token's
+    //      own tp_name @+0x18 is the scalar-family name
+    //      "numpy.dtypes.Int64DType" — the round-tripped class). Gate on
+    //      the token's own tp_name.
+    let is_scalar_family = |n: &str| {
+        n.starts_with("numpy.")
+            && (n.contains("int")
+                || n.contains("float")
+                || n.contains("bool")
+                || n.contains("long")
+                || n.contains("half"))
+    };
+    if minted_callable {
+        // Token face: the scalar-construction arm answers the raw value
+        // (never a layout block — the token is a runtime mint).
+        match ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle) {
+            Some(n) if is_scalar_family(&n) => {
+                // Build the arg list; EXACTLY ONE numeric scalar arg.
+                let arg_handles: Vec<CeHandle> = if !args.is_null()
+                    && ap_ce::state::is_minted(args as CeHandle)
+                {
+                    ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if arg_handles.len() != 1 {
+                    return None;
+                }
+                let Some(v) = ap_ce::value_conv::to_value(arg_handles[0]) else {
+                    return None;
+                };
+                if !matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
+                    return None;
+                }
+                if trace {
+                    eprintln!("[t5scalar] TOKEN-SCALAR name={n:?}");
+                }
+                return Some(Ok(match v {
+                    Value::Bool(b) => Value::Int(ap_obj::int::Int::from_i64(if b { 1 } else { 0 })),
+                    other => other,
+                }));
+            }
+            _ => return None,
+        }
+    }
+    if ob_type >= 0x1000 {
+        match ap_ce::exports_pyfunc::foreign_type_name(ob_type as CeHandle) {
+            Some(n) if n == "numpy._DTypeMeta" => {}
+            other => {
+                if trace {
+                    eprintln!(
+                        "[t5scalar] DIAG callable={:#x} ob_type={ob_type:#x} tp_name={other:?} (early-out)",
+                        callable as usize
+                    );
+                }
+                return None;
+            }
+        }
+    } else if ob_type != 0 {
+        return None;
+    } else {
+        match ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle) {
+            Some(n)
+                if n.starts_with("numpy.")
+                    && (n.contains("int")
+                        || n.contains("float")
+                        || n.contains("bool")
+                        || n.contains("long")
+                        || n.contains("half")) => {}
+            other => {
+                if trace {
+                    eprintln!(
+                        "[t5scalar] DIAG callable={:#x} tp_name={other:?} NOT-SCALAR-FAMILY (early-out)",
+                        callable as usize
+                    );
+                }
+                return None;
+            }
+        }
+    }
+    // The scalar_type back-pointer (@0x3B8, header-grounded) and the
+    // singleton descr's typeobj word were probed as candidate faces —
+    // ground-truthed 2026-12-06 on the LIVE runtime image both read 0 at
+    // the failing call (numpy fills scalar_type later in the wrap; the
+    // singleton descr is only wired post-registration). The GATE that
+    // uniquely identifies this call on our image (and never fires on the
+    // CPython image, where np.int64.ob_type is PyType_Type — measured):
+    // ob_type's tp_name == "numpy._DTypeMeta" (matched above) — the
+    // callable IS the scalar type of the wrapped DType class, because
+    // numpy's dtypemeta_wrap sets the scalar type's ob_type word to the
+    // class dtypemeta during legacy wrap registration on our runtime
+    // (ground truth: trace callable=0x…828, ob_type=…468 tp_name
+    // "numpy._DTypeMeta"). Combined with the ONE-NUMERIC-ARG shape and
+    // the NUMERIC|!PARAMETRIC flag gate below, only the identity-packing
+    // scalar-type call reaches the construction arm.
+    // The call must carry EXACTLY ONE numeric scalar argument (the
+    // identity-packing shape: CallFunctionObjArgs(type, -1, NULL)); a
+    // non-tuple args degrades to "no args" (the property-path posture).
+    let arg_handles: Vec<CeHandle> = if !args.is_null()
+        && ap_ce::state::is_minted(args as CeHandle)
+    {
+        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if trace {
+        eprintln!(
+            "[t5scalar] GATE2 args_null={} args_minted={} n={}",
+            args.is_null(),
+            !args.is_null() && ap_ce::state::is_minted(args as CeHandle),
+            arg_handles.len()
+        );
+    }
+    if arg_handles.len() != 1 {
+        return None;
+    }
+    let Some(v) = ap_ce::value_conv::to_value(arg_handles[0]) else {
+        if trace {
+            eprintln!("[t5scalar] GATE3 to_value=None");
+        }
+        return None;
+    };
+    if trace {
+        eprintln!("[t5scalar] GATE3 v={:?}", v.type_name());
+    }
+    // The arg itself must be a runtime numeric scalar (a handle minted
+    // from a Value::Int/Float/Bool — e.g. the PyLong(-1) identity).
+    if !matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
+        return None;
+    }
+    // The dtypemeta NUMERIC|!PARAMETRIC gate: only meaningful on the
+    // metatype face (shape (a)); shape (b) (ob_type == 0, the raw .so
+    // static) has no dtypemeta word to read — the ob_type read above IS
+    // the zero word, so a 0x3C0 load would fault at 0x3c0 (ground-
+    // truthed: EXC_BAD_ACCESS address=0x3c0). Shape (b) is already
+    // identified by the numpy.-scalar-family tp_name gate; shape (a)
+    // keeps the PARAMETRIC plausibility guard (header-grounded
+    // NPY_DT_PARAMETRIC = 1<<2, numpy 2.4.3 dtype_api.h:374).
+    if ob_type >= 0x1000 {
+        const OFF_FLAGS: usize = 0x3C0;
+        let flags_word =
+            unsafe { std::ptr::read_unaligned((ob_type as usize + OFF_FLAGS) as *const u64) };
+        const NPY_DT_PARAMETRIC: u64 = 1 << 2;
+        if flags_word & NPY_DT_PARAMETRIC != 0 {
+            return None;
+        }
+    }
+    // Byte-exactness (numpy-2.4.3-source grounded, this session's
+    // CORRECTION to the inherited design): CPython's np.int64(-1) is a
+    // PyLongScalarObject whose ob_type IS PyLongArrType_Type — numpy's
+    // registered scalar type for the Int64 DType. PyArray_Pack's
+    // discover_dtype_from_pyobject classifies it via that registration ->
+    // tmp_descr = Int64 -> setitem(-1) clean -> npy_cast_raw_scalar_item
+    // low-byte truncation (the -1 -> all-ones identity semantics). The
+    // mint below carries ob_type = THE SCALAR TYPE BLOCK (the callable we
+    // intercepted) — NOT the PyLong_Type cell: a plain-PyLong ob_type
+    // would classify as int (python_builtins_are_known_scalar_types),
+    // pin discovery to the fixed UNSIGNED descr and route to
+    // UBYTE_safe_pyint_setitem -> OverflowError (the inherited mint's
+    // wall, root-caused live: GATE0/GATE1 mint -> "Python integer -1 out
+    // of bounds" 3/3). The identity values only ever reach this face as
+    // -1/0/1 (the bitwise-identity set); the block ALSO carries a
+    // registered CeObject payload so every runtime face (to_value,
+    // PyNumber_Long) reads the same value.
+    let scalar = match v {
+        Value::Bool(b) => Value::Int(ApInt::from_i64(if b { 1 } else { 0 })),
+        other => other,
+    };
+    // t5-scalar round 5 (live-lldb grounded 2026-12-06, second crash face):
+    // the layout-block mint is DEAD. CPython's np.int64(-1) scalar is a
+    // 4-word PyLongScalarObject (0x00 refcnt / 0x08 type / 0x10 obval /
+    // 0x18 data) — our 0x18-word block mint overwrote that word with the
+    // co-allocated CeObject pointer, so numpy's own setitem
+    // (LONG->UBYTE cast chain, obval read at +0x10 is fine but the LONG
+    // setitem family reads a second word) dereferenced garbage
+    // (EXC_BAD_ACCESS at 0x50000c0000000 = the ob_refcnt tag read as a
+    // pointer). CPython-ground truth: PyArray_Pack discovers a PLAIN
+    // PyLong(-1) (python_builtins_is_known_scalar_type) to the SIGNED
+    // Int64 descr and casts to UBYTE by low-byte truncation — the SAME
+    // 0xFF bytes, no scalar-type ob_type needed. The raw from_value mint
+    // is a real runtime PyLong handle whose C layout the setitem family
+    // reads correctly. The identity set only ever feeds -1/0/1 here;
+    // genuinely out-of-bounds args keep numpy's own OverflowError.
+    // (The layout-mint face stays below, unreached, for provenance.)
+    if let Value::Int(ref i) = scalar {
+        if let Some(n) = i.to_i64() {
+            if (-1..=1).contains(&n) {
+                if trace {
+                    eprintln!("[t5scalar] SCALAR-CTOR raw-int n={n}");
+                }
+                return Some(Ok(scalar));
+            }
+        }
+    }
+    if let Value::Int(ref i) = scalar {
+        if let Some(n) = i.to_i64() {
+            if (-1..=1).contains(&n) {
+                // The scalar type IS the callable (the PyLongArrType_Type
+                // static numpy itself passed as the ctor).
+                let h = mint_pylong_layout_block(callable as usize, n);
+                if !h.is_null() {
+                    if trace {
+                        eprintln!("[t5scalar] SCALAR-CTOR scalar-block n={n}");
+                    }
+                    // The block IS the answer (the C-layout scalar); no
+                    // refcount adjustment (LOW-13: from_value new-ref
+                    // parity — the mint starts at the immortal encoding).
+                    return Some(Err(h));
+                }
+            }
+        }
+    }
+    // Trace-only diagnostic (the t5scalar FAIL-arm posture: costs nothing
+    // un-traced).
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!(
+            "[t5scalar] SCALAR-CTOR ob_type={ob_type:#x} typeobj_word={:#x}",
+            ob_type as usize
+        );
+    }
+    Some(Ok(scalar))
+}
+
 /// C ABI: (callable, args tuple, kwargs dict-or-NULL) -> result handle.
 unsafe extern "C" fn runtime_pycall(
     callable: PyObjPtr,
@@ -170,6 +554,60 @@ unsafe extern "C" fn runtime_pycall(
     {
         return property_ctor_handle(args);
     }
+    // t5-scalar (gh #189 band, the identity-packing wall): a SCALAR-TYPE
+    // call — numpy's `np.int64(-1)` (PyLongArrType_Type family, called via
+    // _PyObject_CallFunctionObjArgs from _get_initial_from_ufunc identity
+    // packing) — with ONE numeric arg and a non-parametric numeric wrap
+    // answers the RAW numeric value (a real PyLong/PyFloat handle), the
+    // shape CPython's descr tp_new produces. Genuinely out-of-bounds args
+    // keep CPython-exact OverflowError: numpy's own safe_pyint_setitem
+    // range checks stay the authority (no range check added here). The
+    // arm runs BEFORE the dtypemeta face: the scalar type is NOT itself a
+    // dtypemeta (its ob_type is the DType class, not the "numpy.
+    // _DTypeMeta" metatype), so the two faces are disjoint and every
+    // non-scalar call falls through unchanged.
+    if let Some(answer) = scalar_type_ctor_value(callable, args) {
+        return match answer {
+            Err(h) => h as PyObjPtr,
+            Ok(scalar) => from_value(&scalar) as PyObjPtr,
+        };
+    }
+    // t5-scalar follow-up (the DType CLASS-VALUE call face): numpy's
+    // default_descr path calls the class VALUE — a runtime Type token minted
+    // by the to_value->from_value round-trip of the foreign dtypemeta block
+    // (its identity does not survive; the token's ob_type word is the
+    // PyType_Type cell, its tail carries the class tp_name). The generic
+    // class-call face answered an opaque INSTANCE of the class, and that
+    // instance reached PyArray_Pack as descr0 — its NULL C-fields crashed
+    // the setitem walk (SIGSEGV at PyArray_Pack+100). When the callable is
+    // a MINTED Type token whose class name is a registered numpy DType
+    // class and the call carries NO args (the use_new_as_default shape),
+    // answer the ORIGINAL dtypemeta's SINGLETON descr (the real, fully-
+    // wired numpy descr — the exact object CPython's tp_new returns).
+    if !callable.is_null()
+        && ap_ce::state::is_minted(callable as CeHandle)
+        && (args.is_null() || {
+            // zero-arg or args=NULL (PyObject_CallObject shape)
+            !ap_ce::state::is_minted(args as CeHandle)
+                || ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true)
+        })
+    {
+        let name = ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle);
+        if let Some(n) = name {
+            if let Some(block) = ap_ce::state::dtypemeta_class_block(&n) {
+                // The singleton descr of the block (PyArray_DTypeMeta tail
+                // @0x3A8, probed per the dtypemeta arm's offsets).
+                let singleton = unsafe {
+                    std::ptr::read_unaligned((block + 0x3A8) as *const usize)
+                };
+                if singleton > 0x1000 {
+                    return singleton as PyObjPtr;
+                }
+            }
+        }
+    }
     // t5-strdtype (gh #189 band, the StringDType wall): a NUMPY DTypeMeta
     // block is CALLED as a constructor — init_string_dtype's
     // `use_new_as_default` runs PyObject_CallObject((PyObject *)self, NULL)
@@ -192,6 +630,16 @@ unsafe extern "C" fn runtime_pycall(
     // for the legacy band), parametric => the CPython-exact TypeError,
     // anything else (StringDType-family / unknown slots word) => a fresh
     // descr instance of the class (CPython new_stringdtype_instance shape).
+    if std::env::var_os("APX_CE_TRACE").is_some() && !callable.is_null() {
+        let idm = ap_ce::exports_pyfunc::is_dtypemeta_block(callable as CeHandle);
+        let tn = ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle);
+        eprintln!(
+            "[t5scalar] DTMETA-GATE callable={:#x} minted={} is_dtypemeta={} name={tn:?}",
+            callable as usize,
+            ap_ce::state::is_minted(callable as CeHandle),
+            idm
+        );
+    }
     if ap_ce::exports_pyfunc::is_dtypemeta_block(callable as CeHandle) {
         let name = ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle)
             .unwrap_or_else(|| "numpy._DTypeMeta".to_string());
@@ -225,13 +673,7 @@ unsafe extern "C" fn runtime_pycall(
             == (NPY_DT_LEGACY | NPY_DT_PARAMETRIC)
             && singleton != 0;
         let _ = dt_slots;
-        // The runtime class Value identity (to_value caches it per block
-        // address — one class per dtypemeta for the process lifetime).
-        let cv = ap_ce::value_conv::to_value(callable as CeHandle);
-        let Some(cv) = cv else {
-            ap_ce::state::err_set("SystemError", "PyObject_Call: bad callable handle");
-            return std::ptr::null_mut();
-        };
+        let _ = ap_ce::value_conv::to_value(callable as CeHandle); // cache warm (identity economy)
         if parametric {
             // CPython legacy_dtype_default_new, parametric arm (byte-exact
             // message; '%S' is the type name).
@@ -246,24 +688,29 @@ unsafe extern "C" fn runtime_pycall(
         }
         // Construct arm (CPython: legacy non-parametric tp_new returns
         // self->singleton; stringdtype_new allocates a descr INSTANCE of
-        // the class through PyArrayDescr_Type.tp_new). The consumer is
-        // numpy's use_new_as_default: the result must pass
-        // PyArray_DescrCheck — Py_TYPE(res) subtype-of-PyArrayDescr_Type.
-        // The runtime class VALUE fails that read-back (Py_TYPE resolves
-        // through from_value to the dtypemeta block = a metaclass, not the
-        // descr type). FACE (pattern-side, per the campaign conventions):
-        // mint the descr INSTANCE block — a heaptype-instance-shaped
-        // allocation whose ob_type word IS the dtypemeta block (the same
-        // Py_TYPE identity CPython's allocation produces; the later descr
-        // walks read elsize@+0x38/flags@+0x50/type_num@+0x58 straight from
-        // it, zeroed = CPython's tp_alloc-zeroed shape) — and register it
-        // as a heaptype INSTANCE (to_value answers the opaque instance
-        // token; never a payload borrow). CPython's elsize=-1-for-user /
-        // 0-for-static posture: StringDType's new_stringdtype_instance sets
-        // elsize itself post-alloc, so 0 is the correct pre-set value.
-        let inst = ap_ce::exports_pyfunc::dtypemeta_descr_instance(
-            callable as CeHandle,
-        );
+        // the class through PyArrayDescr_Type.tp_new).
+        // t5-scalar CORRECTION (live lldb-grounded 2026-12-06): the inherited
+        // face answered the runtime CLASS VALUE for legacy non-parametric
+        // wraps. numpy's use_new_as_default then CALLED that class token
+        // again (Int64DType()) — the runtime's class-call face minted a
+        // descr instance whose cls was the TYPE TOKEN (ob_type = the
+        // PyType_Type cell, singleton garbage) — and get_initial_from_ufunc
+        // passed THAT broken descr as descr0 to PyArray_Pack, whose setitem
+        // walk indirect-called through its NULL C-fields = SIGSEGV at
+        // PyArray_Pack+100. CPython answers this call with self->singleton
+        // (a REAL numpy descr, wired with kind/elsize/f-table). Return the
+        // singleton descr when wired; only the StringDType-family (singleton
+        // minted BY this call) keeps the descr-instance mint.
+        if singleton > 0x1000 {
+            // The class-VALUE call face resolves this block through the
+            // (class name -> block) map ap-ce::state records at to_value
+            // classify time — no name-keyed singleton copy needed here.
+            return singleton as PyObjPtr;
+        }
+        // StringDType-family construct: the descr-instance mint (CPython
+        // new_stringdtype_instance shape; numpy fills elsize/type_num right
+        // after, so the zeroed C-fields are the tp_alloc-zeroed shape).
+        let inst = ap_ce::exports_pyfunc::dtypemeta_descr_instance(callable as CeHandle);
         if inst.is_null() {
             // err_set already written by the allocator face.
             return std::ptr::null_mut();
