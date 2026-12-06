@@ -79,6 +79,13 @@ pub fn block_ce_object_offset() -> usize {
 /// never one of OUR malloc'd def addresses.
 pub fn is_pyfunc_block(h: CeHandle) -> bool {
     let addr = h as usize;
+    // t5-addloop: the tuple/list BLOCK faces carry ob_size (a small count)
+    // at +0x10 — never a registered def pointer, but exclude them up front
+    // so a block can never classify as a pyfunc block (the marker_for
+    // format! then reads garbage Strings from block memory).
+    if crate::exports_pyfunc::is_pytuple_block(h) || crate::exports_pyfunc::is_pylist_block(h) {
+        return false;
+    }
     // SAFETY: every value routed here is a live pointer this bridge or a
     // dlopen'd image minted (dispatch faces null-check first) — both the CeObject
     // shape and a PyCFunction carry a readable word at +0x10; the read is
@@ -253,7 +260,7 @@ pub fn dtypemeta_descr_instance(cls: CeHandle) -> crate::ffi_types::PyObjPtr {
 pub fn mint_pytuple_block(items: &[CeHandle]) -> CeHandle {
     use std::sync::atomic::{AtomicU64, Ordering};
     let n = items.len();
-    let total = 0x18 + n * 8 + 16;
+    let total = PYTUPLE_ITEM0_OFFSET + n * 8 + 16;
     let layout = std::alloc::Layout::from_size_align(total.max(0x40), 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x40, 8).unwrap());
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -267,11 +274,14 @@ pub fn mint_pytuple_block(items: &[CeHandle]) -> CeHandle {
         // ob_type@8: the PyTuple_Type layout cell.
         let cell = crate::exports_alias::cell_address("PyTuple_Type").unwrap_or(0);
         std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
-        // ob_size@0x10 + ob_item@0x18..
+        // 3.14 layout: ob_size@0x10; the +0x18 word is the packed-field
+        // header (all-ones on every probed live tuple — ctypes 3.14.4);
+        // ob_item[0]@0x20 (PYTUPLE_ITEM0_OFFSET).
         std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64));
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(u64::MAX));
         for (i, it) in items.iter().enumerate() {
             std::ptr::write_unaligned(
-                raw.add(0x18 + i * 8) as *mut AtomicU64,
+                raw.add(PYTUPLE_ITEM0_OFFSET + i * 8) as *mut AtomicU64,
                 AtomicU64::new(*it as usize as u64),
             );
         }
@@ -937,7 +947,17 @@ const PYMODULE_HEAD_BYTES: usize = 48;
 // ---------------------------------------------------------------------------
 
 /// PyObject_VAR_HEAD bytes on arm64 3.14 (refcnt 8 + type 8 + ob_size 8).
-pub const PYTUPLE_HEAD_BYTES: usize = 24;
+/// t5-addloop GROUND TRUTH (2026-12-06, ctypes on the staged 3.14.7 +
+/// numpy 2.4.3's PyUFunc_AddLoop disassembly): the 3.14 PyTupleObject head
+/// is 32 bytes — +0x18 carries a non-item word (packed-header discipline;
+/// the word reads nonzero on every probed tuple) and ob_item[0] sits at
+/// +0x20. numpy's PyUFunc_AddLoop macro reads (x25 = r+0x20 walk head,
+/// [x20+0x28] = info item1) pin the offset ON REAL 3.14 MEMORY. The old
+/// 24-byte head minted item0 at +0x18: AddLoop's walk skipped our item0
+/// and read one slot PAST the block (the x22 item0=1 crash face).
+pub const PYTUPLE_HEAD_BYTES: usize = 32;
+/// The ob_item[0] offset on a 3.14 arm64 tuple block.
+pub const PYTUPLE_ITEM0_OFFSET: usize = 0x20;
 
 fn pytuple_type_cell() -> usize {
     crate::exports_alias::cell_address("PyTuple_Type")
@@ -1130,9 +1150,16 @@ pub fn mint_layout_tuple_sized(n: usize, items: Vec<CeHandle>) -> CeHandle {
         std::ptr::write_unaligned(words.add(1), pytuple_type_cell() as u64);
         // ob_size@0x10: the item count (the macro/GET_SIZE face).
         std::ptr::write_unaligned(words.add(2), n as u64);
-        // ob_item[i]@0x18 + 8i: the handles (macro-parity slots).
+        // +0x18: the 3.14 packed-field header word (all-ones on live tuples;
+        // ctypes ground truth — foreign readers skip it, mint it nonzero).
+        std::ptr::write_unaligned(words.add(3), u64::MAX);
+        // ob_item[i]@PYTUPLE_ITEM0_OFFSET + 8i: the handles (macro-parity
+        // slots; the 3.14 item0 offset is 0x20 — see the constant's note).
         for (i, it) in items.iter().enumerate() {
-            std::ptr::write_unaligned(words.add(3 + i), *it as usize as u64);
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(PYTUPLE_ITEM0_OFFSET + i * 8) as *mut u64,
+                *it as usize as u64,
+            );
         }
         // The CeObject payload after the slots (the Rust reader route).
         let ce = raw.add(slots) as *mut CeObject;
@@ -1205,7 +1232,9 @@ pub fn pytuple_block_items(h: CeHandle) -> Vec<CeHandle> {
         return Vec::new();
     }
     (0..n)
-        .map(|i| unsafe { std::ptr::read_unaligned((h as usize + 0x18 + i * 8) as *const usize) })
+        .map(|i| unsafe {
+            std::ptr::read_unaligned((h as usize + PYTUPLE_ITEM0_OFFSET + i * 8) as *const usize)
+        })
         .map(|a| a as CeHandle)
         .collect()
 }
@@ -1216,7 +1245,159 @@ pub fn pytuple_block_items(h: CeHandle) -> Vec<CeHandle> {
 /// # Safety
 /// `h` passed is_pytuple_block; i < ob_size.
 pub unsafe fn pytuple_block_set_slot(h: CeHandle, i: usize, v: CeHandle) {
-    std::ptr::write_unaligned((h as usize + 0x18 + i * 8) as *mut u64, v as usize as u64);
+    std::ptr::write_unaligned(
+        (h as usize + PYTUPLE_ITEM0_OFFSET + i * 8) as *mut u64,
+        v as usize as u64,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// t5-addloop: the layout-backed PyListObject BLOCK face (the tuple-block
+// pattern extended). numpy's PyUFunc_AddLoop drives the per-ufunc loops
+// registry through the C API family — PyList_New(n) + PyList_Size/
+// PyList_GetItemRef/PyList_Append — where our plain CeObject faces route
+// through the payload RwLock, and the measured AddLoop hang is the Append
+// write-lock parking forever inside the foreign call. The block face:
+// ob_refcnt@0, ob_type@8 = the PyList_Type cell, ob_size@0x10, allocated
+// @0x20 (the 3.14 PyListObject macro shape); the item Vec lives in a
+// registry cell so the C faces answer with NO payload RwLock in the path.
+// ---------------------------------------------------------------------------
+
+fn pylist_type_cell() -> usize {
+    crate::exports_alias::cell_address("PyList_Type")
+        .expect("PyList_Type must be a layout-backed cell (R14 table)")
+}
+
+fn pylist_block_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+type PyListCell = std::cell::RefCell<Vec<usize>>;
+
+pub(crate) fn pylist_block_items_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, PyListCell>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, PyListCell>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a layout-backed LIST block (minted by mint_layout_list).
+pub fn is_pylist_block(h: CeHandle) -> bool {
+    pylist_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// Mint a CPython-layout list block holding `items`. ob_item@0x18 carries a
+/// self-pointer marker (no foreign code walks list slots inline — every
+/// accessor is a C API call we own); the item Vec lives in the registry.
+pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let total = 0x40usize;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x40, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "list mint: alloc_zeroed failed");
+    let n = items.len();
+    let raw_items: Vec<usize> = items.iter().map(|h| *h as usize).collect();
+    unsafe {
+        let words = raw as *mut AtomicU64;
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1)); // ob_refcnt
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(pylist_type_cell() as u64));
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64)); // ob_size@0x10
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(raw as u64)); // ob_item@0x18
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(n as u64)); // allocated@0x20
+    }
+    pylist_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, std::cell::RefCell::new(raw_items));
+    crate::state::note_minted_tag(raw as usize, "pylist_block");
+    raw as CeHandle
+}
+
+/// Append to a list block (the C-ABI Append body; no payload RwLock).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_append(h: CeHandle, v: CeHandle) {
+    let len = {
+        let mut cell = pylist_block_items_cell()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(c) = cell.get_mut(&(h as usize)) else {
+            return;
+        };
+        {
+            let mut b = c.borrow_mut();
+            b.push(v as usize);
+            b.len()
+        }
+    };
+    // ob_size@0x10 stays macro-consistent with the registry Vec.
+    std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, len as u64);
+}
+
+/// Get item i of a list block (new-reference face; NULL on OOB — the caller
+/// raises IndexError).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_get_item_ref(h: CeHandle, i: isize) -> CeHandle {
+    let cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(c) = cell.get(&(h as usize)) else {
+        return std::ptr::null_mut();
+    };
+    let b = c.borrow();
+    if i < 0 || i as usize >= b.len() {
+        return std::ptr::null_mut();
+    }
+    b[i as usize] as CeHandle
+}
+
+/// The item Vec behind a list block (clone out; to_value's List arm).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_items(h: CeHandle) -> Option<Vec<CeHandle>> {
+    let cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let c = cell.get(&(h as usize))?;
+    let b = c.borrow();
+    Some(b.iter().map(|a| *a as CeHandle).collect())
+}
+
+/// Replace the whole item Vec of a list block (the in-place-repeat face).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_replace(h: CeHandle, items: Vec<usize>) {
+    let mut cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(c) = cell.get_mut(&(h as usize)) {
+        *c.borrow_mut() = items;
+    }
+}
+
+/// The size of a list block.
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_size(h: CeHandle) -> isize {
+    // SAFETY: the +0x10 word is the block's own ob_size (mint/append keep
+    // it in lockstep with the registry Vec).
+    std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as isize
 }
 
 fn pymodule_type_cell() -> usize {

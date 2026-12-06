@@ -617,7 +617,8 @@ pub unsafe extern "C" fn PyTuple_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
             let sz = std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as usize;
             if i >= 0 && (i as usize) < sz {
                 let r = std::ptr::read_unaligned(
-                    (h as usize + 0x18 + (i as usize) * 8) as *const usize,
+                    (h as usize + crate::exports_pyfunc::PYTUPLE_ITEM0_OFFSET + (i as usize) * 8)
+                        as *const usize,
                 ) as CeHandle;
                 ce_newref(r); // borrowed -> new ref
                 return r as PyObjPtr;
@@ -670,7 +671,11 @@ pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
     // panic on the OOM path); every slot is a real None handle like CPython's
     // PyList_New, which fills the array with NULL and lets the caller overwrite.
     items.resize(n, py_none());
-    new_handle(CeKind::List, CePayload::List(items)) as PyObjPtr
+    // t5-addloop: the layout-backed LIST BLOCK face (the tuple-block pattern;
+    // see exports_pyfunc). Foreign C consumers (numpy's AddLoop loops list)
+    // drive Size/GetItemRef/Append on this object — the block face answers
+    // without the payload RwLock in the path.
+    crate::exports_pyfunc::mint_layout_list(items) as PyObjPtr
 }
 
 ///
@@ -684,6 +689,14 @@ pub unsafe extern "C" fn PyList_New(n: isize) -> PyObjPtr {
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Append(o: PyObjPtr, v: PyObjPtr) -> c_int {
     let h = o as CeHandle;
+    // t5-addloop: the list BLOCK face answers without the payload RwLock
+    // (the AddLoop hang was this Append's write-lock parking inside the
+    // foreign call). CPython Append: -1 OOB never happens; steal semantics
+    // (the block owns the handle now).
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        crate::exports_pyfunc::pylist_block_append(h, v as CeHandle);
+        return 0;
+    }
     // SAFETY: caller precondition — h is a live minted ce handle (the C callers
     // null-check per the apx header contract; handles are Box::into_raw'd and
     // never freed), so the deref is valid; the payload borrow is short.

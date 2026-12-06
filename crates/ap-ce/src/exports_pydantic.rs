@@ -736,17 +736,21 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
             // ob_item@0x18, item words type-plausible).
             let mro = unsafe { std::ptr::read_unaligned((a as usize + 0x158) as *const usize) };
             if mro >= 0x1000 {
-                let ob_size =
-                    unsafe { std::ptr::read_unaligned((mro + 0x10) as *const usize) };
-                let ob_item =
-                    unsafe { std::ptr::read_unaligned((mro + 0x18) as *const usize) };
+                let ob_size = unsafe { std::ptr::read_unaligned((mro + 0x10) as *const usize) };
+                let ob_item = unsafe {
+                    std::ptr::read_unaligned(
+                        (mro + crate::exports_pyfunc::PYTUPLE_ITEM0_OFFSET) as *const usize,
+                    )
+                };
                 if ob_item >= 0x1000 && ob_size >= 1 && ob_size <= 64 {
-                    let item0 =
-                        unsafe { std::ptr::read_unaligned(ob_item as *const usize) };
+                    let item0 = unsafe { std::ptr::read_unaligned(ob_item as *const usize) };
                     if item0 >= 0x1000 {
                         for i in 0..ob_size {
                             let item = unsafe {
-                                std::ptr::read_unaligned((ob_item + i * 8) as *const usize)
+                                std::ptr::read_unaligned(
+                                    (ob_item + crate::exports_pyfunc::PYTUPLE_ITEM0_OFFSET + i * 8)
+                                        as *const usize,
+                                )
                             };
                             if item == b as usize {
                                 return 1;
@@ -772,8 +776,39 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
                 }
             }
         }
-        let same = a == b;
-        return same as c_int;
+        // t5-addloop (the AddLoop tuple wall's IsSubtype stop, ground-truthed
+        // via crash frame PyUFunc_AddLoop+288 + far=0x9): after the pack fix
+        // the slot-walk reached the SECOND arm — `x23 = info[1]` (the
+        // ArrayMethod/promoter slot), `ldr x0, [x23, #0x8]` read its
+        // ob_type@+0x8 (a CeObject's CeKind discriminant word, not a type
+        // pointer), and the PyType_IsSubtype(x23, PyArrayDTypeMeta_Type)
+        // call deref'd that junk through the foreign-probe's tp_name read
+        // => EXC_BAD_ACCESS 0x9. THE FACE: x23 is a numpy PyCapsule
+        // ("numpy._ufunc_promoter" — the AddLoop disassembly's OWN capsule
+        // probe at 0x1c1fb0, which CPython's capsule implementation answers
+        // fault-free by comparing ob_type == &PyCapsule_Type). Our
+        // PyCapsule_IsValid already classifies by payload shape — for these
+        // promoter capsules it answers 0 on the junk shape (the foreign
+        // probe walked past +0x18) — and 0 routes AddLoop to the
+        // "Second argument to info must be an ArrayMethod or promoter"
+        // TypeError. So: a minted CeObject-shaped x23 (ob_type word <=
+        // 0x11, the apx_foreign_cpython_object discriminant contract) IS a
+        // capsule-shaped argument our capsule implementation did not mint —
+        // answer 0 (not-a-subtype), which numpy itself follows with the
+        // fault-free capsule validity probe. Never deref past +0x10 on a
+        // minted-CeObject shape: the foreign probe's tp_name read is the
+        // crash.
+        // MINTED-HANDLE GATE (the crash face): x23 == a itself, a OUR
+        // minted CeObject (the AddLoop `ldr x0, [x23, #0x8]` junk read).
+        // Answer not-a-subtype (0) fault-free; numpy follows with its own
+        // PyCapsule_IsValid probe (also fault-free through our capsule
+        // face) and lands on its "Second argument to info must be an
+        // ArrayMethod or promoter" TypeError — the CPython-faithful
+        // classification for a minted handle in that slot (CPython would
+        // have failed the ob_type==&PyCapsule_Type word compare too).
+        if unsafe { apx_foreign_cpython_object(a) } == 0 {
+            return 0;
+        }
     }
     let not_a_class = match value_of(a) {
         Some(Value::Obj(o)) => o.kind != ap_obj::ObjKind::UserClass,
@@ -791,6 +826,10 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
 extern "C" {
     /// The TYPE-shaped fault-free discriminator (apx_shim.c).
     fn apx_foreign_cpython_type(obj: PyObjPtr) -> i32;
+    /// The OBJECT-shaped fault-free discriminator (apx_shim.c): a minted
+    /// CeObject's ob_type word is the CeKind discriminant (<= 0x11) —
+    /// answers 0 for our handles, 1 for real CPython-layout memory.
+    fn apx_foreign_cpython_object(obj: PyObjPtr) -> i32;
 }
 
 /// PyType_Freeze — immutability marker; S1 accepts (pydantic freezes its
@@ -852,7 +891,16 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
     // Heaptype block FIRST (layout face, no payload borrow — note the
     // block may ALSO be minted-registered; the registry, not is_minted,
     // is the layout proof here).
-    if crate::state::is_heaptype_block(h) {
+    // t5-addloop: FOREIGN STATIC TYPES take the same zeroed-block path.
+    // numpy's ufunc/ArrayMethod objects are allocated through
+    // PyType_GenericAlloc(&PyUFUNC_Type / &PyArrayMethod_Type) — STATIC
+    // PyTypeObjects, not heaptypes — and then numpy writes its C struct
+    // fields (n_types@+0x18 .. loops@+0xe0) straight through the returned
+    // pointer. The plain-CeObject path answered a payload RwLock handle;
+    // the struct writes clobbered the payload region (the measured
+    // garbage-CFunction marker_for memmove crash at InitOperators+
+    // SetItemString and the AddLoop loops-list lock hang).
+    if crate::state::is_heaptype_block(h) || crate::exports_pyfunc::apx_foreign_type_probe(h) {
         // gh #104 (CE-05b): size from the type's declared
         // tp_basicsize@0x20 + tp_itemsize@0x28 * n (CHECKED, fail closed
         // with MemoryError on absurd requests). The 0x4A8 PyHeapTypeObject

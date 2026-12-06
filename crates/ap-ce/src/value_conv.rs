@@ -183,6 +183,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         let vals: Vec<Value> = items.iter().filter_map(|it| to_value(*it)).collect();
         return Some(Value::Tuple(Gc::new(Tuple(vals))));
     }
+    // t5-addloop: the layout-backed LIST BLOCK face — restore the List Value
+    // from the registry item Vec (the C Append/GetItemRef faces write it).
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        let items = unsafe { crate::exports_pyfunc::pylist_block_items(h) }.unwrap_or_default();
+        let vals: Vec<Value> = items.iter().filter_map(|it| to_value(*it)).collect();
+        return Some(Value::List(PyList::from_vec(vals)));
+    }
     // T5 descfunc (gh #75): a PyInstanceMethodObject BLOCK restores the
     // wrapped fn's callable marker (CPython instancemethod delegates
     // everything to im_func; the runtime dispatches the dotted __pycmethod__
@@ -197,10 +205,13 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // ordering was still fragile (any new layout face added below would
     // silently borrow its C words first). Every remaining non-CeObject
     // face in the dispatch chain is now classified HERE, before the note:
-    // pystr blocks, pymodule blocks, and foreign static type objects
-    // (unminted ones were rejected by the membership gate above).
+    // pystr blocks, pymodule blocks, tuple/list blocks (gh #100 /
+    // t5-addloop), and foreign static type objects (unminted ones were
+    // rejected by the membership gate above).
     if crate::exports_pyfunc::is_pystr_block(h)
         || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::exports_pyfunc::is_pytuple_block(h)
+        || crate::exports_pyfunc::is_pylist_block(h)
         || (crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h))
     {
         // Fall through to the layout-face arms below (they answer before

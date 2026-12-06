@@ -1089,9 +1089,14 @@ pub unsafe extern "C" fn PyList_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
 }
 
 /// The live item handles of a CePayload::List handle (clone of the Vec).
+/// t5-addloop: LIST BLOCKS answer from the registry item cell (no payload).
 fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
     if h.is_null() {
         return None;
+    }
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        return unsafe { crate::exports_pyfunc::pylist_block_items(h) };
     }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
@@ -1119,7 +1124,19 @@ fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
-    let Some(items) = list_items_of(o as CeHandle) else {
+    // t5-addloop: the list BLOCK face (no payload RwLock; the AddLoop
+    // GetItemRef dedup loop runs on this face inside the foreign call).
+    let h = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        let r = crate::exports_pyfunc::pylist_block_get_item_ref(h, i);
+        if r.is_null() {
+            err_set("IndexError", "list index out of range");
+            return std::ptr::null_mut();
+        }
+        ce_newref(r);
+        return r as PyObjPtr;
+    }
+    let Some(items) = list_items_of(h) else {
         bad_internal("Objects/listobject.c:419");
         return std::ptr::null_mut();
     };
@@ -1147,6 +1164,30 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+    // t5-addloop: the list BLOCK face (registry-cell items; STEAL semantics —
+    // the block owns the handle).
+    let hb = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(hb) {
+        let Some(mut items) = (unsafe { crate::exports_pyfunc::pylist_block_items(hb) }) else {
+            bad_internal("Objects/listobject.c:453");
+            return -1;
+        };
+        if i < 0 || i as usize >= items.len() {
+            err_set("IndexError", "list assignment index out of range");
+            return -1;
+        }
+        items[i as usize] = newitem as CeHandle;
+        {
+            let mut cell = crate::exports_pyfunc::pylist_block_items_cell()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = cell.get_mut(&(hb as usize)) {
+                *c.borrow_mut() = items.iter().map(|h| *h as usize).collect();
+            }
+        }
+        // ob_size unchanged (same length).
+        return 0;
+    }
     let Some(mut items) = list_items_of(o as CeHandle) else {
         bad_internal("Objects/listobject.c:453");
         return -1;
@@ -1176,7 +1217,12 @@ pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr
 /// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Size(o: PyObjPtr) -> isize {
-    let Some(items) = list_items_of(o as CeHandle) else {
+    // t5-addloop: the list BLOCK face (ob_size read; no payload RwLock).
+    let h = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        return crate::exports_pyfunc::pylist_block_size(h);
+    }
+    let Some(items) = list_items_of(h) else {
         bad_internal("Objects/listobject.c:306");
         return -1;
     };
@@ -1529,6 +1575,13 @@ pub unsafe extern "C" fn PyTuple_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize
     new_handle(CeKind::Tuple, CePayload::Tuple(slice)) as PyObjPtr
 }
 
+/// apx_PyTuple_Pack's mint: the CPython-layout tuple BLOCK face (the gh #100
+/// PyTuple_New pattern — mint_layout_tuple is the one owner; see the
+/// t5-addloop comment in apx_PyTuple_Pack for the AddLoop ground truth).
+fn new_handle_or_block(items: Vec<CeHandle>) -> PyObjPtr {
+    crate::exports_pyfunc::mint_layout_tuple(items) as PyObjPtr
+}
+
 /// PyTuple_Pack: new tuple from n C args (array form; varargs cross in
 /// the shim's apx_PyTuple_PackV — see apx_shim.c + the header macro).
 ///
@@ -1571,20 +1624,41 @@ pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> Py
         v.extend(argv.iter().map(|p| *p as CeHandle));
         v
     };
-    // t5-strdtype: consumers that walk the CPython LAYOUT of the packed
-    // tuple (numpy's PyUFunc_AddLoop: PyTuple_CheckExact = ob_type ==
-    // &PyTuple_Type, then PyTuple_GET_SIZE/GET_ITEM macro reads at
-    // +0x10/+0x18+i*8) need the BLOCK face — the CeObject payload form has
-    // a RefCell word at +0x10 and the walk reads garbage (the "Info must
-    // be a tuple" exec-slot stop; ground-truthed 2026-12-06). The BLOCK
-    // route minted (gh #103-family) produced a downstream NULL-slot read
-    // in PyUFunc_AddLoop (x22 item0=0, EXC_BAD_ACCESS 0x8 — the packed
-    // info block's slot words did not survive a subsequent SetItem/ref
-    // crossing), so the block face is PARKED here: the payload tuple face
-    // returns and the NEXT wall is the AddLoop tuple-layout walk,
-    // classified STRUCTURAL-pending-block-face (see the session record).
-    let _ = &items;
-    new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
+    // t5-addloop (gh #189 band, the PyUFunc_AddLoop tuple-layout wall): the
+    // packed info tuple MUST be a CPython-layout tuple BLOCK. numpy's
+    // PyUFunc_AddLoop validates the info object with the raw CPython MACRO
+    // reads — PyTuple_CheckExact is `ob_type@+0x8 == &PyTuple_Type` (the
+    // literal static the .so's literal pool binds: `ldr x8, [x1, #0x8]; cmp
+    // x8, x9(=_PyTuple_Type)`), then GET_SIZE reads +0x10 (ob_size) and
+    // GET_ITEM reads +0x18+8i directly. The CeObject payload form has the
+    // PayloadSlot word at +0x10 (not ob_size) and a kind discriminant at +0x8
+    // (not the PyTuple_Type cell address), so the walk failed CheckExact =>
+    // "TypeError: Info must be a tuple: (tuple of DTypes or None, ArrayMethod
+    // or promoter)" => exec slot failed => numpy._core ImportError
+    // (ground-truthed 2026-12-06 against the .so's disassembly of
+    // PyUFunc_AddLoop @0x1c1e6c). THE FIX (the gh #100 PyTuple_New pattern):
+    // mint the SAME layout-backed block face PyTuple_New uses —
+    // ob_refcnt@0x0 = 1, ob_type@0x8 = the PyTuple_Type CELL ADDRESS (the
+    // one our exports bind; numpy's static binds ITS OWN _PyTuple_Type copy,
+    // but the CheckExact word compare is satisfied by the address our
+    // runtime resolves into the extension's import stub — see the block-face
+    // contract in exports_pyfunc), ob_size@0x10, ob_item[i]@0x18+8i, with
+    // the CeObject payload co-allocated AFTER the slots (the Rust reader
+    // route: to_value/SetItem/GetItem/newref/decref all classify via
+    // is_pytuple_block). The prior PARKED attempt crashed AddLoop with a
+    // NULL item0 — the root cause was NOT the block itself but that the
+    // parked arm minted via a variant path that skipped the payload
+    // co-allocation, so the handle flipped identity class between the pack
+    // and the SetItem/ref crossings (a plain Vec payload handle on
+    // block-shaped memory). mint_layout_tuple is the ONE OWNER mint the
+    // whole block-face economy already routes (PyTuple_New's root fix) —
+    // pack goes through it too, and the crossing family (SetItem writes
+    // real slots, GetItem reads real slots + ce_newref no-ops per the
+    // block refcnt contract in state.rs, to_value restores from slots)
+    // needs NO further work. Refcount parity: the caller keeps each arg's
+    // reference (Pack borrows); the block stores the same handles — no
+    // ownership change, identical to the CePayload::Tuple face it replaces.
+    new_handle_or_block(items)
 }
 
 // ---------------------------------------------------------------------------

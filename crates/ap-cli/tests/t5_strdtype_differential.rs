@@ -177,7 +177,14 @@ except Exception as e:
     names = {band}
     registered = [n for n in names if hasattr(dt, n)]
     print("DTYPES-REGISTERED", len(registered))
-    print("NEXT-WALL", "PASSED-CTOR" if "created class without payload" not in chain else "CTOR")
+    # The t5-addloop gate: the exec slot must be PAST BOTH the ctor wall
+    # ("created class without payload") AND the AddLoop tuple-layout wall
+    # ("Info must be a tuple"). The classified next stop is the numpy
+    # scalar-construction semantics wall (np.int64(5) -> int() semantics
+    # inside InitOperators) — surfaced as "int() argument must be a string
+    # or a number" through the import error text.
+    stops = ("created class without payload", "Info must be a tuple")
+    print("NEXT-WALL", "PAST-ADDLOOP" if not any(s in chain for s in stops) else "WALL")
 "#,
         sp = site_packages(),
         band = BAND
@@ -187,12 +194,12 @@ except Exception as e:
     let out = common::fenced_output(Command::new(&bin).arg(&tmp));
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
-        stdout.contains("NEXT-WALL PASSED-CTOR"),
-        "the exec slot must be past the ctor wall (the stop text is the \
-         classified next wall, recorded in NEXT-T5-STRDTYPE.md); got:\n{stdout}"
+        stdout.contains("NEXT-WALL PAST-ADDLOOP"),
+        "the exec slot must be past BOTH the ctor wall and the AddLoop \
+         tuple-layout wall ('Info must be a tuple'); got:\\n{stdout}"
     );
     assert!(
         !stdout.contains("created class without payload"),
-        "the pre-fix SystemError must be gone:\n{stdout}"
+        "the pre-fix SystemError must be gone:\\n{stdout}"
     );
 }

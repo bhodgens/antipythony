@@ -511,7 +511,8 @@ unsafe extern "C" fn heaptype_tp_new_face(
 // payload borrows stay short (worker-serialization protocol).
 unsafe fn tuple_of_one(value: usize) -> *mut u8 {
     use std::sync::atomic::AtomicU64;
-    let layout = std::alloc::Layout::from_size_align(48, 8).unwrap();
+    // 56 bytes: head (32, incl. the +0x18 packed-field word) + item0 + pad.
+    let layout = std::alloc::Layout::from_size_align(56, 8).unwrap();
     let raw = std::alloc::alloc_zeroed(layout);
     assert!(!raw.is_null(), "bases tuple mint: alloc failed");
     let words = raw as *mut AtomicU64;
@@ -520,8 +521,14 @@ unsafe fn tuple_of_one(value: usize) -> *mut u8 {
     if cell != 0 {
         std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
     }
-    std::ptr::write_unaligned(words.add(2), AtomicU64::new(1)); // ob_size
-    std::ptr::write_unaligned(words.add(3), AtomicU64::new(value as u64));
+    std::ptr::write_unaligned(words.add(2), AtomicU64::new(1)); // ob_size@0x10
+                                                                // 3.14 layout (t5-addloop ground truth): +0x18 is the packed-field
+                                                                // header word (all-ones on live tuples), ob_item[0]@+0x20.
+    std::ptr::write_unaligned(words.add(3), AtomicU64::new(u64::MAX));
+    std::ptr::write_unaligned(
+        raw.add(0x20) as *mut AtomicU64,
+        AtomicU64::new(value as u64),
+    );
     raw
 }
 
