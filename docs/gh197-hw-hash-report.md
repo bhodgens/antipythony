@@ -92,4 +92,4 @@ rows above come from a shape-identical side probe (/tmp harness run).
 
 ## Commits
 
-(filled per commit below)
+Commit 46edcd07 (single commit — the sha256/md5/crc32 rows are audit-NO-WORK, documented here rather than in code commits).
