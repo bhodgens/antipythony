@@ -218,3 +218,15 @@ Attribution table + iteration log:
 plans/antipythony/02-native-backend/T121-PROF-REPORT.md.
 Residual: par4 floor 0.27-0.36s vs ~0.18 ideal — memory-bandwidth/
 dispatch territory (tier-1 02.05 is the recorded mover).
+
+## WAVE P RE-MEASURE (2026-12-05, composed fix-189 tree): NO-GO on the bytecode flip
+
+18-row gate re-measured in bytecode mode on the composed tree (fix-189
+@304cef84, fresh release build sha-verified): **0/18 rows >= 1.0x**, mean
+of medians 0.477x (gate >= 1.5x). The profiler wave moved PARALLEL
+scaling (T121 threading: 2.68x) but did NOT move the bytecode-tier
+serial rows — every family reproduces its old verdict within noise.
+str.split regressed to 0.08x on this lineage (fp-split-fuse not present;
+fp-integrate-main merge is a prerequisite for rows 13-16). NO-GO posted
+on #33/#40. Flip prerequisites: #196 Stages B/C, fp-integrate-main
+merge, the approved memchr/json kernel (#191 item 1).
