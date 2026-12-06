@@ -2397,7 +2397,17 @@ fn run_frame(
                                     None
                                 });
                             }
-                            IterState::DictKeys(it2) => fast = Some(it2.next()),
+                            // D1: epoch-validated live pull; a size-change
+                            // rejection parks the sticky marker + answers
+                            // None (converted to the CPython RuntimeError
+                            // right below, at the pulled match).
+                            IterState::DictCursor(d, cur) => match d.next_key(cur) {
+                                Ok(v) => fast = Some(v),
+                                Err(_) => {
+                                    it.dict_error.set(true);
+                                    fast = Some(None);
+                                }
+                            },
                             IterState::StrChars(st, cur) => {
                                 // Issue #180: iterate the WTF-8 BYTES like the
                                 // tree-tier twin (iter.rs StrChars) — st.as_str()
@@ -2509,7 +2519,14 @@ fn run_frame(
                                         None
                                     });
                                 }
-                                IterState::DictKeys(dk) => fast = Some(dk.next()),
+                                // D1: tree-tier twin of the arm above.
+                                IterState::DictCursor(d, cur) => match d.next_key(cur) {
+                                    Ok(v) => fast = Some(v),
+                                    Err(_) => {
+                                        it.dict_error.set(true);
+                                        fast = Some(None);
+                                    }
+                                },
                                 IterState::StrChars(st, cur) => {
                                     // Issue #180: WTF-8-safe twin of the fast-pull
                                     // arm above — mirrors iter.rs StrChars
@@ -2561,6 +2578,35 @@ fn run_frame(
                     Some(v) => v,
                     None => hop!(crate::interp::pull_iter_pub(interp, id)),
                 };
+                // D1: a None pull from a dict cursor may be a REJECTION
+                // (sticky RuntimeError boundary), not exhaustion. Convert
+                // BEFORE the exhaustion edge — no table prune, the cursor
+                // stays live and poisons (later pulls keep raising).
+                if pulled.is_none() {
+                    let mut err = false;
+                    if let Some(it) = cached_it.as_ref() {
+                        if it.table_id.get() == Some(id) {
+                            err = it.take_dict_error();
+                        }
+                    }
+                    if !err {
+                        err = match interp
+                            .iterators
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&id)
+                        {
+                            Some(it) => it.take_dict_error(),
+                            None => false,
+                        };
+                    }
+                    if err {
+                        hop!(Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                            "RuntimeError",
+                            "dictionary changed size during iteration"
+                        ))));
+                    }
+                }
                 match pulled {
                     Some(v) => {
                         stack.push(v);

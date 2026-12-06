@@ -13657,6 +13657,14 @@ fn pull_iter_cached(
             if let Some(v) = it.next() {
                 return Ok(Some(v));
             }
+            // D1: a None pull may be a dict-cursor rejection (CPython's
+            // RuntimeError boundary), not exhaustion — convert FIRST.
+            if it.take_dict_error() {
+                return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                    "RuntimeError",
+                    "dictionary changed size during iteration",
+                )));
+            }
             // exhausted: clear the cache and run the full path once for the
             // exhaustion bookkeeping (dead-id queue + table removal).
             *cached = None;
@@ -13677,7 +13685,7 @@ fn pull_iter_cached(
                     | crate::iter::IterState::SharedList(..)
                     | crate::iter::IterState::SharedTuple(..)
                     | crate::iter::IterState::Range { .. }
-                    | crate::iter::IterState::DictKeys(..)
+                    | crate::iter::IterState::DictCursor(..)
                     | crate::iter::IterState::Native(..)
             );
             if cachable {
@@ -13814,6 +13822,24 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
             None => None,
         }
     };
+    // D1 (P09 dict cursor): a None pull may be a dict-cursor REJECTION
+    // (CPython's `RuntimeError: dictionary changed size during
+    // iteration` at the next() boundary), not exhaustion. Convert
+    // BEFORE the exhaustion-prune below — a poisoned cursor's table
+    // entry stays (the iterator is still live in CPython: later
+    // next()s keep raising).
+    if r.is_none() {
+        let flagged = {
+            let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+            its.get(&id).map(|it| it.take_dict_error()).unwrap_or(false)
+        };
+        if flagged {
+            return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                "RuntimeError",
+                "dictionary changed size during iteration",
+            )));
+        }
+    }
     if r.is_none() {
         // 02.04: a finished iterator's Seq state pins every value it ever
         // yielded (genexpr snapshots) — a permanent root set. Drop it.

@@ -2560,10 +2560,25 @@ pub fn builtin_next(interp: &Interpreter, args: &[Value]) -> BResult {
             }
             match next_registered(interp, id) {
                 Some(v) => Ok(v),
-                None => match args.get(1) {
-                    Some(default) => Ok(default.clone()),
-                    None => Err(stop_iter_flow()),
-                },
+                None => {
+                    // D1: a None pull may be a dict-cursor REJECTION (the
+                    // sticky RuntimeError boundary), not exhaustion. The
+                    // flag survives the round-trip through next_registered.
+                    let flagged = {
+                        let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+                        its.get(&id).map(|it| it.take_dict_error()).unwrap_or(false)
+                    };
+                    if flagged {
+                        return Err(Flow::Raise(ExceptionValue::msg(
+                            "RuntimeError",
+                            "dictionary changed size during iteration",
+                        )));
+                    }
+                    match args.get(1) {
+                        Some(default) => Ok(default.clone()),
+                        None => Err(stop_iter_flow()),
+                    }
+                }
             }
         }
         _ => Err(raise(
@@ -2619,7 +2634,22 @@ fn next_registered(interp: &Interpreter, id: u64) -> Option<Value> {
         let rc = interp.rc();
         return crate::interp::pull_iter_pub(&rc, id).ok().flatten();
     }
-    its.get(&id).and_then(|it| it.next())
+    let r = its.get(&id).and_then(|it| it.next());
+    // D1: a None pull may be a dict-cursor rejection (CPython's
+    // RuntimeError boundary) — convert to StopIteration ONLY when no
+    // rejection parked; the caller maps the flag. next() returns
+    // Option, so the raise flows through the take_dict_error probe in
+    // builtin_next's None arm.
+    if r.is_none() {
+        if let Some(it) = its.get(&id) {
+            if it.take_dict_error() {
+                // Re-park: builtin_next distinguishes rejection vs
+                // exhaustion on its own None arm.
+                it.dict_error.set(true);
+            }
+        }
+    }
+    r
 }
 
 // ---------------------------------------------------------------------------
