@@ -170,6 +170,106 @@ unsafe extern "C" fn runtime_pycall(
     {
         return property_ctor_handle(args);
     }
+    // t5-strdtype (gh #189 band, the StringDType wall): a NUMPY DTypeMeta
+    // block is CALLED as a constructor — init_string_dtype's
+    // `use_new_as_default` runs PyObject_CallObject((PyObject *)self, NULL)
+    // (the metaclass call, CPython type_call -> tp_new), and numpy's own
+    // stringdtype repr paths call the class too. CPython routes the call
+    // through the DTypeMeta's tp_new:
+    //   - legacy wrapped dtypes: legacy_dtype_default_new — parametric ones
+    //     (datetime/timedelta/str/unicode/void) REJECT instantiation
+    //     ("Flexible/Parametric legacy DType '%S' can only be instantiated
+    //     using `np.dtype(...)`"), non-parametric ones return self->singleton;
+    //   - StringDType: stringdtype_new -> new_stringdtype_instance ->
+    //     PyArrayDescr_Type.tp_new(&PyArray_StringDType, NULL, NULL) — a
+    //     fresh descr INSTANCE of the class.
+    // OUR pre-fix face: to_value minted the dtypemeta as a plain payload-less
+    // UserClass and the call died "SystemError: created class without
+    // payload" (classes.rs meta-__new__ arms) => exec slot failed =>
+    // `import numpy` ImportError. The face answers the tp_new CONTRACT
+    // directly (never a UserClass mint): non-parametric => the DType class
+    // VALUE itself (numpy treats the returned singleton as its dtype class
+    // for the legacy band), parametric => the CPython-exact TypeError,
+    // anything else (StringDType-family / unknown slots word) => a fresh
+    // descr instance of the class (CPython new_stringdtype_instance shape).
+    if ap_ce::exports_pyfunc::is_dtypemeta_block(callable as CeHandle) {
+        let name = ap_ce::exports_pyfunc::foreign_type_name(callable as CeHandle)
+            .unwrap_or_else(|| "numpy._DTypeMeta".to_string());
+        // The candidate's PyArray_DTypeMeta tail (offsets probed by cc on
+        // THIS host against numpy 2.4.3's 3.14 headers: PyHeapTypeObject
+        // head = 0x3A8, so singleton=0x3A8, flags=0x3C0, dt_slots=0x3C8;
+        // plausibility-gated before use — an uninitialized static reads 0).
+        const OFF_SINGLETON: usize = 0x3A8;
+        const OFF_FLAGS: usize = 0x3C0;
+        const OFF_DT_SLOTS: usize = 0x3C8;
+        let flags_word =
+            unsafe { std::ptr::read_unaligned((callable as usize + OFF_FLAGS) as *const u64) };
+        let dt_slots =
+            unsafe { std::ptr::read_unaligned((callable as usize + OFF_DT_SLOTS) as *const usize) };
+        let singleton =
+            unsafe { std::ptr::read_unaligned((callable as usize + OFF_SINGLETON) as *const usize) };
+        const NPY_DT_PARAMETRIC: u64 = 1 << 1;
+        const NPY_DT_LEGACY: u64 = 1;
+        // numpy's wrap: the LEGACY+PARAMETRIC bits ride the DTypeMeta tail
+        // flags word (set in dtypemeta_wrap_legacy_descriptor / initialize_
+        // struct_from_spec). Parametric legacy wraps REJECT instantiation
+        // (legacy_dtype_default_new's first arm). The StringDType static is
+        // parametric too (NPY_DT_PARAMETRIC in its spec) but its tp_new is
+        // stringdtype_new — it CONSTRUCTS. Distinguish by singleton: the
+        // legacy wraps have theirs set before any class call arrives
+        // (dtypemeta_wrap assigns dtype_class->singleton = descr), while
+        // StringDType's singleton is only minted BY the call we're serving
+        // (init_string_dtype -> NPY_DT_CALL_default_descr). So: parametric
+        // AND singleton!=NULL => the reject arm; otherwise => construct.
+        let parametric = (flags_word & (NPY_DT_LEGACY | NPY_DT_PARAMETRIC))
+            == (NPY_DT_LEGACY | NPY_DT_PARAMETRIC)
+            && singleton != 0;
+        let _ = dt_slots;
+        // The runtime class Value identity (to_value caches it per block
+        // address — one class per dtypemeta for the process lifetime).
+        let cv = ap_ce::value_conv::to_value(callable as CeHandle);
+        let Some(cv) = cv else {
+            ap_ce::state::err_set("SystemError", "PyObject_Call: bad callable handle");
+            return std::ptr::null_mut();
+        };
+        if parametric {
+            // CPython legacy_dtype_default_new, parametric arm (byte-exact
+            // message; '%S' is the type name).
+            ap_ce::state::err_set(
+                "TypeError",
+                format!(
+                    "Preliminary-API: Flexible/Parametric legacy DType '{}' can only be instantiated using `np.dtype(...)`",
+                    name
+                ),
+            );
+            return std::ptr::null_mut();
+        }
+        // Construct arm (CPython: legacy non-parametric tp_new returns
+        // self->singleton; stringdtype_new allocates a descr INSTANCE of
+        // the class through PyArrayDescr_Type.tp_new). The consumer is
+        // numpy's use_new_as_default: the result must pass
+        // PyArray_DescrCheck — Py_TYPE(res) subtype-of-PyArrayDescr_Type.
+        // The runtime class VALUE fails that read-back (Py_TYPE resolves
+        // through from_value to the dtypemeta block = a metaclass, not the
+        // descr type). FACE (pattern-side, per the campaign conventions):
+        // mint the descr INSTANCE block — a heaptype-instance-shaped
+        // allocation whose ob_type word IS the dtypemeta block (the same
+        // Py_TYPE identity CPython's allocation produces; the later descr
+        // walks read elsize@+0x38/flags@+0x50/type_num@+0x58 straight from
+        // it, zeroed = CPython's tp_alloc-zeroed shape) — and register it
+        // as a heaptype INSTANCE (to_value answers the opaque instance
+        // token; never a payload borrow). CPython's elsize=-1-for-user /
+        // 0-for-static posture: StringDType's new_stringdtype_instance sets
+        // elsize itself post-alloc, so 0 is the correct pre-set value.
+        let inst = ap_ce::exports_pyfunc::dtypemeta_descr_instance(
+            callable as CeHandle,
+        );
+        if inst.is_null() {
+            // err_set already written by the allocator face.
+            return std::ptr::null_mut();
+        }
+        return inst;
+    }
     // T5 descfunc (gh #75): a foreign (unminted) callable arriving through
     // PyObject_Call — name the C++ caller (full backtrace, libtorch frames
     // included) before the conversion synthesizes a Str.
