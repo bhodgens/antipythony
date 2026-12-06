@@ -1734,16 +1734,10 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
 // Capsule / free / sequence / misc
 // ---------------------------------------------------------------------------
 
-/// PyCapsule_Import — numpy-tier surface. S1: ALWAYS fails loud with the
-/// CPython ImportError dialect (no capsule namespace exists yet).
-#[no_mangle]
-pub unsafe extern "C" fn PyCapsule_Import(_name: *const c_char, _no_block: c_int) -> *mut c_void {
-    err_set(
-        "ImportError",
-        "PyCapsule_Import: capsule namespaces are an S3 member (numpy tier)",
-    );
-    std::ptr::null_mut()
-}
+// PyCapsule_Import MOVED to exports_capsule.rs (t5-exec leaf): the ONE-OWNER
+// discipline — the numpy exec-slot call (numpy_pydatetime_import ->
+// PyCapsule_Import("datetime.datetime_CAPI")) was the Py_mod_exec silent -1
+// stop, and the face lives with the rest of the capsule family now.
 
 /// PyObject_Free — the GC owns memory; the emulated free is a no-op.
 #[no_mangle]
