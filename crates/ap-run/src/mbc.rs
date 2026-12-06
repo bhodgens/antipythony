@@ -635,6 +635,17 @@ fn dec_apply_handler(
     }
 }
 
+/// gh #186: CPython validates the handler NAME lazily — an unknown decode
+/// handler raises LookupError "unknown error handler name '<name>'" at the
+/// FIRST decode error, not at call time (probed: b'ab'.decode('gbk','xyz')
+/// -> 'ab'; b'\x81'.decode('gbk','xyz') -> LookupError).
+fn dec_unknown_handler_err(errors: &str) -> crate::Flow {
+    raise(
+        "LookupError",
+        format!("unknown error handler name '{errors}'"),
+    )
+}
+
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
 fn hex_decode(hex: &str) -> Vec<u8> {
     let b = hex.as_bytes();
@@ -1620,13 +1631,23 @@ pub fn encode(name: &str, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::F
 pub fn decode(name: &str, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let t = tables_for(name)
         .ok_or_else(|| raise("LookupError", format!("unknown encoding: {}", name)))?;
-    if t.hz {
-        return hz_decode(t, b, errors);
+    let known = matches!(
+        errors,
+        "strict" | "replace" | "ignore" | "backslashreplace"
+    );
+    let r = if t.hz {
+        hz_decode(t, b, errors)
+    } else if t.iso.is_some() {
+        iso_decode(t, b, errors)
+    } else {
+        plain_decode(t, b, errors)
+    };
+    // gh #186: an unknown handler name raises LookupError at the FIRST
+    // error (probed 3.14.7), never the strict UnicodeDecodeError text.
+    if r.is_err() && !known {
+        return Err(dec_unknown_handler_err(errors));
     }
-    if t.iso.is_some() {
-        return iso_decode(t, b, errors);
-    }
-    plain_decode(t, b, errors)
+    r
 }
 
 /// Public table lookup (methods.rs encode/decode fallbacks).

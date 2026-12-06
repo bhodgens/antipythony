@@ -49,6 +49,18 @@ pub fn str_repr(s: impl AsRef<[u8]>) -> String {
                 // and the C1 range 0x80-0x9f (e.g. repr('\x8a') -> '\x8a').
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
+            Some(c) if (c as u32) != 0x20 && is_zs_space(c as u32) => {
+                // Zs separators OTHER than ASCII space (U+00A0, U+1680,
+                // U+2000-200A, U+202F, U+205F, U+3000) are NOT printable
+                // per unicodedata.is_printable — CPython repr escapes them
+                // (gh #186 pin hit: repr('\u3000') == '\\u3000').
+                let cp = c as u32;
+                if cp < 0x100 {
+                    out.push_str(&format!("\\x{:02x}", cp));
+                } else {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                }
+            }
             Some('\u{2028}') | Some('\u{2029}') => {
                 // LINE SEPARATOR / PARAGRAPH SEPARATOR are Zl/Zp — NOT
                 // printable per unicodedata.is_printable, so CPython repr
@@ -64,6 +76,15 @@ pub fn str_repr(s: impl AsRef<[u8]>) -> String {
     }
     out.push(quote);
     out
+}
+
+/// The Zs (space separator) code points OTHER than ASCII space — CPython's
+/// _PyUnicode_IsPrintable treats exactly these as non-printable separators.
+fn is_zs_space(cp: u32) -> bool {
+    matches!(
+        cp,
+        0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
 }
 
 /// `repr(bytes)`, byte-exact (S-01-43): `b'…'` with the same quote rule and
