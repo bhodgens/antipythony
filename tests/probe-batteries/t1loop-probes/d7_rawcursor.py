@@ -205,6 +205,176 @@ def last_key_escape():
     return k
 
 
+# ---------------------------------------------------------------------------
+# gh #196: VALUES-iteration shapes (the raw pull extended to the entry
+# VALUE column). Same boundary semantics as the keys view (CPython
+# dictiter_iternext over the same di_used): sticky RuntimeError,
+# overwrite continues, disarm at exhaustion, del+reinsert resumes.
+# ---------------------------------------------------------------------------
+
+
+def values_pure_smi(n):
+    d = {}
+    i = 0
+    while i < n:
+        d[i * 3] = i * 2
+        i += 1
+    total = 0
+    last = None
+    for v in d.values():
+        total += v
+        last = v
+    return (total, last)
+
+
+def values_insert_mutation():
+    d = {0: "a", 1: "b", 2: "c"}
+    out = []
+    try:
+        for v in d.values():
+            out.append(v)
+            if v == "a":
+                d[100] = "x"
+    except RuntimeError as e:
+        return ("RAISED", str(e), out)
+    return ("NORaise", "", out)
+
+
+def values_del_mutation():
+    d = {0: "a", 1: "b", 2: "c"}
+    out = []
+    try:
+        for v in d.values():
+            out.append(v)
+            if v == "a":
+                del d[1]
+    except RuntimeError as e:
+        return ("RAISED", str(e), out)
+    return ("NORaise", "", out)
+
+
+def values_set_existing_mid():
+    d = {0: "a", 1: "b", 2: "c"}
+    out = []
+    for v in d.values():
+        out.append(v)
+        if v == "a":
+            d[0] = "OVERWRITE"
+    return out
+
+
+def values_sticky_repull():
+    d = {0: "a", 1: "b"}
+    it = iter(d.values())
+    first = next(it)
+    d[99] = "boom"
+    try:
+        next(it)
+        return ("first-ok", first, "NORaise")
+    except RuntimeError as e:
+        msg1 = str(e)
+    try:
+        next(it)
+        return ("first-ok", first, "second-NORaise")
+    except RuntimeError as e:
+        return ("first-ok", first, "second: " + str(e))
+
+
+def values_disarm_after_exhaustion():
+    d = {0: "a", 1: "b"}
+    n = 0
+    for _ in d.values():
+        n += 1
+    d[77] = "late"
+    n2 = 0
+    for _ in d.values():
+        n2 += 1
+    return (n, n2)
+
+
+def values_mixed_values():
+    d = {}
+    d[0] = "s"
+    d[1] = 2
+    d[2] = 3
+    out = []
+    for v in d.values():
+        out.append(v)
+    return out
+
+
+def values_str_values():
+    d = {"x": 1, "y": 2}
+    n = 0
+    first = None
+    for v in d.values():
+        n += 1
+        if first is None:
+            first = v
+    return (n, first)
+
+
+def values_empty_dict():
+    d = {}
+    n = 0
+    for _ in d.values():
+        n += 1
+    return n
+
+
+def values_bigint_value():
+    d = {}
+    d[1] = 1152921504606846976  # 2**60 > smi range -> Big
+    d[2] = 7
+    out = []
+    for v in d.values():
+        out.append(v)
+    return out
+
+
+def values_interleaved_next():
+    d = {0: "a", 1: "b", 2: "c", 3: "d"}
+    it = iter(d.values())
+    a = next(it)
+    looped = []
+    for v in it:
+        looped.append(v)
+        if len(looped) == 2:
+            break
+    b = next(it)
+    return (a, looped, b)
+
+
+def values_del_reinsert_same_size():
+    d = {0: "a", 1: "b", 2: "c"}
+    out = []
+    try:
+        for v in d.values():
+            out.append(v)
+            if v == "a":
+                del d[1]
+                d[1] = "B"
+    except RuntimeError as e:
+        return ("RAISED", str(e), out)
+    return ("NORaise", "", out)
+
+
+def values_smis_sum_region():
+    # the JIT-claimed shape: smi values, plain smi accumulator, function-
+    # local — the exact shape h_iter_next_t's raw values arm claims.
+    d = {}
+    i = 0
+    while i < 256:
+        d[i] = i
+        i += 1
+    n = 0
+    s = 0
+    for v in d.values():
+        n += 1
+        s += v
+    return (n, s)
+
+
 def main():
     print("pure_smi:", pure_smi(64))
     print("insert_mutation:", insert_mutation())
@@ -221,6 +391,19 @@ def main():
     print("interleaved_next:", interleaved_next())
     print("iter_to_first_pull_gap:", iter_to_first_pull_gap())
     print("last_key_escape:", last_key_escape())
+    print("values_pure_smi:", values_pure_smi(64))
+    print("values_insert_mutation:", values_insert_mutation())
+    print("values_del_mutation:", values_del_mutation())
+    print("values_set_existing_mid:", values_set_existing_mid())
+    print("values_sticky_repull:", values_sticky_repull())
+    print("values_disarm_after_exhaustion:", values_disarm_after_exhaustion())
+    print("values_mixed_values:", values_mixed_values())
+    print("values_str_values:", values_str_values())
+    print("values_empty_dict:", values_empty_dict())
+    print("values_bigint_value:", values_bigint_value())
+    print("values_interleaved_next:", values_interleaved_next())
+    print("values_del_reinsert_same_size:", values_del_reinsert_same_size())
+    print("values_smis_sum_region:", values_smis_sum_region())
 
 
 main()

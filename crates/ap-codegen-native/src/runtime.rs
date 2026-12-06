@@ -1829,6 +1829,12 @@ pub fn set_iter_next_fn(f: Option<HostIterNext>) {
 pub enum RawSmiStep {
     /// A raw smi was pulled (the loop body's unboxed value).
     Smi(i64),
+    /// gh #196: a raw smi VALUE was pulled — the claimed DictValuesCursor
+    /// shape (`for v in d.values()`). The consumer's encoding is identical
+    /// to `Smi` (the loop body's unboxed value), but the VALUES-path
+    /// selection counter advances instead of the keys counter — the A/B
+    /// proof distinguishes the columns.
+    SmiVal(i64),
     /// Exhausted (the loop's exit edge; st==True semantics).
     Exhausted,
     /// A real exception, already flattened "Class: msg" (parked by the
@@ -2062,6 +2068,13 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
                 // (the same D5 contract the boxed fast arm keeps).
                 TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TIER1_RAW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiVal(k) => {
+                // gh #196: the claimed VALUES shape — identical encoding,
+                // the values-path counter advances (keys counter stays).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_VAL_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return k;
             }
             RawSmiStep::Exhausted => {

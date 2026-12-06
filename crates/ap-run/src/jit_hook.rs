@@ -884,12 +884,11 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
         Ok(Some(RawPull::Values(r))) => {
             return match r {
                 Ok(Some(v)) => {
-                    // gh #196: the A/B counter for the values path —
-                    // one step per claimed element (pairs with
-                    // TIER1_ELEM_STEPS, which the Smi arm advances).
-                    ap_codegen_native::runtime::TIER1_RAW_VAL_STEPS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    RawSmiStep::Smi(v)
+                    // gh #196: the A/B answer for the values path — the
+                    // SmiVal variant advances TIER1_RAW_VAL_STEPS (not the
+                    // keys counter) while TIER1_ELEM_STEPS advances for
+                    // either column.
+                    RawSmiStep::SmiVal(v)
                 }
                 Ok(None) => {
                     // Exhausted: disarmed in the SHARED state (same
@@ -1025,9 +1024,7 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                             values: true,
                         });
                     });
-                    ap_codegen_native::runtime::TIER1_RAW_VAL_STEPS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    RawSmiStep::Smi(v)
+                    RawSmiStep::SmiVal(v)
                 }
                 Ok(None) => {
                     // Exhausted at the first raw pull: do NOT claim (the

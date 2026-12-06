@@ -41,7 +41,9 @@ fn mk_ctx(n: usize) -> rt::ExecCtx {
         n,
         rt::HostCallbacks {
             load_global: |_c, _s, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
-            call: |_c, _s, _cs, _a, _ac, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
+            call: |_c, _s, _cs, _a, _ac, _d| {
+                Err(ap_obj::PyException::new("SystemError", "no host"))
+            },
             load_attr: |_c, _s, _o, _n, _d| Err(ap_obj::PyException::new("SystemError", "no host")),
             store_attr: |_c, _s, _n, _v| Err(ap_obj::PyException::new("SystemError", "no host")),
         },
@@ -148,7 +150,8 @@ fn d7_boxed_fallback_non_smi() {
     ctx.slots[0] = Value::None;
     let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
     assert_eq!(
-        r, rt::GUARD_FAIL_SENTINEL,
+        r,
+        rt::GUARD_FAIL_SENTINEL,
         "a boxed non-smi pull answers the sentinel (twin-continuation contract)"
     );
     assert_eq!(boxed_pull_count(), 1, "the boxed pull ran exactly once");
@@ -179,9 +182,7 @@ fn d7_exhaustion_st_semantics() {
 fn d7_exc_park_semantics() {
     let _seam = SEAM_LOCK.lock().unwrap();
     rt::set_iter_next_smi_fn(Some(|_h| {
-        rt::RawSmiStep::Exc(
-            "RuntimeError: dictionary changed size during iteration".to_string(),
-        )
+        rt::RawSmiStep::Exc("RuntimeError: dictionary changed size during iteration".to_string())
     }));
     rt::set_iter_next_fn(None); // same no-fall-through proof
     let mut ctx = mk_ctx(8);
@@ -195,8 +196,7 @@ fn d7_exc_park_semantics() {
     let exc = ctx.pending_exc.as_ref().expect("exception parked");
     assert_eq!(exc.class, "RuntimeError");
     assert_eq!(
-        exc.message,
-        "dictionary changed size during iteration",
+        exc.message, "dictionary changed size during iteration",
         "the parked exception is the boxed-path's interned-class twin"
     );
     rt::set_iter_next_smi_fn(None);
@@ -217,4 +217,136 @@ fn d7_unwired_seam_falls_through() {
     assert_eq!(r2, 6);
     assert_eq!(rt::tier1_elem_steps() - before, 2);
     rt::set_iter_next_fn(None);
+}
+
+// ---------------------------------------------------------------------------
+// gh #196: VALUES-path pins. The raw pull extended to the entry VALUE
+// column — the same helper-level counter proofs as the keys pins, over
+// TIER1_RAW_VAL_STEPS (the [TIER1-RAWVAL-STEPS] line's counter).
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The raw VALUES claim-seal's remaining element count.
+    static RAW_VAL_REMAINING: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The raw VALUES claim-seal's element limit.
+    static RAW_VAL_LIMIT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The raw seam closure for the claimed VALUES shape: N smi values
+/// (0..N ascending) then exhaustion, answered with NO boxed Value.
+fn install_raw_values_seal(n: i64) {
+    RAW_VAL_REMAINING.with(|c| c.set(0));
+    RAW_VAL_LIMIT.with(|c| c.set(n));
+    let raw: fn(&Value) -> rt::RawSmiStep = |_h: &Value| {
+        RAW_VAL_REMAINING.with(|c| {
+            let v = c.get();
+            if v >= RAW_VAL_LIMIT.with(|l| l.get()) {
+                return rt::RawSmiStep::Exhausted;
+            }
+            c.set(v + 1);
+            rt::RawSmiStep::SmiVal(v)
+        })
+    };
+    rt::set_iter_next_smi_fn(Some(raw));
+}
+
+#[test]
+fn d196_values_claim_no_box_alloc() {
+    let _seam = SEAM_LOCK.lock().unwrap();
+    let n = 20i64;
+    install_raw_values_seal(n);
+    // Boxed seam WIRED but must never be pulled on the claimed shape.
+    install_boxed_stepper(vec![smi(999)]);
+    let before_steps = rt::tier1_elem_steps();
+    let before_val_steps = rt::tier1_raw_val_steps();
+    let before_boxed = boxed_pull_count();
+    let mut ctx = mk_ctx(8);
+    ctx.slots[0] = Value::None;
+    for i in 0..n {
+        let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
+        assert_eq!(r, i, "raw VALUES bits carry the element value verbatim");
+    }
+    assert_eq!(
+        rt::tier1_elem_steps() - before_steps,
+        n as u64,
+        "TIER1_ELEM_STEPS advances once per raw VALUES element"
+    );
+    assert_eq!(
+        rt::tier1_raw_val_steps() - before_val_steps,
+        n as u64,
+        "TIER1_RAW_VAL_STEPS advances once per claimed VALUES element"
+    );
+    assert_eq!(
+        boxed_pull_count() - before_boxed,
+        0,
+        "the boxed stepper must NEVER run on the claimed values shape \
+         (zero boxed Value mints)"
+    );
+    let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
+    assert_eq!(r, rt::ITER_EXH_BIT, "values exhaustion returns the EXH bit");
+    assert!(matches!(ctx.slots[2], Value::Bool(true)));
+    rt::set_iter_next_smi_fn(None);
+    rt::set_iter_next_fn(None);
+}
+
+#[test]
+fn d196_values_boxed_fallback_non_smi() {
+    let _seam = SEAM_LOCK.lock().unwrap();
+    // Raw seam claims nothing (a str-valued dict — NonSmiValue twin).
+    rt::set_iter_next_smi_fn(Some(|_h| rt::RawSmiStep::Boxed));
+    install_boxed_stepper(vec![
+        Value::Str(ap_obj::PyString::new("s".to_string())),
+        smi(7),
+    ]);
+    let before_val = rt::tier1_raw_val_steps();
+    let mut ctx = mk_ctx(8);
+    ctx.slots[0] = Value::None;
+    let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
+    assert_eq!(
+        r,
+        rt::GUARD_FAIL_SENTINEL,
+        "boxed values pull answers the sentinel (twin-continuation contract)"
+    );
+    assert_eq!(
+        rt::tier1_raw_val_steps() - before_val,
+        0,
+        "the RAWVAL counter stays flat when the boxed path owns the pull"
+    );
+    assert_eq!(boxed_pull_count(), 1, "the boxed pull ran exactly once");
+    rt::set_iter_next_smi_fn(None);
+    rt::set_iter_next_fn(None);
+}
+
+#[test]
+fn d196_values_exhaustion_st_semantics() {
+    let _seam = SEAM_LOCK.lock().unwrap();
+    rt::set_iter_next_smi_fn(Some(|_h| rt::RawSmiStep::Exhausted));
+    rt::set_iter_next_fn(None); // no fall-through proof
+    let mut ctx = mk_ctx(8);
+    ctx.slots[0] = Value::None;
+    let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
+    assert_eq!(r, rt::ITER_EXH_BIT);
+    assert!(matches!(ctx.slots[2], Value::Bool(true)));
+    rt::set_iter_next_smi_fn(None);
+}
+
+#[test]
+fn d196_values_exc_park_semantics() {
+    let _seam = SEAM_LOCK.lock().unwrap();
+    rt::set_iter_next_smi_fn(Some(|_h| {
+        rt::RawSmiStep::Exc("RuntimeError: dictionary changed size during iteration".to_string())
+    }));
+    rt::set_iter_next_fn(None);
+    let mut ctx = mk_ctx(8);
+    ctx.slots[0] = Value::None;
+    let r = rt::h_iter_next_t(&mut ctx, 0, 1, 2);
+    assert_eq!(r, rt::ITER_EXC_BIT);
+    assert!(matches!(ctx.slots[2], Value::Bool(false)));
+    let exc = ctx.pending_exc.as_ref().expect("exception parked");
+    assert_eq!(exc.class, "RuntimeError");
+    assert_eq!(
+        exc.message, "dictionary changed size during iteration",
+        "the values-path parked exception is the boxed-path's interned twin"
+    );
+    rt::set_iter_next_smi_fn(None);
 }
