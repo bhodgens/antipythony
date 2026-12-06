@@ -89,6 +89,7 @@ bzip2 = "0.6"
 # codecs (MIT/Apache). Encoder output may differ byte-wise from liblzma;
 # DECODE of CPython-produced bytes is exact (the hard-exact contract).
 lzma-rs = { version = "0.3", features = ["raw_decoder"] }
+sha1-asm = "0.5.3"
 
 # perf-p05-sha: the opt-in system-crypto backend flag (CommonCrypto/OpenSSL
 # for sha256+md5; see the openssl dep note above + src/crypto_backend.rs).

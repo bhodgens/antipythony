@@ -14696,6 +14696,10 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
         // crypto_backend unit test cross-checks them on every build).
         "md5" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::md5_hex(data),
         "sha256" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha256_hex(data),
+        // gh #197 (HW policy): sha1 through the crypto backend too (FEAT_SHA1
+        // sha1-asm kernel on aarch64 macOS / OpenSSL elsewhere; the default
+        // no-ffi build keeps the sha1 crate below).
+        "sha1" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha1_hex(data),
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
@@ -14819,6 +14823,8 @@ pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
         match alg {
             "sha256" => Some(crate::crypto_backend::sha256_hex_fixed(data)),
             "md5" => Some(crate::crypto_backend::md5_hex_fixed(data)),
+            // gh #197: sha1 is fixed-size (40 hex chars) — ride the table.
+            "sha1" => Some(crate::crypto_backend::sha1_hex_fixed(data)),
             _ => None,
         }
     }
@@ -14836,6 +14842,8 @@ fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
         match alg {
             "md5" => crate::crypto_backend::md5_digest(data).to_vec(),
             "sha256" => crate::crypto_backend::sha256_digest(data).to_vec(),
+            // gh #197 (HW policy): sha1 rides the backend like md5/sha256.
+            "sha1" => crate::crypto_backend::sha1_digest(data).to_vec(),
             _ => hex_bytes(&hex_digest_of(alg, data)),
         }
     }
