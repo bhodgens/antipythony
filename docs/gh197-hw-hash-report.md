@@ -92,4 +92,8 @@ rows above come from a shape-identical side probe (/tmp harness run).
 
 ## Commits
 
-Commit 46edcd07 (single commit — the sha256/md5/crc32 rows are audit-NO-WORK, documented here rather than in code commits).
+Commits: 46edcd07 (FEAT_SHA1 kernel + routing), 5ce1f11f (report commit),
+27c2c8a3 (target-gate the sha1-asm dep for wasm safety). The sha256/md5/
+crc32 rows are audit-NO-WORK — documented here rather than in code commits.
+(The earlier sed edit before 5ce1f11f already substituted this line in the
+committed report; this version records all three.)
