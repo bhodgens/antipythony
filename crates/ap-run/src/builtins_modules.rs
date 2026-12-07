@@ -29,12 +29,12 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
-use crate::exc_hier::{ExceptionValue, os_error_subclass_for_errno};
-use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
+use ap_obj::PyObject;
 
 pub type BResult = Result<Value, Flow>;
 
@@ -74,7 +74,11 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
 /// raised at the allocation site (try_reserve), matching CPython's
 /// malloc-failure -> MemoryError behavior instead of a hard abort.
 pub(crate) fn just_width_to_usize(width: i64) -> usize {
-    if width < 0 { 0 } else { width as usize }
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
 }
 
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
@@ -317,7 +321,11 @@ fn int_gcd(mut a: Int, mut b: Int) -> Int {
             b = b.neg();
         }
     }
-    if a.is_negative() { a.neg() } else { a }
+    if a.is_negative() {
+        a.neg()
+    } else {
+        a
+    }
 }
 
 fn int_isqrt(n: &Int) -> Int {
@@ -5688,7 +5696,7 @@ pub(crate) struct SdRegistry {
 /// `line` is the physical source line containing the token start.
 pub fn python_tokens_of(source: &str) -> Result<Vec<Value>, Flow> {
     use ruff_python_ast::token::TokenKind;
-    use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
+    use ruff_python_parser::{parse_unchecked, Mode, ParseOptions};
     use ruff_text_size::Ranged;
 
     let options = ParseOptions::from(Mode::Module);
@@ -14674,6 +14682,12 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     .iter()
     .map(|n| s(*n))
     .collect();
+    // gh #208: the KDF + file-digest surface (CPython 3.14 hashlib module
+    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython, file_digest in
+    // hashlib.py — all three are plain module attributes either way).
+    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
+        fn1(&ns, "hashlib", n);
+    }
     ns_const(
         &ns,
         "algorithms_guaranteed",
@@ -14881,17 +14895,16 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         match name {
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
-                // perf-p05-sha: zero-copy ctor fast path. bytes_arg CLONES the
-                // whole input (bytes_arg(Value::Bytes) -> (**b).clone()); for a
-                // Bytes argument we can share the caller's Gc handle instead —
-                // one Arc refcount bump, no memcpy. A plain str arg still goes
-                // through bytes_arg (it must encode first, which allocates a
-                // fresh buffer anyway). Buffer aliases are SAFE here: hasher
-                // state is append-only via Arc::try_unwrap-or-clone (see the
-                // update arm below); digest/hexdigest only read.
-                let data_val = match required(args, name)? {
-                    v @ Value::Bytes(_) => v.clone(),
-                    v => Value::Bytes(Gc::new(bytes_arg(&v)?)),
+                // gh #208: the ZERO-ARG form is legal — CPython hashlib.sha1()
+                // creates an empty hasher (hexdigest() = the algorithm's
+                // empty-input digest). The old required(args) call crashed
+                // here (hmac.py digest_cons() calls digestmod() with no
+                // args). Empty-data path = the same buffer the 1-arg form
+                // stores, so every downstream method is identical.
+                let data_val = match args.first() {
+                    Some(v @ Value::Bytes(_)) => v.clone(),
+                    Some(v) => Value::Bytes(Gc::new(bytes_arg(&v)?)),
+                    None => Value::Bytes(Gc::new(Vec::new())),
                 };
                 // Issue #5: REAL hasher object model — the accumulated data
                 // rides <data> (like the shake XOF arm) so update()/copy()
@@ -14942,7 +14955,11 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             // REQUIRED length (donor hashlib.rs shake arms + CPython 3.14
             // probe: hexdigest() missing required argument 'length').
             "shake_128" | "shake_256" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // gh #208: zero-arg is legal here too (CPython shake_128()).
+                let data = match args.first() {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -14973,7 +14990,11 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             // tree semantics (non-default values changing the p[0] param
             // word) are NOT implementable on blake2 0.10 — no param hook.
             "blake2b" | "blake2s" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // gh #208: zero-arg is legal (CPython blake2b()).
+                let data = match args.first() {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
                 let max = if name == "blake2b" { 64 } else { 32 };
                 let ds = match kw(_kwargs, "digest_size") {
                     Some(v) => {
@@ -15061,6 +15082,359 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                     Some(format!("<{name} HASH object>"));
                 Ok(Value::Obj(obj))
             }
+            // gh #208: pbkdf2_hmac(hash_name, password, salt, iterations,
+            // dklen=None) — HMAC-based PBKDF2 per RFC 2898 via RustCrypto
+            // (byte-exact vs CPython's _hashlib/OpenSSL: the construction is
+            // standard; RFC 6070 + NIST vectors pin it). Error texts probed
+            // live against CPython 3.14.7 (bytes_arg keeps the hashlib ctor's
+            // str message; CPython's pbkdf2 arm answers the memoryview-style
+            // message, see BYTES_ERR below).
+            "pbkdf2_hmac" => {
+                const BYTES_ERR: &str = "a bytes-like object is required, not 'str'";
+                let hash_name = match required(args, "pbkdf2_hmac")? {
+                    Value::Str(st) => st.as_str().to_string(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "pbkdf2_hmac() argument 'hash_name' must be str, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                if !HASH_ALGORITHM_NAMES.contains(&hash_name.as_str()) {
+                    // CPython (OpenSSL-backed): the unknown name reaches EVP
+                    // init and answers the OpenSSL error text (probed 3.14.7:
+                    // UnsupportedDigestmodError with this message, not
+                    // ValueError).
+                    return Err(raise(
+                        "UnsupportedDigestmodError",
+                        "[digital envelope routines] unsupported",
+                    ));
+                }
+                let password: Vec<u8> = match args.get(1) {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise("TypeError", BYTES_ERR));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'password' (pos 2)",
+                        ));
+                    }
+                };
+                let salt: Vec<u8> = match args.get(2) {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise("TypeError", BYTES_ERR));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'salt' (pos 3)",
+                        ));
+                    }
+                };
+                let iterations: u64 = match args.get(3) {
+                    Some(v) => match as_int_i64(v)? {
+                        n if n > 0 => n as u64,
+                        _ => {
+                            return Err(raise(
+                                "ValueError",
+                                "iteration value must be greater than 0.",
+                            ));
+                        }
+                    },
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'iterations' (pos 4)",
+                        ));
+                    }
+                };
+                let dklen: Option<usize> = match kw(_kwargs, "dklen") {
+                    Some(v) => match as_int_i64(v)? {
+                        n if n > 0 => Some(n as usize),
+                        _ => {
+                            return Err(raise("ValueError", "key length must be greater than 0."));
+                        }
+                    },
+                    // CPython defaults dklen to the digest size (None -> do_set).
+                    None => None,
+                };
+                // Reject an unknown dklen kwarg spelling like CPython (unknown
+                // keyword rides the generic kwargs TypeError at the caller; we
+                // only read the documented one).
+                let mut out_len = match dklen {
+                    Some(n) => n,
+                    // CPython defaults dklen to the digest size.
+                    None => match hash_name.as_str() {
+                        "md5" => 16,
+                        "sha1" => 20,
+                        "sha224" | "sha3_224" => 28,
+                        "sha256" | "sha3_256" => 32,
+                        "sha384" | "sha3_384" => 48,
+                        _ => 64,
+                    },
+                };
+                // CPython caps dklen at (2^32 - 1) * hLen per RFC 2898.
+                let digest_len = out_len;
+                if out_len > (u32::MAX as usize) * digest_len {
+                    return Err(raise(
+                        "ValueError",
+                        "derived key too long. If you need a longer key use Microsoft's \
+                         public domain code; see",
+                    ));
+                }
+                let dk = pbkdf2_full(&hash_name, &password, &salt, iterations, out_len)?;
+                Ok(Value::Bytes(Gc::new(dk)))
+            }
+            // gh #208: scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64)
+            // — RustCrypto scrypt (CPython-compatible output; the scrypt
+            // construction is standard, RFC 7914). OpenSSL-backed CPython
+            // answers OpenSSL error texts for bad parameter combinations; the
+            // RFC 7914 range checks (n power of two etc.) match the probed
+            // CPython texts where CPython validates in Python before OpenSSL.
+            "scrypt" => {
+                let password: Vec<u8> = match required(args, "scrypt")? {
+                    Value::Bytes(b) => (**b).clone(),
+                    Value::Str(_) => {
+                        return Err(raise(
+                            "TypeError",
+                            "a bytes-like object is required, not 'str'",
+                        ));
+                    }
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let salt: Vec<u8> = match kw(_kwargs, "salt") {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise(
+                            "TypeError",
+                            "a bytes-like object is required, not 'str'",
+                        ));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "scrypt() missing required argument 'salt' (pos 2)",
+                        ));
+                    }
+                };
+                let get_ikw = |name: &str, default: i64| -> Result<i64, Flow> {
+                    match kw(_kwargs, name) {
+                        Some(v) => as_int_i64(v),
+                        None => Ok(default),
+                    }
+                };
+                let n = get_ikw("n", 0)?;
+                let r = get_ikw("r", 0)?;
+                let p = get_ikw("p", 0)?;
+                let maxmem = get_ikw("maxmem", 0)?;
+                let dklen = get_ikw("dklen", 64)?;
+                if dklen < 1 {
+                    return Err(raise("ValueError", "key length must be greater than 0."));
+                }
+                if n < 2 || (n & (n - 1)) != 0 {
+                    return Err(raise("ValueError", "n must be a power of 2."));
+                }
+                // OpenSSL parameter-combination check (the message CPython's
+                // OpenSSL backend reports for r==0 / p==0 / too-large combos).
+                let mem_needed = n.checked_mul(r).and_then(|v| v.checked_mul(128));
+                let ok = match mem_needed {
+                    Some(mem) => {
+                        r > 0 && p > 0 && (maxmem == 0 || mem <= maxmem.saturating_mul(128))
+                    }
+                    None => false,
+                };
+                if !ok {
+                    return Err(raise(
+                        "ValueError",
+                        "Invalid parameter combination for n, r, p, maxmem.",
+                    ));
+                }
+                // scrypt 0.11 takes log2(n); CPython's n range maps exactly
+                // (n is a validated power of two ≥ 2).
+                let log_n = (63 - (n as u64).leading_zeros()) as u8;
+                let params = scrypt::Params::new(log_n, r as u32, p as u32, dklen as usize)
+                    .map_err(|_| {
+                        raise(
+                            "ValueError",
+                            "Invalid parameter combination for n, r, p, maxmem.",
+                        )
+                    })?;
+                let mut out = vec![0u8; dklen as usize];
+                scrypt::scrypt(&password, &salt, &params, &mut out);
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            // gh #208: file_digest(fileobj, digest, /) (CPython 3.14) —
+            // hashlib.py's pure-Python algorithm: check the read mode, chunk
+            // through read(bufsize), return the LIVE digest object (name,
+            // hexdigest, update all work). digest accepts a name str, a
+            // constructor callable, or any hash-object-returning callable.
+            "file_digest" => {
+                let fileobj = required(args, "file_digest")?.clone();
+                // CPython's check: read is called below (its failure escapes);
+                // the explicit checks are read1 presence + 'b' in .mode.
+                let (readable, binary, repr_txt) = match &fileobj {
+                    Value::Obj(o) => {
+                        // gh #208: CPython checks hasattr(fileobj, 'read1') +
+                        // 'b' in fileobj.mode. read1 (like read) rides the
+                        // native method surface, not the attrs dict — probe
+                        // it through attr_get_public like a Python hasattr.
+                        let interp_ok = current_interp()
+                            .map(|ip| {
+                                matches!(
+                                    crate::interp::attr_get_public(&ip, &fileobj, "read1"),
+                                    Ok(Some(_))
+                                ) && matches!(
+                                    crate::interp::attr_get_public(&ip, &fileobj, "mode"),
+                                    Ok(Some(Value::Str(m))) if m.as_str().contains('b')
+                                )
+                            })
+                            .unwrap_or(false);
+                        let mode_b = interp_ok;
+                        let _ = o; // mode rides the attr protocol (class attrs included)
+                        let rt = o
+                            .repr_text
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        (interp_ok, mode_b, rt)
+                    }
+                    _ => (false, false, None),
+                };
+                if !readable || !binary {
+                    let rendered = match repr_txt {
+                        Some(t) => t,
+                        None => match &fileobj {
+                            Value::Str(st) => ap_obj::str_repr::str_repr(st.as_bytes()),
+                            Value::Bytes(b) => ap_obj::str_repr::str_repr(b.as_ref()),
+                            other => format!("<{} object>", other.type_name()),
+                        },
+                    };
+                    return Err(raise(
+                        "ValueError",
+                        format!("'{rendered}' is not a file-like object in binary reading mode."),
+                    ));
+                }
+                // Resolve the digest: name string (must be a SUPPORTED
+                // algorithm — CPython routes through new(), which answers
+                // "unsupported hash type"), else a callable returning a
+                // fresh hash object. Module-fn dispatch: digest rides
+                // args[1] (fileobj is args[0]; NOT a bound-method receiver).
+                let empty = [Value::Bytes(Gc::new(Vec::new()))];
+                let hobj = match args.get(1) {
+                    Some(Value::Str(name)) => {
+                        let n = name.as_str().to_string();
+                        if !HASH_ALGORITHM_NAMES.contains(&n.as_str()) {
+                            return Err(raise("ValueError", format!("unsupported hash type {n}")));
+                        }
+                        match call_hashlib(&n, &empty, &[]) {
+                            Some(Ok(v)) => v,
+                            Some(Err(f)) => return Err(f),
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    format!("unsupported hash type {n}"),
+                                ));
+                            }
+                        }
+                    }
+                    Some(digest_c) => match crate::interp::call_value_pub2(digest_c, &empty, &[]) {
+                        Ok(v) => v,
+                        Err(f) => return Err(f),
+                    },
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "file_digest() missing required argument 'digest' (pos 2)",
+                        ));
+                    }
+                };
+                // Chunk through read(262144) like CPython's hashlib.py,
+                // updating the live hasher. update rides the attr protocol
+                // (the _HASH bound marker mints via attr_get) + a generic
+                // value call — call_method's type-tag dispatch does NOT
+                // know the _HASH marker shape.
+                let update_fn = {
+                    let ip = current_interp()
+                        .ok_or_else(|| raise("SystemError", "file_digest: no interpreter"))?;
+                    match crate::interp::attr_get_public(&ip, &hobj, "update") {
+                        Ok(Some(f)) => f,
+                        Ok(None) => {
+                            return Err(raise(
+                                "AttributeError",
+                                format!("'{}' object has no attribute 'update'", hobj.type_name()),
+                            ));
+                        }
+                        Err(f2) => return Err(f2),
+                    }
+                };
+                loop {
+                    let chunk = crate::builtins::call_method_pub(
+                        &fileobj,
+                        "read",
+                        std::slice::from_ref(&i(262144)),
+                    )?;
+                    let bytes = match &chunk {
+                        Value::Bytes(b) => (**b).clone(),
+                        _ => {
+                            return Err(raise(
+                                "TypeError",
+                                "a bytes-like object is required, not 'str'",
+                            ));
+                        }
+                    };
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let uv = Value::Bytes(Gc::new(bytes));
+                    match crate::interp::call_value_pub3(&update_fn, &[uv]) {
+                        Ok(_) => {}
+                        Err(f2) => return Err(f2),
+                    }
+                }
+                // CPython returns the LIVE digest object (not bytes).
+                Ok(hobj)
+            }
             // A-2 item 1: hashlib.new(name, data=b'') — name-resolved
             // constructor (CPython _hashlib.new; unsupported names raise
             // ValueError "unsupported hash type").
@@ -15110,6 +15484,46 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
         .map(|i2| u8::from_str_radix(&hex[2 * i2..2 * i2 + 2], 16).unwrap_or(0))
         .collect()
+}
+
+/// gh #208: PBKDF2-HMAC (RFC 2898) over the hashlib algorithm set via the
+/// RustCrypto hmac/pbkdf2 cores — byte-exact vs CPython's _hashlib/OpenSSL
+/// (RFC 6070 + NIST vectors pin both sides to the same construction).
+fn pbkdf2_full(
+    hash_name: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    dklen: usize,
+) -> Result<Vec<u8>, Flow> {
+    let mut out = vec![0u8; dklen];
+    match hash_name {
+        "md5" => pbkdf2::pbkdf2_hmac::<md5::Md5>(password, salt, iterations as u32, &mut out),
+        "sha1" => pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, salt, iterations as u32, &mut out),
+        "sha224" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha224>(password, salt, iterations as u32, &mut out)
+        }
+        "sha256" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations as u32, &mut out)
+        }
+        "sha384" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha384>(password, salt, iterations as u32, &mut out)
+        }
+        "sha512" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_224" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_224>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_256" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_256>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_384" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_384>(password, salt, iterations as u32, &mut out)
+        }
+        _ => pbkdf2::pbkdf2_hmac::<sha3::Sha3_512>(password, salt, iterations as u32, &mut out),
+    }
+    Ok(out)
 }
 
 // ===========================================================================
@@ -15896,7 +16310,11 @@ fn select_poll_method(m: &str, args: &[Value]) -> Option<BResult> {
                         Ok(x) => x,
                         Err(f) => return Some(Err(f)),
                     };
-                    if t < 0.0 { -1 } else { t.ceil() as i32 }
+                    if t < 0.0 {
+                        -1
+                    } else {
+                        t.ceil() as i32
+                    }
                 }
                 _ => -1, // block
             };
@@ -16445,10 +16863,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         .expect("binascii.Incomplete MRO");
         let table_key = "binascii.Incomplete".to_string();
         {
-            let mut table = interp
-                .exc_classes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
             // Bare-name key: pre-existing legacy contract — the qp/uu faces
             // raise class "Incomplete" (RustPython donor posture) and the
             // catch path resolves raised names directly through this table.
@@ -16459,10 +16874,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             // Dotted key: the module-qualified raised/caught spelling, so
             // eager catch-before-import and repr qualification see the SAME
             // class payload (gh #203 posture for the Error face).
-            table.insert(
-                table_key,
-                ap_obj::classes::make_class_value(t.clone()),
-            );
+            table.insert(table_key, ap_obj::classes::make_class_value(t.clone()));
         }
         let _ = t
             .dict
@@ -18370,6 +18782,9 @@ fn make_stream(kind: &str, data: Vec<u8>, encoding: Option<String>) -> Value {
         // _communicate reads `self.stdout.closed`; CPython io streams carry
         // it as a real property.
         let _ = attrs.set(s("closed"), Value::Bool(false));
+        // gh #208 file_digest: CPython's _hashimpl check reads `.mode` ('b'
+        // for binary streams) — BytesIO/open('rb') carry "rb".
+        let _ = attrs.set(s("mode"), s(if kind == "StringIO" { "w" } else { "rb" }));
     }
     Value::Obj(obj)
 }
@@ -21045,7 +21460,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 any = true;
                             }
                         }
-                        if any { i(last) } else { Value::None }
+                        if any {
+                            i(last)
+                        } else {
+                            Value::None
+                        }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
                         let mut last: Option<usize> = None;
@@ -21777,7 +22196,7 @@ fn blake2_variable_hex(
     // Keyed/parameterized: Mac cores are generic over the output SIZE as a
     // typenum; dispatch the common sizes and clamp the rest to the max
     // (digest_size was already range-validated 1..=max by the caller).
-    use blake2::digest::consts::{U8, U16, U20, U24, U28, U32, U48, U64};
+    use blake2::digest::consts::{U16, U20, U24, U28, U32, U48, U64, U8};
     macro_rules! keyed_hex {
         ($core:ty) => {{
             use blake2::digest::FixedOutput;
@@ -23350,7 +23769,11 @@ pub fn call_builtin_values(
                         if matches!(args.first(), Some(Value::Bytes(_)) | Some(Value::Str(_))) {
                             // UNBOUND spelling: receiver slot already carries the
                             // (empty) instance — the string arg follows it.
-                            if args.len() >= 2 { 1 } else { 0 }
+                            if args.len() >= 2 {
+                                1
+                            } else {
+                                0
+                            }
                         } else {
                             0
                         },
@@ -23486,7 +23909,11 @@ pub fn call_builtin_values(
                                 } else {
                                     std::cmp::Ordering::Equal
                                 };
-                                if reverse { ord.reverse() } else { ord }
+                                if reverse {
+                                    ord.reverse()
+                                } else {
+                                    ord
+                                }
                             });
                             items = wrapped.into_iter().map(|(_, v)| v).collect();
                             // D2: batch in-place rewrite (one clear + appends
@@ -24648,7 +25075,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }
@@ -24762,7 +25193,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }

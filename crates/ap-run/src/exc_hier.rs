@@ -72,6 +72,9 @@ fn parent_of(class: &str) -> Option<&'static str> {
         "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => Some("ArithmeticError"),
         // 02.08-lite stdlib exception types (json).
         "JSONDecodeError" => Some("ValueError"),
+        // gh #208: _hashlib's UnsupportedDigestmodError ⊂ ValueError
+        // (CPython 3.14: hashlib.pbkdf2_hmac("nope",...) raises it).
+        "UnsupportedDigestmodError" => Some("ValueError"),
         "TypeError" | "ValueError" | "NameError" | "LookupError" | "AttributeError"
         | "RuntimeError" | "AssertionError" | "MemoryError" | "OSError" => Some("Exception"),
         "UnboundLocalError" => Some("NameError"),
