@@ -2231,14 +2231,33 @@ fn run_frame(
                 // iter(TOS) — register through the tree-walker's Stmt::For
                 // entry (same registration surface, same iterator table).
                 let o = pop!();
-                let id = match crate::interp::register_iter_pub(interp, &o) {
-                    Ok(id) => id,
+                // gh #254: mirror the tree tier's 2e49ca26 guard — the
+                // registration is TRACKED: `aliased` is true when the id
+                // ALIASES a pre-existing iterator object the user still
+                // holds (register_iter resolved the object's own gen_id
+                // instead of minting a fresh wrapper). Only a FRESH id may
+                // join the frame-exit prune list below: a fresh id is
+                // unreachable from user code (the iterable was consumed
+                // inline), so removing it at frame exit is observable to
+                // nobody — while an ALIASED id models the user's iterator
+                // object, and CPython keeps that object live + resumable
+                // (and sticky-poisoned after a mid-loop mutation) after the
+                // frame returns. Pruning it here made the caller's later
+                // next(it) answer a FRESH EMPTY Seq (silent StopIteration)
+                // instead of resuming — the issue's exact cross-frame
+                // symptom (same-frame loops were never affected: the prune
+                // fires only at frame exit). Generator ids (odd) stay
+                // excluded — their lifecycle is the generator protocol's.
+                let (id, aliased) = match crate::interp::register_iter_tracked_pub(interp, &o) {
+                    Ok(pair) => pair,
                     Err(f) => break Err((cur_line, f)),
                 };
                 // Frame-exit prune list (G1 discipline: a break out of the
                 // loop must not pin the registered iterator). Odd ids are
-                // the generator-protocol space — never pruned here.
-                if id % 2 == 0 {
+                // the generator-protocol space — never pruned here — and
+                // ALIASED ids are the user's own iterator object (gh #254):
+                // neither may join the frame-exit prune.
+                if id % 2 == 0 && !aliased {
                     frame_iter_ids.push(id);
                 }
                 // Park the handle for ForNext's cache (even ids only; the
@@ -2621,7 +2640,13 @@ fn run_frame(
                         // Exhaustion prune (pull_iter's 02.04 discipline —
                         // the fast path bypasses pull_iter, so it prunes
                         // here): drop the finished iterator's table entry.
+                        // gh #255: record the id EXHAUSTED first — a later
+                        // pull of this user-held id must answer CPython's
+                        // StopIteration (the missing-id guard mints a
+                        // fresh empty Seq for recorded ids), not the loud
+                        // SystemError reserved for pruned-while-live ids.
                         if id % 2 == 0 {
+                            crate::interp::note_exhausted_iter_id(id);
                             interp
                                 .iterators
                                 .lock()

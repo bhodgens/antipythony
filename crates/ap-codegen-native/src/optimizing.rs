@@ -54,6 +54,18 @@ pub struct EntryGuards {
     pub dict_slots: Vec<u32>,
     /// In-region smi literals (temp id → literal), ascending by temp.
     pub constants: Vec<(u32, i64)>,
+    /// D5 (unboxed-slot region body): ctx slots REGISTER-RESIDENT in this
+    /// region — the emitter keeps their values in SSA registers + CLIF
+    /// stack homes (the twin's slot reads/writes stay exact because every
+    /// side-exit flushes them back into the ctx slots). Ascending.
+    pub resident_slots: Vec<u32>,
+    /// D5: ctx slots whose region-local def-before-use makes the slot's
+    /// VALUE UNDEFINED at region entry (the For-target `k`: written by the
+    /// body before the body ever loads it). These are excluded from the
+    /// entry guard chain (a guard would read the stale twin value — for a
+    /// first iteration `k` is unbound) AND from the residency flush map:
+    /// their region entry value is never observable.
+    pub entry_undefined_slots: Vec<u32>,
 }
 
 /// Fast-path metadata the typed emitter consumes.
@@ -125,11 +137,43 @@ pub fn plan_function(
                 typed_temps_set.insert(t.0);
             }
         }
-        guards.push(EntryGuards {
+        let mut entry_guards = EntryGuards {
             guarded_slots: smi,
             dict_slots: dict,
             constants,
-        });
+            resident_slots: Vec::new(),
+            entry_undefined_slots: Vec::new(),
+        };
+        // D5 (unboxed-slot region body): classify the region's smi locals
+        // REGISTER-RESIDENT. Soundness contract (see `residency_plan`):
+        // every side-exit flushes resident slots back into the ctx slots
+        // write-through, so the twin's boxed reads stay exact.
+        let (res, undef) = residency_plan(func, region, &entry_guards, &info);
+        entry_guards.resident_slots = res;
+        entry_guards.entry_undefined_slots = undef;
+        // D5: a resident slot whose loads can see its ENTRY value (NOT
+        // entry-undefined — the loop counter `n` shape: bound before the
+        // loop, loaded before the in-region store) must be
+        // ENTRY-ESTABLISHED: guard it in the entry chain (h_slot_smi_v)
+        // so the raw smi can park in its register home. The historical
+        // rule excluded ALL written slots from the chain (they'd be
+        // unbound at entry); the residency analysis refines that: only
+        // the truly-undefined ones (the For-target `k`) stay excluded —
+        // for those the register is born at the first in-region store.
+        for s in &entry_guards.resident_slots {
+            if !entry_guards.entry_undefined_slots.contains(s)
+                && !entry_guards.guarded_slots.contains(s)
+                && !entry_guards.dict_slots.contains(s)
+            {
+                entry_guards.guarded_slots.push(*s);
+            }
+        }
+        entry_guards.guarded_slots.sort_unstable();
+        entry_guards.guarded_slots.dedup();
+        for s in &entry_guards.resident_slots {
+            typed_temps_set.insert(*s);
+        }
+        guards.push(entry_guards);
     }
     // The prefix blocks of the FIRST region (the emitter executes only
     // plan.regions[0] — unchanged contract).
@@ -227,10 +271,160 @@ fn guarded_slots(func: &Func, region: &TypedRegion, _info: &InferInfo) -> Vec<u3
             }
         }
     }
+    // D5 (unboxed-slot region body): written slots whose region-local
+    // STORE dominates every LOAD (the For-target `k` shape) are
+    // ENTRY-UNDEFINED — the slot holds a stale twin value at entry
+    // (first iteration: the name is unbound, i.e. None) and guarding it
+    // would sentinel instantly. residency_plan classifies them
+    // precisely; the coarse conservative filter here (exclude ALL
+    // written slots from the ENTRY GUARD CHAIN) is unchanged — the
+    // refinement lives in residency_plan, and a written-but-live slot
+    // (`n`) is covered by the region BODY's per-load guard... which D5
+    // converts to a register read for resident slots. So written slots
+    // stay out of the entry chain either way; residency decides how
+    // their loads are served.
     slots
         .into_iter()
         .filter(|s| !region_written.contains(s))
         .collect()
+}
+
+/// D5 (unboxed-slot region body): the register-residency analysis.
+///
+/// For each ctx slot S touched by the region's LoadLocal/StoreLocal
+/// traffic, classify:
+///
+///   * `resident`  — S's value lives in an SSA register + a CLIF stack
+///     home for the whole region body; the emitter lowers the region's
+///     LoadLocal/StoreLocal traffic on S to register traffic and FLUSHES
+///     S back into its ctx slot on every side-exit (guard tail) and at
+///     the region exits (write-through, twin-exact).
+///   * `entry_undefined` — S is written inside the region before (on
+///     every entry path) it is ever loaded; its slot value at region
+///     entry is dead. Such slots are excluded from the entry guard chain
+///     (the historical rule excluded ALL written slots; this refines it
+///     to just the truly-undefined ones, which is what makes the loop
+///     counter `n` guardable at entry).
+///
+/// SOUNDNESS of residency (why dropping the per-load h_slot_smi_v guard
+/// is exact): inside the fast path, between the establishment of S's
+/// register and its uses, the only writers of S's ctx slot are the
+/// emitter's own StoreLocal emissions (now register stores) and helper
+/// calls — and every helper the region body calls writes only TEMP
+/// slots (num_locals + t); no helper writes a local slot except
+/// h_store_smi, which this emitter no longer calls for resident slots.
+/// So a register stays coherent with the slot it shadows... and even if
+/// it did not, the flush-on-exit contract means the TWIN only ever
+/// reads slots the fast path flushed — the flush is the exactness
+/// boundary, the register is the perf optimization. A slot is resident
+/// only if:
+///   1. every LoadLocal of S inside the region has an UNBOXABLE dst
+///      temp (a raw i64 register), and
+///   2. every StoreLocal into S inside the region has an UNBOXABLE src
+///      temp, and
+///   3. S is both loaded and stored in the region (live both ways — a
+///      load-only slot gains nothing: its single entry-guard load is
+///      already one call for the whole region, not per element).
+///
+/// Entry-undefined classification: S is entry-undefined iff S is stored
+/// in the region AND S is NOT loaded at any point that is not dominated
+/// by an in-region store. The sound approximation (never claims
+/// undefined when a load could see the entry value): block-local check —
+/// every in-region LOAD of S lives in a block that also contains an
+/// earlier (same-block) STORE to S. For the For-head desugar the body
+/// block is `StoreLocal(val→k); ...LoadLocal(k)...`, which satisfies
+/// this; a loop counter `n` (loaded in the body, stored in the body
+/// AFTER the load) does NOT — correctly so: `n`'s entry value IS live.
+///
+/// Slots NOT resident keep the existing per-load guard / h_store_smi
+/// behavior bit-for-bit.
+fn residency_plan(
+    func: &Func,
+    region: &TypedRegion,
+    guards: &EntryGuards,
+    info: &InferInfo,
+) -> (Vec<u32>, Vec<u32>) {
+    use crate::cfg::Inst;
+    let mut resident = Vec::new();
+    let mut entry_undefined = Vec::new();
+    // Per-slot tallies.
+    let mut loaded: std::collections::BTreeMap<u32, Vec<(u32, usize)>> =
+        std::collections::BTreeMap::new(); // slot -> [(block, inst idx)]
+    let mut stored: std::collections::BTreeMap<u32, Vec<(u32, usize)>> =
+        std::collections::BTreeMap::new();
+    for &b in &region.blocks {
+        for (i, inst) in func.blocks[b as usize].insts.iter().enumerate() {
+            match inst {
+                Inst::LoadLocal(src, dst) => {
+                    loaded.entry(src.0).or_default().push((b, i));
+                    let _ = dst;
+                }
+                Inst::StoreLocal(src, dst) => {
+                    stored.entry(dst.0).or_default().push((b, i));
+                    let _ = src;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Per-slot unboxability (recompute precisely: a slot is resident only
+    // if all ITS loads/stores carry unboxable temps).
+    let slot_unboxable = |_slot: u32, sites: &[(u32, usize)], is_load: bool| -> bool {
+        for &(b, i) in sites {
+            let inst = &func.blocks[b as usize].insts[i];
+            let t = match (inst, is_load) {
+                (Inst::LoadLocal(_, d), true) => *d,
+                (Inst::StoreLocal(s, _), false) => *s,
+                _ => unreachable!(),
+            };
+            if !temp_unboxable(info, t) {
+                return false;
+            }
+        }
+        true
+    };
+    // Dict slots are never resident (the region reads them through the
+    // per-access tag-rechecking seams, not as smi registers).
+    // STORE-ONLY slots (the For-target `k` shape in `for k in d: n += 1`:
+    // stored every iteration, never loaded in-region) are resident +
+    // entry-undefined: the register is born at the store, the ctx slot is
+    // flushed on exit, and no in-region load can ever see staleness.
+    for (slot, ssites) in &stored {
+        if guards.dict_slots.contains(slot) || loaded.contains_key(slot) {
+            continue;
+        }
+        if !slot_unboxable(*slot, ssites, false) {
+            continue;
+        }
+        resident.push(*slot);
+        entry_undefined.push(*slot);
+    }
+    // LOADED-AND-STORED slots: the classic resident shape.
+    for (slot, lsites) in &loaded {
+        if guards.dict_slots.contains(slot) {
+            continue;
+        }
+        let Some(ssites) = stored.get(slot) else {
+            continue; // load-only: keep the entry guard (condition 3)
+        };
+        if !slot_unboxable(*slot, lsites, true) || !slot_unboxable(*slot, ssites, false) {
+            continue;
+        }
+        resident.push(*slot);
+        // Entry-undefined: every in-region load of the slot is preceded
+        // (same block) by a store to it.
+        if lsites
+            .iter()
+            .all(|&(lb, li)| ssites.iter().any(|&(sb, si)| sb == lb && si < li))
+        {
+            entry_undefined.push(*slot);
+        }
+    }
+    resident.sort_unstable();
+    resident.dedup();
+    entry_undefined.sort_unstable();
+    entry_undefined.dedup();
+    (resident, entry_undefined)
 }
 
 /// In-region smi literals (temp id → literal), deterministic order.

@@ -49,10 +49,37 @@ use crate::runtime as rt;
 /// Whether one inst is admissible in a BOXED PREFIX block. The prefix runs
 /// the baseline helpers, but the guard-failure / raise continuation re-runs
 /// the failing BLOCK in the twin, so every inst in it must be pure or
-/// idempotent (no user-visible side effects on re-execution). Calls, attr
-/// traffic, subscript traffic, print, and exception machinery all fail this
-/// rule (a re-run Call could double user side effects) — a body whose
+/// idempotent (no user-visible side effects on re-execution). Subscript
+/// traffic, print, and exception machinery fail this rule — a body whose
 /// prefix carries one stays demoted to the twin exactly as today.
+///
+/// D4 (dict.build typed region) exception — the dict-initializer Call:
+/// `acc = dict()` (a zero-arg Call whose callee is LoadGlobal("dict") in
+/// the same block) is admitted. Re-run safety = the IterNew precedent: a
+/// FAILED dict() mint mints nothing (the builtin cannot fail mid-mint);
+/// a SUCCEEDED mint followed by a LATER failing inst in the same block is
+/// unreachable after the twin continuation overwrites the slot — the
+/// first dict is dropped (the same unreachable-value prune discipline the
+/// IterNew admission records). Block-level verification lives in
+/// [`block_prefix_eligible`] (the pairing is positional within the block).
+///
+/// gh #259 (the values() tier-up): LoadAttr and POSITIONAL-ARG method
+/// Calls are admitted — `for v in d.values():` lowers its block 0 as
+/// LoadLocal(d) + LoadAttr("values") + Call(view) + IterNew(view), and
+/// without these the prefix is ineligible, the for-head region is
+/// demoted, and the values harness never tiers up (disabled=1; the keys
+/// shape's block 0 is just LoadLocal + IterNew and always admitted).
+/// Re-run safety:
+///   * LoadAttr: a pure read — the twin re-run answers the identical
+///     value (dict views are stable objects; a FAILED attr read minted
+///     nothing).
+///   * positional-arg Call: the bound-method terminal (`d.values()`) is
+///     a pure VIEW mint — the same IterNew/dict() precedent (failed mint
+///     mints nothing; a succeeded mint is dropped on the twin
+///     continuation, its slot overwritten, unreachable values pruned).
+///     Fail-closed: kwargs-bearing or star-arg calls NEVER reach this
+///     cfg inst (the lowering rejects them); the emitter handles only
+///     the positional shape and the plan admission matches it exactly.
 fn prefix_eligible_inst(inst: &Inst) -> bool {
     matches!(
         inst,
@@ -60,6 +87,8 @@ fn prefix_eligible_inst(inst: &Inst) -> bool {
             | Inst::LoadLocal(..)
             | Inst::StoreLocal(..)
             | Inst::LoadGlobal(..)
+            // d.values() / d.keys() — a pure attribute read (gh #259).
+            | Inst::LoadAttr(..)
             // iter(obj): re-running a FAILED IterNew mints nothing; the
             // re-run of a block whose LATER inst failed mints a second
             // iterator only when the first succeeded — the first is then
@@ -70,18 +99,64 @@ fn prefix_eligible_inst(inst: &Inst) -> bool {
     )
 }
 
-/// Whether a block may appear in a boxed prefix (insts allowlisted above;
-/// terminator must be an internal edge, a return, or an explicit raise —
-/// all three route exactly).
+/// Whether a block may appear in a boxed prefix (insts allowlisted above —
+/// PLUS the D4 dict-initializer Call shape and the gh #259 zero-arg
+/// method-view mint; terminator must be an internal edge, a return, or an
+/// explicit raise — all three route exactly).
 pub fn block_prefix_eligible(block: &crate::cfg::Block) -> bool {
-    block.insts.iter().all(prefix_eligible_inst)
-        && matches!(
-            block.term,
-            Some(Terminator::Goto(_))
-                | Some(Terminator::Branch(..))
-                | Some(Terminator::Return(_))
-                | Some(Terminator::Raise(..))
-        )
+    // The dict-init Call shapes of this block: dst temps minted by a
+    // zero-arg Call whose callee is a LoadGlobal("dict") result in the
+    // SAME block (the desugar's exact construction).
+    let dict_init_dsts: std::collections::BTreeSet<u32> = block
+        .insts
+        .iter()
+        .filter_map(|i| {
+            match i {
+                Inst::Call(callee, args, dst)
+                    if args.is_empty()
+                        && block.insts.iter().any(|p| {
+                            matches!(p, Inst::LoadGlobal(n, cd) if *n == "dict" && cd.0 == callee.0)
+                        }) =>
+                {
+                    Some(dst.0)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    block.insts.iter().all(|inst| match inst {
+        // D4 + gh #259 Call admissions (re-run safety per the
+        // prefix_eligible_inst notes):
+        //   * the zero-arg Call whose callee is a same-block
+        //     LoadGlobal("dict") — the D4 dict-init shape, OR
+        //   * ANY zero-arg Call whose callee came from a same-block
+        //     LoadAttr — the `d.values()` / `d.keys()` view mint (gh
+        //     #259): a BoundMethod terminal over a stable receiver, a
+        //     pure mint under the IterNew precedent (failed mint mints
+        //     nothing; a succeeded mint is dropped on the twin
+        //     continuation — slot overwritten, unreachable values
+        //     pruned). Arg'd calls and cross-block callees stay
+        //     ineligible, fail-closed.
+        Inst::Call(callee, args, _) if args.is_empty() => {
+            let is_dict_init = block.insts.iter().any(|p| {
+                matches!(p, Inst::Call(c, a, d)
+                    if c.0 == callee.0 && a.is_empty()
+                        && dict_init_dsts.contains(&d.0))
+            });
+            is_dict_init
+                || block
+                    .insts
+                    .iter()
+                    .any(|p| matches!(p, Inst::LoadAttr(_, _, ad) if ad.0 == callee.0))
+        }
+        other => prefix_eligible_inst(other),
+    }) && matches!(
+        block.term,
+        Some(Terminator::Goto(_))
+            | Some(Terminator::Branch(..))
+            | Some(Terminator::Return(_))
+            | Some(Terminator::Raise(..))
+    )
 }
 
 /// The boxed prefix of a region rooted at block E > 0: blocks [0, E).
@@ -389,13 +464,25 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // which recomputes with exact semantics (exact KeyError
             // rendering there). Str-key sites fail the Mono probe here
             // (the key temp would be a boxed Str — not unboxable anyway).
+            //
+            // D4 (dict.build typed region): a StoreSubscript is admitted
+            // ONLY when its obj temp is PROVABLY a dict-valued ctx slot —
+            // the temp's defining LoadLocal's src slot lands in
+            // dict_guard_slots (the temp feeds ONLY seam obj operands in
+            // this region) AND that slot is covered by the region's dict
+            // entry guards (h_slot_dict_v establishes the Dict tag at
+            // entry; the seam re-checks it per access). Fail-closed: any
+            // shape not provably a dict slot stays boxed.
             Inst::Subscript(_, k, _) => {
                 if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
                     return false;
                 }
             }
-            Inst::StoreSubscript(_, k, _) => {
+            Inst::StoreSubscript(o, k, _) => {
                 if !temp_unboxable(info, *k) || !mono_dict_int_site(func, inst) {
+                    return false;
+                }
+                if !store_obj_is_dict_slot(func, o) {
                     return false;
                 }
             }
@@ -430,8 +517,11 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
     // Raise and Suspend disqualify (exception/generator machinery is
     // boxed). A Return of a BOOL-typed temp must box as `True`/`False`,
     // not 0/1 — return-shape rule: only Int-typed returns are eligible.
+    // D4 addition: a Return of a DICT-slot load (the dictcomp's
+    // `return acc`) is NOT eligible — the typed emitter can only park an
+    // unboxed smi (h_return_smi); a dict must leave through the twin.
     let ret_shape_ok = match &block.term {
-        Some(Terminator::Return(v)) => !temp_is_bool(info, *v),
+        Some(Terminator::Return(v)) => !temp_is_bool(info, *v) && !temp_is_dict_slot_load(func, *v),
         _ => true,
     };
     ret_shape_ok
@@ -510,6 +600,110 @@ fn block_is_for_head(func: &Func, bi: usize) -> bool {
             .any(|i| matches!(i, Inst::IterNext(..)))
 }
 
+/// D4 (dict.build typed region): whether temp `o` is PROVABLY a dict-valued
+/// function-local slot read. The exact admissible shape: `o` is produced by
+/// a LoadLocal of a slot that is NEVER written inside this function (the
+/// dictcomp accumulator is a hidden slot the body never rebinds) AND every
+/// read of that slot in the WHOLE function is a Subscript/StoreSubscript/
+/// DictGet obj position (the dict-only classification dict_guard_slots
+/// applies, widened to the whole function). Under that shape the slot can
+/// hold nothing but the dict it was bound to before the region (a h_slot_
+/// dict_v entry guard re-establishes the Dict tag per fast-path entry; the
+/// seam re-checks per access). Fail-closed: any other shape — a Call
+/// result, a global load, a slot the function also stores to, a slot read
+/// in a non-obj position anywhere — rejects.
+fn store_obj_is_dict_slot(func: &Func, o: &crate::cfg::TempId) -> bool {
+    // The temp's definition: a LoadLocal, exactly once (temps are
+    // block-local in this cfg, but walk defensively).
+    let mut slot: Option<u32> = None;
+    for b in &func.blocks {
+        for i in &b.insts {
+            if let Inst::LoadLocal(src, d) = i {
+                if d.0 == o.0 {
+                    if slot.is_some() {
+                        return false; // multiple definitions — reject
+                    }
+                    slot = Some(src.0);
+                }
+            }
+        }
+    }
+    let Some(slot) = slot else {
+        return false;
+    };
+    // The slot must be written EXACTLY ONCE in this function, in block 0,
+    // by the literal `acc = dict()` construction (LoadGlobal("dict") +
+    // Call) — the desugar's initializer. Any OTHER write (a rebinding
+    // between region entries) rejects: a flip the entry guard would
+    // catch at runtime, but the fail-closed rule admits only the static
+    // initializer shape.
+    let mut writes: Vec<usize> = Vec::new(); // (block idx)
+    let mut init_shapes: Vec<bool> = Vec::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for i in &b.insts {
+            if let Inst::StoreLocal(src, dst) = i {
+                if dst.0 == slot {
+                    // The initializer shape: src is the Call result whose
+                    // callee is LoadGlobal("dict") in the same block.
+                    let is_init = matches!(b.insts.iter().rev().find_map(|j| match j {
+                        Inst::Call(callee, _, d) if d.0 == src.0 => {
+                            b.insts.iter().any(|p| {
+                                matches!(p, Inst::LoadGlobal(n, cd) if *n == "dict" && cd.0 == callee.0)
+                            })
+                            .then_some(true)
+                        }
+                        _ => None,
+                    }), Some(true));
+                    writes.push(bi);
+                    init_shapes.push(is_init && bi == 0);
+                }
+            }
+        }
+    }
+    match writes.len() {
+        1 => {
+            if !init_shapes[0] {
+                return false;
+            }
+        }
+        _ => return false, // zero writes (not the desugar shape) or rebound
+    }
+    // Every positional read of the temp in the WHOLE function must be a
+    // seam obj operand (a stricter function-wide form of
+    // temp_reads_all_non_obj — a read elsewhere might observe the dict
+    // through a non-seam path and the shape stays unadmitted).
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                Inst::Subscript(t, _, _) | Inst::DictGet(t, _, _, _) => {
+                    if t.0 == o.0 {
+                        continue;
+                    }
+                    if inst_reads_temp(inst, o.0) {
+                        return false;
+                    }
+                }
+                Inst::StoreSubscript(t, _, _) => {
+                    if t.0 == o.0 {
+                        continue;
+                    }
+                    if inst_reads_temp(inst, o.0) {
+                        return false;
+                    }
+                }
+                // The defining LoadLocal is the producer, not a read.
+                Inst::LoadLocal(_, d) if d.0 == o.0 => {}
+                other => {
+                    if inst_reads_temp(other, o.0) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn temp_unboxable(info: &InferInfo, t: crate::cfg::TempId) -> bool {
     info.temps
         .get(t.0 as usize)
@@ -524,6 +718,49 @@ fn temp_is_bool(info: &InferInfo, t: crate::cfg::TempId) -> bool {
         .copied()
         .unwrap_or(Inferred::Unknown)
         .is_bool()
+}
+
+/// D4: whether temp `v` is produced by a LoadLocal of a DICT slot — a slot
+/// that appears in a Subscript/StoreSubscript/DictGet OBJ position anywhere
+/// in the function (the dict-slot signature; the region emitter can only
+/// park smis, so a Return of such a temp must stay on the twin).
+fn temp_is_dict_slot_load(func: &Func, v: crate::cfg::TempId) -> bool {
+    // The producer: a LoadLocal (temps are block-local; one definition).
+    let mut slot: Option<u32> = None;
+    for b in &func.blocks {
+        for i in &b.insts {
+            if let Inst::LoadLocal(src, d) = i {
+                if d.0 == v.0 {
+                    slot = Some(src.0);
+                }
+            }
+        }
+    }
+    let Some(slot) = slot else {
+        return false;
+    };
+    // Does any load of this slot feed a seam obj position? (A conservative
+    // signature: any LoadLocal of the slot whose DST is consumed by a seam
+    // obj operand.)
+    for b in &func.blocks {
+        let mut seam_dsts: Vec<u32> = Vec::new();
+        for i in &b.insts {
+            match i {
+                Inst::Subscript(o, ..) | Inst::StoreSubscript(o, ..) | Inst::DictGet(o, ..) => {
+                    seam_dsts.push(o.0);
+                }
+                _ => {}
+            }
+        }
+        for i in &b.insts {
+            if let Inst::LoadLocal(src, d) = i {
+                if src.0 == slot && seam_dsts.contains(&d.0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Find the maximal single-entry typed regions (pon `find_regions`
@@ -700,13 +937,19 @@ fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static s
 /// else (arith, store, other consumers) stays on the smi-guard list —
 /// fail-closed (the seam reads the slot either way; the guard choice only
 /// decides which failure the first bad value takes).
+///
+/// D4 (dict.build typed region): StoreSubscript's obj operand is classed
+/// identically — the typed set seam (h_set_subscript_dict_t) reads the obj
+/// from the ctx slot and re-checks the Dict tag per access, so a slot whose
+/// only region reads are StoreSubscript obj positions is a dict slot too.
 pub fn dict_guard_slots(func: &Func, region: &TypedRegion) -> Vec<u32> {
-    // obj-operand temps: what Subscript/DictGet read positionally.
+    // obj-operand temps: what Subscript/StoreSubscript/DictGet read
+    // positionally.
     let mut obj_temps: Vec<u32> = Vec::new();
     for &b in &region.blocks {
         for inst in &func.blocks[b as usize].insts {
             match inst {
-                Inst::Subscript(o, ..) | Inst::DictGet(o, ..) => {
+                Inst::Subscript(o, ..) | Inst::StoreSubscript(o, ..) | Inst::DictGet(o, ..) => {
                     if !obj_temps.contains(&o.0) {
                         obj_temps.push(o.0);
                     }
@@ -733,16 +976,33 @@ pub fn dict_guard_slots(func: &Func, region: &TypedRegion) -> Vec<u32> {
 }
 
 /// Whether every positional read of temp `t` in the region is a
-/// Subscript/DictGet OBJ operand (the obj position of those seams).
+/// Subscript/StoreSubscript/DictGet OBJ operand (the obj position of those
+/// seams; D4 adds StoreSubscript — the typed set seam reads the obj from
+/// the ctx slot the same way).
 fn temp_reads_all_non_obj(func: &Func, region: &TypedRegion, t: u32) -> bool {
     for &b in &region.blocks {
         for inst in &func.blocks[b as usize].insts {
             match inst {
+                // The DEFINING LoadLocal is the producer, not a read of the
+                // temp (collect_read_temps reports the dst, but that is the
+                // definition edge — D4 fix: without this arm the scan saw
+                // the definition as a "non-obj read" and every local dict
+                // slot classified empty).
+                Inst::LoadLocal(_, d) if d.0 == t => {}
                 Inst::Subscript(o, _, _) | Inst::DictGet(o, _, _, _) => {
                     if o.0 == t {
                         continue; // the obj position — fine
                     }
                     // key/dst positions must not read t either
+                    if inst_reads_temp(inst, t) {
+                        return false;
+                    }
+                }
+                // D4: the typed set seam's obj position — same contract.
+                Inst::StoreSubscript(o, _, _) => {
+                    if o.0 == t {
+                        continue;
+                    }
                     if inst_reads_temp(inst, t) {
                         return false;
                     }
@@ -788,6 +1048,12 @@ fn collect_read_temps(inst: &Inst, out: &mut Vec<u32>) {
             out.push(o.0);
             out.push(k.0);
             out.push(d.0);
+        }
+        // D4: the guarded set — obj/key/value all read positions.
+        Inst::StoreSubscript(o, k, v) => {
+            out.push(o.0);
+            out.push(k.0);
+            out.push(v.0);
         }
         Inst::IterNext(it, d, st) => {
             out.push(it.0);

@@ -372,6 +372,12 @@ struct Lowerer<'a> {
     /// record was already popped at handler entry, but the try's `finally`
     /// still owes a run). See [`Lowerer::lower_return`].
     cleanups: Vec<Cleanup>,
+    /// D4: the dictcomp clause target's NAME currently being substituted
+    /// (`lower_expr_subst` scope marker — Some while lowering a dictcomp's
+    /// key/value expressions, None otherwise). A comp target is NOT an
+    /// enclosing-scope binding, so a bare `Name(target)` inside the comp
+    /// body must resolve to the hidden slot, not the enclosing scope.
+    subst_name: Option<String>,
 }
 
 /// One open loop's break/continue landing blocks.
@@ -424,6 +430,7 @@ impl<'a> Lowerer<'a> {
             inflight_slot: None,
             loops: Vec::new(),
             cleanups: Vec::new(),
+            subst_name: None,
         }
     }
 
@@ -442,6 +449,126 @@ impl<'a> Lowerer<'a> {
         self.func.local_names.push(name.to_string());
         self.locals.insert(name.to_string(), id);
         id
+    }
+
+    /// D4 (dict.build typed region): a HIDDEN local slot — allocated in the
+    /// function's local space (the flat slot model has no hidden region) but
+    /// keyed under an untypeable name so a user `Name` read can never reach
+    /// it (lower_expr's `self.locals.contains_key` check is the only lookup
+    /// route, and no identifier can equal `<dictcomp_acc>`). The comprehension
+    /// scoping rule (S-02-2: comp targets never leak into the enclosing
+    /// frame) holds because jit_call_body's slot sync (`slot_names_for` /
+    /// `store_slots_into_frame`) exports only the names in `local_names` —
+    /// and these names match nothing the frame's scope publishes.
+    fn hidden_local(&mut self, name: &str) -> LocalId {
+        debug_assert!(name.starts_with('<'), "hidden locals must be untypeable");
+        let id = LocalId(self.func.num_locals);
+        self.func.num_locals += 1;
+        self.func.local_names.push(name.to_string());
+        id
+    }
+
+    /// D4: lower `e` with every bare `Name(n)` read of the dictcomp's clause
+    /// target replaced by `load(subst_slot)`. The clause target binds INSIDE
+    /// the comprehension (a comp target is NOT an enclosing-scope binding —
+    /// run_comp writes it to the comp frame; a user variable of the same
+    /// name in the enclosing scope is shadowed for the comp body), so a
+    /// plain `Expr::Name(n)` lowering would resolve the ENCLOSING binding
+    /// (or a global) — the wrong read. `target_name` (the clause target's
+    /// source name) scopes the substitution; `subst_name` is set for the
+    /// walk and restored after (nested dictcomps cannot occur inside this
+    /// arm's shapes — they lower Unsupported — so a save/restore is
+    /// defensive only).
+    fn lower_expr_subst(
+        &mut self,
+        e: &Expr,
+        tgt_slot: LocalId,
+        target_name: &str,
+    ) -> Result<TempId, CodegenError> {
+        let saved = self.subst_name.take();
+        self.subst_name = Some(target_name.to_string());
+        let r = self.lower_expr_subst_inner(e, tgt_slot);
+        self.subst_name = saved;
+        r
+    }
+
+    fn lower_expr_subst_inner(
+        &mut self,
+        e: &Expr,
+        tgt_slot: LocalId,
+    ) -> Result<TempId, CodegenError> {
+        match e {
+            Expr::Name(n) => {
+                // A Name read of the clause target's name resolves to the
+                // hidden slot (the comp-scope binding shadows the enclosing
+                // one for the comp body — CPython scoping). Other names
+                // lower normally.
+                let target_name = self.subst_name.as_deref().unwrap_or("");
+                if n == target_name {
+                    let t = self.temp();
+                    self.push_inst(Inst::LoadLocal(tgt_slot, t));
+                    Ok(t)
+                } else {
+                    self.lower_expr(e)
+                }
+            }
+            Expr::BinOp(op, a, b, _) => {
+                let ta = self.lower_expr_subst_inner(a, tgt_slot)?;
+                let tb = self.lower_expr_subst_inner(b, tgt_slot)?;
+                let t = self.temp();
+                self.push_inst(Inst::BinOp(*op, ta, tb, t));
+                Ok(t)
+            }
+            Expr::UnaryOp(op, a, _) => {
+                let ta = self.lower_expr_subst_inner(a, tgt_slot)?;
+                let t = self.temp();
+                self.push_inst(Inst::UnaryOp(*op, ta, t));
+                Ok(t)
+            }
+            Expr::Compare(ops, terms, _) => {
+                if ops.len() != 1 || terms.len() != 2 {
+                    return Err(CodegenError::Unsupported("chained Compare"));
+                }
+                let ta = self.lower_expr_subst_inner(&terms[0], tgt_slot)?;
+                let tb = self.lower_expr_subst_inner(&terms[1], tgt_slot)?;
+                let t = self.temp();
+                self.push_inst(Inst::Compare(ops[0], ta, tb, t));
+                Ok(t)
+            }
+            Expr::Attribute(obj, name, _) => {
+                let to = self.lower_expr_subst_inner(obj, tgt_slot)?;
+                let t = self.temp();
+                self.push_inst(Inst::LoadAttr(to, name.clone(), t));
+                Ok(t)
+            }
+            Expr::Subscript(obj, idx, _) => {
+                let to = self.lower_expr_subst_inner(obj, tgt_slot)?;
+                let ti = self.lower_expr_subst_inner(idx, tgt_slot)?;
+                let t = self.temp();
+                self.push_inst(Inst::Subscript(to, ti, t));
+                Ok(t)
+            }
+            Expr::Call(f, args, _) => {
+                let tf = self.lower_expr_subst_inner(f, tgt_slot)?;
+                let mut targs = Vec::new();
+                for a in args {
+                    match a {
+                        ap_ir::expr::Arg::Pos(x) => {
+                            targs.push(self.lower_expr_subst_inner(x, tgt_slot)?)
+                        }
+                        _ => return Err(CodegenError::Unsupported("Call star/kw arg")),
+                    }
+                }
+                let t = self.temp();
+                self.push_inst(Inst::Call(tf, targs, t));
+                Ok(t)
+            }
+            // Everything else (literals, BoolOp, comprehensions, ...) has no
+            // bare-target read the substitution can redirect (BoolOp lowers
+            // Unsupported; nested comps lower Unsupported) — route the whole
+            // subtree through the plain lowering.
+            _ => self.lower_expr(e),
+        }
     }
 
     fn push_inst(&mut self, inst: Inst) {
@@ -543,7 +670,22 @@ impl<'a> Lowerer<'a> {
                 self.func.blocks[self.cur.0 as usize].line = Some(*line);
             }
             Stmt::ExprStmt(e) => {
-                let _ = self.lower_expr(e)?;
+                // gh #196 (harness-shape work): a bare STRING-LITERAL
+                // expression statement (the docstring shape) lowers to
+                // NOTHING. The evaluated value is discarded by the
+                // statement form; a literal cannot raise; no state is
+                // touched — so the boxed Const(Str) mint in block 0 is
+                // pure region poison (prefix_eligible_inst rejects
+                // non-smi consts) for zero observable effect. The
+                // `__doc__` surface does NOT depend on executing this
+                // statement: def-binding parks it by scanning the IR
+                // body (interp.rs's s013 ExprStmt(LitStr) find_map),
+                // which still sees the statement. Every other ExprStmt
+                // (calls, attribute traffic — anything observable)
+                // lowers exactly as before.
+                if !matches!(e, ap_ir::expr::Expr::LitStr(_)) {
+                    let _ = self.lower_expr(e)?;
+                }
             }
             Stmt::Assign(targets, value) => {
                 let v = self.lower_expr(value)?;
@@ -1571,6 +1713,98 @@ impl<'a> Lowerer<'a> {
                 self.push_inst(Inst::Call(tf, vec![l], t));
                 Ok(t)
             }
+            // D4 (dict.build typed region): the SINGLE-clause dictcomp
+            // `{k: v for t in it}` lowers INLINE as the For-loop shape over
+            // a fresh hidden accumulator local — the same inst sequence the
+            // Stmt::For desugar emits (IterNew / OsrPoll+IterNext head /
+            // body / else / break join), with the body being
+            // `acc[key_e] = val_e` (a StoreSubscript on a function-local
+            // slot — the shape D4's region admission owns, so the loop body
+            // becomes region-ELIGIBLE and executes through the guarded
+            // dict-store seam when the tier-up fires). Semantics are the
+            // tree-walker's run_comp Dict arm replayed in straight-line
+            // cfg: clause iterable evaluated ONCE in the enclosing scope,
+            // then per element target → key → value → store, in order
+            // (CPython evaluation order, pinned by the D4 differential
+            // battery). The accumulator and the clause target are HIDDEN
+            // locals (comp scopes never leak bindings, S-02-2; and no
+            // break/continue exists inside a dictcomp's grammar, so the
+            // loop cannot jump out of this synthesized shape — the
+            // Lowerer.loops stack is NOT pushed, a Break would fail-closed
+            // exactly as at module level). Multi-clause, filtered, and
+            // non-Name-target dictcomps stay on the tree-walker route
+            // (the trailing catch-all Unsupported — fail-closed).
+            //
+            // GLOBAL-DECL GUARD (the gate-run find, documented): a function
+            // that DECLARES `global X` and CONTAINS a dictcomp lowered
+            // inline exposed a PRE-EXISTING JIT global-store divergence
+            // (probed on the BASE commit: a fn with `global X; X = f()`
+            // followed by another JIT'd fn reading X via LoadGlobal sees
+            // None — mini10 probe, rc=1 on base abba4646). The bench's
+            // run_size shape (global decl + dictcomp) was previously
+            // MASKED by the whole-body dictcomp lower-reject; admitting
+            // the comp inline un-masked it. D4 keeps the masking boundary
+            // exactly where base had it: the inline arm declines inside
+            // any global-declaring function (the tree-walker's exact
+            // global handling keeps those bodies byte-identical), and the
+            // un-masked pre-existing bug is FILED for its own leaf (the
+            // JIT `global` store path — run_size-shaped bodies stay
+            // lower-reject there, byte-identical with base).
+            Expr::DictComp(key, val, clauses)
+                if clauses.len() == 1
+                    && matches!(clauses[0].target, Expr::Name(_))
+                    && clauses[0].ifs.is_empty()
+                    && !fn_declares_globals(self.fn_def) =>
+            {
+                let acc = self.hidden_local("<dictcomp_acc>");
+                let tgt = self.hidden_local("<dictcomp_tgt>");
+                // acc = dict() — the same construction the dict-display
+                // arm uses (a shadowed `dict` builtin resolves identically).
+                let f = self.temp();
+                let l = self.temp();
+                self.push_inst(Inst::LoadGlobal("dict".to_string(), f));
+                self.push_inst(Inst::Call(f, vec![], l));
+                self.push_inst(Inst::StoreLocal(l, acc));
+                // The For-loop shape, emitted exactly as Stmt::For does.
+                let it_t = self.lower_expr(&clauses[0].iter)?;
+                let it = self.temp();
+                self.push_inst(Inst::IterNew(it_t, it));
+                let head_b = self.func.new_block();
+                self.set_term(Terminator::Goto(head_b));
+                let body_b = self.func.new_block();
+                let brk_b = self.func.new_block();
+                let else_entry = self.func.new_block();
+                self.cur = head_b;
+                self.func.blocks[head_b.0 as usize].region = self.cur_region();
+                self.push_inst(Inst::OsrPoll);
+                let elt_t = self.temp();
+                let st_t = self.temp();
+                self.push_inst(Inst::IterNext(it, elt_t, st_t));
+                self.set_term(Terminator::Branch(st_t, else_entry, body_b));
+                self.cur = body_b;
+                self.func.blocks[body_b.0 as usize].region = self.cur_region();
+                // Bind the clause target (a Name — guarded above) to the
+                // hidden slot, then evaluate key and value against it.
+                let target_name = match &clauses[0].target {
+                    Expr::Name(n) => n.clone(),
+                    _ => unreachable!("guarded above"),
+                };
+                self.push_inst(Inst::StoreLocal(elt_t, tgt));
+                let key_t = self.lower_expr_subst(key, tgt, &target_name)?;
+                let val_t = self.lower_expr_subst(val, tgt, &target_name)?;
+                let o = self.temp();
+                self.push_inst(Inst::LoadLocal(acc, o));
+                self.push_inst(Inst::StoreSubscript(o, key_t, val_t));
+                self.set_term(Terminator::Goto(head_b));
+                self.cur = else_entry;
+                self.func.blocks[else_entry.0 as usize].region = self.cur_region();
+                self.set_term(Terminator::Goto(brk_b));
+                self.cur = brk_b;
+                self.func.blocks[brk_b.0 as usize].region = self.cur_region();
+                let r = self.temp();
+                self.push_inst(Inst::LoadLocal(acc, r));
+                Ok(r)
+            }
             Expr::Dict(items) => {
                 // hp-forloop: non-empty `{k: v, ...}` — dict() then one
                 // StoreSubscript per pair IN SOURCE ORDER (S-01-12;
@@ -1674,8 +1908,48 @@ impl<'a> Lowerer<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Verifier rules (leaf scope item 1 — pinned as ap-codegen-native checks)
+// Verifier rules (leaf scope item 1 — pinned as an ap-codegen-native check)
 // ---------------------------------------------------------------------------
+
+/// D4 global-decl guard: whether this function body declares any `global`
+/// name (a recursive walk of the statement tree — `global` decls sit at any
+/// statement nesting level; the JIT global-store divergence the inline
+/// dictcomp arm must not un-mask lives in exactly those bodies).
+fn fn_declares_globals(fn_def: &FnDef) -> bool {
+    fn walk(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Global(_) => return true,
+                Stmt::If(_, body, orelse) => {
+                    if walk(body) || walk(orelse) {
+                        return true;
+                    }
+                }
+                Stmt::For(_, _, body, orelse) => {
+                    if walk(body) || walk(orelse) {
+                        return true;
+                    }
+                }
+                Stmt::While(_, body, orelse) => {
+                    if walk(body) || walk(orelse) {
+                        return true;
+                    }
+                }
+                Stmt::Try(t) => {
+                    if walk(&t.body)
+                        || t.handlers.iter().any(|h| walk(&h.body))
+                        || walk(&t.finalbody)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    walk(&fn_def.body.blocks)
+}
 
 /// VERIFIER RULE: PopExcInfo on every exit edge of a protected region.
 ///

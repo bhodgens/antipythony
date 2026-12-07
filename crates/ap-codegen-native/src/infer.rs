@@ -113,11 +113,13 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
             // in the prefix/head) and silently typed the dst boxed.
             if specializable(inst).is_some() {
                 info.site_count += 1;
-                if !matches!(inst, Inst::Subscript(..)) {
-                    // Non-Subscript sites consume a snapshot index too —
-                    // the walk is shared with SlotPlan::assign. (No
-                    // `continue`: the per-arm typing below must still run
-                    // for BinOp/LoadGlobal/etc.)
+                // Non-subscript sites consume a snapshot index too — the
+                // walk is shared with SlotPlan::assign. (No `continue`:
+                // the per-arm typing below must still run for
+                // BinOp/LoadGlobal/etc.) D4: StoreSubscript rides the same
+                // no-pre-advance rule as Subscript — its match arm reads
+                // the snapshot at THIS index and advances.
+                if !matches!(inst, Inst::Subscript(..) | Inst::StoreSubscript(..)) {
                     snap_idx += 1;
                 }
             }
@@ -151,15 +153,34 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                 // block consuming its result. The slot numbering is the
                 // same deterministic walk (snap_idx mirrors the site
                 // count incremented above).
-                Inst::Subscript(_, _, d) => {
+                //
+                // D4 (dict.build typed region): a STORE site's KEY temp
+                // rides the same contract mirrored — h_set_subscript_dict_t
+                // takes the unboxed smi key and deopts on any non-smi
+                // (the store VALUE stays boxed: the seam reads it from
+                // its ctx slot verbatim, write-through boxing per Stage
+                // B). The key temp types as SmiLocal-equivalent: the
+                // emitter's LoadLocal guard re-checks it per load.
+                Inst::Subscript(..) | Inst::StoreSubscript(..) => {
                     // snap_idx is positioned by the site bookkeeping above
                     // (every specializable inst consumed its index).
                     let hot = snapshots.get(snap_idx).is_some_and(|s| {
                         s.state == FeedbackState::Mono
                             && matches!(s.tags, Some((TypeTag::Dict, TypeTag::IntI64)))
                     });
+                    // D4: the store site's KEY temp is admitted through the
+                    // same guard chain as the read — the emitter's per-load
+                    // smi guard re-checks it every iteration; a non-smi key
+                    // deopts to the twin (exact). The store VALUE stays
+                    // boxed (the seam reads it from its ctx slot verbatim,
+                    // write-through boxing per Stage B), so nothing widens
+                    // here — the match documents the fail-closed shape: a
+                    // key temp that is not already region-loadable stays
+                    // Unknown and the finder rejects the block.
                     if hot {
-                        info.temps[d.0 as usize] = Inferred::SmiBin;
+                        if let Inst::Subscript(_, _, d) = inst {
+                            info.temps[d.0 as usize] = Inferred::SmiBin;
+                        }
                     }
                     snap_idx += 1;
                 }
@@ -237,6 +258,12 @@ pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
         Some((TypeTag::IntI64, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
         Some((TypeTag::Dict, TypeTag::IntI64)) => s.state == FeedbackState::Mono,
         Some((TypeTag::Dict, TypeTag::Other)) => s.state == FeedbackState::Mono,
+        // D5: the loop-step hotness site — (val_tag, IterVal) Mono means
+        // an IterNext here produced smi values (the dedicated `for k in d:
+        // n += 1` bench shape has NO other specializable site). Only
+        // h_iter_next writes the IterVal marker, so no other site shape
+        // can collide with this arm.
+        Some((TypeTag::IntI64, TypeTag::IterVal)) => s.state == FeedbackState::Mono,
         _ => false,
     })
 }

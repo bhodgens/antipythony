@@ -239,6 +239,16 @@ fn ic_record_tag(ctx: &ExecCtx, slot: u32, a: &Value, b: Option<&Value>) {
     }
 }
 
+/// D5: record an explicit tag PAIR where the second tag is a MARKER
+/// (IterVal) not derivable from a Value. Same cell state machine.
+#[inline]
+fn ic_record_tag2(ctx: &ExecCtx, slot: u32, a: &Value, b: TypeTag) {
+    if let Some(cell) = ctx.ic_cell(slot) {
+        let ta = TypeTag::of(a);
+        cell.record(ta, Some(b));
+    }
+}
+
 /// BinOp through ap_obj::ops::binop (clauses S-01-3..S-03-25 preserved by
 /// that surface — the JIT adds no semantics of its own). 02.05b: `slot`
 /// carries the feedback slot id; both operand tags feed the cell.
@@ -1787,10 +1797,96 @@ type HostIterNext = fn(&ap_obj::value::Value) -> Result<Option<ap_obj::value::Va
 
 static ITER_NEXT_FN: std::sync::RwLock<Option<HostIterNext>> = std::sync::RwLock::new(None);
 
+/// D5: atomic CACHE of the installed [`ITER_NEXT_FN`] pointer — the typed
+/// loop hot path reads this (one relaxed load) instead of taking the
+/// RwLock read guard per ELEMENT. Written under the RwLock write guard at
+/// install/retire; a stale-cache race is impossible in practice (the seam
+/// installs once at JIT init, before any typed region can execute) and
+/// benign regardless: the cached pointer is a process-lifetime item fn.
+static ITER_NEXT_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Install the host iterator stepper (ap-run calls once at JIT init).
 pub fn set_iter_next_fn(f: Option<HostIterNext>) {
     if let Ok(mut g) = ITER_NEXT_FN.write() {
         *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+// --- D7 (raw-smi dict-cursor pull): the RAW first-try seam ---------------
+//
+// The boxed stepper's per-element cost is ONE boxed Value mint (Gc
+// allocation + write-through) that h_iter_next_t immediately unboxes.
+// The raw seam answers the same classification WITHOUT the box: ap-run's
+// closure claims the shape (a live dict-cursor iterator) and pulls the
+// key as a raw i64 through dict.next_key_raw. The encoding is the SAME
+// one h_iter_next_t already consumes (raw smi in bits 0..60, ITER_EXH on
+// exhaustion, GUARD_FAIL_SENTINEL on a non-smi, ITER_EXC + parked exc on
+// a real exception) — the emitter is untouched (clif.rs stays byte-stable).
+
+/// D7: ap-run's raw-pull classification (the closure's answer type).
+pub enum RawSmiStep {
+    /// A raw smi was pulled (the loop body's unboxed value).
+    Smi(i64),
+    /// gh #196: a raw smi VALUE was pulled — the claimed DictValuesCursor
+    /// shape (`for v in d.values()`). The consumer's encoding is identical
+    /// to `Smi` (the loop body's unboxed value), but the VALUES-path
+    /// selection counter advances instead of the keys counter — the A/B
+    /// proof distinguishes the columns.
+    SmiVal(i64),
+    /// Exhausted (the loop's exit edge; st==True semantics).
+    Exhausted,
+    /// A real exception, already flattened "Class: msg" (parked by the
+    /// consumer exactly like the boxed Err arm).
+    Exc(String),
+    /// NOT the raw-claimed shape — the consumer must fall back to the
+    /// boxed stepper for this pull (which owns all bookkeeping).
+    Boxed,
+}
+
+/// D7: the raw pull closure type (same handle borrow contract as
+/// HostIterNext — `&Value` iterator handle, no clone).
+type HostIterNextSmi = fn(&ap_obj::value::Value) -> RawSmiStep;
+
+static ITER_NEXT_SMI_FN: std::sync::RwLock<Option<HostIterNextSmi>> = std::sync::RwLock::new(None);
+
+/// D7: atomic CACHE of the installed raw-seam pointer (same discipline
+/// as ITER_NEXT_FAST — one relaxed load per element, no RwLock guard).
+static ITER_NEXT_SMI_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Install the raw iterator stepper (ap-run calls once at JIT init).
+pub fn set_iter_next_smi_fn(f: Option<HostIterNextSmi>) {
+    if let Ok(mut g) = ITER_NEXT_SMI_FN.write() {
+        *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_SMI_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// D7: the cached raw-seam pointer (None when unwired).
+#[inline]
+fn iter_next_smi_fast() -> Option<HostIterNextSmi> {
+    let raw = ITER_NEXT_SMI_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNextSmi` fn pointer
+        // by set_iter_next_smi_fn; fn pointers are Copy, process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNextSmi>(raw) })
+    }
+}
+
+/// D5: the cached seam pointer (None when unwired).
+#[inline]
+fn iter_next_fast() -> Option<HostIterNext> {
+    let raw = ITER_NEXT_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNext` fn pointer by
+        // set_iter_next_fn; fn pointers are Copy and process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNext>(raw) })
     }
 }
 
@@ -1847,12 +1943,25 @@ pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperSta
 /// here (CPython bytecode: FOR_ITER jumps on the stack-empty condition).
 /// Returns 0 on both produced and exhausted; 1 = real exception parked.
 #[export_name = "apjit_h_iter_next"]
-pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> HelperStatus {
+pub extern "C" fn h_iter_next(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    it: u32,
+    dst: u32,
+    st: u32,
+) -> HelperStatus {
     let h = ctx.slots[it as usize].clone();
     let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
     match f {
         Some(f) => match f(&h) {
             Ok(Some(v)) => {
+                // D5: the loop-step hotness record (val_tag, IterVal) —
+                // the ONLY writer of the IterVal marker tag, so the
+                // (IntI64, IterVal) Mono pair unambiguously means "a
+                // loop yielding smi values ran here" (see
+                // has_int_hotness). Recording only on PRODUCED steps
+                // (not exhaustion) keeps the Mono state value-shape.
+                ic_record_tag2(ctx, slot, &v, TypeTag::IterVal);
                 ctx.slots[dst as usize] = v;
                 ctx.slots[st as usize] = Value::Bool(false);
                 0
@@ -1899,11 +2008,92 @@ pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> 
 pub const ITER_EXC_BIT: i64 = 1 << 61;
 pub const ITER_EXH_BIT: i64 = 1 << 62;
 
+/// D5 (unboxed-slot region body): the PER-ELEMENT execution counter.
+/// TIER1_FAST_EXECS counts fast-path INVOCATIONS (a single dict-loop call
+/// is one exec covering 32k elements — useless for a per-element proof);
+/// this counter advances once per IterNext step that returned a raw smi
+/// (i.e. per loop element actually executed on the typed fast path).
+/// The D5 pin: ELEM_STEPS advances by exactly nkeys while the
+/// helper-call count drops (see the D5 report).
+pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// D7: the RAW-path selection counter — advances once per element the
+/// raw seam CLAIMED (RawSmiStep::Smi returned to h_iter_next_t). The
+/// A/B proof pin: with the raw seam wired, TIER1_RAW_STEPS advances
+/// by exactly nkeys per dict.iter loop (the elements went through
+/// next_key_raw, zero boxed Values); with APX_NO_RAW_ITER=1 it stays
+/// flat while TIER1_ELEM_STEPS still advances (the boxed fast path
+/// served them). Read by the [TIER1-RAW-STEPS] stats line.
+pub static TIER1_RAW_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #196: the RAW VALUES-path selection counter — advances once per
+/// element the raw seam claimed on the DictValuesCursor shape
+/// (`for v in d.values()`). The A/B proof pin pairs with
+/// TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS does for keys
+/// ([TIER1-RAWVAL-STEPS] stats line; APX_NO_RAW_ITER=1 keeps it flat
+/// while ELEM-STEPS advances — pure path-selection delta).
+pub static TIER1_RAW_VAL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// D7: `(raw_steps,)` — read by the stats line + the bench pins.
+pub fn tier1_raw_steps() -> u64 {
+    TIER1_RAW_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
+pub fn tier1_raw_val_steps() -> u64 {
+    TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[export_name = "apjit_h_iter_next_t"]
 pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
-    let h = ctx.slots[it as usize].clone();
-    let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
-    let Some(f) = f else {
+    // D5: the cached pointer read (one atomic load) — no RwLock guard
+    // per element.
+    // D7: the RAW first-try. When the raw seam is wired AND claims this
+    // pull (a live dict-cursor iterator over a smi run of keys), the
+    // answer comes back as a classification with NO boxed Value mint —
+    // the boxed pull below (whose Gc allocation per element is the cost
+    // this lever kills) never runs on the claimed shape. The exhausted
+    // arm here writes st and returns ITER_EXH_BIT exactly like the boxed
+    // Ok(None) arm below (st semantics byte-identical); the Exc arm
+    // parks the identical interned-class exception and returns
+    // ITER_EXC_BIT exactly like the boxed Err arm; the Boxed answer
+    // falls through to the unchanged boxed body (fall-back contract).
+    if let Some(raw_f) = iter_next_smi_fast() {
+        match raw_f(&ctx.slots[it as usize]) {
+            RawSmiStep::Smi(k) => {
+                // One step = one element on the raw path. No boxed Value
+                // is minted at all: the raw smi goes straight to the SSA
+                // home (bits 0..60, the emitter's fast-edge contract) and
+                // the st slot write stays dropped on the produced path
+                // (the same D5 contract the boxed fast arm keeps).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiVal(k) => {
+                // gh #196: the claimed VALUES shape — identical encoding,
+                // the values-path counter advances (keys counter stays).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_VAL_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::Exhausted => {
+                ctx.slots[st as usize] = Value::Bool(true);
+                return ITER_EXH_BIT;
+            }
+            RawSmiStep::Exc(class_msg) => {
+                ctx.slots[st as usize] = Value::Bool(false);
+                park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+                return ITER_EXC_BIT;
+            }
+            RawSmiStep::Boxed => {
+                // Not the raw-claimed shape: fall through to the boxed
+                // stepper (which owns every protocol behavior and all
+                // bookkeeping — the fall-back contract).
+            }
+        }
+    }
+    let Some(f) = iter_next_fast() else {
         // Unwired seam (unit tests): behave exactly like the boxed helper's
         // failure — park and signal the exception bit.
         park_exc(
@@ -1912,13 +2102,34 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
         );
         return ITER_EXC_BIT;
     };
-    match f(&h) {
+    // D5 hot-path form: BORROW the iterator handle (no Rc clone) and pull
+    // through it; the borrow ends before the slot writes (the pulled value
+    // is owned by the match arms below, so the aliasing is gone).
+    let step = f(&ctx.slots[it as usize]);
+    match step {
         Ok(Some(v)) => {
-            ctx.slots[dst as usize] = v.clone();
-            ctx.slots[st as usize] = Value::Bool(false);
-            match v {
-                Value::Int(ap_obj::Int::Smi(s)) => s,
-                _ => GUARD_FAIL_SENTINEL, // boxed value; branch on truthy(st)
+            // D5: MOVE the pulled value into the slot (the old `v.clone()`
+            // double-counted an Rc bump per element); classify on the
+            // borrowed tag first.
+            let is_smi = matches!(v, Value::Int(ap_obj::Int::Smi(_)));
+            ctx.slots[dst as usize] = v;
+            // The st slot write on the PRODUCED path is dropped (D5 hot
+            // path): every st reader either (a) runs after a LATER helper
+            // call that writes st itself (the slow-class truthy(st) read
+            // follows the sentinel/exhaustion write in the SAME call), or
+            // (b) is the fast-path emitter's register store (no slot
+            // read), or (c) is the twin — whose temps are block-local
+            // and recompute st at its own head. The exhaustion and
+            // exception paths below still write st (their contract).
+            if is_smi {
+                // D5: one step = one element proven on the typed path.
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match &ctx.slots[dst as usize] {
+                    Value::Int(ap_obj::Int::Smi(s)) => *s,
+                    _ => unreachable!("checked above"),
+                }
+            } else {
+                GUARD_FAIL_SENTINEL // boxed value; branch on truthy(st)
             }
         }
         Ok(None) => {
@@ -1956,6 +2167,12 @@ pub fn tier1_stats_with_execs() -> (u64, u64, u64, u64) {
         s,
         TIER1_FAST_EXECS.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// D5: `(elem_steps,)` — the per-element typed-loop execution counter
+/// (see [`TIER1_ELEM_STEPS`]). Read directly by the D5 pin.
+pub fn tier1_elem_steps() -> u64 {
+    TIER1_ELEM_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Stage one call argument into ctx.args[k] (clif.rs Call lowering).

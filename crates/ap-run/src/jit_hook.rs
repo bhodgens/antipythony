@@ -728,6 +728,327 @@ pub fn init_tier(explicit: Option<&str>) {
             Err(_) => Err("SystemError: non-raise Flow in JIT iter-next".to_string()),
         }
     }));
+    // D7 (raw-smi dict-cursor pull): the RAW seam h_iter_next_t tries
+    // FIRST. Same per-element answer domain as the boxed stepper (raw smi
+    // / exhausted / exception / "not mine"), but the claimed shape — a
+    // live DictCursor iterator over a dict — pulls through
+    // dict.next_key_raw: the key comes out as a raw i64 classification,
+    // with NO iterator-table lookup, NO handle clone, and NO pull_iter
+    // bookkeeping per element. Any deviation (odd id = generator,
+    // non-cursor state, non-smi key) answers RawSmiStep::Boxed and the
+    // unchanged boxed body below keeps every protocol behavior.
+    // APX_NO_RAW_ITER=1 skips the install (A/B bench lever + a
+    // guaranteed-boxed differential mode; the boxed path alone is the
+    // pre-D7 binary).
+    if std::env::var("APX_NO_RAW_ITER").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_iter_next_smi_fn(Some(iter_next_smi_pull));
+    }
+}
+
+/// D7: per-iterator cache entry for the raw dict-cursor pull. Holds the
+/// SAME Arc<PyIterator> handle the registered table holds (so interleaved
+/// user next() pulls observe the shared cursor state — CPython's
+/// di_used-sharing semantics), plus the dict-address fingerprint that
+/// pins the cached handle to its DictCursor dict. gh #196: `values`
+/// records WHICH raw column the claim was captured on (false = keys /
+/// next_key_raw, true = values / next_value_raw) — a claim only
+/// survives while the state stays in that exact arm; the other arm
+/// invalidates (boxed owns it).
+struct SmiCursorCacheEntry {
+    id: u64,
+    dict_addr: usize,
+    it: Arc<crate::iter::PyIterator>,
+    /// gh #196: the captured claim's column (keys vs values).
+    values: bool,
+}
+
+thread_local! {
+    /// One-entry cache: the typed-loop shape is a single hot dict loop at
+    /// a time. Keyed by the registered table id; the dict-address
+    /// fingerprint + the state-shape probe re-verified on EVERY hit keep
+    /// a stale entry impossible (a state swap invalidates instead of
+    /// answering). The cached Arc keeps the iterator alive, so the F5
+    /// dead-id prune can never fire mid-loop (no Drop → no dead id) —
+    /// the table entry outlives the loop exactly as the boxed path's
+    /// does between pulls.
+    static SMI_CURSOR: RefCell<Option<SmiCursorCacheEntry>> = const { RefCell::new(None) };
+}
+
+/// D7: the RuntimeError text — byte-identical to the boxed pull sites'
+/// conversion (interp.rs pull_iter_inner / the dict_cursor pins).
+const DICT_MUTATED_MSG: &str = "RuntimeError: dictionary changed size during iteration";
+
+/// D7: the raw seam body — classify one pull for h_iter_next_t's raw
+/// first-try. Claimed shape: an EVEN table id (odd = generator, boxed no
+/// matter what) whose iterator state is a DictCursor. The FIRST raw pull
+/// per loop runs the miss path (table probe + capture); subsequent pulls
+/// run the hit path — one state-Mutex lock on the cached handle, the raw
+/// pull, no table traffic.
+fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
+    use ap_codegen_native::runtime::RawSmiStep;
+    // Resolve the registered iterator id (same shape the boxed closure
+    // uses). Odd ids are generators — boxed, no question.
+    let Some(id) = (match h {
+        Value::Obj(o) => *o.gen_id.lock().unwrap_or_else(|p| p.into_inner()),
+        _ => None,
+    }) else {
+        return RawSmiStep::Boxed;
+    };
+    if id % 2 != 0 {
+        return RawSmiStep::Boxed;
+    }
+    // ---- hit path: pull through the cached handle's SHARED state ----
+    // Ok(None) = cache didn't match this id (-> miss path below);
+    // Ok(Some(step)) = the pull ran, hand the step up; Err(()) = the
+    // state swapped away from the claimed cursor arm (cache
+    // invalidated, this pull goes boxed). gh #196: the cache entry's
+    // `values` flag selects the claimed arm — a keys claim pulls
+    // through DictCursor/next_key_raw, a values claim through
+    // DictValuesCursor/next_value_raw; the OTHER arm invalidates
+    // (the boxed path owns that iterator, byte-identical fallback).
+    enum RawPull {
+        Keys(Result<Option<i64>, ap_obj::dict::RawKeyPull>),
+        Values(Result<Option<i64>, ap_obj::dict::RawValuePull>),
+    }
+    let hit: Result<Option<RawPull>, ()> = SMI_CURSOR.with(|c| {
+        let mut slot = c.borrow_mut();
+        let Some(e) = slot.as_ref() else {
+            return Ok(None);
+        };
+        if e.id != id {
+            return Ok(None);
+        }
+        let mut st = e.it.state.lock().unwrap_or_else(|p| p.into_inner());
+        match (&mut *st, e.values) {
+            (crate::iter::IterState::DictCursor(d, cur), false) => {
+                // LIVE and still our dict: pull through the shared
+                // cursor IN PLACE (the cursor lives in the shared
+                // state — interleaved user next() pulls and the
+                // sticky-poison/disarm flags all stay exactly the
+                // boxed path's shared-state story).
+                Ok(Some(RawPull::Keys(d.next_key_raw(cur))))
+            }
+            (crate::iter::IterState::DictValuesCursor(d, cur), true) => {
+                // gh #196: the values claim — same shared-cursor
+                // story, over the entry VALUE column.
+                Ok(Some(RawPull::Values(d.next_value_raw(cur))))
+            }
+            _ => {
+                // State swapped away from the claimed arm: invalidate —
+                // the boxed path owns this iterator now.
+                drop(st);
+                *slot = None;
+                Err(())
+            }
+        }
+    });
+    match hit {
+        Err(()) => return RawSmiStep::Boxed,
+        Ok(None) => {} // miss -> capture below
+        Ok(Some(RawPull::Keys(r))) => {
+            return match r {
+                Ok(Some(k)) => RawSmiStep::Smi(k),
+                Ok(None) => {
+                    // Exhausted: the disarm ran inside next_key_raw and
+                    // the cursor is disarmed in the SHARED state, so any
+                    // later re-pull (user-held iterator) answers Ok(None)
+                    // from the disarmed cursor exactly as the boxed path
+                    // would. The table entry outlives the loop (the
+                    // cached Arc holds it); the dead-id prune at Drop
+                    // sees the same state the boxed path leaves.
+                    RawSmiStep::Exhausted
+                }
+                Err(ap_obj::dict::RawKeyPull::Mutated) => {
+                    // Sticky-poison written back into the shared cursor;
+                    // park the marker cell (the same cell every boxed
+                    // pull site converts) so any later pull re-raises
+                    // through the boxed channel too. Answer the exception
+                    // with the exact boxed-path text.
+                    SMI_CURSOR.with(|c| {
+                        if let Some(e) = c.borrow().as_ref() {
+                            e.it.dict_error.set(true);
+                        }
+                    });
+                    RawSmiStep::Exc(DICT_MUTATED_MSG.to_string())
+                }
+                Err(ap_obj::dict::RawKeyPull::NonSmiKey) => {
+                    // First non-smi key reached: invalidate the cache — a
+                    // mixed dict never re-enters the raw claim. The
+                    // cursor is parked ON the entry (next_key_raw did not
+                    // advance it); the boxed pull takes exactly it.
+                    SMI_CURSOR.with(|c| *c.borrow_mut() = None);
+                    RawSmiStep::Boxed
+                }
+            };
+        }
+        Ok(Some(RawPull::Values(r))) => {
+            return match r {
+                Ok(Some(v)) => {
+                    // gh #196: the A/B answer for the values path — the
+                    // SmiVal variant advances TIER1_RAW_VAL_STEPS (not the
+                    // keys counter) while TIER1_ELEM_STEPS advances for
+                    // either column.
+                    RawSmiStep::SmiVal(v)
+                }
+                Ok(None) => {
+                    // Exhausted: disarmed in the SHARED state (same
+                    // keys-path contract).
+                    RawSmiStep::Exhausted
+                }
+                Err(ap_obj::dict::RawValuePull::Mutated) => {
+                    // Sticky-poison written back; park the marker cell
+                    // + exact boxed-path text (same conversion as keys).
+                    SMI_CURSOR.with(|c| {
+                        if let Some(e) = c.borrow().as_ref() {
+                            e.it.dict_error.set(true);
+                        }
+                    });
+                    RawSmiStep::Exc(DICT_MUTATED_MSG.to_string())
+                }
+                Err(ap_obj::dict::RawValuePull::NonSmiValue) => {
+                    // First non-smi value reached: invalidate — the
+                    // cursor is parked ON the entry (next_value_raw did
+                    // not advance it); the boxed pull takes exactly it.
+                    SMI_CURSOR.with(|c| *c.borrow_mut() = None);
+                    RawSmiStep::Boxed
+                }
+            };
+        }
+    }
+    // ---- miss path: probe + capture, one raw pull ----
+    // gh #196: EITHER cursor arm is claimable; the captured column
+    // rides the cache entry (the hit path re-verifies the exact arm).
+    enum Capture {
+        Keys(
+            Arc<crate::iter::PyIterator>,
+            Arc<ap_obj::dict::PyDict>,
+            ap_obj::dict::DictCursor,
+        ),
+        Values(
+            Arc<crate::iter::PyIterator>,
+            Arc<ap_obj::dict::PyDict>,
+            ap_obj::dict::DictCursor,
+        ),
+    }
+    let interp = crate::interp::current_interp_for_bindings_pub();
+    let capture: Option<Capture> = (|| {
+        let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+        let it = its.get(&id)?;
+        let st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*st {
+            crate::iter::IterState::DictCursor(d, cur) => {
+                Some(Capture::Keys(it.clone(), Arc::clone(d), *cur))
+            }
+            crate::iter::IterState::DictValuesCursor(d, cur) => {
+                Some(Capture::Values(it.clone(), Arc::clone(d), *cur))
+            }
+            _ => None,
+        }
+    })();
+    match capture {
+        None => return RawSmiStep::Boxed,
+        Some(Capture::Keys(it, d, mut cur)) => {
+            let r = d.next_key_raw(&mut cur);
+            match r {
+                Ok(Some(k)) => {
+                    // Claim the shape: write the advanced cursor BACK to the
+                    // shared state (the cache holds the handle, not a fork of
+                    // the cursor), then seed the cache for the remaining pulls.
+                    {
+                        let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if let crate::iter::IterState::DictCursor(_, back) = &mut *st {
+                            *back = cur;
+                        }
+                    }
+                    let dict_addr = Arc::as_ptr(&d) as usize;
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            dict_addr,
+                            it,
+                            values: false,
+                        });
+                    });
+                    RawSmiStep::Smi(k)
+                }
+                Ok(None) => {
+                    // Exhausted AT THE FIRST RAW PULL (empty dict, or a loop the
+                    // boxed path already ran to exhaustion before the raw seam
+                    // first saw it). Do NOT claim: the cursor is untouched here
+                    // (no write-back), so the boxed path re-runs this exact
+                    // exhausted pull and its exhaustion bookkeeping (dead-id
+                    // prune) runs once — byte-identical table state to a run
+                    // with the raw seam unwired.
+                    RawSmiStep::Boxed
+                }
+                Err(ap_obj::dict::RawKeyPull::Mutated) => {
+                    // Mutated at the first raw pull: write the poisoned cursor
+                    // back, park the marker cell, answer the exception (the
+                    // boxed conversion would produce the identical state: sticky
+                    // cursor + dict_error set + the exact RuntimeError text).
+                    {
+                        let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if let crate::iter::IterState::DictCursor(_, back) = &mut *st {
+                            *back = cur;
+                        }
+                    }
+                    it.dict_error.set(true);
+                    RawSmiStep::Exc(DICT_MUTATED_MSG.to_string())
+                }
+                Err(ap_obj::dict::RawKeyPull::NonSmiKey) => {
+                    // First live entry is not a smi (str-key dict): boxed from
+                    // pull 1. Cursor parked on the entry (no advance, no
+                    // write-back — the boxed pull takes it).
+                    RawSmiStep::Boxed
+                }
+            }
+        }
+        Some(Capture::Values(it, d, mut cur)) => {
+            // gh #196: the values first-pull mirror — byte-identical
+            // claim/write-back/exc contract over next_value_raw.
+            let r = d.next_value_raw(&mut cur);
+            match r {
+                Ok(Some(v)) => {
+                    {
+                        let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if let crate::iter::IterState::DictValuesCursor(_, back) = &mut *st {
+                            *back = cur;
+                        }
+                    }
+                    let dict_addr = Arc::as_ptr(&d) as usize;
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            dict_addr,
+                            it,
+                            values: true,
+                        });
+                    });
+                    RawSmiStep::SmiVal(v)
+                }
+                Ok(None) => {
+                    // Exhausted at the first raw pull: do NOT claim (the
+                    // boxed path re-runs this pull + its bookkeeping).
+                    RawSmiStep::Boxed
+                }
+                Err(ap_obj::dict::RawValuePull::Mutated) => {
+                    {
+                        let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if let crate::iter::IterState::DictValuesCursor(_, back) = &mut *st {
+                            *back = cur;
+                        }
+                    }
+                    it.dict_error.set(true);
+                    RawSmiStep::Exc(DICT_MUTATED_MSG.to_string())
+                }
+                Err(ap_obj::dict::RawValuePull::NonSmiValue) => {
+                    // First live value is not a smi: boxed from pull 1,
+                    // cursor parked on the entry.
+                    RawSmiStep::Boxed
+                }
+            }
+        }
+    }
 }
 
 fn parse_tier(m: &str) -> Option<TierMode> {
@@ -1046,6 +1367,28 @@ pub fn report_line() {
     let (dict_hits, generic) = ap_codegen_native::runtime::subscript_dispatch_stats();
     if dict_hits > 0 || generic > 0 {
         eprintln!("[SUBSCRIPT-DISPATCH] dict_helper={dict_hits} generic={generic}");
+    }
+    // P09 D5 (unboxed-slot region body): the per-element typed-loop
+    // counter (advances once per smi IterNext step on the fast path).
+    // Emitted only when nonzero (shapes without typed loops print
+    // nothing, keeping the line set stable for existing parsers).
+    let elem_steps = ap_codegen_native::runtime::tier1_elem_steps();
+    if elem_steps > 0 {
+        eprintln!("[TIER1-ELEM-STEPS] steps={elem_steps}");
+    }
+    // P09 D7 (raw-smi dict-cursor pull): the raw-path selection counter
+    // (advances once per element the raw seam CLAIMED). Flat under
+    // APX_NO_RAW_ITER=1 while ELEM-STEPS advances — the A/B proof.
+    let raw_steps = ap_codegen_native::runtime::tier1_raw_steps();
+    if raw_steps > 0 {
+        eprintln!("[TIER1-RAW-STEPS] steps={raw_steps}");
+    }
+    // gh #196 (raw-pull extension to values()): the values-path selection
+    // counter — same A/B contract as RAW-STEPS (flat under
+    // APX_NO_RAW_ITER=1 while ELEM-STEPS advances).
+    let raw_val_steps = ap_codegen_native::runtime::tier1_raw_val_steps();
+    if raw_val_steps > 0 {
+        eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
     }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
     // lock-free-serve share of eligible dict reads).

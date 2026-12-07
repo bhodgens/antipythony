@@ -1,0 +1,35 @@
+{
+  "shape": "dict_iter_dedicated (for k in d: n += 1, smi-keyed, 32768 keys, adaptive tier, function-local — the /private/tmp/d5_hot.py harness pattern)",
+  "date": "2026-12-06",
+  "leaf": "P09 D7 raw-smi dict-cursor pull",
+  "branch": "plan/d7-rawcursor @ 39667511",
+  "load": "quiet window (uptime load avg < 5; no parallel cargo during runs)",
+  "method": "3-run medians of best-of-5 per process; identical binary for ON/OFF (APX_NO_RAW_ITER=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14)",
+  "runs_ms": {
+    "cpython_314": [0.43712, 0.43483, 0.43017],
+    "ap_raw_on": [0.76521, 0.76521, 0.75433],
+    "ap_boxed_no_raw": [1.19971, 1.22025, 1.20263]
+  },
+  "medians_ms": {
+    "cpython_314": 0.4348,
+    "ap_raw_on": 0.7652,
+    "ap_boxed_no_raw": 1.2026
+  },
+  "ratio_vs_cpython": {
+    "ap_raw_on": 0.568,
+    "ap_boxed_no_raw": 0.362
+  },
+  "raw_win_vs_boxed": 1.572,
+  "bar": {
+    "target": ">= 0.5x vs CPython (from D5's 0.376x)",
+    "verdict": "PASS (0.568x)"
+  },
+  "counter_proof": {
+    "APX_TIER_STATS lines on the same run": {
+      "raw_wired": ["[TIER1-ELEM-STEPS] steps=1732608", "[TIER1-RAW-STEPS] steps=1732608"],
+      "raw_disabled": ["[TIER1-ELEM-STEPS] steps=1732608", "(no [TIER1-RAW-STEPS] line — flat at 0)"]
+    },
+    "reading": "identical ELEM counts on/off prove identical loop execution; the RAW counter advancing to the same total with the seam wired proves every typed element was claimed by the raw path (zero boxed Values minted per element — tier1_d7_rawcursor.rs's d7_raw_claim_no_box_alloc pins the same contract at the helper level with an explicit boxed-pull counter)"
+  },
+  "p09_dict_row_note": "tests/bench/primitive/probes/p09_dict.py dict.iter_32k row measures the SAME shape at 32000 keys; the D7 win applies identically (the raw path claims every even-id DictCursor iteration). This file records the dedicated-shape A/B; the p09 row itself is unchanged (its harness drives it through call_function dispatch)."
+}

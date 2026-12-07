@@ -1,0 +1,43 @@
+{
+  "shape": "dict_values_iter_dedicated (for v in d.values(): n += 1, smi-valued, 32768 keys, adaptive tier, function-local named workload — the /private/tmp/values_harness.py pattern, gh #259's repro)",
+  "date": "2026-12-06",
+  "leaf": "gh #259 values() tier-up fix (branch fix/259-valuestier @ this commit)",
+  "root_cause": "block_prefix_eligible rejected the values prefix block (LoadAttr(\"values\") + zero-arg Call(view)) — region_prefix_admissible demoted the for-head region every compile → compile_tier1 returned Ok(None) → the values harness was permanently DISABLED at tier-up. The raw values machinery (DictValuesCursor arm, RawSmiStep::SmiVal, TIER1_RAW_VAL_STEPS) was fully wired but dead-coded.",
+  "fix": "region.rs: admit LoadAttr + the zero-arg Call whose callee is a same-block LoadAttr result (the dict-view mint) into the boxed prefix (re-run safety = the IterNew/dict() precedent); clif.rs emit_prefix_block: emit both insts through the existing boxed helpers with the twin's site ids/name table.",
+  "branch": "fix/259-valuestier",
+  "load": "quiet window; no parallel cargo during runs",
+  "method": "3-run medians of best-of-5 per process; identical binary for ON/OFF (APX_NO_RAW_ITER=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14)",
+  "runs_ms": {
+    "cpython_314": [0.43929, 0.44963, 0.44304],
+    "ap_raw_on": [0.99713, 0.99396, 0.95942],
+    "ap_boxed_no_raw": [1.40967, 1.44121, 1.47025],
+    "ap_pre_fix_disabled": 4.18
+  },
+  "medians_ms": {
+    "cpython_314": 0.443,
+    "ap_raw_on": 0.994,
+    "ap_boxed_no_raw": 1.441
+  },
+  "ratio_vs_cpython": {
+    "ap_raw_on": 0.447,
+    "ap_boxed_no_raw": 0.307
+  },
+  "raw_win_vs_boxed": 1.45,
+  "fix_win_vs_disabled": 4.2,
+  "bar": {
+    "target": "tier1>=1 retained>=1, ~0.74ms-level (keys-path level, down from 3.9ms), RAW_VAL_STEPS counter-proven",
+    "verdict": "PASS — tier1=1 retained=1; 0.99ms (keys harness measured 0.77-0.78ms on this window, same machinery class); [TIER1-RAWVAL-STEPS] steps=98304 = 32768 x 3 iterations"
+  },
+  "counter_proof": {
+    "APX_TIER_STATS lines on the same runs": {
+      "raw_wired": ["[TIER1-ELEM-STEPS] steps=98304", "[TIER1-RAWVAL-STEPS] steps=98304", "[TIERUP-STATS] tier0=0 queued=0 tier1=1 deferred=0 disabled=0 retained=1"],
+      "raw_disabled": ["[TIER1-ELEM-STEPS] steps=98304", "(no [TIER1-RAWVAL-STEPS] line — flat at 0)", "[TIERUP-STATS] tier0=0 queued=0 tier1=1 deferred=0 disabled=0 retained=1"]
+    },
+    "reading": "identical ELEM counts on/off prove identical loop execution; the RAWVAL counter advancing to the same total with the seam wired proves every typed element was claimed on the DictValuesCursor raw path (zero boxed Values minted per element; tier1_d7_rawcursor.rs::d196_values_claim_no_box_alloc pins the same contract at the helper level)"
+  },
+  "keys_reference_same_window": {
+    "keys_harness_ms": 0.771,
+    "note": "the keys shape (raw on) on the same binary/window: tier1=1, [TIER1-RAW-STEPS] steps=98304 — the values path now runs at the keys machinery class"
+  },
+  "exactness": "d7_rawcursor.py differential battery (13 values shapes + 14 keys shapes) byte-exact vs CPython 3.14 under BOXED and adaptive tiers post-fix; new pins crates/ap-codegen-native/tests/tier1_values_tierup.rs (prefix admitted + compiles; arg'd prefix call stays fail-closed boxed)."
+}
