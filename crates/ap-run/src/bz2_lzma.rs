@@ -31,8 +31,13 @@ use crate::builtins_modules::{current_interp, s, BResult};
 use crate::Flow;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
-use ap_obj::value::{PyString, Value};
+use ap_obj::value::{PyList, PyString, Value};
 use std::io::{BufReader, Write};
+
+/// gh #238: list literal for module-level `__all__` faces.
+fn list_val(items: Vec<Value>) -> Value {
+    Value::List(PyList::from_vec(items))
+}
 
 fn i(n: i64) -> Value {
     crate::builtins_modules::i(n)
@@ -78,6 +83,33 @@ pub fn build_bz2(_interp: &crate::frame::Interpreter) -> Value {
     ] {
         crate::builtins_modules::fn1(&ns, "bz2", n);
     }
+    // gh #238: module attrs bz2.py's module-level names expose. CPython 3.14
+    // has NO top-level `error` on bz2 (OSError is raised directly) — ours is
+    // kept deliberately (see the install_error_class note below) and pinned
+    // as the one divergence in the differential suite.
+    for (k, v) in [("_MODE_READ", 1i64), ("_MODE_WRITE", 3)] {
+        let _ = ns.set(s(k), i(v));
+    }
+    let _ = ns.set(
+        s("__all__"),
+        list_val(vec![
+            s("BZ2File"),
+            s("BZ2Compressor"),
+            s("BZ2Decompressor"),
+            s("open"),
+            s("compress"),
+            s("decompress"),
+        ]),
+    );
+    let _ = ns.set(s("__author__"), s("Nadeem Vawda <nadeem.vawda@gmail.com>"));
+    // bz2.py has the same `import io, os` block lzma.py does (its own
+    // _streams.py lives in compression/_common, sharing io/os attrs).
+    let _ = ns.set(s("io"), crate::builtins_modules::module_attr_for("io"));
+    let _ = ns.set(s("os"), crate::builtins_modules::module_attr_for("os"));
+    // CPython 3.14 has NO top-level `error` on bz2 (OSError is raised
+    // directly); ours stays because the one-shot surface raises bz2.error and
+    // the vendored shim documents `except bz2.error` — issue #238 extra-face
+    // ruling: kept deliberately, pinned in the differential suite.
     install_error_class(&ns, "bz2", "OSError");
     crate::builtins_modules::finish(m, ns)
 }
@@ -247,10 +279,10 @@ pub fn build_lzma(_interp: &crate::frame::Interpreter) -> Value {
         ("MF_HC4", 4),
         ("MF_BT2", 18),
         ("MF_BT3", 19),
-        ("MF_BT4", 34),
+        ("MF_BT4", 20),
         // CPython's filter ids are the liblzma LZMA_FILTER_* values
-        // (FILTER_LZMA1 carries the 1<<62 reserved bit).
-        ("FILTER_LZMA1", (1u64 << 62) as i64 | 0x40000_0001u64 as i64),
+        // (FILTER_LZMA1 carries the 1<<62 reserved bit: 0x4000000000000001).
+        ("FILTER_LZMA1", (1u64 << 62) as i64 | 1),
         ("FILTER_LZMA2", 33),
         ("FILTER_DELTA", 3),
         ("FILTER_X86", 4),
@@ -259,7 +291,6 @@ pub fn build_lzma(_interp: &crate::frame::Interpreter) -> Value {
         ("FILTER_ARM", 7),
         ("FILTER_ARMTHUMB", 8),
         ("FILTER_SPARC", 9),
-        ("FILTER_RISCV", 10),
     ] {
         let _ = ns.set(s(k), i(v));
     }
@@ -274,6 +305,64 @@ pub fn build_lzma(_interp: &crate::frame::Interpreter) -> Value {
     ] {
         crate::builtins_modules::fn1(&ns, "lzma", n);
     }
+    // gh #238: module attrs lzma.py's import block exposes (builtins, io, os)
+    // plus the _MODE_* stream-state constants and __all__. The Rust-native
+    // _encode_filter_properties/_decode_filter_properties pair CPython's
+    // _lzma C module exposes stays OUT until RAW-filter encode/decode lands
+    // (they are functions on the C accelerator, not constants — tracked with
+    // the lzma filter work). FILTER_RISCV is dropped from the const table:
+    // Homebrew 3.14.7's liblzma predates the RISCV filter and dir(lzma) must
+    // not carry the extra face.
+    for (k, v) in [("_MODE_READ", 1i64), ("_MODE_WRITE", 3)] {
+        let _ = ns.set(s(k), i(v));
+    }
+    let _ = ns.set(
+        s("builtins"),
+        crate::builtins_modules::module_attr_for("builtins"),
+    );
+    let _ = ns.set(s("io"), crate::builtins_modules::module_attr_for("io"));
+    let _ = ns.set(s("os"), crate::builtins_modules::module_attr_for("os"));
+    let _ = ns.set(
+        s("__all__"),
+        list_val(vec![
+            s("CHECK_NONE"),
+            s("CHECK_CRC32"),
+            s("CHECK_CRC64"),
+            s("CHECK_SHA256"),
+            s("CHECK_ID_MAX"),
+            s("CHECK_UNKNOWN"),
+            s("FILTER_LZMA1"),
+            s("FILTER_LZMA2"),
+            s("FILTER_DELTA"),
+            s("FILTER_X86"),
+            s("FILTER_IA64"),
+            s("FILTER_ARM"),
+            s("FILTER_ARMTHUMB"),
+            s("FILTER_POWERPC"),
+            s("FILTER_SPARC"),
+            s("FORMAT_AUTO"),
+            s("FORMAT_XZ"),
+            s("FORMAT_ALONE"),
+            s("FORMAT_RAW"),
+            s("MF_HC3"),
+            s("MF_HC4"),
+            s("MF_BT2"),
+            s("MF_BT3"),
+            s("MF_BT4"),
+            s("MODE_FAST"),
+            s("MODE_NORMAL"),
+            s("PRESET_DEFAULT"),
+            s("PRESET_EXTREME"),
+            s("LZMACompressor"),
+            s("LZMADecompressor"),
+            s("LZMAFile"),
+            s("LZMAError"),
+            s("open"),
+            s("compress"),
+            s("decompress"),
+            s("is_check_supported"),
+        ]),
+    );
     install_error_class(&ns, "lzma", "Exception");
     crate::builtins_modules::finish(m, ns)
 }
@@ -407,7 +496,7 @@ fn parse_filters(filters: Option<&Value>, format: i64) -> Result<LzmaProps, Flow
                     props.pb = pb as u32;
                 }
             }
-            x if x == (1u64 << 62) as i64 + 0x40000_0001u64 as i64 => {
+            x if x == (1u64 << 62) as i64 | 1 => {
                 // FILTER_LZMA1 (only meaningful for FORMAT_ALONE/RAW-LZMA1)
                 if let Some(preset) = get_int("preset") {
                     check_preset(preset)?;
