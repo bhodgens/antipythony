@@ -2169,7 +2169,9 @@ pub fn call_method(
             Some(Ok(Value::Str(PyString::from_wtf8(out))))
         }
         // 02.03b-fix: int method surface (importlib pyc paths: .to_bytes).
-        (Value::Int(n), "to_bytes") => {
+        // gh #216: bool receivers accepted — bool IS int (True.to_bytes(1,
+        // "big") == b"\x01"). `as_int()` is the numeric view (bool -> Smi).
+        (Value::Int(_), "to_bytes") | (Value::Bool(_), "to_bytes") => {
             let len = one_arg(args)
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
@@ -2181,7 +2183,9 @@ pub fn call_method(
                     _ => None,
                 })
                 .unwrap_or_else(|| "big".to_string());
-            let i64v = n.to_i64().unwrap_or(0);
+            // gh #216: the numeric view accepts bool receivers —
+            // True.to_bytes(1, "big") == b"\x01".
+            let i64v = obj.as_int().and_then(|n| n.to_i64()).unwrap_or(0);
             let mut out = Vec::with_capacity(len.max(0));
             match byteorder.as_str() {
                 "little" => {
@@ -2197,12 +2201,37 @@ pub fn call_method(
             }
             Some(Ok(Value::Bytes(Gc::new(out))))
         }
-        (Value::Int(n), "bit_length") => {
-            let i64v = n.to_i64().unwrap_or(0).unsigned_abs();
+        // gh #216: bit_length accepts bool receivers too (True.bit_length()
+        // == 1). `as_int()` is the numeric view; the Smi arm reproduces the
+        // CPython "bits in |v|" definition (0 -> 0, True -> 1).
+        (Value::Int(_), "bit_length") | (Value::Bool(_), "bit_length") => {
+            let i64v = obj.as_int().and_then(|n| n.to_i64()).unwrap_or(0);
+            let i64v = i64v.unsigned_abs();
             Some(Ok(Value::Int(ap_obj::Int::from_i64(
                 64 - i64v.leading_zeros() as i64,
             ))))
         }
+        // gh #216: numbers-ABC members — int/bool receivers; the read
+        // NORMALIZES TO INT (True.real == 1 with type int per oracle:
+        // `type(True.numerator) is int`). `conjugate` stays a method and
+        // returns the int (not the bool).
+        (Value::Int(_) | Value::Bool(_), "real")
+        | (Value::Int(_) | Value::Bool(_), "imag")
+        | (Value::Int(_) | Value::Bool(_), "numerator")
+        | (Value::Int(_) | Value::Bool(_), "denominator")
+        | (Value::Int(_) | Value::Bool(_), "conjugate") => {
+            let v = obj.as_int().unwrap_or_else(|| ap_obj::Int::from_i64(0));
+            let v = match name {
+                "imag" => ap_obj::Int::from_i64(0),
+                "denominator" => ap_obj::Int::from_i64(1),
+                _ => v,
+            };
+            Some(Ok(Value::Int(v)))
+        }
+        (Value::Float(x), "real") | (Value::Float(x), "conjugate") => {
+            Some(Ok(Value::Float(*x)))
+        }
+        (Value::Float(_), "imag") => Some(Ok(Value::Float(0.0))),
         (Value::Bytes(_), "from_bytes") | (Value::Int(_), "from_bytes") => None,
         (Value::Str(s), "encode") => {
             // gh #186: str.encode signature (encoding='utf-8',

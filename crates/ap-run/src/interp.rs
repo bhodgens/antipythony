@@ -17774,6 +17774,51 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
     if name == "_value_" && matches!(obj, Value::Str(_) | Value::Int(_) | Value::Bool(_)) {
         return Ok(Some(obj.clone()));
     }
+    // ==== gh #216: numbers-ABC contract members on primitive receivers ====
+    // int/float/bool carry real/imag/numerator/denominator as plain
+    // attributes (numbers.Real contract; bool inherits the int surface).
+    // Byte-exact pins vs the 3.14.7 oracle: (5).real == 5, (5).imag == 0,
+    // (5).numerator == 5, (5).denominator == 1, True.numerator == 1 with
+    // type INT (CPython's descriptor normalizes to int, not bool),
+    // (1.5).conjugate() == 1.5. `conjugate` stays a METHOD — the BoundMethod
+    // mint falls through to the (pyint/pyfloat, name) surface in
+    // builtins_modules; here the attribute VALUE arms answer the data members.
+    if matches!(name, "real" | "imag" | "numerator" | "denominator") {
+        match obj {
+            // int x: real == numerator == x, imag == 0, denominator == 1 —
+            // normalized to INT (True.real == 1 with type int per oracle).
+            Value::Bool(b) => {
+                let v = i64::from(*b);
+                if name == "imag" {
+                    return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                }
+                if name == "denominator" {
+                    return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
+                }
+                return Ok(Some(Value::Int(ap_obj::Int::from_i64(v))));
+            }
+            Value::Int(n) => {
+                if name == "imag" {
+                    return Ok(Some(Value::Int(ap_obj::Int::from_i64(0))));
+                }
+                if name == "denominator" {
+                    return Ok(Some(Value::Int(ap_obj::Int::from_i64(1))));
+                }
+                return Ok(Some(Value::Int(n.clone())));
+            }
+            Value::Float(x) => {
+                if name == "imag" {
+                    return Ok(Some(Value::Float(0.0)));
+                }
+                if name == "denominator" {
+                    return Ok(Some(Value::Float(*x)));
+                }
+                return Ok(Some(Value::Float(*x)));
+            }
+            _ => {}
+        }
+    }
+    // ==== gh #216 end (numbers-ABC members) ====
     // 02.03b: member.__init__(...) on a str/int enum member — no-op
     // callable (object.__init__ semantics).
     if name == "__init__"
@@ -17852,6 +17897,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 _ => 2,
             };
             return Ok(Some(Value::Int(ap_obj::Int::from_i64(ints[idx]))));
+        }
+        // gh #218: range.count / range.index — mint through the SAME
+        // (pyrange, name) BoundMethod markers every other builtin-value
+        // surface uses; the dispatcher routes them to the call_builtin_values
+        // arms. byte-exact pins: range(3).count(1) == 1, range(3).index(2)
+        // == 2, ValueError "range.index(x): x not in range" on a miss.
+        if o.kind == ap_obj::ObjKind::Range && matches!(name, "count" | "index") {
+            let bm = ap_obj::PyObject::with_self(
+                ap_obj::ObjKind::BoundMethod,
+                format!("pyrange.{name}"),
+                obj.clone(),
+            );
+            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                crate::builtins_modules::marker_pub(&format!("pyrange.{name}")),
+            );
+            return Ok(Some(Value::Obj(bm)));
         }
     }
     // T2 (pluggy HookSpec.__init__ reads unwrap(bound).__defaults__):
