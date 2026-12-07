@@ -40,6 +40,16 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         }
         return Some(Value::Int(ap_obj::int::Int::from_i64(0)));
     }
+    // t5-scalar R10: the DICT BLOCK face (the PyDict_New mint — numpy's
+    // `_global_pytype_to_type_dict` `__common` cache). The block START is
+    // a PyDictObject head (ma_used/ma_keys words), never a PayloadSlot;
+    // restore the Dict from the mapped payload CeObject instead.
+    if crate::exports_pyfunc::is_pydict_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pydict_block_payload(h) {
+            return to_value(ce);
+        }
+        return Some(Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // T5 reprdef leaf: the membership gate. Foreign PyObject pointers (real
     // libtorch objects arriving through pybind's repr/str walk) are NOT
     // CeObjects; borrowing their words produced the garbage-payload SIGBUS

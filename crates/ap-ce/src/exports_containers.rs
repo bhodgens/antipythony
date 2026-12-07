@@ -42,6 +42,13 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
     if h.is_null() {
         return None;
     }
+    // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint). The block
+    // START is a PyDictObject head — its +0x10 word is ma_used, never a
+    // PayloadSlot; borrow the co-allocated CeObject's Dict payload instead.
+    if crate::exports_pyfunc::is_pydict_block(h) {
+        // SAFETY: h passed is_pydict_block (a live minted block).
+        return unsafe { crate::exports_pyfunc::pydict_block_ns(h) };
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -392,7 +399,15 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
         return -1;
     }
     match d.set(kv, vv) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // t5-scalar R10: keep the dict block's ma_used@0x10 in lockstep
+            // (the block face routes through the same dict_of payload).
+            if crate::exports_pyfunc::is_pydict_block(mp as CeHandle) {
+                // SAFETY: mp passed is_pydict_block.
+                unsafe { crate::exports_pyfunc::pydict_block_sync_used(mp as CeHandle) };
+            }
+            0
+        }
         Err(e) => {
             err_set(e.class, e.message);
             -1

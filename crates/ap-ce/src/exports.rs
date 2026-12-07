@@ -719,7 +719,14 @@ pub unsafe extern "C" fn PyList_Append(o: PyObjPtr, v: PyObjPtr) -> c_int {
 /// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_New() -> PyObjPtr {
-    new_handle(CeKind::Dict, CePayload::Dict(ap_obj::dict::PyDict::new())) as PyObjPtr
+    // t5-scalar R10 (the R7 face (a) identity fix): the DICT-BLOCK face.
+    // numpy's `_global_pytype_to_type_dict` (`__common` cache, so+0x32c9c8)
+    // is a PyDict_New() dict cached in a .so static for the process lifetime;
+    // the CeObject-token mint made that static hold a word foreign code
+    // walks as a PyDictObject head (the stale-cache SIGSEGV face). The
+    // layout-backed block keeps the cached word identity-stable and the
+    // head words macro-true.
+    crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new()) as PyObjPtr
 }
 
 ///
@@ -749,6 +756,22 @@ pub unsafe extern "C" fn PyDict_SetItemString(o: PyObjPtr, k: *const c_char, v: 
     // legal C, and to_value on the SAME handle would need this lock's read
     // side — write-then-read on one thread blocks forever.
     let val = crate::value_conv::to_value(v as CeHandle).unwrap_or(ap_obj::value::Value::None);
+    // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint) — route the
+    // set through the block's payload CeObject and keep ma_used in lockstep.
+    if crate::exports_pyfunc::is_pydict_block(h) {
+        // SAFETY: h passed is_pydict_block (a live minted block); k was
+        // null-checked/NUL-terminated above.
+        let ns = unsafe { crate::exports_pyfunc::pydict_block_ns(h) };
+        if let Some(d) = ns {
+            let _ = d.set(
+                ap_obj::value::Value::Str(ap_obj::value::PyString::new(key)),
+                val,
+            );
+            // SAFETY: h passed is_pydict_block.
+            unsafe { crate::exports_pyfunc::pydict_block_sync_used(h) };
+            return 0;
+        }
+    }
     // SAFETY: k was null-checked and is NUL-terminated (PyDict_SetItemString
     // contract), so from_ptr is in-bounds; h is a live minted handle, the
     // deref valid, the borrow_mut short (worker-serialization protocol).
