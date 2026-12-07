@@ -9,9 +9,9 @@ decimal int<->str kernels in ap-obj/int.rs + builtins.rs parse_int_str.
   correctness -- byte-exact vs CPython 3.14 across u64-limb boundaries,
     partial top limbs, random multi-limb magnitudes, signs, smi edges,
     round-trip str->int->str, and base 0/2..36 parsing incl. 0x/0o/0b
-    prefixes and underscore rules (error-message texts for whitespace-only
-    input and int("10", 0) prefix inference are known separate divergences
-    and are excluded);
+    prefixes and underscore rules (the gh #257 divergences -- whitespace-only
+    echo and int("10", 0) prefix inference -- are FIXED; face 3 now pins
+    the exact error-TEXT digests, not just the classification);
   perf -- best-of-5 in-process timing ratio vs CPython (fix_hexint shape):
       str(big)  floor 1.4x   (measured 2.04x, M2 Ultra, 2026-12-06,
                               49152-digit magnitude)
@@ -100,21 +100,25 @@ for base in [0, 2, 8, 10, 16, 36]:
 print(h)
 h = 0
 
-# face 3: error classification for well-formed-but-invalid inputs
-# (whitespace-only echo divergence is known/filed; those inputs excluded)
-for s in ["", "abc", "1_2_3", "1__2", "_1", "1_", "0x10", "12.5", "+-1"]:
+# face 3: error classification AND exact error TEXT (gh #257 fixed the
+# whitespace echo and base-0/base-range texts, so the digest now covers the
+# full messages, including the repr-quoted raw input).
+for s in ["", "abc", "1_2_3", "1__2", "_1", "1_", "0x10", "12.5", "+-1",
+          " ", "\t", "010", "0_10", "00x10", "0x_f", "0b_11", "10"]:
     try:
-        int(s)
-        feed("OK")
-    except ValueError:
-        feed("VE")
+        v = int(s)
+        feed(str(v))
+    except ValueError as e:
+        feed("VE:" + str(e))
     feed("\x00")
-for args in [("zz", 36), ("10", 1), ("10", 37), ("0x10", 16)]:
+for args in [("zz", 36), ("10", 1), ("10", 37), ("0x10", 16), ("10", 0),
+             ("0x10", 0), ("0b11", 0), ("0o17", 0), ("ff", 0), ("-0x10", 0),
+             ("gg", 16), ("  x  ", 16)]:
     try:
-        int(*args)
-        feed("OK")
-    except ValueError:
-        feed("VE")
+        v = int(*args)
+        feed(str(v))
+    except ValueError as e:
+        feed("VE:" + str(e))
     feed("\x00")
 print(h)
 '''
