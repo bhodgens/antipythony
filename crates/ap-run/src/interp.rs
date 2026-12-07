@@ -14807,6 +14807,26 @@ pub(crate) fn gen_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> 
         .take();
     let r = crate::generators::resume_live(interp, id, crate::generators::GenInput::Close);
     match r {
+        // gh #187 (tree tier, generator neighbor): the Err arms MUST come
+        // first — the old `outcome_val =>` binding was irrefutable and
+        // shadowed the Err(Flow::Raise) arm below, so a finally that RAISED
+        // during close() was consumed as a clean close (`it.close()` after a
+        // raising finally returned None and the ValueError vanished; CPython
+        // propagates it to the close() caller, chaining GeneratorExit as
+        // __context__). Ordering only: GeneratorExit/StopIteration stay
+        // absorbed, everything else propagates.
+        Err(Flow::Raise(e)) => {
+            // GeneratorExit (clean unwinding: close() returns None) and
+            // StopIteration (exhausted body) both complete the close. These
+            // paths CONSUMED the staged error (it IS the surfaced Flow), so
+            // the fiber's slot is already drained by the resumer's take.
+            if e.class == "GeneratorExit" || e.class == "StopIteration" {
+                Ok(())
+            } else {
+                Err(Flow::Raise(e))
+            }
+        }
+        Err(other) => Err(other),
         outcome_val => {
             // L10 (memperf M3): a close-driven unwind may stage the body's
             // exit as a pending error that close() consumes as "done". A
@@ -14825,18 +14845,6 @@ pub(crate) fn gen_close(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> 
             }
             Ok(())
         }
-        Err(Flow::Raise(e)) => {
-            // GeneratorExit (clean unwinding: close() returns None) and
-            // StopIteration (exhausted body) both complete the close. These
-            // paths CONSUMED the staged error (it IS the surfaced Flow), so
-            // the fiber's slot is already drained by the resumer's take.
-            if e.class == "GeneratorExit" || e.class == "StopIteration" {
-                Ok(())
-            } else {
-                Err(Flow::Raise(e))
-            }
-        }
-        Err(other) => Err(other),
     }
 }
 
