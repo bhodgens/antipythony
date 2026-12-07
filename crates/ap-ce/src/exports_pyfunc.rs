@@ -343,29 +343,44 @@ pub fn foreign_type_name(h: CeHandle) -> Option<String> {
     // T5-CPPFN round-3: tp_name is at +0x18 in the 3.14 PyTypeObject
     // (offsetof-probed: PyObject_VAR_HEAD is 24 bytes). The old +0x10
     // offset read the ob_size slot — always 0 on our mints.
-    // SAFETY: callers pass h after is_foreign_type_object matched the PyType_Type
-    // cell — a real PyTypeObject has PyObject_VAR_HEAD (24 bytes), so +0x18 is
-    // inside the mapped header; the word is only range-gated and scanned below.
+    //
+    // t5-scalar R18: the byte walk is now FAULT-FREE (the shim's
+    // vm_read_overwrite cstr probe + a per-byte vm_read wrapper).
+    // Ground truth (fix-t5-r17 A/B matrix): after the walk_meta +0x8 flip
+    // passes numpy's FromSpec identity check, PyErr_Format %S in
+    // PyArray_InitializeCasts formats an object whose tp_name word is a
+    // PLAUSIBLE-but-UNMAPPED heap pointer (0x73fa06e90 — passes the
+    // >= 0x1000 gate, faults on the raw byte deref; SEGV 3/3). A range
+    // gate cannot classify mapped-vs-unmapped — only vm_read can.
+    // Byte-exact: readable strings answer identically; unreadable words
+    // take the existing None contract (the caller's opaque fallback).
+    unsafe extern "C" {
+        /// 1 = addr holds a readable printable NUL-terminated C string
+        /// (<= 255 bytes), 0 = unmapped/garbage (fault-free).
+        fn apx_cstr_plausible(addr: usize) -> i32;
+        /// Fault-free single-byte read: *ok = 1 and *out = the byte on
+        /// success, *ok = 0 when unmapped (fault-free).
+        fn apx_read_byte(addr: usize, ok: *mut i32, out: *mut u8);
+    }
     let tp_name = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
     if tp_name < 0x1000 {
         return None;
     }
-    // SAFETY: tp_name passed the plausibility gate; a live NUL-terminated
-    // C string per the PyTypeObject ABI (bounded scan: type names are
-    // short — a corrupt word cannot run away further than 1K).
+    // SAFETY: the shim probes with vm_read_overwrite (never faults).
+    if unsafe { apx_cstr_plausible(tp_name) } != 1 {
+        return None;
+    }
     let mut bytes = Vec::new();
-    // SAFETY: tp_name passed the >=0x1000 plausibility gate; the PyTypeObject ABI
-    // says it points at a live NUL-terminated C string — the walk is bounded at
-    // 1024 bytes so a corrupt word cannot run away past the scan window.
     unsafe {
-        let mut p = tp_name as *const u8;
-        for _ in 0..1024 {
-            let b = *p;
-            if b == 0 {
+        for i in 0..1024usize {
+            let mut ok: i32 = 0;
+            let mut b: u8 = 0;
+            // SAFETY: fault-free vm_read_overwrite-backed read (the shim).
+            apx_read_byte(tp_name + i, &mut ok, &mut b);
+            if ok != 1 || b == 0 {
                 break;
             }
             bytes.push(b);
-            p = p.add(1);
         }
     }
     if bytes.is_empty() {

@@ -714,6 +714,45 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: PyObjPtr, b: PyObjPtr) -> c_int {
     if a == b {
         return 1;
     }
+    // t5-scalar R17 — the walk_meta SHELL face. Ground truth (lldb on
+    // PyArrayMethod_FromSpec_int, 2026-12-07): the identity check is
+    // `ldr x0,[entry+8]; cmp x0,&PyArrayDTypeMeta_Type; b.eq pass; else
+    // bl PyType_IsSubtype(entry->ob_type, &PyArrayDTypeMeta_Type); cbnz
+    // pass; else PyErr_Format "ArrayMethod provided object %R is not a
+    // DType"`. The dtypes-tuple entry that fails IS the walk_meta SHELL
+    // (the R16 walk-shell indirection: word0 = discover, +0x8 =
+    // &PyArrayDescr_TypeFull, +0x3c8 = walk_slots, +0x3a8 = the LONG
+    // singleton, +0x100 = &PyArrayDTypeMeta_Type per the R17 face). The
+    // shell is NOT a foreign CPython-layout TYPE in the shim probe's
+    // sense (its +0x18 tp_name word is 0), so without this arm the gate
+    // below answered 0 and the check raised the R16 classified
+    // TypeError. A/B ground truth: flipping the shell's +0x8 to
+    // &PyArrayDTypeMeta_Type PASSES the static compare directly but
+    // moves the stop into a SIGNAL exit (SEGV on the PyErr_Format %S
+    // repr walk in InitializeCasts, rc=139 3/3) — so the +0x8 flip is
+    // UNLANDED; this IsSubtype arm carries the CPython-faithful
+    // base-chain answer for the shell (returns TRUE when the queried
+    // metatype is on the shell's +0x100 base chain) WITHOUT touching
+    // the +0x8 walk word. Byte-exact: only an a == walk_meta call
+    // takes this arm; every other call is byte-identical to R16.
+    let shell = crate::state::numpy_walk_shells().0 as usize;
+    if a as usize == shell && shell > 0x10000 {
+        // Base-chain walk (8 hops, CPython depth guard): the shell's
+        // +0x100 = &PyArrayDTypeMeta_Type (the R17 state.rs face), so
+        // `PyType_IsSubtype(shell, &PyArrayDTypeMeta_Type)` answers TRUE
+        // through the SAME base-chain branch the real dtypemetas use.
+        let mut cur = unsafe { std::ptr::read_unaligned((shell + 0x100) as *const usize) };
+        for _ in 0..8 {
+            if cur < 0x1000 {
+                break;
+            }
+            if cur == b as usize {
+                return 1;
+            }
+            cur = unsafe { std::ptr::read_unaligned((cur + 0x100) as *const usize) };
+        }
+        return 0;
+    }
     // SAFETY: fault-free vm_read_overwrite discriminator (the shim).
     if unsafe { apx_foreign_cpython_type(a) } == 1 {
         // Foreign CPython-layout type: compare against b only when b is our

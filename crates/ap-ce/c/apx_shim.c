@@ -451,6 +451,36 @@ int apx_foreign_cpython_type(const void *obj) {
     return 0;
 }
 
+/* t5-scalar R18: fault-free single-byte read for the foreign_type_name
+ * tp_name byte walk (exports_pyfunc.rs). The walk used a raw deref after
+ * only a >=0x1000 range gate; the fix-t5-r17 A/B matrix caught a
+ * plausible-but-UNMAPPED tp_name word (0x73fa06e90) faulting 3/3 during
+ * PyErr_Format %S in PyArray_InitializeCasts. vm_read_overwrite answers
+ * KERN_INVALID_ADDRESS instead of faulting: *ok = 1 on a readable byte,
+ * 0 otherwise, and the byte rides back through the pointer out-param
+ * (a struct return would cross a Rust-extern ABI shape; the pointer
+ * form is plain and unambiguous). Byte value unspecified when *ok = 0. */
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out);
+
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
+    *ok = 0;
+    if (addr < 4096) {
+        return;
+    }
+    unsigned char buf[1];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)addr, (vm_size_t)1,
+        (vm_address_t)(uintptr_t)buf, &got);
+    if (kr != KERN_SUCCESS || got < 1) {
+        return;
+    }
+    if (out) {
+        *out = buf[0];
+    }
+    *ok = 1;
+}
+
 int apx_cstr_plausible(const void *addr) {
     if ((uintptr_t)addr < 4096) {
         return 0;
@@ -500,6 +530,14 @@ int apx_foreign_cpython_type(const void *obj) {
 int apx_cstr_plausible(const void *addr) {
     (void)addr;
     return 0;
+}
+
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
+    (void)addr;
+    (void)out;
+    if (ok) {
+        *ok = 0;
+    }
 }
 
 #endif /* __APPLE__ */
