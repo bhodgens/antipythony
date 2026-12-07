@@ -1184,7 +1184,7 @@ fn numpy_image_base_cell() -> &'static std::sync::OnceLock<usize> {
 /// callers must gate on walk_meta > 0x10000.
 pub fn numpy_walk_shells() -> (usize, usize) {
     static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    *SHELLS.get_or_init(|| {
+    let shells = *SHELLS.get_or_init(|| {
         let base = numpy_image_base();
         if base < 0x10000 || base & 0xfff != 0 {
             return (0, 0);
@@ -1202,11 +1202,28 @@ pub fn numpy_walk_shells() -> (usize, usize) {
             return (0, 0);
         }
         let discover = base + 0xd1038;
-        let descr_type_full = base + 0x301510;
+        let _descr_type_full = base + 0x301510; // retained: other arms use the constant's twin at fn scopes
         unsafe {
             std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
             std::ptr::write_unaligned((walk_meta + 0x0) as *mut u64, discover as u64);
-            std::ptr::write_unaligned((walk_meta + 0x8) as *mut u64, descr_type_full as u64);
+            // t5-scalar R18 — THE +0x8 FLIP RE-LANDED. R17 A/B ground
+            // truth: +0x8 = &PyArrayDTypeMeta_Type (base+0x302468) makes
+            // walk_meta PASS numpy's PyArrayMethod_FromSpec_int DType
+            // identity check (the static ob_type compare fires
+            // directly). The flip was unlanded in R17 because the check
+            // passing exposed a repr-side SEGV: PyErr_Format %S in
+            // PyArray_InitializeCasts walked an unmapped tp_name word
+            // through foreign_type_name's RAW deref (rc=139 3/3).
+            // R18 hardened that walk with the shim's fault-free
+            // vm_read_overwrite (exports_pyfunc.rs foreign_type_name —
+            // unreadable words now take the None contract), so this
+            // flip no longer costs a signal exit. R16's descr-type-full
+            // word is replaced by the metatype static per the R17
+            // priced-path ruling.
+            std::ptr::write_unaligned(
+                (walk_meta + 0x8) as *mut u64,
+                (base + 0x302468) as u64,
+            );
             std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
             // Pack's second hop: slots[0x30] = setitem. Seed it from the
             // real _pylongdtype_slots static so a non-blr slot reader sees
@@ -1231,8 +1248,72 @@ pub fn numpy_walk_shells() -> (usize, usize) {
                 "[descr-wire] walk shells meta={walk_meta:#x} slots={walk_slots:#x} word0={discover:#x}"
             );
         }
+        // t5-scalar R18 (the "A cast was already added" face): the shell
+        // needs an IDENTITY-STABLE to_value answer. numpy's
+        // AddCastingImplementation dedupes through the __common cache
+        // (PyDict_Contains → our PyDict_Contains → v_of(key) → to_value):
+        // a synthetic token per call (the UNMINTED arm) never hits, and
+        // a bare minted-flag routes the ZEROED shell payload into the
+        // borrow arms (the '<. object at ...>' garbage repr). The
+        // identity-cached-token face (the block_class_values pattern the
+        // foreign-type arm already uses): cache ONE Obj token per shell
+        // address and answer it from to_value BEFORE the UNMINTED arm.
+        // Registered here at shell creation; consumed in value_conv.rs.
+        {
+            let name = "numpy.walk_shell_meta";
+            let v = ap_obj::value::Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::Opaque,
+                name,
+            ));
+            crate::state::block_class_values()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(walk_meta, v);
+        }
         (walk_meta, walk_slots)
-    })
+    });
+    // t5-scalar R17 — THE DTYPE IDENTITY FACE, POST-INIT refresh (the
+    // registry is EMPTY at mint time — R15 ground truth — so the tp_base
+    // store cannot live inside the OnceLock closure; every later call
+    // (the identity-pack face re-enters per event) refreshes it once the
+    // classes are up). See the comment block inside the closure for the
+    // full ground truth: numpy's PyArrayMethod_FromSpec_int identity
+    // check falls through to PyType_IsSubtype([entry+8],
+    // &PyArrayDTypeMeta_Type); our IsSubtype walks the tp_base chain
+    // (+0x100), so giving the walk_meta shell a base = the real Int64
+    // DTypeMeta block makes `PyType_IsSubtype(shell, meta)` TRUE through
+    // numpy's OWN branch while every walk face (+0x8/word0/+0x3c8/
+    // +0x3a8/+0x30) stays byte-identical. The +0x100 word is only read
+    // by IsSubtype walks — never by the descr walks (their shape is
+    // [+8]->[+0x3c8]->[+0x1a8], R15 ground truth).
+    if shells.0 > 0x10000 {
+        // b in numpy's check is ALWAYS the metatype static itself
+        // (&PyArrayDTypeMeta_Type, base+0x302468 — the FromSpec check
+        // loads it from 0x2a1000+0x6f0). Point the shell's +0x100 base
+        // word straight at that static: our IsSubtype shell arm (the
+        // exports_pydantic face) walks THIS base chain, so
+        // `PyType_IsSubtype(shell, &PyArrayDTypeMeta_Type)` answers TRUE
+        // for every metatype query. The +0x100 word is only read by
+        // IsSubtype walks — never by the descr walks (their shape is
+        // [+8]->[+0x3c8]->[+0x1a8], R15 ground truth). The static itself
+        // is a REAL dtypemeta static in numpy's image — the base-chain
+        // identity is numpy's own memory, never a minted word.
+        let meta_static = numpy_image_base() + 0x302468;
+        if meta_static > 0x10000
+            && unsafe { std::ptr::read_unaligned((shells.0 + 0x100) as *const usize) }
+                != meta_static
+        {
+            unsafe {
+                std::ptr::write_unaligned((shells.0 + 0x100) as *mut u64, meta_static as u64);
+            }
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!(
+                    "[descr-wire] walk shell tp_base -> PyArrayDTypeMeta_Type {meta_static:#x}"
+                );
+            }
+        }
+    }
+    shells
 }
 
 /// t5-scalar R13: the numpy image slide base, as derived by the dladdr
@@ -1732,6 +1813,23 @@ pub fn from_value(v: &Value) -> CeHandle {
             new_handle(CeKind::List, CePayload::List(items))
         }
         Value::Dict(d) => new_handle(CeKind::Dict, CePayload::Dict(d.clone())),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "numpy.walk_shell_meta" => {
+            // t5-scalar R18 (the "A cast was already added" face): the
+            // walk_meta shell's token round-trips to the SHELL BLOCK
+            // itself (the identity economy — the __common cache dedupe
+            // in AddCastingImplementation must see the same PyObject*
+            // every crossing, or PyDict_Contains misses and numpy
+            // raises "A cast was already added"). Mirrors the
+            // heaptype_block_for_class_value reverse bridge.
+            let (meta, _slots) = crate::state::numpy_walk_shells();
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[descr-wire] from_value shell-token arm: meta={meta:#x}");
+            }
+            if meta > 0x10000 {
+                return meta as CeHandle;
+            }
+            new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))
+        }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Module => {
             let ns = o
                 .module_ns

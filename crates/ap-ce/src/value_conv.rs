@@ -119,6 +119,47 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         return Some(v);
     }
     if !crate::state::is_minted(h) {
+        // t5-scalar R18: the numpy walk shells (state::numpy_walk_shells)
+        // carry an identity-cached token (block_class_values) — answer it
+        // BEFORE the synthetic-token arm. Ground truth: AddCastingImpl's
+        // __common dedupe (PyDict_Contains) needs the SAME Value every
+        // call; a per-call synthetic never hits and numpy raises
+        // "A cast was already added" (the R17-B successor stop).
+        // SECOND FACE (the descr-key face): numpy's dedupe KEY is
+        // dtypes[0] — a descr-band STATIC whose ob_type was redirected
+        // to the walk_meta shell (+0x8 face). That descr is unminted and
+        // not in the cache — the synthetic arm answers a fresh
+        // '<foreign object at X>' Str per call, so the dedupe misses on
+        // the SECOND registration of the same cast pair. Cache ONE
+        // identity-stable token per descr address (keyed by ob_type ==
+        // walk_meta so only shell-typed descrs take this face).
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
+        {
+            let shell = crate::state::numpy_walk_shells().0 as usize;
+            if shell > 0x10000 {
+                // SAFETY: h passed is_plausible_handle — +0x8 is a mapped word.
+                let ob_type =
+                    unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+                if ob_type == shell {
+                    let v = Some(ap_obj::Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::Opaque,
+                        format!("numpy.walk_descr_{:#x}", h as usize),
+                    )));
+                    crate::state::block_class_values()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(h as usize, v.clone().unwrap());
+                    return v;
+                }
+            }
+        }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
             // T5 docstr (gh #185): identify the receiver — ob_type word, its
