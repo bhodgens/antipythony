@@ -1145,6 +1145,13 @@ pub(crate) fn finish(m: Gc<PyObject>, ns: Gc<PyDict>) -> Value {
 }
 
 pub(crate) fn marker(name: &str) -> Value {
+    marker_pub(name)
+}
+
+/// gh #218: public marker seam — interp.rs mints the pyrange.count/index
+/// BoundMethod markers through the same constructor as the native_attr
+/// layer (one shape, no duplicate logic).
+pub fn marker_pub(name: &str) -> Value {
     let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, name);
     Value::Obj(o)
 }
@@ -22431,9 +22438,8 @@ pub fn call_native(
             Some(r)
         }
         "codeop" => call_codeop(fname, args, kwargs),
-        "pystr" | "pydict" | "pylist" | "pybytes" | "pyint" | "pyset" | "pytuple" | "pyfloat" => {
-            call_builtin_values(mod_name, fname, args, kwargs)
-        }
+        "pystr" | "pydict" | "pylist" | "pybytes" | "pyint" | "pyset" | "pytuple" | "pyfloat"
+        | "pyrange" => call_builtin_values(mod_name, fname, args, kwargs),
         // 02.08-full part 1: UNBOUND builtin-type method access
         // (copy.py's cls.copy(x), importlib's str.join spellings). The
         // receiver arrives as args[0], which call_builtin_values already
@@ -23594,12 +23600,15 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             Value::List(_) => Some("pylist"),
             Value::Bytes(_) => Some("pybytes"),
             // 02.03b-fix: int method surface (to_bytes/bit_length).
-            Value::Int(_) => Some("pyint"),
+            // gh #216: bool IS int — the same (pyint, name) surface must mint
+            // for bool receivers (True.bit_length() previously SystemError'd).
+            Value::Int(_) | Value::Bool(_) => Some("pyint"),
             // 02.08-full part 1: set/frozenset, tuple, float surfaces.
             Value::Set(_) | Value::Frozen(_) => Some("pyset"),
             Value::Tuple(_) => Some("pytuple"),
             Value::Float(_) => Some("pyfloat"),
-            Value::Bool(_) => Some("pyint"),
+            // gh #218: range surface (count/index).
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some("pyrange"),
             _ => None,
         };
         if let Some(tag) = type_tag {
@@ -23755,6 +23764,18 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             // int extras.
             | ("pyint", "from_bytes")
             | ("pyint", "bit_count")
+            // gh #216: numbers-ABC contract members (int/float/bool).
+            | ("pyint", "real")
+            | ("pyint", "imag")
+            | ("pyint", "numerator")
+            | ("pyint", "denominator")
+            | ("pyint", "conjugate")
+            | ("pyfloat", "real")
+            | ("pyfloat", "imag")
+            | ("pyfloat", "conjugate")
+            // gh #218: range.count / range.index.
+            | ("pyrange", "count")
+            | ("pyrange", "index")
             | ("pyint", "__len__")
     )
 }
@@ -24427,6 +24448,127 @@ pub fn call_builtin_values(
                     ))
                 }
             }
+            // ==== gh #218: range.count / range.index ====
+            // CPython computes these arithmetically over the AP; `in` /
+            // membership semantics: x matches when any range VALUE == x
+            // (1 == 1.0 == True — True.count(1.0) == 1), start/stop/step
+            // respected for negative steps. ValueError message on a miss:
+            // "range.index(x): x not in range" (CPython 3.14.7 oracle).
+            ("pyrange", "count") => {
+                let (start, stop, step) = match &recv {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => {
+                        let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
+                        if ints.len() == 3 {
+                            (ints[0], ints[1], ints[2])
+                        } else {
+                            return Err(raise(
+                                "SystemError",
+                                format!(
+                                    "bad receiver for pydict fn {} (recv={}",
+                                    fname,
+                                    recv.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                let needle = match a(1) {
+                    Some(v) => v,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "count() takes exactly one argument (0 given)",
+                        ))
+                    }
+                };
+                let mut n: i64 = 0;
+                let mut cur = start;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    if py_eq(&Value::Int(ap_obj::Int::from_i64(cur)), &needle) {
+                        n += 1;
+                    }
+                    cur += step;
+                }
+                Ok(i(n))
+            }
+            ("pyrange", "index") => {
+                // gh #218: a NON-INT needle that can never match fails the
+                // int conversion FIRST — CPython reuses the shared
+                // sequence protocol message "sequence.index(x): x not in
+                // sequence" (not the range-specific one).
+                let is_intlike = match a(1) {
+                    Some(Value::Int(_)) | Some(Value::Bool(_)) | Some(Value::Float(_)) => true,
+                    _ => false,
+                };
+                let not_found_msg = if is_intlike {
+                    "range.index(x): x not in range"
+                } else {
+                    "sequence.index(x): x not in sequence"
+                };
+                let (start, stop, step) = match &recv {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => {
+                        let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
+                        if ints.len() == 3 {
+                            (ints[0], ints[1], ints[2])
+                        } else {
+                            return Err(raise(
+                                "SystemError",
+                                format!(
+                                    "bad receiver for pydict fn {} (recv={}",
+                                    fname,
+                                    recv.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                if a(2).is_some() || a(3).is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "range.index() takes exactly one argument (3 given)",
+                    ));
+                }
+                let needle = match a(1) {
+                    Some(v) => v,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "index() takes exactly one argument (0 given)",
+                        ))
+                    }
+                };
+                let mut idx: i64 = 0;
+                let mut cur = start;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    if py_eq(&Value::Int(ap_obj::Int::from_i64(cur)), &needle) {
+                        return Ok(i(idx));
+                    }
+                    cur += step;
+                    idx += 1;
+                }
+                Err(raise("ValueError", not_found_msg))
+            }
+            // ==== gh #218 end (range.count/index) ====
             ("pydict", "get") => {
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
@@ -24746,6 +24888,12 @@ pub fn call_builtin_values(
                 };
                 let out = match &recv {
                     Value::Int(n) => n.to_bytes_exact(len, little, signed),
+                    // gh #216: bool IS int — True.to_bytes(1, "big") == b"\x01".
+                    // i64::from(bool) is the numeric view; to_bytes_exact does
+                    // the exact CPython length/signedness validation on it.
+                    Value::Bool(b) => {
+                        ap_obj::Int::Smi(i64::from(*b)).to_bytes_exact(len, little, signed)
+                    }
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -24764,11 +24912,15 @@ pub fn call_builtin_values(
                 // pp2-int: real bit_length (the old stub did
                 // to_i64().unwrap_or(0) — every bigint beyond i64 read as 0).
                 // CPython: bit_length of 0 is 0, else bits in |v|.
+                // gh #216: bool receivers accepted (bool IS int —
+                // True.bit_length() == 1); the old Value::Int-only match
+                // rejected True with a SystemError leaking a Rust type name.
                 let nbits = match &recv {
                     Value::Int(n) => match n {
                         ap_obj::Int::Smi(v) => 64 - v.unsigned_abs().leading_zeros() as i64,
                         ap_obj::Int::Big(b) => b.magnitude().bits() as i64,
                     },
+                    Value::Bool(b) => 64 - i64::from(*b).unsigned_abs().leading_zeros() as i64,
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -28074,6 +28226,60 @@ pub fn call_builtin_values(
                     ),
                 ))
             }
+            // ==== gh #216: numbers-ABC contract members ====
+            // int/float/bool carry .real/.imag/.numerator/.denominator as
+            // plain attributes and .conjugate() as a method (numbers.Real
+            // contract; bool inherits the int surface). Byte-exact pins:
+            // (5).real == 5, (5).imag == 0, (5).numerator == 5,
+            // (5).denominator == 1, True.numerator == 1 (type int),
+            // (1.5).conjugate() == 1.5.
+            ("pyint", "real")
+            | ("pyint", "imag")
+            | ("pyint", "numerator")
+            | ("pyint", "denominator")
+            | ("pyint", "conjugate") => {
+                // int x: real == numerator == conjugate() == x, imag == 0,
+                // denominator == 1. The read NORMALIZES TO INT: bool
+                // receivers return plain ints (True.real == 1, type int per
+                // the 3.14.7 oracle — the descriptor never returns a bool).
+                let v = recv
+                    .as_int()
+                    .ok_or_else(|| raise("SystemError", "pyint real/imag on non-int"))?;
+                let v = match fname {
+                    "imag" => ap_obj::Int::from_i64(0),
+                    "denominator" => ap_obj::Int::from_i64(1),
+                    _ => v,
+                };
+                Ok(Value::Int(v))
+            }
+            ("pyfloat", "real") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "imag") => Ok(Value::Float(0.0)),
+            ("pyfloat", "conjugate") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            // ==== gh #216 end (numbers-ABC members) ====
             // ==== int extras ====
             ("pyint", "from_bytes") => {
                 // classmethod: int.from_bytes(bytes, byteorder='big', *,
@@ -28158,18 +28364,24 @@ pub fn call_builtin_values(
                 )))
             }
             ("pyint", "bit_count") => {
-                if let Value::Int(n) = &recv {
-                    let v = n.to_i64().unwrap_or(0);
-                    return Ok(i(v.count_ones() as i64));
-                }
-                Err(raise(
-                    "SystemError",
-                    format!(
-                        "bad receiver for pydict fn {} (recv={}",
-                        fname,
-                        recv.type_name()
-                    ),
-                ))
+                // gh #216: bool IS int — every int method accepts a bool
+                // receiver (True.bit_count() == 1); read via the numeric
+                // view, never the Value::Int-only payload.
+                let v = match &recv {
+                    Value::Int(n) => n.to_i64().unwrap_or(0),
+                    Value::Bool(b) => i64::from(*b),
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                Ok(i(v.count_ones() as i64))
             }
             ("pyint", "__len__") => Err(raise("TypeError", "object of type 'int' has no len()")),
             // B2/F1 (issue #48): str.format_map was MISSING (AttributeError,

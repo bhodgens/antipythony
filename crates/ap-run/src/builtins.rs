@@ -5352,6 +5352,73 @@ fn dir_surface(v: &Value) -> Vec<String> {
             .map(String::from)
             .collect()
         }
+        // gh #216: float's surface (dir(1.5) parity — dir(int) was already
+        // spelled out above; float carries its own ABC members + methods).
+        Value::Float(_) => vec![
+            "as_integer_ratio",
+            "conjugate",
+            "hex",
+            "imag",
+            "is_integer",
+            "real",
+            "__abs__",
+            "__add__",
+            "__bool__",
+            "__class__",
+            "__eq__",
+            "__floordiv__",
+            "__ge__",
+            "__gt__",
+            "__hash__",
+            "__int__",
+            "__le__",
+            "__lt__",
+            "__mod__",
+            "__mul__",
+            "__ne__",
+            "__neg__",
+            "__new__",
+            "__pos__",
+            "__pow__",
+            "__radd__",
+            "__rfloordiv__",
+            "__rmod__",
+            "__rmul__",
+            "__rpow__",
+            "__rsub__",
+            "__rtruediv__",
+            "__str__",
+            "__sub__",
+            "__truediv__",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        // gh #218: range instance surface (count/index were MISSING from
+        // dir(range(3)) even though start/stop/step resolved).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => vec![
+            "count",
+            "index",
+            "start",
+            "step",
+            "stop",
+            "__class__",
+            "__contains__",
+            "__eq__",
+            "__ge__",
+            "__getitem__",
+            "__gt__",
+            "__hash__",
+            "__iter__",
+            "__le__",
+            "__len__",
+            "__lt__",
+            "__ne__",
+            "__reversed__",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
         _ => vec![],
     }
 }
