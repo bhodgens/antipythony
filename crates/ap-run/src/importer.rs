@@ -1106,6 +1106,13 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
         // carries the full tri-state surface; augment wholesale.
         | "codeop"
+        // gh #243/#244: weakref/textwrap/heapq/random — same posture; the
+        // vendored CPython Lib/ copies carry the full dir() face the native
+        // stubs under-fill. queue excluded (pre-existing Condition bug — see
+        // the get_or_make_module comment). weakref is name-gated (NOT
+        // wholesale): its vendored exec re-exports _weakref marker fns that
+        // don't dispatch, so the native callables must win.
+        | "weakref" | "textwrap" | "heapq" | "random"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2674,7 +2681,22 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // W110 (T2): functools augmentation must be wholesale — the native
         // WRAPPER_ASSIGNMENTS stub lacks '__wrapped__' so a name-gated copy
         // would keep the broken stub. Vendored names overwrite all.
-        let wholesale = name == "functools" || name == "codeop";
+        // gh #236 (codeop) and gh #243/#244 (textwrap/heapq/random) same
+        // rationale: the native stub faces under-fill dir(); the wholesale
+        // vendored copy IS the CPython face. (queue: vendored copy reverted
+        // — pre-existing Condition bug, see builtins_modules.rs. weakref:
+        // name-gated, NOT wholesale — see below.)
+        let wholesale = name == "functools"
+            || name == "codeop"
+            // weakref is NOT wholesale: the vendored exec's `from _weakref
+            // import ...` re-binds the native marker fn NAMES to _weakref
+            // spellings that don't dispatch. Name-gated copy: the native
+            // callables keep their slots; vendored-only names (sys,
+            // itertools, _remove_dead_weakref, __all__, WeakMethod...) fill
+            // in.
+            || name == "textwrap"
+            || name == "heapq"
+            || name == "random";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {

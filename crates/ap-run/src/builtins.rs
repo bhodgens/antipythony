@@ -3470,11 +3470,14 @@ pub fn builtin_zip(interp: &Interpreter, args: &[Value]) -> BResult {
         *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
         return Ok(Value::Obj(obj));
     }
-    let mut parts: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(args.len());
+    // gh #243/#244: keep LIVE iterator handles and pull one item per step
+    // (CPython zip is lazy). The old shape collected EVERY argument eagerly
+    // via collect_result — construction of zip(range(n), it) drained `it`
+    // entirely, so a zip consumed its input even when never iterated (and
+    // the vendored heapq.nlargest decoration loop then saw an empty rest).
+    let mut parts: Vec<Gc<crate::iter::PyIterator>> = Vec::with_capacity(args.len());
     for a in args {
-        let it = iterable_of(a)?;
-        let items = crate::iter::collect_result(&it)?;
-        parts.push(items.into_iter());
+        parts.push(crate::builtins::iterable_of(a)?);
     }
     let obj = crate::builtins_modules::make_iter(
         crate::builtins_modules::NativeIterState::ZipMulti(parts),

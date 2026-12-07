@@ -428,7 +428,7 @@ pub enum NativeIterState {
         items: std::vec::IntoIter<Value>,
         counter: i64,
     },
-    ZipMulti(Vec<std::vec::IntoIter<Value>>),
+    ZipMulti(Vec<Gc<crate::iter::PyIterator>>),
     Map {
         items: std::vec::IntoIter<Value>,
         func: String,
@@ -613,7 +613,12 @@ impl NativeIterState {
             }
             NativeIterState::ZipMulti(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
-                for p in parts.as_mut_slice() {
+                // gh #243/#244: pull one item per handle (CPython zip is
+                // lazy) — the old eager IntoIter drain consumed the whole
+                // underlying iterator on zip() construction, so
+                // `zip(countdown, it)`-style partial iteration and the
+                // vendored heapq.nlargest decoration loop broke.
+                for p in parts.iter() {
                     match p.next() {
                         Some(v) => out.push(v),
                         None => return None,
@@ -1107,6 +1112,15 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // (get_or_make_module is reachable from call paths that bypass
             // import_module_inner).
             | "codeop"
+            // gh #243/#244: textwrap/heapq/random — wholesale vendored
+            // CPython Lib/ copies (PSF-2.0) carry the full dir() face
+            // (textwrap.re, heapq._heap*_max privates, random._inst etc).
+            // queue NOT here (pre-existing Condition bug — reproducible on
+            // the 772df8d8 base); weakref NOT here (vendored exec re-exports
+            // _weakref markers that don't dispatch — native callables win).
+            | "textwrap"
+            | "heapq"
+            | "random"
     ) {
         crate::importer::augment_with_vendored(interp, name, &m);
     }
@@ -1138,6 +1152,13 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // checks `not any(n in dir(math) for n in ("__file__", "_file"))` expecting
     // False, i.e. "__file__" IS in dir().
     let _ = ns.set(s("__file__"), Value::None);
+    // gh #243/#244: the rest of CPython's builtin-module dunder quartet.
+    // __doc__ None, __package__ "" (frozen/builtin modules), __spec__ None,
+    // __loader__ None. Byte-exact dir() parity for the C-accel faces.
+    let _ = ns.set(s("__doc__"), Value::None);
+    let _ = ns.set(s("__package__"), s(""));
+    let _ = ns.set(s("__spec__"), Value::None);
+    let _ = ns.set(s("__loader__"), Value::None);
     (m, ns)
 }
 
@@ -1289,10 +1310,52 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             s("UNICODE"),
             s("NOFLAG"),
             s("PatternError"),
+            s("RegexFlag"),
         ]),
     );
     // __version__ (CPython 3.14 pins 2.2.1)
     ns_const(&ns, "__version__", s("2.2.1"));
+    // gh #243/#244: RegexFlag — the PUBLIC IntFlag class (CPython keeps it on
+    // the re face; vendored re/__init__ defines its own local shim). A Type
+    // marker is enough for dir()/hasattr; isinstance probes route to the
+    // vendored definition on the exec path.
+    let _ = ns.set(s("RegexFlag"), interned_type_pub("RegexFlag"));
+    // Module attrs CPython's re/__init__.py carries via its imports:
+    // copyreg (Pattern pickling registration), enum (RegexFlag base),
+    // functools (lru_cache on _compile). Identity: re.<attr> IS <module>.
+    // copyreg/enum are vendored-FILE modules — route through the importer.
+    if let Some(interp) = current_interp() {
+        for attr in ["copyreg", "enum", "functools"] {
+            if let Ok(sub) = crate::importer::import_module(&interp, attr) {
+                let _ = ns.set(s(attr), sub);
+            }
+        }
+    }
+    // re-private names the vendored/exec consumers reach into (dir-parity):
+    // the caches and the compiled-template registry. Values mirror CPython's
+    // empty-registry bootstrap state.
+    ns_const(&ns, "_MAXCACHE", i(512));
+    ns_const(&ns, "_MAXCACHE2", i(512));
+    let _ = ns.set(
+        s("_cache"),
+        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache")),
+    );
+    let _ = ns.set(
+        s("_cache2"),
+        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
+    );
+    let _ = ns.set(
+        s("_compile"),
+        marker(&format!("re._compile")),
+    );
+    let _ = ns.set(
+        s("_compile_template"),
+        marker(&format!("re._compile_template")),
+    );
+    // The vendored subfaces (_compiler/_constants/_parser/_casefix/_pickle/
+    // _sre/_special_chars_map/_ZeroSentinel/_zero_sentinel) resolve via the
+    // vendored exec path when re/__init__.py runs; the native face stays
+    // engine-shaped and does not fake them.
     finish(m, ns)
 }
 
@@ -1417,6 +1480,32 @@ fn build_codecs(_i: &crate::frame::Interpreter) -> Value {
     );
     ns_const(&ns, "BOM_BE", Value::Bytes(Gc::new(vec![0xFE, 0xFF])));
     ns_const(&ns, "BOM_LE", Value::Bytes(Gc::new(vec![0xFF, 0xFE])));
+    // gh #243/#244: the remaining CPython 3.14 _codecs names. The escape/
+    // charmap/raw_unicode_escape/unicode_escape/readbuffer arms route into
+    // the codecs dispatch; `unregister`/`_unregister_error` are registry
+    // bookkeeping (v0: registry is insert-only so unregister is a no-op).
+    for n in [
+        "charmap_build",
+        "charmap_decode",
+        "charmap_encode",
+        "escape_decode",
+        "escape_encode",
+        "raw_unicode_escape_decode",
+        "raw_unicode_escape_encode",
+        "readbuffer_encode",
+        "unicode_escape_decode",
+        "unicode_escape_encode",
+        "unregister",
+        "_unregister_error",
+    ] {
+        fn1(&ns, "_codecs", n);
+    }
+    // gh #243/#244 dir()-parity: CPython's _codecs carries NO BOM_* consts
+    // (those live on codecs) — drop the extras so the faces match. They
+    // remain reachable via the vendored codecs.py face.
+    for bom in ["BOM_UTF8", "BOM_BE", "BOM_LE"] {
+        let _ = ns.pop(&s(bom));
+    }
     finish(m, ns)
 }
 
@@ -2238,12 +2327,37 @@ fn build__io(_i: &crate::frame::Interpreter) -> Value {
         "BufferedIOBase",
         "TextIOBase",
         "IOBase",
-        "DEFAULT_BUFFER_SIZE",
+        // gh #243/#244: the rest of CPython 3.14's _io face.
+        "StringIO",
+        "BufferedRandom",
+        "BufferedRWPair",
+        "_IOBase",
+        "_RawIOBase",
+        "_BufferedIOBase",
+        "_TextIOBase",
+        "_BytesIOBuffer",
     ] {
-        if n == "DEFAULT_BUFFER_SIZE" {
-            ns_const(&ns, "DEFAULT_BUFFER_SIZE", i(8192));
-        } else {
-            let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
+        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
+    }
+    // CPython: _io carries the REAL buffer size (131072 on darwin); the
+    // 8192 value lives on the vendored io.py face as its fallback.
+    ns_const(&ns, "DEFAULT_BUFFER_SIZE", i(131072));
+    // gh #243/#244: text_encoding + the two exception classes. The io face
+    // builds UnsupportedOperation/BlockingIOError as REAL exc classes via
+    // exc_class_value; mirror that here (same interned spellings — one
+    // class object, both faces).
+    fn1(&ns, "_io", "text_encoding");
+    if let Some(interp) = current_interp() {
+        for exc in ["UnsupportedOperation", "BlockingIOError"] {
+            if let Some(cv) = crate::classes::exc_class_value(&interp, exc) {
+                let _ = ns.set(s(exc), cv);
+            } else {
+                let _ = ns.set(s(exc), interned_type_pub(exc));
+            }
+        }
+    } else {
+        for exc in ["UnsupportedOperation", "BlockingIOError"] {
+            let _ = ns.set(s(exc), interned_type_pub(exc));
         }
     }
     finish(m, ns)
@@ -2312,11 +2426,26 @@ fn build__imp(_i: &crate::frame::Interpreter) -> Value {
         "check_hash_based_pycs",
         "get_frozen_object",
         "extension_suffixes",
+        // gh #243/#244: the remaining CPython 3.14 _imp names — dir()-only
+        // here (dynamic-extension/frozen arms are no-ops on this runtime;
+        // any real call raises SystemError per the fn1 fallback).
+        "_fix_co_filename",
+        "_frozen_module_names",
+        "_override_frozen_modules_for_tests",
+        "create_dynamic",
+        "exec_dynamic",
+        "find_frozen",
+        "init_frozen",
     ] {
         fn1(&ns, "_imp", n);
     }
     ns_const(&ns, "check_hash_based_pycs", s("default"));
     ns_const(&ns, "pyc_magic_number_token", i(3495));
+    // CPython dunder trio on every module face.
+    ns_const(&ns, "__doc__", Value::None);
+    ns_const(&ns, "__package__", s(""));
+    ns_const(&ns, "__spec__", Value::None);
+    ns_const(&ns, "__loader__", Value::None);
     finish(m, ns)
 }
 
@@ -2394,9 +2523,17 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
         "get_executor",
         "has_vector_for",
         "get_specialization",
+        // gh #243/#244: the remaining CPython 3.14 _opcode names (dir-only;
+        // is_valid probes the opcode table — the runtime's opcode metadata
+        // lives in vendored _opcode_metadata.py, so v0 answers None-style).
+        "is_valid",
+        "get_specialization_stats",
     ] {
         fn1(&ns, "_opcode", n);
     }
+    // CPython 3.14 specialization enable-mask constants (both bits on).
+    ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
+    ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
 }
 
@@ -2534,6 +2671,9 @@ fn build__ast(_i: &crate::frame::Interpreter) -> Value {
         "MatchOr",
         "TypeIgnore",
         "type_ignore",
+        // gh #243/#244: type_param (CPython 3.14 _ast carries the type-param
+        // node surface; TypeIgnore already listed above).
+        "type_param",
         "NodeVisitor",
         "NodeTransformer",
         "parse",
@@ -2565,6 +2705,18 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
+    // gh #243/#244: the real CPython 3.14 _collections face — deque +
+    // defaultdict + the accel helpers vendored consumers reach into
+    // (typing imports _collections.deque-style names via collections, and
+    // the tuplegetter/deque-iterator markers mirror the C accel layout).
+    for n in ["deque"] {
+        let _ = ns.set(s(n), interned_type_pub(n));
+    }
+    for n in ["_count_elements", "_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
+        fn1(&ns, "_collections", n);
+    }
+    // CPython dunder quartet on the _collections face (new_module supplies
+    // it now — keep the explicit sets for builders that bypass new_module).
     finish(m, ns)
 }
 
@@ -7454,6 +7606,11 @@ fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     for n in ["UserDict", "UserList", "UserString"] {
         let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
+    // gh #243/#244: module attr `heapq` — CPython 3.14's collections sets
+    // `heapq = None` at module scope (lazily imported in Counter most_common)
+    // so dir(collections) LISTS `heapq` while getattr returns None. Mirror
+    // that: a None binding, not the real module (identity parity).
+    let _ = ns.set(s("heapq"), Value::None);
     finish(m, ns)
 }
 
@@ -8289,6 +8446,16 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     module_cache_insert("json.decoder", &dec);
     module_cache_insert("json.encoder", &enc);
     module_cache_insert("json.scanner", &sc);
+    // gh #243/#244: module attr `codecs` — CPython's json/__init__.py does
+    // `import codecs` and the name lands in the json module dict, so
+    // dir(json) lists it (identity: json.codecs IS codecs). `codecs` is a
+    // vendored-FILE module (not in the native registry), so route through
+    // the real importer, not get_or_make_module.
+    if let Some(interp) = current_interp() {
+        if let Ok(c) = crate::importer::import_module(&interp, "codecs") {
+            let _ = ns.set(s("codecs"), c);
+        }
+    }
     finish(m, ns)
 }
 
@@ -10078,7 +10245,7 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
-fn get_or_make_module_cached(name: &str) -> Option<Value> {
+pub(crate) fn get_or_make_module_cached(name: &str) -> Option<Value> {
     let interp = current_interp()?;
     get_or_make_module(&interp, name)
 }
@@ -10175,20 +10342,11 @@ fn waitstatus_to_exitcode(st: i64) -> Result<i64, Flow> {
 /// The native _posixsubprocess module face.
 fn build__posixsubprocess(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("_posixsubprocess");
-    for n in [
-        "fork_exec",
-        "waitpid",
-        "WIFSTOPPED",
-        "WSTOPSIG",
-        "WIFEXITED",
-        "WIFSIGNALED",
-        "WIFCONTINUED",
-        "WCOREDUMP",
-        "WTERMSIG",
-        "WEXITSTATUS",
-    ] {
-        fn1(&ns, "_posixsubprocess", n);
-    }
+    // gh #243/#244: CPython 3.14's _posixsubprocess exposes ONLY fork_exec —
+    // waitpid + the W* macros live on os. The call dispatch below still
+    // answers the wait family (the vendored shim + T5 forkexec consumers
+    // route through it); the NAMES just don't sit on the module face.
+    fn1(&ns, "_posixsubprocess", "fork_exec");
     finish(m, ns)
 }
 
@@ -14424,7 +14582,13 @@ fn strptime_parse(text: &str, fmt: &str) -> Result<[i64; 9], Flow> {
 
 fn build_atexit(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("atexit");
-    for n in ["register", "unregister", "exit"] {
+    for n in ["register", "unregister"] {
+        fn1(&ns, "atexit", n);
+    }
+    // gh #243/#244: CPython has NO atexit.exit — drop the extra; the three
+    // private C-API hooks are dir-parity names (v0: registry ops are no-ops
+    // here, drain_atexit owns the actual LIFO drain).
+    for n in ["_clear", "_ncallbacks", "_run_exitfuncs"] {
         fn1(&ns, "atexit", n);
     }
     finish(m, ns)
@@ -14474,7 +14638,23 @@ fn call_atexit(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 }
                 Ok(Value::None)
             }
-            "exit" => Ok(Value::None),
+            // gh #243/#244: the private C-API hooks. _run_exitfuncs is the
+            // real drain (idempotent — the tail hook calls the same table);
+            // _ncallbacks counts the pending table; _clear empties it.
+            "_run_exitfuncs" => {
+                crate::builtins_modules::drain_atexit();
+                Ok(Value::None)
+            }
+            "_ncallbacks" => {
+                use crate::runtime_state as rs;
+                let n = rs::with_active(rs::ATEXIT_FNS_T_acc(), |t| t.len()) as i64;
+                Ok(crate::builtins_modules::i(n))
+            }
+            "_clear" => {
+                use crate::runtime_state as rs;
+                rs::with_active_mut(rs::ATEXIT_FNS_T_acc(), |t| t.clear());
+                Ok(Value::None)
+            }
             _ => Err(raise("SystemError", "atexit fn unbound")),
         }
     })();
@@ -20991,6 +21171,26 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(t), interned_type_pub(t));
     }
+    // gh #243/#244 io-face gaps: `open_code` (CPython 3.14 io exports it via
+    // _io), the `_io` module binding itself (io.py does `from _io import
+    // (yes, no)-...` and keeps the import), the ABC module attr, and the
+    // private `_check_methods` helper the vendored io consumers reach into.
+    fn1(&ns, "io", "open_code");
+    // gh #243/#244: `abc` is a vendored-FILE module (not the native
+    // registry) — route through the importer so io.abc IS abc.
+    if let Some(interp) = current_interp() {
+        if let Ok(abcm) = crate::importer::import_module(&interp, "abc") {
+            let _ = ns.set(s("abc"), abcm);
+        }
+        if let Ok(iom) = crate::importer::import_module(&interp, "_io") {
+            let _ = ns.set(s("_io"), iom);
+        }
+    }
+    fn1(&ns, "io", "_check_methods");
+    // GenericAlias + the Reader/Writer helper types (CPython 3.14 io face).
+    let _ = ns.set(s("GenericAlias"), interned_type_pub("GenericAlias"));
+    let _ = ns.set(s("Reader"), interned_type_pub("Reader"));
+    let _ = ns.set(s("Writer"), interned_type_pub("Writer"));
     finish(m, ns)
 }
 
@@ -29397,9 +29597,31 @@ fn build_importlib(interp: &crate::frame::Interpreter) -> Value {
         marker("importlib.invalidate_caches"),
     );
     let _ = ns.set(s("__import__"), marker("__import__"));
+    // gh #243/#244: importlib module attrs CPython's __init__ carries —
+    // `sys` (identity: importlib.sys IS sys), machinery, and the bootstrap
+    // module bindings + the uint32 helpers pickle.py reaches into.
     if let Some(p) = get_or_make_module_cached("importlib._abc") {
         let _ = ns.set(s("_abc"), p);
     }
+    if let Some(p) = get_or_make_module_cached("importlib._bootstrap") {
+        let _ = ns.set(s("_bootstrap"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("importlib._bootstrap_external") {
+        let _ = ns.set(s("_bootstrap_external"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("importlib.machinery") {
+        let _ = ns.set(s("machinery"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("sys") {
+        let _ = ns.set(s("sys"), p);
+    }
+    fn1(&ns, "importlib", "_pack_uint32");
+    fn1(&ns, "importlib", "_unpack_uint32");
+    // _RELOADING: the module-level dict of in-progress reloads.
+    let _ = ns.set(
+        s("_RELOADING"),
+        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "importlib._RELOADING")),
+    );
     // T1 (scrapy fix pass): expose __path__ = the vendored importlib package
     // dir so `import importlib.resources` (scrapy.utils.misc) can resolve the
     // vendored subpackage through the normal submodule search.
@@ -29439,6 +29661,52 @@ fn build_importlib_util(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(
         s("MAGIC_NUMBER"),
         Value::Bytes(Gc::new(vec![0xa7, 0x0d, 0x0d, 0x0a])),
+    );
+    // gh #243/#244: the rest of CPython 3.14's importlib.util face. LazyLoader
+    // / Loader / _LazyModule are type surfaces (dir/hasattr pins); the
+    // cache/decode/source helpers ride the util call dispatch; `types` and
+    // `sys` are the module attrs importlib/util.py's imports leave behind.
+    for t in ["LazyLoader", "Loader", "_LazyModule"] {
+        let _ = ns.set(s(t), interned_type_pub(t));
+    }
+    for n in [
+        "cache_from_source",
+        "decode_source",
+        "source_from_cache",
+        "source_hash",
+        "_find_spec",
+        "_find_spec_from_path",
+        "_incompatible_extension_module_restrictions",
+    ] {
+        fn1(&ns, "importlib.util", n);
+    }
+    if let Some(interp) = current_interp() {
+        if let Some(p) = get_or_make_module(&interp, "types") {
+            let _ = ns.set(s("types"), p);
+        }
+        if let Some(p) = get_or_make_module(&interp, "sys") {
+            let _ = ns.set(s("sys"), p);
+        }
+        if let Some(p) = get_or_make_module(&interp, "_imp") {
+            let _ = ns.set(s("_imp"), p);
+        }
+    }
+    // __all__ (CPython importlib/util.py pins it).
+    let _ = ns.set(
+        s("__all__"),
+        list(vec![
+            s("MAGIC_NUMBER"),
+            s("cache_from_source"),
+            s("decode_source"),
+            s("source_from_cache"),
+            s("source_hash"),
+            s("find_spec"),
+            s("LazyLoader"),
+            s("module_from_spec"),
+            s("resolve_name"),
+            s("spec_from_file_location"),
+            s("spec_from_loader"),
+        ]),
     );
     finish(m, ns)
 }

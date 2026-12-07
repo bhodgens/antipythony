@@ -722,6 +722,10 @@ fn build_gc_module_inner() -> Value {
     let _ = ns.set(s("__name__"), s("gc"));
     let _ = ns.set(s("__file__"), Value::None);
     let _ = ns.set(s("__doc__"), Value::None);
+    // gh #243/#244: the builtin-module dunder quartet (CPython gc face).
+    let _ = ns.set(s("__package__"), s(""));
+    let _ = ns.set(s("__spec__"), Value::None);
+    let _ = ns.set(s("__loader__"), Value::None);
     for n in [
         "collect",
         "get_count",
@@ -739,6 +743,11 @@ fn build_gc_module_inner() -> Value {
         "get_referents",
         "get_debug",
         "set_debug",
+        // gh #243/#244: the remaining CPython 3.14 gc functions
+        // (is_finalized: no finalizer model — always False; get_freeze_count
+        // counts freeze() batches — 0 until freeze is used).
+        "is_finalized",
+        "get_freeze_count",
     ] {
         let _ = ns.set(s(n), marker(&format!("gc.{n}")));
     }
@@ -834,6 +843,14 @@ pub fn call_gc(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 ap_gc::unfreeze();
                 Ok(Value::None)
             }
+            // gh #243/#244: CPython-exact no-finalizer semantics.
+            "is_finalized" => {
+                let _ = args.first().ok_or_else(|| {
+                    raise("TypeError", "is_finalized() missing required argument")
+                })?;
+                Ok(Value::Bool(false))
+            }
+            "get_freeze_count" => Ok(i(0)),
             "is_tracked" => {
                 let v = args
                     .first()

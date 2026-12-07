@@ -911,6 +911,14 @@ deviated_sha256 = "eab8c0d19653286b199c4e4e19be44a1419d3a73235d874b5406dc87f32ef
 note = "T1 chain: encode/decode helper unwrap; extended by issue #13 (a8841dc): codecs.encode/decode tuple unwrap + incremental writer wrapper glue for the native multibyte CJK engine."
 
 [[file]]
+path = "codeop.py"
+upstream_path = "codeop.py"
+status = "pristine"
+upstream_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911a3a"
+deviated_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911a3a"
+note = ""
+
+[[file]]
 path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
@@ -2751,6 +2759,14 @@ deviated_sha256 = "fb33f2550adb5d9a6ef7d61c8c06d8a4172bcfb776363ba7d6660dc7bcca8
 note = "antipythony shim replacing CPython's gzip (57 lines vs 719): GZS1-framed storage pseudo-compression built on the zlib shim (real DEFLATE is a documented v0 gap) (4b228b8)."
 
 [[file]]
+path = "heapq.py"
+upstream_path = "heapq.py"
+status = "pristine"
+upstream_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
+deviated_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
+note = ""
+
+[[file]]
 path = "hmac.py"
 upstream_path = "hmac.py"
 status = "deviated"
@@ -3295,6 +3311,14 @@ deviated_sha256 = "744ae69027b180e7155b8be70ea2bb264c2358f7ea4e3af986a215d4c7433
 note = ""
 
 [[file]]
+path = "random.py"
+upstream_path = "random.py"
+status = "pristine"
+upstream_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
+deviated_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
+note = ""
+
+[[file]]
 path = "re/__init__.py"
 upstream_path = "re/__init__.py"
 status = "deviated"
@@ -3500,6 +3524,14 @@ upstream_path = "sysconfig/__main__.py"
 status = "pristine"
 upstream_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
 deviated_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
+note = ""
+
+[[file]]
+path = "textwrap.py"
+upstream_path = "textwrap.py"
+status = "pristine"
+upstream_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84544"
+deviated_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84544"
 note = ""
 
 [[file]]
