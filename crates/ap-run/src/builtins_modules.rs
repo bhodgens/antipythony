@@ -24714,6 +24714,12 @@ pub fn call_builtin_values(
                         ))
                     }
                 };
+                if a(2).is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "range.count() takes exactly one argument (2 given)",
+                    ));
+                }
                 let needle = match a(1) {
                     Some(v) => v,
                     None => {
@@ -24738,8 +24744,15 @@ pub fn call_builtin_values(
                 // int conversion FIRST — CPython reuses the shared
                 // sequence protocol message "sequence.index(x): x not in
                 // sequence" (not the range-specific one).
+                // CPython 3.14.7: the range-specific message is ONLY for an
+                // int-like needle that misses the RANGE VALUES; every other
+                // type (str, None, list, ...) fails the membership protocol
+                // with the shared sequence message. A float CAN equal an
+                // int range value (2.0 matches 2), so it stays range-pinned;
+                // 1.5 can never match and reports "sequence.index(x)".
                 let is_intlike = match a(1) {
-                    Some(Value::Int(_)) | Some(Value::Bool(_)) | Some(Value::Float(_)) => true,
+                    Some(Value::Int(_)) | Some(Value::Bool(_)) => true,
+                    Some(Value::Float(f)) => f.fract() == 0.0,
                     _ => false,
                 };
                 let not_found_msg = if is_intlike {
@@ -24785,7 +24798,7 @@ pub fn call_builtin_values(
                     None => {
                         return Err(raise(
                             "TypeError",
-                            "index() takes exactly one argument (0 given)",
+                            "range.index() takes exactly one argument (0 given)",
                         ))
                     }
                 };
