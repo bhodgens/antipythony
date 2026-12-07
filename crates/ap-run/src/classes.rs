@@ -581,6 +581,10 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     // T1-d (inspect stdlib chain): the SyntaxError subtree.
     ("IndentationError", Some("SyntaxError")),
     ("TabError", Some("IndentationError")),
+    // gh #236: CPython 3.12+ incomplete-input — _IncompleteInputError ⊂
+    // SyntaxError (codeop._maybe_compile's `except SyntaxError` on the first
+    // probe call MUST catch it for the tri-state to resolve to None).
+    ("_IncompleteInputError", Some("SyntaxError")),
     ("SystemError", Some("Exception")),
     ("TypeError", Some("Exception")),
     ("ValueError", Some("Exception")),

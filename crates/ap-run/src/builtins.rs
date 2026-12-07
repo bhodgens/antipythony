@@ -6732,6 +6732,29 @@ pub fn call_builtin(
                 Some(Value::Int(v)) => v.to_i64().unwrap_or(0),
                 _ => 0,
             };
+            // gh #236: compile() validates on EVERY call (CPython's builtin
+            // always parses); the 0x4000 flag only selects the ERROR CLASS:
+            // INCOMPLETE source raises _IncompleteInputError (codeop catches
+            // it -> None), hard syntax errors raise SyntaxError. Without the
+            // flag, incomplete input ALSO surfaces as SyntaxError (CPython's
+            // incomplete_input=False contract via codeop._compile).
+            if let Err(e) = ap_parse::parse_with_incompleteness(&src) {
+                if e.incomplete {
+                    if flags & 0x4000 != 0 {
+                        return Err(raise(
+                            "_IncompleteInputError",
+                            format!("incomplete input ({}, line {})", filename, e.line),
+                        ));
+                    }
+                    // incomplete but caller demanded complete: CPython
+                    // reports the truncation as a plain SyntaxError.
+                    return Err(raise(
+                        "SyntaxError",
+                        format!("unexpected EOF while parsing ({}, line {})", filename, e.line),
+                    ));
+                }
+                return Err(raise("SyntaxError", e.message.to_string()));
+            }
             if flags & 0x400 != 0 {
                 // s023: mode='eval' wraps in an Expression node (CPython
                 // compile semantics); literal_eval (isinstance Expression)
@@ -6763,6 +6786,16 @@ pub fn call_builtin(
                 let _ = attrs.set(
                     Value::Str(PyString::new("co_source")),
                     Value::Str(PyString::new(src)),
+                );
+                // gh #236: codeop.Compile.__call__ reads codeob.co_flags &
+                // feature.compiler_flag for future-statement memory. A None
+                // co_flags made the & raise TypeError (NoneType-&-int); the
+                // stub face carries flags=0 like the other <code> mints.
+                // The future-memory loop is inert for the stub face (flags 0
+                // matches no feature bit) — recorded v0 divergence.
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_flags")),
+                    Value::Int(ap_obj::Int::from_i64(0)),
                 );
             }
             Ok(Value::Obj(code))
