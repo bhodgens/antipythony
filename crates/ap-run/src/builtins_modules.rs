@@ -1163,8 +1163,28 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
-fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
+pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
+}
+
+/// gh #238: fetch an ALREADY-IMPORTED module object to expose as another
+/// module's attr (lzma.py's `import builtins, io, os` block). sys.modules
+/// hit returns the cached module; a miss imports on demand (CPython
+/// semantics — lzma.py literally executes those imports at module exec).
+pub(crate) fn module_attr_for(name: &str) -> Value {
+    if let Some(v) = crate::importer::sys_modules_get(name) {
+        return v;
+    }
+    let Some(interp) = current_interp() else {
+        return Value::None;
+    };
+    let interp = std::sync::Arc::new(interp);
+    match crate::importer::import_module(&interp, name) {
+        Ok(v) => v,
+        // CPython would hard-fail lzma import if io/os were unimportable;
+        // they are bootstrap-present in practice, so None is unreachable.
+        Err(_) => Value::None,
+    }
 }
 
 // ===========================================================================
@@ -17698,32 +17718,51 @@ fn pbkdf2_full(
 // ===========================================================================
 
 fn build_zlib(_i: &crate::frame::Interpreter) -> Value {
+    // version faces (zlib.h this CPython was built against + module ver).
+    // Str entries live in the SAME table; the ns_const loop below keys on the
+    // name to build the Value, so ints stay literal i64 here.
     let (m, ns) = new_module("zlib");
     for (k, v) in [
+        // wbits/buf/level knobs (present in every CPython line)
         ("MAX_WBITS", 15),
         ("DEFLATED", 8),
-        ("BEST_SPEED", 1),
-        ("BEST_COMPRESSION", 9),
-        ("Z_DEFAULT_COMPRESSION", -1),
-        ("Z_OK", 0),
-        ("Z_STREAM_END", 1),
+        ("DEF_BUF_SIZE", 0x4000),
+        ("DEF_MEM_LEVEL", 8),
+        // version faces — str values assigned in the loop below. NOTE: 3.14
+        // does NOT expose zlib.VERSION (probed 3.14.7: AttributeError); keep
+        // it absent for dir-exactness.
+        ("ZLIB_VERSION", 0),
+        ("ZLIB_RUNTIME_VERSION", 0),
+        ("__version__", 0),
+        // flush modes — these GATE any real streaming use of
+        // compressobj/decompressobj objects (compress(FLUSH) etc.)
         ("Z_NO_FLUSH", 0),
+        ("Z_PARTIAL_FLUSH", 1),
         ("Z_SYNC_FLUSH", 2),
-        ("Z_FINISH", 4),
         ("Z_FULL_FLUSH", 3),
+        ("Z_FINISH", 4),
+        ("Z_BLOCK", 5),
+        ("Z_TREES", 6),
+        // compression levels
+        ("Z_NO_COMPRESSION", 0),
         ("Z_BEST_SPEED", 1),
         ("Z_BEST_COMPRESSION", 9),
+        ("Z_DEFAULT_COMPRESSION", -1),
+        // strategies
         ("Z_DEFAULT_STRATEGY", 0),
         ("Z_FILTERED", 1),
         ("Z_HUFFMAN_ONLY", 2),
         ("Z_RLE", 3),
         ("Z_FIXED", 4),
-        ("ZSTORED", 0),
-        ("Z_DEFLATED", 8),
-        ("DEF_BUF_SIZE", 0x4000),
-        ("DEF_MEM_LEVEL", 8),
     ] {
-        ns_const(&ns, k, i(v));
+        // Mixed int/str table: version faces carry &'static str values, the
+        // rest are i64 ints. Keys are disjoint so the match is total.
+        let val = match k {
+            "ZLIB_VERSION" | "ZLIB_RUNTIME_VERSION" => s("1.2.12"),
+            "__version__" => s("1.0"),
+            _ => i(v),
+        };
+        ns_const(&ns, k, val);
     }
     for n in [
         "compress",
