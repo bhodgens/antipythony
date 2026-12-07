@@ -63,6 +63,7 @@ pub mod runtime_state;
 pub mod scheduler;
 pub mod send_value;
 pub mod simd_encode;
+pub mod simd_split;
 pub mod sortcmp;
 pub mod sre;
 pub mod sre_tables;

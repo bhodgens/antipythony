@@ -21875,19 +21875,27 @@ pub fn call_builtin_values(
                     let is_nonascii_sep = matches!(&sep_v, Some(Value::Str(sp)) if !sp.is_ascii());
                     if !is_nonascii_sep {
                         let s = x.as_str(); // Ascii repr: a `str` by construction
-                        let ws_byte = |b: u8| (0x09..=0x0D).contains(&b) || b == 0x20;
+                                            // ws_byte (the ASCII whitespace set {0x09..=0x0D,
+                                            // 0x20}) now lives in simd_split::is_ws_byte — the
+                                            // kernel classifies the runs this loop used to walk.
                         let rsplit = fname == "rsplit";
                         let mut parts: Vec<Value> = Vec::new();
                         match ascii_sep {
                             None => {
+                                // perf-P06 SIMD: the ws runs classify 16
+                                // bytes at a time in simd_split (same byte
+                                // indices as these scalar loops; contract
+                                // identical to simd_encode's — the kernel
+                                // is a pure position finder, all semantics
+                                // stay here). Short inputs pay nothing:
+                                // the kernel scalar-walks its first 8
+                                // bytes and any scalar tail.
                                 let mut left = maxsplit;
                                 if !rsplit {
                                     let n = s.len();
                                     let mut i = 0usize;
                                     while i < n {
-                                        while i < n && ws_byte(s.as_bytes()[i]) {
-                                            i += 1;
-                                        }
+                                        i = crate::simd_split::find_non_ws(s.as_bytes(), i);
                                         if i >= n {
                                             break;
                                         }
@@ -21898,18 +21906,14 @@ pub fn call_builtin_values(
                                             break;
                                         }
                                         let start = i;
-                                        while i < n && !ws_byte(s.as_bytes()[i]) {
-                                            i += 1;
-                                        }
+                                        i = crate::simd_split::find_ws(s.as_bytes(), i);
                                         parts.push(Value::Str(PyString::new(&s[start..i])));
                                         left -= 1;
                                     }
                                 } else {
                                     let mut end = s.len();
                                     while end > 0 {
-                                        while end > 0 && ws_byte(s.as_bytes()[end - 1]) {
-                                            end -= 1;
-                                        }
+                                        end = crate::simd_split::rfind_non_ws(s.as_bytes(), end);
                                         if end == 0 {
                                             break;
                                         }
@@ -21918,9 +21922,7 @@ pub fn call_builtin_values(
                                             break;
                                         }
                                         let stop = end;
-                                        while end > 0 && !ws_byte(s.as_bytes()[end - 1]) {
-                                            end -= 1;
-                                        }
+                                        end = crate::simd_split::rfind_ws(s.as_bytes(), end);
                                         parts.push(Value::Str(PyString::new(&s[end..stop])));
                                         left -= 1;
                                     }
