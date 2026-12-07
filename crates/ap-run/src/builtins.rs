@@ -1451,6 +1451,10 @@ pub fn builtin_list(args: &[Value]) -> BResult {
 pub fn builtin_tuple(args: &[Value]) -> BResult {
     match args.first() {
         None => Ok(Value::Tuple(Gc::new(Tuple(vec![])))),
+        // gh #258: CPython tuple(t) IS t when type(t) is exactly tuple
+        // (identity fast path); a Value::Tuple is always exactly tuple here
+        // (subclasses are Obj instances with a payload, not Value::Tuple).
+        Some(Value::Tuple(t)) => Ok(Value::Tuple(t.clone())),
         Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque => {
             // 02.08-lite native types: tuple(struct_time) over <values>.
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -1567,6 +1571,10 @@ pub fn builtin_set(args: &[Value]) -> BResult {
 }
 
 pub fn builtin_frozenset(args: &[Value]) -> BResult {
+    // gh #258: CPython frozenset(fs) IS fs (exact-type identity fast path).
+    if let Some(Value::Frozen(s)) = args.first() {
+        return Ok(Value::Frozen(s.clone()));
+    }
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
@@ -6255,7 +6263,7 @@ pub fn call_builtin(
                 let len = n.to_i64().unwrap_or(0).max(0) as usize;
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
+            Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
             Some(Value::Str(sv)) => {
                 let codec = args
                     .get(1)
