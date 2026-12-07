@@ -4,11 +4,12 @@ Reference interpreter: /opt/homebrew/bin/python3.14 (printed in header).
 Every case: same snippet run under both interpreters, stdout+rc compared
 byte-exact (stderr compared only on failure for diagnosis).
 """
+import os
 import subprocess
 import sys
 
 REF = "/opt/homebrew/bin/python3.14"
-PROD = "target-0304c/release/antipythony"
+PROD = os.environ.get("GH216_PROD", "target-0304c/release/antipythony")
 
 CASES = [
     # --- gh #216: numbers-ABC members on int/bool/float ---
