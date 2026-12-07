@@ -85,6 +85,12 @@ corosensei = "0.3.4"
 # (c2rust-translated, audited) implementation of the same C code CPython
 # links — so output/decode are libbz2-exact with NO C dependency.
 bzip2 = "0.6"
+# gh #208: pbkdf2_hmac (RustCrypto pbkdf2; byte-exact per RFC 2898 — CPython's
+# _hashlib/OpenSSL computes the same construction) + scrypt (RustCrypto scrypt,
+# RFC 7914 — CPython-compatible output; scrypt also pulls pbkdf2/hmac into its
+# dep graph). Both PURE Rust => Wasm-reachable (no system-lib backend).
+pbkdf2 = "0.12"
+scrypt = { version = "0.11", default-features = false }
 # pp2-bz2: lzma one-shot surface (FORMAT_XZ/ALONE/RAW). Pure-Rust LZMA/LZMA2/xz
 # codecs (MIT/Apache). Encoder output may differ byte-wise from liblzma;
 # DECODE of CPython-produced bytes is exact (the hard-exact contract).
