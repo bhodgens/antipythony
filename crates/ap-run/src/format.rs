@@ -54,8 +54,14 @@ pub fn format_value(
     if let Some(p) = crate::classes::str_derived_payload_pystr(value) {
         return format_value(&Value::Str(p), spec);
     }
-    let p = parse_spec(spec)?;
-
+    let type_name = match value {
+        // B2/F1: a str-SUBCLASS formats as its payload text.
+        Value::Str(_) => "str",
+        Value::Int(_) | Value::Bool(_) => "int",
+        Value::Float(_) => "float",
+        other => other.type_name(),
+    };
+    let p = parse_spec(spec, type_name)?;
     let out: Vec<u8> = match value {
         Value::Str(s) => format_str(s.as_bytes(), &p)?,
         Value::Int(_) | Value::Bool(_) => {
@@ -97,7 +103,7 @@ pub fn format_value(
     Ok(PyString::from_wtf8(out))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Spec {
     /// Fill code point — `u32`, not `char`: a lone surrogate is a legal
     /// fill in CPython (`format(5, '\ud800>5')` pads with 4 surrogates).
@@ -108,11 +114,12 @@ pub struct Spec {
     pub zero: bool,         // leading '0'
     pub width: Option<usize>,
     pub grouping: Option<char>, // ',' or '_'
+    pub z: bool,                // 'z' flag (negative-zero coercion)
     pub precision: Option<usize>,
     pub type_char: Option<char>,
 }
 
-fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
+fn parse_spec(spec: &[u8], type_name: &str) -> Result<Spec, ap_obj::exc::PyException> {
     // D9 (memperf audit 2026-11-06): byte-cursor walk over the &str
     // (was: Vec<char> materialization + a String rebuild per numeric run).
     // Semantics identical: same acceptance/error behaviour per char index.
@@ -146,8 +153,16 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
             rest = &rest[1..];
         }
     }
-    // z (3.11+ float nan/inf coercion) — tolerated, no-op for our corpus.
+    // z (3.11+ negative-zero coercion). CPython semantics (gh #257 sweep):
+    //  - int: 'z' + an integer presentation type (or no type, or a bare
+    //    sep) is an error — "Negative zero coercion (z) not allowed in
+    //    integer format specifier" — while the float codes (e/f/g/%)
+    //    accept it; 'zy' falls to the unknown-code error.
+    //  - float: 'z' coerces -0.0 to +0.0.
+    // (The sep+'z' "Cannot specify ',' with 'z'." case is just the generic
+    // sep/type check: 'z' is not a grouping-compatible type.)
     if rest.starts_with(b"z") {
+        p.z = true;
         rest = &rest[1..];
     }
     // alternate form
@@ -171,10 +186,17 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
         );
         rest = &rest[wend..];
     }
-    // grouping (',' or '_')
-    if rest.starts_with(b",") || rest.starts_with(b"_") {
+    // grouping (',' or '_'); the two together are a parse-time error for
+    // EVERY type (CPython "Cannot specify both ',' and '_'.", gh #257).
+    if rest.first() == Some(&b',') || rest.first() == Some(&b'_') {
         p.grouping = Some(rest[0] as char);
         rest = &rest[1..];
+        if rest.first() == Some(&b',') || rest.first() == Some(&b'_') {
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                "Cannot specify both ',' and '_'.",
+            ));
+        }
     }
     // precision
     if rest.starts_with(b".") {
@@ -203,20 +225,42 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
             // A lone surrogate as the type char: CPython reports it as an
             // invalid specifier; surfacing the raw value keeps the message
             // shape (format(5, '>\ud800')).
-            return Err(ap_obj::exc::PyException::new(
-                "ValueError",
-                format!("Invalid format specifier: '{}'", spec_str()),
-            ));
+            return Err(invalid_spec(spec_str(), type_name));
         }
         rest = &rest[n..];
     }
     if !rest.is_empty() {
-        return Err(ap_obj::exc::PyException::new(
-            "ValueError",
-            format!("Invalid format specifier: '{}'", spec_str()),
-        ));
+        // CPython's per-type grammar error carries the TYPE NAME and has NO
+        // colon (gh #257 item 7 family): "Invalid format specifier ',10'
+        // for object of type 'str'".
+        return Err(invalid_spec(spec_str(), type_name));
+    }
+    // CPython 3.14 parse-time grouping rule (gh #257 item 7): a ',' is only
+    // compatible with the decimal/float presentation types; '_' additionally
+    // accepts the integer radix types (CPython: format(255, '_b') ==
+    // '1111_1111'). Everything else is rejected AT PARSE TIME, before the
+    // type renderer runs:
+    //   format(255, ',x')  -> ValueError: Cannot specify ',' with 'x'.
+    //   format(1.5, '_n')  -> ValueError: Cannot specify '_' with 'n'.
+    if let (Some(sep), Some(t)) = (p.grouping, p.type_char) {
+        let ok = matches!(t, 'd' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%')
+            || (sep == '_' && matches!(t, 'x' | 'X' | 'o' | 'b'));
+        if !ok {
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                format!("Cannot specify '{sep}' with '{t}'."),
+            ));
+        }
     }
     Ok(p)
+}
+
+/// CPython-exact "Invalid format specifier '<s>' for object of type '<t>'".
+fn invalid_spec(spec: String, type_name: &str) -> ap_obj::exc::PyException {
+    ap_obj::exc::PyException::new(
+        "ValueError",
+        format!("Invalid format specifier '{spec}' for object of type '{type_name}'"),
+    )
 }
 
 /// Byte length of the leading ASCII-digit run in `s`.
@@ -231,6 +275,18 @@ fn digit_run_len(s: &[u8]) -> usize {
 // ---------------------------------------------------------------------------
 
 fn format_str(s: &[u8], p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
+    // CPython str.__format__: `zero` shapes the pad char — '0' flag (or an
+    // explicit '0' fill) zero-pads instead of space-pads. (gh #257 item 1.)
+    let owned;
+    let p: &Spec = if p.zero && p.fill.is_none() {
+        owned = Spec {
+            fill: Some(b'0' as u32),
+            ..(*p).clone()
+        };
+        &owned
+    } else {
+        p
+    };
     if let Some(t) = p.type_char {
         if t != 's' {
             return Err(ap_obj::exc::PyException::new(
@@ -239,10 +295,36 @@ fn format_str(s: &[u8], p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
             ));
         }
     }
-    if p.sign.is_some() || p.alt || p.zero {
+    // CPython's check order inside str.__format__ (unicodeobject.c
+    // _ParseFormatString → format_obj): '=' alignment first, then the
+    // "invalid specifier" grammar error, then sign, then alt form.
+    if p.align == Some('=') {
+        return Err(ap_obj::exc::PyException::new(
+            "ValueError",
+            "'=' alignment not allowed in string format specifier",
+        ));
+    }
+    // A bare sep (no type char — sep+'s'/'x'/... are rejected at parse time
+    // or by the unknown-code check) hits str.__format__'s own rule:
+    // format('abc', ',') -> "Cannot specify ',' with 's'."
+    if let Some(sep) = p.grouping {
+        if p.type_char.is_none() {
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                format!("Cannot specify '{sep}' with 's'."),
+            ));
+        }
+    }
+    if p.sign.is_some() {
         return Err(ap_obj::exc::PyException::new(
             "ValueError",
             "Sign not allowed in string format specifier",
+        ));
+    }
+    if p.alt {
+        return Err(ap_obj::exc::PyException::new(
+            "ValueError",
+            "Alternate form (#) not allowed in string format specifier",
         ));
     }
     // precision truncates BY CODE POINT (a lone surrogate is one).
@@ -287,8 +369,10 @@ fn pad_str(body: &[u8], p: &Spec) -> Vec<u8> {
             out.extend_from_slice(body);
             push_fill(&mut out, fill, pad - left);
         }
-        // '<', '=' (treated as '<' for str), and any other align: right pad
-        // — exactly the old match's '<' arm + '_' fallback.
+        // '<', and any other align: right pad — exactly the old match's '<'
+        // arm + '_' fallback. ('=' cannot reach here for str: format_str
+        // rejects it with CPython's "'=' alignment not allowed" ValueError;
+        // the other non-str default-spec caller never produces '=' either.)
         _ => {
             out.extend_from_slice(body);
             push_fill(&mut out, fill, pad);
@@ -342,44 +426,64 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     // digits by base
     let mag_str = mag.to_string_raw();
     let mag_clean = mag_str.trim_start_matches('-').to_string();
+    // '_' grouping on the radix types groups every 4 digits (CPython:
+    // format(255, '_b') == '1111_1111', format(0o1234567, '#_o') ==
+    // '0o123_4567'); ',' only groups 'd'. Radix ',' is rejected at parse.
+    let radix_group = if p.grouping == Some('_') { 4 } else { 0 };
+    let group_radix = |digits: String| -> String {
+        if radix_group == 0 {
+            digits
+        } else {
+            apply_grouping(&digits, Some('_'), radix_group)
+        }
+    };
     let (digits, _prefix, type_ok): (String, &str, bool) = match t {
         None | Some('d') => {
             let digits = apply_grouping(&mag_clean, p.grouping, 3);
             (digits, "", t.is_none() || t == Some('d'))
         }
         Some('x') => (
-            match mag_clean.parse::<u128>() {
+            group_radix(match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:x}"),
                 Err(_) => big_radix_digits(&mag, 16),
-            },
+            }),
             "",
             true,
         ),
         Some('X') => (
-            match mag_clean.parse::<u128>() {
+            group_radix(match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:X}"),
                 Err(_) => big_radix_digits(&mag, 16).to_uppercase(),
-            },
+            }),
             "",
             true,
         ),
         Some('o') => (
-            match mag_clean.parse::<u128>() {
+            group_radix(match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:o}"),
                 Err(_) => big_radix_digits(&mag, 8),
-            },
+            }),
             "",
             true,
         ),
         Some('b') => (
-            match mag_clean.parse::<u128>() {
+            group_radix(match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:b}"),
                 Err(_) => big_radix_digits(&mag, 2),
-            },
+            }),
             "",
             true,
         ),
         Some('c') => {
+            // CPython's ','/'_' conflict is checked BEFORE the 'c' range
+            // walk (format(-65, ',c') says "Cannot specify ',' with 'c'.",
+            // not the OverflowError).
+            if let Some(sep) = p.grouping {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!("Cannot specify '{sep}' with 'c'."),
+                ));
+            }
             // CPython error taxonomy: an int that doesn't fit C long raises
             // OverflowError("Python int too large to convert to C long")
             // (checked FIRST — even for negatives); one that fits but is
@@ -406,16 +510,54 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
                 })?;
             (ch.to_string(), "", true)
         }
-        Some('n') => (apply_grouping(&mag_clean, Some(','), 3), "", true),
-        Some(other) => {
+        Some('n') => {
+            // C locale 'n' == 'd' WITHOUT any grouping (gh #257 item 6;
+            // CPython's 'n' applies locale separators, which are empty in
+            // the C locale). An explicit grouping char with 'n' is an error.
+            if p.grouping.is_some() {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!("Cannot specify '{}' with 'n'.", p.grouping.unwrap()),
+                ));
+            }
+            (mag_clean.clone(), "", true)
+        }
+        Some(other) if !matches!(other, 'd' | 'x' | 'X' | 'o' | 'b' | 'c') => {
+            // CPython checks the ','/'_' grouping-vs-type conflict BEFORE the
+            // unknown-type error (gh #257 item 7): format(255, ',y') says
+            // "Cannot specify ',' with 'y'."
+            if let Some(sep) = p.grouping {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!("Cannot specify '{sep}' with '{other}'."),
+                ));
+            }
             return Err(ap_obj::exc::PyException::new(
                 "ValueError",
                 format!("Unknown format code '{other}' for object of type 'int'"),
-            ))
+            ));
         }
+        Some(_) => unreachable!(),
     };
     if !type_ok {
         unreachable!()
+    }
+
+    // 'z' + a non-float presentation type is an error (CPython: 'z15' ->
+    // "Negative zero coercion (z) not allowed in integer format specifier").
+    // The float codes route through format_float below, where 'z' is a
+    // no-op for ints (an int is never -0.0); unknown types already raised
+    // in the match above.
+    if p.z
+        && !matches!(
+            t,
+            Some('e') | Some('E') | Some('f') | Some('F') | Some('g') | Some('G') | Some('%')
+        )
+    {
+        return Err(ap_obj::exc::PyException::new(
+            "ValueError",
+            "Negative zero coercion (z) not allowed in integer format specifier",
+        ));
     }
 
     let prefix = if p.alt { prefix_full(t) } else { "" };
@@ -478,6 +620,19 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let pad = width - body_len;
     let align = p.align.unwrap_or('>');
     let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + 4 * pad);
+    // align '=' (sign-aware pad, gh #257 item 5): the fill goes BETWEEN the
+    // sign/prefix and the digits — format(-1, '=10d') == '-        1',
+    // format(-1234, '*=12,d') == '-******1,234'. The old `_` arm put the
+    // sign AFTER the pad. Handles the explicit '=' align; the zero-flag
+    // branch above already implements the same layout with fill '0'.
+    if p.align == Some('=') && !p.zero {
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + 4 * pad);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        push_fill(&mut out, fill, pad);
+        out.extend_from_slice(digits.as_bytes());
+        return Ok(out);
+    }
     match align {
         '<' => {
             out.extend_from_slice(sign_str.as_bytes());
@@ -555,6 +710,13 @@ pub fn apply_grouping(digits: &str, sep: Option<char>, group: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
+    // 'z' coerces -0.0 to +0.0 (gh #257 sweep: format(-0.0, 'z10f') drops
+    // the sign).
+    let f = if p.z && f == 0.0 && f.is_sign_negative() {
+        0.0
+    } else {
+        f
+    };
     let neg = f.is_sign_negative() && (f != 0.0 || p.sign.is_some());
     let sign_str = match p.sign {
         Some('+') => {
@@ -585,18 +747,40 @@ fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let precision = p.precision;
 
     let body: String = match t {
+        // CPython cases the non-finite RESULT by the type char (gh #257
+        // items 3/4): f/F -> 'inf'/'INF', e/E -> same, g/G -> same, % keeps
+        // its fixed-notation case ('inf%' / 'INF%'). CPython NEVER renders
+        // 'NAN'/'NaN' — the f/e/g/% arms below produced Rust's 'NaN'.
+        _ if af.is_nan() || af.is_infinite() => {
+            let word = if af.is_nan() { "nan" } else { "inf" };
+            let word = match t {
+                Some('F') | Some('E') | Some('G') => word.to_uppercase(),
+                _ => word.to_string(),
+            };
+            let word = if t == Some('%') {
+                format!("{word}%")
+            } else {
+                word
+            };
+            word
+        }
         None => {
             // Default: repr, BUT a precision without a type char switches
             // to g-style with `precision` significant digits (CPython:
-            // format(2.71828, '8.3') == '     2.72'; f15).
-            if let Some(prec) = p.precision {
-                if prec == 0 {
-                    format_g(af, 1, false)
-                } else {
-                    format_g(af, prec, false)
-                }
+            // format(2.71828, '8.3') == '     2.72'; f15). TWO CPython edges
+            // the old code missed (gh #257 item 2):
+            //  - '0' + precision: e-notation at 1 significant digit with the
+            //    zero-padded mantissa (format(0.0, '0.0') == '0e+00').
+            //  - plain precision 0: g at 1 sig digit (format(0.0, '.0') ==
+            //    '0e+00', NOT the repr '0.0' the old fallback produced).
+            // (Only af==0.0 stays fixed under zero-fill: CPython special-
+            // cases a zero VALUE — format(0.0, '08.2') == '000000.0' while
+            // format(12.5, '08.2') == '01.2e+01'.)
+            let prec = p.precision.unwrap_or(6).max(1);
+            if p.zero && af != 0.0 {
+                format_exp(af, prec - 1, false)
             } else {
-                ap_obj::py_float_repr(f)
+                format_g(af, prec, false)
             }
         }
         Some('f') | Some('F') => {
@@ -612,9 +796,11 @@ fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         Some('g') => format_g(af, precision.unwrap_or(6), false),
         Some('G') => format_g(af, precision.unwrap_or(6), true),
         Some('n') => {
-            // locale-aware g: C locale == g with ',' grouping on the integer
-            // part of the fixed representation.
-
+            // locale-aware g: C locale has EMPTY separators, so 'n' == plain
+            // 'g' without grouping (gh #257 item 6 — the old arm applied
+            // ',' grouping). An explicit sep with 'n' is rejected at the
+            // parse-time sep/type check below (CPython "Cannot specify ','
+            // with 'n'.").
             format_g(af, precision.unwrap_or(6), false)
         }
         Some(other) => {
@@ -628,9 +814,14 @@ fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let body = if neg { format!("-{body}") } else { body };
     let full = format!("{sign_str}{}", body.trim_start_matches('-'));
 
-    // grouping for floats applies to the integer part (used with f/%).
+    // grouping for floats applies to the integer part of a FIXED-notation
+    // result — f/F/%/n and g/G when g stayed fixed (CPython: format(1234.5,
+    // ',g') == '1,234.5' but format(1e20, ',g') == '1e+20' ungrouped).
+    // 'n' never groups (C locale, empty separators).
     let full = if let Some(sep) = p.grouping {
-        if matches!(t, None | Some('f') | Some('F') | Some('%') | Some('n')) {
+        let fixed = matches!(t, Some('f') | Some('F') | Some('%'))
+            || (matches!(t, Some('g') | Some('G') | None) && !full.contains(['e', 'E']));
+        if fixed {
             group_float_integer_part(&full, sep)
         } else {
             full
@@ -647,6 +838,30 @@ fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         } else {
             0
         });
+        // Zero-fill with ','/'_' grouping: the WIDTH counts separators, so
+        // grow the integer-digit count until the grouped digits fill the
+        // room (CPython: format(1234.5678, '014,.2f') == '000,001,234.57').
+        // Reuses the int-path budget: grouped_len(D) = D + (D-1)//group.
+        if let Some(sep) = p.grouping {
+            let split_at = rest.find(['.', 'e', 'E']).unwrap_or(rest.len());
+            let (int_part, tail) = rest.split_at(split_at);
+            let raw_digits: String = int_part.chars().filter(|&c| c != sep).collect();
+            let group = if sep == '_' { 4 } else { 3 };
+            let room = width - sign.len() - tail.chars().count();
+            let d0 = raw_digits.chars().count();
+            let mut d = d0.max(1);
+            while d + (d - 1) / group < room {
+                d += 1;
+            }
+            let zeros = "0".repeat(d - d0);
+            let all = format!("{zeros}{raw_digits}");
+            let grouped = apply_grouping(&all, Some(sep), group);
+            let mut out = Vec::with_capacity(sign.len() + grouped.len() + tail.len());
+            out.extend_from_slice(sign.as_bytes());
+            out.extend_from_slice(grouped.as_bytes());
+            out.extend_from_slice(tail.as_bytes());
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(full.len() + (width - body_len));
         out.extend_from_slice(sign.as_bytes());
         push_fill(&mut out, b'0' as u32, width - body_len);
@@ -662,6 +877,20 @@ fn format_float(f: f64, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     // D9 (memperf audit 2026-11-06): one pre-sized buffer (was: fill_str
     // alloc + format! chain per branch).
     let mut out = Vec::with_capacity(full.len() + 4 * pad);
+    // align '=' (sign-aware pad, gh #257 item 5 float analog):
+    // format(-0.0, '=12.2f') == '-       0.00' — the sign stays adjacent to
+    // the digits, the fill goes between sign and body.
+    if align == '=' {
+        let (sign, rest) = full.split_at(if full.starts_with('-') || full.starts_with('+') {
+            1
+        } else {
+            0
+        });
+        out.extend_from_slice(sign.as_bytes());
+        push_fill(&mut out, fill, pad);
+        out.extend_from_slice(rest.as_bytes());
+        return Ok(out);
+    }
     match align {
         '<' => {
             out.extend_from_slice(full.as_bytes());
@@ -719,8 +948,11 @@ fn format_exp(af: f64, prec: usize, _upper: bool) -> String {
 /// `d.ddd` with exactly prec fractional digits.
 fn normalize_exp_mantissa(mant: &str, prec: usize) -> String {
     if prec == 0 {
-        // CPython: `{:e}` with 0 precision drops the '.'
-        mant.trim_end_matches('0').trim_end_matches('.').to_string()
+        // CPython keeps ONE mantissa digit at precision 0 ('.0e' of 0.0 is
+        // '0e+00', not 'e+00' — gh #257 item 2): Rust prints `1e0`-style
+        // without a trailing `.0`; ensure the digit survives (it always
+        // does for non-zero; the `.` strip only removes an empty fraction).
+        mant.trim_end_matches('.').to_string()
     } else {
         let mut out = mant.to_string();
         // Rust may print `3e-7` without a dot at precision 0 only; ensure
@@ -792,7 +1024,7 @@ fn format_g_digits(_af: f64, _prec: usize, _exp10: i32) -> GDigits {
 /// int formatting entry used by `format(int, spec)` with huge values
 /// (beyond u128): fall back to decimal string manipulation.
 pub fn format_int_big(i: &Int, spec: &[u8]) -> Result<Vec<u8>, ap_obj::exc::PyException> {
-    let p = parse_spec(spec)?;
+    let p = parse_spec(spec, "int")?;
     format_int(i, &p)
 }
 

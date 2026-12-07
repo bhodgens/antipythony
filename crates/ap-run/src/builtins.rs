@@ -1133,6 +1133,14 @@ pub fn builtin_int(interp: &Interpreter, args: &[Value]) -> BResult {
 }
 
 fn parse_int_str(interp: &Interpreter, text: &str, base: u32) -> BResult {
+    // CPython validates the base BEFORE any parsing (gh #257 item 9):
+    // int("10", 1) -> ValueError: int() base must be >= 2 and <= 36, or 0
+    if base != 0 && !(2..=36).contains(&base) {
+        return Err(Flow::Raise(ExceptionValue::msg(
+            "ValueError",
+            "int() base must be >= 2 and <= 36, or 0",
+        )));
+    }
     let digits = text.trim().trim_start_matches(['+', '-']).len();
     let limit = ap_obj::int::get_int_str_digit_limit();
     if digits > limit {
@@ -1144,7 +1152,45 @@ fn parse_int_str(interp: &Interpreter, text: &str, base: u32) -> BResult {
         )));
     }
     let _ = interp;
-    let parsed = if base == 10 {
+    let parsed = if base == 0 {
+        // Base 0: infer the radix from a 0x/0o/0b prefix (case-insensitive)
+        // after the sign; a bare leading '0' without the prefix letter is
+        // INVALID (gh #257 item 10: int('10', 0) == 10, int('010', 0)
+        // raises). The prefix must sit immediately after the sign.
+        let t = text.trim();
+        let unsigned = t
+            .strip_prefix('-')
+            .or_else(|| t.strip_prefix('+'))
+            .unwrap_or(t);
+        let inferred = if unsigned.len() >= 2 && unsigned.as_bytes()[0] == b'0' {
+            match unsigned.as_bytes()[1] {
+                b'x' | b'X' => Some(16u32),
+                b'o' | b'O' => Some(8),
+                b'b' | b'B' => Some(2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match inferred {
+            Some(b) => Int::parse_base(text, b),
+            // No prefix: plain base-10 literal (underscore rules included);
+            // a string that STARTS with '0' but has no prefix letter is
+            // invalid per CPython base-0 rules.
+            None => {
+                let unsigned2 = text.trim();
+                let unsigned2 = unsigned2
+                    .strip_prefix('-')
+                    .or_else(|| unsigned2.strip_prefix('+'))
+                    .unwrap_or(unsigned2);
+                if unsigned2.len() >= 2 && unsigned2.as_bytes()[0] == b'0' {
+                    Err(())
+                } else {
+                    Int::parse_base10(text)
+                }
+            }
+        }
+    } else if base == 10 {
         Int::parse_base10(text)
     } else {
         Int::parse_base(text, base)
@@ -1152,18 +1198,19 @@ fn parse_int_str(interp: &Interpreter, text: &str, base: u32) -> BResult {
     match parsed {
         Ok(i) => Ok(Value::Int(i)),
         Err(()) => {
+            // CPython echoes the string UNTRIMMED and repr-quoted:
+            // int("\t") -> ...: '\t' (escaped), int(" ") -> ' '
+            // (gh #257 item 8).
+            let echo = ap_obj::str_repr::str_repr(text);
             if base == 10 {
                 Err(raise(
                     "ValueError",
-                    format!("invalid literal for int() with base 10: '{}'", text.trim()),
+                    format!("invalid literal for int() with base 10: {echo}"),
                 ))
             } else {
                 Err(raise(
                     "ValueError",
-                    format!(
-                        "invalid literal for int() with base {base}: '{}'",
-                        text.trim()
-                    ),
+                    format!("invalid literal for int() with base {base}: {echo}"),
                 ))
             }
         }

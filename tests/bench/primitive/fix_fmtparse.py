@@ -11,11 +11,10 @@ char-at-a-time variant would be invisible (gh #198 pattern).
   correctness -- byte-exact vs CPython 3.14 via rolling digest over
     format(v, spec) for str and float values across fill/align/width/
     precision/sign/zero/type specs incl. error classification.
-    KNOWN DIVERGENCES EXCLUDED (do not pin until fixed):
-      - str '=10'/'010' (align-zero for str: CPython raises ValueError,
-        ours accepts; str zero-fill: CPython pads with '0', ours raises)
-      - '.0e' mantissa zero-padding (CPython '0e+00', ours 'e+00')
-      - F/E/G upper-case inf/nan casing (CPython 'INF', ours 'inf')
+    The gh #257 divergences (str '=10'/'010', '.0e' mantissa, F/E/G
+    inf/nan casing) are FIXED — the F/E/G non-finite cases are now PINNED
+    (rows below no longer skip them); an "EXCLUDED" note here means a NEW
+    divergence must be filed before excluding anything again.
   perf -- ABSOLUTE floor (ours is known-slow vs CPython here: float
     '.6f' bulk ~0.32x, str padding ~0.03x - see the filed findings):
       format '.6f' over the 4096-float grid <= FLOOR_S.
@@ -73,7 +72,9 @@ def feed(s):
 
 strs = ["", "abc", "a'b\"c", "caf\u00e9 \U0001f600", "x" * 40]
 sspecs = ["", "s", "<10", ">10", "^10", "*<10", "*>10", ".2", ".40",
-          "<10.3", ">10.2"]
+          "<10.3", ">10.2",
+          # gh #257 fixed str spec edges: '=' raises, '010' zero-pads
+          "=10", "010", "-10", "#10", ",", "=10s", "010.2"]
 for s in strs:
     for sp in sspecs:
         try:
@@ -88,9 +89,7 @@ fspecs = ["", "f", ".2f", ".6f", "e", ".6e", "g", ".6g", "%", ".3%",
           "F", "E", "G"]
 for f in floats:
     for sp in fspecs:
-        # upper-case inf/nan casing divergence: skip F/E/G on non-finite
-        if (f != f or f == float("inf") or f == float("-inf")) and sp in ("F", "E", "G"):
-            continue
+        # gh #257 FIXED the F/E/G inf/nan casing: no longer skipped.
         try:
             feed(format(f, sp)); feed("\x00")
         except (ValueError, OverflowError):
