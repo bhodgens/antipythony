@@ -17072,6 +17072,17 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         return Ok(Some(Value::Str(PyString::new(doc))));
                     }
                 }
+                // gh #242: the threading module-function faces carry CPython's
+                // docstrings — native_attr's name-keyed table answers before
+                // the None default (this arm runs BEFORE the late
+                // native_attr consult in the walk, so the table is invisible
+                // without this hook). The BOUND name methods
+                // ("__ap_threading__.getName|setName") are minted fresh per
+                // read, so their docs live here too (CPython: bound method
+                // __doc__ delegates to __func__).
+                if let Some(v) = crate::builtins_modules::native_attr(obj, "__doc__") {
+                    return Ok(Some(v));
+                }
             }
             // T5 docstr (gh #185): a UserClass with a class-dict __doc__
             // (the add_docstring setattr face parks the doc in the TypeRef
@@ -17091,8 +17102,31 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     }
                 }
             }
+            // gh #242: a Module with an ns __doc__ (the builder face sets
+            // CPython's module docstring) answers with it before the None
+            // default (threading.__doc__ is byte-pinned by the differential).
+            if o.kind == ap_obj::ObjKind::Module {
+                let hit = o
+                    .module_ns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|ns| ns.get(&Value::Str(PyString::new("__doc__"))));
+                if let Some(v) = hit {
+                    return Ok(Some(v.clone()));
+                }
+            }
+            // gh #242: threading's fresh-minted bound methods (getName/
+            // setName) carry their docstrings in native_attr's name-keyed
+            // table (the func attrs don't survive the mint round-trip) —
+            // consult it before the None default.
+            if o.kind == ap_obj::ObjKind::BoundMethod {
+                if let Some(v) = crate::builtins_modules::native_attr(obj, "__doc__") {
+                    return Ok(Some(v));
+                }
+            }
         }
-        return Ok(Some(Value::None));
+            return Ok(Some(Value::None));
     }
     // T1-d: any Obj carrying an EXPLICIT attr of this name answers with it
     // before per-kind arms (Opaque _typing.TypeVar instances need
@@ -18189,11 +18223,31 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         .unwrap_or(0);
                     return Ok(Some(crate::builtins::make_function(fid, &o.name)));
                 }
-                "__name__" => return Ok(Some(Value::Str(PyString::new(o.name.clone())))),
+                "__name__" => {
+                    // gh #242: the threading marker mints names are DOTTED
+                    // ("threading.gettrace" / "__ap_threading__.getName");
+                    // CPython method.__name__ is the BARE method name.
+                    let bare = o.name.rsplit_once('.').map(|(_, b)| b).unwrap_or(&o.name);
+                    return Ok(Some(Value::Str(PyString::new(bare.to_string()))));
+                }
                 // Wave-107: scrapy/utils/log.py reads reactor.__module__.
                 // CPython method objects delegate __module__ to __func__'
                 // __globals__["__name__"]; default "builtins" when no func.
+                // gh #242: a dotted marker func ("threading.gettrace") is a
+                // module-member face — __module__ is the dot-prefix.
                 "__module__" => {
+                    if let Some((prefix, _)) = o.name.split_once('.') {
+                        if !prefix.is_empty() && !o.name.starts_with("__ap_") {
+                            return Ok(Some(Value::Str(PyString::new(prefix.to_string()))));
+                        }
+                    }
+                    // gh #242: the threading bound name methods (getName/
+                    // setName — bare marker names, func = __ap_threading__.*)
+                    // are threading module members (CPython: __module__ ==
+                    // 'threading').
+                    if o.name == "getName" || o.name == "setName" {
+                        return Ok(Some(Value::Str(PyString::new("threading"))));
+                    }
                     let f = o
                         .func
                         .lock()
@@ -18223,6 +18277,11 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 }
                 // 02.03b-fix: bound-method __doc__ delegates to the function
                 // (unittest reads testMethod.__doc__ off the bound method).
+                // gh #242: a BuiltinFn func with an EXPLICIT __doc__ attr
+                // (the threading marker mint pins CPython's docstrings)
+                // answers with it before the None default; the name-keyed
+                // table (native_attr) covers the fresh-minted bound methods
+                // whose func attrs don't survive the mint round-trip.
                 "__doc__" => {
                     let f = o
                         .func
@@ -18239,6 +18298,19 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     .get(&Value::Str(PyString::new("__doc__")))
                                     .unwrap_or(Value::None),
                             ));
+                        }
+                        if let Some(v) = fo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__doc__")))
+                        {
+                            return Ok(Some(v.clone()));
+                        }
+                        if let Some(v) =
+                            crate::builtins_modules::native_attr(&f, "__doc__")
+                        {
+                            return Ok(Some(v));
                         }
                     }
                     return Ok(Some(Value::None));

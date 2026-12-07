@@ -23094,6 +23094,23 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             }
             return Some(Value::None);
         }
+        // gh #242: threading's fresh-minted bound methods (getName/setName)
+        // carry CPython's docstrings — name-keyed (the mint is per-read so
+        // instance attrs don't survive).
+        if o.kind == ap_obj::ObjKind::BoundMethod && name == "__doc__" {
+            let doc = match o.name.as_str() {
+                "getName" => Some(
+                    "Return a string used for identification purposes only.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                ),
+                "setName" => Some(
+                    "Set the name string for this thread.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                ),
+                _ => None,
+            };
+            if let Some(d) = doc {
+                return Some(Value::Str(PyString::new(d)));
+            }
+        }
         match o.kind {
             // 02.07: threading/queue native-object attribute surface. Runs
             // FIRST so thread.name/daemon/ident and queue emptiness win over
@@ -23129,6 +23146,77 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             },
             ap_obj::ObjKind::BuiltinFn => {
                 let full = o.name.clone();
+                // gh #242: the threading module-function faces carry CPython's
+                // byte-exact docstrings + __module__ (name-keyed — the mint's
+                // attrs don't survive the ns round-trip for these markers).
+                if let Some(fname) = full.strip_prefix("threading.") {
+                    let face = match fname {
+                        "gettrace" => (
+                            Some("Get the trace function as set by threading.settrace()."),
+                            "threading",
+                        ),
+                        "getprofile" => (
+                            Some("Get the profiler function as set by threading.setprofile()."),
+                            "threading",
+                        ),
+                        "settrace" => (
+                            Some(
+                                "Set a trace function for all threads started from the threading module.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "setprofile" => (
+                            Some(
+                                "Set a profile function for all threads started from the threading module.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "settrace_all_threads" => (
+                            Some(
+                                "Set a trace function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "setprofile_all_threads" => (
+                            Some(
+                                "Set a profile function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "currentThread" => (
+                            Some(
+                                "Return the current Thread object, corresponding to the caller's thread of control.\n\nThis function is deprecated, use current_thread() instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "activeCount" => (
+                            Some(
+                                "Return the number of Thread objects currently alive.\n\nThis function is deprecated, use active_count() instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "__ap_threading__.getName" => (
+                            Some(
+                                "Return a string used for identification purposes only.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "__ap_threading__.setName" => (
+                            Some(
+                                "Set the name string for this thread.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        _ => (None, "threading"),
+                    };
+                    if name == "__doc__" || name == "__module__" {
+                        return match name {
+                            "__doc__" => face.0.map(|d| s(d)),
+                            "__module__" => Some(s(face.1)),
+                            _ => None,
+                        };
+                    }
+                }
                 // ppfix-random: the random.Random CLASS marker itself
                 // ("random.Random") answers __name__/__qualname__ and a
                 // callable VERSION class attr (CPython: Random.VERSION == 3).
@@ -23189,13 +23277,34 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 }
                 // T1 (scrapy fix pass): markers answer __module__/__qualname__
                 // (typing probes __module__ on decorated fns).
+                // gh #242: a marker carrying an EXPLICIT __module__ attr
+                // (the threading mint pins CPython's faces) answers with it.
                 if name == "__module__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("__module__"))
+                    {
+                        return Some(v.clone());
+                    }
                     return Some(s("builtins"));
                 }
                 if name == "__qualname__" {
                     return Some(s(full.clone()));
                 }
+                // gh #242: explicit __doc__ attr wins over the None default
+                // (threading gettrace/getprofile/settrace/setprofile and the
+                // deprecated aliases carry CPython's byte-exact docstrings).
                 if name == "__doc__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("__doc__"))
+                    {
+                        return Some(v.clone());
+                    }
                     return Some(Value::None);
                 }
                 // itertools.chain.from_iterable classmethod-style access
