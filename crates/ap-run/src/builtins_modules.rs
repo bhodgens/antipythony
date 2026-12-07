@@ -18967,6 +18967,11 @@ fn build_base64(_i: &crate::frame::Interpreter) -> Value {
     // gh #202: module constants CPython's base64 exposes (Lib/base64.py).
     let _ = ns.set(s("MAXLINESIZE"), Value::Int(Int::from_i64(76)));
     let _ = ns.set(s("MAXBINSIZE"), Value::Int(Int::from_i64(57)));
+    // gh #240: the legacy CLI-helper faces (encode/decode/main) + module
+    // attrs (binascii/struct/bytes_types) — the verbatim CPython 3.14
+    // def-band exec'd into this ns (see base64_cli.rs for the contract).
+    crate::base64_cli::install_base64_face_attrs(&ns);
+    crate::base64_cli::install_base64_cli_face(&ns);
     finish(m, ns)
 }
 
@@ -19063,6 +19068,29 @@ fn b64_table() -> &'static [u8; 64] {
 }
 
 pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
+    // gh #240: the legacy CLI-helper faces are the REGISTERED verbatim
+    // CPython 3.14 fn objects (base64_cli.rs) — dispatch through the ns
+    // values so `base64.encode(...)` calls exactly what attribute access
+    // returns (one implementation, no paraphrase). None only when the
+    // module face never built (no interpreter), which the registry
+    // builder makes unreachable on any real run.
+    if matches!(name, "encode" | "decode" | "main") {
+        let interp = current_interp()?;
+        if let Some(m) = get_or_make_module(&interp, "base64") {
+            if let Value::Obj(mo) = &m {
+                if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    if let Some(f) = ns.get(&s(name)) {
+                        let frame =
+                            std::sync::Arc::new(crate::frame::Frame::new_module(interp.globals.clone()));
+                        return Some(crate::interp::call_value_frame_pub(
+                            &interp, &frame, &f, args, kwargs,
+                        ));
+                    }
+                }
+            }
+        }
+        return Some(Err(raise("SystemError", format!("base64 fn {name} unbound"))));
+    }
     // Leaf 01-base64-simd: these arms are now EXACT ports of CPython 3.14
     // Lib/base64.py — thin wrappers over the binascii a2b/b2a state machine
     // (which lives below in call_binascii, byte-exact per its own gate):
