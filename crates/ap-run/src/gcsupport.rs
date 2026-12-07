@@ -316,7 +316,20 @@ pub fn weakref_call(token: &Gc<PyObject>) -> Value {
         .unwrap_or_else(|p| p.into_inner())
         .get_str("<target_seq>")
         .is_some();
-    let seq_dead = if has_seq {
+    // gh #248 (Decimal mixed-add): pinned-immortal targets (interned Type
+    // objects — `int`, `Decimal`'s class surface, ...) deliberately get NO
+    // ap-gc entry (weakref_add is skipped for them), so the seq lookup below
+    // finds NOTHING and the `unwrap_or(true)` treats "entry pruned" — a
+    // verdict that only means DEAD for tracked targets — as the answer. The
+    // token latched dead on first call and `_weakrefset.WeakSet` iteration
+    // silently emptied, killing ABC registration (numbers ABCs lost
+    // `Integral.register(int)`), `_pydecimal._convert_for_comparison`'s
+    // `isinstance(other, Rational)` probes, and every Decimal<int
+    // comparison/add. A pinned target is immortal by construction: skip the
+    // seq verdict entirely and answer from the pin table.
+    let seq_dead = if pinned {
+        false
+    } else if has_seq {
         token
             .attrs
             .lock()

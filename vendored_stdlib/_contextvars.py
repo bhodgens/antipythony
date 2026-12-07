@@ -1,6 +1,13 @@
 # antipythony v0 stub: the ContextVar surface _py_warnings uses.
 # Real context-isolation semantics are a documented v0 gap — a single global
 # slot backs every ContextVar.
+#
+# gh #248: ContextVar.get() MUST raise LookupError when the var is unset and
+# no default is supplied (CPython semantics). Returning None made
+# _pydecimal.getcontext() hand back None, and Decimal(1) + 1 crashed with
+# "'NoneType' object has no attribute 'rounding'". get(default) also must
+# distinguish "default given" from "default=None" — CPython returns the
+# CALLER's default verbatim, including None.
 
 
 class ContextVar:
@@ -14,12 +21,18 @@ class ContextVar:
     def name(self):
         return self._name
 
-    def get(self, default=None):
+    def get(self, *args):
+        if len(args) > 1:
+            raise TypeError(
+                "get expected at most 1 argument, got %d" % len(args)
+            )
         if self._set:
             return self._value
-        if default is not None:
-            return default
-        return self._default
+        if args:
+            return args[0]
+        if self._set is False and self._default is not None:
+            return self._default
+        raise LookupError(f"no context value set for {self._name!r}")
 
     def set(self, value):
         token = (self._value, self._set)

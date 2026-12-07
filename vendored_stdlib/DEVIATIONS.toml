@@ -115,8 +115,8 @@ path = "_contextvars.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "5bf309436295ef72551e0b48ecf2258605c37455435f5c8b3513b8086be4d405"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (Token/Context/copy_context surface); diff reviewed, shim-only."
+deviated_sha256 = "d9216b7b9725a83a61eecbc9f77c7ec5817001c707bbdf2d6b99e625c4d4eb40"
+note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (Token/Context/copy_context surface); diff reviewed, shim-only. Re-declared 2026-12-06 (gh #248): ContextVar.get() now raises LookupError when unset with no default (CPython semantics) — the None return made _pydecimal.getcontext() hand back None and Decimal(1)+1 crash on 'NoneType'.object has no attribute 'rounding'."
 
 [[file]]
 path = "_markupbase.py"
