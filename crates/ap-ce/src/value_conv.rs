@@ -107,10 +107,7 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 let up = first.to_uppercase().to_string();
                 cc = format!("{}{}", up, cc[1..].to_string());
             }
-            crate::state::note_dtypemeta_class(
-                &format!("numpy.dtypes.{}DType", cc),
-                h as usize,
-            );
+            crate::state::note_dtypemeta_class(&format!("numpy.dtypes.{}DType", cc), h as usize);
             crate::state::note_dtypemeta_class(&format!("numpy.{}DType", cc), h as usize);
             crate::state::note_dtypemeta_class(&format!("numpy.{}", cc), h as usize);
         }
