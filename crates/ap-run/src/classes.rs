@@ -4824,11 +4824,44 @@ pub fn attr_set_protocol(
     // creation: `member._value_ = value` where member is a str from
     // str.__new__) — v0 value model has no per-value storage; the write is
     // a documented no-op.
+    // gh #216 exception: the numbers-ABC members (real/imag/numerator/
+    // denominator/conjugate) are read-only descriptors on int/float/bool —
+    // CPython raises AttributeError "<type> object attribute '<name>' is
+    // read-only" ("attribute 'real' of 'float' objects is not writable" for
+    // float members per the 3.14.7 oracle). The enum-member escape
+    // (`_value_`, dunder names) stays a no-op.
     if matches!(
         obj,
         Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::Bytes(_)
     ) {
+        if matches!(
+            name,
+            "real" | "imag" | "numerator" | "denominator" | "conjugate"
+        ) && !name.starts_with("__")
+        {
+            return Err(raise(
+                "AttributeError",
+                format!(
+                    "'{}' object attribute '{}' is read-only",
+                    obj.type_name(),
+                    name
+                ),
+            ));
+        }
         return Ok(());
+    }
+    // gh #216: float members likewise read-only (different message shape).
+    if let Value::Float(_) = obj {
+        if matches!(
+            name,
+            "real" | "imag" | "numerator" | "denominator" | "conjugate"
+        ) && !name.starts_with("__")
+        {
+            return Err(raise(
+                "AttributeError",
+                format!("attribute '{name}' of 'float' objects is not writable"),
+            ));
+        }
     }
     // T1-d (attrs closure rewrite): cell objects with cell_contents writes
     // update the LIVE closure cell via the CELL_BACKING registry.
