@@ -1518,6 +1518,150 @@ pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
     raw as CeHandle
 }
 
+// ---------------------------------------------------------------------------
+// t5-scalar R10: the layout-backed PyDictObject BLOCK face (the R7 face (a)
+// identity fix). numpy 2.4.3's `_global_pytype_to_type_dict` (the `__common`
+// scalar-type registry cache, so+0x32c9c8 in the wheel — nm: local symbol
+// `__global_pytype_to_type_dict`) is a plain PyDict_New() heap dict the .so
+// caches in a static for the WHOLE process (array_coercion.c:
+// `_global_pytype_to_type_dict = PyDict_New()` at first registration, never
+// decref'd; `_PyArray_MapPyTypeToDType` inserts pytype->DType pairs and
+// `npy_discover_dtype_from_pytype` looks them up through the static word).
+// A CeObject-token dict made that static hold a word the C-side walk reads
+// as a PyDictObject head — the stale `__common` cache face (R7/R9: the
+// TypeCheck against 0x8b78138e0-family unreadable memory). The block face
+// keeps the cached word identity-stable: the head never moves and the
+// ma_used/ma_keys words stay macro-consistent for foreign walks.
+// ---------------------------------------------------------------------------
+
+/// The DICT-BLOCK registry: block address -> the co-allocated CeObject
+/// address carrying the Dict payload (the pylong-block pattern).
+pub fn pydict_block_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a layout-backed dict block (minted by mint_layout_dict).
+pub fn is_pydict_block(h: CeHandle) -> bool {
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// The CeObject payload co-allocated behind a dict block.
+pub fn pydict_block_payload(h: CeHandle) -> Option<CeHandle> {
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied()
+        .map(|ce| ce as CeHandle)
+}
+
+/// PyDictObject head words on a 3.14 arm64 build (the macro-walk offsets):
+/// +0x00 ob_refcnt, +0x08 ob_type, +0x10 ma_used, +0x18 ma_keys,
+/// +0x20 ma_values.
+pub const PYDICT_HEAD_BYTES: usize = 0x28;
+
+/// Mint a CPython-layout dict block carrying the `d` payload:
+/// ob_refcnt@0x0 = 1, ob_type@0x8 = the PyDict_Type layout cell,
+/// ma_used@0x10, ma_keys@0x18 = a non-null self-marker (no foreign code
+/// reads the keys table inline — every accessor is a C API call we own),
+/// ma_values@0x20 = NULL. The BLOCK is the identity-stable word numpy's
+/// static caches; the payload CeObject rides behind it (the tuple/list/
+/// module block pattern).
+pub fn mint_layout_dict(d: ap_obj::int::Gc<ap_obj::dict::PyDict>) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let total = PYDICT_HEAD_BYTES + std::mem::size_of::<CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout is size/align-valid (fallback pinned); NULL falls back
+    // to the plain token mint (correct shape, weaker identity).
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return crate::state::new_handle(CeKind::Dict, CePayload::Dict(d));
+    }
+    let used = d.len();
+    // SAFETY: raw is the non-null alloc_zeroed region (head + CeObject +
+    // pad); every write below lands inside it.
+    unsafe {
+        let words = raw as *mut AtomicU64;
+        // ob_refcnt@0x0: 1 (the PyDict_New new-reference contract).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1));
+        // ob_type@0x8: the PyDict_Type layout cell (PyDict_Check walks it).
+        std::ptr::write_unaligned(
+            words.add(1),
+            AtomicU64::new(
+                crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64,
+            ),
+        );
+        // ma_used@0x10 (kept in lockstep by the dict mutators' sync face).
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(used as u64));
+        // ma_keys@0x18: non-null self-marker (presence only).
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(raw as u64));
+        // ma_values@0x20: NULL (combined-keys dict).
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(0));
+        // The CeObject payload after the head (the Rust reader route).
+        let ce = raw.add(PYDICT_HEAD_BYTES) as *mut CeObject;
+        std::ptr::write(
+            ce,
+            CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Dict,
+                )),
+                payload: PayloadSlot::new(Some(CePayload::Dict(d))),
+            },
+        );
+        crate::state::note_minted(ce as usize);
+    }
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, (raw as usize) + PYDICT_HEAD_BYTES);
+    crate::state::note_minted_tag(raw as usize, "pydict_block");
+    crate::state::note_minted_tag((raw as usize) + PYDICT_HEAD_BYTES, "pydict_coce");
+    raw as CeHandle
+}
+
+/// Keep a dict block's ma_used@0x10 in lockstep with its payload (the dict
+/// C-ABI mutators call this after a successful Set/Del on a block-backed dict).
+///
+/// # Safety
+/// `h` must pass is_pydict_block.
+pub unsafe fn pydict_block_sync_used(h: CeHandle) {
+    let Some(ce) = pydict_block_payload(h) else {
+        return;
+    };
+    // SAFETY: ce is the co-allocated CeObject of a live minted block; short
+    // read-only borrow.
+    let used = unsafe {
+        match (*ce).payload.borrow().as_ref() {
+            Some(CePayload::Dict(d)) => d.len(),
+            _ => return,
+        }
+    };
+    std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, used as u64);
+}
+
+/// The ns dict behind a dict block (clone of the payload Arc).
+///
+/// # Safety
+/// `h` must pass is_pydict_block.
+pub unsafe fn pydict_block_ns(h: CeHandle) -> Option<ap_obj::int::Gc<ap_obj::dict::PyDict>> {
+    let ce = pydict_block_payload(h)?;
+    // SAFETY: ce is the co-allocated CeObject of a live minted block; short
+    // read-only borrow (worker-serialization protocol).
+    let borrowed = unsafe { (*ce).payload.borrow() };
+    match borrowed.as_ref() {
+        Some(CePayload::Dict(d)) => Some(d.clone()),
+        _ => None,
+    }
+}
+
 /// Append to a list block (the C-ABI Append body; no payload RwLock).
 ///
 /// # Safety
