@@ -572,10 +572,19 @@ impl PyIterator {
             // D1: NOT on a dict-cursor rejection — the poisoned iterator
             // is still live in CPython (di_used = -1; later next()s keep
             // raising), so its table entry must survive.
+            //
+            // gh #255: ALSO record the id in interp's EXHAUSTED set so the
+            // missing-id guard in pull_iter_inner can tell this
+            // exhausted-and-pruned id (later pull = CPython StopIteration,
+            // delivered via a fresh empty Seq) from an alias-class
+            // pruned-while-live id (loud SystemError). Same exhaustion
+            // fence as interp.rs's 02.04 arm — one marker per id, ids
+            // monotonic.
             if let Some(id) = self.table_id.get() {
                 // Defer via DEAD_ITER_IDS (inline removal here can race the
                 // caller's interp.iterators borrow). The next iterable_of /
                 // pull_iter prune removes the entry.
+                crate::interp::note_exhausted_iter_id(id);
                 crate::iter::queue_dead_iter_id(id);
             }
         }

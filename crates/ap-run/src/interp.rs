@@ -13503,6 +13503,37 @@ fn register_iter(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Flow> {
     register_iter_tracked(interp, v).map(|(id, _aliased)| id)
 }
 
+/// gh #255: the EXHAUSTED-id marker set. The exhaustion prunes
+/// (`pull_iter_inner`'s 02.04 arm below and the bytecode ForNext arm)
+/// remove a cleanly finished iterator's table entry; a LATER pull of the
+/// same user-held id (next(it), zip()/list() over the same object) must
+/// answer CPython's StopIteration/empty — never the missing-id
+/// SystemError. This set records exactly those ids so the missing-id
+/// guard in `pull_iter_inner` can distinguish "exhausted-and-pruned"
+/// (legitimate empty) from "pruned while live" (the alias class — loud
+/// SystemError). Ids are monotonic and never recycled, so entries never
+/// collide; the set grows by one id per exhausted iterator (a few dozen
+/// bytes) and is drained lazily on consumption.
+static EXHAUSTED_ITER_IDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Record `id` as cleanly exhausted (called by the exhaustion prunes
+/// immediately before the table entry is removed).
+pub fn note_exhausted_iter_id(id: u64) {
+    let mut set = EXHAUSTED_ITER_IDS.lock().unwrap_or_else(|p| p.into_inner());
+    set.insert(id);
+}
+
+/// Consume `id`'s exhausted marker: true when the id was recorded
+/// exhausted (the missing-id guard may then mint a fresh EMPTY Seq so the
+/// pull answers StopIteration). TAKEN (one-shot): after a fresh empty Seq
+/// is re-inserted under the id the table entry answers exhaustion on its
+/// own, so the marker has served its purpose.
+pub fn take_exhausted_iter_id(id: u64) -> bool {
+    let mut set = EXHAUSTED_ITER_IDS.lock().unwrap_or_else(|p| p.into_inner());
+    set.remove(&id)
+}
+
 /// gh #200 companion to [`register_iter`]: also reports whether the
 /// returned id ALIASES a pre-existing iterator object the caller still
 /// holds (Iterator/Generator values resolve their own gen_id — the user
@@ -13650,6 +13681,20 @@ pub fn pull_iter_pub(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>
 /// private tables; this returns the registered id a pull resolves).
 pub fn register_iter_pub(interp: &Arc<Interpreter>, v: &Value) -> Result<u64, Flow> {
     register_iter(interp, v)
+}
+
+/// gh #254: the bytecode tier's `Instr::GetIter` twin of
+/// [`register_iter_pub`] — returns `(id, aliased)` so the frame-exit
+/// prune list can skip ALIASED ids (a registration that resolved a
+/// user-held iterator object's own gen_id; CPython keeps that object
+/// resumable + sticky-poisoned after the loop's frame returns, so its
+/// table entry must survive the frame exit). Fresh ids keep the G1
+/// break-pin discipline (they are unreachable from user code).
+pub fn register_iter_tracked_pub(
+    interp: &Arc<Interpreter>,
+    v: &Value,
+) -> Result<(u64, bool), Flow> {
+    register_iter_tracked(interp, v)
 }
 
 fn pull_iter(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, Flow> {
@@ -13832,15 +13877,42 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
     let r = {
         let it = {
             let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
-            // 02.08f (s020): a Native iterator (itertools.chain over an
-            // iter(callable, sent) part) was pruned at exhaustion — re-pulls
-            // (zip(f.args.args, defaults) re-iterating the SAME chain) must
-            // see an EMPTY iterator, not a missing entry. Re-insert a fresh
-            // exhausted iterator under the id so iter(it) re-entrancy works.
+            // gh #255: the old unconditional missing-id guard re-inserted a
+            // fresh EMPTY Seq under ANY missing id — the amplifier that
+            // turned every alias-class prune (#200/#254) into a SILENT
+            // wrong answer (raw StopIteration) instead of a loud failure.
+            // Ids are monotonic (next_iter_id fetch_add) and never
+            // recycled, so a missing even id can never be a legitimate
+            // empty registration — every legitimate empty iterator stays
+            // in the table until its handle drops. Three missing-id
+            // arrivals remain legitimate, each now explicitly scoped:
+            //
+            // 1. 02.08f CallFn re-pulls (zip(f.args.args, defaults)
+            //    re-iterating the SAME chain over an exhaustion-pruned
+            //    CallFn id) — mint the fresh empty Seq, as before.
+            // 2. ids recorded EXHAUSTED (the audit's rows 3/4 delivery
+            //    path: the exhaustion prunes in THIS fn and in the
+            //    bytecode ForNext arm remove a cleanly finished
+            //    iterator's entry; a later next()/drain of the same
+            //    user-held object must answer StopIteration — CPython
+            //    exact — not SystemError). Mint the fresh empty Seq.
+            // 3. Anything else: an invariant violation — some prune
+            //    destroyed a LIVE entry (the alias class). Raise
+            //    SystemError loudly instead of corrupting the stream.
             if !its.contains_key(&id) {
-                let fresh =
-                    crate::iter::PyIterator::new(crate::iter::IterState::Seq(Vec::new(), 0));
-                its.insert(id, fresh);
+                if crate::iter::CALLFN_ITER_EXISTS.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::interp::take_exhausted_iter_id(id)
+                {
+                    let fresh =
+                        crate::iter::PyIterator::new(crate::iter::IterState::Seq(Vec::new(), 0));
+                    its.insert(id, fresh);
+                } else {
+                    drop(its);
+                    return Err(Flow::Raise(crate::exc_hier::ExceptionValue::msg(
+                        "SystemError",
+                        format!("iterator registry: pull on missing id {id} (pruned while live)"),
+                    )));
+                }
             }
             its.get(&id).map(|it| it.clone())
         };
@@ -13873,8 +13945,13 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
         // 02.07: retry on contention (workers hold borrows under the GIL).
         // issue #30 en-route: was a `loop { ...; break; }` spin-retry from
         // the RefCell era; under std Mutex lock() blocks instead of failing,
-        // so the retry never loops — flattened (clippy never_loop,
-        // pre-existing on main).
+        // so the retry never loops — flattened (clippy never_loop, pre-existing
+        // on main).
+        // gh #255: record the id EXHAUSTED before the prune — a later pull
+        // of this user-held id must answer CPython's StopIteration (the
+        // missing-id guard mints a fresh empty Seq for recorded ids), not
+        // the loud SystemError reserved for pruned-while-live ids.
+        note_exhausted_iter_id(id);
         let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
         its.remove(&id);
     }
