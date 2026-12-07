@@ -2402,16 +2402,26 @@ fn run_frame(
                                     // every i64-representable stop, so end the
                                     // iteration (CPython-exact; see the domain
                                     // argument in iter.rs's Range arm).
-                                    match cur.checked_add(*step) {
-                                        Some(next) => {
-                                            *cur = next;
-                                            Some(Value::Int(Int::Smi(v)))
-                                        }
+                                    let next = match cur.checked_add(*step) {
+                                        Some(next) => next,
                                         None => {
-                                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
-                                            Some(Value::Int(Int::Smi(v)))
+                                            if *step >= 0 {
+                                                i64::MAX
+                                            } else {
+                                                i64::MIN
+                                            }
                                         }
-                                    }
+                                    };
+                                    *cur = next;
+                                    // gh #261: the T121 lock-free tier-0 pull
+                                    // answers from the range_cursor ATOMIC —
+                                    // any pull not taken through this Mutex
+                                    // arm (mixed next()/tier switch) would
+                                    // otherwise re-yield from a stale mirror.
+                                    // Keep it in sync with the advanced cur.
+                                    it.range_cursor
+                                        .store(next, std::sync::atomic::Ordering::Relaxed);
+                                    Some(Value::Int(Int::Smi(v)))
                                 } else {
                                     None
                                 });
@@ -2524,16 +2534,23 @@ fn run_frame(
                                         // overflow (table-lookup twin of the
                                         // arm above; CPython-exact per the
                                         // domain argument in iter.rs).
-                                        match cur.checked_add(*step) {
-                                            Some(next) => {
-                                                *cur = next;
-                                                Some(Value::Int(Int::Smi(v)))
-                                            }
+                                        let next = match cur.checked_add(*step) {
+                                            Some(next) => next,
                                             None => {
-                                                *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
-                                                Some(Value::Int(Int::Smi(v)))
+                                                if *step >= 0 {
+                                                    i64::MAX
+                                                } else {
+                                                    i64::MIN
+                                                }
                                             }
-                                        }
+                                        };
+                                        *cur = next;
+                                        // gh #261: mirror-sync twin of the arm
+                                        // above (keeps the T121 lock-free
+                                        // atomic honest across mixed pulls).
+                                        it.range_cursor
+                                            .store(next, std::sync::atomic::Ordering::Relaxed);
+                                        Some(Value::Int(Int::Smi(v)))
                                     } else {
                                         None
                                     });

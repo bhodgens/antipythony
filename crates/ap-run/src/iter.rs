@@ -369,8 +369,28 @@ impl PyIterator {
         if !cont {
             return None;
         }
+        // gh #261 (issue176 regression, fix-189 lineage): the T121 lock-free
+        // pull restored the UNCHECKED `wrapping_add` advance that the #176
+        // fix had already removed from the Mutex path and both bytecode
+        // arms — `range(0, 2**63-1, 2**62)` wrapped past i64::MAX, the
+        // cont-check re-passed on the negative cursor, and the loop cycled
+        // {0, 2**62, -2**63, -2**62} forever (probe: unbounded RSS growth,
+        // killed by the 6GB fence). Same checked-advance contract as
+        // next_slow's Range arm (CPython-exact per the domain argument
+        // there): on overflow the final element is delivered and the cursor
+        // parks at the extreme so every later pull fails the cont-check.
+        let next = match cur.checked_add(step) {
+            Some(next) => next,
+            None => {
+                if step >= 0 {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }
+            }
+        };
         self.range_cursor
-            .store(cur.wrapping_add(step), std::sync::atomic::Ordering::Relaxed);
+            .store(next, std::sync::atomic::Ordering::Relaxed);
         Some(Value::Int(Int::Smi(cur)))
     }
 
