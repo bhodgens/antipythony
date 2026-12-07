@@ -243,6 +243,21 @@ unsafe fn scalar_type_ctor_value(
 ) -> Option<Result<Value, CeHandle>> {
     use ap_obj::int::Int as ApInt;
     let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    // t5-scalar r11 (face (a) — the static-descr-tail wiring face, deferred):
+    // the scalar-type call IS the ufunc identity pack's entry (numpy calls
+    // &PyLongArrType_Type(-1) right before PyArray_Pack walks the descr). By
+    // this moment every legacy wrap has registered its DTypeMeta and numpy's
+    // early set_typeinfo walks are done — wire the statics' tails once. The
+    // real-CPython init does these same stores at import; our image never
+    // executes them (first-hand probe 2026-12-07: post-import tails
+    // byte-identical to the file), so Pack blr's the file garbage. Idempotent
+    // t5-scalar R14: EVERY identity-pack event re-runs the wire — the bulk
+    // pass is once-per-process (state.rs WIRE_ONCE), but the LONG_Descr
+    // repair arm re-asserts the correct slots word on every call. numpy's
+    // late in-place legacy wrap clobbers LONG_Descr+0x3c8 per-ufunc during
+    // InitOperators (R14 watchpoint ground truth); the repair must run on
+    // the LAST event before the crashing Pack, so no once-guard here.
+    ap_ce::state::wire_numpy_static_descr_tails();
     if trace && !callable.is_null() {
         let ot = unsafe { std::ptr::read_unaligned((callable as usize + 0x8) as *const usize) };
         eprintln!(
@@ -465,6 +480,115 @@ unsafe fn scalar_type_ctor_value(
     // reads correctly. The identity set only ever feeds -1/0/1 here;
     // genuinely out-of-bounds args keep numpy's own OverflowError.
     // (The layout-mint face stays below, unreached, for provenance.)
+    // t5-scalar round 9 (the ufunc type_descrs registration-order mirror,
+    // 2026-12-06): CPython's get_initial_from_ufunc converts the identity
+    // through PyObject_CallFunctionObjArgs(&PyLongArrType_Type, identity) —
+    // a REAL np.int64 scalar whose ob_type IS the SIGNED Int64 scalar type,
+    // which is what makes numpy's discover_descr_from_pyobject map the
+    // value to the SIGNED Int64 descr before the (descr0=UBYTE) pack-cast
+    // (0xFF low byte — the bitwise-identity semantics). Our previous raw
+    // plain-PyLong answer classified as plain `int` instead, and the
+    // fixed-unsigned UBYTE descr's own safe_pyint range check then rejected
+    // the -1 with OverflowError ("Python integer -1 out of bounds") — the
+    // classified registration-face wall. Mirror CPython: for the identity
+    // set (-1/0/1) answer a PyLongScalarObject-shaped LAYOUT BLOCK whose
+    // ob_type @0x8 is the SIGNED scalar type (the singleton descr's
+    // typeobj word of the REGISTERED Int64 DType — the same live memory
+    // CPython's np.int64 class points at), the payload words carrying the
+    // value. to_value reads the block back through the pylong-block
+    // registry (the Int payload CeObject co-allocated past the 4-word
+    // window — the R5 pointer-in-data-word crash face stays structurally
+    // fixed). Genuinely out-of-bounds args (non-identity set) keep the raw
+    // mint so numpy's own safe_pyint authority still answers OverflowError.
+    if let Value::Int(ref i) = scalar {
+        if let Some(n) = i.to_i64() {
+            if (-1..=1).contains(&n) {
+                // The SIGNED scalar type word: the registered Int64
+                // dtypemeta block's singleton descr (tail @0x3A8), whose
+                // typeobj @+0x10 IS numpy's PyLongArrType_Type static —
+                // exactly what CPython's np.int64 scalar carries in ob_type.
+                // t5-scalar R12: capture the singleton itself — the
+                // LONG_Descr static (base+0x2f5218) — to anchor the
+                // __common cache at this guaranteed-reached point.
+                let int64_singleton = ap_ce::state::dtypemeta_class_block("numpy.dtypes.Int64DType")
+                    .and_then(|b| {
+                        let s = unsafe { std::ptr::read_unaligned((b + 0x3A8) as *const usize) };
+                        (s > 0x1000).then_some(s)
+                    });
+                let signed_type = int64_singleton
+                    .map(|s| unsafe {
+                        std::ptr::read_unaligned((s + 0x10) as *const usize)
+                    })
+                    .filter(|t| *t > 0x1000);
+                // THE R12 ANCHOR (fires exactly when the signed-block face
+                // is live = the identity-pack band, pre-Pack): write the
+                // identity-stable dict block into numpy's __common cache
+                // word BEFORE the mint's answer reaches discover.
+                if let Some(s) = int64_singleton {
+                    ap_ce::state::anchor_numpy_common_cache_from_singleton(s, trace);
+                }
+                let scalar_type = match signed_type {
+                    Some(t) => t,
+                    // No registered Int64 dtypemeta yet (an early wrap's
+                    // identity call): keep the raw mint (the R5 face —
+                    // numpy's own safe_pyint stays the authority) rather
+                    // than a block whose ob_type is a raw .so static (the
+                    // R7 stale-registry crash face — ground-truthed
+                    // 2026-12-06: the static ob_type word is 0 and
+                    // discover's subtype walk reads the stale __common
+                    // cache => EXC_BAD_ACCESS 0x50000c0000000).
+                    None => {
+                        if trace {
+                            eprintln!("[t5scalar] SCALAR-CTOR signed-block SKIP (no Int64 dtypemeta) n={n}");
+                        }
+                        // t5-scalar R12 (the lookup-miss wire face): when
+                        // the Int64 meta is NOT registered but numpy IS in
+                        // the identity-pack band (this very call), the
+                        // scalar type came through the raw-static shape —
+                        // derive the image base from the CALLABLE itself
+                        // (the PyLongArrType_Type static, base+0x2f9828)
+                        // and anchor the __common cache + wire the LONG
+                        // static tail from the callable's meta word
+                        // ([static+0x8] = the wrap's Py_SET_TYPE product —
+                        // the Int64 DTypeMeta when numpy wired it).
+                        if !minted_callable && ob_type == 0 && callable as usize > 0x10000 {
+                            // R13: seed the image base from the R9-grounded
+                            // symbol (PyLongArrType_Type = base+0x2f9828)
+                            // so the post-exec fallback tail wire can run
+                            // even when the Int64 registry lookup misses.
+                            // R13 GATE RULING: do NOT call
+                            // anchor_numpy_common_cache here — its LONG
+                            // tail wire writes [LONG+0x3c8] = a MINTED
+                            // heap block (word0 = the immortal tag),
+                            // OVERWRITING the pre-exec wire's
+                            // _pylongdtype_slots pointer and re-creating
+                            // the Pack blr-through-tag crash (R13 lldb
+                            // ground truth: Pack-entry +0x3c8 = minted
+                            // block after this call). The cache anchor +
+                            // tail wire ran at exec entry (pre-PyInit).
+                            ap_ce::state::set_numpy_image_base(
+                                (callable as usize).saturating_sub(0x2f9828),
+                            );
+                        }
+                        return Some(Ok(scalar));
+                    }
+                };
+                if trace {
+                    eprintln!(
+                        "[t5scalar] SCALAR-CTOR signed-block n={n} type={scalar_type:#x}"
+                    );
+                }
+                let h = mint_pylong_layout_block(scalar_type, n);
+                if !h.is_null() {
+                    // The block IS the answer (the C-layout scalar with the
+                    // SIGNED ob_type numpy's discovery classifies Int64);
+                    // no refcount adjustment (LOW-13 new-ref parity — the
+                    // mint starts at the immortal encoding).
+                    return Some(Err(h));
+                }
+            }
+        }
+    }
     if let Value::Int(ref i) = scalar {
         if let Some(n) = i.to_i64() {
             if (-1..=1).contains(&n) {

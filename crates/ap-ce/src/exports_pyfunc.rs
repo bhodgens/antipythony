@@ -253,8 +253,7 @@ pub fn dtypemeta_descr_instance(cls: CeHandle) -> crate::ffi_types::PyObjPtr {
     // zeroed shape — its own tp_new sets elsize post-alloc in CPython too.
     unsafe {
         const OFF_SINGLETON: usize = 0x3A8;
-        let singleton =
-            std::ptr::read_unaligned((cls as usize + OFF_SINGLETON) as *const usize);
+        let singleton = std::ptr::read_unaligned((cls as usize + OFF_SINGLETON) as *const usize);
         if singleton > 0x1000 {
             // Plain PyArray_Descr head fields (numpy 2.4.3 descriptor.h
             // layout; probed live: kind/type/byteorder @0x18, elsize @0x38,
@@ -1211,13 +1210,12 @@ unsafe extern "C" fn dtype_class_tp_call(
     // payload; anything else (NULL/unminted/non-tuple) degrades to no args
     // (the sibling runtime_pycall posture — never deref an unvalidated C
     // pointer).
-    let arg_handles: Vec<crate::state::CeHandle> = if !args.is_null()
-        && crate::state::is_minted(args as crate::state::CeHandle)
-    {
-        tuple_payload_handles(args as crate::state::CeHandle).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let arg_handles: Vec<crate::state::CeHandle> =
+        if !args.is_null() && crate::state::is_minted(args as crate::state::CeHandle) {
+            tuple_payload_handles(args as crate::state::CeHandle).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     if trace {
         eprintln!(
             "[t5scalar] DTYPE-TOKEN-CALL callable={:#x} n_args={}",
@@ -1263,9 +1261,7 @@ unsafe extern "C" fn dtype_class_tp_call(
                     unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
                 if singleton > 0x1000 {
                     if trace {
-                        eprintln!(
-                            "[t5scalar] DTYPE-TOKEN-CALL -> singleton {singleton:#x}"
-                        );
+                        eprintln!("[t5scalar] DTYPE-TOKEN-CALL -> singleton {singleton:#x}");
                     }
                     return singleton as crate::ffi_types::PyObjPtr;
                 }
@@ -1368,8 +1364,8 @@ pub fn is_pylong_block(h: CeHandle) -> bool {
 /// The pylong layout-block registry: block address -> the co-allocated
 /// CeObject address carrying the Int payload (the to_value route, the
 /// same shape the tuple blocks use via pytuple_block_ce_object).
-pub fn pylong_block_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+pub fn pylong_block_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1536,8 +1532,8 @@ pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
 
 /// The DICT-BLOCK registry: block address -> the co-allocated CeObject
 /// address carrying the Dict payload (the pylong-block pattern).
-pub fn pydict_block_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+pub fn pydict_block_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1594,9 +1590,7 @@ pub fn mint_layout_dict(d: ap_obj::int::Gc<ap_obj::dict::PyDict>) -> CeHandle {
         // ob_type@0x8: the PyDict_Type layout cell (PyDict_Check walks it).
         std::ptr::write_unaligned(
             words.add(1),
-            AtomicU64::new(
-                crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64,
-            ),
+            AtomicU64::new(crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64),
         );
         // ma_used@0x10 (kept in lockstep by the dict mutators' sync face).
         std::ptr::write_unaligned(words.add(2), AtomicU64::new(used as u64));
@@ -2750,8 +2744,7 @@ unsafe extern "C" fn heaptype_tp_new(
                     }
                 }
                 if singleton == 0 {
-                    let s =
-                        std::ptr::read_unaligned((type_cell as usize + 0x3A8) as *const usize);
+                    let s = std::ptr::read_unaligned((type_cell as usize + 0x3A8) as *const usize);
                     let plausible = s > 0x1000
                         && std::ptr::read_unaligned((s + 0x8) as *const usize) > 0x1000
                         && std::ptr::read_unaligned((s + 0x38) as *const u64) < (1 << 16);

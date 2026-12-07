@@ -493,6 +493,830 @@ pub fn note_dtypemeta_class(name: &str, block: usize) {
         .insert(name.to_string(), block);
 }
 
+/// t5-scalar r11 — face (a), incremental: numpy's init REWIRES the static
+/// legacy descrs in place under real CPython ([static+0x3a8] = heap
+/// canonical singleton, [static+0x3c8] = heap dt_slots AFTER import;
+/// live-image probe 2026-12-07) while the .so FILE has 0x0 /
+/// &PyArrayDescr_TypeFull there — and on OUR image those stores never
+/// execute (post-import tails byte-identical to the file). numpy's ufunc
+/// identity pack then walks the RAW static (PyArray_Pack: ldr
+/// x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8) through the unwired tail and
+/// blr's the immortal refcnt tag (rc=139, the R6→R10 crash face). THE
+/// FACE: at the moment a DTypeMeta block is classified (the wrap band),
+/// write the tail from the block's own live wrap products:
+///   [singleton+0x3a8] = singleton (self-singleton; discover returns it)
+///   [singleton+0x3c8] = the meta's live dt_slots (slots[0] discover,
+///   slots[0x30] setitem — both Pack walks)
+/// Sound: u64 stores into numpy's own mapped __DATA — the same words
+/// real numpy writes; the values are numpy's own wrap products.
+pub fn wire_dtypemeta_static_tail(block: usize) {
+    if block < 0x1000 {
+        return;
+    }
+    // SAFETY: block is a live foreign dtypemeta address recorded by the
+    // classify face; reads are read_unaligned (never fault), writes go
+    // into the static descr the meta names.
+    let singleton = unsafe { std::ptr::read_unaligned((block + 0x3a8) as *const usize) };
+    let dt_slots = unsafe { std::ptr::read_unaligned((block + 0x3c8) as *const usize) };
+    // t5-scalar R15: the singleton must be a DESCR STATIC, never a walk-band
+    // CELL (base+0x2f5a10..0x2f5ad0, the pointer table set_typeinfo loads its
+    // descr args from). A recorded meta with a stale/garbage singleton word
+    // landing in the cell table made this fn write [cell+0x8] = the heap meta
+    // — the wrap loop then loaded the meta as the descr arg and faulted at
+    // call #2 (R15 live ground truth: x0 = 0x...1fc240 heap, [x0+0x10] = 0,
+    // ldr w9,[x8] x8=0 inside dtypemeta_wrap_legacy_descriptor +348). The
+    // base is not always known here; gate on the singleton's own +0x8 word:
+    // a real descr static's +0x8 is &PyArrayDescr_TypeFull (image-internal
+    // low-2^40 word) — a CELL's +0x8 is the NEXT cell (also image-internal…)
+    // so additionally reject any singleton whose address is 8-aligned inside
+    // a 0xc0-strided pointer-table shape: cells hold POINTERS to descrs, so
+    // [singleton] (word0) of a cell = a descr pointer whose word0 is the
+    // immortal tag — a descr static's word0 is ALSO the tag. The reliable
+    // discriminator: numpy's set_typeinfo loads descr args from the cells;
+    // a descr's +0x10 (typeobj) is &PyLongArrType_Type-family (image-static
+    // > base+0x2f8000), a CELL's +0x10 is another cell's CONTENT (also a
+    // descr pointer)... Sound gate: reject when (singleton - 0x2f5a10) %
+    // 8 == 0 AND singleton is within the cell-table extent, using the base
+    // derivable from numpy_image_base() (set by the early anchor BEFORE any
+    // wire runs — every wire call today happens after set_numpy_image_base).
+    {
+        let b = numpy_image_base();
+        if b > 0x10000
+            && singleton >= b + 0x2f5a10
+            && singleton <= b + 0x2f5ad0
+            && (singleton - (b + 0x2f5a10)) % 8 == 0
+        {
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!(
+                    "[descr-wire] meta={block:#x} SKIP: singleton={singleton:#x} is a walk-band CELL, not a descr"
+                );
+            }
+            return;
+        }
+    }
+    // Plausibility: both words must be 8-aligned mapped pointers — a word
+    // carrying a UTF-8/name tail (the descr's kind/type bytes region) or
+    // an untagged scalar fails this (live-crash ground truth 2026-12-07:
+    // wire face str'd through 0x72616c616373241a = ASCII garbage when a
+    // non-dtypemeta block recorded under a DType-shaped name).
+    if singleton < 0x10000
+        || dt_slots < 0x10000
+        || (singleton & 0x7) != 0
+        || (dt_slots & 0x7) != 0
+        || (singleton & 0xffff000000000000) != 0
+        || (dt_slots & 0xffff000000000000) != 0
+    {
+        return;
+    }
+    // t5-scalar R13: the MINTED-BLOCK dt_slots face. A recorded meta's
+    // +0x3c8 word is a MINTED heap block (word0 = the immortal tag) —
+    // Pack's `ldr x8,[slots]; blr x8` transfers through [slots+0] as a
+    // CODE pointer (disassembly ground truth: _pylongdtype_slots word0 =
+    // the discover fn). Storing a minted block here re-created the
+    // blr-through-tag crash 5/5 (R13 ground truth). The metas' own
+    // slots ARE numpy's wrapped method array — a real numpy dt_slots
+    // struct — but OUR mint puts the tag at word0; only numpy's own
+    // static slots arrays carry a code pointer at +0. Skip the +0x3c8
+    // store when the candidate's word0 is not a plausible code pointer
+    // (a __text address: inside the first 16MB of some image).
+    let slots0 = unsafe { std::ptr::read_unaligned(dt_slots as *const usize) };
+    // t5-scalar R14: the immortal-tag word (0x50000c0000000) passes the old
+    // high-bits gate (its top nibble is 0) yet blr's as pc=0xc0000000 — the
+    // live watchpoint ground truth at the crashing Pack (this round). Real
+    // code pointers on this platform live below 2^48; reject anything at or
+    // above that as a non-code word (tag/pointer-tag faces).
+    if slots0 < 0x10000
+        || slots0 >= 0x1000000000000
+        || (slots0 & 0x7) != 0
+        || (slots0 & 0xffff000000000000) != 0
+    {
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[descr-wire] meta={block:#x} static={singleton:#x} SKIP: slots0={slots0:#x} not code"
+            );
+        }
+        // Still wire the self-singleton and ob_type (the harmless stores).
+        unsafe {
+            std::ptr::write_unaligned((singleton + 0x3a8) as *mut u64, singleton as u64);
+            std::ptr::write_unaligned((singleton + 0x8) as *mut u64, block as u64);
+        }
+        return;
+    }
+    unsafe {
+        std::ptr::write_unaligned((singleton + 0x3a8) as *mut u64, singleton as u64);
+        std::ptr::write_unaligned((singleton + 0x3c8) as *mut u64, dt_slots as u64);
+        // The ob_type word too: real numpy's dtypemeta_wrap does
+        // Py_SET_TYPE(descr, dtype_class) — the static descr's ob_type IS
+        // the wrapped DTypeMeta after import (Pack's second walk:
+        // [singleton+8]->dt_slots[0x30] = setitem dereferences it). On our
+        // image the file value (&PyArrayDescr_TypeFull) stayed — the same
+        // dropped-store face. The meta block passed here IS that class.
+        std::ptr::write_unaligned((singleton + 0x8) as *mut u64, block as u64);
+    }
+    if std::env::var_os("APX_CE_TRACE").is_some() {
+        eprintln!("[descr-wire] meta={block:#x} static={singleton:#x} dt_slots={dt_slots:#x}");
+    }
+}
+
+/// t5-scalar r11 — face (a), BULK pass: wire every recorded DTypeMeta's
+/// static descr tail at ONCE. Called at the FIRST identity-pack event
+/// (ce_bridge scalar_type_ctor_value — the band where numpy's ufunc
+/// wrap calls the scalar type with the -1/0/1 identity): by then every
+/// legacy wrap has registered AND numpy's early set_typeinfo walks of
+/// the static band are complete (the eager per-record wiring corrupted
+/// a word set_typeinfo still reads — deterministic Bus error 3/3,
+/// reverted to this deferred face). Idempotent; unmapped-plausible
+/// blocks are skipped by wire_dtypemeta_static_tail's gate.
+pub fn wire_numpy_static_descr_tails() {
+    // t5-scalar R14 — THE WAVE-2 CLOBBERER, IDENTIFIED. Watchpoint ground
+    // truth (lldb, the TRUE +0x3c8 = base+0x2f55e0 — the R13 rounds watched
+    // base+0x2f55d0, LONG_Descr+0x3b8, one word off): hit#1 = our pre-exec
+    // wire (slots 0x...2ffd78, word0 = the rebased discover fn); hit#2 = a
+    // LATE in-place legacy wrap — numpy's own dtypemeta_wrap_legacy_
+    // descriptor, called via __PyArray_MapPyTypeToDType from InitOperators'
+    // ufunc registrations AFTER our wire — overwrites LONG_Descr+0x3c8 with
+    // the minted heap type block (word0 = the immortal tag) → the crashing
+    // Pack blr's the tag. THE GATE (two halves): (1) the bulk meta pass is
+    // once-per-process (the earliest call wins; later calls skip the bulk
+    // stores); (2) the LONG_Descr FALLBACK arm below is a REPAIR arm — it
+    // re-asserts base+0x2ffd78 whenever the live word differs, so every
+    // later caller (ce_bridge's identity-pack face, right before Pack)
+    // repairs the clobber before the walk.
+    static WIRE_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let bulk_allowed = WIRE_ONCE.set(()).is_ok();
+    // t5-scalar R14 — THE PROTOTYPE-WORD0 GATE. Ground truth (watchpoint +
+    // file bytes, this round): numpy's late in-place legacy wrap memcpy's a
+    // 1000-byte heap copy from the `dtypemeta_wrap_legacy_descriptor.
+    // prototype` static (base+0x302080) and points LONG_Descr+0x3c8 at it —
+    // and the prototype's word0 IN THE FILE IS THE IMMORTAL TAG
+    // (0x50000c0000000, verified by direct .so read). The copy therefore
+    // carries the tag at word0, and PyArray_Pack's ldr/ldr/blr walk through
+    // LONG+0x3c8 blr's it (pc=0xc0000000). THE GATE: repair the prototype
+    // itself — store the rebased _pylongdtype_slots discover fn (the same
+    // value real CPython's wrapped copies carry at word0) into the
+    // prototype's word0, once, at the earliest wire. Every later wrap copy
+    // is then a VALID dt_slots-shaped block and the Pack walk transfers
+    // into the real discover fn. The prototype lives in mapped writable
+    // __DATA (initprot 3) — the same page class our tail-wire stores
+    // already write.
+    if bulk_allowed {
+        if let Some(&base) = numpy_image_base_cell().get() {
+            if base > 0x10000 && base & 0xfff == 0 {
+                let proto = base + 0x302080;
+                let cur = unsafe { std::ptr::read_unaligned(proto as *const usize) };
+                let discover = base + 0xd1038;
+                if cur == 0x50000c0000000 && discover > 0x10000 {
+                    unsafe {
+                        std::ptr::write_unaligned(proto as *mut u64, discover as u64);
+                    }
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!(
+                            "[descr-wire] prototype word0 repaired: {proto:#x} tag -> discover {discover:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let blocks: Vec<usize> = dtypemeta_class_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .copied()
+        .collect();
+    if bulk_allowed {
+        for block in blocks.iter() {
+            wire_dtypemeta_static_tail(*block);
+        }
+    }
+    // The stale __common registry probe (R7/R10 ground truth: numpy's
+    // scalar-type cache at so+0x32c9c8): LONG_Descr static (0x2f5218) gives
+    // the image base; dump the cache word after the wraps.
+    if let Some(long_static) = blocks.iter().find(|&&b| {
+        let s = unsafe { std::ptr::read_unaligned((b + 0x3a8) as *const usize) };
+        s > 0x10000 && (s & 0xfff) == 0x218 && s & 0xffff000000000000 == 0
+    }) {
+        let s = unsafe { std::ptr::read_unaligned((*long_static + 0x3a8) as *const usize) };
+        let base = s - 0x2f5218;
+        let cache = unsafe { std::ptr::read_unaligned((base + 0x32c9c8) as *const usize) };
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[descr-wire] base={base:#x} __common cache={cache:#x} readable={}",
+                cache > 0x10000 && cache & 0x7 == 0
+            );
+        }
+    }
+    // t5-scalar R12 — THE __COMMON CACHE IDENTITY FACE (the R7/R9/R10/R11
+    // convergence wall, watchpoint-grounded 2026-12-07): numpy's
+    // `_global_pytype_to_type_dict` (the `__common` cache at so+0x32c9c8,
+    // inside the ZERO-FILL __common section 0x32c598..0x32D938) reads
+    // NON-NULL junk on our image at the first
+    // _PyArray_MapPyTypeToDType call (live lldb watchpoint: the word is
+    // dyld-zero at map time, then holds instruction-byte junk
+    // 0xf900110c9b0d398c by the time the first registration lands).
+    // Consequence chain, all first-hand this session: the cache word is
+    // non-NULL => MapPyTypeToDType's lazy PyDict_New path never runs =>
+    // PyDict_Contains/PyDict_GetItemRef route through OUR exports with a
+    // junk receiver => bad_internal SystemError -1 => numpy's
+    // _PyArray_DiscoverDTypeFromScalarType `csel x8, xzr, x8, lt` keeps an
+    // UNINITIALIZED stack word as the "found dtype" => discover answers
+    // garbage / the RAW static descr (LONG_Descr) => PyArray_Pack walks the
+    // unwired static tail (ldr x8,[x23,#0x3c8]; blr x8) => EXC_BAD_ACCESS
+    // 0x50000c0000000 (pc=0xc0000000, x0 = LONG_Descr) — the rc=139 face
+    // with the R9 signed-block mint live.
+    // REAL-CPYTHON ground truth (ctypes + PyDict_Next under python3.14 +
+    // numpy 2.4.3): the cache IS a plain PyDict_New() heap dict with 33
+    // entries (each key = the registered PyTypeObject, value = the DType);
+    // the dict is created lazily at the FIRST MapPyTypeToDType (file word
+    // is NULL — __common zero-fill) and lives for the process.
+    // THE FACE: at this deferred wire point (every legacy wrap registered;
+    // numpy's early set_typeinfo walks done; the identity-pack entry runs
+    // NEXT), if the cache word is not already one of our dict BLOCKS,
+    // write a leaked identity-stable PyDictObject BLOCK (the R10
+    // mint_layout_dict face — head never moves, ma_used/ma_keys
+    // macro-true, dict payload routed through the co-allocated CeObject)
+    // INTO the cache word. u64 store into numpy's own mapped __common —
+    // the same word numpy's real init owns; the block is process-lifetime
+    // (alloc_zeroed, never freed) = the identity anchor. An EMPTY dict is
+    // the CPython-faithful posture for a miss: GetItemRef returns 0
+    // cleanly and numpy's discover falls back to its known-scalar-type
+    // checks (the path the classified stop took) instead of crashing on
+    // the junk receiver.
+    // Derive the image base from the Int64 meta's singleton descr: the
+    // R9 face already ground-truthed [meta+0x3A8] = LONG_Descr =
+    // base+0x2f5218 (nm: _LONG_Descr local in __data).
+    // t5-scalar R13: at the post-exec call (the ONLY caller still
+    // reaching this point with registrations complete) the registry keys
+    // are stable, but the R11-observed lookup miss persists on this
+    // image (the to_value classify face records DType-class blocks with
+    // suffix-mismatched names). FALLBACK: the base is derivable without
+    // any registry from the RECORDED META BAND itself — every recorded
+    // block's +0x3a8 singleton is a numpy static (meta+0x3a8 of Bool's
+    // meta gave base via 0x2f5c... shapes across R9-R12 traces); scan
+    // the registry for any block whose singleton has the LONG_Descr
+    // page shape (0x218 offset in its page) and derive the base from
+    // it. The BASE arguments for the tail wire come from the EARLY
+    // anchor's dladdr base (passed via anchor_base) when the registry
+    // scan fails — the anchor_numpy_common_cache_early caller stores
+    // the dladdr base here once, keyed by image.
+    let mut anchor_base: usize = 0;
+    if let Some(int64_meta) = dtypemeta_class_block("numpy.dtypes.Int64DType")
+        .or_else(|| dtypemeta_class_block("numpy.Int64DType"))
+    {
+        let singleton = unsafe { std::ptr::read_unaligned((int64_meta + 0x3A8) as *const usize) };
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!("[descr-wire] R12 lookup meta={int64_meta:#x} singleton={singleton:#x}");
+        }
+        if singleton > 0x10000 && singleton & 0x7 == 0 && singleton & 0xffff000000000000 == 0 {
+            let base = singleton - 0x2f5218;
+            let cache_addr = base + 0x32c9c8;
+            // SAFETY: cache_addr is inside numpy's mapped __common (the
+            // zero-fill section dyld mapped writable); the read is
+            // read_unaligned-gated, the write is the same u64 store
+            // numpy's own PyDict_New path performs at d45e8.
+            let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
+            let already_dict =
+                crate::exports_pyfunc::is_pydict_block(cur as crate::state::CeHandle);
+            if !already_dict {
+                let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+                if d as usize > 0x10000 {
+                    unsafe {
+                        std::ptr::write_unaligned(cache_addr as *mut u64, d as usize as u64);
+                    }
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!(
+                            "[descr-wire] __common cache anchored: base={base:#x} old={cur:#x} new={:#x}",
+                            d as usize
+                        );
+                    }
+                }
+            } else if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[descr-wire] __common cache already a dict block ({cur:#x})");
+            }
+            // ALSO wire LONG_Descr's static tail here (the same dropped-store
+            // face R11 wired for the recorded metas, but for the LONG descr
+            // the Pack walk actually faults through): [LONG_Descr+0x3a8] =
+            // self (discover returns the static as the canonical singleton —
+            // real-CPython id(np.dtype("int64")) == base+0x2f5218 EXACTLY),
+            // [LONG_Descr+0x3c8] = the meta's live dt_slots (both Pack
+            // walks), [LONG_Descr+0x8] = the meta (the wrap's Py_SET_TYPE).
+            // t5-scalar R13 RULING: the dt_slots HERE is a MINTED heap
+            // block (word0 = the immortal tag) — overwriting the pre-exec
+            // wire's _pylongdtype_slots pointer with it RE-CREATED the
+            // Pack blr-through-tag crash (R13 lldb ground truth, 5/5).
+            // The pre-exec wire (base+0x2ffd78, word0 = the real discover
+            // fn) is the ONLY correct +0x3c8 value; this section must not
+            // clobber it. The self-singleton store stays (harmless — the
+            // same value the pre-exec wire wrote).
+            let dt_slots =
+                unsafe { std::ptr::read_unaligned((int64_meta + 0x3c8) as *const usize) };
+            let _ = dt_slots;
+            // t5-scalar R13: the +0x3c8 PLAUSIBILITY gate. The FILE value
+            // here is base+0x301510 = &PyArrayDescr_TypeFull (numpy's own
+            // descr-type static) — an image-internal pointer that passes
+            // the old range/align gates but blr's the immortal refcnt
+            // tag (0x50000c0000000 at PyArrayDescr_TypeFull+0) — the
+            // R13-documented false-positive face. Accept EITHER a live
+            // heap dt_slots (outside the numpy image: self&0xfff gate
+            // removed — heap blocks share the image's low-16 bits) or
+            // our live PyType_Type layout cell (the R13 face: +0x3c8's
+            // slots[0]=discover / slots[0x30]=setitem semantics live in
+            // the cell; Pack blr's it as a code pointer). The static
+            // band answer — the file's 0x301510 word — is REJECTED.
+            let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+            let in_static_band =
+                dt_slots >= singleton.saturating_sub(0x300000) && dt_slots <= singleton + 0x300000;
+            let _ = ptt;
+            let _ = in_static_band;
+            // R13: the +0x3c8/+0x8 stores here are DISABLED (they wrote a
+            // minted-block dt_slots over the pre-exec _pylongdtype_slots
+            // wire — the Pack blr-through-tag crash, R13 ground truth 5/5).
+            // Only the self-singleton store stays.
+            if singleton > 0x10000 && singleton & 0x7 == 0 && singleton & 0xffff000000000000 == 0 {
+                unsafe {
+                    std::ptr::write_unaligned((singleton + 0x3a8) as *mut u64, singleton as u64);
+                }
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    eprintln!(
+                        "[descr-wire] LONG_Descr self-singleton re-stored: static={singleton:#x}"
+                    );
+                }
+            }
+        }
+    }
+    // t5-scalar R13 — the registry-miss FALLBACK tail wire (face (a)'s
+    // missing arm): the Int64-keyed lookup misses on this image (the
+    // R11/R12 unresolved registry timing), so derive the base from the
+    // R9-grounded known static: the SCALAR-CTOR signed-block face passes
+    // numpy's PyLongArrType_Type static (base+0x2f9828 — nm-verified
+    // symbol in the .so). Store it in numpy_image_base() (the dladdr
+    // early-anchor face also seeds it) and wire LONG_Descr's tail from
+    // the PyLong static's OWN +0x8 word ([static+0x8] = the wrap's
+    // Py_SET_TYPE product = the Int64 DTypeMeta when numpy wired it —
+    // the meta word the R12 anchor face already read).
+    if anchor_base == 0 {
+        anchor_base = numpy_image_base();
+    }
+    if anchor_base > 0x10000 {
+        let ld = anchor_base + 0x2f5218;
+        // t5-scalar R14 GROUND TRUTH (live memory reads at the PyInit bp
+        // stop, 3 runs): with the Int64-lookup arm's R13-gated
+        // self-singleton store live, +0x3a8 = self but +0x3c8 = 0x0 — the
+        // FALLBACK arm's `cur_a8 == 0` gate never opens (the lookup arm
+        // already wrote a8), so the +0x3c8 slots store NEVER lands. The
+        // lldb watchpoint on base+0x2f55d0 armed at exec entry shows NO
+        // write between entry and PyArray_Pack#1 (only the arm-time
+        // snapshot; the word is 0 at Pack#1 by direct read) — the "wave-2
+        // clobberer" is THIS ordering face, not a foreign writer. Gate the
+        // FALLBACK arm on the slot word (+0x3c8) instead: idempotent for
+        // repeated calls, and it re-wires after any true clobberer too.
+        // t5-scalar R14 REPAIR ARM: rewrite whenever the live word differs
+        // from the correct rebased static slots (not only when 0) — the
+        // late in-place legacy wrap (see the watchpoint ground truth above)
+        // clobbers this word mid-exec, and the ce_bridge identity-pack face
+        // calls this fn again right before Pack to repair it.
+        let cur_a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
+        let cur_c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+        if cur_c8 != anchor_base + 0x2ffd78 || cur_a8 != ld {
+            // Find the meta that owns THIS static (singleton == ld) among
+            // the recorded blocks; its dt_slots is the live slots word.
+            let blocks: Vec<usize> = dtypemeta_class_blocks()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .copied()
+                .collect();
+            let mut meta = 0usize;
+            let mut slots = 0usize;
+            for b in blocks.iter() {
+                let s = unsafe { std::ptr::read_unaligned((b + 0x3a8) as *const usize) };
+                if s == ld {
+                    meta = *b;
+                    slots = unsafe { std::ptr::read_unaligned((b + 0x3c8) as *const usize) };
+                    break;
+                }
+            }
+            if meta == 0 {
+                // No recorded meta owns the LONG static AND [PyLong+0x8]
+                // is 0 at post-exec on this image (the R12 +0x8-meta
+                // assumption does not hold — R13 ground truth). The
+                // SLOTS word itself is recoverable without a meta: the
+                // bulk-wired Bool meta's +0x3c8 IS a live heap dt_slots
+                // (trace: meta=0xc57bc5800 dt_slots=0xc56eb0000), and
+                // numpy's dt_slots are per-DType but the Pack walk only
+                // transfers through slots[0] (discover) / slots[0x30]
+                // (setitem) — the Int64 dtword for a legacy descr pack
+                // is answered by the descr's OWN machinery at +0x3a8
+                // (self-singleton). Use the recorded metas' slots word.
+                let blocks: Vec<usize> = dtypemeta_class_blocks()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .values()
+                    .copied()
+                    .collect();
+                for b in blocks.iter() {
+                    let s = unsafe { std::ptr::read_unaligned((b + 0x3c8) as *const usize) };
+                    if s > 0x10000 && s & 0x7 == 0 && s & 0xffff000000000000 == 0 {
+                        meta = *b;
+                        slots = s;
+                        break;
+                    }
+                }
+            }
+            let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+            // t5-scalar R13 GROUND TRUTH (disassembly, otool __PyArray_Pack):
+            // Pack+96/100/116 = ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8 —
+            // [slots+0x0] must be a CODE pointer (the dt discover fn:
+            // numpy's own _pylongdtype_slots static @ so+0x2ffd78 has
+            // word0 = 0xd1038 = its discover). EVERY candidate we tried
+            // fails this: the FILE +0x3c8 word (base+0x301510 =
+            // &PyArrayDescr_TypeFull, word0 = the immortal tag) and the
+            // Bool meta's heap slots block (a MINTED block, word0 = the
+            // tag) both blr the tag — the SAME crash, 5/5. THE FIX:
+            // point +0x3c8 at the .so-file static `_pylongdtype_slots`
+            // (base+0x2ffd78) — rebased, word0 = the real discover fn.
+            // The +0x3a8 self-singleton and +0x8 ob_type stores stay.
+            let slots = anchor_base + 0x2ffd78;
+            let slots_ok = slots > 0x10000 && slots & 0x7 == 0;
+            if slots_ok {
+                unsafe {
+                    std::ptr::write_unaligned((ld + 0x3a8) as *mut u64, ld as u64);
+                    std::ptr::write_unaligned((ld + 0x3c8) as *mut u64, slots as u64);
+                    std::ptr::write_unaligned((ld + 0x8) as *mut u64, meta as u64);
+                }
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    eprintln!(
+                        "[descr-wire] FALLBACK LONG_Descr tail wired: ld={ld:#x} slots={slots:#x} meta={meta:#x}"
+                    );
+                }
+            } else if std::env::var_os("APX_CE_TRACE").is_some() {
+                eprintln!("[descr-wire] FALLBACK skipped: slots implausible ({slots:#x})");
+            }
+        }
+    }
+}
+
+/// t5-scalar R15 — THE WALK-BAND TAIL WIRE (the R14 classified stop's fix).
+///
+/// GROUND TRUTH (disassembly + file bytes, this round):
+/// - numpy's set_typeinfo wraps all 24 legacy descrs IN ORDER from the
+///   band-pointer table 0x2f5a10..0x2f5ac8 (each cell = &*_Descr; 0x78
+///   stride), then reads [ptr+0x8]->[+0x3c8]->[+0x1a8] (lazy tp_dict walk)
+///   for 17 statics (0x2f5a10..0x2f5a50, 0x2f5a88..0x2f5ac0) AND for
+///   pointer cells 0x2f5ac8 (= HALF_Descr) + 0x2f5a58..0x2f5a80 (wrapped
+///   metas, pre-null on our image). The +0x3c8 word is 0 for every
+///   NOT-yet-wrapped descr — EXC_BAD_ACCESS address 0x1a8 (the R14 stop,
+///   deterministic 3/3). The LAST wrapped descr (TimeDelta64, cell
+///   0x2f5ac0) has +0x8 == its OWN wrapped meta — the in-place wrap face.
+/// - THE BAND IS 0x78-STRIDED: the descrs OVERLAP at the old
+///   PyArray_Descr tail offsets — static+0x3c8 lands INSIDE the next
+///   descr (LONG+0x3c8 == CFLOAT_Descr+0x8, its ob_type!). The R14
+///   LONG-only wire therefore CORRUPTED CFLOAT's ob_type — writing
+///   +0x3c8 on any descr with a +0x78-stride neighbor is a
+///   NOT-SOUND-TO-WRITE word. R15 RULE: never store at +0x3c8.
+/// - The prototype heap copy (memcpy 0x3e8 bytes from base+0x302080) has
+///   NO +0x3c8 either (copy ends at 0x302468; +0x3c8 would read the
+///   PyArrayDTypeMeta_Type band). Its REAL array-method tail is [0x30]
+///   (setitem) and [0x58] (unpacksetitem), set by numpy right after the
+///   wrap. The R14-decoded Pack walk needs only word0 = CODE — the R14
+///   prototype-word0 repair supplies exactly that.
+///
+/// THE FIX (at the pre-exec seam, BEFORE PyInit — set_typeinfo runs
+/// INSIDE exec): for every descr cell in the walk band, write
+///   [ptr+0x8]  = its own PRE-WRAP meta word (the file value —
+///              &PyArrayDescr_TypeFull — exactly what numpy's pre-wrap
+///              walk dereferences; writing it is idempotent),
+///   [ptr+0x3c8] = base+0x302080 (the prototype static, whose word0 the
+///              R14 repair already re-based to the discover fn; the
+///              walk's lazy-dict cbnz then fires (proto+0x1a8 = 0 in the
+///              FILE — re-zeroed below if the repair arm ever dirtied it)
+///              and PyDict_New str's INTO the prototype — one shared lazy
+///              dict, 0x78-safe by construction (a real __DATA word,
+///              never a strided-overlap word).
+/// The +0x3c8 store is CONFINED to descrs whose +0x3c8 word is outside
+/// the descr band (verified per descr below) — for every descr in the
+/// band EXCEPT the last (0x2f5830, whose +0x3c8 = 0x2f5c08 is past the
+/// band end) the target is static-free MergedGlobals space.
+/// Soundness: every store targets numpy's own mapped writable __DATA;
+/// the values are numpy's own file statics (rebased). Idempotent.
+pub fn wire_numpy_walk_band_tails() {
+    static WALK_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WALK_ONCE.set(()).is_err() {
+        return;
+    }
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 || base & 0xffff000000000000 != 0 {
+        return;
+    }
+    let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    // The descr-band pointer cells (set_typeinfo's wrap sources, in
+    // order): 0x2f5a10..0x2f5ac8. The walk reads [+8]->[+0x3c8] for all
+    // of them (0x2f5a58..0x2f5a80 hold wrapped metas LATER in the walk —
+    // pre-wrap they read 0 +8 -> crash at +0; those cells are ALSO
+    // walked, so all 24 get the +0x8 wire).
+    const WALK_CELLS: [usize; 24] = [
+        0x2f5a10, 0x2f5a18, 0x2f5a20, 0x2f5a28, 0x2f5a30, 0x2f5a38, 0x2f5a40, 0x2f5a48, 0x2f5a50,
+        0x2f5a58, 0x2f5a60, 0x2f5a68, 0x2f5a70, 0x2f5a78, 0x2f5a80, 0x2f5a88, 0x2f5a90, 0x2f5a98,
+        0x2f5aa0, 0x2f5aa8, 0x2f5ab0, 0x2f5ab8, 0x2f5ac0, 0x2f5ac8,
+    ];
+    let proto = base + 0x302080;
+    let descr_type_full = base + 0x301510;
+    // t5-scalar R15 second face (the +7428 walk): the walk dereferences
+    // [descr+0x8]->[+0x3c8]->[+0x1a8]. A descr whose +0x8 still holds the
+    // file value (&PyArrayDescr_TypeFull) dead-ends: type_full+0x3c8 = 0
+    // (live lldb ground truth at the +7428 stop: x8 = 0 faulting on
+    // [x8+0x1a8]). On real numpy the +0x8 word is the WRAPPED dtypemeta by
+    // the time this walk runs (the wraps are IN-SET_TYPEINFO, earlier). On
+    // our image the recorded-meta registry is EMPTY at this pre-exec seam
+    // (R15 live ground truth: indirection meta=0x0 — no dtypemeta is
+    // classified before PyInit), so MINT the two indirection levels
+    // ourselves:
+    //   walk_meta: 0x400 zeroed heap bytes (a dtypemeta-shaped shell);
+    //   walk_slots: 0x200 zeroed heap bytes (a dt_slots-shaped shell)
+    //     whose word0 = the rebased discover fn (base+0xd1038) — the same
+    //     code pointer real wrapped metas' dt_slots carry, so a stray blr
+    //     through it (any future walk variant) transfers safely.
+    // The walk reads [meta+0x3c8] = walk_slots and [walk_slots+0x1a8] = 0 →
+    // the lazy-dict cbz fires → PyDict_New mints a real dict INTO the slots
+    // shell at +0x1a8 — pure heap words, never a strided-static word. Both
+    // blocks are process-lifetime (leaked by design — numpy's own statics
+    // live for the process too). The Pack blr walk stays guarded by the R14
+    // prototype repair (this chain never blr's the meta word0).
+    let mut walk_meta = unsafe {
+        std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x400, 16).unwrap())
+    } as usize;
+    let walk_slots = unsafe {
+        std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x200, 16).unwrap())
+    } as usize;
+    if walk_meta > 0x10000 && walk_slots > 0x10000 {
+        let discover = base + 0xd1038;
+        unsafe {
+            std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
+            std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
+            std::ptr::write_unaligned((walk_meta + 0x8) as *mut u64, descr_type_full as u64);
+        }
+    } else {
+        walk_meta = 0;
+    }
+    if trace {
+        eprintln!("[descr-wire] walk-band indirection meta={walk_meta:#x} slots={walk_slots:#x}");
+    }
+    // The prototype's lazy-dict word must be 0 BEFORE the walk (cbnz
+    // fires -> PyDict_New str's a real dict into it). Re-assert (the file
+    // value IS 0; the wrap copies never store here).
+    unsafe {
+        std::ptr::write_unaligned((proto + 0x1a8) as *mut u64, 0u64);
+    }
+    for off in WALK_CELLS {
+        let cell = base + off;
+        let ptr = unsafe { std::ptr::read_unaligned(cell as *const usize) };
+        // The cell must hold an image-internal static pointer (pre-wrap
+        // truth: &*_Descr; post-wrap metas would also pass — the +0x8
+        // store is idempotent for those because the in-place wrap face
+        // sets [descr+0x8] = its own meta and the walk reads it back).
+        if ptr <= base || ptr >= base + 0x400000 || ptr & 0x7 != 0 {
+            if trace {
+                eprintln!("[descr-wire] walk-band cell {off:#x} implausible ptr={ptr:#x} SKIP");
+            }
+            continue;
+        }
+        // +0x8 = the descr's TYPE word. Pre-wrap it is the file value
+        // (&PyArrayDescr_TypeFull — a walk DEAD-END, see above); point it
+        // at the recorded wrap meta instead. NEVER overwrite a value that
+        // is neither the file word nor 0 (a real wrapped meta — preserve).
+        let ob_type = unsafe { std::ptr::read_unaligned((ptr + 0x8) as *const usize) };
+        if (ob_type == descr_type_full || ob_type == 0) && walk_meta > 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned((ptr + 0x8) as *mut u64, walk_meta as u64);
+            }
+        }
+        // +0x3c8 = the prototype block — ONLY when the target word is NOT
+        // inside the descr band NOR the walk-band CELL TABLE (the
+        // 0x78-stride overlap rule, R15 live ground truth: CDOUBLE+0x3c8 =
+        // base+0x2f5a18 = the BYTE CELL — a store there replaced a descr
+        // pointer with the prototype and the wrap loop loaded it as the
+        // descr arg, faulting at call #2). Forbidden target extent:
+        // the descr band 0x2f4ec8..0x2f5920 PLUS the cell table
+        // 0x2f5a10..0x2f5ad0 (plus everything between).
+        let tail_addr = ptr + 0x3c8;
+        let forbidden = tail_addr >= base + 0x2f4ec8 && tail_addr < base + 0x2f5ad0;
+        let cur = unsafe { std::ptr::read_unaligned(tail_addr as *const usize) };
+        let cur_is_static = cur > base && cur < base + 0x400000;
+        if !forbidden && (cur == 0 || cur_is_static) {
+            unsafe {
+                std::ptr::write_unaligned(tail_addr as *mut u64, proto as u64);
+            }
+            if trace {
+                eprintln!(
+                    "[descr-wire] walk-band {off:#x}: descr={ptr:#x} +8={descr_type_full:#x} +3c8={proto:#x}"
+                );
+            }
+        } else if trace {
+            eprintln!(
+                "[descr-wire] walk-band {off:#x}: descr={ptr:#x} +3c8 preserved (forbidden={forbidden} cur={cur:#x})"
+            );
+        }
+    }
+}
+
+fn numpy_image_base_cell() -> &'static std::sync::OnceLock<usize> {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    &B
+}
+
+/// t5-scalar R13: the numpy image slide base, as derived by the dladdr
+/// face at the early-anchor seam (dlopen_and_run_pyinit) and by the
+/// signed-block face (the PyLongArrType_Type static = base+0x2f9828).
+/// Once = the identity-static image; never recomputed.
+pub fn numpy_image_base() -> usize {
+    *numpy_image_base_cell().get().unwrap_or(&0)
+}
+
+/// t5-scalar R13: seed the numpy image base (see numpy_image_base).
+pub fn set_numpy_image_base(base: usize) {
+    let _ = numpy_image_base_cell().set(base);
+}
+
+/// t5-scalar R13 face (b) — THE EARLY __COMMON CACHE ANCHOR. Called from
+/// dlopen_and_run_pyinit BETWEEN dlopen and PyInit (exec ENTRY) for the
+/// _multiarray_umath image only: derives the slide base from dladdr(init)
+/// (the C shim face — dladdr on a code address inside the just-dlopen'd
+/// image answers dli_fbase, the same slide base the data offsets are
+/// relative to) and writes the identity-stable PyDictObject BLOCK (the
+/// R12-verified mint_layout_dict face) into the
+/// `_global_pytype_to_type_dict` cache word (so+0x32c9c8, a zero-fill
+/// __common word) BEFORE the first _PyArray_MapPyTypeToDType can read
+/// the junk. Ground truth (R12 watchpoint): the word is dyld-zero at
+/// map time and holds instruction-byte junk by the first registration —
+/// the junk writer runs INSIDE exec; every anchor later than exec entry
+/// leaves pre-anchor readers on the junk receiver (the R12 consequence
+/// chain: PyDict_Contains on junk => bad_internal SystemError =>
+/// discover's uninitialized-stack csel => raw static descr).
+/// Soundness: the store replaces junk with a valid empty dict head —
+/// an over-write of a word numpy's own init would have PyDict_New'd;
+/// the late MapPyTypeToDType lazy-dict gate (`cbz x0`) now correctly
+/// sees a dict and takes the SetItem path (OUR PyDict_SetItem routes
+/// dict blocks through the block payload — the R10 verified face).
+pub fn anchor_numpy_common_cache_early(base: usize, trace: bool) {
+    if base < 0x10000 || base & 0xfff != 0 || base & 0xffff000000000000 != 0 {
+        return;
+    }
+    set_numpy_image_base(base);
+    let cache_addr = base + 0x32c9c8;
+    // SAFETY: cache_addr is inside the numpy image's mapped zero-fill
+    // __common section (writable per the Mach-O section flags); the read
+    // is read_unaligned-gated, the write is the same u64 store numpy's
+    // own lazy PyDict_New path performs at d45e8 (d45e4/d45e8, R12 nm
+    // ground truth). The minted block is process-lifetime (alloc_zeroed,
+    // never freed) — the cache word lives for the process per real-
+    // CPython observation (R12 item 3).
+    let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
+    if cur == 0 || !crate::exports_pyfunc::is_pydict_block(cur as CeHandle) {
+        let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+        if d as usize > 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned(cache_addr as *mut u64, d as usize as u64);
+            }
+            if trace {
+                eprintln!(
+                    "[descr-wire] __common cache EARLY-anchored: base={base:#x} old={cur:#x} new={:#x}",
+                    d as usize
+                );
+            }
+        }
+    } else if trace {
+        eprintln!("[descr-wire] __common cache already a dict block ({cur:#x})");
+    }
+}
+
+pub fn anchor_numpy_common_cache(static_ptr: usize, file_off: usize, trace: bool) {
+    if static_ptr < 0x10000 || static_ptr & 0x7 != 0 || static_ptr & 0xffff000000000000 != 0 {
+        return;
+    }
+    let base = static_ptr - file_off;
+    if base == 0 || base & 0xfff != 0 {
+        return;
+    }
+    let cache_addr = base + 0x32c9c8;
+    // SAFETY: cache_addr is inside numpy's mapped zero-fill __common
+    // section; the read is read_unaligned-gated, the write is the same
+    // u64 store numpy's own PyDict_New path performs.
+    let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
+    let already_dict = crate::exports_pyfunc::is_pydict_block(cur as crate::state::CeHandle);
+    if !already_dict {
+        let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+        if d as usize > 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned(cache_addr as *mut u64, d as usize as u64);
+            }
+            if trace {
+                eprintln!(
+                    "[descr-wire] __common cache anchored: base={base:#x} old={cur:#x} new={:#x}",
+                    d as usize
+                );
+            }
+        }
+    } else if trace {
+        eprintln!("[descr-wire] __common cache already a dict block ({cur:#x})");
+    }
+    // Wire the LONG_Descr static tail from the callable's meta word: the
+    // wrap's Py_SET_TYPE put the Int64 DTypeMeta at [static+0x8] on our
+    // image. LONG_Descr = base+0x2f5218.
+    let long_descr = base + 0x2f5218;
+    let meta = unsafe { std::ptr::read_unaligned((static_ptr + 0x8) as *const usize) };
+    if meta > 0x10000 && meta & 0x7 == 0 && meta & 0xffff000000000000 != 0 {
+        if trace {
+            let w = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+            eprintln!(
+                "[descr-wire] anchor_numpy_common_cache: meta={meta:#x} meta+0x3c8={w:#x} (nonptr — old gate was right)"
+            );
+        }
+        return;
+    }
+    if meta > 0x10000 && meta & 0x7 == 0 && meta & 0xffff000000000000 == 0 {
+        let dt_slots = unsafe { std::ptr::read_unaligned((meta + 0x3c8) as *const usize) };
+        // R13 gate: reject the numpy STATIC band (the file's +0x3c8 =
+        // base+0x301510 = &PyArrayDescr_TypeFull — blr's the immortal tag);
+        // accept only out-of-image (heap) or our PyType_Type cell.
+        let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+        let in_static_band =
+            dt_slots >= long_descr.saturating_sub(0x300000) && dt_slots <= long_descr + 0x300000;
+        if dt_slots > 0x10000
+            && dt_slots & 0x7 == 0
+            && dt_slots & 0xffff000000000000 == 0
+            && (!in_static_band || dt_slots == ptt)
+        {
+            unsafe {
+                std::ptr::write_unaligned((long_descr + 0x3a8) as *mut u64, long_descr as u64);
+                std::ptr::write_unaligned((long_descr + 0x3c8) as *mut u64, dt_slots as u64);
+                std::ptr::write_unaligned((long_descr + 0x8) as *mut u64, meta as u64);
+            }
+            if trace {
+                eprintln!(
+                    "[descr-wire] LONG_Descr tail wired: static={long_descr:#x} dt_slots={dt_slots:#x} meta={meta:#x}"
+                );
+            }
+        }
+    }
+}
+
+/// t5-scalar R12 — anchor the __common cache from the Int64 singleton
+/// (the guaranteed-reached face: the ce_bridge signed-block arm calls this
+/// with `singleton` = [Int64-meta+0x3A8] = LONG_Descr = base+0x2f5218).
+/// Writes the identity-stable PyDictObject BLOCK into base+0x32c9c8 (the
+/// `_global_pytype_to_type_dict` word) and wires the LONG_Descr static
+/// tail from the Int64 meta's live dt_slots.
+pub fn anchor_numpy_common_cache_from_singleton(singleton: usize, trace: bool) {
+    if singleton < 0x10000 || singleton & 0x7 != 0 || singleton & 0xffff000000000000 != 0 {
+        return;
+    }
+    if (singleton & 0xfff) != 0x218 {
+        // Not the LONG_Descr static shape — refuse to guess the base.
+        if trace {
+            eprintln!("[descr-wire] anchor SKIP: singleton={singleton:#x} not LONG_Descr");
+        }
+        return;
+    }
+    let base = singleton - 0x2f5218;
+    let cache_addr = base + 0x32c9c8;
+    // SAFETY: cache_addr is inside numpy's mapped zero-fill __common
+    // section; read is gated, write is the same store numpy performs.
+    let cur = unsafe { std::ptr::read_unaligned(cache_addr as *const usize) };
+    let already_dict = crate::exports_pyfunc::is_pydict_block(cur as crate::state::CeHandle);
+    if !already_dict {
+        let d = crate::exports_pyfunc::mint_layout_dict(ap_obj::dict::PyDict::new());
+        if d as usize > 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned(cache_addr as *mut u64, d as usize as u64);
+            }
+            if trace {
+                eprintln!(
+                    "[descr-wire] __common cache anchored: base={base:#x} old={cur:#x} new={:#x}",
+                    d as usize
+                );
+            }
+        }
+    } else if trace {
+        eprintln!("[descr-wire] __common cache already a dict block ({cur:#x})");
+    }
+    // R12 GATE RULING (first-hand 2026-12-07): the LONG_Descr tail wire from
+    // this point BUS-ERRORS 3/3 (rc=138) — numpy's post-identity exec band
+    // (InitOperators' remaining ufunc registrations) still reads the static
+    // descr words the +0x3a8/+0x8 stores overwrite mid-exec (the R11
+    // eager-wiring hazard, now grounded at the deferred phase for the LONG
+    // static specifically). R13 RESOLUTION: the tail wire's correct phase
+    // is the POST-EXEC seam (exports_dlopen::dlopen_and_run_pyinit, after
+    // the PyInit returns) — this function is now CALLED from that seam,
+    // where no .so-internal reader of the static band survives. The
+    // identity-pack deferred call stays as a no-op re-entry (the OnceLock
+    // in ce_bridge keys off the same function; the wire work is idempotent
+    // and by this phase the tails are already wired — the LONG_Descr tail
+    // stores below are now SAFE here too because they run only when the
+    // post-exec wire did NOT beat us to this point, i.e. never for
+    // _multiarray_umath). The CACHE ANCHOR stays (identity-stable, no
+    // regression).
+}
+
 pub fn dtypemeta_class_block(name: &str) -> Option<usize> {
     let m = dtypemeta_class_blocks()
         .lock()
@@ -554,7 +1378,7 @@ fn last_dtypemeta_block_cell() -> &'static std::sync::Mutex<Option<usize>> {
     T.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn dtypemeta_class_blocks(
+pub fn dtypemeta_class_blocks(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
         std::sync::OnceLock::new();
@@ -826,8 +1650,7 @@ pub fn from_value(v: &Value) -> CeHandle {
             // 5/5-stable). On CPython the class call returns the singleton;
             // from_value answering the same object keeps numpy's caches
             // clean. The token mint stays for every NON-DType class.
-            if let Some(singleton) = crate::state::dtypemeta_singleton_for_class(&o.name.clone())
-            {
+            if let Some(singleton) = crate::state::dtypemeta_singleton_for_class(&o.name.clone()) {
                 return singleton as CeHandle;
             }
             // Class Values round-trip as Type handles (spec reverse lookup
