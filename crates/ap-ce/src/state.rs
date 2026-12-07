@@ -1379,6 +1379,23 @@ pub fn anchor_numpy_common_cache_early(base: usize, trace: bool) {
     } else if trace {
         eprintln!("[descr-wire] __common cache already a dict block ({cur:#x})");
     }
+    // t5-scalar R19 — THE CASTING-IMPL DEDUPE POLARITY FACE (armed at the
+    // EARLY anchor; the consumer faces live in exports_containers.rs).
+    // Ground truth (objdump e8cb0..e8e30 + the R19 live trace): PyArray_
+    // AddCastingImplementation dedupes through this __common cache with
+    // `cbz w0 -> register` — Contains==0 (MISS) registers (SetItem at
+    // e8d9c + the impl+0x60 store); ANY non-zero rc — INCLUDING our old
+    // bad_internal -1 — falls through to the PyErr_Format "A cast was
+    // already added" raise. The R18 stop's true mechanism: on the final
+    // band pass numpy's own lazy PyDict_New path re-zeroes the cache
+    // word mid-exec, the NEXT Contains arrived with mp=0x0, the old
+    // -1 error rc was misread as a HIT, and numpy raised. The R19 face:
+    // a null/non-dict receiver answers MISS (0) in Contains; SetItem
+    // keeps its bad_internal (the silent-drop A/B Bus-errored 3/3 and
+    // was REVERTED — see the exports_containers.rs A/B ruling).
+    // The pair-registry token-identity bridge was PRICED and DROPPED:
+    // the live trace proved the dedupe keys register+probe cleanly
+    // (13 identical MISS->SetItem passes); identity was never the miss.
 }
 
 pub fn anchor_numpy_common_cache(static_ptr: usize, file_off: usize, trace: bool) {

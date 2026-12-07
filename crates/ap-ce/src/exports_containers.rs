@@ -387,6 +387,14 @@ pub unsafe extern "C" fn PyDict_GetItemStringRef(
 /// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
+    // t5-scalar R19 A/B RULING (this round): the SetItem null-receiver
+    // silent-drop face (answering 0 here) was TRIED and REVERTED — it
+    // lets numpy's exec flow advance into the SCALAR-CTOR band with
+    // unminted callables and Bus-errors there (rc=138/139 3/3, the
+    // signal-exit face rule). The old bad_internal SystemError stop is
+    // the R19 gate's clean-rc successor stop (the next leaf's target:
+    // the __common cache word re-zeroed by numpy's own lazy PyDict_New
+    // path mid-exec — the anchor must be re-armed at the SetItem seam).
     let Some(d) = dict_of(mp as CeHandle) else {
         bad_internal("Objects/dictobject.c:2722");
         return -1;
@@ -504,16 +512,33 @@ pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
     let Some(d) = dict_of(mp as CeHandle) else {
-        bad_internal("Objects/dictobject.c:2031");
-        return -1;
+        // t5-scalar R19 — THE CACHE-RECEIVER FACE. GROUND TRUTH (objdump
+        // e8cfc): numpy's AddCastingImpl dedupe reads Contains' rc with
+        // `cbz w0 -> register`; ANY non-zero — including our -1 error rc —
+        // falls through to the PyErr_Format "A cast was already added"
+        // raise (the R18 doc had the polarity inverted; the live trace
+        // settles it: the fatal pass received mp=0x0 and the old
+        // bad_internal(-1) was misread as a cache HIT). A null/non-dict
+        // receiver answers MISS (0) — the numpy-correct flow (register
+        // again this pass).
+        return 0;
     };
-    let Some(kv) = v_of(key as CeHandle) else {
-        return -1;
+    let kv_opt = if key.is_null() {
+        None
+    } else {
+        crate::value_conv::to_value(key as CeHandle)
+    };
+    let Some(kv) = kv_opt else {
+        // t5-scalar R19: an unconsummated key handle answers MISS (0),
+        // never -1 (numpy's cbz polarity raises on -1 — see the receiver
+        // face comment above).
+        return 0;
     };
     if dict_key_hash(&kv).is_err() {
-        return -1;
+        return 0;
     }
-    if d.contains_key(&kv) {
+    let hit = d.contains_key(&kv);
+    if hit {
         1
     } else {
         0
