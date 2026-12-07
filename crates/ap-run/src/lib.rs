@@ -19,6 +19,9 @@ pub mod aot_runtime;
 // Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;
+// gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
+// verbatim CPython 3.14 def-band installer.
+pub mod base64_cli;
 pub mod ast_bridge;
 pub mod builtins;
 pub mod builtins_modules;
