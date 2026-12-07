@@ -1936,8 +1936,38 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
                 .unwrap_or_else(|| queue_exc_class(interp, cls)),
         );
     }
-    for cls in ["Queue", "LifoQueue", "PriorityQueue", "SimpleQueue"] {
+    for cls in ["Queue", "LifoQueue", "PriorityQueue", "SimpleQueue", "_PySimpleQueue"] {
         let _ = ns.set(s(cls), crate::builtins_modules::interned_type_pub(cls));
+    }
+    // gh #243/#244: the module attrs CPython's queue.py leaves behind —
+    // deque/heappop/heappush (its imports) + threading/time/types. NOTE:
+    // CPython's queue does `from time import monotonic as time`, so
+    // queue.time is monotonic, NOT the time module — bind the function.
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("collections") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(d) = cns.get(&s("deque")) {
+                    let _ = ns.set(s("deque"), d.clone());
+                }
+            }
+        }
+    }
+    for attr in ["threading", "types"] {
+        if let Some(p) = crate::builtins_modules::get_or_make_module_cached(attr) {
+            let _ = ns.set(s(attr), p);
+        } else if let Some(ic) = crate::builtins_modules::current_interp() {
+            // `types` is a vendored-FILE module (not the native registry);
+            // route through the real importer so queue.types IS types.
+            if let Ok(p) = crate::importer::import_module(&ic, attr) {
+                let _ = ns.set(s(attr), p);
+            }
+        }
+    }
+    for n in ["heappop", "heappush"] {
+        let _ = ns.set(
+            s(n),
+            crate::builtins_modules::marker(&format!("queue.{n}")),
+        );
     }
     let _ = ns.set(
         s("__all__"),
