@@ -1113,6 +1113,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // wholesale): its vendored exec re-exports _weakref marker fns that
         // don't dispatch, so the native callables must win.
         | "weakref" | "textwrap" | "heapq" | "random"
+        // gh #232: tempfile — the vendored CPython Lib/tempfile.py carries
+        // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
+        // tempdir/template lazy globals) the native stub under-fills.
+        | "tempfile"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2410,7 +2414,16 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
         s("get_ident"),
         crate::builtins_modules::marker("threading.get_ident"),
     );
-    let _ = ns.set(s("allocate_lock"), Value::None);
+    // gh #232: vendored tempfile needs WORKING locks (_once_lock.acquire(),
+    // _allocate_lock() in _RandomNameSequence). The stub's allocate_lock was
+    // None / an inert class value whose instances lacked acquire — route
+    // through the REAL threading prim ctors (marker("threading.Lock") /
+    // marker("threading.RLock") dispatch via interp's threading ctor arm,
+    // the same path threading.Lock()/threading.RLock() uses).
+    let _ = ns.set(
+        s("allocate_lock"),
+        crate::builtins_modules::marker("threading.Lock"),
+    );
     // 02.04a fix pass (BUG-C): RLock — _py_warnings does `with _lock:`.
     // v0: a no-op context manager (single-threaded runtime; real locking is
     // a Plan-04 surface).
@@ -2428,8 +2441,13 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     let _ = lock_type.dict.set(s("__enter__"), Value::Obj(enter_fn));
     let _ = lock_type.dict.set(s("__exit__"), Value::Obj(exit_fn));
     let lock_class_value = ap_obj::classes::make_class_value(lock_type);
-    let _ = ns.set(s("RLock"), lock_class_value.clone());
-    let _ = ns.set(s("allocate_lock"), lock_class_value);
+    // gh #232: the class VALUE stays for `isinstance` / repr fidelity, but
+    // the module attr RLock routes CONSTRUCTION through the real prim ctor
+    // (a marker, like threading.RLock's own module face).
+    let _ = ns.set(
+        s("RLock"),
+        crate::builtins_modules::marker("threading.RLock"),
+    );
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2696,17 +2714,38 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // in.
             || name == "textwrap"
             || name == "heapq"
-            || name == "random";
+            // gh #232: tempfile IS wholesale — the vendored copy's
+            // mkstemp/mkdtemp/gettempdir route through os.open/os.mkdir and
+            // dispatch fine; the native stub faces (incl. gettempdir's
+            // trailing-slash temp_dir()) would otherwise shadow the real
+            // CPython semantics (TMPDIR env, abspath, TMP_MAX=20 retries).
+            || name == "tempfile";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
                     let wins = wholesale
                         || matches!(&k, Value::Str(kv) if VENDORED_WINS.contains(&kv.as_str()));
                     if wins || cns.get(&k).is_none() {
-                        let _ = cns.set(k, v);
+                        let _ = cns.set(k, v.clone());
                     }
                 }
                 let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+            }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
+                }
             }
         }
         return;

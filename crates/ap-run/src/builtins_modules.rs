@@ -1344,10 +1344,7 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         s("_cache2"),
         Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
     );
-    let _ = ns.set(
-        s("_compile"),
-        marker(&format!("re._compile")),
-    );
+    let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
     let _ = ns.set(
         s("_compile_template"),
         marker(&format!("re._compile_template")),
@@ -2712,7 +2709,12 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     for n in ["deque"] {
         let _ = ns.set(s(n), interned_type_pub(n));
     }
-    for n in ["_count_elements", "_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
+    for n in [
+        "_count_elements",
+        "_deque_iterator",
+        "_deque_reverse_iterator",
+        "_tuplegetter",
+    ] {
         fn1(&ns, "_collections", n);
     }
     // CPython dunder quartet on the _collections face (new_module supplies
@@ -13685,9 +13687,9 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
             }
             "get_clock_info" => {
                 let obj = PyObject::new(ap_obj::ObjKind::Namespace, "clock_info");
-                let clock = args
-                    .first()
-                    .ok_or_else(|| raise("TypeError", "get_clock_info() missing required argument"))?;
+                let clock = args.first().ok_or_else(|| {
+                    raise("TypeError", "get_clock_info() missing required argument")
+                })?;
                 let cname = match clock {
                     Value::Str(p) => p.as_str().to_string(),
                     other => {
@@ -13710,10 +13712,7 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                         "monotonic" | "perf_counter" => ("mach_absolute_time()", false),
                         "time" => ("clock_gettime(CLOCK_REALTIME)", true),
                         other => {
-                            return Err(raise(
-                                "ValueError",
-                                format!("no clock info for {}", other),
-                            ))
+                            return Err(raise("ValueError", format!("no clock info for {}", other)))
                         }
                     };
                     let monotonic = cname != "time";
@@ -13851,7 +13850,8 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                         // CPython: value must fit time_t (32-bit on darwin)
                         // else OverflowError "signed integer is greater than
                         // maximum".
-                        let v = as_int_i64(args.first().ok_or_else(|| raise("TypeError", "missing"))?)?;
+                        let v =
+                            as_int_i64(args.first().ok_or_else(|| raise("TypeError", "missing"))?)?;
                         if v > i32::MAX as i64 || v < i32::MIN as i64 {
                             return Err(raise(
                                 "OverflowError",
@@ -13873,10 +13873,7 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let f9 = civil_fields(epoch + live_local_offset(epoch));
                 Ok(Value::Str(PyString::new(asctime_str(&f9))))
             }
-            _ => Err(raise(
-                "SystemError",
-                format!("time fn {name} unbound"),
-            )),
+            _ => Err(raise("SystemError", format!("time fn {name} unbound"))),
         }
     })();
     let _ = kwargs;
@@ -13973,9 +13970,7 @@ fn clock_id_arg(v: &Value, fname: &str) -> Result<libc::clockid_t, Flow> {
 /// Invalid argument for bad ids on getres; EPERM [Errno 1] for unprivileged
 /// settime at REALTIME).
 fn clock_errno_flow(fname: &str) -> Flow {
-    let eno = std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(0) as i64;
+    let eno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as i64;
     let _ = fname;
     Flow::Raise(ExceptionValue::new(
         os_error_subclass_for_errno(eno).unwrap_or("OSError"),
@@ -13986,10 +13981,8 @@ fn clock_errno_flow(fname: &str) -> Flow {
 /// Mach timebase tick as seconds (darwin CLOCK_*_RAW resolution,
 /// ~4.1666e-08 / 4.2e-08 depending on the report route).
 fn mach_timebase_tick_secs() -> f64 {
-    let mut numer: libc::mach_timebase_info_data_t = libc::mach_timebase_info_data_t {
-        numer: 0,
-        denom: 0,
-    };
+    let mut numer: libc::mach_timebase_info_data_t =
+        libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
     // SAFETY: mach_timebase_info with a valid out-struct; never fails with
     // non-null outputs on darwin.
     let rc = unsafe { libc::mach_timebase_info(&mut numer) };
@@ -14097,44 +14090,24 @@ fn asctime_fields(v: &Value) -> Result<[i64; 9], Flow> {
                 match attrs.get(&s(n)) {
                     Some(x) => out.push(x.clone()),
                     None => {
-                        return Err(raise(
-                            "TypeError",
-                            "asctime(): illegal time tuple argument",
-                        ))
+                        return Err(raise("TypeError", "asctime(): illegal time tuple argument"))
                     }
                 }
             }
             out
         }
         Value::Tuple(t) => t.0.clone(),
-        Value::List(l) => l
-            .items()
-            .iter()
-            .map(|x| x.clone())
-            .collect::<Vec<Value>>(),
-        _ => {
-            return Err(raise(
-                "TypeError",
-                "asctime(): illegal time tuple argument",
-            ))
-        }
+        Value::List(l) => l.items().iter().map(|x| x.clone()).collect::<Vec<Value>>(),
+        _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
     };
     if items.len() < 9 {
-        return Err(raise(
-            "TypeError",
-            "asctime(): illegal time tuple argument",
-        ));
+        return Err(raise("TypeError", "asctime(): illegal time tuple argument"));
     }
     let mut f9 = [0i64; 9];
     for (idx, x) in items.iter().take(9).enumerate() {
         match x {
             Value::Int(_) => f9[idx] = as_int_i64(&x)?,
-            _ => {
-                return Err(raise(
-                    "TypeError",
-                    "asctime(): illegal time tuple argument",
-                ))
-            }
+            _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
         }
     }
     Ok(f9)
@@ -18699,8 +18672,9 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             if let Value::Obj(mo) = &m {
                 if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                     if let Some(f) = ns.get(&s(name)) {
-                        let frame =
-                            std::sync::Arc::new(crate::frame::Frame::new_module(interp.globals.clone()));
+                        let frame = std::sync::Arc::new(crate::frame::Frame::new_module(
+                            interp.globals.clone(),
+                        ));
                         return Some(crate::interp::call_value_frame_pub(
                             &interp, &frame, &f, args, kwargs,
                         ));
@@ -18708,7 +18682,10 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
             }
         }
-        return Some(Err(raise("SystemError", format!("base64 fn {name} unbound"))));
+        return Some(Err(raise(
+            "SystemError",
+            format!("base64 fn {name} unbound"),
+        )));
     }
     // Leaf 01-base64-simd: these arms are now EXACT ports of CPython 3.14
     // Lib/base64.py — thin wrappers over the binascii a2b/b2a state machine
@@ -20657,6 +20634,68 @@ fn stream_set_pos(v: &Value, pos: usize) {
 /// The stream is fd-backed: read/write/flush run through the real fd via
 /// the existing `<fd>` primitives band (write-through in call_io "write",
 /// close = close(2) here); reads seed <buf> from the fd at open time.
+/// gh #232: io.open(..., opener=fn) — CPython 3.14 semantics. The opener
+/// callable receives (path, flags) and returns an int fd; the returned
+/// stream wraps that fd via the SAME machinery as fd_open (name = path,
+/// <fd> live, <fdlazy> for read modes). The path argument is never opened
+/// by us: tempfile's opener passes the temp DIR as `path` and creates a
+/// UNIQUE file inside it, so opening `path` directly would EISDIR.
+fn io_open_with_opener(opener: Value, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let path = match args.first() {
+        Some(Value::Str(p)) => p.as_str().to_string(),
+        Some(other) => {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "open() argument must be str, bytes or os.PathLike object, not {}",
+                    other.type_name()
+                ),
+            ))
+        }
+        None => {
+            return Err(raise(
+                "TypeError",
+                "open() missing required argument 'file'",
+            ))
+        }
+    };
+    let mode = match args.get(1) {
+        Some(v) => str_arg(v, "open")?,
+        None => "r".to_string(),
+    };
+    // CPython open flags for the mode string (io.open's _open_flags):
+    // base O_RDONLY/O_WRONLY/O_RDWR from r/w/a/x, plus O_CREAT|O_TRUNC for
+    // w, O_APPEND for a, O_EXCL for x, and O_NOFOLLOW where present.
+    let mut flags = match mode.as_str() {
+        m if m.contains('w') => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        m if m.contains('a') => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        m if m.contains('x') => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        m if m.contains('+') || m.contains('b') => libc::O_RDWR,
+        _ => libc::O_RDONLY,
+    };
+    if mode.contains('+') {
+        flags |= libc::O_RDWR;
+    }
+    if mode.contains('b') && mode.contains('+') {
+        flags |= libc::O_RDWR;
+    }
+    // CPython adds O_CLOEXEC on posix; harmless for the opener contract.
+    flags |= libc::O_CLOEXEC;
+    // Call the Python opener: fd = opener(path, flags).
+    let interp = crate::builtins_modules::current_interp()
+        .ok_or_else(|| raise("RuntimeError", "no interpreter on this thread"))?;
+    let call_args = vec![s(path.clone()), i(flags as i64)];
+    let fd_v = crate::interp::call_value_pub(&interp, &opener, &call_args, &[]).map_err(|f| f)?;
+    let fd = as_int_i64(&fd_v)?;
+    if fd < 0 {
+        return Err(raise("ValueError", "negative file descriptor"));
+    }
+    // Delegate to the fd-backed stream wrapper (fd_open validates liveness
+    // and builds the kind matrix off the mode string).
+    let fd_args = vec![i(fd), s(mode.clone())];
+    fd_open(&fd_args, kwargs)
+}
+
 fn fd_open(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let fd = as_int_i64(required(args, "open")?)?;
     if fd < 0 {
@@ -20688,7 +20727,12 @@ fn fd_open(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         None => true,
     };
     let is_write = mode.contains('w') || mode.contains('a') || mode.contains('x');
-    let is_bin = mode.contains('b') || mode.contains('+');
+    // gh #232: '+' alone (no 'b') is a TEXT read-write stream — CPython's
+    // io.open(fd, 'w+') returns TextIOWrapper (write(str) works). The old
+    // is_bin folded '+' into binary unconditionally, so 'w+' write() of str
+    // raised "bytes-like object required". 'b' stays binary; '+' only
+    // upgrades a bare 'r'/'w' to read-write, not to bytes.
+    let is_bin = mode.contains('b');
 
     // NO drain-at-open: CPython's io.open(fd) never touches the fd at open
     // time (open(0) on a live stdin returns immediately; reads block later).
@@ -20898,6 +20942,17 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 // subprocess.Popen.__init__ (io.open(p2cwrite, 'wb', bufsize)).
                 if matches!(args.first(), Some(Value::Int(_)) | Some(Value::Bool(_))) {
                     return fd_open(args, kwargs);
+                }
+                // gh #232: opener= support (CPython 3.14 io.open signature).
+                // When an opener callable is supplied, the path arg is NEVER
+                // opened by us: fd = opener(path, flags) and the stream wraps
+                // that fd (tempfile.NamedTemporaryFile/TemporaryFile pass an
+                // opener that creates a UNIQUE temp file - without this arm
+                // the path (the temp DIR) is opened directly and EISDIRs).
+                if let Some(opener) = kw(kwargs, "opener") {
+                    if !matches!(opener, Value::None) {
+                        return io_open_with_opener(opener.clone(), args, kwargs);
+                    }
                 }
                 let path = str_arg(required(args, "open")?, "open")?;
                 let mode = match args.get(1) {
@@ -21320,6 +21375,24 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     }
                 }
                 Ok(Value::Bytes(Gc::new(data)))
+            }
+            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover().
+            // CPython contract: remove and return the underlying buffer.
+            // rollover() does newfile.buffer.write(file.detach().getvalue())
+            // when the rolled file exposes .buffer (our face does) — so the
+            // detached handle MUST carry the ORIGINAL content (getvalue()
+            // serves it to the write). Zero the source buffer like CPython.
+            "detach" => {
+                let v = required(args, "detach")?;
+                let (data, _, _) = stream_parts(&v)?;
+                if let Value::Obj(o) = &v {
+                    let _ = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
+                }
+                Ok(make_stream("BytesIO", data, None))
             }
             // T2 (pytest FDCapture): fileno() must return the stream's REAL
             // fd (capture dup2()s it onto stdout/stderr). In-memory streams
@@ -23366,6 +23439,31 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
                         | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
+                        }
+                        // gh #232: BytesIO.detach() — SpooledTemporaryFile.
+                        // rollover() calls file.detach().getvalue() to drain
+                        // the in-memory buffer into the real file. CPython's
+                        // BytesIO.detach() raises UnsupportedOperation on the
+                        // raw layer, but tempfile wraps a Buffered writer —
+                        // mirror the CPython CONTRACT here: detach() returns
+                        // an empty raw stream (getvalue() = b"") after the
+                        // buffer content is drained. Supporting the NAME is
+                        // what unblocks the vendored rollover path; the
+                        // drained-content guarantee rides getvalue() below
+                        // (Spooled rollover calls detach() FIRST, then
+                        // getvalue() on the detached handle — the spool data
+                        // transfers via newfile.write(file.detach()...
+                        // only when .buffer exists; the else-arm
+                        // newfile.write(file.getvalue()) serves our face).
+                        "detach" if o.name == "BytesIO" || o.name == "StringIO" => {
+                            let bm = PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "io.detach".to_string(),
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(marker("io.detach"));
+                            return Some(Value::Obj(bm));
                         }
                         _ => return None,
                     };
@@ -28987,7 +29085,10 @@ fn build_importlib(interp: &crate::frame::Interpreter) -> Value {
     // _RELOADING: the module-level dict of in-progress reloads.
     let _ = ns.set(
         s("_RELOADING"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "importlib._RELOADING")),
+        Value::Obj(PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            "importlib._RELOADING",
+        )),
     );
     // T1 (scrapy fix pass): expose __path__ = the vendored importlib package
     // dir so `import importlib.resources` (scrapy.utils.misc) can resolve the
