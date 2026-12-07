@@ -1103,6 +1103,10 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // '__wrapped__' (vendored copy) or inspect.unwrap breaks on
             // pytest's FixtureFunctionDefinition → signature lookups die.
             | "functools"
+            // gh #236: codeop — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner).
+            | "codeop"
     ) {
         crate::importer::augment_with_vendored(interp, name, &m);
     }
@@ -2649,9 +2653,14 @@ pub fn call_colorize(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
 
 fn build_codeop(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("codeop");
+    // gh #236: the vendored CPython codeop.py (wholesale augment below)
+    // carries the full public surface; the stub only seeds the constants so
+    // the module exists if the vendored exec fails. NOTE: the native stub's
+    // PyCF_ALLOW_TOP_LEVEL_AWAIT (0x1000) is NOT in CPython 3.14's codeop —
+    // augment_with_vendored's wholesale copy overwrites the ns with the
+    // vendored face, so this stray constant does not leak post-import.
     ns_const(&ns, "PyCF_DONT_IMPLY_DEDENT", i(0x200));
     ns_const(&ns, "PyCF_ONLY_AST", i(0x400));
-    ns_const(&ns, "PyCF_ALLOW_TOP_LEVEL_AWAIT", i(0x1000));
     ns_const(&ns, "PyCF_ALLOW_INCOMPLETE_INPUT", i(0x4000));
     fn1(&ns, "codeop", "compile_command");
     fn1(&ns, "codeop", "_maybe_compile");

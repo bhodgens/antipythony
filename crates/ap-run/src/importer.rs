@@ -1101,6 +1101,11 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // _SpecialForm with __or__/__getitem__, get_origin/get_args probing
         // isinstance(tp, Union)); the native stub's fn-markers diverge.
         | "typing"
+        // gh #236: codeop — the native stub's compile_command always returns
+        // None and the Compile/CommandCompiler classes are absent. The
+        // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
+        // carries the full tri-state surface; augment wholesale.
+        | "codeop"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2618,6 +2623,11 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // the native interned Type stub constructs plain dicts and breaks
         // typing._overload_registry. Vendored definitions WIN for names on
         // this override list (native identity for everything else).
+        //
+        // gh #236: codeop is wholesale (like functools) — the native stub's
+        // fn-markers (compile_command/_maybe_compile) must ALL be replaced
+        // by the vendored real implementations; a name-gated copy would
+        // keep the always-None stubs.
         const VENDORED_WINS: &[&str] = &[
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
@@ -2664,7 +2674,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // W110 (T2): functools augmentation must be wholesale — the native
         // WRAPPER_ASSIGNMENTS stub lacks '__wrapped__' so a name-gated copy
         // would keep the broken stub. Vendored names overwrite all.
-        let wholesale = name == "functools";
+        let wholesale = name == "functools" || name == "codeop";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {

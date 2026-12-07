@@ -75,6 +75,14 @@ fn parent_of(class: &str) -> Option<&'static str> {
         // gh #208: _hashlib's UnsupportedDigestmodError ⊂ ValueError
         // (CPython 3.14: hashlib.pbkdf2_hmac("nope",...) raises it).
         "UnsupportedDigestmodError" => Some("ValueError"),
+        // gh #236: CPython 3.12+ incomplete input — _IncompleteInputError ⊂
+        // SyntaxError (codeop._maybe_compile's first `except SyntaxError`
+        // probe call MUST catch it for the tri-state to resolve to None).
+        "_IncompleteInputError" => Some("SyntaxError"),
+        // 02.04a: the SyntaxError subtree rides the chain too.
+        "IndentationError" => Some("SyntaxError"),
+        "TabError" => Some("IndentationError"),
+        "SyntaxError" => Some("Exception"),
         "TypeError" | "ValueError" | "NameError" | "LookupError" | "AttributeError"
         | "RuntimeError" | "AssertionError" | "MemoryError" | "OSError" => Some("Exception"),
         "UnboundLocalError" => Some("NameError"),
