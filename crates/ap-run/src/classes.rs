@@ -586,6 +586,9 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     ("ValueError", Some("Exception")),
     // 02.08-lite stdlib exception type (json).
     ("JSONDecodeError", Some("ValueError")),
+    // gh #208: _hashlib.UnsupportedDigestmodError ⊂ ValueError (raised by
+    // pbkdf2_hmac on an unknown hash name; CPython 3.14 probed).
+    ("UnsupportedDigestmodError", Some("ValueError")),
     ("Warning", Some("Exception")),
     ("UnboundLocalError", Some("NameError")),
     ("IndexError", Some("LookupError")),
