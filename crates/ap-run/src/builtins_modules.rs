@@ -29,12 +29,13 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
-use crate::exc_hier::{ExceptionValue, os_error_subclass_for_errno};
-use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
+use ap_obj::PyObject;
+use num_traits::ToPrimitive;
 
 pub type BResult = Result<Value, Flow>;
 
@@ -74,7 +75,11 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
 /// raised at the allocation site (try_reserve), matching CPython's
 /// malloc-failure -> MemoryError behavior instead of a hard abort.
 pub(crate) fn just_width_to_usize(width: i64) -> usize {
-    if width < 0 { 0 } else { width as usize }
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
 }
 
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
@@ -317,7 +322,11 @@ fn int_gcd(mut a: Int, mut b: Int) -> Int {
             b = b.neg();
         }
     }
-    if a.is_negative() { a.neg() } else { a }
+    if a.is_negative() {
+        a.neg()
+    } else {
+        a
+    }
 }
 
 fn int_isqrt(n: &Int) -> Int {
@@ -5688,7 +5697,7 @@ pub(crate) struct SdRegistry {
 /// `line` is the physical source line containing the token start.
 pub fn python_tokens_of(source: &str) -> Result<Vec<Value>, Flow> {
     use ruff_python_ast::token::TokenKind;
-    use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
+    use ruff_python_parser::{parse_unchecked, Mode, ParseOptions};
     use ruff_text_size::Ranged;
 
     let options = ParseOptions::from(Mode::Module);
@@ -14068,6 +14077,27 @@ impl Mt {
         mt.init_by_array(&key);
         mt
     }
+
+    /// gh206: CPython Random.getstate internal state — the 624 u32 words +
+    /// the index, as the tuple `(words..., index)`. CPython reads the index
+    /// from `self.index` AFTER the words (genrand reseeds lazily, so idx can
+    /// be 624 for a fresh generator).
+    fn get_state(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(625);
+        v.extend_from_slice(&self.state);
+        v.push(self.idx as u32);
+        v
+    }
+
+    /// gh206: CPython Random.setstate internal state — 625 ints: 624 words +
+    /// index. CPython validates via `version, internalstate, gauss_next` and
+    /// the C `_random_setstate` requires exactly 625 ints (TypeError
+    /// "state vector is the wrong size" otherwise) with index in 0..=624
+    /// (ValueError "random setstate: index out of range").
+    fn set_state(&mut self, words: &[u32], idx: u32) {
+        self.state.copy_from_slice(words);
+        self.idx = idx as usize;
+    }
 }
 
 thread_local! {
@@ -14199,8 +14229,1018 @@ fn is_random_instance(v: &Value) -> bool {
     )
 }
 
+// ===========================================================================
+// gh206: distribution + state surface (CPython 3.14.7 random.py port).
+//
+// All algorithms below mirror Lib/random.py verbatim (PSF license —
+// attribution via THIRD_PARTY_NOTICES posture, same as the math
+// lgamma/gamma ports in this file). Byte-exactness depends on consuming
+// random()/getrandbits() draws in the identical order; every helper maps
+// to the CPython C function the reference interpreter calls:
+//   ln_f64    — host-libm log() (already the m_lgamma routing rule)
+//   f64::sqrt — IEEE sqrt, identical to C sqrt()
+//   f64::sin/cos/acos/abs — IEEE/libm identical to C on this host
+//   m_lgamma  — CPython mathmodule.c Lanczos port (already in this file)
+//   f64::log2 — CPython's _log2 = libm log2(); matches on darwin/arm64
+//   floor via f64::floor == C floor (IEEE).
+//
+// gauss_next (the cached second polar value) rides the instance state
+// row: GAUSS_NEXT holds Option<f64> per Random instance and one global
+// slot for the module-level _inst.
+// ===========================================================================
+
+/// TWOPI (CPython imports `from math import tau as TWOPI`).
+const RANDOM_TWOPI: f64 = 6.283185307179586;
+const RANDOM_BPF: f64 = 53.0;
+const RANDOM_RECIP_BPF: f64 = 1.1102230246251565e-16; // 2**-53
+const RANDOM_LOG4: f64 = 1.3862943611198906; // log(4.0)
+const RANDOM_NV_MAGICCONST: f64 = 1.7155277699214135; // 4*exp(-0.5)/sqrt(2)
+const RANDOM_SG_MAGICCONST: f64 = 2.504077396776274; // 1 + log(4.5)
+
+thread_local! {
+    /// gh206: module-level gauss cache (the `_inst.gauss_next` slot).
+    static MT_GAUSS_NEXT: std::cell::RefCell<Option<f64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Instance gauss cache rows (keyed like RANDOM_INSTANCES).
+static GAUSS_NEXT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::cell::RefCell<Option<f64>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn gauss_next_get(key: usize) -> Option<f64> {
+    GAUSS_NEXT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .and_then(|c| c.borrow().clone())
+}
+
+fn gauss_next_set(key: usize, v: Option<f64>) {
+    GAUSS_NEXT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, std::cell::RefCell::new(v));
+}
+
+/// State bundle passed to the shared distribution implementations so the
+/// module-level face and the Random-instance face run the SAME code paths
+/// (one algorithm source, two state bindings).
+enum Rng<'a> {
+    Module,
+    Instance(&'a ap_obj::Gc<ap_obj::PyObject>),
+}
+
+impl Rng<'_> {
+    fn next_f64(&self) -> Result<f64, Flow> {
+        match self {
+            Rng::Module => Ok(MT.with(|mt| mt.borrow_mut().random53())),
+            Rng::Instance(o) => with_instance_mt(o, |mt| Ok(mt.random53())),
+        }
+    }
+    fn gauss_next(&self) -> Option<f64> {
+        match self {
+            Rng::Module => MT_GAUSS_NEXT.with(|c| c.borrow().clone()),
+            Rng::Instance(o) => gauss_next_get(std::sync::Arc::as_ptr(o) as *const u8 as usize),
+        }
+    }
+    fn set_gauss_next(&self, v: Option<f64>) {
+        match self {
+            Rng::Module => MT_GAUSS_NEXT.with(|c| *c.borrow_mut() = v),
+            Rng::Instance(o) => gauss_next_set(std::sync::Arc::as_ptr(o) as *const u8 as usize, v),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPython random.py distribution algorithms (verbatim; draws consumed in
+// the identical order so seeded sequences byte-match 3.14.7).
+// ---------------------------------------------------------------------------
+
+/// CPython uniform(): a + (b-a)*random().
+fn random_uniform(rng: &Rng, a: f64, b: f64) -> Result<f64, Flow> {
+    Ok(a + (b - a) * rng.next_f64()?)
+}
+
+/// CPython triangular(): low/high/mode; degenerate low==high (or the mode
+/// landing on a bound) returns low via the ZeroDivisionError arm.
+fn random_triangular(rng: &Rng, args: &[Value]) -> BResult {
+    let low = match args.first() {
+        None => 0.0,
+        Some(v) => as_f64(v)?,
+    };
+    let high = match args.get(1) {
+        None => 1.0,
+        Some(v) => as_f64(v)?,
+    };
+    let mode = match args.get(2) {
+        None | Some(Value::None) => None,
+        Some(v) => Some(as_f64(v)?),
+    };
+    let u = rng.next_f64()?;
+    // CPython wraps the division in try/except ZeroDivisionError -> return
+    // low. Rust yields nan/inf instead of raising, so the degenerate cases
+    // are matched by hand: (mode-low)/(high-low) is nan iff mode==low==
+    // high (or nan inputs); inf/-inf happens when high==low but mode
+    // differs — CPython also raises ZeroDivisionError there ONLY when the
+    // subtraction itself divides by zero... actually (mode-low)/(high-low)
+    // with high==low raises ZeroDivisionError for ANY mode (float division
+    // by 0.0 raises in Python). So: high==low -> return low, regardless of
+    // mode. (mode is None -> c=0.5, no division, no error.)
+    let c = match mode {
+        None => 0.5,
+        Some(mv) => {
+            if high == low {
+                return Ok(f(low));
+            }
+            (mv - low) / (high - low)
+        }
+    };
+    let (u, c, low, high) = if u > c {
+        (1.0 - u, 1.0 - c, high, low)
+    } else {
+        (u, c, low, high)
+    };
+    Ok(f(low + (high - low) * (u * c).sqrt()))
+}
+
+/// CPython normalvariate(): Kinderman-Monahan ratio-of-uniforms.
+fn random_normalvariate(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    loop {
+        let u1 = rng.next_f64()?;
+        let u2 = 1.0 - rng.next_f64()?;
+        let z = RANDOM_NV_MAGICCONST * (u1 - 0.5) / u2;
+        let zz = z * z / 4.0;
+        if zz <= -ln_f64(u2) {
+            return Ok(mu + z * sigma);
+        }
+    }
+}
+
+/// CPython gauss(): polar method with the cached second value.
+fn random_gauss(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    let z = rng.gauss_next();
+    rng.set_gauss_next(None);
+    let z = match z {
+        Some(z) => z,
+        None => {
+            let x2pi = rng.next_f64()? * RANDOM_TWOPI;
+            let g2rad = (-2.0 * ln_f64(1.0 - rng.next_f64()?)).sqrt();
+            let z = x2pi.cos() * g2rad;
+            rng.set_gauss_next(Some(x2pi.sin() * g2rad));
+            z
+        }
+    };
+    Ok(mu + z * sigma)
+}
+
+/// CPython lognormvariate(): exp(normalvariate(mu, sigma)).
+fn random_lognormvariate(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    Ok(random_normalvariate(rng, mu, sigma)?.exp())
+}
+
+/// CPython expovariate(): -log(1-random())/lambd.
+fn random_expovariate(rng: &Rng, lambd: f64) -> Result<f64, Flow> {
+    Ok(-ln_f64(1.0 - rng.next_f64()?) / lambd)
+}
+
+/// CPython vonmisesvariate(): Fisher circular-data algorithm.
+fn random_vonmisesvariate(rng: &Rng, mu: f64, kappa: f64) -> Result<f64, Flow> {
+    if kappa <= 1e-6 {
+        return Ok(RANDOM_TWOPI * rng.next_f64()?);
+    }
+    let s = 0.5 / kappa;
+    let r = s + (1.0 + s * s).sqrt();
+    let z;
+    loop {
+        let u1 = rng.next_f64()?;
+        let zc = (std::f64::consts::PI * u1).cos();
+        let d = zc / (r + zc);
+        let u2 = rng.next_f64()?;
+        if u2 < 1.0 - d * d || u2 <= (1.0 - d) * d.exp() {
+            z = zc;
+            break;
+        }
+    }
+    let q = 1.0 / r;
+    let fr = (q + z) / (1.0 + q * z);
+    let u3 = rng.next_f64()?;
+    // Python `%` on floats is EUCLIDEAN (result takes the divisor's sign);
+    // Rust `%` is the truncating remainder — rem_euclid matches Python.
+    let theta = if u3 > 0.5 {
+        (mu + fr.acos()).rem_euclid(RANDOM_TWOPI)
+    } else {
+        (mu - fr.acos()).rem_euclid(RANDOM_TWOPI)
+    };
+    Ok(theta)
+}
+
+/// CPython gammavariate(): Cheng (alpha>1) / expovariate (alpha==1) /
+/// Kennedy-Gentle GS (0<alpha<1). Raises the exact ValueError text.
+fn random_gammavariate(rng: &Rng, alpha: f64, beta: f64) -> BResult {
+    if alpha <= 0.0 || beta <= 0.0 {
+        return Err(raise(
+            "ValueError",
+            "gammavariate: alpha and beta must be > 0.0",
+        ));
+    }
+    if alpha > 1.0 {
+        // Cheng's algorithm (1977).
+        let ainv = (2.0 * alpha - 1.0).sqrt();
+        let bbb = alpha - RANDOM_LOG4;
+        let ccc = alpha + ainv;
+        loop {
+            let u1 = rng.next_f64()?;
+            if !(1e-7 < u1 && u1 < 0.9999999) {
+                continue;
+            }
+            let u2 = 1.0 - rng.next_f64()?;
+            let v = ln_f64(u1 / (1.0 - u1)) / ainv;
+            let x = alpha * v.exp();
+            let z = u1 * u1 * u2;
+            let r = bbb + ccc * v - x;
+            if r + RANDOM_SG_MAGICCONST - 4.5 * z >= 0.0 || r >= ln_f64(z) {
+                return Ok(f(x * beta));
+            }
+        }
+    } else if alpha == 1.0 {
+        // expovariate(1/beta).
+        Ok(f(-ln_f64(1.0 - rng.next_f64()?) * beta))
+    } else {
+        // Kennedy & Gentle GS (0 < alpha < 1).
+        let x;
+        loop {
+            let u = rng.next_f64()?;
+            let b = (std::f64::consts::E + alpha) / std::f64::consts::E;
+            let p = b * u;
+            let xv = if p <= 1.0 {
+                p.powf(1.0 / alpha)
+            } else {
+                -ln_f64((b - p) / alpha)
+            };
+            let u1 = rng.next_f64()?;
+            if p > 1.0 {
+                if u1 <= xv.powf(alpha - 1.0) {
+                    x = xv;
+                    break;
+                }
+            } else if u1 <= (-xv).exp() {
+                x = xv;
+                break;
+            }
+        }
+        Ok(f(x * beta))
+    }
+}
+
+/// CPython betavariate(): gamma composition; y==0 -> 0.0.
+fn random_betavariate(rng: &Rng, alpha: f64, beta: f64) -> BResult {
+    let y = match random_gammavariate(rng, alpha, 1.0)? {
+        Value::Float(yv) => yv,
+        _ => 0.0,
+    };
+    if y != 0.0 {
+        let z = match random_gammavariate(rng, beta, 1.0)? {
+            Value::Float(zv) => zv,
+            _ => 0.0,
+        };
+        return Ok(f(y / (y + z)));
+    }
+    Ok(f(0.0))
+}
+
+/// CPython paretovariate(): (1-random())**(-1/alpha).
+fn random_paretovariate(rng: &Rng, alpha: f64) -> Result<f64, Flow> {
+    let u = 1.0 - rng.next_f64()?;
+    Ok(u.powf(-1.0 / alpha))
+}
+
+/// CPython weibullvariate(): alpha * (-log(1-random()))**(1/beta).
+fn random_weibullvariate(rng: &Rng, alpha: f64, beta: f64) -> Result<f64, Flow> {
+    let u = 1.0 - rng.next_f64()?;
+    Ok(alpha * (-ln_f64(u)).powf(1.0 / beta))
+}
+
+/// CPython binomialvariate(): n==1 fast path / p-mirror / geometric (n*p<10)
+/// / BTRS transformed-rejection with squeeze. Exactly the reference loops.
+fn random_binomialvariate(rng: &Rng, n: i64, p: f64) -> BResult {
+    if n < 0 {
+        return Err(raise("ValueError", "n must be non-negative"));
+    }
+    if p <= 0.0 || p >= 1.0 {
+        if p == 0.0 {
+            return Ok(i(0));
+        }
+        if p == 1.0 {
+            return Ok(i(n));
+        }
+        return Err(raise(
+            "ValueError",
+            "p must be in the range 0.0 <= p <= 1.0",
+        ));
+    }
+    if n == 1 {
+        return Ok(i((rng.next_f64()? < p) as i64));
+    }
+    if p > 0.5 {
+        // Mirror: n - Binomial(n, 1-p). The recursion consumes draws in the
+        // identical order (CPython calls self.binomialvariate(n, 1.0-p)).
+        let k = match random_binomialvariate(rng, n, 1.0 - p)? {
+            Value::Int(int) => int.to_i64().unwrap_or(0),
+            _ => 0,
+        };
+        return Ok(i(n - k));
+    }
+    let np = n as f64 * p;
+    if np < 10.0 {
+        // Geometric method (Devroye).
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        let c = (1.0 - p).log2();
+        if c == 0.0 {
+            return Ok(i(0));
+        }
+        loop {
+            // CPython wraps floor(log2(random())/c) + 1 in try/except
+            // ValueError: math.log2(0.0) RAISES in Python, so random()==0.0
+            // is the rejection path. Rust log2(0.0) = -inf (and the float
+            // cast of -inf saturates) — guard explicitly and continue.
+            let u = rng.next_f64()?;
+            if u == 0.0 {
+                continue;
+            }
+            y += ((u.log2() / c).floor() as i64).saturating_add(1);
+            if y > n {
+                return Ok(i(x));
+            }
+            x += 1;
+        }
+    }
+    // BTRS: transformed rejection with squeeze (Hörmann).
+    let spq = (np * (1.0 - p)).sqrt();
+    let b = 1.15 + 2.53 * spq;
+    let a = -0.0873 + 0.0248 * b + 0.01 * p;
+    let c = np + 0.5;
+    let vr = 0.92 - 4.2 / b;
+    let mut setup_complete = false;
+    let mut alpha_s = 0.0;
+    let mut lpq = 0.0;
+    let mut m = 0i64;
+    let mut h = 0.0;
+    loop {
+        let mut u = rng.next_f64()?;
+        u -= 0.5;
+        let us = 0.5 - u.abs();
+        if us == 0.0 {
+            // CPython: floor((2a/us + b)*u + c) raises ZeroDivisionError
+            // (random() returned 0.0) -> reject and continue.
+            continue;
+        }
+        let k = ((2.0 * a / us + b) * u + c).floor();
+        if !(0.0..=n as f64).contains(&k) {
+            continue;
+        }
+        let mut v = rng.next_f64()?;
+        // The early-out "squeeze" test.
+        if us >= 0.07 && v <= vr {
+            return Ok(i(k as i64));
+        }
+        if !setup_complete {
+            alpha_s = (2.83 + 5.1 / b) * spq;
+            lpq = ln_f64(p / (1.0 - p));
+            m = ((n as f64 + 1.0) * p).floor() as i64;
+            h = m_lgamma(m as f64 + 1.0) + m_lgamma((n - m) as f64 + 1.0);
+            setup_complete = true;
+        } else {
+            // gh206 CORRECTION: the setup constants are computed once and
+            // REUSED across loop iterations (CPython: setup_complete stays
+            // True; the old else-reset made alpha 0.0 on every subsequent
+            // rejection, silently accepting/rejecting differently).
+        }
+        v *= alpha_s / (a / (us * us) + b);
+        // CPython compares math.log(v) (host libm log) against the RHS;
+        // ln_f64 is the m_lgamma host-libm routing rule.
+        if ln_f64(v) <= h - m_lgamma(k + 1.0) - m_lgamma(n as f64 - k + 1.0) + (k - m as f64) * lpq
+        {
+            return Ok(i(k as i64));
+        }
+    }
+}
+
+/// CPython choices(): equal-weights floor(random()*n) path and the
+/// bisect-over-cum_weights path, with the exact error shapes.
+fn random_choices(rng: &Rng, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let pop = snapshot(required(args, "choices")?)?;
+    // CPython signature: choices(population, weights=None, *, cum_weights=None,
+    // k=1). weights may arrive positionally; cum_weights and k are kw-only.
+    let mut weights_v: Option<Value> = args.get(1).cloned();
+    let mut cum_v: Option<Value> = None;
+    let mut k: i64 = 1;
+    for (key, v) in kwargs {
+        match key.as_str() {
+            "weights" => {
+                if weights_v.is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "choices() got multiple values for argument 'weights'",
+                    ));
+                }
+                weights_v = Some(v.clone());
+            }
+            "cum_weights" => cum_v = Some(v.clone()),
+            "k" => k = as_int_i64(v)?,
+            other => {
+                return Err(raise(
+                    "TypeError",
+                    format!("choices() got an unexpected keyword argument '{other}'"),
+                ));
+            }
+        }
+    }
+    let n = pop.len();
+    // Weight items -> f64. Non-numeric weight raises the CPython
+    // accumulate TypeError ('unsupported operand type(s) for +: ...').
+    let weight_f64 = |it: &Value| -> Result<f64, Flow> {
+        match it {
+            Value::Float(x) => Ok(*x),
+            Value::Int(ap_obj::Int::Smi(v)) => Ok(*v as f64),
+            Value::Int(ap_obj::Int::Big(b)) => Ok(b.to_f64().unwrap_or(f64::INFINITY)),
+            other => Err(raise(
+                "TypeError",
+                format!(
+                    "unsupported operand type(s) for +: 'float' and '{}'",
+                    other.type_name()
+                ),
+            )),
+        }
+    };
+    let cum: Vec<f64> = match (weights_v, cum_v) {
+        (None, None) => {
+            // Equal-weights fast path: population[floor(random()*n)].
+            if pop.is_empty() {
+                // CPython: population[...] on an empty list raises
+                // IndexError('list index out of range') on the first pick.
+                let _ = rng.next_f64()?;
+                return Err(raise("IndexError", "list index out of range"));
+            }
+            let mut out = Vec::with_capacity(k.max(0) as usize);
+            for _ in 0..k {
+                let idx = (rng.next_f64()? * n as f64).floor();
+                let iu = if idx < 0.0 {
+                    0usize
+                } else if idx >= n as f64 {
+                    n - 1
+                } else {
+                    idx as usize
+                };
+                out.push(pop[iu].clone());
+            }
+            return Ok(list(out));
+        }
+        (Some(w), None) => {
+            // cum = list(accumulate(weights)); CPython catches the TypeError
+            // from accumulate: when weights IS an int, the user almost
+            // certainly passed k positionally — exact re-raised message.
+            if matches!(w, Value::Int(_)) {
+                let kk = as_int_i64(&w)?;
+                return Err(raise(
+                    "TypeError",
+                    format!("The number of choices must be a keyword argument: k={kk}"),
+                ));
+            }
+            let items = snapshot(&w)?;
+            let mut acc = 0.0f64;
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                acc += weight_f64(it)?;
+                out.push(acc);
+            }
+            out
+        }
+        (None, Some(c)) => {
+            let items = snapshot(&c)?;
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                out.push(weight_f64(it)?);
+            }
+            out
+        }
+        (Some(_), Some(_)) => {
+            return Err(raise(
+                "TypeError",
+                "Cannot specify both weights and cumulative weights",
+            ));
+        }
+    };
+    if cum.len() != n {
+        return Err(raise(
+            "ValueError",
+            "The number of weights does not match the population",
+        ));
+    }
+    let total = *cum.last().unwrap_or(&0.0) + 0.0;
+    if total <= 0.0 {
+        return Err(raise(
+            "ValueError",
+            "Total of weights must be greater than zero",
+        ));
+    }
+    if !total.is_finite() {
+        return Err(raise("ValueError", "Total of weights must be finite"));
+    }
+    // population[bisect(cum, random()*total, 0, n-1)] per pick. bisect_right:
+    // first index where cum[i] > x, clamped to hi=n-1.
+    let mut out = Vec::with_capacity(k.max(0) as usize);
+    for _ in 0..k {
+        let x = rng.next_f64()? * total;
+        let mut lo = 0usize;
+        let mut hi = n; // exclusive
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if cum[mid] <= x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let idx = lo.min(n.saturating_sub(1));
+        out.push(pop[idx].clone());
+    }
+    Ok(list(out))
+}
+
+/// BigInt value -> exactly `len` little-endian bytes (the randbytes
+/// to_bytes(n,'little') tail; the getrandbits(8n) operand can never
+/// overflow n bytes, so OverflowError is unreachable from here).
+fn int_value_to_le_bytes(v: &Value, len: usize) -> Result<Vec<u8>, Flow> {
+    let big: num_bigint::BigInt = match v {
+        Value::Int(ap_obj::Int::Smi(s)) => num_bigint::BigInt::from(*s),
+        Value::Int(ap_obj::Int::Big(b)) => (**b).clone(),
+        _ => num_bigint::BigInt::from(0),
+    };
+    let (_, bytes) = big.to_bytes_le();
+    // num_bigint renders zero as [0]; int.to_bytes(0,'little') is b''.
+    let bytes = if big == num_bigint::BigInt::from(0) {
+        &[][..]
+    } else {
+        &bytes[..]
+    };
+    if bytes.len() > len {
+        return Err(raise("OverflowError", "int too big to convert"));
+    }
+    let mut out = vec![0u8; len];
+    out[..bytes.len()].copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// CPython randbytes(): getrandbits(8n).to_bytes(n, 'little'). The
+/// getrandbits closure is the module- or instance-specific arm so the draw
+/// is consumed through the SAME code path a direct getrandbits call takes.
+fn random_randbytes(args: &[Value], getrandbits: impl Fn(&[Value]) -> BResult) -> BResult {
+    let n = as_int_i64(required(args, "randbytes")?)?;
+    if n < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    let mut bits_args = [Value::Int(ap_obj::Int::from_i64(n.saturating_mul(8)))];
+    let big = getrandbits(&mut bits_args)?;
+    let bytes = int_value_to_le_bytes(&big, n as usize)?;
+    Ok(Value::Bytes(Gc::new(bytes)))
+}
+
+/// Module-level getrandbits (the existing arm, extracted so randbytes and
+/// the module face share one implementation).
+fn module_getrandbits(args: &[Value]) -> BResult {
+    let k = as_int_i64(required(args, "getrandbits")?)?;
+    if k < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    if k == 0 {
+        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+    }
+    let kk = k as u32;
+    if kk > 64 {
+        let big = MT.with(|mt| mt.borrow_mut().genrand_bits_big(kk));
+        return Ok(Value::Int(ap_obj::Int::from_big(big)));
+    }
+    let bits = MT.with(|mt| mt.borrow_mut().genrand_bits(kk));
+    Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+        bits,
+    ))))
+}
+
+/// Instance getrandbits (same logic against the instance MT row).
+fn instance_getrandbits(o: &ap_obj::Gc<ap_obj::PyObject>, args: &[Value]) -> BResult {
+    let k = as_int_i64(required(args, "getrandbits")?)?;
+    if k < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    if k == 0 {
+        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+    }
+    let kk = k as u32;
+    with_instance_mt(o, |mt| {
+        if kk > 64 {
+            let big = mt.genrand_bits_big(kk);
+            return Ok(Value::Int(ap_obj::Int::from_big(big)));
+        }
+        let bits = mt.genrand_bits(kk);
+        Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+            bits,
+        ))))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gh206: getstate/setstate (version-3 envelope: (3, internalstate, gauss_next))
+// ---------------------------------------------------------------------------
+
+fn state_words_to_values(state: Vec<u32>) -> Vec<Value> {
+    state
+        .into_iter()
+        .map(|w| Value::Int(ap_obj::Int::from_i64(w as i64)))
+        .collect()
+}
+
+fn random_getstate(rng: &Rng) -> BResult {
+    let internal: Vec<Value> = match rng {
+        Rng::Module => MT.with(|mt| state_words_to_values(mt.borrow().get_state())),
+        Rng::Instance(o) => with_instance_mt(o, |mt| Ok(state_words_to_values(mt.get_state())))?,
+    };
+    let gn = match rng.gauss_next() {
+        Some(g) => f(g),
+        None => Value::None,
+    };
+    Ok(tuple(vec![i(3), tuple(internal), gn]))
+}
+
+fn random_setstate(rng: &Rng, state: &Value) -> BResult {
+    // CPython subscripts state[0] first — non-subscriptable raises
+    // TypeError "'int' object is not subscriptable" (exact text probed).
+    let state_items: Vec<Value> = match state {
+        Value::Tuple(t) => t.0.clone(),
+        Value::List(l) => l.items().to_vec(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!("'{}' object is not subscriptable", other.type_name()),
+            ));
+        }
+    };
+    // CPython unpacks `version, internalstate, self.gauss_next = state`.
+    if state_items.len() < 3 {
+        let (ver, got) = (state_items.len(), 3);
+        return Err(raise(
+            "ValueError",
+            format!("not enough values to unpack (expected {got}, got {ver})"),
+        ));
+    }
+    if state_items.len() > 3 {
+        return Err(raise(
+            "ValueError",
+            "too many values to unpack (expected 3)",
+        ));
+    }
+    let version = as_int_i64(&state_items[0])?;
+    let internal: Vec<Value> = match &state_items[1] {
+        Value::Tuple(t) => t.0.clone(),
+        Value::List(l) => l.items().to_vec(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!("'{}' object is not subscriptable", other.type_name()),
+            ));
+        }
+    };
+    match version {
+        3 | 2 => {
+            // CPython _random_setstate: exactly 625 ints.
+            if internal.len() != 625 {
+                return Err(raise("ValueError", "state vector is the wrong size"));
+            }
+            let mut words = [0u32; 624];
+            let mut idx = 0u32;
+            for (j, it) in internal.iter().enumerate() {
+                let v = match it {
+                    Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                    Value::Int(ap_obj::Int::Big(b)) => b.to_i64(),
+                    _ => {
+                        return Err(raise("TypeError", "an integer is required"));
+                    }
+                };
+                let v = match v {
+                    Some(v) => v,
+                    None => return Err(raise("ValueError", "invalid state")),
+                };
+                // Version 2 stored SIGNED ints; CPython maps x % 2**32 in
+                // the Python layer before the C call, so negatives the
+                // Python layer produced are already u32-representable. A
+                // negative that survives is the C layer's
+                // ValueError('invalid state').
+                if !(0..=u32::MAX as i64).contains(&v) {
+                    return Err(raise("ValueError", "invalid state"));
+                }
+                if j < 624 {
+                    words[j] = v as u32;
+                } else {
+                    // C _random_setstate: index must be <= 624.
+                    if v > 624 {
+                        return Err(raise("ValueError", "invalid state"));
+                    }
+                    idx = v as u32;
+                }
+            }
+            match rng {
+                Rng::Module => {
+                    MT.with(|mt| mt.borrow_mut().set_state(&words, idx));
+                }
+                Rng::Instance(o) => {
+                    with_instance_mt(o, |mt| Ok(mt.set_state(&words, idx)))?;
+                }
+            }
+            // gauss_next slot rides the third element.
+            let gn = match &state_items[2] {
+                Value::None => None,
+                Value::Float(x) => Some(*x),
+                Value::Int(ap_obj::Int::Smi(s)) => Some(*s as f64),
+                _ => None,
+            };
+            rng.set_gauss_next(gn);
+            Ok(Value::None)
+        }
+        other => Err(raise(
+            "ValueError",
+            format!("state with version {other} passed to Random.setstate() of version 3"),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gh206: SystemRandom (os-entropy face). random/getrandbits/randbytes draw
+// from the same entropy source as os.urandom; seed() is a stub; state ops
+// raise NotImplementedError.
+// ---------------------------------------------------------------------------
+
+fn sysrandom_urandom(n: usize) -> Vec<u8> {
+    // Mirrors the os.urandom arm (same entropy source): getrandom(2) when
+    // available, /dev/urandom fallback, PCG cascade as the last resort.
+    let mut buf = vec![0u8; n];
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: CCRandomGenerateBytes with a plain caller-owned buffer —
+        // no pointer or lifetime preconditions beyond the call.
+        unsafe extern "C" {
+            fn CCRandomGenerateBytes(bytes: *mut u8, count: usize) -> i32;
+        }
+        if n > 0 && unsafe { CCRandomGenerateBytes(buf.as_mut_ptr(), n) } == 0 {
+            return buf;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // SAFETY: getrandom(2) with a caller-owned buffer; NULL flag.
+        unsafe extern "C" {
+            fn getrandom(buf: *mut u8, buflen: usize, flags: u32) -> isize;
+        }
+        let mut filled = 0usize;
+        while filled < n {
+            let r = unsafe { getrandom(buf.as_mut_ptr().add(filled), n - filled, 0) };
+            if r > 0 {
+                filled += r as usize;
+            } else if r < 0 {
+                break;
+            }
+        }
+        if filled == n {
+            return buf;
+        }
+    }
+    // Fallback: /dev/urandom, then the PCG cascade (same discipline as the
+    // os.urandom arm — never a fixed stream).
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SYSRAND_STATE: AtomicU64 = AtomicU64::new(0xD1B54A32D192ED03);
+    let mut st = SYSRAND_STATE.load(Ordering::Relaxed)
+        ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    for chunk in buf.chunks_mut(8) {
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        SYSRAND_STATE.store(st, Ordering::Relaxed);
+        let src = st.to_le_bytes();
+        chunk.copy_from_slice(&src[..chunk.len()]);
+    }
+    buf
+}
+
+/// gh206: the SystemRandom marker instance registry (the ctor mints an
+/// Opaque "random.SystemRandom" instance; sysrandom_instance_is() gates it).
+fn sysrandom_instance_is(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.SystemRandom"
+    )
+}
+
+fn sysrandom_ctor(args: &[Value]) -> BResult {
+    if !args.is_empty() {
+        return Err(raise("TypeError", "SystemRandom() takes no arguments"));
+    }
+    let obj = PyObject::new(ap_obj::ObjKind::Opaque, "random.SystemRandom");
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some("<random.SystemRandom object>".to_string());
+    Ok(Value::Obj(obj))
+}
+
+/// Bind a SystemRandom method marker (receiver rides args[0] on call).
+fn sysrandom_bind(obj: &Value, meth: &str) -> Value {
+    let bm = PyObject::with_self(
+        ap_obj::ObjKind::BoundMethod,
+        format!("SystemRandom.{meth}"),
+        obj.clone(),
+    );
+    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(marker(&format!("SystemRandom.{meth}")));
+    Value::Obj(bm)
+}
+
+/// gh206: random.main() — the module CLI (CPython _parse_args semantics).
+/// CPython signature: main(arg_list: list[str] | None = None); a single
+/// list argument is the argv slice, None/absent reads sys.argv[1:],
+/// bare strings are treated as positional input pieces.
+fn random_main(args: &[Value]) -> BResult {
+    // Normalize: main(["-c","a"]) / main(None) / main() / main("-c","a").
+    let items: Vec<Value> = match args.first() {
+        None => Vec::new(),
+        Some(Value::List(l)) => l.items().to_vec(),
+        Some(Value::Tuple(t)) => t.0.clone(),
+        Some(Value::None) => Vec::new(),
+        Some(_) => args.to_vec(),
+    };
+    let mut choice: Option<Vec<String>> = None;
+    let mut integer: Option<i64> = None;
+    let mut float: Option<f64> = None;
+    let mut input: Vec<String> = Vec::new();
+    let mut i2 = 0usize;
+    let as_str = |v: &Value| -> Result<String, Flow> {
+        match v {
+            Value::Str(sv) => Ok(sv.as_str().to_string()),
+            other => Err(raise(
+                "TypeError",
+                format!("argument must be str, not '{}'", other.type_name()),
+            )),
+        }
+    };
+    while i2 < items.len() {
+        let a = as_str(&items[i2])?;
+        match a.as_str() {
+            "-c" | "--choice" => {
+                let mut vals = Vec::new();
+                i2 += 1;
+                while i2 < items.len() {
+                    let s = as_str(&items[i2])?;
+                    if s.starts_with('-') && s.len() > 1 && vals.is_empty() {
+                        break;
+                    }
+                    vals.push(s);
+                    i2 += 1;
+                }
+                if vals.is_empty() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -c/--choice: expected at least one argument",
+                    ));
+                }
+                choice = Some(vals);
+            }
+            "-i" | "--integer" => {
+                i2 += 1;
+                if i2 >= items.len() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -i/--integer: expected one argument",
+                    ));
+                }
+                let s = as_str(&items[i2])?;
+                integer = Some(match s.parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(raise(
+                            "ValueError",
+                            format!("argument -i/--integer: invalid int value: '{s}'"),
+                        ));
+                    }
+                });
+            }
+            "-f" | "--float" => {
+                i2 += 1;
+                if i2 >= items.len() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -f/--float: expected one argument",
+                    ));
+                }
+                let s = as_str(&items[i2])?;
+                float = Some(match s.parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(raise(
+                            "ValueError",
+                            format!("argument -f/--float: invalid float value: '{s}'"),
+                        ));
+                    }
+                });
+            }
+            "-h" | "--help" => {
+                return Err(raise(
+                    "SystemExit",
+                    "usage: main [-h] [-c CHOICE [CHOICE ...] | -i N | -f N] [input ...]",
+                ));
+            }
+            s => input.push(s.to_string()),
+        }
+        i2 += 1;
+    }
+    let rng = Rng::Module;
+    if let Some(c) = choice {
+        // CPython: return choice(args.choice) — one draw over the whole list.
+        let vals: Vec<Value> = c.into_iter().map(|x| s(x)).collect();
+        if vals.is_empty() {
+            return Err(raise("IndexError", "Cannot choose from an empty sequence"));
+        }
+        let idx = MT.with(|mt| mt.borrow_mut().randbelow(vals.len() as u64));
+        return Ok(vals[idx as usize].clone());
+    }
+    if let Some(n) = integer {
+        // randint(1, N).
+        let width = n.max(1) as u64;
+        if n < 1 {
+            return Err(raise(
+                "ValueError",
+                format!("empty range in randint(1, {n})"),
+            ));
+        }
+        let r = MT.with(|mt| mt.borrow_mut().randbelow(width));
+        return Ok(i(1 + r as i64));
+    }
+    if let Some(nf) = float {
+        return Ok(f(random_uniform(&rng, 0.0, nf)?));
+    }
+    if input.len() == 1 {
+        let val = &input[0];
+        if let Ok(v) = val.parse::<i64>() {
+            if v >= 1 {
+                let r = MT.with(|mt| mt.borrow_mut().randbelow(v as u64));
+                return Ok(i(1 + r as i64));
+            }
+            return Err(raise(
+                "ValueError",
+                format!("empty range in randint(1, {v})"),
+            ));
+        }
+        if let Ok(v) = val.parse::<f64>() {
+            return Ok(f(random_uniform(&rng, 0.0, v)?));
+        }
+        return random_choices(
+            &rng,
+            &[list(
+                val.split_whitespace().map(|x| s(x)).collect::<Vec<_>>(),
+            )],
+            &[],
+        );
+    }
+    if input.len() >= 2 {
+        // CPython: return choice(args.input) — a scalar, one draw.
+        let vals: Vec<Value> = input.into_iter().map(|x| s(x)).collect();
+        let idx = MT.with(|mt| mt.borrow_mut().randbelow(vals.len() as u64));
+        return Ok(vals[idx as usize].clone());
+    }
+    // No arguments: return the help text (CPython returns parser.format_help()).
+    Ok(s(concat!(
+        "usage: main [-h] [-c CHOICE [CHOICE ...] | -i N | -f N] [input ...]\n",
+        "\n",
+        "positional arguments:\n",
+        "  input                 if no options given, output depends on the input\n",
+        "                            string or multiple: same as --choice\n",
+        "                            integer: same as --integer\n",
+        "                            float: same as --float\n",
+        "\n",
+        "options:\n",
+        "  -h, --help            show this help message and exit\n",
+        "  -c, --choice CHOICE [CHOICE ...]\n",
+        "                        print a random choice\n",
+        "  -i, --integer N       print a random integer between 1 and N inclusive\n",
+        "  -f, --float N         print a random floating-point number between 0 and N inclusive\n",
+    )))
+}
+
 fn build_random(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("random");
+    // gh206: full CPython module surface (the _inst method exports).
     for n in [
         "seed",
         "random",
@@ -14211,13 +15251,40 @@ fn build_random(_i: &crate::frame::Interpreter) -> Value {
         "sample",
         "uniform",
         "getrandbits",
+        "getstate",
+        "setstate",
+        "randbytes",
+        "choices",
+        "gauss",
+        "normalvariate",
+        "triangular",
+        "expovariate",
+        "gammavariate",
+        "betavariate",
+        "lognormvariate",
+        "paretovariate",
+        "vonmisesvariate",
+        "weibullvariate",
+        "binomialvariate",
+        "main",
     ] {
         fn1(&ns, "random", n);
     }
+    // gh206: module constants (CPython random.py module level). BPF is an
+    // int in CPython; the rest are floats.
+    ns_const(&ns, "BPF", i(53));
+    ns_const(&ns, "RECIP_BPF", f(RANDOM_RECIP_BPF));
+    ns_const(&ns, "LOG4", f(RANDOM_LOG4));
+    ns_const(&ns, "NV_MAGICCONST", f(RANDOM_NV_MAGICCONST));
+    ns_const(&ns, "SG_MAGICCONST", f(RANDOM_SG_MAGICCONST));
+    ns_const(&ns, "TWOPI", f(RANDOM_TWOPI));
     // ppfix-random: the Random CLASS (marker "random.Random"). Construction
     // routes through the dotted dispatch (call_native "random.Random"); the
     // instance arms below handle the bound-method surface.
     let _ = ns.set(s("Random"), marker("random.Random"));
+    // gh206: SystemRandom class marker (subclass of Random; the ctor mints
+    // Opaque "random.SystemRandom" instances, dispatched below).
+    let _ = ns.set(s("SystemRandom"), marker("random.SystemRandom"));
     finish(m, ns)
 }
 
@@ -14230,6 +15297,81 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
         // (native_attr BoundMethod markers).
         if name == "random.Random" || name == "Random" {
             return random_ctor(args);
+        }
+        // gh206: SystemRandom ctor + bound-method surface.
+        if name == "random.SystemRandom" || name == "SystemRandom" {
+            return sysrandom_ctor(args);
+        }
+        if let Some(meth) = name.strip_prefix("SystemRandom.") {
+            let recv = required(args, meth)?;
+            let o = match recv {
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.SystemRandom" =>
+                {
+                    o
+                }
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for 'random.SystemRandom' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            let rest = &args[1..];
+            return match meth {
+                "random" => {
+                    // CPython: (int.from_bytes(urandom(7)) >> 3) * RECIP_BPF.
+                    let b = sysrandom_urandom(7);
+                    let mut v = 0u64;
+                    for byte in &b {
+                        v = (v << 8) | *byte as u64;
+                    }
+                    Ok(f(((v >> 3) as f64) * 1.1102230246251565e-16))
+                }
+                "getrandbits" => {
+                    let k = as_int_i64(required(rest, "getrandbits")?)?;
+                    if k < 0 {
+                        return Err(raise("ValueError", "number of bits must be non-negative"));
+                    }
+                    if k == 0 {
+                        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+                    }
+                    let numbytes = ((k + 7) / 8) as usize;
+                    let b = sysrandom_urandom(numbytes);
+                    let mut x = num_bigint::BigInt::from(0);
+                    for byte in &b {
+                        x = (x << 8) | num_bigint::BigInt::from(*byte as u32);
+                    }
+                    x >>= numbytes * 8 - k as usize;
+                    Ok(Value::Int(ap_obj::Int::from_big(x)))
+                }
+                "randbytes" => {
+                    let n = as_int_i64(required(rest, "randbytes")?)?;
+                    if n < 0 {
+                        return Err(raise("ValueError", "negative argument not allowed"));
+                    }
+                    Ok(Value::Bytes(Gc::new(sysrandom_urandom(n as usize))))
+                }
+                "seed" => Ok(Value::None),
+                "getstate" | "setstate" => Err(raise(
+                    "NotImplementedError",
+                    "System entropy source does not have state.",
+                )),
+                // Inherited Random surfaces that remain MT-backed would be
+                // wrong for SystemRandom; CPython inherits them via Random
+                // (they consume self.random() which is urandom-backed). We
+                // expose them as attribute errors unless overridden above —
+                // the class surface probed here covers random/getrandbits/
+                // randbytes/seed/getstate/setstate + dunders.
+                _ => Err(raise(
+                    "AttributeError",
+                    format!("'random.SystemRandom' object has no attribute '{meth}'"),
+                )),
+            };
         }
         if let Some(meth) = name.strip_prefix("Random.") {
             let recv = required(args, meth)?;
@@ -14376,22 +15518,24 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             if st == 0 {
                                 return Err(raise("ValueError", "zero step for randrange()"));
                             }
-                            if st < 0 {
+                            // gh206: negative steps ARE supported
+                            // (CPython randrange: istep<0 -> n =
+                            // (width + istep + 1) // istep; empty when
+                            // n <= 0, exact f-string error text).
+                            let width = (b as i128) - (a as i128);
+                            let n = if st > 0 {
+                                (width + (st as i128) - 1) / (st as i128)
+                            } else {
+                                (width + (st as i128) + 1) / (st as i128)
+                            };
+                            if n <= 0 {
                                 return Err(raise(
                                     "ValueError",
-                                    "empty range in randrange({a}, {b}, -1) — negative-step randrange is not supported",
+                                    format!("empty range in randrange({a}, {b}, {st})"),
                                 ));
                             }
-                            let w = match (b as i128) - (a as i128) {
-                                w if w <= 0 => {
-                                    return Err(raise(
-                                        "ValueError",
-                                        format!("empty range in randrange({a}, {b})"),
-                                    ));
-                                }
-                                w => w as u64,
-                            };
-                            (a, w.div_euclid(st as u64).max(0), st)
+                            let r = with_instance_mt(&o, |mt| Ok(mt.randbelow(n as u64)))?;
+                            return Ok(i(a + (r as i64) * st));
                         }
                         _ => {
                             return Err(raise(
@@ -14434,6 +15578,103 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let idx =
                         with_instance_mt(&o, |mt| Ok(mt.randbelow(seq.len() as u64) as usize))?;
                     Ok(seq[idx].clone())
+                }
+                // gh206: state + distribution surface — the instance arms
+                // delegate to the shared algorithm fns via Rng::Instance.
+                "getstate" => {
+                    if !rest.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            "getstate() takes no arguments (1 given)",
+                        ));
+                    }
+                    random_getstate(&Rng::Instance(&o))
+                }
+                "setstate" => {
+                    let st = required(rest, "setstate")?;
+                    random_setstate(&Rng::Instance(&o), st)
+                }
+                "randbytes" => random_randbytes(rest, |a| instance_getrandbits(&o, a)),
+                "choices" => random_choices(&Rng::Instance(&o), rest, kwargs),
+                "gauss" => {
+                    let mu = match rest.first() {
+                        None => 0.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    let sigma = match rest.get(1) {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_gauss(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "normalvariate" => {
+                    let mu = match rest.first() {
+                        None => 0.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    let sigma = match rest.get(1) {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_normalvariate(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "triangular" => random_triangular(&Rng::Instance(&o), rest),
+                "expovariate" => {
+                    let lambd = match rest.first() {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_expovariate(&Rng::Instance(&o), lambd)?))
+                }
+                "lognormvariate" => {
+                    let mu = as_f64(required(rest, "lognormvariate")?)?;
+                    let sigma = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "lognormvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_lognormvariate(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "paretovariate" => {
+                    let alpha = as_f64(required(rest, "paretovariate")?)?;
+                    Ok(f(random_paretovariate(&Rng::Instance(&o), alpha)?))
+                }
+                "weibullvariate" => {
+                    let alpha = as_f64(required(rest, "weibullvariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "weibullvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_weibullvariate(&Rng::Instance(&o), alpha, beta)?))
+                }
+                "vonmisesvariate" => {
+                    let mu = as_f64(required(rest, "vonmisesvariate")?)?;
+                    let kappa = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "vonmisesvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_vonmisesvariate(&Rng::Instance(&o), mu, kappa)?))
+                }
+                "gammavariate" => {
+                    let alpha = as_f64(required(rest, "gammavariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "gammavariate() missing required argument")
+                    })?)?;
+                    random_gammavariate(&Rng::Instance(&o), alpha, beta)
+                }
+                "betavariate" => {
+                    let alpha = as_f64(required(rest, "betavariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "betavariate() missing required argument")
+                    })?)?;
+                    random_betavariate(&Rng::Instance(&o), alpha, beta)
+                }
+                "binomialvariate" => {
+                    let n = match rest.first() {
+                        None => 1,
+                        Some(v) => as_int_i64(v)?,
+                    };
+                    let p = match rest.get(1) {
+                        None => 0.5,
+                        Some(v) => as_f64(v)?,
+                    };
+                    random_binomialvariate(&Rng::Instance(&o), n, p)
                 }
                 "shuffle" => {
                     let x = required(rest, "shuffle")?;
@@ -14576,6 +15817,95 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let idx = MT.with(|mt| mt.borrow_mut().randbelow(seq.len() as u64));
                 Ok(seq[idx as usize].clone())
             }
+            // gh206: module-level state + distribution arms (the _inst exports).
+            "getstate" => random_getstate(&Rng::Module),
+            "setstate" => {
+                let st = required(args, "setstate")?;
+                random_setstate(&Rng::Module, st)
+            }
+            "randbytes" => random_randbytes(args, module_getrandbits),
+            "choices" => random_choices(&Rng::Module, args, kwargs),
+            "gauss" => {
+                let mu = match args.first() {
+                    None => 0.0,
+                    Some(v) => as_f64(v)?,
+                };
+                let sigma = match args.get(1) {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_gauss(&Rng::Module, mu, sigma)?))
+            }
+            "normalvariate" => {
+                let mu = match args.first() {
+                    None => 0.0,
+                    Some(v) => as_f64(v)?,
+                };
+                let sigma = match args.get(1) {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_normalvariate(&Rng::Module, mu, sigma)?))
+            }
+            "triangular" => random_triangular(&Rng::Module, args),
+            "expovariate" => {
+                let lambd = match args.first() {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_expovariate(&Rng::Module, lambd)?))
+            }
+            "lognormvariate" => {
+                let mu = as_f64(required(args, "lognormvariate")?)?;
+                let sigma = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "lognormvariate() missing required argument")
+                })?)?;
+                Ok(f(random_lognormvariate(&Rng::Module, mu, sigma)?))
+            }
+            "paretovariate" => {
+                let alpha = as_f64(required(args, "paretovariate")?)?;
+                Ok(f(random_paretovariate(&Rng::Module, alpha)?))
+            }
+            "weibullvariate" => {
+                let alpha = as_f64(required(args, "weibullvariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "weibullvariate() missing required argument")
+                })?)?;
+                Ok(f(random_weibullvariate(&Rng::Module, alpha, beta)?))
+            }
+            "vonmisesvariate" => {
+                let mu = as_f64(required(args, "vonmisesvariate")?)?;
+                let kappa = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "vonmisesvariate() missing required argument")
+                })?)?;
+                Ok(f(random_vonmisesvariate(&Rng::Module, mu, kappa)?))
+            }
+            "gammavariate" => {
+                let alpha = as_f64(required(args, "gammavariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "gammavariate() missing required argument")
+                })?)?;
+                random_gammavariate(&Rng::Module, alpha, beta)
+            }
+            "betavariate" => {
+                let alpha = as_f64(required(args, "betavariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "betavariate() missing required argument")
+                })?)?;
+                random_betavariate(&Rng::Module, alpha, beta)
+            }
+            "binomialvariate" => {
+                let n = match args.first() {
+                    None => 1,
+                    Some(v) => as_int_i64(v)?,
+                };
+                let p = match args.get(1) {
+                    None => 0.5,
+                    Some(v) => as_f64(v)?,
+                };
+                random_binomialvariate(&Rng::Module, n, p)
+            }
+            "main" => random_main(args),
             "shuffle" => {
                 let x = required(args, "shuffle")?;
                 if let Value::List(l) = x {
@@ -15896,7 +17226,11 @@ fn select_poll_method(m: &str, args: &[Value]) -> Option<BResult> {
                         Ok(x) => x,
                         Err(f) => return Some(Err(f)),
                     };
-                    if t < 0.0 { -1 } else { t.ceil() as i32 }
+                    if t < 0.0 {
+                        -1
+                    } else {
+                        t.ceil() as i32
+                    }
                 }
                 _ => -1, // block
             };
@@ -16445,10 +17779,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         .expect("binascii.Incomplete MRO");
         let table_key = "binascii.Incomplete".to_string();
         {
-            let mut table = interp
-                .exc_classes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
             // Bare-name key: pre-existing legacy contract — the qp/uu faces
             // raise class "Incomplete" (RustPython donor posture) and the
             // catch path resolves raised names directly through this table.
@@ -16459,10 +17790,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             // Dotted key: the module-qualified raised/caught spelling, so
             // eager catch-before-import and repr qualification see the SAME
             // class payload (gh #203 posture for the Error face).
-            table.insert(
-                table_key,
-                ap_obj::classes::make_class_value(t.clone()),
-            );
+            table.insert(table_key, ap_obj::classes::make_class_value(t.clone()));
         }
         let _ = t
             .dict
@@ -19837,6 +21165,8 @@ pub fn call_native(
         // ppfix-random: Random-instance bound-method markers arrive here
         // from call_builtin_dotted ("Random.random" → mod="Random").
         "Random" => call_random(format!("Random.{fname}").as_str(), args, kwargs),
+        // gh206: SystemRandom markers (ctor + bound methods).
+        "SystemRandom" => call_random(format!("SystemRandom.{fname}").as_str(), args, kwargs),
         "hashlib" => call_hashlib(fname, args, kwargs),
         // A-2 item 2: real zlib one-shot surface.
         "zlib" => call_zlib(fname, args, kwargs),
@@ -20707,7 +22037,33 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                             Some(marker(&format!("Random.{name}")));
                         Some(Value::Obj(bm))
                     }
+                    // gh206: the extended Random instance surface.
+                    "getstate" | "setstate" | "randbytes" | "choices" | "gauss"
+                    | "normalvariate" | "triangular" | "expovariate" | "gammavariate"
+                    | "betavariate" | "lognormvariate" | "paretovariate" | "vonmisesvariate"
+                    | "weibullvariate" | "binomialvariate" => {
+                        let bm = PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            format!("Random.{name}"),
+                            obj.clone(),
+                        );
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(marker(&format!("Random.{name}")));
+                        Some(Value::Obj(bm))
+                    }
+                    // CPython: Random.VERSION == 3 (class attr visible on
+                    // instances).
+                    "VERSION" => Some(i(3)),
                     "__class__" | "__init__" | "__new__" | "__reduce__" => None,
+                    _ => None,
+                },
+                // gh206: SystemRandom instance surface (the overrides; other
+                // methods error at call time like the marker surface).
+                "random.SystemRandom" => match name {
+                    "random" | "getrandbits" | "randbytes" | "seed" | "getstate" | "setstate" => {
+                        Some(sysrandom_bind(obj, name))
+                    }
+                    "__class__" | "__init__" | "__new__" => None,
                     _ => None,
                 },
                 "functools.partial" => match name {
@@ -21045,7 +22401,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 any = true;
                             }
                         }
-                        if any { i(last) } else { Value::None }
+                        if any {
+                            i(last)
+                        } else {
+                            Value::None
+                        }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
                         let mut last: Option<usize> = None;
@@ -21777,7 +23137,7 @@ fn blake2_variable_hex(
     // Keyed/parameterized: Mac cores are generic over the output SIZE as a
     // typenum; dispatch the common sizes and clamp the rest to the max
     // (digest_size was already range-validated 1..=max by the caller).
-    use blake2::digest::consts::{U8, U16, U20, U24, U28, U32, U48, U64};
+    use blake2::digest::consts::{U16, U20, U24, U28, U32, U48, U64, U8};
     macro_rules! keyed_hex {
         ($core:ty) => {{
             use blake2::digest::FixedOutput;
@@ -23350,7 +24710,11 @@ pub fn call_builtin_values(
                         if matches!(args.first(), Some(Value::Bytes(_)) | Some(Value::Str(_))) {
                             // UNBOUND spelling: receiver slot already carries the
                             // (empty) instance — the string arg follows it.
-                            if args.len() >= 2 { 1 } else { 0 }
+                            if args.len() >= 2 {
+                                1
+                            } else {
+                                0
+                            }
                         } else {
                             0
                         },
@@ -23486,7 +24850,11 @@ pub fn call_builtin_values(
                                 } else {
                                     std::cmp::Ordering::Equal
                                 };
-                                if reverse { ord.reverse() } else { ord }
+                                if reverse {
+                                    ord.reverse()
+                                } else {
+                                    ord
+                                }
                             });
                             items = wrapped.into_iter().map(|(_, v)| v).collect();
                             // D2: batch in-place rewrite (one clear + appends
@@ -24648,7 +26016,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }
@@ -24762,7 +26134,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }
