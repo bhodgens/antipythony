@@ -75,10 +75,21 @@ pub fn format_value(
                 })?;
                 format_float(x, &p)?
             } else {
-                format_int(&i, &p)?
+                format_int(&i, &p, spec)?
             }
         }
-        Value::Float(f) => format_float(*f, &p)?,
+        Value::Float(f) => {
+            if p.invalid_spec {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!(
+                        "Invalid format specifier: '{}'",
+                        String::from_utf8_lossy(spec)
+                    ),
+                ));
+            }
+            format_float(*f, &p)?
+        }
         other => {
             // Containers/objects: only the default spec is allowed.
             if p.type_char.is_some() || p.precision.is_some() {
@@ -87,6 +98,15 @@ pub fn format_value(
                     format!(
                         "unsupported format string passed to {}.__format__",
                         other.type_name()
+                    ),
+                ));
+            }
+            if p.invalid_spec {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!(
+                        "Invalid format specifier: '{}'",
+                        String::from_utf8_lossy(spec)
                     ),
                 ));
             }
@@ -108,6 +128,14 @@ pub struct Spec {
     pub zero: bool,         // leading '0'
     pub width: Option<usize>,
     pub grouping: Option<char>, // ',' or '_'
+    /// Number of group-separator tokens the parser consumed (0, 1 or 2).
+    /// CPython rejects `'+,_x'` at the sign stage — before any type check —
+    /// so format_int turns 2 into that exact error.
+    pub group_count: usize,
+    /// Spec had trailing garbage (e.g. '_12x'): the type-agnostic parse
+    /// error would say "Invalid format specifier: '...'", but CPython's
+    /// int formatter wants "... for object of type 'int'".
+    pub invalid_spec: bool,
     pub precision: Option<usize>,
     pub type_char: Option<char>,
 }
@@ -171,11 +199,18 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
         );
         rest = &rest[wend..];
     }
-    // grouping (',' or '_')
-    if rest.starts_with(b",") || rest.starts_with(b"_") {
+    // grouping (',' or '_'): legal ONLY directly before the type char.
+    // '_12x' / ',20d' (separator NOT adjacent to the type) are structurally
+    // invalid per CPython's int formatter, which then reports
+    // "Invalid format specifier '<spec>' for object of type 'int'".
+    let mut group_count = 0usize;
+    let sep_here = rest.starts_with(b",") || rest.starts_with(b"_");
+    if sep_here {
+        group_count = 1;
         p.grouping = Some(rest[0] as char);
         rest = &rest[1..];
     }
+    p.group_count = group_count;
     // precision
     if rest.starts_with(b".") {
         rest = &rest[1..];
@@ -211,10 +246,12 @@ fn parse_spec(spec: &[u8]) -> Result<Spec, ap_obj::exc::PyException> {
         rest = &rest[n..];
     }
     if !rest.is_empty() {
-        return Err(ap_obj::exc::PyException::new(
-            "ValueError",
-            format!("Invalid format specifier: '{}'", spec_str()),
-        ));
+        // Structurally invalid spec. For INT values CPython's formatter
+        // reports "Invalid format specifier '<spec>' for object of type
+        // 'int'"; parse_spec is type-agnostic, so mark the shape and let
+        // format_int re-raise with the int-specific message (other types
+        // keep the generic text via format_value's caller-side handling).
+        p.invalid_spec = true;
     }
     Ok(p)
 }
@@ -309,7 +346,17 @@ fn push_fill(out: &mut Vec<u8>, fill: u32, n: usize) {
 // int formatting
 // ---------------------------------------------------------------------------
 
-fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
+fn format_int(i: &Int, p: &Spec, int_spec_str: &[u8]) -> Result<Vec<u8>, ap_obj::exc::PyException> {
+    // CPython's int formatter owns the invalid-spec error shape for ints.
+    if p.invalid_spec {
+        return Err(ap_obj::exc::PyException::new(
+            "ValueError",
+            format!(
+                "Invalid format specifier '{}' for object of type 'int'",
+                String::from_utf8_lossy(int_spec_str).into_owned()
+            ),
+        ));
+    }
     let neg = i.is_negative();
     let mag = i.abs();
     let t = p.type_char;
@@ -339,18 +386,90 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         }
     };
 
-    // digits by base
-    let mag_str = mag.to_string_raw();
-    let mag_clean = mag_str.trim_start_matches('-').to_string();
+    // CPython int format-spec semantics for the grouping char
+    // (Python/formatter_unicode.c): ',' is incompatible with
+    // x/X/o/b/n/c; '_' is incompatible with n/c (and means ',' for
+    // d/the default form). These fire even when the type itself would
+    // also be invalid — CPython raises the separator error first — and
+    // reuse CPython's exact message text.
+    if let Some(g) = p.grouping {
+        if p.group_count > 1 {
+            // CPython's sign-field scan rejects the second separator
+            // ("Cannot specify both ',' and '_'.") before any type check.
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                "Cannot specify both ',' and '_'.",
+            ));
+        }
+        if g == ','
+            && matches!(
+                t,
+                Some('x') | Some('X') | Some('o') | Some('b') | Some('n') | Some('c')
+            )
+        {
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                format!("Cannot specify '{g}' with '{}'.", t.unwrap()),
+            ));
+        }
+        if g == '_' && matches!(t, Some('n') | Some('c')) {
+            return Err(ap_obj::exc::PyException::new(
+                "ValueError",
+                format!("Cannot specify '{g}' with '{}'.", t.unwrap()),
+            ));
+        }
+    }
+
+    // gh #256: the DECIMAL magnitude string is needed only by the
+    // decimal-family arms. Computing it unconditionally put a full
+    // int->decimal conversion (more expensive than the radix rendering
+    // itself on big values) in front of every format(big, 'x') call —
+    // that, more than big_radix_digits, was the 0.015x-vs-CPython cost.
+    let mag_clean = match t {
+        None | Some('d') | Some('_') | Some(',') => {
+            let s = mag.to_string_raw();
+            let s = s.trim_start_matches('-');
+            s.to_string()
+        }
+        _ => String::new(),
+    };
+
+    // Effective grouping of the digit string: '_' keeps '_' with
+    // 4-grouping on radix digits (x/X/o/b); any other grouped decimal arm
+    // groups ',' by 3. ('n' never reaches the grouped arms: the C locale
+    // has an empty thousands_sep.)
+    let radix_t = matches!(t, Some('x') | Some('X') | Some('o') | Some('b'));
+    let (gsep, gsize) = match p.grouping {
+        Some('_') if radix_t => ('_', 4),
+        _ => (',', 3),
+    };
+    let dec_sep = if p.grouping.is_some() {
+        Some(gsep)
+    } else {
+        None
+    };
+
     let (digits, _prefix, type_ok): (String, &str, bool) = match t {
         None | Some('d') => {
-            let digits = apply_grouping(&mag_clean, p.grouping, 3);
+            let digits = apply_grouping(&mag_clean, dec_sep, 3);
             (digits, "", t.is_none() || t == Some('d'))
+        }
+        // ','/'_' as a bare TYPE means ',' grouping on the decimal form.
+        // 'n' is the C locale (empty thousands_sep): plain digits.
+        Some(',') | Some('_') => (apply_grouping(&mag_clean, Some(','), 3), "", true),
+        Some('n') => {
+            let d = if mag_clean.is_empty() {
+                mag.to_string_raw()
+            } else {
+                mag_clean.clone()
+            };
+            let d = d.trim_start_matches('-');
+            (d.to_string(), "", true)
         }
         Some('x') => (
             match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:x}"),
-                Err(_) => big_radix_digits(&mag, 16),
+                Err(_) => int_to_base_digits_local(&mag, 16),
             },
             "",
             true,
@@ -358,7 +477,7 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         Some('X') => (
             match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:X}"),
-                Err(_) => big_radix_digits(&mag, 16).to_uppercase(),
+                Err(_) => int_to_base_digits_local(&mag, 16).to_uppercase(),
             },
             "",
             true,
@@ -366,7 +485,7 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         Some('o') => (
             match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:o}"),
-                Err(_) => big_radix_digits(&mag, 8),
+                Err(_) => int_to_base_digits_local(&mag, 8),
             },
             "",
             true,
@@ -374,7 +493,7 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
         Some('b') => (
             match mag_clean.parse::<u128>() {
                 Ok(v) => format!("{v:b}"),
-                Err(_) => big_radix_digits(&mag, 2),
+                Err(_) => int_to_base_digits_local(&mag, 2),
             },
             "",
             true,
@@ -406,16 +525,44 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
                 })?;
             (ch.to_string(), "", true)
         }
-        Some('n') => (apply_grouping(&mag_clean, Some(','), 3), "", true),
         Some(other) => {
+            if other.is_ascii_alphabetic() {
+                // Real (alphabetic) unknown type: CPython's per-type error.
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!("Unknown format code '{other}' for object of type 'int'"),
+                ));
+            }
+            // Non-alphabetic trailing char (e.g. `_12x` where '12' was the
+            // WIDTH and 'x' the type): the spec was structurally invalid —
+            // CPython's int-formatter message carries the full spec string.
             return Err(ap_obj::exc::PyException::new(
                 "ValueError",
-                format!("Unknown format code '{other}' for object of type 'int'"),
-            ))
+                format!(
+                    "Invalid format specifier '{}' for object of type 'int'",
+                    String::from_utf8_lossy(int_spec_str).into_owned()
+                ),
+            ));
         }
     };
     if !type_ok {
         unreachable!()
+    }
+
+    // Group AFTER digit production (gh #256): '_' on a radix type inserts
+    // '_' every 4 digits counting from the right (CPython delimit_long).
+    // The decimal arms already grouped inline. Radix+grouping specs WITHOUT
+    // a zero-pad width land here; WITH '0'+width they must fall through to
+    // the zero-pad branch, which grows the digit count to the width across
+    // group boundaries (CPython can exceed width: w=10 -> 11 chars).
+    if p.grouping.is_some() && radix_t && !p.zero {
+        let digits = apply_grouping(&digits, Some(gsep), gsize);
+        return finish_int_layout(
+            &digits,
+            &sign_str,
+            if p.alt { prefix_full(t) } else { "" },
+            p,
+        );
     }
 
     let prefix = if p.alt { prefix_full(t) } else { "" };
@@ -428,43 +575,90 @@ fn format_int(i: &Int, p: &Spec) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let width = p.width.unwrap_or(0);
     let fill = p.fill.unwrap_or(b' ' as u32);
 
+    // '=' align (CPython _PyLong_FormatAdvancedWriter): default fill '0'
+    // pads with SPACES and places the SIGN between fill and digits
+    // ('+<spaces><ff>'), no zero-fill, no grouping interaction.
+    // A non-'0' fill with '=' is an error even when the value fits.
+    if p.align == Some('=') {
+        if let Some(f) = p.fill {
+            if f != b'0' as u32 {
+                return Err(ap_obj::exc::PyException::new(
+                    "ValueError",
+                    format!(
+                        "Invalid format specifier '{}' for object of type 'int'",
+                        String::from_utf8_lossy(int_spec_str).into_owned()
+                    ),
+                ));
+            }
+        }
+        if p.zero && width > body_len {
+            let pad = width - body_len;
+            let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + pad);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            push_fill(&mut out, b'0' as u32, pad);
+            out.extend_from_slice(digits.as_bytes());
+            return Ok(out);
+        }
+        if width > body_len {
+            let pad = width - body_len;
+            let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + pad);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            push_fill(&mut out, b' ' as u32, pad);
+            out.extend_from_slice(digits.as_bytes());
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(digits.as_bytes());
+        return Ok(out);
+    }
+
     // zero-padding: '0' flag or align '=' pads AFTER sign/alt prefix.
-    if p.zero && width > body_len && p.align != Some('<') && p.align != Some('^') {
-        let pad = width - body_len;
+    // CPython (_PyLong_FormatAdvancedWriter) rule: the number of RAW
+    // digits is the smallest k >= n (n = len(digits)) with
+    // k + (k-1)//gsize >= width; the k-n pad zeros are PREPENDED to the
+    // raw digits and the whole string is then grouped. This can exceed
+    // width (rounds up to the group boundary): w=10 '012_x' -> 11 chars.
+    if p.zero && width > 0 && p.align != Some('<') && p.align != Some('^') {
+        if let Some(sep) = p.grouping {
+            let gsize = if radix_t && sep == '_' { 4 } else { 3 };
+            let sep_ch = if radix_t { sep } else { ',' };
+            let head_len = sign_len + prefix.len();
+            let room = width.saturating_sub(head_len);
+            let raw_digits: String = if mag_clean.is_empty() {
+                digits.clone()
+            } else {
+                mag_clean.clone()
+            };
+            let n = raw_digits.chars().count();
+            let mut k = n.max(1);
+            while k < room && k + (k - 1) / gsize < room {
+                k += 1;
+            }
+            // the GROUPED body must clear the room; stop growing at the
+            // first k whose grouped length >= room
+            if room > 0 && n + (n - 1).max(0) / gsize < room {
+                while k + (k - 1) / gsize < room {
+                    k += 1;
+                }
+            }
+            let zeros = "0".repeat(k.saturating_sub(n));
+            let all = zeros + &raw_digits;
+            let mut out = Vec::with_capacity(head_len + all.len() + all.len() / gsize);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(apply_grouping(&all, Some(sep_ch), gsize).as_bytes());
+            return Ok(out);
+        }
+        let pad = width.saturating_sub(body_len);
         let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + pad);
         out.extend_from_slice(sign_str.as_bytes());
         out.extend_from_slice(prefix.as_bytes());
         push_fill(&mut out, b'0' as u32, pad);
         out.extend_from_slice(digits.as_bytes());
-        // CPython: with ',' grouping the WIDTH counts commas. Compute how
-        // many commas the final string needs (width must hold sign+prefix+
-        // zero-filled digits+commas), then regroup so the raw digit count
-        // is width minus the comma budget (format(255,'010,') ==
-        // '00,000,255': 8 digits + 2 commas).
-        if p.grouping == Some(',') {
-            // CPython zero-fill with ',' grouping: grow the DIGIT count (in
-            // whole 3-digit groups) until the grouped string reaches the
-            // width — grouped_len(D) = D + (D-1)//3 >= width. `digits` may
-            // already carry separators ('d' groups early); use the raw
-            // mag_clean for the budget.
-            let head_len = sign_len + prefix.len();
-            let room = width.saturating_sub(head_len);
-            let raw_len = mag_clean.chars().count();
-            let mut d = raw_len.max(1);
-            while d < room && d + (d - 1) / 3 < room {
-                d += 1;
-            }
-            if d > raw_len {
-                let zeros = "0".repeat(d - raw_len);
-                let all = zeros + &mag_clean;
-                let mut regrouped: Vec<u8> = out[..head_len].to_vec();
-                regrouped.extend_from_slice(apply_grouping(&all, Some(','), 3).as_bytes());
-                return Ok(regrouped);
-            }
-            let mut regrouped: Vec<u8> = out[..head_len].to_vec();
-            regrouped.extend_from_slice(digits.as_bytes());
-            return Ok(regrouped);
-        }
         return Ok(out);
     }
 
@@ -513,22 +707,163 @@ fn prefix_full(t: Option<char>) -> &'static str {
     }
 }
 
-fn to_u128_or_panic(digits: &str) -> u128 {
-    digits.parse::<u128>().unwrap_or({
-        // Values beyond u128 in hex/bin/oct formatting: CPython supports
-        // arbitrary size; our v0 corpus doesn't. Format via bigint digits.
-        0
-    })
+/// Layout tail of `format_int` (sign/prefix/zero-pad/align) factored out so
+/// the gh #256 grouping pass can re-enter it with re-grouped digits without
+/// duplicating the padding branches.
+fn finish_int_layout(
+    digits: &str,
+    sign_str: &str,
+    prefix: &str,
+    p: &Spec,
+) -> Result<Vec<u8>, ap_obj::exc::PyException> {
+    let sign_len = sign_str.chars().count();
+    let body_len = sign_len + prefix.len() + digits.chars().count();
+    let width = p.width.unwrap_or(0);
+    let fill = p.fill.unwrap_or(b' ' as u32);
+
+    if p.zero && width > body_len && p.align != Some('<') && p.align != Some('^') {
+        let pad = width - body_len;
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + pad);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        push_fill(&mut out, b'0' as u32, pad);
+        out.extend_from_slice(digits.as_bytes());
+        return Ok(out);
+    }
+    if width <= body_len {
+        let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len);
+        out.extend_from_slice(sign_str.as_bytes());
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(digits.as_bytes());
+        return Ok(out);
+    }
+    let pad = width - body_len;
+    let align = p.align.unwrap_or('>');
+    let mut out = Vec::with_capacity(digits.len() + prefix.len() + sign_len + 4 * pad);
+    match align {
+        '<' => {
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
+            push_fill(&mut out, fill, pad);
+        }
+        '^' => {
+            let left = pad / 2;
+            push_fill(&mut out, fill, left);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
+            push_fill(&mut out, fill, pad - left);
+        }
+        _ => {
+            push_fill(&mut out, fill, pad);
+            out.extend_from_slice(sign_str.as_bytes());
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(digits.as_bytes());
+        }
+    }
+    Ok(out)
 }
 
-/// Arbitrary-precision radix digits for x/X/o/b on ints beyond u128 (the
-/// old `to_u128_or_panic` saturating fallback zeroed them: issue #19 item 2).
-/// num_bigint's to_str_radix supports 2..=36 — covers x/X(16)/o(8)/b(2).
-fn big_radix_digits(i: &Int, radix: u32) -> String {
-    match i.as_big() {
-        Some(b) => b.to_str_radix(radix),
-        None => i.to_string_raw(),
+/// gh #256: format-spec radix path twin of builtins::int_to_base_digits
+/// (the gh #198 kernel). Same one-pass shape so format(big,'x') stops
+/// paying big_radix_digits' divide-by-radix cost: smi direct-format,
+/// borrowed magnitude, base-16 nibble-table pass over iter_u64_digits,
+/// straddle-safe bit-pluck for bin/oct. Byte-identical output by
+/// construction — kept in sync with the builtins.rs original.
+fn int_to_base_digits_local(i: &Int, base: u32) -> String {
+    use num_bigint::BigUint;
+    use num_traits::Zero;
+    let mag: &BigUint = match i {
+        Int::Smi(v) => {
+            // Small values: format directly, no BigUint allocation.
+            if base == 16 {
+                return format!("{:x}", v.unsigned_abs());
+            }
+            if base == 8 {
+                return format!("{:o}", v.unsigned_abs());
+            }
+            return format!("{:b}", v.unsigned_abs());
+        }
+        // Int::Big invariant: never holds an smi-range value, so the
+        // magnitude is non-zero. Borrow without cloning.
+        Int::Big(b) => b.magnitude(),
+    };
+    if mag.is_zero() {
+        return "0".to_string();
     }
+    // bits per output digit: base 2 -> 1, 8 -> 3, 16 -> 4
+    let bits = match base {
+        16 => 4usize,
+        8 => 3usize,
+        _ => 1usize,
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let total_bits = mag.bits() as usize;
+    let ndigits = total_bits.div_ceil(bits);
+    if base == 16 {
+        // Fast path (hex): one pass, exact length, nibble table, no straddle
+        // case (4 | 64). The top limb holds the MOST significant digits:
+        // its nibbles occupy out[0..16-top_skip) with out[0] most-significant;
+        // each lower limb fills the next full 16-slot block left-to-right.
+        let limbs: Vec<u64> = mag.iter_u64_digits().collect();
+        let nlimbs = limbs.len();
+        let top_bits = total_bits - (nlimbs - 1) * 64; // 1..=64
+        let top_skip = (64 - top_bits) / 4; // leading zero nibbles of top limb
+        debug_assert_eq!(ndigits, (nlimbs - 1) * 16 + (16 - top_skip));
+        let mut out = vec![0u8; ndigits];
+        let mut top = limbs[nlimbs - 1];
+        let mut pos = 16 - top_skip;
+        while pos > 0 {
+            pos -= 1;
+            out[pos] = HEX[(top & 0xf) as usize];
+            top >>= 4;
+        }
+        let mut start = 16 - top_skip;
+        for limb in (0..nlimbs - 1).rev() {
+            let mut v = limbs[limb];
+            let mut pos = start + 16;
+            while pos > start {
+                pos -= 1;
+                out[pos] = HEX[(v & 0xf) as usize];
+                v >>= 4;
+            }
+            start += 16;
+        }
+        debug_assert_eq!(start, ndigits);
+        return String::from_utf8(out).unwrap_or_else(|_| "0".to_string());
+    }
+    // Generic path (bin/oct): digit d lives at global bits [d*bits,
+    // d*bits+bits); O(1) per digit, straddle-safe. Do NOT iterate limbs and
+    // scatter — digits straddle limb boundaries when bits does not divide 64
+    // (octal), and do NOT .nth(k) the forward-only iterator per step (O(n^2)).
+    let limbs = mag.to_u32_digits();
+    let nlimbs = limbs.len();
+    let limb_at = |idx: usize| -> u32 {
+        if idx < nlimbs {
+            limbs[idx]
+        } else {
+            0
+        }
+    };
+    let mut out = vec![b'0'; ndigits];
+    for d in 0..ndigits {
+        let bit_lo = d * bits;
+        let lb = bit_lo / 32;
+        let off = bit_lo % 32;
+        let digit_val: u32 = if off + bits <= 32 {
+            (limb_at(lb) >> off) & (base - 1)
+        } else {
+            // straddles this limb's top edge: low part here, high part from
+            // the next limb's bottom bits
+            let take = 32 - off;
+            let low = limb_at(lb) >> off;
+            let high = (limb_at(lb + 1) & ((1u32 << (bits - take)) - 1)) << take;
+            (low | high) & (base - 1)
+        };
+        out[ndigits - 1 - d] = std::char::from_digit(digit_val, base).unwrap_or('0') as u8;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| "0".to_string())
 }
 
 /// Insert `sep` every `group` digits counting from the right.
@@ -793,7 +1128,7 @@ fn format_g_digits(_af: f64, _prec: usize, _exp10: i32) -> GDigits {
 /// (beyond u128): fall back to decimal string manipulation.
 pub fn format_int_big(i: &Int, spec: &[u8]) -> Result<Vec<u8>, ap_obj::exc::PyException> {
     let p = parse_spec(spec)?;
-    format_int(i, &p)
+    format_int(i, &p, spec)
 }
 
 #[allow(dead_code)]
