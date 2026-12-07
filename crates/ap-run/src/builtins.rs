@@ -3947,6 +3947,31 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("flush")),
         builtin_marker("__ap_stream_flush__"),
     );
+    // gh #240: sys.stdout.buffer — base64.main()'s output face. CPython
+    // exposes the BINARY buffer under the text wrapper; the vendored
+    // encode/decode write BYTES through it (output.write(line)). The
+    // face is an Opaque stream whose write marker routes to the same
+    // byte-level console path as sys.stdout.write (write_out_bytes /
+    // unbuffered write-through), so ordering with print() is preserved.
+    let sb = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "BytesIO");
+    {
+        let a = sb.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = a.set(
+            Value::Str(PyString::new("write")),
+            builtin_marker("__ap_stream_buffer_write__stdout__"),
+        );
+        let _ = a.set(Value::Str(PyString::new("fileno")), builtin_marker("sys.stdout.fileno"));
+        let _ = a.set(
+            Value::Str(PyString::new("isatty")),
+            builtin_marker("sys.stdout.isatty"),
+        );
+        let _ = a.set(Value::Str(PyString::new("flush")), builtin_marker("__ap_stream_flush__"));
+    }
+    let _ = so
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set(Value::Str(PyString::new("buffer")), Value::Obj(sb.clone()));
     let _ = ns.set(Value::Str(PyString::new("stdout")), Value::Obj(so.clone()));
     let _ = ns.set(Value::Str(PyString::new("__stdout__")), Value::Obj(so));
     let se = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "stderr");
@@ -4155,6 +4180,41 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::Str(PyString::new("<fd>")),
             Value::Int(Int::from_i64(0)),
         );
+        // gh #240: sys.stdin.isatty — base64.main() probes it (the
+        // gh-138775 tty arm). Answer live isatty(0) through the sys fn
+        // surface (call_sys_fn's stdin.isatty arm now reports the REAL
+        // tty state; this attr binds the callable).
+        let _ = so.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+            Value::Str(PyString::new("isatty")),
+            builtin_marker("sys.stdin.isatty"),
+        );
+        // gh #240: sys.stdin.buffer — the binary read face main() pulls
+        // piped data through (sys.stdin.buffer.read()). An Opaque
+        // BytesIO-shaped stream with an fd-backed lazy-read buffer (the
+        // <fdlazy> arm in call_io reads fd 0 on demand — identical to
+        // io.open(0,'rb') minus the name/mode cosmetics).
+        let sbin = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "BytesIO");
+        {
+            let a = sbin.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = a.set(Value::Str(PyString::new("<fd>")), Value::Int(Int::from_i64(0)));
+            let _ = a.set(Value::Str(PyString::new("<fdlazy>")), Value::Bool(true));
+            let _ = a.set(Value::Str(PyString::new("<buf>")), Value::Bytes(Gc::new(Vec::new())));
+            let _ = a.set(Value::Str(PyString::new("<pos>")), Value::Int(Int::from_i64(0)));
+            let _ = a.set(Value::Str(PyString::new("mode")), Value::Str(PyString::new("rb")));
+            let _ = a.set(
+                Value::Str(PyString::new("fileno")),
+                builtin_marker("sys.stdin.fileno"),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("isatty")),
+                builtin_marker("sys.stdin.isatty"),
+            );
+        }
+        let _ = so
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("buffer")), Value::Obj(sbin));
     }
     let _ = ns.set(Value::Str(PyString::new("stdin")), stdin_obj.clone());
     // CPython: sys.__stdin__ holds the ORIGINAL stdin (pytest's
@@ -4441,7 +4501,19 @@ pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<B
         "stderr.fileno" => Some(Ok(Value::Int(Int::from_i64(2)))),
         "stdin.fileno" => Some(Ok(Value::Int(Int::from_i64(0)))),
         // T2 (pytest terminal _TerminalWriter: `file.isatty()`):
-        "stdout.isatty" | "stderr.isatty" | "stdin.isatty" => Some(Ok(Value::Bool(false))),
+        // gh #240: stdin.isatty must answer the LIVE tty state —
+        // base64.main() branches on it (gh-138775: tty input is slurped
+        // to EOF). Differential gates run piped (not a tty) so they take
+        // the buffer path identically to CPython; an interactive session
+        // now matches CPython's tty slurp too. stdout/stderr keep the
+        // historical False (no gate pins a tty terminal there; the
+        // gates' harness pipes are never ttys anyway).
+        "stdout.isatty" | "stderr.isatty" => Some(Ok(Value::Bool(false))),
+        "stdin.isatty" => {
+            // SAFETY: isatty(2) on the live fd 0; a non-tty answers 0.
+            let tty = unsafe { libc::isatty(0) } == 1;
+            Some(Ok(Value::Bool(tty)))
+        }
         // T1 (vendored dataclasses): inert (see make_sys_module).
         "_clear_type_descriptors" => Some(Ok(Value::None)),
         // T2 (pytest collection): CPython audit hooks — no-op sink; the

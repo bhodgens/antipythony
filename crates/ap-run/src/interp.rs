@@ -9174,6 +9174,57 @@ fn call_value_inner_impl(
                             ap_obj::wtf8::cp_len(&bytes) as i64,
                         )));
                     }
+                    // gh #240: sys.stdout.buffer.write(bytes) — the BINARY
+                    // buffer face base64.main()'s vendored encode/decode
+                    // write base64 lines through. Same byte-level console
+                    // route as sys.stdout.write (write_out_bytes keeps the
+                    // print() ordering contract; the -u write-through arm
+                    // mirrors it). Returns the BYTE count (CPython's
+                    // BufferedIOBase.write returns bytes written).
+                    if o.name.starts_with("__ap_stream_buffer_write") {
+                        let payload = match args.first() {
+                            Some(Value::Bytes(b)) => b.as_ref().clone(),
+                            Some(Value::Obj(ba)) if ba.name == "bytearray" => ba
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<data>")))
+                                .and_then(|v| match v {
+                                    Value::Bytes(b) => Some(b.as_ref().clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default(),
+                            Some(other) => {
+                                return Err(crate::builtins_modules::raise(
+                                    "TypeError",
+                                    format!(
+                                        "a bytes-like object is required, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                            None => {
+                                return Err(crate::builtins_modules::raise(
+                                    "TypeError",
+                                    "write() missing required argument",
+                                ));
+                            }
+                        };
+                        if o.name.ends_with("stderr__") {
+                            use std::io::Write as _;
+                            let _ = std::io::stderr().write_all(&payload);
+                        } else {
+                            // CPython's binary layer bypasses the text-layer
+                            // buffer (a block-buffered print flushes at exit
+                            // while buffer.write lands on the fd NOW) — the
+                            // differential pins that byte ORDER, so the face
+                            // writes straight to fd 1.
+                            use std::io::Write as _;
+                            let _ = std::io::stdout().write_all(&payload);
+                            let _ = std::io::stdout().flush();
+                        }
+                        return Ok(Value::Int(ap_obj::Int::from_i64(payload.len() as i64)));
+                    }
                     if o.name.starts_with("__ap_stream_flush") {
                         return Ok(Value::None);
                     }
