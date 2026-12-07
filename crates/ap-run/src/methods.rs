@@ -341,6 +341,17 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             let out = slice_seq(b, *lo, *hi, *step);
             Ok(Value::Bytes(Gc::new(out)))
         }
+        // gh #234: a non-int/non-slice key on a list raises CPython's
+        // `list indices must be integers or slices, not {type}` (reached via
+        // operator.itemgetter("a")(list) among others) instead of falling to
+        // the generic not-subscriptable arm.
+        (Value::List(_), Key::Other(k)) => Err(raise(
+            "TypeError",
+            format!(
+                "list indices must be integers or slices, not {}",
+                k.type_name()
+            ),
+        )),
         (Value::List(l), Key::Index(i)) => {
             let idx = normalize_index(*i, l.len() as i64).ok_or_else(|| {
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug) {
@@ -3216,11 +3227,7 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 // "unknown error handler name '<name>'").
                 if !matches!(
                     errors,
-                    "replace"
-                        | "backslashreplace"
-                        | "ignore"
-                        | "surrogateescape"
-                        | "surrogatepass"
+                    "replace" | "backslashreplace" | "ignore" | "surrogateescape" | "surrogatepass"
                 ) {
                     return Err(raise(
                         "LookupError",

@@ -29,12 +29,12 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
-use crate::exc_hier::{ExceptionValue, os_error_subclass_for_errno};
-use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
+use ap_obj::PyObject;
 
 pub type BResult = Result<Value, Flow>;
 
@@ -74,7 +74,11 @@ pub(crate) fn as_f64(v: &Value) -> Result<f64, Flow> {
 /// raised at the allocation site (try_reserve), matching CPython's
 /// malloc-failure -> MemoryError behavior instead of a hard abort.
 pub(crate) fn just_width_to_usize(width: i64) -> usize {
-    if width < 0 { 0 } else { width as usize }
+    if width < 0 {
+        0
+    } else {
+        width as usize
+    }
 }
 
 pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
@@ -317,7 +321,11 @@ fn int_gcd(mut a: Int, mut b: Int) -> Int {
             b = b.neg();
         }
     }
-    if a.is_negative() { a.neg() } else { a }
+    if a.is_negative() {
+        a.neg()
+    } else {
+        a
+    }
 }
 
 fn int_isqrt(n: &Int) -> Int {
@@ -4623,6 +4631,9 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "concat",
         "contains",
         "countOf",
+        // gh #234: CPython 3.14 spellings — `call`, `ifloordiv`, `indexOf`,
+        // `is_none`, `is_not_none` were listed in __all__ but had no face.
+        "call",
         "delitem",
         "eq",
         "floordiv",
@@ -4632,17 +4643,21 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "iadd",
         "iand",
         "iconcat",
+        "ifloordiv",
         "ilshift",
         "imatmul",
         "imod",
         "imul",
         "index",
+        "indexOf",
         "inv",
         "ior",
         "ipow",
         "irshift",
         "is_",
         "is_not",
+        "is_none",
+        "is_not_none",
         "isub",
         "itemgetter",
         "itruediv",
@@ -4680,6 +4695,70 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         if let Some(Value::Obj(fo)) = ns.get(&s(cls)) {
             *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(format!("<class 'operator.{cls}'>"));
+        }
+    }
+    // gh #234: the plain-function faces repr as `<built-in function NAME>`
+    // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
+    // name we mint so repr(operator.call) etc. are byte-exact.
+    for n in [
+        "add",
+        "and_",
+        "call",
+        "concat",
+        "contains",
+        "countOf",
+        "delitem",
+        "eq",
+        "floordiv",
+        "ge",
+        "getitem",
+        "gt",
+        "iadd",
+        "iand",
+        "iconcat",
+        "ifloordiv",
+        "ilshift",
+        "imatmul",
+        "imod",
+        "imul",
+        "index",
+        "indexOf",
+        "inv",
+        "ior",
+        "ipow",
+        "irshift",
+        "is_",
+        "is_not",
+        "is_none",
+        "is_not_none",
+        "isub",
+        "itruediv",
+        "ixor",
+        "le",
+        "length_hint",
+        "lshift",
+        "lt",
+        "matmul",
+        "mod",
+        "mul",
+        "ne",
+        "neg",
+        "not_",
+        "or_",
+        "pos",
+        "pow",
+        "rshift",
+        "setitem",
+        "sub",
+        "truth",
+        "truediv",
+        "xor",
+        "abs",
+        "invert",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<built-in function {n}>"));
         }
     }
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
@@ -4951,6 +5030,90 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 let (a, b) = two()?;
                 Ok(Value::Bool(!value_is(&a, &b)))
             }
+            // gh #234: the five CPython 3.14 spellings that had __all__ entries
+            // but no callable face.
+            "call" => {
+                // CPython: call(*args, **kwargs) calls args[0] with the rest;
+                // the callable itself may be keyword-dispatched only via the
+                // callable's own params (functools.partial posture). Arity
+                // error text is CPython's `_operator.call` shape.
+                let f = match args.first() {
+                    Some(v) => v.clone(),
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("call expected at least 1 argument, got 0"),
+                        ))
+                    }
+                };
+                let rest: Vec<Value> = args[1..].to_vec();
+                crate::interp::call_value_pub2(&f, &rest, &[])
+            }
+            "ifloordiv" => {
+                // CPython: a ifloordiv b == a //= b — returns the RESULT
+                // (operator in-place fns are functional, no aliasing for
+                // immutables; list iadd-style in-place is only for iadd/
+                // iconcat which mutate the container).
+                let (a, b) = two()?;
+                Ok(binop_by_name("floordiv", &a, &b)?)
+            }
+            "indexOf" => {
+                // CPython: index of the FIRST element == item; ValueError
+                // `sequence.index(x): x not in sequence` when absent.
+                // (the two()? arity check below carries CPython's
+                // `indexOf expected 2 arguments, got N` text.)
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("indexOf expected 2 arguments, got {}", args.len()),
+                    ));
+                }
+                let (c, v) = two()?;
+                let items = snapshot(&c)?;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, &v) {
+                        return Ok(i(idx as i64));
+                    }
+                }
+                Err(raise("ValueError", "sequence.index(x): x not in sequence"))
+            }
+            "is_none" => {
+                // CPython: `_operator.is_none() takes exactly one argument (N given)`
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(matches!(v, Value::None)))
+            }
+            "is_not_none" => {
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_not_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_not_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(!matches!(v, Value::None)))
+            }
             "truth" => Ok(Value::Bool(truthy(required(args, "truth")?))),
             "not_" => Ok(Value::Bool(!truthy(required(args, "not_")?))),
             "neg" => {
@@ -5046,6 +5209,13 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
                 // operator.itemgetter(slice(2, None))) — serialize SliceObj
                 // parts; the marker path re-materializes them.
+                // gh #234: str keys are CPython-legal (dict lookup at call
+                // time) — `itemgetter("a")({"a": 5})` and mixed tuples
+                // `itemgetter("b", 0)(row)`. Serialize as `'k'` (quoted);
+                // the marker path parses both spellings.
+                if args.is_empty() {
+                    return Err(raise("TypeError", "itemgetter expected 1 argument, got 0"));
+                }
                 let mut idxs: Vec<String> = Vec::new();
                 for a in args {
                     if let Value::Obj(o) = a {
@@ -5074,9 +5244,48 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                             continue;
                         }
                     }
-                    idxs.push(as_int_i64(a)?.to_string());
+                    match a {
+                        Value::Str(x) => {
+                            let esc = x.as_str().replace('\\', "\\\\").replace('\'', "\\'");
+                            idxs.push(format!("'{esc}'"));
+                        }
+                        other => idxs.push(as_int_i64(other)?.to_string()),
+                    }
                 }
-                Ok(marker(&format!("<itemgetter:[{}]/>", idxs.join(", "))))
+                let ig = marker(&format!("<itemgetter:[{}]/>", idxs.join(", ")));
+                // gh #234: repr(instance) is `operator.itemgetter('a')`
+                // (CPython itemgetter.__repr__). Quote str entries, ints bare,
+                // slices as slice(lo, hi, step).
+                let args_repr: Vec<String> = idxs
+                    .iter()
+                    .map(|x| {
+                        if let Some(r) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                            format!("'{}'", r.replace("\\'", "'").replace("\\\\", "\\"))
+                        } else if x.starts_with("slice(") {
+                            let p = x
+                                .trim_start_matches("slice(")
+                                .trim_end_matches(')')
+                                .split(',');
+                            let parts: Vec<String> = p
+                                .map(|v| {
+                                    if v == "None" {
+                                        "None".to_string()
+                                    } else {
+                                        v.to_string()
+                                    }
+                                })
+                                .collect();
+                            format!("slice({}, {}, {})", parts[0], parts[1], parts[2])
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
+                if let Value::Obj(igo) = &ig {
+                    *igo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("operator.itemgetter({})", args_repr.join(", ")));
+                }
+                Ok(ig)
             }
             "methodcaller" => {
                 // CPython semantics: methodcaller(name, *args, **kw) returns a
@@ -5688,7 +5897,7 @@ pub(crate) struct SdRegistry {
 /// `line` is the physical source line containing the token start.
 pub fn python_tokens_of(source: &str) -> Result<Vec<Value>, Flow> {
     use ruff_python_ast::token::TokenKind;
-    use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
+    use ruff_python_parser::{parse_unchecked, Mode, ParseOptions};
     use ruff_text_size::Ranged;
 
     let options = ParseOptions::from(Mode::Module);
@@ -15896,7 +16105,11 @@ fn select_poll_method(m: &str, args: &[Value]) -> Option<BResult> {
                         Ok(x) => x,
                         Err(f) => return Some(Err(f)),
                     };
-                    if t < 0.0 { -1 } else { t.ceil() as i32 }
+                    if t < 0.0 {
+                        -1
+                    } else {
+                        t.ceil() as i32
+                    }
                 }
                 _ => -1, // block
             };
@@ -16445,10 +16658,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         .expect("binascii.Incomplete MRO");
         let table_key = "binascii.Incomplete".to_string();
         {
-            let mut table = interp
-                .exc_classes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
             // Bare-name key: pre-existing legacy contract — the qp/uu faces
             // raise class "Incomplete" (RustPython donor posture) and the
             // catch path resolves raised names directly through this table.
@@ -16459,10 +16669,7 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             // Dotted key: the module-qualified raised/caught spelling, so
             // eager catch-before-import and repr qualification see the SAME
             // class payload (gh #203 posture for the Error face).
-            table.insert(
-                table_key,
-                ap_obj::classes::make_class_value(t.clone()),
-            );
+            table.insert(table_key, ap_obj::classes::make_class_value(t.clone()));
         }
         let _ = t
             .dict
@@ -21045,7 +21252,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                                 any = true;
                             }
                         }
-                        if any { i(last) } else { Value::None }
+                        if any {
+                            i(last)
+                        } else {
+                            Value::None
+                        }
                     }),
                     "lastgroup" => crate::sre::match_of(obj).map(|mb| {
                         let mut last: Option<usize> = None;
@@ -21634,6 +21845,38 @@ pub fn call_native_marker_impl(
             }
             return Some(Ok(tuple(out)));
         }
+        // gh #234: str keys (quoted `'k'` entries) and MIXED tuples
+        // (`itemgetter('b', 0)`) — resolve through subscript_get with the
+        // ORIGINAL key Value so dicts answer str lookups, lists raise
+        // CPython's `list indices must be integers or slices, not str`,
+        // and missing dict keys raise `KeyError 'k'`. Parse errors fall
+        // back to the pre-#234 int path (legacy markers, unwrap_or(0)).
+        let any_str = items.iter().any(|x| x.starts_with('\''));
+        if any_str {
+            let keys: Vec<Value> = items
+                .iter()
+                .map(|x| {
+                    if let Some(rest) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                        // undo the ctor's escaping (backslash first)
+                        let unesc = rest.replace("\\'", "'").replace("\\\\", "\\");
+                        s(unesc)
+                    } else {
+                        i(x.parse().unwrap_or(0))
+                    }
+                })
+                .collect();
+            if keys.len() == 1 {
+                return Some(crate::methods::subscript_get(recv, &keys[0]));
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                match crate::methods::subscript_get(recv, k) {
+                    Ok(v) => out.push(v),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            return Some(Ok(tuple(out)));
+        }
         let idxs: Vec<i64> = items.iter().map(|x| x.parse().unwrap_or(0)).collect();
         if idxs.len() == 1 {
             return Some(crate::methods::subscript_get(recv, &i(idxs[0])));
@@ -21777,7 +22020,7 @@ fn blake2_variable_hex(
     // Keyed/parameterized: Mac cores are generic over the output SIZE as a
     // typenum; dispatch the common sizes and clamp the rest to the max
     // (digest_size was already range-validated 1..=max by the caller).
-    use blake2::digest::consts::{U8, U16, U20, U24, U28, U32, U48, U64};
+    use blake2::digest::consts::{U16, U20, U24, U28, U32, U48, U64, U8};
     macro_rules! keyed_hex {
         ($core:ty) => {{
             use blake2::digest::FixedOutput;
@@ -23350,7 +23593,11 @@ pub fn call_builtin_values(
                         if matches!(args.first(), Some(Value::Bytes(_)) | Some(Value::Str(_))) {
                             // UNBOUND spelling: receiver slot already carries the
                             // (empty) instance — the string arg follows it.
-                            if args.len() >= 2 { 1 } else { 0 }
+                            if args.len() >= 2 {
+                                1
+                            } else {
+                                0
+                            }
                         } else {
                             0
                         },
@@ -23486,7 +23733,11 @@ pub fn call_builtin_values(
                                 } else {
                                     std::cmp::Ordering::Equal
                                 };
-                                if reverse { ord.reverse() } else { ord }
+                                if reverse {
+                                    ord.reverse()
+                                } else {
+                                    ord
+                                }
                             });
                             items = wrapped.into_iter().map(|(_, v)| v).collect();
                             // D2: batch in-place rewrite (one clear + appends
@@ -24648,7 +24899,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }
@@ -24762,7 +25017,11 @@ pub fn call_builtin_values(
                     let clamp_v = |v: i64| -> usize {
                         if v < 0 {
                             let nv = (b.len() as i64) + v;
-                            if nv < 0 { 0 } else { nv as usize }
+                            if nv < 0 {
+                                0
+                            } else {
+                                nv as usize
+                            }
                         } else {
                             (v as usize).min(b.len())
                         }
