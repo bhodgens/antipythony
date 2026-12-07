@@ -604,7 +604,40 @@ pub fn wire_dtypemeta_static_tail(block: usize) {
     }
     unsafe {
         std::ptr::write_unaligned((singleton + 0x3a8) as *mut u64, singleton as u64);
-        std::ptr::write_unaligned((singleton + 0x3c8) as *mut u64, dt_slots as u64);
+        // t5-scalar R16: the +0x3c8 store target must NOT land inside the
+        // descr band ∪ cell table (base+0x2f4ec8..0x2f5ad0) — for the band
+        // descrs the 0x78-stride overlap makes that word ANOTHER descr's
+        // ob_type / a CELL pointer (the R15 CDOUBLE-cell crash + the R16
+        // CFLOAT-ob_type scribbler, both this exact store shape). In the
+        // overlap case write the SHARED walk_meta shell ONLY when the live
+        // word is a dead-end — same posture as the fallback arm — and
+        // otherwise leave numpy's own word alone.
+        let band_lo = crate::state::numpy_image_base().wrapping_add(0x2f4ec8);
+        let band_hi = crate::state::numpy_image_base().wrapping_add(0x2f5ad0);
+        let tail_addr = singleton + 0x3c8;
+        let base_known = crate::state::numpy_image_base() > 0x10000;
+        let in_band = base_known && tail_addr >= band_lo && tail_addr < band_hi;
+        if in_band {
+            let (walk_meta, _) = crate::state::numpy_walk_shells();
+            let cur = unsafe { std::ptr::read_unaligned(tail_addr as *const usize) };
+            let descr_type_full = crate::state::numpy_image_base() + 0x301510;
+            let dead_end = walk_meta > 0x10000
+                && (cur == 0
+                    || cur == descr_type_full
+                    || cur == crate::state::numpy_image_base() + 0x2ffd78);
+            if dead_end {
+                unsafe {
+                    std::ptr::write_unaligned(tail_addr as *mut u64, walk_meta as u64);
+                }
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    eprintln!(
+                        "[descr-wire] meta={block:#x} static={singleton:#x} in-band tail -> walk_meta (was {cur:#x})"
+                    );
+                }
+            }
+        } else {
+            std::ptr::write_unaligned((singleton + 0x3c8) as *mut u64, dt_slots as u64);
+        }
         // The ob_type word too: real numpy's dtypemeta_wrap does
         // Py_SET_TYPE(descr, dtype_class) — the static descr's ob_type IS
         // the wrapped DTypeMeta after import (Pack's second walk:
@@ -875,9 +908,16 @@ pub fn wire_numpy_static_descr_tails() {
         // late in-place legacy wrap (see the watchpoint ground truth above)
         // clobbers this word mid-exec, and the ce_bridge identity-pack face
         // calls this fn again right before Pack to repair it.
+        // t5-scalar R16: the trigger is EITHER half — the self-singleton store
+        // (cur_a8 != ld) OR the tail word differing from the shell
+        // (cur_c8 != walk_meta, checked in the store block below). R16 live
+        // ground truth: a8 is already ld on every later call (restored each
+        // wire), so an a8-only trigger never re-asserted the tail and Pack
+        // blr'd numpy's freshly-clobbered copy (byte0-scribbled word0).
         let cur_a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
-        let cur_c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
-        if cur_c8 != anchor_base + 0x2ffd78 || cur_a8 != ld {
+        let cur_c8_pre = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+        let (_, walk_meta_pre) = crate::state::numpy_walk_shells();
+        if cur_a8 != ld || cur_c8_pre != walk_meta_pre {
             // Find the meta that owns THIS static (singleton == ld) among
             // the recorded blocks; its dt_slots is the live slots word.
             let blocks: Vec<usize> = dtypemeta_class_blocks()
@@ -887,70 +927,77 @@ pub fn wire_numpy_static_descr_tails() {
                 .copied()
                 .collect();
             let mut meta = 0usize;
-            let mut slots = 0usize;
             for b in blocks.iter() {
                 let s = unsafe { std::ptr::read_unaligned((b + 0x3a8) as *const usize) };
                 if s == ld {
                     meta = *b;
-                    slots = unsafe { std::ptr::read_unaligned((b + 0x3c8) as *const usize) };
                     break;
                 }
             }
-            if meta == 0 {
-                // No recorded meta owns the LONG static AND [PyLong+0x8]
-                // is 0 at post-exec on this image (the R12 +0x8-meta
-                // assumption does not hold — R13 ground truth). The
-                // SLOTS word itself is recoverable without a meta: the
-                // bulk-wired Bool meta's +0x3c8 IS a live heap dt_slots
-                // (trace: meta=0xc57bc5800 dt_slots=0xc56eb0000), and
-                // numpy's dt_slots are per-DType but the Pack walk only
-                // transfers through slots[0] (discover) / slots[0x30]
-                // (setitem) — the Int64 dtword for a legacy descr pack
-                // is answered by the descr's OWN machinery at +0x3a8
-                // (self-singleton). Use the recorded metas' slots word.
-                let blocks: Vec<usize> = dtypemeta_class_blocks()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .values()
-                    .copied()
-                    .collect();
-                for b in blocks.iter() {
-                    let s = unsafe { std::ptr::read_unaligned((b + 0x3c8) as *const usize) };
-                    if s > 0x10000 && s & 0x7 == 0 && s & 0xffff000000000000 == 0 {
-                        meta = *b;
-                        slots = s;
-                        break;
-                    }
-                }
-            }
             let ptt = crate::exports_alias::cell_address("PyType_Type").unwrap_or(0);
+            let _ = ptt;
+            // t5-scalar R16: the meta/slots scan blocks that fed the removed
+            // +0x3c8/+0x8 stores are gone — the tail word is now the SHARED
+            // walk_meta shell, gated per-dead-end below (a real wrapped meta
+            // is never fought; see the R16 comment at the store site).
             // t5-scalar R13 GROUND TRUTH (disassembly, otool __PyArray_Pack):
             // Pack+96/100/116 = ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8 —
-            // [slots+0x0] must be a CODE pointer (the dt discover fn:
-            // numpy's own _pylongdtype_slots static @ so+0x2ffd78 has
-            // word0 = 0xd1038 = its discover). EVERY candidate we tried
-            // fails this: the FILE +0x3c8 word (base+0x301510 =
-            // &PyArrayDescr_TypeFull, word0 = the immortal tag) and the
-            // Bool meta's heap slots block (a MINTED block, word0 = the
-            // tag) both blr the tag — the SAME crash, 5/5. THE FIX:
-            // point +0x3c8 at the .so-file static `_pylongdtype_slots`
-            // (base+0x2ffd78) — rebased, word0 = the real discover fn.
-            // The +0x3a8 self-singleton and +0x8 ob_type stores stay.
-            let slots = anchor_base + 0x2ffd78;
-            let slots_ok = slots > 0x10000 && slots & 0x7 == 0;
+            // [slots+0x0] must be a CODE pointer (the dt discover fn).
+            // t5-scalar R16 — THE SCRIBBLER, NAMED (watchpoint + live reads
+            // at the +7428 stop, this round): the R14 arm's store value
+            // base+0x2ffd78 (_pylongdtype_slots) at [LONG_Descr+0x3c8] is
+            // ALSO CFLOAT_Descr+0x8 (ob_type) — the 0x78-stride overlap
+            // (nm: LONG 0x2f5218 + 0x3c8 = 0x2f55e0 = CFLOAT 0x2f55d8 + 8).
+            // Every per-event repair re-stomped CFLOAT's ob_type to the
+            // slots static AFTER numpy's in-place wrap had Py_SET_TYPE'd it
+            // to the real wrapped meta; the set_typeinfo+7428 walk then read
+            // [CFLOAT+8] = 0x2ffd78 → [0x2ffd78+0x3c8] = 0 → ldr [x8,#0x1a8]
+            // with x8 = 0 (EXC_BAD_ACCESS 0x1a8, rc=139 3/3). THE FIX: point
+            // the word at the SHARED walk_meta shell instead — it serves
+            // BOTH walks through the same word:
+            //   Pack:      [walk_meta+0x0] = the discover fn (CODE, blr ✓)
+            //   +7428 walk: [walk_meta+0x3c8] = walk_slots, [+0x1a8] = 0
+            //              → lazy PyDict_New mints INTO the heap shell ✓
+            // numpy's own in-place wrap Py_SET_TYPE may still overwrite
+            // CFLOAT+8 with the real meta during exec — equally correct for
+            // the walk (a real meta's +0x3c8 chain is live); the repair arm
+            // no longer FIGHTS it because [walk_meta] != [real meta] keeps
+            // the trigger honest (re-store only when the word reverted to a
+            // non-shell value that dead-ends: 0 or the file descr_type_full).
+            let (walk_meta, _walk_slots) = crate::state::numpy_walk_shells();
+            let slots_ok = walk_meta > 0x10000;
             if slots_ok {
+                // The +0x3a8 self-singleton (no overlap — inside LONG itself).
                 unsafe {
                     std::ptr::write_unaligned((ld + 0x3a8) as *mut u64, ld as u64);
-                    std::ptr::write_unaligned((ld + 0x3c8) as *mut u64, slots as u64);
-                    std::ptr::write_unaligned((ld + 0x8) as *mut u64, meta as u64);
+                }
+                // +0x3c8 (= CFLOAT+0x8): RE-ASSERT the shell whenever the
+                // live word differs — the R14 repair shape. Ground truth
+                // (this round's live read at the Pack blr fault): numpy's
+                // in-place wrap copies carry word0 = discover with the FIRST
+                // BYTE scribbled (copy[0] = 0x…d106f vs the repaired
+                // prototype's 0x…d1038 — a 1-byte delta, bytes 1..7
+                // identical), so blr through ANY numpy-made copy faults
+                // unaligned (SIGBUS code=257, pc=discover+0x37). The shell's
+                // word0 is OUR process-lifetime block — never memcpy'd,
+                // never scribbled — and its +0x3c8/+0x1a8 chain serves the
+                // +7428 walk through the SAME word (the 0x78 overlap).
+                // Pack's second hop ([shell+0x30] setitem) is seeded from
+                // the real _pylongdtype_slots static (see numpy_walk_shells
+                // consumers) so non-blr slot readers stay live.
+                let cur_c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+                if cur_c8 != walk_meta {
+                    unsafe {
+                        std::ptr::write_unaligned((ld + 0x3c8) as *mut u64, walk_meta as u64);
+                    }
                 }
                 if std::env::var_os("APX_CE_TRACE").is_some() {
                     eprintln!(
-                        "[descr-wire] FALLBACK LONG_Descr tail wired: ld={ld:#x} slots={slots:#x} meta={meta:#x}"
+                        "[descr-wire] FALLBACK LONG_Descr tail wired: ld={ld:#x} tail={walk_meta:#x} cur_c8={cur_c8:#x}"
                     );
                 }
             } else if std::env::var_os("APX_CE_TRACE").is_some() {
-                eprintln!("[descr-wire] FALLBACK skipped: slots implausible ({slots:#x})");
+                eprintln!("[descr-wire] FALLBACK skipped: walk shells unavailable");
             }
         }
     }
@@ -1042,22 +1089,15 @@ pub fn wire_numpy_walk_band_tails() {
     // blocks are process-lifetime (leaked by design — numpy's own statics
     // live for the process too). The Pack blr walk stays guarded by the R14
     // prototype repair (this chain never blr's the meta word0).
-    let mut walk_meta = unsafe {
-        std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x400, 16).unwrap())
-    } as usize;
-    let walk_slots = unsafe {
-        std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x200, 16).unwrap())
-    } as usize;
-    if walk_meta > 0x10000 && walk_slots > 0x10000 {
-        let discover = base + 0xd1038;
-        unsafe {
-            std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
-            std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
-            std::ptr::write_unaligned((walk_meta + 0x8) as *mut u64, descr_type_full as u64);
-        }
-    } else {
-        walk_meta = 0;
-    }
+    // t5-scalar R15 second face (the +7428 walk), R16-refactored onto the
+    // SHARED shells (numpy_walk_shells): the same walk_meta/walk_slots pair
+    // the LONG repair arm points [LONG_Descr+0x3c8] at — one identity for
+    // every tail-chain consumer. walk_meta carries word0 = the rebased
+    // discover fn (Pack blr-safe), +0x3c8 = walk_slots ([+0x1a8] = 0 → the
+    // lazy-dict cbnz fires → PyDict_New mints INTO the heap shell — never a
+    // strided-static word). The Pack blr walk stays guarded by the R14
+    // prototype repair (this chain never blr's the meta's +0x8 word).
+    let (walk_meta, walk_slots) = numpy_walk_shells();
     if trace {
         eprintln!("[descr-wire] walk-band indirection meta={walk_meta:#x} slots={walk_slots:#x}");
     }
@@ -1122,6 +1162,77 @@ pub fn wire_numpy_walk_band_tails() {
 fn numpy_image_base_cell() -> &'static std::sync::OnceLock<usize> {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     &B
+}
+
+/// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
+///
+/// One pair of indirection shells for EVERY consumer of the descr-band
+/// tail chain. Ground truth (R16 watchpoint + live read at the +7428
+/// stop): the word base+0x2f55e0 is BOTH CFLOAT_Descr+0x8 (ob_type, read
+/// by the +7428 walk) AND LONG_Descr+0x3c8 (read by the Pack transfer
+/// walk) — the 0x78-stride overlap. No single STATIC value can serve
+/// both: Pack needs word0 = CODE (blr), the +7428 walk needs a non-zero
+/// +0x3c8 whose +0x1a8 is 0 (lazy-dict mint). The shell satisfies both:
+///   walk_meta:  0x400 zeroed heap bytes;
+///     word0        = the rebased discover fn (Pack's blr transfers);
+///     +0x8         = &PyArrayDescr_TypeFull (the pre-wrap ob_type face);
+///     +0x3c8       = walk_slots.
+///   walk_slots: 0x200 zeroed heap bytes ([+0x1a8] = 0 → the +7428
+///     lazy-dict cbnz fires and PyDict_New str's INTO the shell — pure
+///     heap words, never a strided-static word).
+/// Returns (0, 0) before the image base is known or on alloc failure —
+/// callers must gate on walk_meta > 0x10000.
+pub fn numpy_walk_shells() -> (usize, usize) {
+    static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SHELLS.get_or_init(|| {
+        let base = numpy_image_base();
+        if base < 0x10000 || base & 0xfff != 0 {
+            return (0, 0);
+        }
+        // SAFETY: alloc_zeroed with a constant well-formed layout; the
+        // blocks are deliberately leaked (numpy's own statics live for
+        // the process too — these are their heap twins).
+        let walk_meta =
+            unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x400, 16).unwrap()) }
+                as usize;
+        let walk_slots =
+            unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x200, 16).unwrap()) }
+                as usize;
+        if walk_meta <= 0x10000 || walk_slots <= 0x10000 {
+            return (0, 0);
+        }
+        let discover = base + 0xd1038;
+        let descr_type_full = base + 0x301510;
+        unsafe {
+            std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
+            std::ptr::write_unaligned((walk_meta + 0x0) as *mut u64, discover as u64);
+            std::ptr::write_unaligned((walk_meta + 0x8) as *mut u64, descr_type_full as u64);
+            std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
+            // Pack's second hop: slots[0x30] = setitem. Seed it from the
+            // real _pylongdtype_slots static so a non-blr slot reader sees
+            // numpy's own fn pointer (the R13 ground truth: Pack transfers
+            // through slots[0] discover and slots[0x30] setitem).
+            let slots_static = base + 0x2ffd78;
+            let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+            if setitem > 0x10000 && setitem & 0x7 == 0 {
+                std::ptr::write_unaligned((walk_meta + 0x30) as *mut u64, setitem as u64);
+            }
+            // t5-scalar R16 (InitializeCasts face): the wrap's f-copy is
+            // DTYPEMETA-SHAPED — numpy's own code reads [+0x3a8] (the
+            // singleton descr) off descr->f (live ground truth:
+            // PyArray_InitializeCasts+340 = ldr x27,[x8,#0x28] with
+            // x8 = [x25+0x3a8] = 0 when x25 = our shell → NULL+0x28 fault).
+            // Give the shell a REAL singleton: the LONG static (the same
+            // canonical singleton real CPython's int64 dtype answers).
+            std::ptr::write_unaligned((walk_meta + 0x3a8) as *mut u64, (base + 0x2f5218) as u64);
+        }
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[descr-wire] walk shells meta={walk_meta:#x} slots={walk_slots:#x} word0={discover:#x}"
+            );
+        }
+        (walk_meta, walk_slots)
+    })
 }
 
 /// t5-scalar R13: the numpy image slide base, as derived by the dladdr
