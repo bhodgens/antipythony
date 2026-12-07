@@ -36,7 +36,6 @@ use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 use ap_obj::PyObject;
 use num_traits::ToPrimitive;
-x-208
 
 pub type BResult = Result<Value, Flow>;
 
@@ -4640,6 +4639,9 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "concat",
         "contains",
         "countOf",
+        // gh #234: CPython 3.14 spellings — `call`, `ifloordiv`, `indexOf`,
+        // `is_none`, `is_not_none` were listed in __all__ but had no face.
+        "call",
         "delitem",
         "eq",
         "floordiv",
@@ -4649,17 +4651,21 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "iadd",
         "iand",
         "iconcat",
+        "ifloordiv",
         "ilshift",
         "imatmul",
         "imod",
         "imul",
         "index",
+        "indexOf",
         "inv",
         "ior",
         "ipow",
         "irshift",
         "is_",
         "is_not",
+        "is_none",
+        "is_not_none",
         "isub",
         "itemgetter",
         "itruediv",
@@ -4697,6 +4703,70 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         if let Some(Value::Obj(fo)) = ns.get(&s(cls)) {
             *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(format!("<class 'operator.{cls}'>"));
+        }
+    }
+    // gh #234: the plain-function faces repr as `<built-in function NAME>`
+    // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
+    // name we mint so repr(operator.call) etc. are byte-exact.
+    for n in [
+        "add",
+        "and_",
+        "call",
+        "concat",
+        "contains",
+        "countOf",
+        "delitem",
+        "eq",
+        "floordiv",
+        "ge",
+        "getitem",
+        "gt",
+        "iadd",
+        "iand",
+        "iconcat",
+        "ifloordiv",
+        "ilshift",
+        "imatmul",
+        "imod",
+        "imul",
+        "index",
+        "indexOf",
+        "inv",
+        "ior",
+        "ipow",
+        "irshift",
+        "is_",
+        "is_not",
+        "is_none",
+        "is_not_none",
+        "isub",
+        "itruediv",
+        "ixor",
+        "le",
+        "length_hint",
+        "lshift",
+        "lt",
+        "matmul",
+        "mod",
+        "mul",
+        "ne",
+        "neg",
+        "not_",
+        "or_",
+        "pos",
+        "pow",
+        "rshift",
+        "setitem",
+        "sub",
+        "truth",
+        "truediv",
+        "xor",
+        "abs",
+        "invert",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<built-in function {n}>"));
         }
     }
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
@@ -4968,6 +5038,90 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 let (a, b) = two()?;
                 Ok(Value::Bool(!value_is(&a, &b)))
             }
+            // gh #234: the five CPython 3.14 spellings that had __all__ entries
+            // but no callable face.
+            "call" => {
+                // CPython: call(*args, **kwargs) calls args[0] with the rest;
+                // the callable itself may be keyword-dispatched only via the
+                // callable's own params (functools.partial posture). Arity
+                // error text is CPython's `_operator.call` shape.
+                let f = match args.first() {
+                    Some(v) => v.clone(),
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("call expected at least 1 argument, got 0"),
+                        ))
+                    }
+                };
+                let rest: Vec<Value> = args[1..].to_vec();
+                crate::interp::call_value_pub2(&f, &rest, &[])
+            }
+            "ifloordiv" => {
+                // CPython: a ifloordiv b == a //= b — returns the RESULT
+                // (operator in-place fns are functional, no aliasing for
+                // immutables; list iadd-style in-place is only for iadd/
+                // iconcat which mutate the container).
+                let (a, b) = two()?;
+                Ok(binop_by_name("floordiv", &a, &b)?)
+            }
+            "indexOf" => {
+                // CPython: index of the FIRST element == item; ValueError
+                // `sequence.index(x): x not in sequence` when absent.
+                // (the two()? arity check below carries CPython's
+                // `indexOf expected 2 arguments, got N` text.)
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("indexOf expected 2 arguments, got {}", args.len()),
+                    ));
+                }
+                let (c, v) = two()?;
+                let items = snapshot(&c)?;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, &v) {
+                        return Ok(i(idx as i64));
+                    }
+                }
+                Err(raise("ValueError", "sequence.index(x): x not in sequence"))
+            }
+            "is_none" => {
+                // CPython: `_operator.is_none() takes exactly one argument (N given)`
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(matches!(v, Value::None)))
+            }
+            "is_not_none" => {
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_not_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_not_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(!matches!(v, Value::None)))
+            }
             "truth" => Ok(Value::Bool(truthy(required(args, "truth")?))),
             "not_" => Ok(Value::Bool(!truthy(required(args, "not_")?))),
             "neg" => {
@@ -5063,6 +5217,13 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
                 // operator.itemgetter(slice(2, None))) — serialize SliceObj
                 // parts; the marker path re-materializes them.
+                // gh #234: str keys are CPython-legal (dict lookup at call
+                // time) — `itemgetter("a")({"a": 5})` and mixed tuples
+                // `itemgetter("b", 0)(row)`. Serialize as `'k'` (quoted);
+                // the marker path parses both spellings.
+                if args.is_empty() {
+                    return Err(raise("TypeError", "itemgetter expected 1 argument, got 0"));
+                }
                 let mut idxs: Vec<String> = Vec::new();
                 for a in args {
                     if let Value::Obj(o) = a {
@@ -5091,9 +5252,48 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                             continue;
                         }
                     }
-                    idxs.push(as_int_i64(a)?.to_string());
+                    match a {
+                        Value::Str(x) => {
+                            let esc = x.as_str().replace('\\', "\\\\").replace('\'', "\\'");
+                            idxs.push(format!("'{esc}'"));
+                        }
+                        other => idxs.push(as_int_i64(other)?.to_string()),
+                    }
                 }
-                Ok(marker(&format!("<itemgetter:[{}]/>", idxs.join(", "))))
+                let ig = marker(&format!("<itemgetter:[{}]/>", idxs.join(", ")));
+                // gh #234: repr(instance) is `operator.itemgetter('a')`
+                // (CPython itemgetter.__repr__). Quote str entries, ints bare,
+                // slices as slice(lo, hi, step).
+                let args_repr: Vec<String> = idxs
+                    .iter()
+                    .map(|x| {
+                        if let Some(r) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                            format!("'{}'", r.replace("\\'", "'").replace("\\\\", "\\"))
+                        } else if x.starts_with("slice(") {
+                            let p = x
+                                .trim_start_matches("slice(")
+                                .trim_end_matches(')')
+                                .split(',');
+                            let parts: Vec<String> = p
+                                .map(|v| {
+                                    if v == "None" {
+                                        "None".to_string()
+                                    } else {
+                                        v.to_string()
+                                    }
+                                })
+                                .collect();
+                            format!("slice({}, {}, {})", parts[0], parts[1], parts[2])
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
+                if let Value::Obj(igo) = &ig {
+                    *igo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("operator.itemgetter({})", args_repr.join(", ")));
+                }
+                Ok(ig)
             }
             "methodcaller" => {
                 // CPython semantics: methodcaller(name, *args, **kw) returns a
@@ -24046,6 +24246,38 @@ pub fn call_native_marker_impl(
             }
             if out.len() == 1 {
                 return Some(Ok(out.remove(0)));
+            }
+            return Some(Ok(tuple(out)));
+        }
+        // gh #234: str keys (quoted `'k'` entries) and MIXED tuples
+        // (`itemgetter('b', 0)`) — resolve through subscript_get with the
+        // ORIGINAL key Value so dicts answer str lookups, lists raise
+        // CPython's `list indices must be integers or slices, not str`,
+        // and missing dict keys raise `KeyError 'k'`. Parse errors fall
+        // back to the pre-#234 int path (legacy markers, unwrap_or(0)).
+        let any_str = items.iter().any(|x| x.starts_with('\''));
+        if any_str {
+            let keys: Vec<Value> = items
+                .iter()
+                .map(|x| {
+                    if let Some(rest) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                        // undo the ctor's escaping (backslash first)
+                        let unesc = rest.replace("\\'", "'").replace("\\\\", "\\");
+                        s(unesc)
+                    } else {
+                        i(x.parse().unwrap_or(0))
+                    }
+                })
+                .collect();
+            if keys.len() == 1 {
+                return Some(crate::methods::subscript_get(recv, &keys[0]));
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                match crate::methods::subscript_get(recv, k) {
+                    Ok(v) => out.push(v),
+                    Err(e) => return Some(Err(e)),
+                }
             }
             return Some(Ok(tuple(out)));
         }
