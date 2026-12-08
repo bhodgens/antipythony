@@ -1113,10 +1113,8 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // wholesale): its vendored exec re-exports _weakref marker fns that
         // don't dispatch, so the native callables must win.
         | "weakref" | "textwrap" | "heapq" | "random"
-        // gh #232: tempfile — the vendored CPython Lib/tempfile.py carries
-        // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
-        // tempdir/template lazy globals) the native stub under-fills.
-        | "tempfile"
+        // gh #230: shutil — vendored wholesale serve at import (the
+        // native stub under-fills dir() by 25 names).
         | "shutil"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
@@ -2722,8 +2720,8 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         // get_terminal_size/which/rmtree re-resolve through os/posix
                         // inside the vendored code, so behavior stays on the native
                         // OS seams.
-            || name == "tempfile";
-            || name == "random";
+            || name == "tempfile"
+            || name == "random"
             || name == "shutil";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
