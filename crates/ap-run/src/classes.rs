@@ -769,7 +769,7 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
                 "error".to_string(),
                 vec![exception_base],
                 PyDict::new(),
-                flags,
+                flags.clone(),
                 None,
             )
             .expect("struct.error MRO");
@@ -779,6 +779,36 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
             );
             let sv = ap_obj::classes::make_class_value(structerr);
             table.insert("struct.error".to_string(), sv);
+        }
+        // gh #220: _signal.ItimerError ⊂ OSError (CPython 3.14 darwin; the
+        // oracle pins the MRO ['ItimerError', 'OSError', 'Exception',
+        // 'BaseException'] and __module__ == 'signal' — signal.py re-exports
+        // the C module's class under its own module name). Registered
+        // EAGERLY: the setitimer error path raises it before any signal
+        // import, and `except OSError`/`except Exception` must catch.
+        if !table.contains_key("signal.ItimerError") {
+            let oserr_base = table
+                .get("OSError")
+                .and_then(|v| type_of(interp, v))
+                .expect("OSError registered first");
+            let itimer_err = TypeObject::create(
+                "ItimerError".to_string(),
+                "ItimerError".to_string(),
+                vec![oserr_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("ItimerError MRO");
+            let _ = itimer_err.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("signal")),
+            );
+            let iv = ap_obj::classes::make_class_value(itimer_err);
+            // Both spellings: the raise path uses the bare "ItimerError"
+            // (type(e).__name__ shape), the module face binds the dotted key.
+            table.insert("ItimerError".to_string(), iv.clone());
+            table.insert("signal.ItimerError".to_string(), iv);
         }
     }
     // `object`/`type` as REAL class values (identity: type(A) is type,
