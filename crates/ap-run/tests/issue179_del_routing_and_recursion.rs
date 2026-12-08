@@ -48,8 +48,6 @@
 //! Skips when python3.14 is unavailable; the interpreter side runs under the
 //! common:: OOM/deadline fence + interpreter gate.
 
-use std::process::Command;
-
 mod common;
 
 /// Unique-per-call temp dir suffix (see assert_all_tiers' harness-race note).
@@ -57,6 +55,16 @@ static ISSUE179_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// Run `src` under the reference and under both tiers; assert stdout bytes
 /// and exit code match the reference exactly for every repo run.
+///
+/// gh #192: every invocation gets a UNIQUE probe dir
+/// (`aprun-issue179-<pid>-<nanos ^ seq>`). Two tests in this suite can run
+/// concurrently on cargo's parallel test threads (the cross-process gates
+/// serialize only the heavy interpreter spawns, not the CPython reference
+/// spawn or the dir create/cleanup around it), so pid+raw-nanos was not
+/// enough: macOS's clock granularity handed two threads the same nanos and
+/// one thread's `remove_dir_all` deleted the other's `probe.py` mid-run.
+/// The nanos ^ per-process-sequence stamp is the same discipline
+/// fix_pass_differential uses for exactly this race.
 fn assert_all_tiers(name: &str, src: &str) {
     common::interpreter_gate();
     let py = match common::reference_or_skip() {
@@ -80,8 +88,9 @@ fn assert_all_tiers(name: &str, src: &str) {
     let path = dir.join("probe.py");
     std::fs::write(&path, src).expect("write probe.py");
 
-    let expected = Command::new(py)
+    let expected = common::diagnostic_env::clean_command(py)
         .arg(&path)
+        .env("PYTHONPYCACHEPREFIX", dir.join("pycache-ref"))
         .output()
         .expect("spawn python3.14");
 
@@ -387,19 +396,11 @@ fn recursion_lowered_limit_in_thread_task() {
          th.start()\n\
          th.join()\n\
          print('done')\n";
-    let dir = std::env::temp_dir().join(format!(
-        "aprun-issue179-r2-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("issue179: clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create probe dir");
-    let path = dir.join("probe.py");
+    let (dir, path) = unique_probe_dir("aprun-issue179-r2");
     std::fs::write(&path, src).expect("write probe.py");
-    let expected = Command::new(py)
+    let expected = common::diagnostic_env::clean_command(py)
         .arg(&path)
+        .env("PYTHONPYCACHEPREFIX", dir.join("pycache-ref"))
         .output()
         .expect("spawn python3.14");
     for tier in ["0", "bytecode"] {
@@ -448,19 +449,11 @@ fn recursion_default_limit_in_thread_task() {
          th.start()\n\
          th.join()\n\
          print('done')\n";
-    let dir = std::env::temp_dir().join(format!(
-        "aprun-issue179-r3-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("issue179: clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create probe dir");
-    let path = dir.join("probe.py");
+    let (dir, path) = unique_probe_dir("aprun-issue179-r3");
     std::fs::write(&path, src).expect("write probe.py");
-    let expected = Command::new(py)
+    let expected = common::diagnostic_env::clean_command(py)
         .arg(&path)
+        .env("PYTHONPYCACHEPREFIX", dir.join("pycache-ref"))
         .output()
         .expect("spawn python3.14");
     for tier in ["0", "bytecode"] {
