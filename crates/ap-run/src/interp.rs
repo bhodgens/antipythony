@@ -5677,6 +5677,20 @@ pub fn contains(a: &Value, b: &Value) -> Result<bool, Flow> {
                     return Ok(contains_wtf8(p.as_bytes(), needle.as_bytes()));
                 }
             }
+            // gh #249: bytes-SUBCLASS instances contain through their bytes
+            // payload (CPython: bytes.__contains__ of the C layout).
+            if let Value::Obj(o) = b {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    if let Some(Value::Bytes(p)) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    {
+                        return contains(&a.clone(), &Value::Bytes(p.clone()));
+                    }
+                }
+            }
             // T2 (pygments _TokenType): tuple/list-derived instances contain
             // through their backing builtin (before the __iter__ miss).
             if crate::classes::is_tuple_derived_instance(b) {
@@ -6132,6 +6146,36 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #249: bytes-SUBCLASS instances delegate binops to their payload
+    // (CPython: bytes.__add__/__contains__/... of the C layout). Unwrap
+    // __ap_bytes__ on either side and re-dispatch with the raw bytes.
+    {
+        let unwrap = |v: &Value| -> Value {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    if let Some(Value::Bytes(p)) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    {
+                        return Value::Bytes(p.clone());
+                    }
+                }
+            }
+            v.clone()
+        };
+        let a_payload = matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && o.attrs.lock().unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__"))).is_some());
+        let b_payload = matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && o.attrs.lock().unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__"))).is_some());
+        if a_payload || b_payload {
+            let (a2, b2) = (unwrap(a), unwrap(b));
+            return eval_binop(&a2, op, &b2);
+        }
+    }
     // T121-perf: pure int/bool arithmetic short-circuits BEFORE the
     // debug-flag probe, the complex-promotion block, the union builder, the
     // user_binop dunder walk, and the set/dict/str match gauntlet — the
@@ -7101,6 +7145,11 @@ fn call_value_inner_impl(
                     }
                     if o.name == "type" {
                         if let Some(Value::Obj(mo)) = args.first() {
+                            // gh #249 (S2 restore): type(mv) is <class
+                            // 'memoryview'> — the interned type.
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
+                                return Ok(builtins::interned_type(interp, "memoryview"));
+                            }
                             // 02RESID-B (s014): lru_cache wrapper markers report
                             // type(f) == _lru_cache_wrapper (CPython C closure;
                             // functools introspection + typing probes ride it).
@@ -7131,6 +7180,11 @@ fn call_value_inner_impl(
                                 && mo.name == "typing._GenericAlias"
                             {
                                 return Ok(builtins::interned_type(interp, "typing._GenericAlias"));
+                            }
+                            // gh #249 (S2 restore): type(mv) is <class
+                            // 'memoryview'> — the interned type.
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
+                                return Ok(builtins::interned_type(interp, "memoryview"));
                             }
                         }
                         if let Some(Value::Obj(so)) = args.first() {
@@ -7169,6 +7223,8 @@ fn call_value_inner_impl(
                                         // reports CDLL / _FuncPtr.
                                         | "ctypes.CDLL"
                                         | "ctypes._FuncPtr"
+                                        // gh #249 (S2 restore): type(mv) is memoryview.
+                                        | "memoryview"
                                 )
                             {
                                 let tname = if so.name == "random.Random" {
@@ -8706,6 +8762,78 @@ fn call_value_inner_impl(
                             }
                             return Ok(Value::Str(text));
                         }
+                        if o.name == "__bytes__new__" {
+                            // gh #249: mirror the str.__new__ derived arm —
+                            // bytes.__new__(cls, v) returns an instance OF
+                            // cls (a bytes subclass) carrying the payload
+                            // under __ap_bytes__.
+                            let data = match args.get(1) {
+                                Some(Value::Bytes(b)) => b.clone(),
+                                Some(Value::Str(sv)) => Gc::new(sv.as_str().as_bytes().to_vec()),
+                                Some(Value::Int(n)) => {
+                                    let n64 = n.to_i64().unwrap_or(0);
+                                    if n64 < 0 {
+                                        return Err(raise("ValueError", "negative count"));
+                                    }
+                                    Gc::new(vec![0u8; n64 as usize])
+                                }
+                                None => Gc::new(Vec::new()),
+                                Some(other) => {
+                                    let it = iterable_of(other)?;
+                                    let items = crate::iter::collect_result(&it)?;
+                                    let mut out = Vec::with_capacity(items.len());
+                                    for x in items {
+                                        match x.as_int().and_then(|i| i.to_i64()) {
+                                            Some(b) if (0..=255).contains(&b) => {
+                                                out.push(b as u8)
+                                            }
+                                            _ => {
+                                                return Err(raise(
+                                                    "ValueError",
+                                                    "bytes must be in range(0, 256)",
+                                                ))
+                                            }
+                                        }
+                                    }
+                                    Gc::new(out)
+                                }
+                            };
+                            let derived = match args.first() {
+                                Some(Value::Obj(co)) if co.kind == ap_obj::ObjKind::UserClass => {
+                                    let t_upgrade = co
+                                        .type_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .as_ref()
+                                        .and_then(|w| w.upgrade());
+                                    match t_upgrade {
+                                        Some(t) => Some(t),
+                                        None => co
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone(),
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(t) = derived {
+                                let is_bytes =
+                                    t.mro.lock().unwrap().iter().any(|m| m.name == "bytes");
+                                if is_bytes {
+                                    let obj = crate::classes::alloc_instance(&t);
+                                    if let Value::Obj(io) = &obj {
+                                        let _ =
+                                            io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                                Value::Str(PyString::new("__ap_bytes__")),
+                                                Value::Bytes(data),
+                                            );
+                                    }
+                                    return Ok(obj);
+                                }
+                            }
+                            return Ok(Value::Bytes(data));
+                        }
                         return Ok(match args.get(1) {
                             Some(v) => v.clone(),
                             None => Value::Bytes(Gc::new(Vec::new())),
@@ -9838,6 +9966,39 @@ fn call_value_inner_impl(
                             // (args[1], after cls) is the payload CPython's
                             // str.__new__(cls, v) would store.
                             park_str_payload_for(&t, &obj, args.get(1));
+                            // gh #249: the BYTES mirror — a bytes-derived
+                            // class's __new__ chain ending at the object slot
+                            // parks the buffer argument (bytes.__new__(cls, v)
+                            // semantics: args[1] after cls).
+                            if t.mro.lock().unwrap().iter().any(|m| m.name == "bytes") {
+                                if let Value::Obj(io) = &obj {
+                                    if io
+                                        .attrs
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                                        .is_none()
+                                    {
+                                        let data = match args.get(1) {
+                                            Some(Value::Bytes(b)) => Some(b.clone()),
+                                            Some(Value::Str(sv)) => Some(Gc::new(
+                                                sv.as_str().as_bytes().to_vec(),
+                                            )),
+                                            _ => None,
+                                        };
+                                        if let Some(d) = data {
+                                            let _ = io
+                                                .attrs
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set(
+                                                    Value::Str(PyString::new("__ap_bytes__")),
+                                                    Value::Bytes(d),
+                                                );
+                                        }
+                                    }
+                                }
+                            }
                             return Ok(obj);
                         }
                         return Ok(Value::None);
@@ -9989,6 +10150,15 @@ fn call_value_inner_impl(
                                             })
                                             .unwrap_or_else(|| "Thread".to_string());
                                         return Ok(builtins::interned_type(interp, &cls));
+                                    }
+                                }
+                                // gh #249 (S2 restore): type(mv) is <class
+                                // 'memoryview'> — the interned type.
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "memoryview"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
                                 }
                                 // Descriptors report their kind (property/
@@ -14559,6 +14729,14 @@ fn user_truthiness(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<bool>,
                 .unwrap_or(0);
             return Ok(Some(n != 0));
         }
+        // gh #249: memoryview truthiness = window length (CPython:
+        // bool(memoryview(b'')) is False).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            let n = crate::buffers::mv_state(v)
+                .map(|st| if st.released { 0 } else { st.len })
+                .unwrap_or(0);
+            return Ok(Some(n > 0));
+        }
         // Issue #20 follow-up (T3 S2.5): dict VIEW objects (dict_keys /
         // dict_values / dict_items) size truthiness from the live payload —
         // CPython views are sized containers (`if serializers:` over an
@@ -14653,6 +14831,20 @@ fn user_len(interp: &Arc<Interpreter>, v: &Value) -> Result<Option<i64>, Flow> {
     // len(s) is the payload length in CODE POINTS (CPython: s IS a str).
     if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
         return Ok(Some(p.len() as i64));
+    }
+    // gh #249: bytes-SUBCLASS instances park the buffer under __ap_bytes__ —
+    // len(b) is the payload byte length (CPython: bytes.__len__).
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return Ok(Some(b.len() as i64));
+            }
+        }
     }
     // T1 (scrapy fix pass): list-derived instances (traceback.StackSummary)
     // size via their backing list (synthesized `list` base has no __len__).
@@ -15066,6 +15258,14 @@ fn class_protocol_builtin(
             let (re, im) = complex_parts(subject.unwrap()).unwrap_or((0.0, 0.0));
             Some(Ok(Value::Bool(re != 0.0 || im != 0.0)))
         }
+        "bool" if matches!(subject, Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview") => {
+            // gh #249: memoryview truthiness = window length (CPython:
+            // bool(memoryview(b'')) is False).
+            let n = crate::buffers::mv_state(subject.unwrap())
+                .map(|st| if st.released { 0 } else { st.len })
+                .unwrap_or(0);
+            Some(Ok(Value::Bool(n > 0)))
+        }
         "bool" if is_user_instance => Some(match user_truthiness(interp, subject.unwrap()) {
             Ok(Some(b)) => Ok(Value::Bool(b)),
             Ok(None) => Ok(Value::Bool(subject.unwrap().is_truthy())),
@@ -15102,7 +15302,22 @@ fn class_protocol_builtin(
                         .map(|s| Ok(Value::Str(PyString::new(s)))),
                     _ => None,
                 };
-                payload_repr.unwrap_or_else(|| {
+                payload_repr
+                    .or_else(|| {
+                        // gh #249: bytes-derived wrappers render the bytes
+                        // payload (CPython: bytes.__repr__ of the layout).
+                        match subject.unwrap() {
+                            Value::Obj(io) => io
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("__ap_bytes__")))
+                                .and_then(|payload| ap_obj::ops::repr(&payload).ok())
+                                .map(|s| Ok(Value::Str(PyString::new(s)))),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| {
                     Ok(Value::Str(PyString::new(default_instance_repr(
                         subject.unwrap(),
                     ))))
@@ -15316,6 +15531,12 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, &o.name);
                         return Some(Ok(t));
                     }
+                    // gh #249 (S2 restore): type(mv) is <class 'memoryview'> —
+                    // the interned type (isinstance mv-face also name-matches).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+                        let t = crate::builtins::interned_type(interp, "memoryview");
+                        return Some(Ok(t));
+                    }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
                     // type(io.open(fd,'rb')) is _io.BufferedReader, etc.
@@ -15525,6 +15746,8 @@ fn class_protocol_builtin(
                             | "statvfs_result"
                             | "struct_time"
                             | "bytearray"
+                            // gh #249 (S2 restore): type(mv) is memoryview.
+                            | "memoryview"
                             // ppfix-random: Random instances report "Random".
                             | "random.Random"
                             // s016: dict views report dict_keys/values/items —
@@ -15742,9 +15965,19 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 // stay bare (`<class 'ValueError'>`). The same qualifier
                 // lookup the traceback face uses, matched by the class
                 // payload's own identity in exc_classes.
+                //
+                // gh #230: classes defined by VENDORED module execs (not in
+                // exc_classes) qualify off the class dict's own __module__
+                // (exec_class_def seeds it from the defining frame's
+                // globals.__name__ — "shutil" for the vendored shutil.py),
+                // the same rule CPython's type.__repr__ follows. "builtins"
+                // and "__main__" stay bare.
                 let cls_display = {
                     let mut disp = o.name.clone();
-                    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+                    let table = interp
+                        .exc_classes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
                     let is_exc_payload = table.values().any(|cv| match cv {
                         Value::Obj(cvo) => std::ptr::eq(
                             std::sync::Arc::as_ptr(cvo) as *const u8,
@@ -15754,7 +15987,21 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                     });
                     drop(table);
                     if is_exc_payload {
-                        disp = crate::classes::exc_qualified_name_for_class(&interp, &o.name);
+                        disp = crate::classes::exc_qualified_name_for_class(
+                            &interp,
+                            &o.name,
+                        );
+                    } else if let Some(Value::Str(m)) =
+                        o.class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .and_then(|t| t.dict.get_str("__module__"))
+                    {
+                        let m = m.as_str().to_string();
+                        if m != "builtins" && m != "__main__" {
+                            disp = format!("{}.{}", m, o.name);
+                        }
                     }
                     disp
                 };
@@ -16892,6 +17139,34 @@ fn user_compare_value(
             }
         }
     }
+    // gh #249: bytes-derived instances compare PAYLOAD-equal against plain
+    // bytes (CPython: bytes.__eq__ of the C layout) — the enum_value fast
+    // path above covers Int/Str payloads; Bytes payloads ride here.
+    if slot == "__eq__" {
+        let bp = |v: &Value| -> Option<Value> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    return o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .map(|v| v.clone());
+                }
+            }
+            None
+        };
+        if let Some(pv) = bp(a) {
+            if matches!(b, Value::Bytes(_)) {
+                return Some(Ok(Value::Bool(ap_obj::ops::eq(&pv, b))));
+            }
+        }
+        if let Some(pv) = bp(b) {
+            if matches!(a, Value::Bytes(_)) {
+                return Some(Ok(Value::Bool(ap_obj::ops::eq(a, &pv))));
+            }
+        }
+    }
     // != derives from __eq__ when __ne__ is absent (S-03-25/c028).
     let negate = slot == "__ne__" && a_slot.is_none() && b_slot.is_none();
     if negate {
@@ -17244,6 +17519,24 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         }
         return Ok(Some(Value::None));
     }
+    // gh #249: the memoryview released gate runs BEFORE every other arm —
+    // CPython raises ValueError on ANY member access of a released view
+    // (stored-attr reads, method binds, format/len faces all included).
+    if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque
+        && o.name == "memoryview")
+    {
+        if crate::buffers::is_released(obj)
+            && name != "release"
+            && name != "__exit__"
+            && name != "__enter__"
+            && name != "__release_buffer__"
+        {
+            return Err(raise(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            ));
+        }
+    }
     // T1-d: any Obj carrying an EXPLICIT attr of this name answers with it
     // before per-kind arms (Opaque _typing.TypeVar instances need
     // __parameters__/__typing_subst__ for typing._make_substitution).
@@ -17358,6 +17651,28 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
         if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque
             && matches!(o.name.as_str(), "thread"))
         {
+            if let Some(v) = crate::builtins_modules::native_attr(obj, name) {
+                return Ok(Some(v));
+            }
+        }
+        // gh #249 (S2 restore): the memoryview Opaque surface (attr reads on
+        // RELEASED views must RAISE the CPython ValueError — native_attr
+        // returns None for those names, so route through the raise here).
+        if matches!(obj, Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque
+            && o.name == "memoryview")
+        {
+            if crate::buffers::is_released(obj) {
+                if name != "release"
+                    && name != "__exit__"
+                    && name != "__enter__"
+                    && name != "__release_buffer__"
+                {
+                    return Err(raise(
+                        "ValueError",
+                        "operation forbidden on released memoryview object",
+                    ));
+                }
+            }
             if let Some(v) = crate::builtins_modules::native_attr(obj, name) {
                 return Ok(Some(v));
             }

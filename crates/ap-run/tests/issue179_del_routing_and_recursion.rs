@@ -50,6 +50,29 @@
 
 mod common;
 
+/// Unique scratch dir for ONE probe invocation: `aprun-issue179*-*-<pid>-
+/// <nanos ^ seq>`. The nanos ^ per-process-sequence stamp is the repo
+/// convention (fix_pass_differential's CASE_SEQ) for the parallel-thread
+/// temp-file race: macOS clock granularity can hand two concurrent test
+/// threads the SAME raw nanos, so pid+nanos alone still collides and one
+/// thread's cleanup deletes the other's probe mid-run (gh #192).
+fn unique_probe_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("issue179: clock")
+        .as_nanos() as u64;
+    let stamp = nanos ^ DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "{tag}-{}-{}",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::create_dir_all(&dir).expect("create probe dir");
+    let path = dir.join("probe.py");
+    (dir, path)
+}
+
 /// Unique-per-call temp dir suffix (see assert_all_tiers' harness-race note).
 static ISSUE179_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

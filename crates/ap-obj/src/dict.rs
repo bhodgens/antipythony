@@ -2663,6 +2663,14 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // A-4 item 1: bytearray == bytes (CPython buffer equality; bytearray
         // is an Opaque object with its buffer in the "<data>" attr).
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
+            // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+            // __ap_bytes__ payload) equal their bytes FIRST (CPython:
+            // bytes.__eq__ of the C layout).
+            if o.kind == crate::object::ObjKind::UserInstance {
+                if let Some(p) = bytes_payload_from_obj(o) {
+                    return **x == *p;
+                }
+            }
             match bytearray_data(o) {
                 Some(d) => **x == *d,
                 // Plan 10 S2: memoryview == bytes compares buffer CONTENT
@@ -2888,6 +2896,26 @@ pub(crate) fn bytearray_data(o: &crate::object::PyObject) -> Option<Gc<Vec<u8>>>
         }
     } else {
         None
+    }
+}
+
+/// gh #249: the bytes payload parked on a bytes-SUBCLASS instance
+/// (the vendored-stdlib `__ap_bytes__` convention; CPython: the member IS the
+/// bytes). None for non-instances or unparked objects.
+pub(crate) fn bytes_payload_from_obj(
+    o: &crate::object::PyObject,
+) -> Option<crate::int::Gc<Vec<u8>>> {
+    if o.kind != crate::object::ObjKind::UserInstance {
+        return None;
+    }
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_bytes__")
+    {
+        Some(Value::Bytes(b)) => Some(b.clone()),
+        _ => None,
     }
 }
 

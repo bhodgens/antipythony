@@ -10254,6 +10254,11 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         ]));
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
     }
+    // gh #230: the DirEntry TYPE face (overwrites the fn1 marker above —
+    // isinstance(src, os.DirEntry) in vendored shutil's _samefile/copystat
+    // needs a type, not a callable; interned type answers False for
+    // str/bytes args, the same route CPython takes for str arguments).
+    let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
     // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
     // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
     // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
@@ -11003,7 +11008,30 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     // passes Path objects; silently scanning "." instead
                     // produced relative DirEntry paths and broke Session/Dir
                     // collection matching.
-                    Some(v @ Value::Obj(_)) => str_arg(v, "scandir")?,
+                    //
+                    // gh #230: the vendored shutil copytree re-scands
+                    // os.DirEntry objects (`os.scandir(srcobj)` with
+                    // srcobj = srcentry when copy_function is copy2) — the
+                    // DirEntry face IS a path-like (CPython: __fspath__
+                    // returns entry.path). Coerce via the entry's `path`
+                    // attr when __fspath__ is absent.
+                    Some(v @ Value::Obj(_)) => match str_arg(v, "scandir") {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let interp = current_interp().ok_or_else(|| {
+                                raise("TypeError", "scandir() argument must be str")
+                            })?;
+                            match crate::interp::attr_get_public(&interp, v, "path") {
+                                Ok(Some(Value::Str(p))) => p.as_str().to_string(),
+                                _ => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        "scandir() argument must be str, not object",
+                                    ))
+                                }
+                            }
+                        }
+                    },
                     _ => ".".to_string(),
                 };
                 let rd = std::fs::read_dir(&path).map_err(|e| os_error(&path, &e))?;
@@ -11179,6 +11207,67 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // part of a differential output through shutil.
                 Ok(list(results))
             }
+            "statvfs" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: statvfs(2) with a NUL-terminated CString alive at
+                // the call, &mut zeroed libc::statvfs (plain-old-data), rc
+                // checked.
+                let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::statvfs(c.as_ptr(), &mut sv) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                // NamedTuple face (same mint as uname_result): the 10-field
+                // POSIX statvfs_result. Vendored shutil only reads
+                // f_blocks/f_bfree/f_frsize (disk_usage).
+                let fields = [
+                    "f_bsize",
+                    "f_frsize",
+                    "f_blocks",
+                    "f_bfree",
+                    "f_bavail",
+                    "f_files",
+                    "f_ffree",
+                    "f_favail",
+                    "f_flag",
+                    "f_namemax",
+                ];
+                let vals = [
+                    sv.f_bsize as i64,
+                    sv.f_frsize as i64,
+                    sv.f_blocks as i64,
+                    sv.f_bfree as i64,
+                    sv.f_bavail as i64,
+                    sv.f_files as i64,
+                    sv.f_ffree as i64,
+                    sv.f_favail as i64,
+                    sv.f_flag as i64,
+                    sv.f_namemax as i64,
+                ];
+                let obj = PyObject::new(ap_obj::ObjKind::NamedTuple, "statvfs_result");
+                {
+                    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    for (k, v) in fields.iter().zip(vals.iter()) {
+                        let _ = attrs.set(s(*k), i(*v));
+                    }
+                    let _ = attrs.set(
+                        s("_fields"),
+                        tuple(fields.iter().map(|f| s(*f)).collect()),
+                    );
+                    let _ = attrs.set(s("<values>"), list(vals.iter().map(|x| i(*x)).collect()));
+                }
+                *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                    "os.statvfs_result({})",
+                    vals.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                Ok(Value::Obj(obj))
+            }
             "getuid" | "geteuid" => {
                 #[cfg(target_os = "macos")]
                 {
@@ -11328,6 +11417,19 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             }
             "makedirs" => {
                 let path = str_arg(required(args, "makedirs")?, "makedirs")?;
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                // gh #230: Rust create_dir_all is idempotent (Ok when the
+                // final dir exists); CPython os.makedirs raises EEXIST when
+                // exist_ok is false. Probe the leaf dir first.
+                if std::path::Path::new(&path).is_dir() {
+                    if exist_ok {
+                        return Ok(Value::None);
+                    }
+                    return Err(os_error(
+                        &path,
+                        &std::io::Error::from_raw_os_error(libc::EEXIST),
+                    ));
+                }
                 std::fs::create_dir_all(&path).map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
@@ -11416,7 +11518,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // A-2 item 3: dir_fd=/follow_symlinks= via fstatat(2) with
             // AT_FDCWD (donor vm/stdlib/os.rs stat_inner, MIT).
             "stat" | "lstat" => {
-                let p = str_arg(required(args, name)?, name)?;
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _stat passes os.DirEntry objects; coerce via
+                // the entry's `path` attr like CPython's path-like faces.
+                let p_bytes = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_bytes).to_string();
                 let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
                 let dir_fd = kw(_kwargs, "dir_fd");
                 if name == "lstat" && kw(_kwargs, "follow_symlinks").is_some() {
@@ -11944,6 +12050,21 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .map(|p| s(p.to_string()))
                     .collect();
                 Ok(Value::List(PyList::from_vec(dirs)))
+            }
+            "chflags" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let flags = as_int_i64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "chflags() missing required argument")
+                })?)? as u32;
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
+                let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                Ok(Value::None)
             }
             _ => {
                 // F1 (mined-corpus finding): an armless-but-registered os
@@ -12608,15 +12729,22 @@ pub fn call_posixpath(
             }
             "samefile" => {
                 use std::os::unix::fs::MetadataExt;
-                let a = str_arg(required(args, "samefile")?, "samefile")?;
-                let b = str_arg(
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _samefile passes os.DirEntry objects through;
+                // path_bytes_arg coerces them via the `path` attr.
+                let a = path_bytes_arg(required(args, "samefile")?, "samefile")?;
+                let b = path_bytes_arg(
                     args.get(1).ok_or_else(|| {
                         raise("TypeError", "samefile() missing required argument")
                     })?,
                     "samefile",
                 )?;
-                let ma = std::fs::metadata(&a);
-                let mb = std::fs::metadata(&b);
+                let ma = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&a).unwrap_or(""),
+                ));
+                let mb = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&b).unwrap_or(""),
+                ));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -12682,8 +12810,27 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
 
 /// B2/F1 (issue #48): a path argument's WTF-8 BYTES (path-likes coerce via
 /// `__fspath__` exactly like [`str_arg`]).
+///
+/// gh #230: falls back to the object's `path` attribute when `__fspath__`
+/// is absent — vendored shutil passes os.DirEntry objects (our opaque
+/// scan entries carry `path` but no `__fspath__`) to os.path.join and
+/// friends; CPython's DirEntry IS a path-like.
 fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
-    str_arg_wtf8(v, fname)
+    match str_arg_wtf8(v, fname) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            if let Value::Obj(_) = v {
+                if let Some(interp) = current_interp() {
+                    if let Ok(Some(Value::Str(p))) =
+                        crate::interp::attr_get_public(&interp, v, "path")
+                    {
+                        return Ok(p.as_bytes().to_vec());
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 /// B2/F1 (issue #48): mint a str from WTF-8 bytes.
@@ -22053,7 +22200,11 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         return io_open_with_opener(opener.clone(), args, kwargs);
                     }
                 }
-                let path = str_arg(required(args, "open")?, "open")?;
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil passes os.DirEntry objects to open(); coerce via
+                // the `path` attr like CPython's path-like faces.
+                let p_b = path_bytes_arg(required(args, "open")?, "open")?;
+                let path = String::from_utf8_lossy(&p_b).to_string();
                 let mode = match args.get(1) {
                     Some(v) => str_arg(v, "open")?,
                     None => "r".to_string(),
@@ -23279,6 +23430,10 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // gh #249 (S2 restore): memoryview bound markers ("memoryview.tobytes"
+        // etc; receiver rides args[0]) — the full consumer dispatch in
+        // buffers.rs.
+        "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -23823,6 +23978,12 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 _ => {}
             }
             return None;
+        }
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
         }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" {
             if matches!(name, "is_file" | "is_dir" | "is_symlink" | "stat") {
@@ -28740,6 +28901,15 @@ pub fn call_builtin_values(
                             // 3.14.7 both ways).
                             let tn = match other {
                                 Value::None => "None".to_string(),
+                                // gh #249: the Opaque memoryview reports its
+                                // real type name in the error text (the
+                                // generic Opaque type_name() says "object").
+                                Value::Obj(o)
+                                    if o.kind == ap_obj::ObjKind::Opaque
+                                        && o.name == "memoryview" =>
+                                {
+                                    "memoryview".to_string()
+                                }
                                 _ => other.type_name().to_string(),
                             };
                             return Err(raise(
@@ -30014,6 +30184,29 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                     ))),
                 ));
             }
+        }
+        // gh #249: memoryview iterates its window bytes as ints (CPython
+        // memoryview.__iter__ over format 'B'); released views raise the
+        // ValueError at iter() time.
+        if o.name == "memoryview" {
+            let st = match crate::buffers::mv_state(v) {
+                Ok(st) => st,
+                Err(_) => return None,
+            };
+            if st.released {
+                return None; // attr gate raises the ValueError before iter
+            }
+            let start = st.start.max(0) as usize;
+            let end = (start + st.len.max(0) as usize).min(st.data.len());
+            let ints: Vec<Value> = st.data[start..end]
+                .iter()
+                .map(|b| i(*b as i64))
+                .collect();
+            return Some(crate::iter::PyIterator::new(
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                    ints.into_iter(),
+                ))),
+            ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element
         // __iter__ = direct children in document order).
