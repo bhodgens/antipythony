@@ -344,9 +344,7 @@ pub fn run_module(
                             // stdout flush above, matching that byte order.
                             let text = crate::builtins::py_str_of(other)
                                 .map(|s| format!("{s}\n"))
-                                .unwrap_or_else(|_| {
-                                    "<unprintable SystemExit code>\n".to_string()
-                                });
+                                .unwrap_or_else(|_| "<unprintable SystemExit code>\n".to_string());
                             let _ = stderr.write_all(text.as_bytes());
                             1
                         }
@@ -7232,6 +7230,29 @@ fn call_value_inner_impl(
                                     "builtin_function_or_method",
                                 ));
                             }
+                            // gh #228: NamedTuple-kind instances with a USER
+                            // class payload return the REAL class (same fix
+                            // as builtin_type's arm — this is the interp's
+                            // own type() site, the one `type(x)` actually
+                            // dispatches through for Obj receivers).
+                            if so.kind == ap_obj::ObjKind::NamedTuple {
+                                if let Some(t) = so
+                                    .type_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_ref()
+                                    .and_then(|w| w.upgrade())
+                                {
+                                    let has_body = t
+                                        .dict
+                                        .items()
+                                        .iter()
+                                        .any(|(k, _)| matches!(k, Value::Str(sk) if sk.as_str() != "__module__" && sk.as_str() != "__qualname__" && sk.as_str() != "__doc__" && !sk.as_str().starts_with("__ap_")));
+                                    if has_body {
+                                        return Ok(crate::classes::class_value_for_public(&t));
+                                    }
+                                }
+                            }
                         }
                     }
                     // Class-statement keyword marker (lowering): the class-creation
@@ -7522,6 +7543,33 @@ fn call_value_inner_impl(
                             return Err(raise("TypeError", "__iter__ needs self"));
                         };
                         return Ok(Value::Obj(g.clone()));
+                    }
+                    // gh #228: super().__iter__() on a NamedTuple-kind subject
+                    // (platform.uname_result.__iter__ chains it — the vendored
+                    // class overrides __iter__ = super().__iter__() + the late
+                    // processor). Route through the native NamedTuple iterator
+                    // (<values> fields), like iter(x) does directly.
+                    if o.name == "__ap_tuple_iter__" {
+                        let Some(Value::Obj(g)) = args.first() else {
+                            return Err(raise("TypeError", "__iter__ needs self"));
+                        };
+                        if g.kind == ap_obj::ObjKind::NamedTuple {
+                            let vals = g
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<values>")))
+                                .map(|x| x.clone())
+                                .unwrap_or(Value::None);
+                            if let Value::List(l) = vals {
+                                let items: Vec<Value> = l.items().to_vec();
+                                let it = crate::builtins_modules::NativeIterState::Seq(
+                                    items.into_iter(),
+                                );
+                                return Ok(crate::builtins_modules::make_iter(it));
+                            }
+                        }
+                        return crate::builtins::builtin_iter(&[Value::Obj(g.clone())]);
                     }
                     if o.name == "__ap_iter_next__" {
                         // W113: native iterator __next__ method-wrapper.
@@ -9903,6 +9951,29 @@ fn call_value_inner_impl(
                     if t.name == "type" && !t.flags.builtin_exc && t.bases.len() == 1 {
                         if let Some(subject) = args.first() {
                             if args.len() == 1 {
+                                // gh #228: NamedTuple-kind instances with a
+                                // USER class payload (namedtuple subclasses —
+                                // platform.uname_result) return the REAL
+                                // class; without this the 1-arg type() fell
+                                // to the type_class default and type(x) was
+                                // no longer x.__class__ (subclass bodies
+                                // vanished: cached_property/method reads).
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::NamedTuple {
+                                        if let Some(st) = so
+                                            .type_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .as_ref()
+                                            .and_then(|w| w.upgrade())
+                                        {
+                                            // CPython type(x) is x.__class__
+                                            // unconditionally — empty subclass
+                                            // bodies too (`class A(ur): pass`).
+                                            return Ok(crate::classes::class_value_for_public(&st));
+                                        }
+                                    }
+                                }
                                 // 02.07: threading objects report their <class>
                                 // attr (type(me).__name__ == "_MainThread" — T108).
                                 if let Value::Obj(so) = subject {
@@ -15671,19 +15742,9 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 // stay bare (`<class 'ValueError'>`). The same qualifier
                 // lookup the traceback face uses, matched by the class
                 // payload's own identity in exc_classes.
-                //
-                // gh #230: classes defined by VENDORED module execs (not in
-                // exc_classes) qualify off the class dict's own __module__
-                // (exec_class_def seeds it from the defining frame's
-                // globals.__name__ — "shutil" for the vendored shutil.py),
-                // the same rule CPython's type.__repr__ follows. "builtins"
-                // and "__main__" stay bare.
                 let cls_display = {
                     let mut disp = o.name.clone();
-                    let table = interp
-                        .exc_classes
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
                     let is_exc_payload = table.values().any(|cv| match cv {
                         Value::Obj(cvo) => std::ptr::eq(
                             std::sync::Arc::as_ptr(cvo) as *const u8,
@@ -15693,21 +15754,7 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                     });
                     drop(table);
                     if is_exc_payload {
-                        disp = crate::classes::exc_qualified_name_for_class(
-                            &interp,
-                            &o.name,
-                        );
-                    } else if let Some(Value::Str(m)) =
-                        o.class_ref
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                            .and_then(|t| t.dict.get_str("__module__"))
-                    {
-                        let m = m.as_str().to_string();
-                        if m != "builtins" && m != "__main__" {
-                            disp = format!("{}.{}", m, o.name);
-                        }
+                        disp = crate::classes::exc_qualified_name_for_class(&interp, &o.name);
                     }
                     disp
                 };
@@ -17195,7 +17242,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 }
             }
         }
-            return Ok(Some(Value::None));
+        return Ok(Some(Value::None));
     }
     // T1-d: any Obj carrying an EXPLICIT attr of this name answers with it
     // before per-kind arms (Opaque _typing.TypeVar instances need
@@ -18376,9 +18423,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         {
                             return Ok(Some(v.clone()));
                         }
-                        if let Some(v) =
-                            crate::builtins_modules::native_attr(&f, "__doc__")
-                        {
+                        if let Some(v) = crate::builtins_modules::native_attr(&f, "__doc__") {
                             return Ok(Some(v));
                         }
                     }
@@ -19183,6 +19228,25 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             vec![subject.clone()];
                         return Ok(Some(Value::Obj(f)));
                     }
+                    // gh #228: native tuple __iter__ via super() — platform.
+                    // uname_result.__iter__ chains super().__iter__() (the
+                    // overridden iterator = base fields + late processor).
+                    // The synthesized interned tuple type's dict is empty
+                    // (dunders live in native surfaces); mint a marker bound
+                    // to the subject so the call routes through the tuple
+                    // iterator (NamedTuple payloads iterate <values>, then
+                    // the chain appends processor in the vendored body).
+                    if cls.name == "tuple" && name == "__iter__" {
+                        let bm = ap_obj::PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            "__iter__",
+                            subject.clone(),
+                        );
+                        let f =
+                            ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__ap_tuple_iter__");
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(Value::Obj(f));
+                        return Ok(Some(Value::Obj(bm)));
+                    }
                     // T1 (scrapy fix pass): virtual object.__setattr__ —
                     // typing.py's _BaseGenericAlias.__setattr__ calls
                     // super().__setattr__(attr, val); the default is the
@@ -19792,6 +19856,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         return Ok(Some(crate::classes::class_value_for_public(&t)));
                     }
                 }
+                // gh #228: CPython namedtuple instances carry a __dict__ (the
+                // vendored functools.cached_property caches into it —
+                // platform.uname_result.processor requires it). Back it with
+                // the payload attrs (field values live there; extra writes
+                // like the cached_property cache persist identically).
+                if name == "__dict__" {
+                    return Ok(Some(Value::Dict(
+                        o.attrs.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                    )));
+                }
                 if let Some(v) = o
                     .attrs
                     .lock()
@@ -19811,7 +19885,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     .as_ref()
                     .and_then(|w| w.upgrade())
                 {
-                    if let Some(cv) = t.lookup_with_owner(name).map(|(v, _)| v) {
+                    if let Some((cv, owner_t)) = t.lookup_with_owner(name) {
                         if let Value::Obj(m) = &cv {
                             if m.kind == ap_obj::ObjKind::BuiltinFn {
                                 let bm = ap_obj::PyObject::with_self(
@@ -19823,6 +19897,70 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                                     Some(cv.clone());
                                 return Ok(Some(Value::Obj(bm)));
                             }
+                            // gh #228: plain PYTHON methods on a namedtuple
+                            // subclass must BIND (CPython: d.m() passes
+                            // self). Returning the bare function left the
+                            // caller feeding the instance as a CALL argument,
+                            // so D.m() died "missing 1 required positional
+                            // argument: 'self'" for any subclass method —
+                            // platform.py's uname_result.__iter__ shape.
+                            // method_owner rides too (zero-arg super() inside
+                            // the body — platform's __iter__ chains
+                            // super().__iter__()). CPython semantics: super()
+                            // starts after the DEFINING class (owner), not the
+                            // instance type — otherwise U's super().__iter__()
+                            // re-finds uname_result's own __iter__ and the
+                            // chain double-appends processor (7 fields).
+                            if m.kind == ap_obj::ObjKind::Function {
+                                let bm = ap_obj::PyObject::with_self(
+                                    ap_obj::ObjKind::BoundMethod,
+                                    name,
+                                    obj.clone(),
+                                );
+                                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(cv.clone());
+                                *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(Arc::downgrade(&owner_t));
+                                return Ok(Some(Value::Obj(bm)));
+                            }
+                            // gh #228: descriptor payloads (property — the
+                            // cached_property v0 mint — and friends) must fire
+                            // __get__ against the INSTANCE; returning them raw
+                            // printed `<__main__.cached_property object>` for
+                            // platform.uname().processor (platform.py's
+                            // uname_result.processor cached_property). This
+                            // covers BOTH shapes: native Descriptor objects
+                            // (descr_get) AND python-class descriptor
+                            // instances (the vendored functools.py
+                            // cached_property — a plain user class carrying
+                            // __get__, NOT ObjKind::Descriptor).
+                            if m.kind == ap_obj::ObjKind::Descriptor {
+                                return crate::classes::descr_get(
+                                    interp,
+                                    &cv,
+                                    obj,
+                                    &crate::classes::class_value_for_public(&t),
+                                )
+                                .map(Some);
+                            }
+                            if m.kind == ap_obj::ObjKind::UserInstance
+                                && crate::interp::has_descriptor_get_pub(interp, &cv)
+                            {
+                                let getf = {
+                                    match crate::classes::attr_get_opt(interp, &cv, "__get__") {
+                                        Ok(Some(f)) => f,
+                                        _ => return Ok(Some(cv)),
+                                    }
+                                };
+                                let cls_v = crate::classes::class_value_for_public(&t);
+                                return crate::interp::call_value_pub(
+                                    interp,
+                                    &getf,
+                                    &[obj.clone(), cls_v],
+                                    &[],
+                                )
+                                .map(Some);
+                            }
                         }
                         return Ok(Some(cv));
                     }
@@ -19833,71 +19971,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     let m =
                         ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
                     return Ok(Some(Value::Obj(m)));
-                }
-                // gh #230: a VENDORED exception instance (UserInstance of a
-                // runtime-defined SameFileError(Error) chain rooted at
-                // OSError) answers CPython's OSError attrs off its __args__
-                // when the class dict misses — the same constructor-args
-                // contract as the ObjKind::Exception arm below.
-                if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
-                    // Resolve the class payload by NAME through the runtime
-                    // class registry (user_class_values) — the instance's
-                    // own class_ref/type_ref are not reliably populated for
-                    // exception instances minted through the raise path.
-                    let mro_has_os_err = Some(current_interp_for_bindings()).map(|interp| {
-                        interp
-                            .user_class_values
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(o.name.as_str())
-                            .cloned()
-                            .and_then(|cv| match cv {
-                                Value::Obj(co) => co
-                                    .class_ref
-                                    .read()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .clone(),
-                                _ => None,
-                            })
-                            .map(|t| {
-                                let mut cur = Some(t);
-                                let mut hops = 0;
-                                while let Some(tt) = cur {
-                                    if tt.name == "OSError" {
-                                        return true;
-                                    }
-                                    hops += 1;
-                                    if hops > 12 {
-                                        return false;
-                                    }
-                                    cur = tt.bases.first().cloned();
-                                }
-                                false
-                            })
-                            .unwrap_or(false)
-                    });
-                    let mro_has_os_err = mro_has_os_err.unwrap_or(false);
-                    if mro_has_os_err {
-                        let args = {
-                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                            a.get(&Value::Str(PyString::new("__args__")))
-                                .or_else(|| a.get(&Value::Str(PyString::new("args"))))
-                        };
-                        let items: Vec<Value> = match args {
-                            Some(Value::Tuple(t)) => t.0.clone(),
-                            Some(Value::List(l)) => l.items().iter().cloned().collect(),
-                            _ => Vec::new(),
-                        };
-                        let idx = match name {
-                            "errno" => 0,
-                            "strerror" => 1,
-                            "filename" => 2,
-                            _ => 3,
-                        };
-                        return Ok(Some(
-                            items.get(idx).cloned().unwrap_or(Value::None),
-                        ));
-                    }
                 }
                 Ok(None)
             }
@@ -19927,44 +20000,13 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 )),
                 // T1-d (twisted waker wakeUp): OSError.errno/.strerror/
                 // .filename from the constructor args (errno first).
-                //
-                // gh #230: SameFileError.filename2 — CPython's
-                // shutil.copyfile(src, src) raises SameFileError with BOTH
-                // paths (filename=src, filename2=dst); the vendored module's
-                // differential asserts both. args[3] carries filename2.
-                "errno" | "strerror" | "filename" | "filename2" => {
+                "errno" | "strerror" | "filename" => {
                     let args = o.args.lock().unwrap_or_else(|p| p.into_inner());
                     let idx = match name {
                         "errno" => 0,
                         "strerror" => 1,
-                        "filename" => 2,
-                        _ => 3,
+                        _ => 2,
                     };
-                    // gh #230: the STATIC table misses VENDORED exception
-                    // classes (SameFileError(Error) defined by the vendored
-                    // shutil exec) — walk the instance's class MRO for the
-                    // OSError name instead.
-                    let mro_has_os_err = o
-                        .class_ref
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .map(|t| {
-                            let mut cur = Some(t.clone());
-                            let mut hops = 0;
-                            while let Some(tt) = cur {
-                                if tt.name == "OSError" {
-                                    return true;
-                                }
-                                hops += 1;
-                                if hops > 12 {
-                                    return false;
-                                }
-                                cur = tt.bases.first().cloned();
-                            }
-                            false
-                        })
-                        .unwrap_or(false);
                     let is_os_err = matches!(
                         o.name.as_str(),
                         "OSError"
@@ -19982,7 +20024,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // OSError subclass (waitpid ECHILD errno read;
                             // Popen._try_wait catches it).
                             | "ChildProcessError"
-                    ) || mro_has_os_err;
+                    );
                     if !is_os_err {
                         return Ok(None);
                     }
@@ -21247,6 +21289,18 @@ pub fn call_value_pub(
 ) -> EResult {
     let caller = Arc::new(Frame::new_module(interp.globals.clone()));
     call_value(interp, &caller, f, args, kwargs)
+}
+
+/// gh #228: does `v` carry a `__get__` (python-class descriptor instance —
+/// the vendored functools.cached_property)? BoundMethod/BuiltinFn/Function
+/// objects do NOT count (a plain function IS a descriptor in CPython, but
+/// instance reads bind it instead — the caller handles that shape first).
+pub fn has_descriptor_get_pub(interp: &Arc<Interpreter>, v: &Value) -> bool {
+    matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance)
+        && matches!(
+            crate::classes::attr_get_opt(interp, v, "__get__"),
+            Ok(Some(_))
+        )
 }
 
 /// kwargs-free variant for native-object dispatch (functools._lru_wrapper).
