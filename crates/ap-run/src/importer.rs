@@ -2746,6 +2746,15 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     }
                 }
                 let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+                // gh #243: for WHOLESALE modules the view below is REPLACED
+                // by loaded.ns — the marker must live on the SHARED ns or it
+                // is wiped the moment the share lands (shutil/random showed
+                // _ap_vendored_augmented False post-import).
+                if wholesale {
+                    let _ = loaded
+                        .ns
+                        .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
             }
             // gh #232: wholesale augment MUST share the namespace — the
             // vendored functions' globals are loaded.ns, and CPython

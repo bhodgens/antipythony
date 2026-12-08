@@ -10879,6 +10879,15 @@ fn call_type_ctor(
         }
         return Ok(Value::Obj(o));
     }
+    // gh #243 (random wholesale augment): os.terminal_size is bound as the
+    // interned named-tuple TYPE (ns_const over the fn1 marker); vendored
+    // shutil.get_terminal_size constructs os.terminal_size((cols, lines))
+    // — route the Type call to call_os's terminal_size ctor arm (the same
+    // NamedTuple instance shape os.get_terminal_size returns).
+    if name == "terminal_size" {
+        return crate::builtins_modules::call_os("terminal_size", args, &[])
+            .unwrap_or_else(|| Ok(Value::None));
+    }
     // 02.08-c fix: string.Formatter / string.Template — the native string
     // module surface interned name-Types (logging imports Formatter at module
     // scope and instantiates it). v0 ctor: a Namespace instance whose methods
