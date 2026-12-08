@@ -98,6 +98,53 @@ struct DictProbeRow {
     value: Option<Value>,
 }
 
+/// P09 tier-1 Stage C2 (gh #196 multi-key extension): ONE committed
+/// multi-key row of the reader-private per-site TABLE (`PROBE_ROWS`,
+/// `MK_SLOTS` wide). GC-OWNERSHIP BY CONSTRUCTION: no Gc handle is
+/// stored — `dict_stamp`/`ka`/`kh` are raw addresses or smi payloads,
+/// `value_raw` is the smi RESULT as a raw i64 (never a `Value`). The
+/// dict's own storage owns the real value; the cache holds a validated
+/// copy of the read answer only.
+struct MkRow {
+    /// `Gc<PyDict>` payload address at commit time (same posture as the
+    /// mono row: address reuse is fenced by the epoch gate — a NEW dict
+    /// reusing the address starts at epoch 0, a stale row carries the
+    /// old dict's epoch, compare fails).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit (validation token).
+    epoch: u64,
+    /// Key class (1 = Smi payload) — currently only the Smi arm admits
+    /// (Stage C2 scope); Str keys keep the mono/locked path.
+    kind: u8,
+    /// Key identity: smi payload for kind 1.
+    ka: u64,
+    /// The committed answer as a RAW smi payload.
+    value_raw: i64,
+}
+
+/// Stage C2 table width (per-site, reader-private): 64 entries x 40B
+/// ~= 2.5KiB per site per thread, allocated lazily on first commit and
+/// retained for the thread's life (die-with-region posture; the mono
+/// row predates it and stays untouched). Direct-mapped on
+/// (dict_stamp ^ key ^ h) — collisions evict (the loser re-commits).
+const MK_SLOTS: usize = 64;
+const MK_WAY: usize = 2;
+/// Total table slots = sets x ways.
+const MK_TABLE_SLOTS: usize = MK_SLOTS * MK_WAY;
+
+/// Stage C2 diagnostic counters `(mk_hits, mk_locked)` — the
+/// APX_DICT_PROBE_STATS line extended with the multi-key row's own
+/// hit/locked tally (same thread-local aggregation posture as
+/// `probe_cache_stats`).
+pub fn mk_probe_stats() -> (u64, u64) {
+    MK_PROBE_STATS.with(|c| *c.borrow())
+}
+
+thread_local! {
+    static MK_PROBE_STATS: std::cell::RefCell<(u64, u64)> =
+        const { std::cell::RefCell::new((0, 0)) };
+}
+
 /// Stage C per-dict cache word: `committed` = committing thread's
 /// row-epoch + 1, Release-stored; readers Acquire-load it as the cheap
 /// pre-filter before the full validation (which re-loads the LIVE epoch
@@ -1165,7 +1212,10 @@ impl PyDict {
         // Stage C: drop this thread's committed VALUE handle when the
         // epoch moves (retention bound — see clear_probe_row; correctness
         // is independent: any surviving stale row fails epoch validation).
+        // Stage C2: same retention bound for the multi-key table (its
+        // rows hold raw smis, so this is purely cache-hygiene).
         Self::clear_probe_row();
+        Self::clear_mk_rows();
         self.epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1434,6 +1484,170 @@ impl PyDict {
         PROBE_ROW.with(|cell| {
             if let Some(row) = cell.borrow_mut().as_mut() {
                 row.value = None;
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // P09 tier-1 Stage C2 (gh #196): MULTI-KEY probe cache — the same
+    // sound committed-row protocol as the mono-key cache, with a small
+    // bounded reader-private TABLE instead of one row, so a loop
+    // iterating many DISTINCT keys (the P09 bench shapes, hit-rate 0%
+    // on the mono cache) is served lock-free too.
+    //
+    // SCOPE (deliberately narrower than the mono cache): Smi keys only.
+    // The cached answer is a RAW smi payload — no Gc handle is stored
+    // anywhere (the documented FeedbackCell/Gc-ownership hazard is
+    // avoided by construction; the dict's own storage owns the value).
+    // Str keys keep the mono/locked path (hash is memoized; a str-key
+    // identity stamp would need an liveness-proofed table entry —
+    // revisit after the smi arm proves the protocol under the stress
+    // gate). Obj/tuple/Float/etc. ride the locked abstain/replay path
+    // unchanged (#172 discipline).
+    //
+    // PROTOCOL (identical invariants to the mono row — see
+    // NEXT-P09-TIER1C.md §3 and bump_epoch): a row is committed ONLY
+    // with an answer fully derived UNDER the state guard by a prior
+    // locked read; a reader serves it only after exact equality of
+    // (dict ptr id, LIVE Acquire epoch, key smi payload). Writers bump
+    // the epoch Release under the guard, so a stale row can only ever
+    // FAIL validation and degrade to the locked path (retry, never a
+    // wrong answer). NOT a raw unlocked read of Mutex-guarded memory —
+    // the DATA-RACE shape the Stage C leaf rejected stays rejected.
+    // -------------------------------------------------------------------
+
+    #[inline]
+    fn mk_index(dict_stamp: u64, ka: u64, h: u64) -> usize {
+        // Fx-style fibred mix (namehash hash64 posture): cheap, no
+        // multiply-high dependency, avalanche over (dict, key, hash).
+        let mut x = dict_stamp ^ ka.rotate_left(17) ^ h.rotate_left(33);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        x ^= x >> 13;
+        ((x >> 1) as usize) & (MK_SLOTS - 1)
+    }
+
+    /// The multi-key read terminal: `Some(smi)` on a validated hit,
+    /// `None` = miss or not-admitted (caller falls back to the locked
+    /// helper verbatim). Commits after a locked hit so the NEXT access
+    /// of this (dict, key) pair is lock-free. The commit-word
+    /// pre-filter (`probe_cache.committed`) is SHARED with the mono
+    /// cache — it means "some committed row exists for exactly this
+    /// (dict, epoch)", which is precisely this table's validity gate.
+    #[inline]
+    pub fn mk_probe_get_hashed(&self, key: &Value, h: u64) -> Option<i64> {
+        use std::sync::atomic::Ordering;
+        // Admission: Smi keys only (see the block header for scope).
+        let (ka, _raw) = match key {
+            Value::Int(Int::Smi(v)) => (*v as u64, *v),
+            _ => return None,
+        };
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        if c != 0 {
+            let epoch = self.mutation_epoch();
+            if c - 1 == epoch {
+                let dict_stamp = self as *const PyDict as usize as u64;
+                let set = Self::mk_index(dict_stamp, ka, h);
+                let base = set * MK_WAY;
+                let hit = PROBE_ROWS.with(|cell| {
+                    let table = cell.borrow();
+                    if let Some(t) = table.as_ref() {
+                        for w in 0..MK_WAY {
+                            if let Some(r) = t[base + w].as_ref() {
+                                if r.kind == 1
+                                    && r.dict_stamp == dict_stamp
+                                    && r.epoch == epoch
+                                    && r.ka == ka
+                                {
+                                    return Some(r.value_raw);
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(v) = hit {
+                    if probe_stats_enabled() {
+                        MK_PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                    }
+                    return Some(v);
+                }
+            }
+        }
+        if probe_stats_enabled() {
+            MK_PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+        }
+        // Locked fallback (exact semantics — the identical helper the
+        // seam ran before this cache existed); on a hit, commit.
+        let v = self.get_hashed(key, h)?;
+        let served = match &v {
+            Value::Int(Int::Smi(sv)) => Some(*sv),
+            _ => None,
+        };
+        if let Some(sv) = served {
+            self.mk_commit(key, h, sv);
+            return Some(sv);
+        }
+        None
+    }
+
+    /// Commit a multi-key row for THIS thread after a locked hit.
+    /// Called WITHOUT the state guard (the caller just returned from
+    /// `get_hashed`): sound because the table is reader-private and
+    /// every consumer re-validates (dict ptr, LIVE epoch, key stamp).
+    /// Stamps the CURRENT epoch (the locked read just observed the
+    /// post-mutation dict; no bump by this thread can interleave before
+    /// the store). A commit racing a concurrent mutation stamps a stale
+    /// epoch and can only produce a row that FAILS validation.
+    fn mk_commit(&self, key: &Value, h: u64, sv: i64) {
+        use std::sync::atomic::Ordering;
+        let Value::Int(Int::Smi(kv)) = key else {
+            return;
+        };
+        let ka = *kv as u64;
+        let epoch = self.mutation_epoch();
+        let dict_stamp = self as *const PyDict as usize as u64;
+        let set = Self::mk_index(dict_stamp, ka, h);
+        let base = set * MK_WAY;
+        let row = MkRow {
+            dict_stamp,
+            epoch,
+            kind: 1,
+            ka,
+            value_raw: sv,
+        };
+        PROBE_ROWS.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let t = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            // 2-way set: fill an empty way first; else overwrite way 0
+            // (bounded, self-balancing enough for the direct-mapped
+            // posture — collisions evict and re-commit).
+            let slot = if t[base].is_none() {
+                base
+            } else if t[base + 1].is_none() {
+                base + 1
+            } else {
+                base
+            };
+            t[slot] = Some(row);
+        });
+        // Publish the pre-filter: committed == epoch + 1, Release
+        // (shared word with the mono cache — same meaning, same
+        // pairing; see ProbeCache).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drop this thread's multi-key VALUE payloads (retention bound
+    /// only; correctness is the epoch gate). Called from `bump_epoch`
+    /// (under the state guard) alongside the mono row clear.
+    fn clear_mk_rows() {
+        PROBE_ROWS.with(|cell| {
+            if let Some(t) = cell.borrow_mut().as_mut() {
+                for row in t.iter_mut() {
+                    *row = None;
+                }
             }
         });
     }
@@ -2278,6 +2492,19 @@ thread_local! {
 std::thread_local! {
     static PROBE_ROW: std::cell::RefCell<Option<Box<DictProbeRow>>> =
         std::cell::RefCell::new(None);
+}
+
+// P09 tier-1 Stage C2: the reader-PRIVATE multi-key row table (per-site
+// bounded, die-with-thread). 64 x 2 ways of `Option<MkRow>`; allocated
+// lazily on first commit. Reader-private by construction (same posture
+// as PROBE_ROW): no other thread reads or writes it, so no
+// synchronization on the table itself — every consumer re-validates
+// (dict ptr id, LIVE epoch, key stamp) before serving. See
+// `PyDict::mk_probe_get_hashed`.
+std::thread_local! {
+    static PROBE_ROWS: std::cell::RefCell<
+        Option<Box<[Option<MkRow>; MK_TABLE_SLOTS]>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 fn str_key_hash_raw(name: &str) -> i64 {

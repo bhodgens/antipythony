@@ -445,6 +445,18 @@ pub fn init_tier(explicit: Option<&str>) {
                 }
             }
         }
+        // P09 tier-1 Stage C2: the MULTI-KEY probe cache first — the
+        // 32k-distinct-key loop shapes the mono-key cache serves at 0%.
+        // Smi keys only; the answer (a raw smi) is reboxed on serve. On
+        // a miss/not-admitted the mono-key cache (repeated-key shapes)
+        // and then the locked helper run EXACTLY as before, so KeyError
+        // and every non-smi class keep their byte-exact rendering below.
+        // APX_DICT_PROBE_CACHE=0 disables the whole ladder (A/B+gates).
+        if probe_cache_enabled() {
+            if let Some(smi_v) = d.mk_probe_get_hashed(k, h) {
+                return Ok(Value::Int(ap_obj::Int::Smi(smi_v)));
+            }
+        }
         // P09 tier-1 Stage C: the mono-key probe cache (the boxed path's
         // lock-free terminal). Same contract as get_hashed (hash
         // pre-validated above; V053 NaN scan already done); Smi/Str keys
@@ -1391,10 +1403,12 @@ pub fn report_line() {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
     }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
-    // lock-free-serve share of eligible dict reads).
+    // lock-free-serve share of eligible dict reads). Stage C2: the
+    // multi-key table's own tally (the distinct-key bench shapes).
     if ap_obj::dict::probe_stats_enabled() {
         let (h, m) = ap_obj::dict::probe_cache_stats();
-        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m}");
+        let (mh, mm) = ap_obj::dict::mk_probe_stats();
+        eprintln!("[DICT-PROBE-CACHE] hits={h} locked={m} mk_hits={mh} mk_locked={mm}");
     }
     // 02.05e: the background driver's tier-state histogram (only when the
     // driver was actually started this run).
