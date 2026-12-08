@@ -1344,10 +1344,7 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
         s("_cache2"),
         Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
     );
-    let _ = ns.set(
-        s("_compile"),
-        marker(&format!("re._compile")),
-    );
+    let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
     let _ = ns.set(
         s("_compile_template"),
         marker(&format!("re._compile_template")),
@@ -2477,31 +2474,13 @@ fn build_shutil(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
-fn build_locale(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("locale");
-    for n in [
-        "normalize",
-        "getdefaultlocale",
-        "getlocale",
-        "setlocale",
-        "getpreferredencoding",
-        "getencoding",
-        "strxfrm",
-        "strcoll",
-        "resetlocale",
-        "getdefaultencoding",
-        "setlocale",
-    ] {
-        fn1(&ns, "locale", n);
-    }
-    ns_const(&ns, "LC_ALL", i(0));
-    ns_const(&ns, "LC_COLLATE", i(1));
-    ns_const(&ns, "LC_CTYPE", i(2));
-    ns_const(&ns, "LC_MONETARY", i(3));
-    ns_const(&ns, "LC_NUMERIC", i(4));
-    ns_const(&ns, "LC_TIME", i(5));
-    ns_const(&ns, "CHAR_MAX", i(127));
-    finish(m, ns)
+/// gh #226 completion: the full locale surface now lives in
+/// `locale_face` (constants + localeconv/nl_langinfo + pure-layer
+/// helpers + the real libc setlocale bridge); this shim keeps the
+/// registry seam. gettext._expand_lang still needs locale.normalize;
+/// argparse's gettext chain pulls it in at unittest.main.
+fn build_locale(i: &crate::frame::Interpreter) -> Value {
+    crate::locale_face::build_locale(i)
 }
 
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
@@ -2712,7 +2691,12 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     for n in ["deque"] {
         let _ = ns.set(s(n), interned_type_pub(n));
     }
-    for n in ["_count_elements", "_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
+    for n in [
+        "_count_elements",
+        "_deque_iterator",
+        "_deque_reverse_iterator",
+        "_tuplegetter",
+    ] {
         fn1(&ns, "_collections", n);
     }
     // CPython dunder quartet on the _collections face (new_module supplies
@@ -13879,9 +13863,9 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
             }
             "get_clock_info" => {
                 let obj = PyObject::new(ap_obj::ObjKind::Namespace, "clock_info");
-                let clock = args
-                    .first()
-                    .ok_or_else(|| raise("TypeError", "get_clock_info() missing required argument"))?;
+                let clock = args.first().ok_or_else(|| {
+                    raise("TypeError", "get_clock_info() missing required argument")
+                })?;
                 let cname = match clock {
                     Value::Str(p) => p.as_str().to_string(),
                     other => {
@@ -13904,10 +13888,7 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                         "monotonic" | "perf_counter" => ("mach_absolute_time()", false),
                         "time" => ("clock_gettime(CLOCK_REALTIME)", true),
                         other => {
-                            return Err(raise(
-                                "ValueError",
-                                format!("no clock info for {}", other),
-                            ))
+                            return Err(raise("ValueError", format!("no clock info for {}", other)))
                         }
                     };
                     let monotonic = cname != "time";
@@ -14045,7 +14026,8 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                         // CPython: value must fit time_t (32-bit on darwin)
                         // else OverflowError "signed integer is greater than
                         // maximum".
-                        let v = as_int_i64(args.first().ok_or_else(|| raise("TypeError", "missing"))?)?;
+                        let v =
+                            as_int_i64(args.first().ok_or_else(|| raise("TypeError", "missing"))?)?;
                         if v > i32::MAX as i64 || v < i32::MIN as i64 {
                             return Err(raise(
                                 "OverflowError",
@@ -14067,10 +14049,7 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let f9 = civil_fields(epoch + live_local_offset(epoch));
                 Ok(Value::Str(PyString::new(asctime_str(&f9))))
             }
-            _ => Err(raise(
-                "SystemError",
-                format!("time fn {name} unbound"),
-            )),
+            _ => Err(raise("SystemError", format!("time fn {name} unbound"))),
         }
     })();
     let _ = kwargs;
@@ -14167,9 +14146,7 @@ fn clock_id_arg(v: &Value, fname: &str) -> Result<libc::clockid_t, Flow> {
 /// Invalid argument for bad ids on getres; EPERM [Errno 1] for unprivileged
 /// settime at REALTIME).
 fn clock_errno_flow(fname: &str) -> Flow {
-    let eno = std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(0) as i64;
+    let eno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as i64;
     let _ = fname;
     Flow::Raise(ExceptionValue::new(
         os_error_subclass_for_errno(eno).unwrap_or("OSError"),
@@ -14180,10 +14157,8 @@ fn clock_errno_flow(fname: &str) -> Flow {
 /// Mach timebase tick as seconds (darwin CLOCK_*_RAW resolution,
 /// ~4.1666e-08 / 4.2e-08 depending on the report route).
 fn mach_timebase_tick_secs() -> f64 {
-    let mut numer: libc::mach_timebase_info_data_t = libc::mach_timebase_info_data_t {
-        numer: 0,
-        denom: 0,
-    };
+    let mut numer: libc::mach_timebase_info_data_t =
+        libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
     // SAFETY: mach_timebase_info with a valid out-struct; never fails with
     // non-null outputs on darwin.
     let rc = unsafe { libc::mach_timebase_info(&mut numer) };
@@ -14291,44 +14266,24 @@ fn asctime_fields(v: &Value) -> Result<[i64; 9], Flow> {
                 match attrs.get(&s(n)) {
                     Some(x) => out.push(x.clone()),
                     None => {
-                        return Err(raise(
-                            "TypeError",
-                            "asctime(): illegal time tuple argument",
-                        ))
+                        return Err(raise("TypeError", "asctime(): illegal time tuple argument"))
                     }
                 }
             }
             out
         }
         Value::Tuple(t) => t.0.clone(),
-        Value::List(l) => l
-            .items()
-            .iter()
-            .map(|x| x.clone())
-            .collect::<Vec<Value>>(),
-        _ => {
-            return Err(raise(
-                "TypeError",
-                "asctime(): illegal time tuple argument",
-            ))
-        }
+        Value::List(l) => l.items().iter().map(|x| x.clone()).collect::<Vec<Value>>(),
+        _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
     };
     if items.len() < 9 {
-        return Err(raise(
-            "TypeError",
-            "asctime(): illegal time tuple argument",
-        ));
+        return Err(raise("TypeError", "asctime(): illegal time tuple argument"));
     }
     let mut f9 = [0i64; 9];
     for (idx, x) in items.iter().take(9).enumerate() {
         match x {
             Value::Int(_) => f9[idx] = as_int_i64(&x)?,
-            _ => {
-                return Err(raise(
-                    "TypeError",
-                    "asctime(): illegal time tuple argument",
-                ))
-            }
+            _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
         }
     }
     Ok(f9)
@@ -19299,8 +19254,9 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             if let Value::Obj(mo) = &m {
                 if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                     if let Some(f) = ns.get(&s(name)) {
-                        let frame =
-                            std::sync::Arc::new(crate::frame::Frame::new_module(interp.globals.clone()));
+                        let frame = std::sync::Arc::new(crate::frame::Frame::new_module(
+                            interp.globals.clone(),
+                        ));
                         return Some(crate::interp::call_value_frame_pub(
                             &interp, &frame, &f, args, kwargs,
                         ));
@@ -19308,7 +19264,10 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
             }
         }
-        return Some(Err(raise("SystemError", format!("base64 fn {name} unbound"))));
+        return Some(Err(raise(
+            "SystemError",
+            format!("base64 fn {name} unbound"),
+        )));
     }
     // Leaf 01-base64-simd: these arms are now EXACT ports of CPython 3.14
     // Lib/base64.py — thin wrappers over the binascii a2b/b2a state machine
@@ -22853,44 +22812,15 @@ pub fn call_native(
             Some(r)
         }
         "locale" => {
-            let r: BResult = match fname {
-                "normalize" => {
-                    // v0: identity over common aliases ("C" stays "C").
-                    let loc = match args.first() {
-                        Some(v) => crate::builtins::py_str_of(v).unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    let out = match loc.as_str() {
-                        "C" | "C.UTF-8" | "POSIX" | "en" | "en_US" => loc.clone(),
-                        "" => "C".to_string(),
-                        other => other.to_string(),
-                    };
-                    Ok(s(out))
-                }
-                "getdefaultlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "getlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "setlocale" => Ok(s("C")),
-                "getpreferredencoding" | "getencoding" => Ok(s("UTF-8")),
-                "getdefaultencoding" => Ok(s("utf-8")),
-                "strxfrm" => Ok(args.first().cloned().unwrap_or(Value::None)),
-                "strcoll" => {
-                    let a = args.first().cloned().unwrap_or(Value::None);
-                    let b = args.get(1).cloned().unwrap_or(Value::None);
-                    let (sa, sb) = (
-                        crate::builtins::py_str_of(&a).unwrap_or_default(),
-                        crate::builtins::py_str_of(&b).unwrap_or_default(),
-                    );
-                    Ok(i(match sa.cmp(&sb) {
-                        std::cmp::Ordering::Less => -1,
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 1,
-                    }))
-                }
-                "resetlocale" => Ok(Value::None),
-                _ => Err(raise(
+            // gh #226: the full face lives in locale_face (localeconv/
+            // nl_langinfo/Error + constants + pure-layer helpers + the
+            // real libc setlocale bridge). On a name miss this arm is
+            // the "not handled" AttributeError face.
+            let Some(r) = crate::locale_face::call_locale(fname, args, kwargs) else {
+                return Some(Err(raise(
                     "AttributeError",
                     format!("module 'locale' has no attribute '{fname}'"),
-                )),
+                )));
             };
             Some(r)
         }
@@ -29620,7 +29550,10 @@ fn build_importlib(interp: &crate::frame::Interpreter) -> Value {
     // _RELOADING: the module-level dict of in-progress reloads.
     let _ = ns.set(
         s("_RELOADING"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "importlib._RELOADING")),
+        Value::Obj(PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            "importlib._RELOADING",
+        )),
     );
     // T1 (scrapy fix pass): expose __path__ = the vendored importlib package
     // dir so `import importlib.resources` (scrapy.utils.misc) can resolve the
