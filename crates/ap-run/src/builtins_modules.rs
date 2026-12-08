@@ -29,6 +29,11 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+// gh #214: UCD 16.0.0 tables generated from the CPython 3.14 oracle
+// (tests/corpus/gh214/gen_tables.py).
+mod gh214_names;
+mod gh214_tables;
+
 use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
 use ap_obj::dict::PyDict;
@@ -2705,14 +2710,56 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
-/// T1 (w3lib.url): unicodedata — only the normalize() surface the vendored
-/// URL-cleanup path calls (NFC/NFD/NFKC/NFKD). Rust's unicode-normalization
-/// implements the same Unicode algorithms CPython's C module does.
+/// gh #214: the full 15-name public face — normalize/category (pre-existing)
+/// + name/lookup/bidirectional/combining/decimal/digit/numeric/decomposition/
+/// east_asian_width/mirrored/is_normalized/ucd_3_2_0/UCD, backed by the
+/// UCD 16.0.0 tables generated from the CPython 3.14 oracle
+/// (tests/corpus/gh214/gen_tables.py -> builtins_modules/gh214_names.rs /
+/// gh214_tables.rs).
 fn build_unicodedata(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("unicodedata");
-    fn1(&ns, "unicodedata", "normalize");
-    fn1(&ns, "unicodedata", "category");
+    for f in [
+        "normalize",
+        "category",
+        "name",
+        "lookup",
+        "bidirectional",
+        "combining",
+        "decimal",
+        "digit",
+        "numeric",
+        "decomposition",
+        "east_asian_width",
+        "mirrored",
+        "is_normalized",
+    ] {
+        fn1(&ns, "unicodedata", f);
+    }
     ns_const(&ns, "unidata_version", s("16.0.0"));
+    // CPython: ucd_3_2_0 is a singleton object with the 3.2-UCD accessor
+    // methods; UCD is its class. Our face exposes the same names.
+    let ucd = PyObject::new(ap_obj::ObjKind::Namespace, "UCD");
+    fn1(&ns, "unicodedata", "ucd_3_2_0");
+    {
+        let ucd_attrs = ucd.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for f in [
+            "name",
+            "lookup",
+            "category",
+            "bidirectional",
+            "combining",
+            "mirrored",
+            "east_asian_width",
+            "decomposition",
+            "digit",
+            "decimal",
+            "numeric",
+        ] {
+            let _ = ucd_attrs.set(s(f), marker("unicodedata.ucd_3_2_0"));
+        }
+    }
+    let _ = ns.set(s("ucd_3_2_0"), Value::Obj(ucd));
+    let _ = ns.set(s("UCD"), s("<class 'unicodedata.UCD'>"));
     finish(m, ns)
 }
 
@@ -5012,6 +5059,10 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    // gh #214: the property faces (name/lookup/bidi/combining/numeric/...).
+    if let Some(r) = gh214_property(name, args, _kwargs) {
+        return Some(r);
+    }
     // 02.08-c: category(ch) — a compact general-category table over ASCII +
     // Latin-1 + common punctuation/symbol ranges; Cc for controls, Cn
     // (unassigned) elsewhere outside the covered planes. charset_normalizer
@@ -5071,10 +5122,7 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         }
     };
     if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-        return Some(Err(raise(
-            "ValueError",
-            format!("invalid normalization form {form}"),
-        )));
+        return Some(Err(raise("ValueError", "invalid normalization form")));
     }
     if !text.has_surrogates() {
         let out: String = nf(text.as_str());
@@ -5108,6 +5156,523 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         out.extend_from_slice(nf(&seg).as_bytes());
     }
     Some(Ok(Value::Str(PyString::from_wtf8(out))))
+}
+
+
+// ---------------------------------------------------------------------------
+// gh #214: unicodedata name/property faces (UCD 16.0.0 tables, generated from
+// the CPython 3.14 oracle by tests/corpus/gh214/gen_tables.py).
+// ---------------------------------------------------------------------------
+
+/// Algorithmic CJK-ideograph name ranges (synthesized, not tabled).
+fn gh214_is_cjk_ideo(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+/// Binary search the sorted NAMES_CP table; the blob line at the same index is
+/// the name (NAMES_BLOB newline-joined, one name per entry, NAMES_IDX holding
+/// the byte offsets).
+fn gh214_blob_name(cp: u32) -> Option<&'static str> {
+    let idx = gh214_names::NAMES_CP.binary_search(&cp).ok()?;
+    let blob: &'static str = gh214_names::NAMES_BLOB;
+    let start = gh214_names::NAMES_IDX[idx] as usize;
+    let end = if idx + 1 < gh214_names::NAMES_IDX.len() {
+        gh214_names::NAMES_IDX[idx + 1] as usize - 1
+    } else {
+        blob.len()
+    };
+    blob.get(start..end)
+}
+
+/// Hangul syllable spelling tables (CPython's exact transliteration).
+const GH214_L_LETTERS: [&str; 19] = [
+    "G", "GG", "N", "D", "DD", "R", "M", "B", "BB", "S", "SS", "", "J", "JJ", "C", "K", "T", "P",
+    "H",
+];
+const GH214_V_LETTERS: [&str; 21] = [
+    "A", "AE", "YA", "YAE", "EO", "E", "YEO", "YE", "O", "WA", "WAE", "OE", "YO", "U", "WEO", "WE",
+    "WI", "YU", "EU", "YI", "I",
+];
+const GH214_T_LETTERS: [&str; 28] = [
+    "", "G", "GG", "GS", "N", "NJ", "NH", "D", "L", "LG", "LM", "LB", "LS", "LT", "LP", "LH", "M",
+    "B", "BS", "S", "SS", "NG", "J", "C", "K", "T", "P", "H",
+];
+
+fn gh214_hangul_syllable_name(cp: u32) -> Option<String> {
+    if !(0xAC00..=0xD7A3).contains(&cp) {
+        return None;
+    }
+    let idx = cp - 0xAC00;
+    let l = (idx / 588) as usize;
+    let v = ((idx % 588) / 28) as usize;
+    let t = (idx % 28) as usize;
+    let mut n = String::from("HANGUL SYLLABLE ");
+    n.push_str(GH214_L_LETTERS[l]);
+    n.push_str(GH214_V_LETTERS[v]);
+    n.push_str(GH214_T_LETTERS[t]);
+    Some(n)
+}
+
+/// CPython unicodedata.name(): algorithmic ranges synthesized, real names from
+/// the table, everything else None (caller raises ValueError / default).
+fn gh214_name(cp: u32) -> Option<String> {
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        return gh214_hangul_syllable_name(cp);
+    }
+    if gh214_is_cjk_ideo(cp) {
+        return Some(format!("CJK UNIFIED IDEOGRAPH-{cp:X}"));
+    }
+    gh214_blob_name(cp).map(|x| x.to_string())
+}
+
+fn gh214_bidi(cp: u32) -> &'static str {
+    for (s, e, v) in gh214_tables::BIDI_RUNS {
+        if cp >= *s && cp <= *e {
+            return v;
+        }
+    }
+    ""
+}
+
+fn gh214_combining(cp: u32) -> i64 {
+    for (s, e, v) in gh214_tables::COMB_RUNS {
+        if cp >= *s && cp <= *e {
+            return v.parse::<i64>().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn gh214_eaw(cp: u32) -> &'static str {
+    for (s, e, v) in gh214_tables::EAW_RUNS {
+        if cp >= *s && cp <= *e {
+            return v;
+        }
+    }
+    "N"
+}
+
+fn gh214_mirrored(cp: u32) -> bool {
+    for (s, e, v) in gh214_tables::MIRR_RUNS {
+        if cp >= *s && cp <= *e {
+            return *v != 0;
+        }
+    }
+    false
+}
+
+fn gh214_one_char(args: &[Value], fname: &str) -> Result<u32, Flow> {
+    // CPython: exactly one code point; a lone surrogate still carries a code
+    // point through the WTF-8 carrier and answers from the property tables.
+    // Error taxonomy (probed vs CPython 3.14.7):
+    // - name/decimal/digit/numeric: "<f> expected at least 1 argument, got 0",
+    //   "<f>() argument 1 must be a unicode character, not <type>"
+    // - the property faces: "unicodedata.<f>() takes exactly one argument
+    //   (N given)", "<f>() argument must be a unicode character, not <type>"
+    let name_family = matches!(fname, "name" | "decimal" | "digit" | "numeric");
+    if args.is_empty() {
+        return Err(raise(
+            "TypeError",
+            if name_family {
+                format!("{fname} expected at least 1 argument, got 0")
+            } else {
+                format!("unicodedata.{fname}() takes exactly one argument (0 given)")
+            },
+        ));
+    }
+    if args.len() != 1 && !name_family {
+        return Err(raise(
+            "TypeError",
+            format!(
+                "unicodedata.{fname}() takes exactly one argument ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let cps = match args.first() {
+        Some(Value::Str(x)) => x.code_points(),
+        Some(other) => {
+            return Err(raise(
+                "TypeError",
+                if name_family {
+                    format!(
+                        "{fname}() argument 1 must be a unicode character, not {}",
+                        other.type_name()
+                    )
+                } else {
+                    format!(
+                        "{fname}() argument must be a unicode character, not {}",
+                        other.type_name()
+                    )
+                },
+            ))
+        }
+        None => unreachable!(),
+    };
+    if cps.len() != 1 {
+        return Err(raise(
+            "TypeError",
+            if name_family {
+                format!(
+                    "{fname}(): argument 1 must be a unicode character, not a string of length {}",
+                    cps.len()
+                )
+            } else {
+                format!(
+                    "{fname}(): argument must be a unicode character, not a string of length {}",
+                    cps.len()
+                )
+            },
+        ));
+    }
+    Ok(cps[0])
+}
+
+/// decimal/digit table probe; the optional `default` is args[1].
+fn gh214_num(args: &[Value], fname: &str, table: &[(u32, i32)]) -> Option<BResult> {
+    let missing_text = if fname == "decimal" {
+        "not a decimal"
+    } else {
+        "not a digit"
+    };
+    let cp = match gh214_one_char(args, fname) {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    let found = table
+        .binary_search_by_key(&cp, |&(c, _)| c)
+        .ok()
+        .map(|idx| table[idx].1 as i64);
+    match found {
+        Some(v) => Some(Ok(i(v))),
+        None => match args.get(1) {
+            Some(d) => Some(Ok(d.clone())),
+            None => Some(Err(raise("ValueError", missing_text))),
+        },
+    }
+}
+
+/// The gh #214 property faces, dispatched BEFORE the normalize arm.
+fn gh214_property(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    match name {
+        "name" => {
+            let cp = match gh214_one_char(args, "name") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            match gh214_name(cp) {
+                Some(n) => Some(Ok(s(n))),
+                None => match args.get(1) {
+                    Some(d) => Some(Ok(d.clone())),
+                    None => Some(Err(raise("ValueError", "no such name"))),
+                },
+            }
+        }
+        "lookup" => {
+            let raw = match args.first() {
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                // CPython quirk: lookup(int) asks for a bytes-like object.
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("a bytes-like object is required, not '{}'", other.type_name()),
+                    )))
+                }
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "lookup expected at least 1 argument, got 0",
+                    )))
+                }
+            };
+            if let Some(v) = gh214_lookup(&raw) {
+                return Some(Ok(s(v)));
+            }
+            // CPython: KeyError whose message is the QUOTED name string.
+            Some(Err(raise(
+                "KeyError",
+                format!("undefined character name '{raw}'"),
+            )))
+        }
+        "bidirectional" => {
+            let cp = match gh214_one_char(args, "bidirectional") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(s(gh214_bidi(cp))))
+        }
+        "combining" => {
+            let cp = match gh214_one_char(args, "combining") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(i(gh214_combining(cp))))
+        }
+        "east_asian_width" => {
+            let cp = match gh214_one_char(args, "east_asian_width") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(s(gh214_eaw(cp))))
+        }
+        "mirrored" => {
+            let cp = match gh214_one_char(args, "mirrored") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            // CPython answers an INT (1/0), not bool.
+            Some(Ok(i(gh214_mirrored(cp) as i64)))
+        }
+        "decimal" => gh214_num(args, "decimal", gh214_tables::DECIMAL),
+        "digit" => gh214_num(args, "digit", gh214_tables::DIGIT),
+        "numeric" => {
+            let cp = match gh214_one_char(args, "numeric") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            let found = gh214_tables::NUMERIC
+                .binary_search_by_key(&cp, |&(c, _)| c)
+                .ok()
+                .map(|idx| gh214_tables::NUMERIC[idx].1);
+            match found {
+                Some(txt) => {
+                    // Whole values answer int-valued floats (CPython: 5.0);
+                    // fractions answer the true quotient.
+                    if let Ok(w) = txt.parse::<i64>() {
+                        return Some(Ok(Value::Float(w as f64)));
+                    }
+                    if let Some((n, d)) = txt.split_once('/') {
+                        if let (Ok(nv), Ok(dv)) = (n.parse::<f64>(), d.parse::<f64>()) {
+                            return Some(Ok(Value::Float(nv / dv)));
+                        }
+                    }
+                    match txt.parse::<f64>() {
+                        Ok(v) => Some(Ok(Value::Float(v))),
+                        Err(_) => Some(Err(raise("ValueError", "not a numeric character"))),
+                    }
+                }
+                None => match args.get(1) {
+                    Some(d) => Some(Ok(d.clone())),
+                    None => Some(Err(raise("ValueError", "not a numeric character"))),
+                },
+            }
+        }
+        "decomposition" => {
+            let cp = match gh214_one_char(args, "decomposition") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            let found = gh214_tables::DECOMP
+                .binary_search_by_key(&cp, |&(c, _)| c)
+                .ok()
+                .map(|idx| gh214_tables::DECOMP[idx].1);
+            Some(Ok(s(found.unwrap_or(""))))
+        }
+        "is_normalized" => {
+            if args.len() < 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!("is_normalized expected 2 arguments, got {}", args.len()),
+                )));
+            }
+            let form = match args.first() {
+                Some(Value::Str(f)) => f.as_str().to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "is_normalized() argument 1 must be str, not {}",
+                            other.type_name()
+                        ),
+                    )))
+                }
+                None => unreachable!(),
+            };
+            if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                return Some(Err(raise("ValueError", "invalid normalization form")));
+            }
+            let text = match args.get(1) {
+                Some(Value::Str(t)) => t.clone(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "is_normalized() argument 2 must be str, not {}",
+                            other.type_name()
+                        ),
+                    )))
+                }
+                None => unreachable!(),
+            };
+            use unicode_normalization::UnicodeNormalization;
+            let nf = |x: &str| -> String {
+                match form.as_str() {
+                    "NFC" => x.nfc().collect(),
+                    "NFD" => x.nfd().collect(),
+                    "NFKC" => x.nfkc().collect(),
+                    _ => x.nfkd().collect(),
+                }
+            };
+            if text.has_surrogates() {
+                // Lone surrogates are composition blockers: normalize the
+                // surrogate-free runs around them (same contract as normalize)
+                // and compare.
+                let b = text.as_bytes();
+                let mut out: Vec<u8> = Vec::with_capacity(b.len());
+                let mut i2 = 0usize;
+                let mut run = 0usize;
+                while i2 < b.len() {
+                    let (cp, n) = match ap_obj::wtf8::decode_at(b, i2) {
+                        Some(x) => x,
+                        None => break,
+                    };
+                    if ap_obj::wtf8::is_surrogate(cp) {
+                        if run < i2 {
+                            let seg = String::from_utf8_lossy(&b[run..i2]).into_owned();
+                            out.extend_from_slice(nf(&seg).as_bytes());
+                        }
+                        ap_obj::wtf8::push_cp(&mut out, cp);
+                        run = i2 + n;
+                    }
+                    i2 += n;
+                }
+                if run < b.len() {
+                    let seg = String::from_utf8_lossy(&b[run..]).into_owned();
+                    out.extend_from_slice(nf(&seg).as_bytes());
+                }
+                return Some(Ok(Value::Bool(out == b)));
+            }
+            let norm = nf(text.as_str());
+            Some(Ok(Value::Bool(norm == text.as_str())))
+        }
+        _ => None,
+    }
+}
+
+/// lookup(): reverse name -> char. Real names via a lazily-built HashMap over
+/// the generated tables; algorithmic names synthesized.
+fn gh214_lookup(name: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static REVERSE: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    let map = REVERSE.get_or_init(|| {
+        let mut m: HashMap<&'static str, u32> =
+            HashMap::with_capacity(gh214_names::NAMES_CP.len());
+        let blob: &'static str = gh214_names::NAMES_BLOB;
+        for (idx, &cp) in gh214_names::NAMES_CP.iter().enumerate() {
+            let start = gh214_names::NAMES_IDX[idx] as usize;
+            let end = if idx + 1 < gh214_names::NAMES_IDX.len() {
+                gh214_names::NAMES_IDX[idx + 1] as usize - 1
+            } else {
+                blob.len()
+            };
+            if let Some(nm) = blob.get(start..end) {
+                // The blob is 'static; the slice lives with it.
+                let nm: &'static str = unsafe { std::mem::transmute::<&str, &'static str>(nm) };
+                m.insert(nm, cp);
+            }
+        }
+        m
+    });
+    if let Some(&cp) = map.get(name) {
+        return char::from_u32(cp).map(|c| c.to_string());
+    }
+    if let Some(rest) = name.strip_prefix("CJK UNIFIED IDEOGRAPH-") {
+        if !rest.is_empty() && rest.len() <= 6 && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(cp) = u32::from_str_radix(rest, 16) {
+                if gh214_is_cjk_ideo(cp) {
+                    if let Some(c) = char::from_u32(cp) {
+                        return Some(c.to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("NUSHU CHARACTER-") {
+        if let Ok(cp) = u32::from_str_radix(rest, 16) {
+            if (0x1B170..=0x1B2FB).contains(&cp) {
+                if let Some(c) = char::from_u32(cp) {
+                    return Some(c.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("HANGUL SYLLABLE ") {
+        if let Some(cp) = gh214_hangul_from_name(rest) {
+            return char::from_u32(cp).map(|c| c.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// Reverse the Hangul syllable spelling: parse the letter pieces against the
+/// L/V/T tables (greedy longest-match per position).
+fn gh214_hangul_from_name(rest: &str) -> Option<u32> {
+    // L (skip empty ieung — a syllable spelling never starts with it), then V,
+    // then optional T.
+    // A syllable whose first jamo is ieung (empty letter) spells with the V
+    // letter leading (HANGUL SYLLABLE AG = ieung + A + kiyeok).
+    let l_hit = {
+        let mut best: Option<(usize, usize)> = None;
+        for (li, letters) in GH214_L_LETTERS.iter().enumerate() {
+            if letters.is_empty() {
+                continue;
+            }
+            if rest.starts_with(letters) && letters.len() > best.map(|(_, l)| l).unwrap_or(0) {
+                best = Some((li, letters.len()));
+            }
+        }
+        best
+    };
+    let (l_idx, mut pos) = match l_hit {
+        Some(hit) => hit,
+        // ieung-led syllable: L index 11 spells empty.
+        None => (11usize, 0usize),
+    };
+    let (v_idx, v_len) = {
+        let mut best: Option<(usize, usize)> = None;
+        for (vi, letters) in GH214_V_LETTERS.iter().enumerate() {
+            if rest[pos..].starts_with(letters)
+                && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
+            {
+                best = Some((vi, letters.len()));
+            }
+        }
+        best?
+    };
+    pos += v_len;
+    let t_idx = if pos == rest.len() {
+        0 // no trailing consonant — the base syllable
+    } else {
+        let mut best: Option<usize> = None;
+        for (ti, letters) in GH214_T_LETTERS.iter().enumerate() {
+            if letters.is_empty() {
+                continue;
+            }
+            // exact remainder match required
+            if rest[pos..].eq(*letters) {
+                best = Some(ti);
+                break;
+            }
+        }
+        match best {
+            Some(ti) => ti,
+            None => return None,
+        }
+    };
+    Some(0xAC00 + ((l_idx as u32 * 21 + v_idx as u32) * 28 + t_idx as u32))
 }
 
 fn binop_by_name(name: &str, a: &Value, b: &Value) -> BResult {
