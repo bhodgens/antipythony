@@ -992,6 +992,7 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("atexit", build_atexit),
         ("linecache", build_linecache),
         ("random", build_random),
+        ("_random", build__random),
         ("hashlib", build_hashlib),
         // A-2 item 2: real zlib one-shot surface (adler32/crc32/compress/
         // decompress via flate2); streaming objects raise NotImplementedError
