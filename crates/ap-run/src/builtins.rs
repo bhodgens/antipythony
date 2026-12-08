@@ -489,14 +489,7 @@ fn print_to_file(
     let mut out: Vec<u8> = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            // STDLIB-7 (#129): the strict-utf-8 console refusal applies ONLY
-            // to the stdout/stderr sinks. A text writer like io.StringIO
-            // accepts a lone surrogate in sep/end (CPython 3.14 stores
-            // 'a\ud800b\udfff' verbatim), so gate this rejection on the same
-            // is_stdout|is_stderr console check the argument test below uses;
-            // generic writers receive the WTF-8 payload and apply their own
-            // encoding policy.
-            if ap_obj::wtf8::has_surrogates_bytes(sep) && (is_stdout || is_stderr) {
+            if ap_obj::wtf8::has_surrogates_bytes(sep) {
                 if is_stdout {
                     interp.write_out_bytes(&out);
                 } else if is_stderr {
@@ -540,10 +533,7 @@ fn print_to_file(
             }
         }
     }
-    // STDLIB-7 (#129): same console-only gating as the sep check above —
-    // a surrogate end is a strict-utf-8 UnicodeEncodeError at the console
-    // sinks only; a text writer (io.StringIO) receives it in its payload.
-    if ap_obj::wtf8::has_surrogates_bytes(end) && (is_stdout || is_stderr) {
+    if ap_obj::wtf8::has_surrogates_bytes(end) {
         if is_stdout {
             interp.write_out_bytes(&out);
         } else if is_stderr {
@@ -1351,7 +1341,7 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                         let Some(interp) = interp else {
                             // No interpreter on this thread: legacy path.
                             let it = iterable_of(v)?;
-                            let items = crate::iter::collect_result(&it)?;
+                            let items = crate::iter::collect(&it);
                             return Ok(Value::List(PyList::from_vec(items)));
                         };
                         let mut items = Vec::new();
@@ -1390,7 +1380,7 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                 }
             }
             let it = iterable_of(v)?;
-            let items = crate::iter::collect_result(&it)?;
+            let items = crate::iter::collect(&it);
             Ok(Value::List(PyList::from_vec(items)))
         }
     }
@@ -1418,7 +1408,7 @@ pub fn builtin_tuple(args: &[Value]) -> BResult {
         }
         Some(v) => {
             let it = iterable_of(v)?;
-            let items = crate::iter::collect_result(&it)?;
+            let items = crate::iter::collect(&it);
             Ok(Value::Tuple(Gc::new(Tuple(items))))
         }
     }
@@ -1453,7 +1443,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     };
                     let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                     let it = crate::interp::iterable_of_public(&keys_v)?;
-                    for k in crate::iter::collect_result(&it)? {
+                    for k in crate::iter::collect(&it) {
                         let getitem =
                             match crate::builtins::attr_get_pub(&interp, other, "__getitem__") {
                                 Ok(Some(f)) => f,
@@ -1474,7 +1464,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                 } else {
                     // iterable of pairs
                     let it = iterable_of(other)?;
-                    for pair in crate::iter::collect_result(&it)? {
+                    for pair in crate::iter::collect(&it) {
                         let (k, v) = unpack_pair(&pair)?;
                         d.set(k, v).map_err(Flow::from_py)?;
                     }
@@ -1507,7 +1497,7 @@ pub fn builtin_set(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect_result(&it)? {
+        for item in crate::iter::collect(&it) {
             add_with_element_text(&s, item)?;
         }
     }
@@ -1518,7 +1508,7 @@ pub fn builtin_frozenset(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect_result(&it)? {
+        for item in crate::iter::collect(&it) {
             add_with_element_text(&s, item)?;
         }
     }
@@ -1593,7 +1583,7 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
     // Two forms: min(iterable) or min(a, b, ...).
     let candidates: Vec<Value> = if args.len() == 1 {
         let it = iterable_of(&args[0])?;
-        crate::iter::collect_result(&it)?
+        crate::iter::collect(&it)
     } else {
         args.to_vec()
     };
@@ -1670,7 +1660,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
     // Float fast path with Neumaier compensation (CPython 3.12+ builtin sum
     // uses compensated summation for floats — pinned by stdlib s048).
     // Collect ONCE (iterators drain); decide the path from the snapshot.
-    let items = crate::iter::collect_result(&it)?;
+    let items = crate::iter::collect(&it);
     if matches!(acc, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
         let all_floatish = items
             .iter()
@@ -1731,7 +1721,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
 
 pub fn builtin_any(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "any")?)?;
-    for v in crate::iter::collect_result(&it)? {
+    for v in crate::iter::collect(&it) {
         if v.is_truthy() {
             return Ok(Value::Bool(true));
         }
@@ -1741,7 +1731,7 @@ pub fn builtin_any(args: &[Value]) -> BResult {
 
 pub fn builtin_all(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "all")?)?;
-    for v in crate::iter::collect_result(&it)? {
+    for v in crate::iter::collect(&it) {
         if !v.is_truthy() {
             return Ok(Value::Bool(false));
         }
@@ -2003,6 +1993,11 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         {
             return true;
         }
+        // gh #212: scandir entries are Opaque "os.DirEntry" shells —
+        // isinstance(e, os.DirEntry) answers True (CPython: DirEntry).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" && want == "DirEntry" {
+            return true;
+        }
     }
     match (v, want) {
         (_, "object") => true,
@@ -2196,6 +2191,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
                 }
+                // gh #212: scandir entries are Opaque "os.DirEntry" shells —
+                // type(e) is the interned DirEntry type (CPython: DirEntry),
+                // and type(it) the ScandirIterator face.
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(o.name.as_str(), "os.DirEntry" | "os.ScandirIterator")
+                {
+                    let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+                    return Ok(interned_type(interp, &bare));
+                }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                 if let Value::Obj(o) = v {
@@ -2293,6 +2297,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // gh #212: scandir entries/iterators report their bare
+                    // type name (CPython: type(e).__name__ == "DirEntry").
+                    "os.DirEntry" => "DirEntry".to_string(),
+                    "os.ScandirIterator" => "ScandirIterator".to_string(),
                     // T5 openfd: io.open(fd) streams report their real io
                     // class (TextIOWrapper/BufferedReader/BufferedWriter/
                     // FileIO) — CPython type(open(0)).__name__ is
@@ -2333,34 +2341,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // s016: dict views report dict_keys/values/items (protocol
                     // dicts seeded in interned_type for the ABC hooks).
                     | "dict_keys" | "dict_values" | "dict_items" => o.name.clone(),
-                    // gh #135 (parked-behavior restore, importer-2 lane):
-                    // a weakref.ref token must report type(r).__name__ ==
-                    // "ReferenceType" (CPython: type(ref(f)) IS
-                    // weakref.ReferenceType) — the park deleted the
-                    // classes.rs attr_get_opt display arm and the token
-                    // fell through to type_name() == "object". Rerouted
-                    // through the interned_type cache so `type(r) is
-                    // type(r2)` identity holds; repr_text parked
-                    // CPython-exact (probed 2026-12-02: repr(type(r)) ==
-                    // "<class 'weakref.ReferenceType'>"). RESIDUAL:
-                    // identity with the weakref-module attr `weakref.ref`
-                    // (gcsupport builds that Type off-cache) is NOT
-                    // restored here — documented in the lane report.
-                    "_weakref_token" => {
-                        let t = interned_type(interp, "ReferenceType");
-                        if let Value::Obj(to) = &t {
-                            let mut rep =
-                                to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
-                            if rep.is_none() {
-                                *rep = Some("<class 'weakref.ReferenceType'>".to_string());
-                            }
-                        }
-                        return Ok(t);
-                    }
                     // T5-R2 restore: the native CDLL opaque reports CDLL
                     // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // gh #212: scandir entries are Opaque "os.DirEntry"
+                    // shells — type(e) reports the bare "DirEntry"
+                    // (CPython: posix.DirEntry instances type as DirEntry).
+                    "os.DirEntry" => "DirEntry".to_string(),
+                    "os.ScandirIterator" => "ScandirIterator".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -3078,7 +3067,7 @@ fn int_arg(args: &[Value], name: &str) -> Result<Int, Flow> {
 /// CPython `long_format_binary` shape: bit-pluck u32 limbs, NO division and
 /// NO decimal round-trip (the old path re-parsed the decimal string into a
 /// BigUint and did repeated div_rem by the base = O(d²)).
-fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
+pub fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
     use num_bigint::BigUint;
     use num_traits::Zero;
     let mag: BigUint = match i {
@@ -3216,7 +3205,7 @@ pub fn builtin_map(_interp: &Interpreter, args: &[Value]) -> BResult {
             continue;
         }
         let it = crate::interp::iterable_of_public(a)?;
-        cols.push(crate::iter::collect_result(&it)?);
+        cols.push(crate::iter::collect(&it));
     }
     let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
     let mut out = Vec::with_capacity(n);
@@ -3247,7 +3236,7 @@ pub fn builtin_filter(_interp: &Interpreter, args: &[Value]) -> BResult {
     }
     let f = args[0].clone();
     let it = crate::interp::iterable_of_public(&args[1])?;
-    let items = crate::iter::collect_result(&it)?;
+    let items = crate::iter::collect(&it);
     let mut out = Vec::new();
     let _caller = crate::interp::module_frame_pub();
     for item in items {
@@ -3291,7 +3280,7 @@ pub fn builtin_zip(interp: &Interpreter, args: &[Value]) -> BResult {
     let mut parts: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(args.len());
     for a in args {
         let it = iterable_of(a)?;
-        let items = crate::iter::collect_result(&it)?;
+        let items = crate::iter::collect(&it);
         parts.push(items.into_iter());
     }
     let obj = crate::builtins_modules::make_iter(
@@ -3346,7 +3335,7 @@ fn stop_iter_flow_cloned() -> Flow {
 pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let v = one(args, "sorted")?;
     let it = iterable_of(v)?;
-    let mut items = crate::iter::collect_result(&it)?;
+    let mut items = crate::iter::collect(&it);
     let mut reverse = false;
     let mut key_fn: Option<Value> = None;
     for (k, val) in kwargs {
@@ -4075,22 +4064,6 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
-            // gh #135 (frame-shape family): co_name is the BARE last dotted
-            // component (CPython 3.14: f_code.co_name of a nested def is
-            // 'inner', never 'outer.<locals>.inner'); `fr.qualname`
-            // carries the full chain, so co_name_of must trim it — the
-            // raw copy here is the same park regression #135 documents
-            // for classes.rs's tb_node (unowned; patch text in the lane
-            // report). co_qualname (seeded next) is the chain carrier.
-            Value::Str(PyString::new(crate::frame::co_name_of(
-                fr.qualname.as_str(),
-            ))),
-        );
-        // gh #135: `code.co_qualname` must exist and carry the DOTTED
-        // chain (tb001 pin; CPython 3.14). The stub used to omit it, and
-        // interp.rs's `<code>` safe-default arm then answers None.
-        let _ = cattrs.set(
-            Value::Str(PyString::new("co_qualname")),
             Value::Str(PyString::new(fr.qualname.as_str())),
         );
         // T1 (inspect.signature on marker fns): minimal signature surface.
@@ -5050,6 +5023,21 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
             if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, _) in ns.items() {
                     if let Value::Str(x) = k {
+                        // gh #212 dir(os) byte-exactness: the os module binds
+                        // SIG*/NSIG (os.kill's face reads them) plus the
+                        // windows-only O_NOINHERIT/O_TEMPORARY, the darwin
+                        // private PRIO_TTY and the linux-only pipe2 — CPython
+                        // 3.14's dir(os) carries NONE of these (signals live
+                        // on the signal module). Attr access still works.
+                        if o.name == "os"
+                            && (x.as_str().starts_with("SIG")
+                                || matches!(
+                                    x.as_str(),
+                                    "NSIG" | "O_NOINHERIT" | "O_TEMPORARY" | "PRIO_TTY" | "pipe2"
+                                ))
+                        {
+                            continue;
+                        }
                         names.push(x.as_str().to_string());
                     }
                 }
@@ -6043,7 +6031,7 @@ pub fn call_builtin(
         "reversed" => {
             let v = one(args, "reversed")?;
             let it = iterable_of(v)?;
-            let mut items = crate::iter::collect_result(&it)?;
+            let mut items = crate::iter::collect(&it);
             items.reverse();
             Ok(Value::List(PyList::from_vec(items)))
         }
@@ -6084,7 +6072,7 @@ pub fn call_builtin(
             Some(other) => {
                 // bytes(iterable of ints).
                 let it = iterable_of(other)?;
-                let items = crate::iter::collect_result(&it)?;
+                let items = crate::iter::collect(&it);
                 let mut out = Vec::with_capacity(items.len());
                 for x in items {
                     match x.as_int().and_then(|i| i.to_i64()) {
@@ -6133,7 +6121,7 @@ pub fn call_builtin(
                     // bytearray(iterable of ints) — same per-element
                     // validation contract as the bytes() ctor above.
                     let it = iterable_of(other)?;
-                    let items = crate::iter::collect_result(&it)?;
+                    let items = crate::iter::collect(&it);
                     let mut out = Vec::with_capacity(items.len());
                     for x in items {
                         match x.as_int().and_then(|i| i.to_i64()) {

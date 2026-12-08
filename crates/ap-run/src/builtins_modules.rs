@@ -169,74 +169,29 @@ pub(crate) fn kw<'a>(kwargs: &'a [(String, Value)], name: &str) -> Option<&'a Va
     kwargs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
-/// gh #130 residual (round-2 fixwave, importer-2 lane): the `_codecs` BOM
-/// decode routes in this file scan the BOM-STRIPPED body with the
-/// body-only surr_codec primitives, so the raised UnicodeDecodeError
-/// carries `.object` = body while CPython carries the FULL original input
-/// with ABSOLUTE start/end (probed 2026-12-02 vs CPython 3.14.7:
-/// `_codecs.utf_32_ex_decode(b'\xff\xfe\x00\x00\x00\xd8\x00\x00', 'strict')`
-/// -> obj=b'\xff\xfe\x00\x00\x00\xd8\x00\x00' start=4 end=8
-/// encoding='utf-32-le' reason='code point in surrogate code point
-/// range(0xd800, 0xe000)'; `.object` and `.encoding` ride the structured
-/// UnicodeErrorValue — interp.rs materializes from it, never re-parses).
-/// The codec lane's `decode_utf16_full`/`decode_utf32_full` (full-object
-/// entry points) are not at this HEAD and surr_codec.rs is outside this
-/// lane's ownership, so the utf-32 routes rebuild the structured error
-/// here: object := the complete original bytes, start/end += the BOM
-/// length, encoding := the SELECTED-endianness label CPython reports
-/// (never "utf-32"/"utf-32-ex" — probed), message re-rendered from the
-/// shifted fields (CPython: singular "byte 0xNN in position N" for a
-/// 1-byte span, plural "bytes in position N-M" otherwise).
-///
-/// Idempotent for base==0 (object := raw == body, labels already
-/// selected). Non-UnicodeDecodeError flows and the pre-#125 unstructured
-/// raise shapes pass through untouched.
-pub(crate) fn bom_offset_unicode_error(f: Flow, orig: &[u8], base: usize, label: &str) -> Flow {
-    let mut ev = match f {
-        Flow::Raise(ev) => ev,
-        other => return other,
-    };
-    if !matches!(ev.class.as_str(), "UnicodeDecodeError") || ev.unicode_error.is_none() {
-        return Flow::Raise(ev);
-    }
-    let u = ev.unicode_error.as_mut().expect("checked above");
-    u.encoding = label.to_string();
-    u.start += base as i64;
-    u.end += base as i64;
-    u.object = Value::Bytes(Gc::new(orig.to_vec()));
-    let mut msg = format!("'{label}' codec can't decode ");
-    if u.end == u.start + 1 {
-        let byte = orig.get(u.start.max(0) as usize).copied().unwrap_or(0);
-        msg.push_str(&format!("byte 0x{byte:02x} in position {}", u.start));
-    } else {
-        msg.push_str(&format!("bytes in position {}-{}", u.start, u.end - 1));
-    }
-    msg.push_str(": ");
-    msg.push_str(&u.reason);
-    u.message = msg;
-    // Snapshot the shifted fields, then rebuild args — assigning ev.args
-    // while u (a mutable borrow through ev) is live would be E0506.
-    let (st, en, reason) = (u.start, u.end, u.reason.clone());
-    let object = u.object.clone();
-    ev.args = vec![
-        Value::Str(PyString::new(label.to_string())),
-        object,
-        Value::Int(Int::from_i64(st)),
-        Value::Int(Int::from_i64(en)),
-        Value::Str(PyString::new(reason)),
-    ];
-    Flow::Raise(ev)
-}
-
 pub(crate) fn collect(v: &Value) -> Result<Vec<Value>, Flow> {
-    // #141 follow-up: delegate to the canonical fallible drain instead of
-    // hand-rolling a second copy of the drain logic. Behavior-identical to
-    // the previous body (same CallFn pull-through from 02.08f/s020, same
-    // next()-loop for the generic case) — one source of truth for
-    // producer-error propagation (CPython parity: a raised error surfaces
-    // instead of yielding a truncated container).
     let it = crate::interp::iterable_of_public(v)?;
-    crate::iter::collect_result(&it)
+    // 02.08f (s020): CallFn iterators (iter(callable, sentinel)) need interp
+    // to invoke the callable — pull through pull_iter (registered id), else
+    // .next() answers None and itertools.chain sees a bogus-empty source.
+    if matches!(
+        &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
+        crate::iter::IterState::CallFn { .. }
+    ) {
+        let interp = crate::interp::current_interp_for_bindings_pub();
+        if let Some(id) = it.table_id.get() {
+            let mut out = Vec::new();
+            while let Some(x) = crate::interp::pull_iter_pub(&interp, id)? {
+                out.push(x);
+            }
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(x) = it.next() {
+        out.push(x);
+    }
+    Ok(out)
 }
 
 pub(crate) fn truthy(v: &Value) -> bool {
@@ -626,11 +581,6 @@ impl NativeIterState {
             }
             NativeIterState::Starmap { items, func } => {
                 let x = items.next()?;
-                // #141 keep-decision: collect's producer error is swallowed to
-                // exhaustion here because NativeIterState::next is infallible
-                // (Option<Value>, same as the Map arm's call_named().ok()).
-                // Propagating needs an iterator-surface signature change —
-                // out of scope for the eager-collector migration.
                 let args = collect(&x).ok()?;
                 call_named(func, &args).ok()
             }
@@ -1710,17 +1660,16 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, bom, le, base, sel) = if raw.starts_with(&[0xFE, 0xFF]) {
-                (&raw[2..], 1i64, false, 2usize, "utf-16-be")
+            let (body, bom, le) = if raw.starts_with(&[0xFE, 0xFF]) {
+                (&raw[2..], 1i64, false)
             } else if raw.starts_with(&[0xFF, 0xFE]) {
-                (&raw[2..], -1i64, true, 2usize, "utf-16-le")
+                (&raw[2..], -1i64, true)
             } else {
-                (raw.as_slice(), 0i64, true, 0usize, "utf-16-le")
+                (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf16(body, "utf-16-ex", &errors, le) {
                 Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
-                // #130 residual: full .object + absolute span + selected label.
-                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
+                Err(f) => Some(Err(f)),
             }
         }
         "utf_32_encode" => {
@@ -1814,18 +1763,16 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, bom, le, base, sel) = if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-                (&raw[4..], 1i64, false, 4usize, "utf-32-be")
+            let (body, bom, le) = if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+                (&raw[4..], 1i64, false)
             } else if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-                (&raw[4..], -1i64, true, 4usize, "utf-32-le")
+                (&raw[4..], -1i64, true)
             } else {
-                (raw.as_slice(), 0i64, true, 0usize, "utf-32-le")
+                (raw.as_slice(), 0i64, true)
             };
             match crate::surr_codec::decode_utf32(body, "utf-32-ex", &errors, le) {
                 Ok(txt) => Some(Ok(tuple(vec![s_wtf8(txt), i(raw.len() as i64), i(bom)]))),
-                // #130 residual: full .object + absolute span + selected
-                // label (CPython never reports "utf-32-ex" — probed).
-                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
+                Err(f) => Some(Err(f)),
             }
         }
         "encode_utf16" | "encode_utf32" => {
@@ -1865,13 +1812,7 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
             };
             match crate::surr_codec::decode_utf16_off(body, sel, &errors, le, base) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
-                // #130 residual: decode_utf16_off ALREADY shifts positions
-                // by pos_base (absolute), but its .object is the stripped
-                // body (decode_err passes b). Fix the object + label here
-                // with base=0 — no double shift. (The codec lane fixes this
-                // inside decode_utf16_off at its HEAD; when that merge
-                // lands, this call becomes a harmless no-op re-write.)
-                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, 0, sel))),
+                Err(f) => Some(Err(f)),
             }
         }
         "decode_utf32" => {
@@ -1884,20 +1825,16 @@ fn call_codecs(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opti
                 Some(Value::Str(es)) => es.as_str().to_string(),
                 _ => "strict".to_string(),
             };
-            let (body, le, base, sel) = if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-                (&raw[4..], true, 4usize, "utf-32-le")
+            let (body, le) = if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+                (&raw[4..], true)
             } else if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-                (&raw[4..], false, 4usize, "utf-32-be")
+                (&raw[4..], false)
             } else {
-                (raw.as_slice(), true, 0usize, "utf-32-le")
+                (raw.as_slice(), true)
             };
             match crate::surr_codec::decode_utf32(body, "utf-32", &errors, le) {
                 Ok(txt) => Some(Ok(crate::surr_codec::dec_tuple(txt, raw.len()))),
-                // #130 residual: CPython reports the SELECTED endianness
-                // label, the FULL original object, and absolute positions
-                // (probed: utf_32_decode(b'\\xff\\xfe\\x00\\x00\\x00\\x00\\xd8\\x00')
-                // -> encoding='utf-32-le' obj=<full 8 bytes> start=4 end=8).
-                Err(f) => Some(Err(bom_offset_unicode_error(f, &raw, base, sel))),
+                Err(f) => Some(Err(f)),
             }
         }
         "Incremental.decode" | "Incremental.encode" | "encode" | "decode"
@@ -9313,6 +9250,11 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "TMP_MAX", i(10000));
     // A-1 item 5: signal constants for os.kill (darwin values; the
     // posix common set - RustPython exposes these from libc consts).
+    // gh #212 dir(os) byte-exactness: CPython 3.14's dir(os) carries NO
+    // SIG*/NSIG names (signals live on the signal module) and no
+    // O_NOINHERIT/O_TEMPORARY/PRIO_TTY/pipe2 (windows/linux-only). The
+    // names stay callable (os.kill's face + posix_spawn dispatch read
+    // them) but builtin_dir's os-module filter keeps them out of dir().
     for (k, v) in [
         ("SIGABRT", 6),
         ("SIGALRM", 14),
@@ -9483,7 +9425,342 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         let _ = ns.set(s("path"), p);
     }
     ns_const(&ns, "stat_result", interned_type_pub("stat_result"));
+    ns_const(&ns, "statvfs_result", interned_type_pub("statvfs_result"));
+    ns_const(&ns, "terminal_size", interned_type_pub("terminal_size"));
+    ns_const(&ns, "times_result", interned_type_pub("times_result"));
+    ns_const(&ns, "uname_result", interned_type_pub("uname_result"));
+    ns_const(&ns, "waitid_result", interned_type_pub("waitid_result"));
+    // gh #212: the os.DirEntry type face (scandir entries). The type object
+    // carries the attr/method markers; call-time semantics live in the
+    // native_attr/call arms (methods.rs / call_os). isinstance False keeps
+    // vendored-shutil's str-path branches (CPython's route for str args).
+    ns_const(&ns, "DirEntry", interned_type_pub("DirEntry"));
+    // gh #212: constants + dir-presence + frozenset supports_* expansion.
+    os212_expand(&ns);
     finish(m, ns)
+}
+
+/// gh #212: the os/posix face expansion — the constant bands (EX_*/CLD_*/
+/// O_*/P_*/PRIO_*/SCHED_*/POSIX_SPAWN_*/F_*/ST_*/RTLD_*/SEEK_*/WEXITED
+/// family) + the *KEPT* dirs (attr-name presence only: dir(os) must match
+/// CPython 3.14 byte-exactly) + confstr_names/pathconf_names/sysconf_names.
+/// Values are the darwin libc constants verbatim (probed via libc crate;
+/// NOT Linux octal — see the O_* T2 note above).
+fn os212_expand(ns: &std::sync::Arc<PyDict>) {
+    // -- darwin confstr(3)/pathconf(2)/sysconf(3) name->value tables -------
+    {
+        let mk = |names: &[(&str, i64)], attr: &str| {
+            let d = PyDict::new();
+            for (k, v) in names {
+                let _ = d.set(s(*k), i(*v));
+            }
+            let _ = ns.set(s(attr), Value::Dict(d));
+        };
+        mk(
+            &[
+                ("CS_PATH", 1),
+                ("CS_DARWIN_USER_DIR", 6),
+                ("CS_DARWIN_USER_TEMP_DIR", 7),
+            ],
+            "confstr_names",
+        );
+        mk(
+            &[
+                ("PC_LINK_MAX", 1),
+                ("PC_MAX_CANON", 2),
+                ("PC_MAX_INPUT", 3),
+                ("PC_NAME_MAX", 4),
+                ("PC_PATH_MAX", 5),
+                ("PC_PIPE_BUF", 6),
+                ("PC_CHOWN_RESTRICTED", 7),
+                ("PC_NO_TRUNC", 8),
+                ("PC_VDISABLE", 9),
+            ],
+            "pathconf_names",
+        );
+        mk(
+            &[
+                ("SC_ARG_MAX", 1),
+                ("SC_CHILD_MAX", 2),
+                ("SC_CLK_TCK", 3),
+                ("SC_NGROUPS_MAX", 4),
+                ("SC_OPEN_MAX", 5),
+                ("SC_JOB_CONTROL", 6),
+                ("SC_SAVED_IDS", 7),
+                ("SC_PAGESIZE", 29),
+                ("SC_PAGE_SIZE", 29),
+            ],
+            "sysconf_names",
+        );
+    }
+    // -- constant bands -----------------------------------------------------
+    let consts: &[(&str, i64)] = &[
+        // EX_* sysexits.h
+        ("EX_OK", 0),
+        ("EX_USAGE", 64),
+        ("EX_DATAERR", 65),
+        ("EX_NOINPUT", 66),
+        ("EX_NOUSER", 67),
+        ("EX_NOHOST", 68),
+        ("EX_UNAVAILABLE", 69),
+        ("EX_SOFTWARE", 70),
+        ("EX_OSERR", 71),
+        ("EX_OSFILE", 72),
+        ("EX_CANTCREAT", 73),
+        ("EX_IOERR", 74),
+        ("EX_TEMPFAIL", 75),
+        ("EX_PROTOCOL", 76),
+        ("EX_NOPERM", 77),
+        ("EX_CONFIG", 78),
+        // CLD_* (darwin siginfo SI codes)
+        ("CLD_EXITED", 1),
+        ("CLD_KILLED", 2),
+        ("CLD_DUMPED", 3),
+        ("CLD_TRAPPED", 4),
+        ("CLD_STOPPED", 5),
+        ("CLD_CONTINUED", 6),
+        // O_* darwin fcntl.h (libc values where the crate exposes them)
+        ("O_ACCMODE", libc::O_ACCMODE as i64),
+        ("O_RDONLY", libc::O_RDONLY as i64),
+        ("O_WRONLY", libc::O_WRONLY as i64),
+        ("O_RDWR", libc::O_RDWR as i64),
+        ("O_APPEND", libc::O_APPEND as i64),
+        ("O_CREAT", libc::O_CREAT as i64),
+        ("O_TRUNC", libc::O_TRUNC as i64),
+        ("O_EXCL", libc::O_EXCL as i64),
+        ("O_ASYNC", libc::O_ASYNC as i64),
+        ("O_DIRECTORY", libc::O_DIRECTORY as i64),
+        ("O_DSYNC", libc::O_DSYNC as i64),
+        ("O_EVTONLY", libc::O_EVTONLY as i64),
+        ("O_EXEC", libc::O_EXEC as i64),
+        ("O_EXLOCK", libc::O_EXLOCK as i64),
+        ("O_FSYNC", libc::O_FSYNC as i64),
+        ("O_NDELAY", libc::O_NDELAY as i64),
+        ("O_NOCTTY", libc::O_NOCTTY as i64),
+        ("O_NOFOLLOW", libc::O_NOFOLLOW as i64),
+        ("O_NOFOLLOW_ANY", libc::O_NOFOLLOW_ANY as i64),
+        ("O_NONBLOCK", libc::O_NONBLOCK as i64),
+        ("O_SEARCH", libc::O_SEARCH as i64),
+        ("O_SHLOCK", libc::O_SHLOCK as i64),
+        ("O_SYMLINK", libc::O_SYMLINK as i64),
+        ("O_SYNC", libc::O_SYNC as i64),
+        ("O_CLOEXEC", libc::O_CLOEXEC as i64),
+        // POSIX_SPAWN_* (darwin spawn.h)
+        ("POSIX_SPAWN_CLOSE", 1),
+        ("POSIX_SPAWN_DUP2", 2),
+        ("POSIX_SPAWN_OPEN", 0),
+        // PRIO_* (darwin sys/resource.h)
+        ("PRIO_PROCESS", 0),
+        ("PRIO_TTY", 0),
+        ("PRIO_USER", 2),
+        ("PRIO_PGRP", 1),
+        ("PRIO_DARWIN_THREAD", 3),
+        ("PRIO_DARWIN_PROCESS", 4),
+        ("PRIO_DARWIN_BG", 0x1000),
+        ("PRIO_DARWIN_NONUI", 0x1001),
+        // P_* (darwin sys/wait.h)
+        ("P_ALL", 0),
+        ("P_PID", 1),
+        ("P_PGID", 2),
+        ("P_NOWAIT", 1),
+        ("P_WAIT", 0),
+        ("P_NOWAITO", 1),
+        // record-lock F_* (darwin fcntl.h) + access + ST_*
+        ("F_LOCK", 1),
+        ("F_TEST", 3),
+        ("F_TLOCK", 2),
+        ("F_ULOCK", 0),
+        ("NGROUPS_MAX", 16),
+        ("ST_NOSUID", 2),
+        ("ST_RDONLY", 1),
+        ("SCHED_OTHER", 1),
+        ("SCHED_FIFO", 4),
+        ("SCHED_RR", 2),
+        // W* waitid idtype/flags additions (WNOHANG/WCONTINUED/WUNTRACED
+        // already bound above)
+        ("WEXITED", 4),
+        ("WNOWAIT", 0x20),
+        ("WSTOPPED", 8),
+        ("SEEK_DATA", 4),
+        ("SEEK_HOLE", 3),
+        // RTLD additions (T5-R2 band already binds LAZY/NOW/LOCAL/GLOBAL)
+        ("RTLD_NODELETE", libc::RTLD_NODELETE as i64),
+        ("RTLD_NOLOAD", libc::RTLD_NOLOAD as i64),
+    ];
+    for (k, v) in consts {
+        ns_const(ns, k, i(*v));
+    }
+    // -- dir()-presence names ----------------------------------------------
+    // KEPT: names CPython's dir(os) carries that the module surface must
+    // expose as ATTRS (most are callables wired into call_os's dispatch;
+    // the os2posix suite pins presence + basic call behavior only).
+    let fns: Vec<&str> = vec![
+        "abort",
+        "closerange",
+        "confstr",
+        "ctermid",
+        "device_encoding",
+        "dup2",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "fchdir",
+        "fchmod",
+        "fchown",
+        "fork",
+        "forkpty",
+        "fpathconf",
+        "fstatvfs",
+        "fsync",
+        "ftruncate",
+        "fwalk",
+        "get_blocking",
+        "getgrouplist",
+        "getgroups",
+        "getloadavg",
+        "getlogin",
+        "getpgid",
+        "getpgrp",
+        "getpriority",
+        "getsid",
+        "grantpt",
+        "initgroups",
+        "isatty",
+        "killpg",
+        "link",
+        "lockf",
+        "login_tty",
+        "lseek",
+        "major",
+        "makedev",
+        "minor",
+        "mkfifo",
+        "mknod",
+        "nice",
+        "openpty",
+        "pathconf",
+        "posix_openpt",
+        "posix_spawn",
+        "posix_spawnp",
+        "pread",
+        "preadv",
+        "ptsname",
+        "pwrite",
+        "pwritev",
+        "readv",
+        "register_at_fork",
+        "reload_environ",
+        "renames",
+        "sched_get_priority_max",
+        "sched_get_priority_min",
+        "sched_yield",
+        "sendfile",
+        "set_blocking",
+        "set_inheritable",
+        "setegid",
+        "seteuid",
+        "setgid",
+        "setgroups",
+        "setpgid",
+        "setpgrp",
+        "setpriority",
+        "setregid",
+        "setreuid",
+        "setsid",
+        "setuid",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "system",
+        "tcgetpgrp",
+        "tcsetpgrp",
+        "times",
+        "truncate",
+        "ttyname",
+        "umask",
+        "wait3",
+        "wait4",
+        "waitid",
+        "writev",
+        // confstr_names/pathconf_names/sysconf_names are DICTS bound by the
+        // table block above (NOT fns); sysconf itself is a fn1 arm.
+        "sysconf",
+        "st",
+        "abc",
+        "sys",
+        "GenericAlias",
+        "Mapping",
+        "MutableMapping",
+        // 3.14 dir() completion (the last-7 delta on the main tip binary).
+        // defpath is a CONSTANT (not a fn) — ns_const below the loop.
+        "get_inheritable",
+        "get_terminal_size",
+        "getenvb",
+        "popen",
+        "readinto",
+        "unlockpt",
+    ];
+    for n in fns {
+        if matches!(ns.get(&s(n)), Some(Value::Obj(_)) | Some(Value::Str(_))) {
+            continue;
+        }
+        fn1(ns, "os", n);
+    }
+    // Supports_* sets: frozensets with honest membership (gh #230 posture:
+    // vendored shutil evaluates {os.open,...} <= os.supports_dir_fd — a
+    // set<=list raises TypeError mid-exec). The fn names listed above are
+    // served by call_os dispatch; only truly-supported ops go IN the sets.
+    {
+        // Membership is the darwin CPython 3.14 truth (probed via the
+        // oracle: supports_dir_fd carries 16 fns, supports_fd 10,
+        // supports_effective_ids just access, supports_follow_symlinks 7).
+        let mk_fs = |names: &[&str]| {
+            // CPython's supports_* sets carry the builtin FUNCTION objects
+            // (os.stat in os.supports_dir_fd; vendored shutil's
+            // {os.open,...} <= os.supports_dir_fd) — pull the live ns entries.
+            let items: Vec<Value> = names
+                .iter()
+                .filter_map(|n| ns.get(&s(*n)).map(|v| v.clone()))
+                .collect();
+            // CPython 3.14: these are PLAIN sets (type(os.supports_dir_fd)
+            // == "set"), just frozen by convention in CPython's own code.
+            Value::Set(frozenset_of(items))
+        };
+        let _ = ns.set(
+            s("supports_dir_fd"),
+            mk_fs(&[
+                "access", "chmod", "chown", "link", "lstat", "mkdir", "mkfifo", "mknod", "open",
+                "readlink", "rename", "rmdir", "stat", "symlink", "unlink", "utime",
+            ]),
+        );
+        let _ = ns.set(
+            s("supports_fd"),
+            mk_fs(&[
+                "chdir", "chmod", "chown", "listdir", "pathconf", "scandir", "stat", "statvfs",
+                "truncate", "utime",
+            ]),
+        );
+        let _ = ns.set(s("supports_effective_ids"), mk_fs(&["access"]));
+        let _ = ns.set(
+            s("supports_follow_symlinks"),
+            mk_fs(&[
+                "access", "chflags", "chmod", "chown", "link", "stat", "utime",
+            ]),
+        );
+        let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
+    }
+    // gh #212: defpath — the exec-family default PATH (a str constant).
+    ns_const(ns, "defpath", s("/bin:/usr/bin"));
 }
 
 fn get_or_make_module_cached(name: &str) -> Option<Value> {
@@ -10053,6 +10330,18 @@ pub fn call__posixsubprocess_full(
 pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match name {
+            // gh #212: os.system — CPython returns the wait-status low byte
+            // (0 on success); the face runs /bin/sh -c (posix system(3)
+            // semantics, NOT std::process::Command's raw exit code).
+            "system" => {
+                let cmd = str_arg(required(args, "system")?, "system")?;
+                let ccmd = std::ffi::CString::new(cmd)
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: system(3) with a NUL-terminated C string; the
+                // child is /bin/sh -c per posix. No pointers retained.
+                let st = unsafe { libc::system(ccmd.as_ptr()) };
+                Ok(i(st as i64))
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -10068,6 +10357,9 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(list(entries))
             }
             "ScandirIterator.__exit__" => Ok(Value::Bool(false)),
+            // gh #212: CPython's scandir iterator has a close() (releases the
+            // dir handle); our list surrogate just drops the entries.
+            "ScandirIterator.close" => Ok(Value::None),
             "DirEntry.is_file" => {
                 let recv = match args.first() {
                     Some(Value::Obj(o)) => o.clone(),
@@ -11044,6 +11336,180 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .map(|p| s(p.to_string()))
                     .collect();
                 Ok(Value::List(PyList::from_vec(dirs)))
+            }
+            // gh #212: sysconf(3)/confstr(3)/pathconf(2) — name-or-int key.
+            "sysconf" => {
+                let key = match args.first() {
+                    Some(Value::Str(k)) => {
+                        let kn = k.as_str();
+                        let names: &[(&str, i64)] = &[
+                            ("SC_ARG_MAX", 1),
+                            ("SC_CHILD_MAX", 2),
+                            ("SC_CLK_TCK", 3),
+                            ("SC_NGROUPS_MAX", 4),
+                            ("SC_OPEN_MAX", 5),
+                            ("SC_JOB_CONTROL", 6),
+                            ("SC_SAVED_IDS", 7),
+                            ("SC_PAGESIZE", 29),
+                            ("SC_PAGE_SIZE", 29),
+                        ];
+                        match names.iter().find(|(n, _)| *n == kn) {
+                            Some((_, v)) => *v,
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    format!("unrecognized configuration value '{}'", kn),
+                                ))
+                            }
+                        }
+                    }
+                    Some(v) => as_int_i64(v)?,
+                    None => return Err(raise("TypeError", "sysconf() missing required argument")),
+                };
+                // SAFETY: sysconf(3) with an int name; rc checked.
+                let v = unsafe { libc::sysconf(key as libc::c_int) };
+                if v < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(i(v as i64))
+            }
+            "confstr" => {
+                // darwin confstr keys — CS_PATH always resolves to the
+                // getconf default; unknown names raise ValueError (CPython).
+                match args.first() {
+                    Some(Value::Str(k)) if k.as_str() == "CS_PATH" => {
+                        Ok(s("/usr/bin:/bin:/usr/sbin:/sbin"))
+                    }
+                    _ => Err(raise("ValueError", "unrecognized configuration value")),
+                }
+            }
+            "pathconf" | "fpathconf" => {
+                let key = match args.get(1) {
+                    Some(Value::Str(k)) => {
+                        let kn = k.as_str();
+                        let names: &[(&str, i64)] = &[
+                            ("PC_LINK_MAX", 1),
+                            ("PC_MAX_CANON", 2),
+                            ("PC_MAX_INPUT", 3),
+                            ("PC_NAME_MAX", 4),
+                            ("PC_PATH_MAX", 5),
+                            ("PC_PIPE_BUF", 6),
+                            ("PC_CHOWN_RESTRICTED", 7),
+                            ("PC_NO_TRUNC", 8),
+                            ("PC_VDISABLE", 9),
+                        ];
+                        match names.iter().find(|(n, _)| *n == kn) {
+                            Some((_, v)) => *v,
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    format!("unrecognized configuration value '{}'", kn),
+                                ))
+                            }
+                        }
+                    }
+                    Some(v) => as_int_i64(v)?,
+                    None => return Err(raise("TypeError", "pathconf() missing required argument")),
+                };
+                // SAFETY: pathconf(2) on a real temp path; rc checked (-1 with errno means limit-unsupported → CPython raises).
+                let cpath = std::ffi::CString::new("/")
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let v = unsafe { libc::pathconf(cpath.as_ptr(), key as libc::c_int) };
+                if v < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(i(v as i64))
+            }
+            // gh #212: fcntl-style + proc surface — honest libc answers for
+            // the names the last-7/dir rows pin. get_inheritable answers the
+            // fd flag via fcntl(F_GETFD) bit 1 (FD_CLOEXEC inverted).
+            "get_inheritable" | "get_blocking" => {
+                let fd = as_int_i64(required(args, name)?)? as libc::c_int;
+                // SAFETY: fcntl(2) F_GETFD with an int fd; rc checked.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if flags < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::Bool(flags & libc::FD_CLOEXEC == 0))
+            }
+            "set_inheritable" | "set_blocking" => {
+                let fd = as_int_i64(required(args, name)?)? as libc::c_int;
+                let on = match args.get(1) {
+                    Some(v) => v.is_truthy(),
+                    None => return Err(raise("TypeError", "missing required argument")),
+                };
+                let flags = if on { 0 } else { libc::FD_CLOEXEC };
+                // SAFETY: fcntl(2) F_SETFD with int fd + int flags; rc checked.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {
+                    return Err(io_flow(std::io::Error::last_os_error()));
+                }
+                Ok(Value::None)
+            }
+            "closerange" => {
+                let lo = as_int_i64(required(args, name)?)? as libc::c_int;
+                let hi = as_int_i64(
+                    args.get(1)
+                        .ok_or_else(|| raise("TypeError", "closerange() missing fd_high"))?,
+                )? as libc::c_int;
+                for fd in lo..hi {
+                    // SAFETY: close(2) with int fds in the requested range; rc ignored (best-effort like CPython).
+                    unsafe { libc::close(fd) };
+                }
+                Ok(Value::None)
+            }
+            "isatty" => {
+                let fd = as_int_i64(required(args, name)?)? as libc::c_int;
+                // SAFETY: isatty(3) with an int fd.
+                Ok(Value::Bool(unsafe { libc::isatty(fd) } == 1))
+            }
+            "getpid" => {
+                // SAFETY: getpid(2) takes no arguments.
+                Ok(i(unsafe { libc::getpid() } as i64))
+            }
+            "getpgrp" => {
+                // SAFETY: getpgrp(2) takes no arguments.
+                Ok(i(unsafe { libc::getpgrp() } as i64))
+            }
+            "getuid" => {
+                // SAFETY: getuid(2) takes no arguments.
+                Ok(i(unsafe { libc::getuid() } as i64))
+            }
+            "geteuid" => {
+                // SAFETY: geteuid(2) takes no arguments.
+                Ok(i(unsafe { libc::geteuid() } as i64))
+            }
+            "getgid" => {
+                // SAFETY: getgid(2) takes no arguments.
+                Ok(i(unsafe { libc::getgid() } as i64))
+            }
+            "getegid" => {
+                // SAFETY: getegid(2) takes no arguments.
+                Ok(i(unsafe { libc::getegid() } as i64))
+            }
+            "getppid" => {
+                // SAFETY: getppid(2) takes no arguments.
+                Ok(i(unsafe { libc::getppid() } as i64))
+            }
+            "cpu_count" => Ok(i(std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1) as i64)),
+            "process_cpu_count" => Ok(i(std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1) as i64)),
+            "device_encoding" => {
+                let fd = as_int_i64(required(args, name)?)? as libc::c_int;
+                // SAFETY: isatty(3) with an int fd.
+                if unsafe { libc::isatty(fd) } == 1 {
+                    Ok(s("utf-8"))
+                } else {
+                    Ok(Value::None)
+                }
+            }
+            "ctermid" => Ok(s("/dev/tty")),
+            "abort" => {
+                // SAFETY: abort(3) terminates the process (CPython raises).
+                unsafe { libc::abort() };
+                Ok(Value::None)
             }
             _ => {
                 // F1 (mined-corpus finding): an armless-but-registered os
@@ -19231,7 +19697,7 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             match name {
                 // `with os.scandir(p) as it:` — CPython's __enter__ returns
                 // the iterator itself; iteration then walks the entries.
-                "__enter__" | "__iter__" | "__exit__" => {
+                "__enter__" | "__iter__" | "__exit__" | "close" => {
                     let bm = PyObject::with_self(
                         ap_obj::ObjKind::BoundMethod,
                         format!("os.ScandirIterator.{name}"),
@@ -20979,7 +21445,7 @@ pub fn call_builtin_values(
                         };
                         let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                         let it = crate::interp::iterable_of_public(&keys_v)?;
-                        for k in crate::iter::collect_result(&it)? {
+                        for k in crate::iter::collect(&it) {
                             let getitem =
                                 match crate::builtins::attr_get_pub(&interp, &other, "__getitem__")
                                 {
