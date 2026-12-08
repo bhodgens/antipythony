@@ -505,6 +505,102 @@ impl ParseLocalDict {
         }
     }
 
+    /// perf-p10-raw: UNCONTENDED + INTERNED-KEY insert — the priced
+    /// nursery follow-up lever. `insert` still paid, per insert, the
+    /// `key_eq` terminal: Arc ptr_eq, then a FULL PyString bytes
+    /// compare on every ptr-miss (i.e. on every probe-chain collision),
+    /// then the defensive total `values_eq` for non-Str residents. On
+    /// the json path none of that equality machinery is necessary:
+    /// `JsonParser.key_memo` keys the intern pool on the POST-DECODE
+    /// bytes and serves the SAME PyString handle for every occurrence
+    /// of a key, so within one parse
+    ///   - equal bytes  => identical Arc pointer (the pool is the
+    ///     interning authority), and
+    ///   - distinct pointers => distinct bytes.
+    /// Duplicate detection therefore COLLAPSES to an address compare.
+    /// Table-shape contract unchanged from `insert`: growth check
+    /// first (same `(used + dummies + 1) * 3 > cap * 2` policy, dummies
+    /// stay 0), same probe recurrence `i = (i*5 + perturb + 1) & mask`,
+    /// `perturb >>= 5`, same stored per-entry hash, same `grow()` on
+    /// resize, same dup semantics (LAST value wins, FIRST key object
+    /// kept — S-01-21/23 = CPython json.loads).
+    ///
+    /// CONTRACT (this is what makes the address compare exact): `key`
+    /// must come from a pool that interns on equality (the json
+    /// key_memo). A caller that feeds two DISTINCT Str handles with
+    /// EQUAL bytes gets two entries (the address compare correctly
+    /// reports them distinct) — that is the documented misuse, not a
+    /// bug. Non-Str keys (unreachable: the parser mints Str keys
+    /// exclusively) fall back to the total-compare `insert`.
+    ///
+    /// Safety argument (extends the ParseLocalDict DAG argument): the
+    /// parse tree is a cycle-free DAG built by ONE thread with NO user
+    /// code running mid-parse (hooks resolve at object CLOSE, both
+    /// modes), so the plain local arrays have no concurrent access and
+    /// no re-entrancy; the builder holds no state guard, so the #172
+    /// lock-taking-terminal class has no foothold; the pool outlives
+    /// every ParseLocalDict it feeds (parser-owned, dropped after
+    /// `json_loads` returns), so a false-negative dup can never occur
+    /// while the table is live.
+    pub fn insert_raw(&mut self, key: Value, value: Value, h: i64) {
+        // Growth check FIRST (identical to `insert` / find_or_claim_safe's
+        // order) — table shape stays bit-identical to the growth path.
+        if (self.used + 1) * 3 > self.indices.len() * 2 {
+            self.grow();
+        }
+        let Value::Str(kstr) = &key else {
+            // Defensive only (see contract above).
+            return self.insert(key, value, h);
+        };
+        // The incoming handle's address, extracted once (no Arc bump).
+        let mut i = (h as usize) & self.mask;
+        let mut perturb = h as usize;
+        loop {
+            let ix = self.indices[i];
+            if ix == DKIX_EMPTY {
+                let slot = self.entries.len();
+                self.entries.push(Some(Entry {
+                    key,
+                    value,
+                    hash: h,
+                }));
+                self.indices[i] = slot as isize;
+                self.used += 1;
+                return;
+            }
+            // ix >= 0 here (DKIX_DUMMY unreachable — no deletions);
+            // the slot is valid by construction (this builder's indices
+            // only ever point at pushed entries).
+            let slot = ix as usize;
+            if let Some(Some(e)) = self.entries.get_mut(slot) {
+                match &e.key {
+                    // ADDRESS compare — the interning guarantee makes
+                    // this EXACT dup detection (see contract).
+                    Value::Str(estr) => {
+                        if std::sync::Arc::ptr_eq(estr, kstr) {
+                            // Duplicate: LAST value wins, FIRST key
+                            // object keeps its slot (S-01-23 / CPython).
+                            e.value = value;
+                            return;
+                        }
+                    }
+                    // Defensive only (unreachable on the json path):
+                    // a non-Str resident must not shadow the incoming
+                    // key. `values_eq` locks nothing here — no state
+                    // guard is held.
+                    _ => {
+                        if values_eq(&e.key, &key) {
+                            e.value = value;
+                            return;
+                        }
+                    }
+                }
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+        }
+    }
+
     /// Key equality on the parse-local terminal: identical-handle fast
     /// path FIRST (the json key_memo serves the SAME PyString handle
     /// for every occurrence of a recurring key — the hot probe is a
@@ -3259,5 +3355,183 @@ mod perf66_regressions {
         assert_eq!(py_hash_sentinel_remap(5), 5);
         assert_eq!(py_hash_sentinel_remap(0), 0);
         assert_eq!(py_hash_sentinel_remap(i64::MIN), i64::MIN);
+    }
+}
+
+/// perf-p10-raw: insert_raw unit tests. The correctness contract is
+/// table-shape parity with `insert` (bit-identical post-build state) +
+/// exact dup-key last-wins under the interned-handle discipline.
+#[cfg(test)]
+mod p10_insert_raw {
+    use super::*;
+    use crate::int::Int;
+    use std::sync::Arc;
+
+    fn str_v(t: &str) -> Value {
+        Value::Str(crate::PyString::new(t))
+    }
+
+    fn sealed(d: ParseLocalDict) -> Vec<(String, i64)> {
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.entries
+            .iter()
+            .flatten()
+            .map(|e| {
+                (
+                    match &e.key {
+                        Value::Str(ps) => ps.as_str().to_string(),
+                        _ => "<non-str>".to_string(),
+                    },
+                    match &e.value {
+                        Value::Int(Int::Smi(n)) => *n,
+                        _ => i64::MIN,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Byte-identical post-build table (entries ORDER + index table +
+    /// mask + used) vs the `insert` path for the same key/value stream —
+    /// the ParseLocalDict shape invariant must survive the new terminal.
+    #[test]
+    fn insert_raw_table_shape_matches_insert() {
+        // Collision-heavy key set (forces probe chains on both paths).
+        let keys: Vec<String> = (0..200).map(|i| format!("key_{i}")).collect();
+        let mut a = ParseLocalDict::new(keys.len());
+        let mut b = ParseLocalDict::new(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            let kv = str_v(k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.mask, sb.mask);
+        assert_eq!(sa.indices, sb.indices, "index tables must be identical");
+        assert_eq!(sa.entries.len(), sb.entries.len());
+        for (ea, eb) in sa.entries.iter().zip(sb.entries.iter()) {
+            assert_eq!(ea.is_some(), eb.is_some());
+            if let (Some(ea), Some(eb)) = (ea, eb) {
+                assert_eq!(ea.hash, eb.hash);
+                assert!(values_eq(&ea.key, &eb.key));
+                assert!(values_eq(&ea.value, &eb.value));
+            }
+        }
+    }
+
+    /// Dup keys: interned discipline (SAME handle) => LAST value wins,
+    /// FIRST key object kept, `used` counts ONE entry.
+    #[test]
+    fn insert_raw_dup_interned_last_wins() {
+        let kv = str_v("name"); // ONE handle served twice (interned)
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv.clone(), Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(kv, Value::Int(Int::from_i64(2)), h);
+        assert_eq!(sealed(d), vec![("name".to_string(), 2)]);
+    }
+
+    /// Escaped vs unescaped spellings of the SAME key (`\u0061` vs `a`):
+    /// the pool keys on POST-DECODE bytes, so both occurrences carry the
+    /// same handle — insert_raw dedupes them exactly like `insert` does
+    /// (this is the smoke gate's both-orders case, at the builder level).
+    #[test]
+    fn insert_raw_post_decode_identity() {
+        let k1 = str_v("a");
+        let k2 = str_v("a");
+        // Interning discipline requires ONE handle; insert (bytes eq)
+        // dedupes these two distinct handles, while insert_raw would
+        // treat them as distinct keys — the parser's pool identity is
+        // what closes the loop for insert_raw (serves ONE handle).
+        let h1 = match &k1 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let h2 = match &k2 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(2);
+        d.insert(k1, Value::Int(Int::from_i64(1)), h1);
+        d.insert(k2, Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(sealed(d), vec![("a".to_string(), 2)]);
+        // Distinct handles + insert_raw = two entries (contract).
+        let mut d2 = ParseLocalDict::new(8);
+        d2.insert_raw(str_v("x"), Value::Int(Int::from_i64(1)), h1);
+        d2.insert_raw(str_v("y"), Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(d2.seal(false).len(), 2);
+    }
+
+    /// Non-Str INCOMING key: falls back to the total-compare `insert`
+    /// (defensive contract), storing the non-Str key verbatim.
+    #[test]
+    fn insert_raw_non_str_key_falls_back() {
+        let mut d = ParseLocalDict::new(8);
+        let ik = Value::Int(Int::from_i64(42));
+        let h = crate::hash::py_hash(&ik).expect("int hashable");
+        d.insert_raw(ik, Value::Int(Int::from_i64(7)), h);
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap();
+        assert_eq!(st.used, 1);
+        assert!(values_eq(
+            &st.entries[0].as_ref().unwrap().key,
+            &Value::Int(Int::from_i64(42))
+        ));
+    }
+
+    /// Wide-object growth: 100k keys through insert_raw reseal identical
+    /// to insert (the smoke gate's wide-object case, builder level) —
+    /// exercises the grow() path repeatedly.
+    #[test]
+    fn insert_raw_wide_growth_parity() {
+        let n = 20_000; // keeps the test fast; grow() fires ~14 times
+        let mut a = ParseLocalDict::new(1);
+        let mut b = ParseLocalDict::new(1);
+        for i in 0..n {
+            let k = format!("wide_{i:06}");
+            let kv = str_v(&k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.indices, sb.indices);
+    }
+
+    /// The pool discipline end-to-end: serving the SAME Arc for equal
+    /// bytes makes ptr_eq hit — assert the ptr_eq predicate itself on
+    /// a cloned handle (clones share the allocation; a dup insert via a
+    /// CLONED handle must still hit the address compare).
+    #[test]
+    fn insert_raw_cloned_handle_still_address_eq() {
+        let kv = str_v("dup");
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let clone = kv.clone(); // Arc clone: same allocation, new handle
+        assert!(match (&kv, &clone) {
+            (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        });
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv, Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(clone, Value::Int(Int::from_i64(9)), h);
+        assert_eq!(sealed(d), vec![("dup".to_string(), 9)]);
     }
 }

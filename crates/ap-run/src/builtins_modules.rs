@@ -8901,7 +8901,14 @@ impl<'a> JsonParser<'a> {
                 d.insert(key_v.clone(), v.clone(), kh);
                 pairs.push(tuple(vec![key_v, v]));
             } else {
-                d.insert(key_v, v, kh);
+                // perf-p10-raw: the interned-key insert. key_memo serves
+                // the IDENTICAL PyString handle for every occurrence of a
+                // key, so `insert_raw`'s dup terminal is a pure ADDRESS
+                // compare (no bytes walk, no values_eq fallthrough) and
+                // the value moves in with no Arc bump. Keys are unique-
+                // by-interning BY CONSTRUCTION (the pool keys on the
+                // post-decode bytes, so escaped keys dedupe identically).
+                d.insert_raw(key_v, v, kh);
             }
             self.skip_ws();
             match self.peek() {
