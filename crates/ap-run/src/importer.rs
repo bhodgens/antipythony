@@ -1113,6 +1113,12 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // wholesale): its vendored exec re-exports _weakref marker fns that
         // don't dispatch, so the native callables must win.
         | "weakref" | "textwrap" | "heapq" | "random"
+        // gh #230: shutil — the vendored CPython Lib/shutil.py (pristine,
+        // sha 28a5df64) carries the full public surface (copyfileobj/
+        // copymode/copystat/chown/SameFileError + the archive registry +
+        // the os/sys/errno/stat/fnmatch/collections module attrs); the
+        // native stub under-fills dir() by 25 names. Wholesale augment.
+        | "shutil"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2696,7 +2702,15 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // in.
             || name == "textwrap"
             || name == "heapq"
-            || name == "random";
+            || name == "random"
+            // gh #230: shutil wholesale — the vendored CPython shutil.py IS
+            // the face (25 public names incl. the exception hierarchy and
+            // the archive registry); the native stub's markers are
+            // replaced everywhere the vendored file defines a real impl.
+            // get_terminal_size/which/rmtree re-resolve through os/posix
+            // inside the vendored code, so behavior stays on the native
+            // OS seams.
+            || name == "shutil";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
