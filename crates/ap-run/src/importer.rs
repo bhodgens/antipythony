@@ -1120,6 +1120,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // gh #230: shutil — vendored CPython shutil.py IS the face
         // (25 public names; native v1 stub answered "out of the v1 surface").
         | "shutil"
+        // gh #228: platform — vendored pristine CPython Lib/platform.py
+        // name-gated over the native stub; every name it defines IS the
+        // oracle face on this host.
+        | "platform"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
