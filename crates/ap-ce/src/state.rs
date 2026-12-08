@@ -1387,6 +1387,91 @@ pub fn marker_for(module: &str, name: &str) -> Value {
 // Re-export Arc for value_conv's Instance reconstruction.
 pub use std::sync::Arc as CeArc;
 
+
+
+/// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
+///
+/// One pair of indirection shells for EVERY consumer of the descr-band
+/// tail chain. Ground truth (R16 watchpoint + live read at the +7428
+/// stop): the word base+0x2f55e0 is BOTH CFLOAT_Descr+0x8 (ob_type, read
+/// by the +7428 walk) AND LONG_Descr+0x3c8 (read by the Pack transfer
+/// walk) — the 0x78-stride overlap. No single STATIC value can serve
+/// both: Pack needs word0 = CODE (blr), the +7428 walk needs a non-zero
+/// +0x3c8 whose +0x1a8 is 0 (lazy-dict mint). The shell satisfies both:
+///   walk_meta:  0x400 zeroed heap bytes;
+///     word0        = the rebased discover fn (Pack's blr transfers);
+///     +0x8         = &PyArrayDescr_TypeFull (the pre-wrap ob_type face);
+///     +0x3c8       = walk_slots.
+///   walk_slots: 0x200 zeroed heap bytes ([+0x1a8] = 0 → the +7428
+///     lazy-dict cbnz fires and PyDict_New str's INTO the shell — pure
+///     heap words, never a strided-static word).
+/// Returns (0, 0) before the image base is known or on alloc failure —
+/// callers must gate on walk_meta > 0x10000.
+pub fn numpy_image_base_cell() -> &'static std::sync::OnceLock<usize> {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    &B
+}
+
+
+pub fn numpy_image_base() -> usize {
+    *numpy_image_base_cell().get().unwrap_or(&0)
+}
+
+
+pub(crate) fn numpy_walk_shells() -> (usize, usize) {
+    static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SHELLS.get_or_init(|| {
+        let base = numpy_image_base();
+        if base < 0x10000 || base & 0xfff != 0 {
+            return (0, 0);
+        }
+        // SAFETY: alloc_zeroed with a constant well-formed layout; the
+        // blocks are deliberately leaked (numpy's own statics live for
+        // the process too — these are their heap twins).
+        let walk_meta =
+            unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x400, 16).unwrap()) }
+                as usize;
+        let walk_slots =
+            unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(0x200, 16).unwrap()) }
+                as usize;
+        if walk_meta <= 0x10000 || walk_slots <= 0x10000 {
+            return (0, 0);
+        }
+        let discover = base + 0xd1038;
+        let descr_type_full = base + 0x301510;
+        unsafe {
+            std::ptr::write_unaligned(walk_slots as *mut u64, discover as u64);
+            std::ptr::write_unaligned((walk_meta + 0x0) as *mut u64, discover as u64);
+            std::ptr::write_unaligned((walk_meta + 0x8) as *mut u64, descr_type_full as u64);
+            std::ptr::write_unaligned((walk_meta + 0x3c8) as *mut u64, walk_slots as u64);
+            // Pack's second hop: slots[0x30] = setitem. Seed it from the
+            // real _pylongdtype_slots static so a non-blr slot reader sees
+            // numpy's own fn pointer (the R13 ground truth: Pack transfers
+            // through slots[0] discover and slots[0x30] setitem).
+            let slots_static = base + 0x2ffd78;
+            let setitem = unsafe { std::ptr::read_unaligned((slots_static + 0x30) as *const usize) };
+            if setitem > 0x10000 && setitem & 0x7 == 0 {
+                std::ptr::write_unaligned((walk_meta + 0x30) as *mut u64, setitem as u64);
+            }
+            // t5-scalar R16 (InitializeCasts face): the wrap's f-copy is
+            // DTYPEMETA-SHAPED — numpy's own code reads [+0x3a8] (the
+            // singleton descr) off descr->f (live ground truth:
+            // PyArray_InitializeCasts+340 = ldr x27,[x8,#0x28] with
+            // x8 = [x25+0x3a8] = 0 when x25 = our shell → NULL+0x28 fault).
+            // Give the shell a REAL singleton: the LONG static (the same
+            // canonical singleton real CPython's int64 dtype answers).
+            std::ptr::write_unaligned((walk_meta + 0x3a8) as *mut u64, (base + 0x2f5218) as u64);
+        }
+        if std::env::var_os("APX_CE_TRACE").is_some() {
+            eprintln!(
+                "[descr-wire] walk shells meta={walk_meta:#x} slots={walk_slots:#x} word0={discover:#x}"
+            );
+        }
+        (walk_meta, walk_slots)
+    })
+}
+
+
 #[cfg(test)]
 mod high1_immortal_block_refcnt {
     use super::*;

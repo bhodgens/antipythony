@@ -1117,6 +1117,9 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
         // tempdir/template lazy globals) the native stub under-fills.
         | "tempfile"
+        // gh #230: shutil — vendored CPython shutil.py IS the face
+        // (25 public names; native v1 stub answered "out of the v1 surface").
+        | "shutil"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2719,7 +2722,16 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // dispatch fine; the native stub faces (incl. gettempdir's
             // trailing-slash temp_dir()) would otherwise shadow the real
             // CPython semantics (TMPDIR env, abspath, TMP_MAX=20 retries).
-            || name == "tempfile";
+            || name == "tempfile"
+            // gh #230: shutil — vendored CPython shutil.py IS the face
+            // (25 public names incl. SameFileError + archive registry).
+            || name == "shutil"
+            // gh #243: random wholesale — vendored random.py exec needs
+            // the _random face; native random stub under-fills dir().
+            || name == "random"
+            // gh #228: platform — vendored pristine CPython Lib/platform.py;
+            // every name it defines IS the oracle face on this host.
+            || name == "platform";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {

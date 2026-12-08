@@ -2310,23 +2310,6 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
 // Capsule / free / sequence / misc
 // ---------------------------------------------------------------------------
 
-/// PyCapsule_Import — numpy-tier surface. S1: ALWAYS fails loud with the
-/// CPython ImportError dialect (no capsule namespace exists yet).
-///
-/// # Safety
-///
-/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyCapsule_Import`
-/// must uphold the CPython contract this symbol implements.
-/// _name: NUL-terminated C string(s); the CPython contract supplies them non-null.
-/// Error paths write the thread-local indicator, never panic across the FFI.
-#[no_mangle]
-pub unsafe extern "C" fn PyCapsule_Import(_name: *const c_char, _no_block: c_int) -> *mut c_void {
-    err_set(
-        "ImportError",
-        "PyCapsule_Import: capsule namespaces are an S3 member (numpy tier)",
-    );
-    std::ptr::null_mut()
-}
 
 /// PyObject_Free — the GC owns memory; the emulated free is a no-op.
 ///
