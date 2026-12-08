@@ -344,9 +344,7 @@ pub fn run_module(
                             // stdout flush above, matching that byte order.
                             let text = crate::builtins::py_str_of(other)
                                 .map(|s| format!("{s}\n"))
-                                .unwrap_or_else(|_| {
-                                    "<unprintable SystemExit code>\n".to_string()
-                                });
+                                .unwrap_or_else(|_| "<unprintable SystemExit code>\n".to_string());
                             let _ = stderr.write_all(text.as_bytes());
                             1
                         }
@@ -9698,13 +9696,90 @@ fn call_value_inner_impl(
                                 };
                                 // Empty format spec == str(); nonzero spec on
                                 // int members formats the int value.
+                                // gh #260: a NON-empty spec on the format
+                                // virtual must route through format_value
+                                // (CPython object.__format__ defers to
+                                // str.__format__(str(x), spec)) — the old
+                                // empty-spec-only check made every dotted
+                                // str.__format__(s, '>40') drop the padding.
                                 if base.trim_start_matches('_') == "format" {
-                                    if let Some(Value::Str(sv)) = args.get(1) {
-                                        if sv.as_str().is_empty() {
+                                    // Call shapes: BOUND marker (receiver rides
+                                    // slice_parts) -> args = (spec,); UNBOUND
+                                    // (object.__format__(x, spec)) ->
+                                    // args = (x, spec). gh #260: the old
+                                    // args.get(1)-only read missed the bound
+                                    // shape (Plain().__format__('>5') fell to
+                                    // the str() arm and answered the raw spec).
+                                    let spec_arg: Option<Vec<u8>> = match args {
+                                        [_, Value::Str(sv)] => Some(sv.as_bytes().to_vec()),
+                                        [Value::Str(sv)] => Some(sv.as_bytes().to_vec()),
+                                        _ => None,
+                                    };
+                                    if let Some(spec_bytes) = spec_arg {
+                                        if spec_bytes.is_empty() {
                                             let s = crate::builtins::py_str_of(&subject)
                                                 .map_err(Flow::from_py)?;
                                             return Ok(Value::Str(PyString::new(s)));
                                         }
+                                        // gh #260 (strict): CPython
+                                        // object.__format__(x, spec) with a
+                                        // non-empty spec raises the
+                                        // RECEIVER-named TypeError. The
+                                        // format_value call re-enters this
+                                        // very marker for plain instances
+                                        // (classes.rs strict face) — detect
+                                        // the no-user-__format__ case and
+                                        // raise here with the receiver's
+                                        // class name.
+                                        let marker_owned = match &subject {
+                                            Value::Obj(io)
+                                                if io.kind == ap_obj::ObjKind::UserInstance =>
+                                            {
+                                                let has_fmt = io
+                                                    .type_ref
+                                                    .read()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .as_ref()
+                                                    .and_then(|w| w.upgrade())
+                                                    .map(|t| {
+                                                        t.mro.lock().unwrap().iter().any(|m| {
+                                                            m.name != "object"
+                                                                && m.dict
+                                                                    .get_str("__format__")
+                                                                    .is_some()
+                                                        })
+                                                    })
+                                                    .unwrap_or(false);
+                                                !has_fmt
+                                            }
+                                            _ => false,
+                                        };
+                                        if marker_owned {
+                                            let tn = match &subject {
+                                                Value::Obj(io) => io
+                                                    .type_ref
+                                                    .read()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .as_ref()
+                                                    .and_then(|w| w.upgrade())
+                                                    .map(|t| t.name.clone())
+                                                    .unwrap_or_else(|| {
+                                                        subject.type_name().to_string()
+                                                    }),
+                                                other => other.type_name().to_string(),
+                                            };
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!(
+                                                    "unsupported format string passed to {}.__format__",
+                                                    tn
+                                                ),
+                                            ));
+                                        }
+                                        let out =
+                                            crate::format::format_value(&subject, &spec_bytes)
+                                                .map_err(Flow::from_py)?;
+                                        return Ok(Value::Str(out));
                                     }
                                 }
                                 let s = match &subject {
@@ -10260,6 +10335,16 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None)];
+                    // gh #260: an object-virtual __format__ BoundMethod rides
+                    // the receiver as full[0] AND the func marker carries it
+                    // in slice_parts — the marker arm's unbound-shape read
+                    // (args.get(1)) would see args=(spec,) and miss the spec.
+                    // Strip the prepended receiver for __format__ markers so
+                    // the arm's BOUND-shape match ([Value::Str]) fires.
+                    let strip_recv_for_fmt = o.name == "__object_virtual___format____";
+                    if strip_recv_for_fmt {
+                        full.clear();
+                    }
                     full.extend_from_slice(args);
                     if let (Some(owner_t), Some(recv)) = (
                         owner,
@@ -14033,6 +14118,17 @@ fn render_interp_value(
                     }
                 }
             }
+            // gh #260 adjacency: a conversion re-renders `base` and the
+            // spec applies to the RE-RENDERED text (CPython: f'{s!r:>8}'
+            // pads the REPR "'hi'", not the raw str 'hi'). The old path
+            // dropped `base` for any spec — format_value re-str'd the RAW
+            // value and the !r quotes vanished.
+            if matches!(conv, Some(Conversion::R) | Some(Conversion::A)) {
+                let pv = Value::Str(PyString::from_wtf8(base.clone()));
+                return crate::format::format_value(&pv, &spec_bytes)
+                    .map(|ps: ap_obj::Gc<ap_obj::PyString>| ps.as_bytes().to_vec())
+                    .map_err(Flow::from_py);
+            }
             crate::format::format_value(v, &spec_bytes)
                 .map(|ps: ap_obj::Gc<ap_obj::PyString>| ps.as_bytes().to_vec())
                 .map_err(Flow::from_py)
@@ -15123,8 +15219,30 @@ fn class_protocol_builtin(
             // B2/F1 (issue #48): read the payload HANDLE (a lone surrogate
             // cannot round-trip through `String`; the old `as_str_opt` path
             // returned None and str(t) fell back to the object repr).
-            if let Some(p) = crate::classes::str_derived_payload_pystr(subject.unwrap()) {
-                Some(Ok(Value::Str(p)))
+            // gh #260: an ENUM member (carries _name_) str()s through the
+            // CLASS __str__ dispatch — CPython str(NS.X) == 'NS.X'
+            // (Enum.__str__ wins over the str payload for enum members).
+            let is_enum_member = matches!(subject.unwrap(), Value::Obj(io) if {
+                io.kind == ap_obj::ObjKind::UserInstance
+                    && io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("_name_")))
+                        .is_some()
+            });
+            if !is_enum_member {
+                if let Some(p) = crate::classes::str_derived_payload_pystr(subject.unwrap()) {
+                    Some(Ok(Value::Str(p)))
+                } else {
+                    Some(match user_repr(interp, subject.unwrap(), "__str__") {
+                        Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
+                        Ok(None) => Ok(Value::Str(PyString::new(default_instance_repr(
+                            subject.unwrap(),
+                        )))),
+                        Err(f) => Err(f),
+                    })
+                }
             } else {
                 Some(match user_repr(interp, subject.unwrap(), "__str__") {
                     Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
@@ -15680,10 +15798,7 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 // and "__main__" stay bare.
                 let cls_display = {
                     let mut disp = o.name.clone();
-                    let table = interp
-                        .exc_classes
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
                     let is_exc_payload = table.values().any(|cv| match cv {
                         Value::Obj(cvo) => std::ptr::eq(
                             std::sync::Arc::as_ptr(cvo) as *const u8,
@@ -15693,16 +15808,13 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                     });
                     drop(table);
                     if is_exc_payload {
-                        disp = crate::classes::exc_qualified_name_for_class(
-                            &interp,
-                            &o.name,
-                        );
-                    } else if let Some(Value::Str(m)) =
-                        o.class_ref
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                            .and_then(|t| t.dict.get_str("__module__"))
+                        disp = crate::classes::exc_qualified_name_for_class(&interp, &o.name);
+                    } else if let Some(Value::Str(m)) = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|t| t.dict.get_str("__module__"))
                     {
                         let m = m.as_str().to_string();
                         if m != "builtins" && m != "__main__" {
@@ -17195,7 +17307,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 }
             }
         }
-            return Ok(Some(Value::None));
+        return Ok(Some(Value::None));
     }
     // T1-d: any Obj carrying an EXPLICIT attr of this name answers with it
     // before per-kind arms (Opaque _typing.TypeVar instances need
@@ -18376,9 +18488,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         {
                             return Ok(Some(v.clone()));
                         }
-                        if let Some(v) =
-                            crate::builtins_modules::native_attr(&f, "__doc__")
-                        {
+                        if let Some(v) = crate::builtins_modules::native_attr(&f, "__doc__") {
                             return Ok(Some(v));
                         }
                     }
@@ -19894,9 +20004,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             "filename" => 2,
                             _ => 3,
                         };
-                        return Ok(Some(
-                            items.get(idx).cloned().unwrap_or(Value::None),
-                        ));
+                        return Ok(Some(items.get(idx).cloned().unwrap_or(Value::None)));
                     }
                 }
                 Ok(None)

@@ -30,6 +30,48 @@ pub fn format_value(
     // str() semantics (user/int-derived instance __str__ dispatch), not the
     // value-layer repr — CPython format(M.A) == str(M.A) == "M.A" for an
     // int-mixin enum member, and format(SC.A) == "a" for StrEnum.
+    // gh #260: a class-level __format__ dispatches BEFORE the empty-spec
+    // str() face too (CPython format(x) == type(x).__format__(x, "") for
+    // any user __format__, e.g. `def __format__(self, spec): return 'U:'+spec`
+    // must answer "U:" for an empty spec).
+    if let Some(interp) = crate::builtins_modules::current_interp() {
+        let cls_defined = matches!(
+            value,
+            Value::Obj(o) if matches!(
+                o.kind,
+                ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::UserClass
+            )
+        ) && crate::classes::special_lookup(&interp, value, "__format__")
+            .map(|(_, owner)| owner.name != "object")
+            .unwrap_or(false);
+        if cls_defined {
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, value, "__format__") {
+                let r = crate::interp::call_value_pub(
+                    &interp,
+                    &f,
+                    &[
+                        value.clone(),
+                        Value::Str(PyString::from_wtf8(spec.to_vec())),
+                    ],
+                    &[],
+                )
+                .map_err(|flow| match flow {
+                    crate::Flow::Raise(ev) => ap_obj::exc::PyException::new(
+                        Box::leak(ev.class.clone().into_boxed_str()),
+                        ev.args
+                            .first()
+                            .map(|a| crate::builtins::py_str_of(a).unwrap_or_default())
+                            .unwrap_or_default(),
+                    ),
+                    _ => ap_obj::exc::PyException::new("SystemError", ""),
+                })?;
+                return match r {
+                    Value::Str(sv) => Ok(sv),
+                    v => ap_obj::ops::to_str(&v).map(PyString::new),
+                };
+            }
+        }
+    }
     if spec.is_empty() {
         if crate::builtins_modules::current_interp().is_some() && matches!(value, Value::Obj(_)) {
             // B2/F1 (issue #48): a str-SUBCLASS instance IS its payload —
@@ -86,17 +128,109 @@ pub fn format_value(
         }
         Value::Float(f) => format_float(*f, &p)?,
         other => {
-            // Containers/objects: only the default spec is allowed.
-            if p.type_char.is_some() || p.precision.is_some() {
+            // gh #260: a USER object (UserInstance/UserClass) with a class-
+            // level __format__ (enum.Enum.__format__, user defs) dispatches
+            // through the class FIRST (CPython: type(x).__format__(x, spec))
+            // — enum mixin dispatch depends on this route. Plain objects
+            // with only object's virtual __format__ (no class-dict entry)
+            // take the STRICT CPython TypeError below. Only a NON-EMPTY
+            // spec reaches here; empty specs were answered at the top.
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                let cls_defined = matches!(
+                    other,
+                    Value::Obj(o) if matches!(
+                        o.kind,
+                        ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::UserClass
+                    )
+                ) && crate::classes::special_lookup(&interp, other, "__format__")
+                    .map(|(_, owner)| owner.name != "object")
+                    .unwrap_or(false);
+                if cls_defined {
+                    if let Some((f, _)) =
+                        crate::classes::special_lookup(&interp, other, "__format__")
+                    {
+                        let r = crate::interp::call_value_pub(
+                            &interp,
+                            &f,
+                            &[
+                                other.clone(),
+                                Value::Str(PyString::from_wtf8(spec.to_vec())),
+                            ],
+                            &[],
+                        )
+                        .map_err(|flow| match flow {
+                            crate::Flow::Raise(ev) => ap_obj::exc::PyException::new(
+                                Box::leak(ev.class.clone().into_boxed_str()),
+                                ev.args
+                                    .first()
+                                    .map(|a| crate::builtins::py_str_of(a).unwrap_or_default())
+                                    .unwrap_or_default(),
+                            ),
+                            _ => ap_obj::exc::PyException::new("SystemError", ""),
+                        })?;
+                        return match r {
+                            Value::Str(sv) => Ok(sv),
+                            v => ap_obj::ops::to_str(&v).map(PyString::new),
+                        };
+                    }
+                }
+            }
+            // gh #260 (strictness): CPython object.__format__ (reached by
+            // every plain object with a non-empty spec) raises
+            //   TypeError: unsupported format string passed to
+            //   T.__format__
+            // where T is type(x).__name__. The old fall-through answered
+            // pad_str(str(x)) — leniently consuming any spec.
+            // CPython's exact error condition: non-empty spec whose
+            // mini-language form is not the plain-text default. Any parse
+            // that yields ONLY an optional alignment (no fill/width/type/
+            // precision/sign/grouping) equals object.__format__'s
+            // str(x) + pad face; everything else TypeErrors.
+            let plain_default = p.fill.is_none()
+                && p.width.is_none()
+                && p.type_char.is_none()
+                && p.precision.is_none()
+                && p.sign.is_none()
+                && p.grouping.is_none()
+                && !p.alt
+                && !p.zero
+                && !p.z;
+            if !plain_default {
+                // gh #260: the type name is the RECEIVER's class name for
+                // user instances (CPython: type(x).__name__), the value-layer
+                // name for everything else.
+                let tn = if let Some(interp) = crate::builtins_modules::current_interp() {
+                    match other {
+                        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+                            crate::classes::class_of_value(&interp, other)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| other.type_name().to_string())
+                        }
+                        _ => other.type_name().to_string(),
+                    }
+                } else {
+                    other.type_name().to_string()
+                };
                 return Err(ap_obj::exc::PyException::new(
                     "TypeError",
-                    format!(
-                        "unsupported format string passed to {}.__format__",
-                        other.type_name()
-                    ),
+                    format!("unsupported format string passed to {}.__format__", tn),
                 ));
             }
-            let s = ap_obj::ops::to_str(other)?;
+            let s = if matches!(other, Value::Obj(o) if matches!(
+                o.kind, ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::UserClass
+            )) {
+                // gh #260 adjacency: the str() face must be the CLASS
+                // dispatch (user __str__/Enum.__str__), not the value-layer
+                // wrapper repr — to_str on an enum member answers the
+                // wrapper repr while CPython str(member) answers "M.A".
+                if let Some(interp) = crate::builtins_modules::current_interp() {
+                    crate::builtins::py_str_of(other)?
+                } else {
+                    ap_obj::ops::to_str(other)?
+                }
+            } else {
+                ap_obj::ops::to_str(other)?
+            };
             pad_str(s.as_bytes(), &p)
         }
     };

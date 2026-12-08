@@ -956,9 +956,71 @@ pub fn builtin_str(args: &[Value]) -> BResult {
         // surrogate survives (py_str_of would have to build a `str`).
         Some(Value::Str(s)) => Ok(Value::Str(s.clone())),
         Some(v) => {
-            // str-derived instance: the parked payload IS the text.
-            if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
-                return Ok(Value::Str(p));
+            // gh #260 adjacency (str-mixin enum members): CPython's
+            // str.__new__(cls, text) shape arrives as str(cls, text) — the
+            // class rides args[0], the TEXT is args[1]. The enum vendored
+            // _find_new_ W110 branch resolves _new_member_ to the str CLASS
+            // callable, so NS._new_member_(NS, 'hi') = str(NS, 'hi'). The
+            // old single-arg arm answered str(NS) = "<class 'NS'>" — the
+            // parked member payload became the class's str().
+            // W111 parity (mirror of builtin_int's cls arm): a USER class
+            // deriving str mints the WRAPPER instance (UserInstance +
+            // __ap_str__ payload + class_ref) so the member keeps the class
+            // face (methods, __dict__, Enum member attrs ride the same
+            // instance). A plain interned-Type first arg (str.__new__ arm
+            // via getattr) builds the plain text Value.
+            if let [Value::Obj(ao), text] = args {
+                if ao.kind == ap_obj::ObjKind::UserClass {
+                    let interp_opt = crate::builtins_modules::current_interp();
+                    if let Some(interp) = interp_opt {
+                        let ao_v = Value::Obj(ao.clone());
+                        if let Some(t) = crate::classes::class_of_value(&interp, &ao_v) {
+                            if t.mro.lock().unwrap().iter().any(|m| m.name == "str") {
+                                let io = ap_obj::PyObject::new(
+                                    ap_obj::ObjKind::UserInstance,
+                                    t.name.clone(),
+                                );
+                                *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(std::sync::Arc::downgrade(&t));
+                                *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(t.clone());
+                                if let Value::Str(sv) = text {
+                                    let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                        Value::Str(PyString::new("__ap_str__")),
+                                        Value::Str(sv.clone()),
+                                    );
+                                }
+                                let _ = io.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                                    Value::Str(PyString::new("__ap_tuple_payload__")),
+                                    text.clone(),
+                                );
+                                return Ok(Value::Obj(io));
+                            }
+                        }
+                    }
+                }
+                if matches!(ao.kind, ap_obj::ObjKind::UserClass | ap_obj::ObjKind::Type) {
+                    return builtin_str(std::slice::from_ref(text));
+                }
+            }
+            // gh #260: an ENUM member (carries _name_/_value_) str()s
+            // through the CLASS __str__ dispatch (CPython: str(NS.X) ==
+            // 'NS.X' — Enum.__str__ wins over the str payload). Only
+            // NON-enum str-derived instances answer the payload first.
+            let is_enum_member = matches!(v, Value::Obj(io) if {
+                io.kind == ap_obj::ObjKind::UserInstance
+                    && io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("_name_")))
+                        .is_some()
+            });
+            if !is_enum_member {
+                // str-derived instance: the parked payload IS the text.
+                if let Some(p) = crate::classes::str_derived_payload_pystr(v) {
+                    return Ok(Value::Str(p));
+                }
             }
             let s = py_str_of(v).map_err(Flow::from_py)?;
             Ok(Value::Str(PyString::new(s)))
@@ -3963,12 +4025,18 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::Str(PyString::new("write")),
             builtin_marker("__ap_stream_buffer_write__stdout__"),
         );
-        let _ = a.set(Value::Str(PyString::new("fileno")), builtin_marker("sys.stdout.fileno"));
+        let _ = a.set(
+            Value::Str(PyString::new("fileno")),
+            builtin_marker("sys.stdout.fileno"),
+        );
         let _ = a.set(
             Value::Str(PyString::new("isatty")),
             builtin_marker("sys.stdout.isatty"),
         );
-        let _ = a.set(Value::Str(PyString::new("flush")), builtin_marker("__ap_stream_flush__"));
+        let _ = a.set(
+            Value::Str(PyString::new("flush")),
+            builtin_marker("__ap_stream_flush__"),
+        );
     }
     let _ = so
         .attrs
@@ -4199,11 +4267,23 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         let sbin = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "BytesIO");
         {
             let a = sbin.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = a.set(Value::Str(PyString::new("<fd>")), Value::Int(Int::from_i64(0)));
+            let _ = a.set(
+                Value::Str(PyString::new("<fd>")),
+                Value::Int(Int::from_i64(0)),
+            );
             let _ = a.set(Value::Str(PyString::new("<fdlazy>")), Value::Bool(true));
-            let _ = a.set(Value::Str(PyString::new("<buf>")), Value::Bytes(Gc::new(Vec::new())));
-            let _ = a.set(Value::Str(PyString::new("<pos>")), Value::Int(Int::from_i64(0)));
-            let _ = a.set(Value::Str(PyString::new("mode")), Value::Str(PyString::new("rb")));
+            let _ = a.set(
+                Value::Str(PyString::new("<buf>")),
+                Value::Bytes(Gc::new(Vec::new())),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("<pos>")),
+                Value::Int(Int::from_i64(0)),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("mode")),
+                Value::Str(PyString::new("rb")),
+            );
             let _ = a.set(
                 Value::Str(PyString::new("fileno")),
                 builtin_marker("sys.stdin.fileno"),
@@ -5462,9 +5542,7 @@ fn dir_surface(v: &Value) -> Vec<String> {
         Value::Float(_) => Some(FLOAT_FULL_DIR),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some(RANGE_FULL_DIR),
         // bytearray instances are Opaque objects named "bytearray".
-        Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" =>
-        {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
             Some(BYTEARRAY_FULL_DIR)
         }
         _ => None,
@@ -6464,8 +6542,6 @@ const LIST_FULL_DIR: &[&str] = &[
     "reverse",
     "sort",
 ];
-
-
 
 /// vars([obj]): module/globals dict views (v0: globals without arg; module ns
 /// otherwise). Object __dict__ surfaces when 02.03 lands.
@@ -7694,7 +7770,10 @@ pub fn call_builtin(
                     // reports the truncation as a plain SyntaxError.
                     return Err(raise(
                         "SyntaxError",
-                        format!("unexpected EOF while parsing ({}, line {})", filename, e.line),
+                        format!(
+                            "unexpected EOF while parsing ({}, line {})",
+                            filename, e.line
+                        ),
                     ));
                 }
                 return Err(raise("SyntaxError", e.message.to_string()));
