@@ -21,8 +21,8 @@ pub mod aot_runtime;
 pub mod abc_mod;
 // gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
 // verbatim CPython 3.14 def-band installer.
-pub mod base64_cli;
 pub mod ast_bridge;
+pub mod base64_cli;
 pub mod builtins;
 pub mod builtins_modules;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).
@@ -56,9 +56,9 @@ pub mod sha1_kernel;
 // x86_64 host that executes the suite. Not measurable on this host; see
 // docs/gh197-hw-hash-report.md.
 #[cfg(target_arch = "x86_64")]
-pub mod sha256_x86_kernel;
-#[cfg(target_arch = "x86_64")]
 pub mod sha1_x86_kernel;
+#[cfg(target_arch = "x86_64")]
+pub mod sha256_x86_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
@@ -77,6 +77,8 @@ pub mod iter;
 /// resolution, HostCallbacks impl, compile cache, jit_call_body).
 pub mod jit_hook;
 pub mod lxml;
+pub mod locale_data;
+pub mod locale_face;
 pub mod mbc;
 pub mod methods;
 pub mod rss_guard;
