@@ -2474,31 +2474,13 @@ fn build_shutil(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
-fn build_locale(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("locale");
-    for n in [
-        "normalize",
-        "getdefaultlocale",
-        "getlocale",
-        "setlocale",
-        "getpreferredencoding",
-        "getencoding",
-        "strxfrm",
-        "strcoll",
-        "resetlocale",
-        "getdefaultencoding",
-        "setlocale",
-    ] {
-        fn1(&ns, "locale", n);
-    }
-    ns_const(&ns, "LC_ALL", i(0));
-    ns_const(&ns, "LC_COLLATE", i(1));
-    ns_const(&ns, "LC_CTYPE", i(2));
-    ns_const(&ns, "LC_MONETARY", i(3));
-    ns_const(&ns, "LC_NUMERIC", i(4));
-    ns_const(&ns, "LC_TIME", i(5));
-    ns_const(&ns, "CHAR_MAX", i(127));
-    finish(m, ns)
+/// gh #226 completion: the full locale surface now lives in
+/// `locale_face` (constants + localeconv/nl_langinfo + pure-layer
+/// helpers + the real libc setlocale bridge); this shim keeps the
+/// registry seam. gettext._expand_lang still needs locale.normalize;
+/// argparse's gettext chain pulls it in at unittest.main.
+fn build_locale(i: &crate::frame::Interpreter) -> Value {
+    crate::locale_face::build_locale(i)
 }
 
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
@@ -22323,44 +22305,15 @@ pub fn call_native(
             Some(r)
         }
         "locale" => {
-            let r: BResult = match fname {
-                "normalize" => {
-                    // v0: identity over common aliases ("C" stays "C").
-                    let loc = match args.first() {
-                        Some(v) => crate::builtins::py_str_of(v).unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    let out = match loc.as_str() {
-                        "C" | "C.UTF-8" | "POSIX" | "en" | "en_US" => loc.clone(),
-                        "" => "C".to_string(),
-                        other => other.to_string(),
-                    };
-                    Ok(s(out))
-                }
-                "getdefaultlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "getlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "setlocale" => Ok(s("C")),
-                "getpreferredencoding" | "getencoding" => Ok(s("UTF-8")),
-                "getdefaultencoding" => Ok(s("utf-8")),
-                "strxfrm" => Ok(args.first().cloned().unwrap_or(Value::None)),
-                "strcoll" => {
-                    let a = args.first().cloned().unwrap_or(Value::None);
-                    let b = args.get(1).cloned().unwrap_or(Value::None);
-                    let (sa, sb) = (
-                        crate::builtins::py_str_of(&a).unwrap_or_default(),
-                        crate::builtins::py_str_of(&b).unwrap_or_default(),
-                    );
-                    Ok(i(match sa.cmp(&sb) {
-                        std::cmp::Ordering::Less => -1,
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 1,
-                    }))
-                }
-                "resetlocale" => Ok(Value::None),
-                _ => Err(raise(
+            // gh #226: the full face lives in locale_face (localeconv/
+            // nl_langinfo/Error + constants + pure-layer helpers + the
+            // real libc setlocale bridge). On a name miss this arm is
+            // the "not handled" AttributeError face.
+            let Some(r) = crate::locale_face::call_locale(fname, args, kwargs) else {
+                return Some(Err(raise(
                     "AttributeError",
                     format!("module 'locale' has no attribute '{fname}'"),
-                )),
+                )));
             };
             Some(r)
         }
