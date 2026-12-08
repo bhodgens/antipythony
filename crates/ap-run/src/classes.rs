@@ -437,6 +437,20 @@ pub fn exc_class_value(interp: &Interpreter, name: &str) -> Option<Value> {
         .unwrap_or_else(|p| p.into_inner())
         .get(name)
         .cloned()
+        .or_else(|| {
+            // gh #230: VENDORED exception classes (SameFileError/Error/
+            // ReadError/... defined by vendored module execs) are runtime
+            // user classes, not exc-table payloads. The instance the raise
+            // path mints must carry the real class payload so the OSError
+            // native attrs (errno/strerror/filename/filename2) resolve
+            // through the MRO walk.
+            interp
+                .user_class_values
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .cloned()
+        })
 }
 
 /// gh #204: the module-qualified display name of an exception class for
@@ -4265,6 +4279,50 @@ fn instance_attr(
             name,
             interesting.join("\n")
         );
+    }
+    // gh #230: OSError-subclass instances (vendored SameFileError/Error
+    // chains defined at runtime) answer CPython's errno/strerror/filename/
+    // filename2 off the constructor args — CPython's OSError.__new__
+    // contract. The class-dict has no such members (they live on the C
+    // type), so this is the last-chance face before the AttributeError.
+    if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
+        let mut cur = Some(t.clone());
+        let mut hops = 0;
+        let mut is_os_err = false;
+        while let Some(tt) = cur {
+            if tt.name == "OSError" {
+                is_os_err = true;
+                break;
+            }
+            hops += 1;
+            if hops > 12 {
+                break;
+            }
+            cur = tt.bases.first().cloned();
+        }
+        if is_os_err {
+            // ONE guard scope — the or_else closure re-locking while the
+            // first guard is alive deadlocks (std Mutex is non-reentrant).
+            let args_v = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                a.get(&Value::Str(PyString::new("__args__")))
+                    .or_else(|| a.get(&Value::Str(PyString::new("args"))))
+            };
+            if let Some(args_v) = args_v {
+                let items: Vec<Value> = match args_v {
+                    Value::Tuple(t2) => t2.0.clone(),
+                    Value::List(l) => l.items().iter().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                let idx = match name {
+                    "errno" => 0,
+                    "strerror" => 1,
+                    "filename" => 2,
+                    _ => 3,
+                };
+                return Ok(items.get(idx).cloned().unwrap_or(Value::None));
+            }
+        }
     }
     Err(raise(
         "AttributeError",

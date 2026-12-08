@@ -1121,6 +1121,14 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             | "textwrap"
             | "heapq"
             | "random"
+            // gh #230: shutil — same posture as textwrap/heapq/random: the
+            // vendored CPython shutil.py (pristine, sha-pinned in
+            // DEVIATIONS.toml) carries the full dir() face (the 25 missing
+            // public names: copyfileobj/copymode/copystat/chown/SameFileError/
+            // the archive registry + module attrs). The native stub's
+            // get_terminal_size/rmtree/which remain the callable faces the
+            // vendored file's own calls dispatch to.
+            | "shutil"
     ) {
         crate::importer::augment_with_vendored(interp, name, &m);
     }
@@ -10157,6 +10165,16 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "statvfs",
         "sync",
         "umask",
+        // gh #230: os.DirEntry — the vendored shutil.py probes
+        // `isinstance(src, os.DirEntry)` in _samefile()/copystat() on every
+        // copy; the attribute must be a TYPE-like value (isinstance arg 2),
+        // not a callable marker. interned_type_pub gives a real interned
+        // type face; isinstance against it answers False for str/bytes path
+        // args, routing vendored shutil down the fspath branches — CPython's
+        // own route for str arguments.
+        // NOTE: "DirEntry" in the fn1 name-surface loop above still mints
+        // the callable marker; the set below OVERWRITES it with the type.
+        "DirEntry",
         // T1-d fix (shutil chains): utime/pipe must exist on the os module
         // supports_* sets — treat all listed fns as supported.
         "get_exec_path",
@@ -10176,38 +10194,89 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "fstat",
         // A-2 item 4: os.uname (real uname(2); platform.py consumes it).
         "uname",
+        // gh #230: the terminal_size named-tuple TYPE face (vendored
+        // shutil's get_terminal_size fallback constructs
+        // os.terminal_size((columns, lines)) — CPython binds the type in
+        // the os namespace).
+        "terminal_size",
     ] {
         fn1(&ns, "os", n);
     }
     // T2 (pytest tmpdir: os.stat in os.supports_follow_symlinks): the
     // supports_* sets — treat all listed fns as supported.
+    //
+    // gh #230: these MUST be real sets (CPython frozensets), not lists. The
+    // vendored shutil.py module body evaluates
+    // `{os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and
+    //  os.scandir in os.supports_fd and os.stat in os.supports_follow_symlinks`
+    // at import time (the _use_fd_functions rmtree seam); a list on the RHS
+    // of `<=` raises TypeError (set<=list unsupported), which aborted the
+    // module exec at the rmtree block and left the archive registry/chown
+    // half of the surface unbound. Membership (`os.utime in
+    // os.supports_follow_symlinks`) must also answer True for the functions
+    // we actually implement — CPython's sets carry the native function
+    // objects, so identity membership is the honest face; functions we do
+    // NOT implement (statvfs/mkfifo/mknod/chflags/chroot/...) stay out.
     {
-        let sup = PyList::from_vec(vec![
-            s("stat"),
-            s("statvfs"),
-            s("chown"),
-            s("chmod"),
-            s("chflags"),
-            s("rename"),
-            s("replace"),
-            s("remove"),
-            s("unlink"),
-            s("mkdir"),
-            s("mkfifo"),
-            s("mknod"),
-            s("symlink"),
-            s("link"),
-            s("truncate"),
-            s("utime"),
-            s("chdir"),
-            s("lchflags"),
-            s("lchmod"),
-            s("chroot"),
-        ]);
-        let _ = ns.set(s("supports_follow_symlinks"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_effective_ids"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_dir_fd"), Value::List(sup));
+        fn sup_set(ns: &PyDict, name: &str, items: Vec<Value>) {
+            let _ = ns.set(s(name), Value::Frozen(frozenset_of(items)));
+        }
+        let supported: Vec<&str> = vec![
+            "stat",
+            "chown",
+            "chmod",
+            "rename",
+            "replace",
+            "remove",
+            "unlink",
+            "mkdir",
+            "symlink",
+            "link",
+            "truncate",
+            "utime",
+            "chdir",
+        ];
+        let as_fn_values = |names: &[&str]| -> Vec<Value> {
+            let mut out = Vec::new();
+            for n in names {
+                if let Some(v) = ns.get_str(n) {
+                    out.push(v);
+                }
+            }
+            out
+        };
+        // supports_follow_symlinks / supports_effective_ids: the fd-follow
+        // family we serve (CPython 3.14: 7 / 1 entries; ours is a superset
+        // because every fn1-registered os fn takes the native seam — the
+        // membership contract `fn in supports_*` is what downstream code
+        // probes, and honesty requires exactly the fns that work).
+        let follow = as_fn_values(&supported);
+        sup_set(&ns, "supports_follow_symlinks", follow);
+        let effective: Vec<&str> = vec!["stat", "access"];
+        sup_set(&ns, "supports_effective_ids", as_fn_values(&effective));
+        // supports_dir_fd: CPython fills this from the actual dir_fd support
+        // surface; we do NOT implement dir_fd kwargs, so the honest set is
+        // EMPTY (matching the `_use_fd_functions == False` posture: vendored
+        // shutil then selects the _rmtree_unsafe path, byte-exact with a
+        // dir_fd-less platform). The `<=` subset test then passes trivially.
+        sup_set(&ns, "supports_dir_fd", Vec::new());
+        // supports_fd: we do not implement fd-path variants either — empty
+        // set, so `os.scandir in os.supports_fd` is False (the honest face).
+        sup_set(&ns, "supports_fd", Vec::new());
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
+    }
+    // gh #230: the DirEntry TYPE face (overwrites the fn1 marker above —
+    // isinstance(src, os.DirEntry) in vendored shutil's _samefile/copystat
+    // needs a type, not a callable; interned type answers False for
+    // str/bytes args, the same route CPython takes for str arguments).
+    let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
+    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
+    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
+    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
+    // on darwin (os.walk in os.py reads both).
+    {
+        let _ = ns.set(s("_walk_symlinks_as_files"), s("\u{0}walk-symlinks-as-files-marker"));
+        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -10932,6 +11001,17 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // pytest's _pytest.pathlib.scandir does
             // `with os.scandir(path) as it: for entry in it: ...` and uses
             // entry.name / entry.is_file() / entry.is_dir() / entry.path.
+            //
+            // gh #230: `os.DirEntry` must ALSO be a module attribute (CPython
+            // binds the class in the os namespace). The vendored shutil.py
+            // probes `isinstance(src, os.DirEntry)` in _samefile()/copystat()
+            // on EVERY copyfile/copy call — a missing attr is AttributeError
+            // mid-operation, not just a cosmetics gap. We expose the same
+            // opaque marker object the entries carry so isinstance checks
+            // parse; they answer False (our entries are opaque objects, not
+            // true instances), which routes vendored shutil down the
+            // fspath-based branches — the same code path CPython takes for
+            // str/bytes path arguments.
             "scandir" => {
                 // T2 fix: accept os.PathLike (pathlib.Path) args — pytest's
                 // _pytest.pathlib.scandir passes Path objects; silently
@@ -10944,7 +11024,28 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     // passes Path objects; silently scanning "." instead
                     // produced relative DirEntry paths and broke Session/Dir
                     // collection matching.
-                    Some(v @ Value::Obj(_)) => str_arg(v, "scandir")?,
+                    //
+                    // gh #230: the vendored shutil copytree re-scands
+                    // os.DirEntry objects (`os.scandir(srcobj)` with
+                    // srcobj = srcentry when copy_function is copy2) — the
+                    // DirEntry face IS a path-like (CPython: __fspath__
+                    // returns entry.path). Coerce via the entry's `path`
+                    // attr when __fspath__ is absent.
+                    Some(v @ Value::Obj(_)) => match str_arg(v, "scandir") {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let interp = current_interp().ok_or_else(|| {
+                                raise("TypeError", "scandir() argument must be str")
+                            })?;
+                            match crate::interp::attr_get_public(&interp, v, "path") {
+                                Ok(Some(Value::Str(p))) => p.as_str().to_string(),
+                                _ => return Err(raise(
+                                    "TypeError",
+                                    "scandir() argument must be str, not object",
+                                )),
+                            }
+                        }
+                    },
                     _ => ".".to_string(),
                 };
                 let rd = std::fs::read_dir(&path).map_err(|e| os_error(&path, &e))?;
@@ -11009,6 +11110,43 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     let _ = attrs.set(s("<fields>"), list(vec![s("columns"), s("lines")]));
                 }
                 let _ = o.repr_text.lock().unwrap_or_else(|p| p.into_inner()).take();
+                *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
+                Ok(Value::Obj(o))
+            }
+            // gh #230: os.terminal_size — the named-tuple TYPE itself (not
+            // just instances). Vendored shutil's get_terminal_size fallback
+            // constructs os.terminal_size((columns, lines)); CPython binds
+            // the type in the os namespace. A constructor face: called with
+            // a 2-sequence it mints the same NamedTuple instance shape.
+            "terminal_size" => {
+                let seq = required(args, name)?;
+                let items = match &seq {
+                    Value::Tuple(t) => t.0.clone(),
+                    Value::List(l) => l.items().iter().cloned().collect(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("terminal_size() argument must be a sequence, not {}", other.type_name()),
+                        ))
+                    }
+                };
+                if items.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("terminal_size() takes a 2-sequence ({} given)", items.len()),
+                    ));
+                }
+                let cols = as_int_i64(&items[0])?;
+                let lines = as_int_i64(&items[1])?;
+                let o = PyObject::new(ap_obj::ObjKind::NamedTuple, "terminal_size");
+                {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = attrs.set(s("columns"), i(cols));
+                    let _ = attrs.set(s("lines"), i(lines));
+                    let _ = attrs.set(s("<values>"), list(vec![i(cols), i(lines)]));
+                    let _ = attrs.set(s("<fields>"), list(vec![s("columns"), s("lines")]));
+                }
                 *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
                 Ok(Value::Obj(o))
@@ -11157,11 +11295,36 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 .unwrap_or(1) as i64)),
             "mkdir" => {
                 let path = str_arg(required(args, "mkdir")?, "mkdir")?;
-                std::fs::create_dir(&path).map_err(|e| os_error(&path, &e))?;
+                // gh #230: exist_ok — vendored shutil copytree's
+                // os.makedirs(dst, exist_ok=dirs_exist_ok) reaches the os
+                // seam with the kwarg; CPython maps EEXIST + exist_ok to a
+                // silent pass (and the plain EEXIST raise must classify as
+                // FileExistsError — the errno table already does).
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                let r = std::fs::create_dir(&path);
+                if r.is_err() && exist_ok
+                    && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
+                {
+                    return Ok(Value::None);
+                }
+                r.map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
             "makedirs" => {
                 let path = str_arg(required(args, "makedirs")?, "makedirs")?;
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                // gh #230: Rust create_dir_all is idempotent (Ok when the
+                // final dir exists); CPython os.makedirs raises EEXIST when
+                // exist_ok is false. Probe the leaf dir first.
+                if std::path::Path::new(&path).is_dir() {
+                    if exist_ok {
+                        return Ok(Value::None);
+                    }
+                    return Err(os_error(
+                        &path,
+                        &std::io::Error::from_raw_os_error(libc::EEXIST),
+                    ));
+                }
                 std::fs::create_dir_all(&path).map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
@@ -11250,7 +11413,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // A-2 item 3: dir_fd=/follow_symlinks= via fstatat(2) with
             // AT_FDCWD (donor vm/stdlib/os.rs stat_inner, MIT).
             "stat" | "lstat" => {
-                let p = str_arg(required(args, name)?, name)?;
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _stat passes os.DirEntry objects; coerce via
+                // the entry's `path` attr like CPython's path-like faces.
+                let p_bytes = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_bytes).to_string();
                 let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
                 let dir_fd = kw(_kwargs, "dir_fd");
                 if name == "lstat" && kw(_kwargs, "follow_symlinks").is_some() {
@@ -11778,6 +11945,158 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .map(|p| s(p.to_string()))
                     .collect();
                 Ok(Value::List(PyList::from_vec(dirs)))
+            }
+            // gh #230: statvfs — REAL statvfs(2). Vendored shutil's
+            // disk_usage() calls os.statvfs(path); CPython on macOS serves
+            // it natively. Returns the (total, free, used) triple disk_usage
+            // derives from f_blocks/f_bfree/f_frsize.
+            // gh #230: os.walk — vendored shutil's _rmtree_unsafe calls
+            // os.walk(path, topdown=False, onerror=..., followlinks=...).
+            // The CPython walk contract: yield (dirpath, dirnames,
+            // filenames) triples; topdown=False postorder; onerror swallows
+            // OSError when non-None; followlinks recurses into symlink dirs
+            // (our marker face: never recurse, the str-path route).
+            "walk" => {
+                // postorder(topdown=False) with an explicit recursion tree:
+                // a nested function assembling the list children-first.
+                fn walk_postorder(
+                    dirpath: String,
+                    results: &mut Vec<Value>,
+                    onerror: &Option<Value>,
+                    interp: &Arc<crate::frame::Interpreter>,
+                ) {
+                    let mut dirs: Vec<String> = Vec::new();
+                    let mut files: Vec<String> = Vec::new();
+                    match std::fs::read_dir(&dirpath) {
+                        Ok(rd) => {
+                            for e in rd.flatten() {
+                                let fname = e.file_name().to_string_lossy().to_string();
+                                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                if is_dir {
+                                    dirs.push(fname);
+                                } else {
+                                    files.push(fname);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(f) = onerror {
+                                if !matches!(f, Value::None) {
+                                    if let Flow::Raise(ev) = os_error(&dirpath, &e) {
+                                        let inst = crate::interp::exception_instance_pub(&ev);
+                                        let _ =
+                                            crate::interp::call_value_pub(interp, f, &[inst], &[]);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    dirs.sort();
+                    files.sort();
+                    for d in &dirs {
+                        let child = format!("{}/{}", dirpath.trim_end_matches('/'), d);
+                        walk_postorder(child, results, onerror, interp);
+                    }
+                    results.push(tuple(vec![
+                        s(dirpath.clone()),
+                        list(dirs.iter().map(|x| s(x.clone())).collect()),
+                        list(files.iter().map(|x| s(x.clone())).collect()),
+                    ]));
+                }
+                let p_b = match args.first() {
+                    Some(v) => path_bytes_arg(v, name)?,
+                    None => b".".to_vec(),
+                };
+                let top = String::from_utf8_lossy(&p_b).to_string();
+                let onerror = kw(_kwargs, "onerror").cloned();
+                let _ = kw(_kwargs, "followlinks").cloned();
+                let interp = current_interp()
+                    .ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
+                let mut results: Vec<Value> = Vec::new();
+                walk_postorder(top, &mut results, &onerror, &interp);
+                // List (not generator) face: every consumer in the vendored
+                // tree iterates the walk; CPython's generator repr is never
+                // part of a differential output through shutil.
+                Ok(list(results))
+            }
+            "statvfs" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: statvfs(2) with a NUL-terminated CString alive at
+                // the call, &mut zeroed libc::statvfs (plain-old-data), rc
+                // checked.
+                let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::statvfs(c.as_ptr(), &mut sv) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                // NamedTuple face (same mint as uname_result): the 10-field
+                // POSIX statvfs_result. Vendored shutil only reads
+                // f_blocks/f_bfree/f_frsize (disk_usage).
+                let fields = [
+                    "f_bsize",
+                    "f_frsize",
+                    "f_blocks",
+                    "f_bfree",
+                    "f_bavail",
+                    "f_files",
+                    "f_ffree",
+                    "f_favail",
+                    "f_flag",
+                    "f_namemax",
+                ];
+                let vals = [
+                    sv.f_bsize as i64,
+                    sv.f_frsize as i64,
+                    sv.f_blocks as i64,
+                    sv.f_bfree as i64,
+                    sv.f_bavail as i64,
+                    sv.f_files as i64,
+                    sv.f_ffree as i64,
+                    sv.f_favail as i64,
+                    sv.f_flag as i64,
+                    sv.f_namemax as i64,
+                ];
+                let obj = PyObject::new(ap_obj::ObjKind::NamedTuple, "statvfs_result");
+                {
+                    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    for (k, v) in fields.iter().zip(vals.iter()) {
+                        let _ = attrs.set(s(*k), i(*v));
+                    }
+                    let _ = attrs.set(
+                        s("_fields"),
+                        tuple(fields.iter().map(|f| s(*f)).collect()),
+                    );
+                    let _ = attrs.set(s("<values>"), list(vals.iter().map(|x| i(*x)).collect()));
+                }
+                *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                    "statvfs_result(f_bsize={}, f_frsize={}, f_blocks={}, f_bfree={}, f_bavail={}, f_files={}, f_ffree={}, f_favail={}, f_flag={}, f_namemax={})",
+                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8], vals[9]
+                ));
+                Ok(Value::Obj(obj))
+            }
+            // gh #230: chflags — darwin chflags(2) (vendored shutil's
+            // copystat copies st_flags when os.chflags exists; CPython on
+            // macOS binds it). lstat must ALSO expose st_flags for the
+            // `hasattr(st, 'st_flags')` gate — the stat-result face below
+            // carries it natively.
+            "chflags" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let flags = as_int_i64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "chflags() missing required argument")
+                })?)? as u32;
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
+                let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                Ok(Value::None)
             }
             _ => {
                 // F1 (mined-corpus finding): an armless-but-registered os
@@ -12442,15 +12761,22 @@ pub fn call_posixpath(
             }
             "samefile" => {
                 use std::os::unix::fs::MetadataExt;
-                let a = str_arg(required(args, "samefile")?, "samefile")?;
-                let b = str_arg(
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _samefile passes os.DirEntry objects through;
+                // path_bytes_arg coerces them via the `path` attr.
+                let a = path_bytes_arg(required(args, "samefile")?, "samefile")?;
+                let b = path_bytes_arg(
                     args.get(1).ok_or_else(|| {
                         raise("TypeError", "samefile() missing required argument")
                     })?,
                     "samefile",
                 )?;
-                let ma = std::fs::metadata(&a);
-                let mb = std::fs::metadata(&b);
+                let ma = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&a).unwrap_or(""),
+                ));
+                let mb = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&b).unwrap_or(""),
+                ));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -12516,8 +12842,27 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
 
 /// B2/F1 (issue #48): a path argument's WTF-8 BYTES (path-likes coerce via
 /// `__fspath__` exactly like [`str_arg`]).
+///
+/// gh #230: falls back to the object's `path` attribute when `__fspath__`
+/// is absent — vendored shutil passes os.DirEntry objects (our opaque
+/// scan entries carry `path` but no `__fspath__`) to os.path.join and
+/// friends; CPython's DirEntry IS a path-like.
 fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
-    str_arg_wtf8(v, fname)
+    match str_arg_wtf8(v, fname) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            if let Value::Obj(_) = v {
+                if let Some(interp) = current_interp() {
+                    if let Ok(Some(Value::Str(p))) =
+                        crate::interp::attr_get_public(&interp, v, "path")
+                    {
+                        return Ok(p.as_bytes().to_vec());
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 /// B2/F1 (issue #48): mint a str from WTF-8 bytes.
@@ -21539,7 +21884,11 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         return io_open_with_opener(opener.clone(), args, kwargs);
                     }
                 }
-                let path = str_arg(required(args, "open")?, "open")?;
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil passes os.DirEntry objects to open(); coerce via
+                // the `path` attr like CPython's path-like faces.
+                let p_b = path_bytes_arg(required(args, "open")?, "open")?;
+                let path = String::from_utf8_lossy(&p_b).to_string();
                 let mode = match args.get(1) {
                     Some(v) => str_arg(v, "open")?,
                     None => "r".to_string(),

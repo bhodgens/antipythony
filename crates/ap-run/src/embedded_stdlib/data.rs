@@ -77,6 +77,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("asyncio.unix_events", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/unix_events.py"))),
     ("asyncio.windows_events", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/windows_events.py"))),
     ("asyncio.windows_utils", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/windows_utils.py"))),
+    ("base64_cli_face", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/base64_cli_face.py"))),
     ("bdb", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/bdb.py"))),
     ("brotli", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/brotli.py"))),
     ("brotlicffi", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/brotlicffi.py"))),
@@ -324,6 +325,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("gettext", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/gettext.py"))),
     ("glob", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/glob.py"))),
     ("gzip", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/gzip.py"))),
+    ("heapq", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/heapq.py"))),
     ("hmac", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/hmac.py"))),
     ("html", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/html/__init__.py"))),
     ("html.entities", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/html/entities.py"))),
@@ -388,6 +390,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("pydoc", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/pydoc.py"))),
     ("pyexpat", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/pyexpat.py"))),
     ("quopri", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/quopri.py"))),
+    ("random", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/random.py"))),
     ("re", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/re/__init__.py"))),
     ("re._casefix", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/re/_casefix.py"))),
     ("re._compiler", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/re/_compiler.py"))),
@@ -403,6 +406,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("service_identity.hazmat", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/service_identity/hazmat/__init__.py"))),
     ("service_identity.pyopenssl", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/service_identity/pyopenssl/__init__.py"))),
     ("shlex", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/shlex.py"))),
+    ("shutil", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/shutil.py"))),
     ("signal", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/signal.py"))),
     ("socket", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/socket.py"))),
     ("socketserver", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/socketserver.py"))),
@@ -413,6 +417,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("subprocess", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/subprocess.py"))),
     ("sysconfig", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__init__.py"))),
     ("sysconfig.__main__", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__main__.py"))),
+    ("textwrap", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/textwrap.py"))),
     ("threading", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/threading.py"))),
     ("timeit", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/timeit.py"))),
     ("tldextract", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/tldextract.py"))),
@@ -488,4 +493,4 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).
-pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 474;
+pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 479;

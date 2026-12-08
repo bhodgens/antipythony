@@ -15671,6 +15671,13 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 // stay bare (`<class 'ValueError'>`). The same qualifier
                 // lookup the traceback face uses, matched by the class
                 // payload's own identity in exc_classes.
+                //
+                // gh #230: classes defined by VENDORED module execs (not in
+                // exc_classes) qualify off the class dict's own __module__
+                // (exec_class_def seeds it from the defining frame's
+                // globals.__name__ — "shutil" for the vendored shutil.py),
+                // the same rule CPython's type.__repr__ follows. "builtins"
+                // and "__main__" stay bare.
                 let cls_display = {
                     let mut disp = o.name.clone();
                     let table = interp
@@ -15690,6 +15697,17 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                             &interp,
                             &o.name,
                         );
+                    } else if let Some(Value::Str(m)) =
+                        o.class_ref
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .and_then(|t| t.dict.get_str("__module__"))
+                    {
+                        let m = m.as_str().to_string();
+                        if m != "builtins" && m != "__main__" {
+                            disp = format!("{}.{}", m, o.name);
+                        }
                     }
                     disp
                 };
@@ -19816,6 +19834,71 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
                     return Ok(Some(Value::Obj(m)));
                 }
+                // gh #230: a VENDORED exception instance (UserInstance of a
+                // runtime-defined SameFileError(Error) chain rooted at
+                // OSError) answers CPython's OSError attrs off its __args__
+                // when the class dict misses — the same constructor-args
+                // contract as the ObjKind::Exception arm below.
+                if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
+                    // Resolve the class payload by NAME through the runtime
+                    // class registry (user_class_values) — the instance's
+                    // own class_ref/type_ref are not reliably populated for
+                    // exception instances minted through the raise path.
+                    let mro_has_os_err = Some(current_interp_for_bindings()).map(|interp| {
+                        interp
+                            .user_class_values
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(o.name.as_str())
+                            .cloned()
+                            .and_then(|cv| match cv {
+                                Value::Obj(co) => co
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone(),
+                                _ => None,
+                            })
+                            .map(|t| {
+                                let mut cur = Some(t);
+                                let mut hops = 0;
+                                while let Some(tt) = cur {
+                                    if tt.name == "OSError" {
+                                        return true;
+                                    }
+                                    hops += 1;
+                                    if hops > 12 {
+                                        return false;
+                                    }
+                                    cur = tt.bases.first().cloned();
+                                }
+                                false
+                            })
+                            .unwrap_or(false)
+                    });
+                    let mro_has_os_err = mro_has_os_err.unwrap_or(false);
+                    if mro_has_os_err {
+                        let args = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.get(&Value::Str(PyString::new("__args__")))
+                                .or_else(|| a.get(&Value::Str(PyString::new("args"))))
+                        };
+                        let items: Vec<Value> = match args {
+                            Some(Value::Tuple(t)) => t.0.clone(),
+                            Some(Value::List(l)) => l.items().iter().cloned().collect(),
+                            _ => Vec::new(),
+                        };
+                        let idx = match name {
+                            "errno" => 0,
+                            "strerror" => 1,
+                            "filename" => 2,
+                            _ => 3,
+                        };
+                        return Ok(Some(
+                            items.get(idx).cloned().unwrap_or(Value::None),
+                        ));
+                    }
+                }
                 Ok(None)
             }
             ap_obj::ObjKind::Exception => match name {
@@ -19844,13 +19927,44 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 )),
                 // T1-d (twisted waker wakeUp): OSError.errno/.strerror/
                 // .filename from the constructor args (errno first).
-                "errno" | "strerror" | "filename" => {
+                //
+                // gh #230: SameFileError.filename2 — CPython's
+                // shutil.copyfile(src, src) raises SameFileError with BOTH
+                // paths (filename=src, filename2=dst); the vendored module's
+                // differential asserts both. args[3] carries filename2.
+                "errno" | "strerror" | "filename" | "filename2" => {
                     let args = o.args.lock().unwrap_or_else(|p| p.into_inner());
                     let idx = match name {
                         "errno" => 0,
                         "strerror" => 1,
-                        _ => 2,
+                        "filename" => 2,
+                        _ => 3,
                     };
+                    // gh #230: the STATIC table misses VENDORED exception
+                    // classes (SameFileError(Error) defined by the vendored
+                    // shutil exec) — walk the instance's class MRO for the
+                    // OSError name instead.
+                    let mro_has_os_err = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            let mut cur = Some(t.clone());
+                            let mut hops = 0;
+                            while let Some(tt) = cur {
+                                if tt.name == "OSError" {
+                                    return true;
+                                }
+                                hops += 1;
+                                if hops > 12 {
+                                    return false;
+                                }
+                                cur = tt.bases.first().cloned();
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
                     let is_os_err = matches!(
                         o.name.as_str(),
                         "OSError"
@@ -19868,7 +19982,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // OSError subclass (waitpid ECHILD errno read;
                             // Popen._try_wait catches it).
                             | "ChildProcessError"
-                    );
+                    ) || mro_has_os_err;
                     if !is_os_err {
                         return Ok(None);
                     }

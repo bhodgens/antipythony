@@ -1117,6 +1117,7 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
         // tempdir/template lazy globals) the native stub under-fills.
         | "tempfile"
+        | "shutil"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             augment_with_vendored(interp, name, &m);
@@ -2714,12 +2715,16 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // in.
             || name == "textwrap"
             || name == "heapq"
-            // gh #232: tempfile IS wholesale — the vendored copy's
-            // mkstemp/mkdtemp/gettempdir route through os.open/os.mkdir and
-            // dispatch fine; the native stub faces (incl. gettempdir's
-            // trailing-slash temp_dir()) would otherwise shadow the real
-            // CPython semantics (TMPDIR env, abspath, TMP_MAX=20 retries).
+                        // gh #230: shutil wholesale — the vendored CPython shutil.py IS
+                        // the face (25 public names incl. the exception hierarchy and
+                        // the archive registry); the native stub's markers are
+                        // replaced everywhere the vendored file defines a real impl.
+                        // get_terminal_size/which/rmtree re-resolve through os/posix
+                        // inside the vendored code, so behavior stays on the native
+                        // OS seams.
             || name == "tempfile";
+            || name == "random";
+            || name == "shutil";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
