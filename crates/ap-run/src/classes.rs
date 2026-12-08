@@ -3877,6 +3877,26 @@ pub fn attr_get_opt(
                     return Ok(Some(v));
                 }
             }
+            // gh #249 (S2 restore): the memoryview Opaque surface — released
+            // views raise the CPython ValueError; live views bind from
+            // buffers.rs. (The generic fallthrough returned Ok(None) ->
+            // AttributeError 'object' object, the alias regression's attr face.)
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+                if crate::buffers::is_released(obj)
+                    && !matches!(
+                        name,
+                        "release" | "__exit__" | "__enter__" | "__release_buffer__"
+                    )
+                {
+                    return Err(raise(
+                        "ValueError",
+                        "operation forbidden on released memoryview object",
+                    ));
+                }
+                if let Some(v) = crate::buffers::memoryview_attr(obj, o, name) {
+                    return Ok(Some(v));
+                }
+            }
             Ok(None)
         }
         Value::Bytes(_) | Value::Str(_) | Value::Int(_) | Value::Bool(_)
@@ -5874,7 +5894,16 @@ pub fn instantiate(
     // _DeprecatedProperty): tuple/list/set/str/dict/property subclasses
     // with NO user __new__/__init__ construct their backing builtin from
     // the args instead of erroring "takes no arguments".
-    if new_f.is_none() && init_f.is_none() && (!args.is_empty() || !kwargs.is_empty()) {
+    if new_f.is_none()
+        && init_f.is_none()
+        && (!args.is_empty()
+            || !kwargs.is_empty()
+            // gh #249: B() with NO args still builds the empty bytes
+            // payload (CPython: bytes() == b'').
+            || (args.is_empty()
+                && kwargs.is_empty()
+                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")))
+    {
         let builtin: Option<String> = t
             .dict
             .get(&Value::Str(PyString::new("__ap_builtin_base__")))
@@ -5928,6 +5957,9 @@ pub fn instantiate(
             // old [one]/[a,b,c,d,e] payload shapes left D(kwargs) with
             // payload None -> TypeError "takes no arguments".
             let payload = match args_eff.as_slice() {
+                // gh #249: bytes() with NO args is the empty buffer
+                // (CPython: B() == b'').
+                [] if builtin == "bytes" => Some(Value::Bytes(Gc::new(Vec::new()))),
                 [one] => Some(one.clone()),
                 [a, b, c, d, e] if !kwargs.iter().any(|_| true) => {
                     Some(Value::Tuple(Gc::new(Tuple(vec![
@@ -5973,6 +6005,19 @@ pub fn instantiate(
                     "int" => {
                         crate::builtins::call_builtin(interp, "int", std::slice::from_ref(&p), &[])
                             .ok()
+                    }
+                    // gh #249: bytes subclasses construct like CPython
+                    // bytes(...) — B() empty, B(3) zero-fill, B([104,105])
+                    // ints, B('abc') TypeError, B(-1) ValueError. The error
+                    // cases must PROPAGATE (the .ok() swallow would leave
+                    // them silently succeeding with no payload).
+                    "bytes" => {
+                        Some(crate::builtins::call_builtin(
+                            interp,
+                            "bytes",
+                            std::slice::from_ref(&p),
+                            &[],
+                        )?)
                     }
                     // property(fget): the fget rides the descriptor.
                     "property" => {
@@ -6045,6 +6090,16 @@ pub fn instantiate(
                             .unwrap_or_else(|p| p.into_inner())
                             .set(Value::Str(PyString::new("__ap_int__")), v.clone());
                     }
+                    // gh #249: bytes-derived instances park the buffer under
+                    // __ap_bytes__ — isinstance(x, bytes) True, repr/eq/str
+                    // render the bytes payload (b'ab'), hash == bytes hash.
+                    if builtin == "bytes" {
+                        let _ = io
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(Value::Str(PyString::new("__ap_bytes__")), v.clone());
+                    }
                     let _ = io
                         .attrs
                         .lock()
@@ -6112,6 +6167,37 @@ pub fn instantiate(
             }
         }
         // isinstance(obj, cls) decides whether __init__ runs (S-03-06).
+        // gh #249: the BYTES mirror of the str shim above — a bytes-derived
+        // class whose __new__ built the instance via bytes.__new__(cls, v)
+        // must carry the payload (CPython: bytes.__new__ stores it). The
+        // B2/F1 str shim parks __ap_str__; park __ap_bytes__ here when the
+        // super().__new__ re-entry left the payload unparked.
+        if let Value::Obj(io) = &obj {
+            if io.kind == ap_obj::ObjKind::UserInstance
+                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")
+                && io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    .is_none()
+            {
+                let data = match args.first() {
+                    Some(Value::Bytes(b)) => Some(Value::Bytes(b.clone())),
+                    Some(Value::Str(s)) => Some(Value::Bytes(Gc::new(
+                        s.as_str().as_bytes().to_vec(),
+                    ))),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__ap_bytes__")), data);
+                }
+            }
+        }
         if value_isinstance(interp, &obj, cls)? {
             if let Some(inf) = &init_f {
                 let mut init_args: Vec<Value> = vec![obj.clone()];

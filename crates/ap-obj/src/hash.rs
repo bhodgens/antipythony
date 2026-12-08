@@ -137,6 +137,14 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                 if let Some(crate::Value::Str(s)) = str_payload {
                     return Ok(s.py_hash());
                 }
+                // gh #249: bytes-derived instances hash as their bytes
+                // payload (CPython: bytes.__hash__ of the C layout) —
+                // B(b'k') is a dict key equal to b'k'.
+                if let Some(crate::Value::Bytes(b)) =
+                    attrs.get(&crate::Value::Str(crate::PyString::new("__ap_bytes__")))
+                {
+                    return Ok(hash_bytes(b.as_ref()));
+                }
             }
             let h = crate::value::addr_of(o) as i64;
             Ok(if h == -1 { -2 } else { h })

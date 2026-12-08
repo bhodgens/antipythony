@@ -951,6 +951,18 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             {
                 return subscript_get(&p, key);
             }
+            // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+            // __ap_bytes__ payload) subscripts through the payload (CPython:
+            // bytes.__getitem__ of the C layout; index -> int, slice ->
+            // bytes... CPython returns bytes for slices on subclasses).
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return subscript_get(&Value::Bytes(b.clone()), key);
+            }
             // T2 (pygments _TokenType / traceback StackSummary): tuple- and
             // list-derived instances subscript through their backing builtin.
             if crate::classes::is_tuple_derived_instance(obj) {

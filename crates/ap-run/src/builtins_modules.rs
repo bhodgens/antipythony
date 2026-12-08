@@ -23101,6 +23101,10 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // gh #249 (S2 restore): memoryview bound markers ("memoryview.tobytes"
+        // etc; receiver rides args[0]) — the full consumer dispatch in
+        // buffers.rs.
+        "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -23614,6 +23618,12 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
@@ -28534,6 +28544,15 @@ pub fn call_builtin_values(
                             // 3.14.7 both ways).
                             let tn = match other {
                                 Value::None => "None".to_string(),
+                                // gh #249: the Opaque memoryview reports its
+                                // real type name in the error text (the
+                                // generic Opaque type_name() says "object").
+                                Value::Obj(o)
+                                    if o.kind == ap_obj::ObjKind::Opaque
+                                        && o.name == "memoryview" =>
+                                {
+                                    "memoryview".to_string()
+                                }
                                 _ => other.type_name().to_string(),
                             };
                             return Err(raise(
@@ -29808,6 +29827,29 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                     ))),
                 ));
             }
+        }
+        // gh #249: memoryview iterates its window bytes as ints (CPython
+        // memoryview.__iter__ over format 'B'); released views raise the
+        // ValueError at iter() time.
+        if o.name == "memoryview" {
+            let st = match crate::buffers::mv_state(v) {
+                Ok(st) => st,
+                Err(_) => return None,
+            };
+            if st.released {
+                return None; // attr gate raises the ValueError before iter
+            }
+            let start = st.start.max(0) as usize;
+            let end = (start + st.len.max(0) as usize).min(st.data.len());
+            let ints: Vec<Value> = st.data[start..end]
+                .iter()
+                .map(|b| i(*b as i64))
+                .collect();
+            return Some(crate::iter::PyIterator::new(
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                    ints.into_iter(),
+                ))),
+            ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element
         // __iter__ = direct children in document order).

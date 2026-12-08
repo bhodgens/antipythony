@@ -615,6 +615,17 @@ pub fn builtin_len(args: &[Value]) -> BResult {
             {
                 return Ok(Value::Int(Int::from_i64(sv.len() as i64)));
             }
+            // gh #249: bytes-SUBCLASS instances park the buffer under
+            // __ap_bytes__ — len(b) is the payload length (CPython:
+            // bytes.__len__ of the C layout).
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return Ok(Value::Int(Int::from_i64(b.len() as i64)));
+            }
             0usize.max(
                 o.slice_parts
                     .lock()
@@ -730,6 +741,20 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                     }
                 }
             }
+            ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
+                // gh #249 (S2 restore): len(view) = the window length;
+                // released views raise the CPython ValueError.
+                match crate::buffers::mv_state(v) {
+                    Ok(st) if st.released => {
+                        return Err(raise(
+                            "ValueError",
+                            "operation forbidden on released memoryview object",
+                        ))
+                    }
+                    Ok(st) => st.len.max(0) as usize,
+                    Err(f) => return Err(f),
+                }
+            }
             ap_obj::ObjKind::Opaque if o.name == "bytearray" => {
                 let _ = 0;
                 // A-4 item 1: len(bytearray) over the <data> buffer.
@@ -809,6 +834,21 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 }
             }
             _ => {
+                // gh #249: a bytes-SUBCLASS instance (UserInstance carrying
+                // the __ap_bytes__ payload) sizes as the payload (CPython:
+                // bytes.__len__ of the C layout).
+                if let Value::Obj(uo) = v {
+                    if uo.kind == ap_obj::ObjKind::UserInstance {
+                        if let Some(Value::Bytes(b)) = uo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        {
+                            return Ok(Value::Int(Int::from_i64(b.len() as i64)));
+                        }
+                    }
+                }
                 // T1 (scrapy fix pass): list-derived instances (StackSummary)
                 // size via their backing list.
                 if crate::classes::is_list_derived_instance(v) {
@@ -847,6 +887,23 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
         return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(
             p.as_bytes(),
         ))));
+    }
+    // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+    // __ap_bytes__ payload) reprs as the bytes payload (CPython:
+    // bytes.__repr__ of the C layout).
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return Ok(Value::Str(PyString::new(ap_obj::str_repr::bytes_repr(
+                    b.as_ref(),
+                ))));
+            }
+        }
     }
     // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
     // (typing._GenericAlias interned Type) renders it — CPython reprs
@@ -2270,6 +2327,19 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         | (Value::Bytes(_), "Sized")
         | (Value::Bytes(_), "Sequence")
         | (Value::Bytes(_), "Hashable") => true,
+        // gh #249: a bytes-SUBCLASS instance (UserInstance with the
+        // __ap_bytes__ payload) IS a bytes — isinstance(B(b'ab'), bytes)
+        // must hold (CPython: bytes.__instancecheck__ walks the C layout).
+        (Value::Obj(o), "bytes")
+            if o.kind == ap_obj::ObjKind::UserInstance
+                && o.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    .is_some() =>
+        {
+            true
+        }
         (Value::Set(_), "Iterable")
         | (Value::Set(_), "Collection")
         | (Value::Set(_), "Container")
@@ -2363,6 +2433,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
             }
             let name = match v {
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
+                // gh #249 (S2 restore): type(mv).__name__ == "memoryview" —
+                // the Opaque arm above reports "object" for generic Opaques;
+                // the memoryview name-matches its interned type.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" =>
+                {
+                    "memoryview".to_string()
+                }
                 // 02.04a: coroutine stubs report their own name (types.py
                 // CoroutineType must be DISTINCT from object — the ABC
                 // registration in _collections_abc depends on it).
@@ -2427,6 +2505,11 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         }
                         return Ok(t);
                     }
+                    // gh #249 (S2 restore): the memoryview Opaque reports its
+                    // real type (type(mv).__name__ == "memoryview"); the
+                    // generic Opaque fallthrough would flatten it to
+                    // PyObject::type_name() == "object".
+                    "memoryview" => "memoryview".to_string(),
                     "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
                     | "bytearray"
                     // ppfix-random: Random instances report "Random".
@@ -2468,6 +2551,9 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // gh #249 (S2 restore): the memoryview Opaque reports its
+                    // real type name (the generic Opaque arm says "object").
+                    "memoryview" => "memoryview".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -7251,18 +7337,64 @@ pub fn call_builtin(
         "bytes" => match args.first() {
             None => Ok(Value::Bytes(Gc::new(Vec::new()))),
             Some(Value::Int(n)) => {
-                let len = n.to_i64().unwrap_or(0).max(0) as usize;
+                // gh #249: CPython bytes(-1) raises ValueError (negative
+                // count) — the old clamp silently answered b''.
+                let n64 = n.to_i64().unwrap_or(0);
+                if n64 < 0 {
+                    return Err(raise("ValueError", "negative count"));
+                }
+                let len = n64 as usize;
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            Some(v @ Value::Obj(o)) if o.kind == ap_obj::ObjKind::UserInstance => {
+                // gh #249: bytes(B-instance) re-mints the payload (CPython:
+                // bytes.__new__ accepts any bytes-like; a bytes-subclass
+                // instance IS one). Non-payload instances fall through to
+                // the iterable arm.
+                match o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                    _ => {
+                        let _ = v;
+                        let it = iterable_of(&Value::Obj(o.clone()))?;
+                        let items = crate::iter::collect_result(&it)?;
+                        let mut out = Vec::with_capacity(items.len());
+                        for x in items {
+                            match x.as_int().and_then(|i| i.to_i64()) {
+                                Some(b) if (0..=255).contains(&b) => out.push(b as u8),
+                                _ => {
+                                    return Err(raise(
+                                        "ValueError",
+                                        "bytes must be in range(0, 256)",
+                                    ))
+                                }
+                            }
+                        }
+                        Ok(Value::Bytes(Gc::new(out)))
+                    }
+                }
+            }
             Some(Value::Str(sv)) => {
+                // gh #249: CPython bytes('abc') WITHOUT an encoding raises
+                // TypeError (string argument without an encoding) — the old
+                // default-utf8 arm silently encoded.
                 let codec = args
                     .get(1)
                     .map(|v| match v {
                         Value::Str(x) => x.as_str().to_string(),
                         _ => "utf-8".to_string(),
-                    })
-                    .unwrap_or_else(|| "utf-8".to_string());
+                    });
+                let Some(codec) = codec else {
+                    return Err(raise(
+                        "TypeError",
+                        "string argument without an encoding",
+                    ));
+                };
                 if !codec.eq_ignore_ascii_case("utf-8")
                     && !codec.eq_ignore_ascii_case("utf8")
                     && !codec.eq_ignore_ascii_case("ascii")
@@ -7359,13 +7491,14 @@ pub fn call_builtin(
                 None => Ok(bytearray_value(Vec::new())),
             }
         }
-        // 02.04a fix pass: memoryview(data) — inert bytes-backed stub; only
-        // .tobytes()-free surfaces the import gates touch.
-        "memoryview" => match args.first() {
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
-            Some(Value::Str(sv)) => Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec()))),
-            _ => Ok(Value::Bytes(Gc::new(Vec::new()))),
-        },
+        // gh #249: memoryview — RESTORED the Plan 10 S2 real surface
+        // (crates/ap-run/src/buffers.rs). Provenance: the S2 commit 986e2310
+        // wired this ctor; the parked-WIP commits (755863d0 + the 74ad3955
+        // conflict resolution) silently reverted it to the 02.04a inert
+        // bytes-copy stub, re-aliasing memoryview to bytes (type(mv) ==
+        // bytes; cast/release/shape absent; fill-arg TypeErrors lost). This
+        // arm routes the ctor back to the real Opaque view.
+        "memoryview" => crate::buffers::memoryview_ctor(args),
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {

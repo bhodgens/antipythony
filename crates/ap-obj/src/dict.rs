@@ -2340,6 +2340,14 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // A-4 item 1: bytearray == bytes (CPython buffer equality; bytearray
         // is an Opaque object with its buffer in the "<data>" attr).
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
+            // gh #249: bytes-SUBCLASS instances (UserInstance with the
+            // __ap_bytes__ payload) equal their bytes FIRST (CPython:
+            // bytes.__eq__ of the C layout).
+            if o.kind == crate::object::ObjKind::UserInstance {
+                if let Some(p) = bytes_payload_from_obj(o) {
+                    return **x == *p;
+                }
+            }
             match bytearray_data(o) {
                 Some(d) => **x == *d,
                 // Plan 10 S2: memoryview == bytes compares buffer CONTENT
@@ -2420,11 +2428,31 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 _ => false,
             }
         }
+        (Value::Bytes(_), Value::Obj(_)) | (Value::Obj(_), Value::Bytes(_)) => {
+            // gh #249: bytes-payload instances (class B(bytes)) equal their
+            // bytes — b == b'ab' / b'ab' == b (dict lookups by plain bytes).
+            match (bytes_payload(a), bytes_payload(b), a, b) {
+                (Some(p), _, Value::Bytes(i), _) => p.as_ref() == i.as_ref(),
+                (_, Some(p), Value::Bytes(i), _) => p.as_ref() == i.as_ref(),
+                (Some(p), _, _, Value::Bytes(i)) => p.as_ref() == i.as_ref(),
+                (_, Some(p), _, Value::Bytes(i)) => p.as_ref() == i.as_ref(),
+                _ => false,
+            }
+        }
         // Generic objects compare (and hash) by IDENTITY (default object
         // protocol); equality across different arms is always false.
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // gh #249: bytes-SUBCLASS instances are bytes values —
+            // payload-payload eq (dict lookups by bytes-subclass keys).
+            {
+                let xb = bytes_payload_from_obj(x);
+                let yb = bytes_payload_from_obj(y);
+                if let (Some(a), Some(b)) = (xb, yb) {
+                    return a.as_ref() == b.as_ref();
+                }
+            }
             // Issue #9: str-SUBCLASS instances are str values — payload-payload
             // eq (dict lookups by str-subclass keys, S('k') == S('k')).
             {
@@ -2496,6 +2524,37 @@ impl crate::int::Int {
             crate::int::Int::Smi(v) => num_bigint::BigInt::from(*v),
             crate::int::Int::Big(b) => (**b).clone(),
         }
+    }
+}
+
+/// gh #249: the bytes payload of a bytes-derived instance (class B(bytes):
+/// pass parks the buffer under __ap_bytes__; CPython: the member IS the
+/// bytes). None for plain objects.
+pub(crate) fn bytes_payload(v: &Value) -> Option<crate::int::Gc<Vec<u8>>> {
+    match v {
+        Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
+            bytes_payload_from_obj(o)
+        }
+        _ => None,
+    }
+}
+
+/// gh #249: the bytes payload from an already-deref'd PyObject (the
+/// Obj-Obj eq arm reads both sides without re-matching the Value).
+pub(crate) fn bytes_payload_from_obj(
+    o: &crate::object::PyObject,
+) -> Option<crate::int::Gc<Vec<u8>>> {
+    if o.kind != crate::object::ObjKind::UserInstance {
+        return None;
+    }
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_bytes__")
+    {
+        Some(Value::Bytes(b)) => Some(b.clone()),
+        _ => None,
     }
 }
 
