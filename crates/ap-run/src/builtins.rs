@@ -8462,6 +8462,14 @@ pub fn call_builtin_dotted(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh-randommod: the _random.Random class-dict markers (bound via the
+    // mbc bind prefix) carry "__ap_mbc__._random.Random.<m>" names —
+    // call_native's mod split at the FIRST dot hands mod="__ap_mbc__" to
+    // the ce-bridge fallback (None); route them HERE, before that split.
+    if let Some(rest) = name.strip_prefix("__ap_mbc__._random.Random.") {
+        let full = format!("_random.Random.{rest}");
+        return crate::builtins_modules::call_random(&full, args, kwargs);
+    }
     // T1 (importlib.resources): the native resource-reader markers installed
     // by attach_module_spec. files() -> pathlib.Path(package dir).
     if name == "__ap_resreader__.files" {

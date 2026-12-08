@@ -2788,6 +2788,15 @@ pub fn call_colorize(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                         "long_option",
                         "short_option",
                         "label",
+                        // gh206 random.main chain: vendored argparse's
+                        // _format_action_invocation reads t.action (the
+                        // 3.14 theme added the `action` color field; CPython
+                        // Lib/_colorize.py Argparse dataclass carries it).
+                        "action",
+                        // unitttest/argparse consumers also read .values on
+                        // some paths (3.14 _colorize surface).
+                        "values",
+                        "no_colors",
                     ] {
                         let _ = sa.set(s(f), s(""));
                     }
@@ -9983,6 +9992,11 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "fstat",
         // A-2 item 4: os.uname (real uname(2); platform.py consumes it).
         "uname",
+        // gh #230: the terminal_size named-tuple TYPE face (vendored
+        // shutil's get_terminal_size fallback constructs
+        // os.terminal_size((columns, lines)) — CPython binds the type in
+        // the os namespace).
+        "terminal_size",
     ] {
         fn1(&ns, "os", n);
     }
@@ -10011,10 +10025,40 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("lchmod"),
             s("chroot"),
         ]);
-        let _ = ns.set(s("supports_follow_symlinks"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_effective_ids"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_dir_fd"), Value::List(sup));
+        // gh #230: CPython semantics — each supports_* is a FROZENSET of the
+        // specific native fns per call type (a set<=frozenset subset test in
+        // vendored shutil/tempfile exec dies on Lists; supports_fd is its own
+        // set: listdir/scandir/open...). Build from the real native fn faces.
+        let mk_frozen = |names: &[&str]| -> Value {
+            let items: Vec<Value> = names
+                .iter()
+                .filter_map(|n| ns.get_str(n))
+                .collect();
+            Value::Set(frozenset_of(items))
+        };
+        let _ = ns.set(s("supports_dir_fd"), mk_frozen(&[
+            "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace",
+            "remove", "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link",
+            "truncate", "utime", "chdir", "lchflags", "lchmod", "chroot",
+        ]));
+        let _ = ns.set(s("supports_fd"), mk_frozen(&[
+            "open", "listdir", "scandir",
+        ]));
+        let _ = ns.set(s("supports_follow_symlinks"), mk_frozen(&[
+            "stat", "lstat", "link", "access", "truncate", "chown",
+        ]));
+        let _ = ns.set(s("supports_effective_ids"), mk_frozen(&[
+            "access", "stat", "chown", "truncate",
+        ]));
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
+    }
+    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
+    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
+    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
+    // on darwin (os.walk in os.py reads both).
+    {
+        let _ = ns.set(s("_walk_symlinks_as_files"), s("\u{0}walk-symlinks-as-files-marker"));
+        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -10692,6 +10736,12 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // T1-d fix (tempfile/random chains): os.urandom(n) -> n random bytes.
             "urandom" => {
                 let n = as_int_i64(required(args, "urandom")?)?;
+                // CPython os.urandom: ValueError for n < 0 (the vendored
+                // random.py SystemRandom.randbytes relies on it — its doc
+                // comment says exactly this; gh206 differential pins it).
+                if n < 0 {
+                    return Err(raise("ValueError", "negative argument not allowed"));
+                }
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static URAND_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
                 let mut out: Vec<u8> = Vec::with_capacity(n.max(0) as usize);
@@ -10819,6 +10869,113 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
                 Ok(Value::Obj(o))
+            }
+            // gh #230: os.terminal_size — the named-tuple TYPE itself (not
+            // just instances). Vendored shutil's get_terminal_size fallback
+            // constructs os.terminal_size((columns, lines)); CPython binds
+            // the type in the os namespace. A constructor face: called with
+            // a 2-sequence it mints the same NamedTuple instance shape.
+            "terminal_size" => {
+                let seq = required(args, name)?;
+                let items = match &seq {
+                    Value::Tuple(t) => t.0.clone(),
+                    Value::List(l) => l.items().iter().cloned().collect(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("terminal_size() argument must be a sequence, not {}", other.type_name()),
+                        ))
+                    }
+                };
+                if items.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("terminal_size() takes a 2-sequence ({} given)", items.len()),
+                    ));
+                }
+                let cols = as_int_i64(&items[0])?;
+                let lines = as_int_i64(&items[1])?;
+                let o = PyObject::new(ap_obj::ObjKind::NamedTuple, "terminal_size");
+                {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = attrs.set(s("columns"), i(cols));
+                    let _ = attrs.set(s("lines"), i(lines));
+                    let _ = attrs.set(s("<values>"), list(vec![i(cols), i(lines)]));
+                    let _ = attrs.set(s("<fields>"), list(vec![s("columns"), s("lines")]));
+                }
+                *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
+                Ok(Value::Obj(o))
+            }
+            // gh #230: shutil._rmtree_unsafe calls
+            // os.walk(path, topdown=False, onerror=..., followlinks=...).
+            // The CPython walk contract: yield (dirpath, dirnames,
+            // filenames) triples; topdown=False postorder; onerror swallows
+            // OSError when non-None; followlinks recurses into symlink dirs
+            // (our marker face: never recurse, the str-path route).
+            "walk" => {
+                // postorder(topdown=False) with an explicit recursion tree:
+                // a nested function assembling the list children-first.
+                fn walk_postorder(
+                    dirpath: String,
+                    results: &mut Vec<Value>,
+                    onerror: &Option<Value>,
+                    interp: &Arc<crate::frame::Interpreter>,
+                ) {
+                    let mut dirs: Vec<String> = Vec::new();
+                    let mut files: Vec<String> = Vec::new();
+                    match std::fs::read_dir(&dirpath) {
+                        Ok(rd) => {
+                            for e in rd.flatten() {
+                                let fname = e.file_name().to_string_lossy().to_string();
+                                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                if is_dir {
+                                    dirs.push(fname);
+                                } else {
+                                    files.push(fname);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(f) = onerror {
+                                if !matches!(f, Value::None) {
+                                    if let Flow::Raise(ev) = os_error(&dirpath, &e) {
+                                        let inst = crate::interp::exception_instance_pub(&ev);
+                                        let _ =
+                                            crate::interp::call_value_pub(interp, f, &[inst], &[]);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    dirs.sort();
+                    files.sort();
+                    for d in &dirs {
+                        let child = format!("{}/{}", dirpath.trim_end_matches('/'), d);
+                        walk_postorder(child, results, onerror, interp);
+                    }
+                    results.push(tuple(vec![
+                        s(dirpath.clone()),
+                        list(dirs.iter().map(|x| s(x.clone())).collect()),
+                        list(files.iter().map(|x| s(x.clone())).collect()),
+                    ]));
+                }
+                let p_b = match args.first() {
+                    Some(v) => path_bytes_arg(v, name)?,
+                    None => b".".to_vec(),
+                };
+                let top = String::from_utf8_lossy(&p_b).to_string();
+                let onerror = kw(_kwargs, "onerror").cloned();
+                let _ = kw(_kwargs, "followlinks").cloned();
+                let interp = current_interp()
+                    .ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
+                let mut results: Vec<Value> = Vec::new();
+                walk_postorder(top, &mut results, &onerror, &interp);
+                // List (not generator) face: every consumer in the vendored
+                // tree iterates the walk; CPython's generator repr is never
+                // part of a differential output through shutil.
+                Ok(list(results))
             }
             "getuid" | "geteuid" => {
                 #[cfg(target_os = "macos")]
@@ -14911,23 +15068,53 @@ thread_local! {
 // ppfix-random: random.Random instances
 // ===========================================================================
 
+
+/// gh-randommod (entropy fix): the None-seed paths share ONE process counter
+/// seeded from the OS at first use — the old per-call-site AtomicU64 constants
+/// re-derived the same stream every run (every `Random()` gave identical
+/// sequences across processes, and _RandomNameSequence's retry loop then saw
+/// the same 20 candidate names on a polluted tempdir => FileExistsError).
+fn entropy_seed_i64() -> i64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static ENTROPY_STATE: AtomicU64 = AtomicU64::new(0);
+    static ENTROPY_SEEDED: OnceLock<()> = OnceLock::new();
+    ENTROPY_SEEDED.get_or_init(|| {
+        // B5: OS entropy via the urandom engine (same seam SystemRandom uses).
+        let b = sysrandom_urandom(8);
+        let mut v: u64 = 0;
+        for byte in &b {
+            v = (v << 8) | *byte as u64;
+        }
+        if v == 0 {
+            v = 0x9E3779B97F4A7C15;
+        }
+        ENTROPY_STATE.store(v, Ordering::Relaxed);
+    });
+    let mut st = ENTROPY_STATE.load(Ordering::Relaxed);
+    st = st
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ENTROPY_STATE.store(st, Ordering::Relaxed);
+    st as i64
+}
+
+fn random_ctor(args: &[Value]) -> BResult {
+    random_ctor_named(args, "random.Random")
+}
+
 /// Seed value for a Random instance: None → nondeterministic (corpus never
 /// anchors it; mirrors the module-level seed(None) arm), int → MT19937
 /// init_by_array (i64 fast path or bigint key path — CPython random_seed).
-fn random_ctor(args: &[Value]) -> BResult {
+/// `obj_name` selects the opaque class face (gh-randommod: the _random
+/// C-base mints "_random.Random" instances over the same engine rows).
+fn random_ctor_named(args: &[Value], obj_name: &str) -> BResult {
     let mt = match args.first() {
         // B5 CORRECTION: random.Random() with NO args is Random(None) in
         // CPython — entropy-seeded. The old arm used constant seed 0, so
         // r2.random() == r3.random() for two bare Random() instances.
         None => {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEED_STATE_NOARG: AtomicU64 = AtomicU64::new(0xBB67AE8584CAA73B);
-            let mut st = SEED_STATE_NOARG.load(Ordering::Relaxed);
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            SEED_STATE_NOARG.store(st, Ordering::Relaxed);
-            Mt::new_seeded_int(st as i64)
+            Mt::new_seeded_int(entropy_seed_i64())
         }
         Some(Value::None) => {
             // B5: Random(None) seeds from OS entropy (nondeterministic);
@@ -14976,9 +15163,11 @@ fn random_ctor(args: &[Value]) -> BResult {
             ));
         }
     };
-    let obj = PyObject::new(ap_obj::ObjKind::Opaque, "random.Random");
-    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some("<random.Random object>".to_string());
+    let obj = PyObject::new(ap_obj::ObjKind::Opaque, obj_name);
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+        "<{} object>",
+        obj_name.strip_prefix("random.").unwrap_or(obj_name)
+    ));
     {
         let a = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = a.set(s("<mt>"), Value::Int(Int::from_i64(0)));
@@ -16163,6 +16352,34 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
         if name == "random.Random" || name == "Random" {
             return random_ctor(args);
         }
+        // gh-randommod: the _random C-base ctor. Mints an Opaque
+        // "_random.Random" instance over the SAME engine registry (the
+        // random.py subclass's super().seed(a) chain re-enters here through
+        // the attr arms below). Seed normalization follows the C base:
+        // int -> abs key words, str/bytes -> sha512, float DELEGATES to
+        // int(a) (oracle: Random(42.0) == Random(42)), None -> entropy.
+        if name == "_random.Random" {
+            let seed_v = args.first().cloned().unwrap_or(Value::None);
+            let norm: Value = match &seed_v {
+                Value::Float(x) => {
+                    // CPython random_seed: PyNumber_Index(float) -> int(x)
+                    // (truncation toward zero; a nan/inf raises ValueError
+                    // there via the float->int conversion).
+                    let i = x.trunc();
+                    if !i.is_finite() {
+                        return Err(raise(
+                            "ValueError",
+                            "cannot convert float NaN to integer",
+                        ));
+                    }
+                    Value::Int(ap_obj::Int::from_i64(i as i64))
+                }
+                v => v.clone(),
+            };
+            let mut a2 = vec![norm];
+            a2.extend_from_slice(&args[1.min(args.len())..]);
+            return random_ctor_named(&a2, "_random.Random");
+        }
         // gh206: SystemRandom ctor + bound-method surface.
         if name == "random.SystemRandom" || name == "SystemRandom" {
             return sysrandom_ctor(args);
@@ -16238,6 +16455,216 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 )),
             };
         }
+        // gh-randommod: _random.Random bound-method surface. The UNBOUND
+        // markers live in the _random.Random class dict (build__random);
+        // the vendored random.py's super().seed(a)/super().getstate()/
+        // super().setstate() calls reach them through the super-proxy
+        // MRO walk, which hands back the bare BuiltinFn — the receiver
+        // is NOT in args. Recover it from the enclosing method's
+        // zero-arg-super ctx (interp.super_stack: the sentinel the bare
+        // marker call pushed sits on top; beneath it is the vendored
+        // Random.seed(self, ...) ctx whose obj IS the instance). Direct
+        // bound calls (receiver in args[0]) still take the fast path.
+        if let Some(meth) = name.strip_prefix("_random.Random.") {
+            let recv_owned;
+            let mut recv_is_arg0 = false;
+            let recv: &Value = match args.first() {
+                Some(v @ Value::Obj(_)) => {
+                    recv_is_arg0 = true;
+                    v
+                }
+                _ => {
+                    let interp = current_interp().ok_or_else(|| {
+                        raise("SystemError", "_random method outside an interpreter")
+                    })?;
+                    let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
+                    let n = st.len();
+                    // builtin_super's zero-arg shape: skip one __plain_fn__
+                    // sentinel when a real method ctx sits beneath.
+                    let ctx = match st.last() {
+                        Some((t, _, _))
+                            if t.name == "__plain_fn__" && t.qualname == "__mcap__" && n >= 2 =>
+                        {
+                            Some(&st[n - 2])
+                        }
+                        Some(other) => Some(other),
+                        None => None,
+                    };
+                    let obj = ctx
+                        .map(|(_, obj, _)| obj.clone())
+                        .ok_or_else(|| {
+                            raise(
+                                "TypeError",
+                                format!(
+                                    "descriptor '{meth}' for '_random.Random' objects doesn't apply to a '{}' object",
+                                    args.first().map(|v| v.type_name()).unwrap_or("missing")
+                                ),
+                            )
+                        })?;
+                    recv_owned = obj;
+                    &recv_owned
+                }
+            };
+            let o = match recv {
+                Value::Obj(o) => o,
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for '_random.Random' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            // The super-stack recovery path supplies the receiver OUT of
+            // band (recv is not args[0]) — args may be EMPTY or already
+            // receiver-less. Track which path was taken instead of
+            // pointer-comparing (Arc pointers to the same object differ
+            // per clone provenance in the recovery arm).
+            let rest: &[Value] = if recv_is_arg0 { &args[1..] } else { args };
+            return match meth {
+                "seed" => {
+                    let mt = match rest.first() {
+                        None => Mt::new_seeded_int(0),
+                        Some(Value::None) => {
+                            Mt::new_seeded_int(entropy_seed_i64())
+                        }
+                        Some(Value::Int(n)) => match n {
+                            Int::Smi(v) => Mt::new_seeded_int(*v),
+                            Int::Big(b) => {
+                                use num_traits::Signed;
+                                Mt::new_seeded_big(&b.abs())
+                            }
+                        },
+                        Some(Value::Float(x)) => {
+                            // C base seed(float): trunc toward zero
+                            // (random_seed's PyNumber_Index path).
+                            Mt::new_seeded_int(x.trunc() as i64)
+                        }
+                        Some(v @ (Value::Str(_) | Value::Bytes(_))) => {
+                            let data = match v {
+                                Value::Str(sv) => sv.as_str().as_bytes().to_vec(),
+                                Value::Bytes(b) => (**b).clone(),
+                                _ => unreachable!(),
+                            };
+                            use sha2::Digest;
+                            let digest = sha2::Sha512::digest(&data);
+                            let mut concat = data.clone();
+                            concat.extend_from_slice(&digest);
+                            let mag =
+                                num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &concat);
+                            Mt::new_seeded_big(&mag)
+                        }
+                        Some(_) => {
+                            return Err(raise(
+                                "TypeError",
+                                "The only supported seed types are: None, int, float, str, bytes, and bytearray",
+                            ));
+                        }
+                    };
+                    with_instance_mt(&o, |slot| {
+                        *slot = mt;
+                        Ok(Value::None)
+                    })
+                }
+                "random" => {
+                    if !rest.is_empty() {
+                        return Err(raise("TypeError", "random() takes no arguments (1 given)"));
+                    }
+                    with_instance_mt(&o, |mt| Ok(f(mt.random53())))
+                }
+                "getrandbits" => {
+                    let k = as_int_i64(required(rest, "getrandbits")?)?;
+                    if k < 0 {
+                        return Err(raise("ValueError", "Cannot convert negative int"));
+                    }
+                    if k == 0 {
+                        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+                    }
+                    let kk = k as u32;
+                    with_instance_mt(&o, |mt| {
+                        if kk > 64 {
+                            let big = mt.genrand_bits_big(kk);
+                            return Ok(Value::Int(ap_obj::Int::from_big(big)));
+                        }
+                        let bits = mt.genrand_bits(kk);
+                        Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+                            bits,
+                        ))))
+                    })
+                }
+                // C base getstate: the RAW 625-int internal tuple (no
+                // version envelope — that wrap is the random.py layer).
+                "getstate" => {
+                    if !rest.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            "getstate() takes no arguments (1 given)",
+                        ));
+                    }
+                    with_instance_mt(&o, |mt| {
+                        Ok(tuple(state_words_to_values(mt.get_state())))
+                    })
+                }
+                // C base setstate: a bare 625-int tuple (CPython
+                // _random_setstate: TypeError "state vector must be a
+                // tuple" on a non-tuple; ValueError "state vector is the
+                // wrong size" otherwise; index slot 0..=624). A non-int
+                // element raises TypeError "an integer is required"
+                // (PyLong_AsUnsignedLong err path) — gh206 differential.
+                "setstate" => {
+                    let st = required(rest, "setstate")?;
+                    let internal: Vec<Value> = match st {
+                        Value::Tuple(t) => t.0.clone(),
+                        other => {
+                            return Err(raise(
+                                "TypeError",
+                                format!("state vector must be a tuple, not {}", other.type_name()),
+                            ));
+                        }
+                    };
+                    if internal.len() != 625 {
+                        return Err(raise("ValueError", "state vector is the wrong size"));
+                    }
+                    let mut words = [0u32; 624];
+                    let mut idx = 0u32;
+                    for (j, it) in internal.iter().enumerate() {
+                        let v = match it {
+                            Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                            Value::Int(ap_obj::Int::Big(b)) => b.to_i64(),
+                            _ => {
+                                return Err(raise("TypeError", "an integer is required"));
+                            }
+                        };
+                        let v = match v {
+                            Some(v) => v,
+                            None => return Err(raise("ValueError", "invalid state")),
+                        };
+                        if !(0..=u32::MAX as i64).contains(&v) {
+                            return Err(raise("ValueError", "invalid state"));
+                        }
+                        if j < 624 {
+                            words[j] = v as u32;
+                        } else {
+                            if v > 624 {
+                                return Err(raise("ValueError", "invalid state"));
+                            }
+                            idx = v as u32;
+                        }
+                    }
+                    with_instance_mt(&o, |mt| {
+                        mt.set_state(&words, idx);
+                        Ok(Value::None)
+                    })
+                }
+                _ => Err(raise(
+                    "AttributeError",
+                    format!("'_random.Random' object has no attribute '{meth}'"),
+                )),
+            };
+        }
         if let Some(meth) = name.strip_prefix("Random.") {
             let recv = required(args, meth)?;
             let o = match recv {
@@ -16268,14 +16695,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         None => Mt::new_seeded_int(0),
                         Some(Value::None) => {
                             // B5: seed(None) seeds from OS entropy.
-                            use std::sync::atomic::{AtomicU64, Ordering};
-                            static SEED_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
-                            let mut st = SEED_STATE.load(Ordering::Relaxed);
-                            st = st
-                                .wrapping_mul(6364136223846793005)
-                                .wrapping_add(1442695040888963407);
-                            SEED_STATE.store(st, Ordering::Relaxed);
-                            Mt::new_seeded_int(st as i64)
+                            Mt::new_seeded_int(entropy_seed_i64())
                         }
                         Some(Value::Int(n)) => match n {
                             Int::Smi(v) => Mt::new_seeded_int(*v),
@@ -22217,6 +22637,19 @@ pub fn call_native(
         "atexit" => call_atexit(fname, args, kwargs),
         "linecache" => call_linecache(fname, args, kwargs),
         "random" => call_random(fname, args, kwargs),
+        // gh-randommod: _random C-base markers ride the same dispatcher.
+        // call_builtin_dotted splits at the FIRST dot, so the
+        // "_random.Random.<m>" bound markers arrive here as fname
+        // "Random.<m>" — restore the full name so the C-base arm dispatches
+        // (the plain "Random.<m>" arm is the random.Random subclass face).
+        "_random" => {
+            let full = if fname == "Random" {
+                "_random.Random".to_string()
+            } else {
+                format!("_random.{fname}")
+            };
+            call_random(&full, args, kwargs)
+        }
         // ppfix-random: Random-instance bound-method markers arrive here
         // from call_builtin_dotted ("Random.random" → mod="Random").
         "Random" => call_random(format!("Random.{fname}").as_str(), args, kwargs),
@@ -23189,6 +23622,24 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     // instances).
                     "VERSION" => Some(i(3)),
                     "__class__" | "__init__" | "__new__" | "__reduce__" => None,
+                    _ => None,
+                },
+                // gh-randommod: _random C-base instance surface — the five
+                // oracle methods bind as dotted markers (receiver rides
+                // args[0]); the dispatch arms accept BOTH receivers so the
+                // random.py subclass's super() chain resolves here too.
+                "_random.Random" => match name {
+                    "seed" | "random" | "getrandbits" | "getstate" | "setstate" => {
+                        let bm = PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            format!("_random.Random.{name}"),
+                            obj.clone(),
+                        );
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(marker(&format!("_random.Random.{name}")));
+                        Some(Value::Obj(bm))
+                    }
+                    "__class__" | "__init__" | "__new__" => None,
                     _ => None,
                 },
                 // gh206: SystemRandom instance surface (the overrides; other
@@ -24435,11 +24886,19 @@ pub fn current_interp() -> Option<Arc<crate::frame::Interpreter>> {
 
 /// Call-marker dispatch for object-shaped callees (deque methods etc).
 pub fn call_native_marker_obj(
-    _name: &str,
-    _args: &[Value],
-    _kwargs: &[(String, Value)],
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
 ) -> Option<BResult> {
-    None
+    // gh-randommod: the _random.Random class-dict markers carry the
+    // "__ap_mbc__." bind prefix (classes.rs instance_attr binds it —
+    // receiver rides args[0]); the mbc dispatcher declines the rest name,
+    // so the call lands HERE. Strip the prefix and re-enter call_random's
+    // "_random.Random.<m>" arm (which super-stack-recovers the receiver on
+    // unbound super() calls).
+    let rest = name.strip_prefix("__ap_mbc__._random.Random.")?;
+    let full = format!("_random.Random.{rest}");
+    call_random(&full, args, kwargs)
 }
 
 /// Register an already-built iterator in the live interpreter's table under a
