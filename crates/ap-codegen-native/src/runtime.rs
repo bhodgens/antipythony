@@ -451,8 +451,21 @@ fn a_ptr_eq(a: &Value, b: &Value) -> bool {
         {
             true
         }
-        // Gc-backed arms (Gc<T> = Rc<T>): same allocation ⇒ same object.
+        // Gc-backed arms (Gc<T> = Arc<T>): same allocation ⇒ same object.
         (Value::Str(x), Value::Str(y)) => std::sync::Arc::ptr_eq(x, y),
+        // gh#184 pin finding: the CONTAINER arms were missing here, so any
+        // `x is y` over list/tuple/dict/set/bytes inside a JIT'd body was
+        // unconditionally false (the tree-walker's value_is keeps all of
+        // them). The list-`+=`-aliasing probe (`l1 += [2]; l2 is l1`) is
+        // the observable face: the aug mutates in place, the identity test
+        // must answer True exactly as tier-0 does. Same rule as interp.rs
+        // value_is — every Gc-backed variant is Arc-ptr-equality.
+        (Value::List(x), Value::List(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Set(x), Value::Set(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Frozen(x), Value::Frozen(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Bytes(x), Value::Bytes(y)) => std::sync::Arc::ptr_eq(x, y),
         // 02.05c gate fix (latent 02.05a bug exposed when the h_call
         // arity fix first let class bodies reach the baseline JIT): the
         // Obj arm (classes, instances, functions, modules) — `cls is A`
