@@ -13077,6 +13077,15 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 }
             }
             "ctermid" => Ok(s("/dev/tty")),
+            // gh #243 (random wholesale augment): vendored random.py's fork
+            // support runs `_os.register_at_fork(after_in_child=_inst.seed)`
+            // at module exec (guarded by hasattr(os, "fork"), which is True
+            // on this darwin face). An armless marker here killed the module
+            // body mid-exec — the swallowed failure left the wholesale view
+            // without main()/the CLI tail. Single-process interpreter: the
+            // callbacks only fire on a real fork, which our os.fork face
+            // never drives — accept and discard (fire-and-forget registry).
+            "register_at_fork" => Ok(Value::None),
             "abort" => {
                 // SAFETY: abort(3) terminates the process (CPython raises).
                 unsafe { libc::abort() };
