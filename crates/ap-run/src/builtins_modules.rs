@@ -16041,6 +16041,68 @@ fn random_main(args: &[Value]) -> BResult {
     )))
 }
 
+fn build__random(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_random");
+    // Oracle probe (3.14): dir(_random) == ['Random'] plus dunders; the
+    // Random CLASS surface is exactly seed/random/getrandbits/getstate/
+    // setstate. No VERSION attr (that lives on the random.py subclass).
+    //
+    // gh-randommod: Random is a REAL class payload (TypeObject with the
+    // five method markers in its dict), not a bare ctor marker — the
+    // vendored random.py subclasses it (`class Random(_random.Random)`)
+    // and its super().seed/getstate/setstate calls walk the base MRO:
+    // the walk must FIND the markers (an empty synthesized dict loses
+    // them — AttributeError 'object' object has no attribute 'seed').
+    // Dispatch of the (unbound) markers lands in call_random via the
+    // "_random.Random.<m>" arm, which recovers the receiver from the
+    // enclosing method's super-stack ctx.
+    let mut seeded = false;
+    if let Some(interp) = current_interp() {
+        if let Ok(t) = ap_obj::classes::TypeObject::create(
+            "_random.Random".to_string(),
+            "_random.Random".to_string(),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        ) {
+            for meth in [
+                "seed",
+                "random",
+                "getrandbits",
+                "getstate",
+                "setstate",
+            ] {
+                // Marker NAME carries the "__ap_mbc__." prefix: that prefix
+                // is ALREADY in classes.rs instance_attr's bind list (the
+                // mbc mixin precedent) — instance reads bind the receiver
+                // WITHOUT touching classes.rs/interp.rs. The mbc dispatcher
+                // answers None for our rest name and falls through to
+                // call_builtin -> call_native_marker_obj (implemented
+                // below), which routes to call_random's
+                // "_random.Random.<m>" arm.
+                let _ = t.dict.set(
+                    Value::Str(PyString::new(meth)),
+                    Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("__ap_mbc__._random.Random.{meth}"),
+                    )),
+                );
+            }
+            let _ = ns.set(s("Random"), ap_obj::classes::make_class_value(t));
+            seeded = true;
+        }
+    }
+    if !seeded {
+        // No live interpreter (import outside a run): the bare ctor marker
+        // face still answers `import _random` + direct instantiation.
+        let _ = ns.set(s("Random"), marker("_random.Random"));
+    }
+    finish(m, ns)
+}
+
+
+
 fn build_random(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("random");
     // gh206: full CPython module surface (the _inst method exports).
