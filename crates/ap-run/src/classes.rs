@@ -375,6 +375,18 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
         }
+        // gh #228: NamedTuple-kind instances carry type_ref (namedtuple
+        // subclasses — platform.uname_result and user derivations). Without
+        // this arm type_of(x) is None and `type(x)` degenerates to the
+        // type_class fallback (<class 'type'>) while x.__class__ answers the
+        // real class — the identity split that dropped subclass bodies.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|rc| rc as Arc<TypeRef>),
         _ => None,
     }
 }
@@ -384,6 +396,18 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
 pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|rc| rc as Arc<TypeRef>),
+        // gh #228: NamedTuple-kind instances carry type_ref too (a
+        // namedtuple-subclass instance inside zero-arg super() — platform.
+        // uname_result.__iter__'s super().__iter__() chain). Without this
+        // arm super() saw subject class None and the chained lookup died
+        // "'object' object has no attribute '__iter__'".
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o
             .type_ref
             .read()
             .unwrap_or_else(|p| p.into_inner())

@@ -440,6 +440,76 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
         // v0: a stub GenericAlias value (no runtime generic semantics).
         // 02.08-full part 1: NamedTuple subscript (sys.version_info[:2]).
         (Value::Obj(o), _) if o.kind == ap_obj::ObjKind::NamedTuple => {
+            // gh #228: a class __getitem__ override wins first (CPython
+            // u[k] calls type(u).__getitem__; platform.uname_result.
+            // __getitem__ = tuple(self)[key] = 5 fields + processor).
+            {
+                let t_opt = o
+                    .type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade());
+                if let Some(t) = t_opt {
+                    if let Some((entry, owner)) = t.lookup_with_owner("__getitem__") {
+                        let is_native = matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"));
+                        let is_default = owner.name == "tuple" || owner.name == "object";
+                        if !is_native && !is_default {
+                            let interp_rc =
+                                crate::builtins_modules::current_interp().ok_or_else(|| {
+                                    Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                        "SystemError",
+                                        vec![],
+                                    ))
+                                })?;
+                            let bm = ap_obj::PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "__getitem__",
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(entry.clone());
+                            *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(std::sync::Arc::downgrade(&owner));
+                            let kv = match &k {
+                                Key::Index(i) => Value::Int(ap_obj::Int::from_i64(*i)),
+                                Key::Float => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        "tuple indices must be integers or slices, not float",
+                                    ));
+                                }
+                                Key::Slice { lo, hi, step } => {
+                                    let sl =
+                                        ap_obj::PyObject::new(ap_obj::ObjKind::SliceObj, "slice");
+                                    let ints: Vec<Value> = [
+                                        lo.map(|x| Value::Int(ap_obj::Int::from_i64(x))),
+                                        hi.map(|x| Value::Int(ap_obj::Int::from_i64(x))),
+                                        Some(Value::Int(ap_obj::Int::from_i64(*step))),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                    *sl.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        ints;
+                                    Value::Obj(sl)
+                                }
+                                Key::Other(v) => v.clone(),
+                            };
+                            return match crate::interp::call_value_pub(
+                                &interp_rc,
+                                &Value::Obj(bm),
+                                &[kv],
+                                &[],
+                            ) {
+                                Ok(v) => Ok(v),
+                                Err(Flow::Raise(e)) => Err(Flow::Raise(e)),
+                                Err(other) => Err(other),
+                            };
+                        }
+                    }
+                }
+            }
             let vals = o
                 .attrs
                 .lock()

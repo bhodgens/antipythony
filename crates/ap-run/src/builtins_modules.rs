@@ -20848,7 +20848,12 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             }
             "TextIOWrapper" => {
                 let inner = required(args, "TextIOWrapper")?;
+                // gh #228: encoding=None / errors=None must mean "default"
+                // (CPython: locale-preferred 'utf-8' + 'strict'), NOT a str
+                // coercion error — subprocess.Popen(text=True) passes both
+                // explicitly as None and platform._syscmd_file needs it.
                 let enc = kw(kwargs, "encoding")
+                    .filter(|v| !matches!(v, Value::None))
                     .map(|v| str_arg(v, "encoding"))
                     .transpose()?
                     .unwrap_or_else(|| "utf-8".to_string());
@@ -20862,6 +20867,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     let _ = attrs.set(
                         s("errors"),
                         kw(kwargs, "errors")
+                            .filter(|v| !matches!(v, Value::None))
                             .map(|v| v.clone())
                             .unwrap_or_else(|| s("strict")),
                     );
@@ -20870,29 +20876,46 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 // stream must carry the fd (fileno() delegates through the
                 // chain for dup2()-based capture).
                 if let (Value::Obj(src), Value::Obj(dst)) = (&inner, &out) {
-                    if let Some(fd) = src
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&s("<fd>"))
-                    {
-                        let _ = dst
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(s("<fd>"), fd.clone());
+                    // gh #228 deadlock note: COPY the fd/fdlazy/path out of
+                    // the src attrs inside EXPLICIT inner blocks — the
+                    // MutexGuard of the first lock must drop before any
+                    // later lock on the SAME attrs (re-locking src.attrs
+                    // while the fd-lookup guard still borrows it
+                    // self-deadlocks: TextIOWrapper(pipe-reader) hung
+                    // forever, 2707/2707 samples in __psynch_mutexwait).
+                    let fd = {
+                        let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<fd>")).map(|x| x.clone())
+                    };
+                    if let Some(fd) = fd {
+                        {
+                            let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(s("<fd>"), fd);
+                        }
+                        // gh #228: an fd-backed source makes the wrapper
+                        // fd-backed too — reads must lazily pull from the
+                        // real fd (readers see an EMPTY <buf> otherwise:
+                        // subprocess.Popen(text=True).communicate() returned
+                        // '' for every command, which starved
+                        // platform._Processor.from_subprocess -> uname -p).
+                        let lazy = {
+                            let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.get(&s("<fdlazy>"))
+                                .map(|x| x.is_truthy())
+                                .unwrap_or(false)
+                        };
+                        if lazy {
+                            let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(s("<fdlazy>"), Value::Bool(true));
+                        }
                     }
-                    if let Some(p) = src
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&s("<path>"))
-                    {
-                        let _ = dst
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(s("<path>"), p.clone());
+                    let path = {
+                        let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<path>")).map(|x| x.clone())
+                    };
+                    if let Some(p) = path {
+                        let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = a.set(s("<path>"), p);
                     }
                 }
                 Ok(out)

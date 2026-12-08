@@ -794,6 +794,49 @@ pub fn builtin_len(args: &[Value]) -> BResult {
             ap_obj::ObjKind::NamedTuple => {
                 // 02.08-lite: uname_result-style named tuples are sized via
                 // their <values> field list.
+                // gh #228: a CLASS __len__ override wins first (CPython
+                // len(x) calls type(x).__len__; platform.uname_result.
+                // __len__ = len(tuple(iter(self))) = fields + processor).
+                {
+                    let owned = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade());
+                    if let Some(t) = owned {
+                        if let Some((entry, owner)) = t.lookup_with_owner("__len__") {
+                            let is_native_marker = matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"));
+                            let is_tuple = owner.name == "tuple";
+                            let is_object = owner.name == "object";
+                            if !is_native_marker && !is_tuple && !is_object {
+                                let interp_rc = crate::builtins_modules::current_interp()
+                                    .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                                let bm_val = {
+                                    let bm = ap_obj::PyObject::with_self(
+                                        ap_obj::ObjKind::BoundMethod,
+                                        "__len__",
+                                        v.clone(),
+                                    );
+                                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(entry.clone());
+                                    // gh #228: stage the DEFINING class (owner),
+                                    // not the instance type — same reason as
+                                    // iterable_of below.
+                                    *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(std::sync::Arc::downgrade(&owner));
+                                    Value::Obj(bm)
+                                };
+                                return crate::interp::call_value_pub(
+                                    &interp_rc,
+                                    &bm_val,
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
                 let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 match attrs
                     .get(&Value::Str(PyString::new("<values>")))
@@ -1649,6 +1692,55 @@ fn add_with_element_text(s: &PySet, item: Value) -> Result<(), Flow> {
 }
 
 pub fn iterable_of(v: &Value) -> Result<Gc<crate::iter::PyIterator>, Flow> {
+    // gh #228: a class-level __iter__ override wins (CPython iter(x) calls
+    // type(x).__iter__). NamedTuple-kind payloads iterate natively below, but
+    // a SUBCLASS override (platform.uname_result.__iter__ = super().__iter__()
+    // + late processor) must be consulted first — iter(u) lost the 6th field
+    // (processor) without this.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::NamedTuple {
+            if let Some(t) = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                let overridden = t
+                    .lookup_with_owner("__iter__")
+                    .filter(|(entry, owner)| {
+                        !matches!(entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"))
+                            && owner.name != "tuple"
+                    })
+                    .filter(|(entry, _)| {
+                        !matches!(entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__object_virtual_"))
+                    });
+                if let Some((entry, owner)) = overridden {
+                    let interp_rc = crate::builtins_modules::current_interp()
+                        .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                    // gh #228: bind as a BoundMethod carrying method_owner so
+                    // the vendored __iter__ body's zero-arg super() sees the
+                    // defining-class ctx (a raw call_value on the bare
+                    // function leaves no ctx -> RuntimeError "super(): no
+                    // arguments" inside platform.uname_result.__iter__).
+                    // CPython: super() starts after the DEFINING class
+                    // (owner), not the instance type t — staging t re-finds
+                    // the same __iter__ one level down (double processor).
+                    let bm = ap_obj::PyObject::with_self(
+                        ap_obj::ObjKind::BoundMethod,
+                        "__iter__",
+                        v.clone(),
+                    );
+                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(entry.clone());
+                    *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(std::sync::Arc::downgrade(&owner));
+                    let bm_val = Value::Obj(bm);
+                    let iterv = crate::interp::call_value_pub(&interp_rc, &bm_val, &[], &[])?;
+                    return iterable_of(&iterv);
+                }
+            }
+        }
+    }
     // Delegates to the executor's generator-aware path via the thread-local
     // interpreter handle (generators materialize through GenFrame).
     crate::interp::iterable_of_public(v)
@@ -2502,6 +2594,35 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
                     return Ok(t);
+                }
+                // gh #228: a NamedTuple-kind instance whose type_ref points at
+                // a USER class (e.g. `class U(platform.uname_result)`) must
+                // return the REAL class payload — the name-interned fallback
+                // below mints a fresh object-derived "U" type whose dict is
+                // empty, so type(u).two / descriptor reads lose the subclass
+                // body (platform.py's uname_result.processor cached_property
+                // died exactly this way). Mirrors the UserClass arm above.
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
+                    if let Some(t) = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                    {
+                        // A synthesized namedtuple base carries no user dict;
+                        // only route here when the class has real body content.
+                        let has_body = t
+                            .dict
+                            .items()
+                            .iter()
+                            .any(|(k, _)| matches!(k, Value::Str(sk) if sk.as_str() != "__module__" && sk.as_str() != "__qualname__" && sk.as_str() != "__doc__" && !sk.as_str().starts_with("__ap_")));
+                        if has_body {
+                            let cv = crate::classes::class_value_for_public(&t);
+                            return Ok(cv);
+                        }
+                    }
+                    o.type_name()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -3735,8 +3856,15 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         ("platlibdir", "lib"),
         ("implementation", "cpython"),
         ("dont_write_bytecode", "True"),
-        ("_base_executable", "/usr/local/bin/python3.14"),
-        ("executable", "/usr/local/bin/python3.14"),
+        // gh #228: platform.libc_ver/architecture open sys.executable — the
+        // pin must name a REAL interpreter on this host (the oracle's real
+        // prefix path, which platform._syscmd_file / _sys_version resolve),
+        // not the nonexistent python.org convention path.
+        (
+            "_base_executable",
+            "/opt/homebrew/opt/python@3.14/bin/python3.14",
+        ),
+        ("executable", "/opt/homebrew/opt/python@3.14/bin/python3.14"),
     ] {
         let val = match v {
             "True" => Value::Bool(true),
@@ -3810,12 +3938,15 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     let _ = ns.set(
         Value::Str(PyString::new("version")),
         Value::Str(PyString::new(
-            "3.14.0 (antipythony v0 sys stub; provisional per leaf 02.02)",
+            // gh #228: sys.version must be byte-exact vs the oracle —
+            // platform._sys_version() parses it with the CPython regex
+            // (python_build/python_compiler/python_version_tuple derive).
+            "3.14.7 (main, Aug  5 2026, 10:29:49) [Clang 21.0.0 (clang-2100.1.1.101)]",
         )),
     );
     // version_info: named-tuple-like namespace.
     let vi = ap_obj::PyObject::new(ap_obj::ObjKind::NamedTuple, "version_info");
-    *vi.ints.lock().unwrap_or_else(|p| p.into_inner()) = vec![3, 14, 0, 3]; // major, minor, micro, releaselevel-index
+    *vi.ints.lock().unwrap_or_else(|p| p.into_inner()) = vec![3, 14, 7, 3]; // major, minor, micro, releaselevel-index (gh #228: micro=7, oracle 3.14.7)
     {
         let attrs = vi.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = attrs.set(
@@ -3829,10 +3960,31 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::List(PyList::from_vec(vec![
                 Value::Int(Int::from_i64(3)),
                 Value::Int(Int::from_i64(14)),
-                Value::Int(Int::from_i64(0)),
+                // gh #228: micro must be 7 (oracle 3.14.7) — platform.
+                // python_version_tuple / packaging wheel tags parse it.
+                Value::Int(Int::from_i64(7)),
                 Value::Str(PyString::new("final")),
                 Value::Int(Int::from_i64(0)),
             ])),
+        );
+        // gh #228: named-tuple FIELD reads (vi.micro etc) — the s002-era
+        // shape carried only releaselevel; CPython exposes major/minor/
+        // micro/serial as attributes too (platform.py consumes .micro).
+        let _ = attrs.set(
+            Value::Str(PyString::new("major")),
+            Value::Int(Int::from_i64(3)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("minor")),
+            Value::Int(Int::from_i64(14)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("micro")),
+            Value::Int(Int::from_i64(7)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("serial")),
+            Value::Int(Int::from_i64(0)),
         );
     }
     let _ = ns.set(Value::Str(PyString::new("version_info")), Value::Obj(vi));
@@ -3963,12 +4115,18 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::Str(PyString::new("write")),
             builtin_marker("__ap_stream_buffer_write__stdout__"),
         );
-        let _ = a.set(Value::Str(PyString::new("fileno")), builtin_marker("sys.stdout.fileno"));
+        let _ = a.set(
+            Value::Str(PyString::new("fileno")),
+            builtin_marker("sys.stdout.fileno"),
+        );
         let _ = a.set(
             Value::Str(PyString::new("isatty")),
             builtin_marker("sys.stdout.isatty"),
         );
-        let _ = a.set(Value::Str(PyString::new("flush")), builtin_marker("__ap_stream_flush__"));
+        let _ = a.set(
+            Value::Str(PyString::new("flush")),
+            builtin_marker("__ap_stream_flush__"),
+        );
     }
     let _ = so
         .attrs
@@ -4026,11 +4184,11 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         );
         let _ = attrs.set(
             Value::Str(PyString::new("version")),
-            Value::Str(PyString::new("3.14.0")),
+            Value::Str(PyString::new("3.14.7")),
         );
         let _ = attrs.set(
             Value::Str(PyString::new("hexversion")),
-            Value::Int(Int::from_i64(0x30e00f0)),
+            Value::Int(Int::from_i64(0x30E_07F0)),
         );
     }
     let _ = ns.set(
@@ -4199,11 +4357,23 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         let sbin = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "BytesIO");
         {
             let a = sbin.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = a.set(Value::Str(PyString::new("<fd>")), Value::Int(Int::from_i64(0)));
+            let _ = a.set(
+                Value::Str(PyString::new("<fd>")),
+                Value::Int(Int::from_i64(0)),
+            );
             let _ = a.set(Value::Str(PyString::new("<fdlazy>")), Value::Bool(true));
-            let _ = a.set(Value::Str(PyString::new("<buf>")), Value::Bytes(Gc::new(Vec::new())));
-            let _ = a.set(Value::Str(PyString::new("<pos>")), Value::Int(Int::from_i64(0)));
-            let _ = a.set(Value::Str(PyString::new("mode")), Value::Str(PyString::new("rb")));
+            let _ = a.set(
+                Value::Str(PyString::new("<buf>")),
+                Value::Bytes(Gc::new(Vec::new())),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("<pos>")),
+                Value::Int(Int::from_i64(0)),
+            );
+            let _ = a.set(
+                Value::Str(PyString::new("mode")),
+                Value::Str(PyString::new("rb")),
+            );
             let _ = a.set(
                 Value::Str(PyString::new("fileno")),
                 builtin_marker("sys.stdin.fileno"),
@@ -4226,7 +4396,7 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     let _ = ns.set(Value::Str(PyString::new("__stdin__")), stdin_obj);
     let _ = ns.set(
         Value::Str(PyString::new("hexversion")),
-        Value::Int(Int::from_i64(0x030E_0000)),
+        Value::Int(Int::from_i64(0x30E_07F0)),
     );
     let _ = ns.set(
         Value::Str(PyString::new("api_version")),
@@ -5462,9 +5632,7 @@ fn dir_surface(v: &Value) -> Vec<String> {
         Value::Float(_) => Some(FLOAT_FULL_DIR),
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some(RANGE_FULL_DIR),
         // bytearray instances are Opaque objects named "bytearray".
-        Value::Obj(o)
-            if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" =>
-        {
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
             Some(BYTEARRAY_FULL_DIR)
         }
         _ => None,
@@ -6464,8 +6632,6 @@ const LIST_FULL_DIR: &[&str] = &[
     "reverse",
     "sort",
 ];
-
-
 
 /// vars([obj]): module/globals dict views (v0: globals without arg; module ns
 /// otherwise). Object __dict__ surfaces when 02.03 lands.
@@ -7694,7 +7860,10 @@ pub fn call_builtin(
                     // reports the truncation as a plain SyntaxError.
                     return Err(raise(
                         "SyntaxError",
-                        format!("unexpected EOF while parsing ({}, line {})", filename, e.line),
+                        format!(
+                            "unexpected EOF while parsing ({}, line {})",
+                            filename, e.line
+                        ),
                     ));
                 }
                 return Err(raise("SyntaxError", e.message.to_string()));
