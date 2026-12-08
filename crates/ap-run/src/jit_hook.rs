@@ -601,6 +601,95 @@ pub fn init_tier(explicit: Option<&str>) {
         interp.exit_call();
         Ok(v)
     }));
+    // gh #196 Stage B-prime sibling: the WIDENED fused d.get host body —
+    // the RAW i64 key register's probe (h_dict_get_bit_t's callee). The
+    // exact §3.1 sequence the spec pins: inline identity hash (the body
+    // set_host_dict_get_i64 already runs for Subscript) → key reify ONCE
+    // (from_i64 canonicalizes) → probe_cache_get_hashed (the SAME #172-
+    // safe reader the subscript seam uses; NOT the d.get→hash_of→
+    // get_hashed path). Misses are served IN-PATH (get semantics):
+    // no-default → bit 0; default-present → the slot value VERBATIM
+    // (identity-preserving handle clone), bit = default is not None.
+    // Hits write the value through; a None value answers bit 0 exactly
+    // like the miss (the unit repr's discriminant check is the exact
+    // a_ptr_eq). No enter_call/exit_call pair: an int key cannot dispatch
+    // user __hash__, so no user code can run inside the probe (the
+    // recursion-accounting parity the boxed seam keeps is unobservable
+    // here by construction). APX_NO_RAW_GET=1 skips ONLY this install —
+    // the boxed twin (h_dict_get / h_dict_get_isnone_t) keeps serving,
+    // leaving a guaranteed-boxed-but-otherwise-identical binary.
+    if std::env::var("APX_NO_RAW_GET").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_get_bit(Some(
+            |o, key, dv_slot, has_dv, dst_slot, ctx| {
+                let ap_obj::value::Value::Dict(d) = o else {
+                    // Non-dict receiver: sentinel → twin → composed fallback
+                    // (the real .get may be user code — os.environ etc.).
+                    return Err(());
+                };
+                // hash_i64 inline fast case: |x| < 2^61-1 the Python hash of
+                // an int is the identity (−1 → −2) — no Int reify needed.
+                let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                    (if key == -1 { -2 } else { key }) as u64
+                } else {
+                    match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key)))
+                    {
+                        Ok(v) => v as u64,
+                        Err(_) => return Err(()),
+                    }
+                };
+                let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+                // gh #196 getseam (spec open question 1, resolved): the
+                // MONO-key probe cache serves 0% on the distinct-key bench
+                // shapes (one TLS row, 32k distinct keys → every access
+                // falls to the locked get_hashed). The Stage C2 MULTI-KEY
+                // table (mk_probe_get_hashed — the exact reader the boxed
+                // subscript seam runs first at jit_hook's subscript body)
+                // is the lock-free terminal for this shape: a raw-smi answer
+                // is never None, so a served hit is bit 1 + write-through.
+                // Not-admitted / miss / non-smi value → the mono cache and
+                // then the locked probe below own it (exact: a None-valued
+                // key answers bit 0 through probe_cache_get_hashed — mk only
+                // ever commits smi-valued rows).
+                if probe_cache_enabled() {
+                    if let Some(smi_v) = d.mk_probe_get_hashed(&kv, h) {
+                        ctx.slots[dst_slot as usize] =
+                            ap_obj::value::Value::Int(ap_obj::Int::Smi(smi_v));
+                        return Ok(1);
+                    }
+                }
+                match d.probe_cache_get_hashed(&kv, h) {
+                    Some(v) => {
+                        // Hit: bit 0 only for the None singleton VALUE (a
+                        // stored None is NOT a miss — {5: None}.get(5) is None).
+                        let bit = if matches!(v, ap_obj::value::Value::None) {
+                            0
+                        } else {
+                            1
+                        };
+                        ctx.slots[dst_slot as usize] = v;
+                        Ok(bit)
+                    }
+                    None => {
+                        // Miss: serve the default IN-PATH (a get miss is not
+                        // exceptional; KeyError does not exist for get).
+                        if has_dv != 0 {
+                            let dv = ctx.slots[dv_slot as usize].clone();
+                            let bit = if matches!(dv, ap_obj::value::Value::None) {
+                                0
+                            } else {
+                                1
+                            };
+                            ctx.slots[dst_slot as usize] = dv;
+                            Ok(bit)
+                        } else {
+                            ctx.slots[dst_slot as usize] = ap_obj::value::Value::None;
+                            Ok(0)
+                        }
+                    }
+                }
+            },
+        ));
+    }
     // P09 tier-1 Stage B: the GUARDED smi-key dict read/write (the typed
     // region's dict-subscript members). Both bodies run the #172-safe
     // probe (probe_safe + guard-released replay inside PyDict) and defer
@@ -1401,6 +1490,14 @@ pub fn report_line() {
     let raw_val_steps = ap_codegen_native::runtime::tier1_raw_val_steps();
     if raw_val_steps > 0 {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
+    }
+    // gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
+    // counter (advances once per get h_dict_get_bit_t served). Flat under
+    // APX_NO_RAW_GET=1 while the boxed twin keeps serving — the A/B
+    // proof (same nonzero-only line-set convention as RAW/RAWVAL).
+    let get_steps = ap_codegen_native::runtime::tier1_get_steps();
+    if get_steps > 0 {
+        eprintln!("[TIER1-GET-STEPS] steps={get_steps}");
     }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
     // lock-free-serve share of eligible dict reads). Stage C2: the

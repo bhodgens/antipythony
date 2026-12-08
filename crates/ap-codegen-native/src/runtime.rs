@@ -1449,6 +1449,13 @@ pub extern "C" fn h_subscript(
 //     into the dst slot (write-through, the GC floor is preserved);
 //     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
 //   - h_set_subscript_dict_t: the guarded set over the same gate.
+//   - h_dict_get_bit_t (gh #196 Stage B-prime sibling): the FUSED
+//     `d.get(k[, dv]) is not None` seam over the RAW i64 key register —
+//     the widening that removes the boxed-key slot round-trip from the
+//     older h_dict_get_isnone_t seam. A get MISS is not a deopt (get
+//     semantics serve the default in-path); only a non-dict receiver /
+//     unwired seam sentinels to the twin. h_dict_get_isnone_t itself is
+//     UNCHANGED (the twin's own fused fast path; cf6ccef6 shape).
 // #172 discipline: the seam bodies take NO dict lock across a lockable-eq
 // pair — probe_safe's abstention replay (dict.rs) owns the lock story.
 // ---------------------------------------------------------------------------
@@ -1599,6 +1606,59 @@ pub extern "C" fn h_dict_get_isnone_t(ctx: &mut ExecCtx, obj: u32, k: u32, dst: 
     }
 }
 
+/// gh #196 Stage B-prime sibling: the WIDENED fused `d.get(k[, dv]) is
+/// not None` typed seam over the RAW i64 key register (the exact shape
+/// h_subscript_dict_t takes — the boxed-key slot round-trip the older
+/// h_dict_get_isnone_t pays is what this seam removes). Returns the
+/// fused BIT (0/1) on the fast path; GUARD_FAIL_SENTINEL on a non-dict
+/// receiver / seam unwired (the twin recomputes the block — its non-dict
+/// route runs the composed fallback, exact for os.environ-style
+/// receivers). A get MISS is NOT a deopt: get semantics serve the
+/// default in-path. #172-safe by construction: an int key can never be a
+/// lockable-eq pair, and the probe runs the SAME probe_cache_get_hashed
+/// reader the subscript seam uses (lock story owned by dict.rs).
+///
+/// Result classification (the fast path advances TIER1_GET_STEPS — one
+/// increment per fast-path-served get; the sentinel does NOT advance):
+///   hit, None value       → bit 0, write-through the value
+///   hit, any other value  → bit 1, write-through
+///   miss, no default      → bit 0, write-through None
+///   miss, default present → bit = (default is not None) via the same
+///                           a_ptr_eq surface h_is_none uses;
+///                           write-through the default VERBATIM from its
+///                           slot (a handle clone — object defaults keep
+///                           `is`-identity, the exact unwrap_or(dv) clone
+///                           semantics methods.rs:2917 documents)
+///
+/// No enter_call/exit_call pair: an int key cannot dispatch a user
+/// `__hash__`, so no user code can run inside the probe — the recursion
+/// accounting the boxed seam keeps exists only because that seam shares
+/// its closure with arbitrary keys (spec §1.3).
+#[export_name = "apjit_h_dict_get_bit_t"]
+pub extern "C" fn h_dict_get_bit_t(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    key: i64,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let f = DICT_GET_BIT_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, dv, has_dv, dst, ctx) {
+        Ok(bit) => {
+            TIER1_GET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bit
+        }
+        Err(()) => GUARD_FAIL_SENTINEL,
+    }
+}
+
 /// `x is None` / `x is not None` (tier-1 loop-body leaf): the boxed
 /// baseline arm. The SAME identity surface h_compare's CMP_IS/CMP_ISNOT
 /// arm uses (`a_ptr_eq`), negated for `is not` — byte-identical with the
@@ -1667,6 +1727,37 @@ fn dict_get_fallback_fn() -> Option<HostDictGetFallback> {
 /// Install the fused d.get body (ap-run calls once at JIT init).
 pub fn set_host_dict_get_method(f: Option<HostDictGetMethod>) {
     if let Ok(mut g) = DICT_GET_METHOD_FN.write() {
+        *g = f;
+    }
+}
+
+/// gh #196 Stage B-prime sibling: the WIDENED fused d.get host body for
+/// the raw-key typed seam (`h_dict_get_bit_t`'s callee). Takes the
+/// receiver (already re-checked Dict by the caller — the value-level
+/// guard convention re-checks here too), the UNBOXED i64 key, the
+/// default's ctx slot + presence flag, the write-through dst slot, and
+/// ctx (the body writes the boxed result itself). `Err(())` → the
+/// caller's GUARD_FAIL_SENTINEL path (non-dict receiver / unhashable —
+/// the latter unreachable for int keys, kept for totality).
+/// The #172-safe probe discipline is inherited from dict.rs's
+/// probe_cache_get_hashed, NOT reimplemented here.
+pub type HostDictGetBit = fn(
+    o: &ap_obj::value::Value,
+    key: i64,
+    dv_slot: u32,
+    has_dv: i64,
+    dst_slot: u32,
+    ctx: &mut ExecCtx,
+) -> Result<i64, ()>;
+
+static DICT_GET_BIT_FN: std::sync::RwLock<Option<HostDictGetBit>> = std::sync::RwLock::new(None);
+
+/// Install the raw-key fused d.get bit body (ap-run at JIT init; gated
+/// by APX_NO_RAW_GET — the kill-switch gates ONLY this install, never
+/// set_host_dict_get_method: the boxed twin must keep serving so the
+/// switch leaves a guaranteed-boxed-but-otherwise-identical binary).
+pub fn set_host_dict_get_bit(f: Option<HostDictGetBit>) {
+    if let Ok(mut g) = DICT_GET_BIT_FN.write() {
         *g = f;
     }
 }
@@ -2055,6 +2146,19 @@ pub fn tier1_raw_steps() -> u64 {
 /// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
 pub fn tier1_raw_val_steps() -> u64 {
     TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
+/// counter — advances once per get the raw-key seam (`h_dict_get_bit_t`)
+/// served. The A/B contract is the RAWVAL pair's: nkeys per loop under
+/// adaptive; flat under APX_NO_RAW_GET=1 while the boxed twin keeps
+/// serving ([TIER1-STATS] / [SUBSCRIPT-DISPATCH] prove the routing).
+pub static TIER1_GET_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #196 Stage B-prime sibling: `(get_steps,)` — the
+/// [TIER1-GET-STEPS] stats line + the bench pins.
+pub fn tier1_get_steps() -> u64 {
+    TIER1_GET_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[export_name = "apjit_h_iter_next_t"]
