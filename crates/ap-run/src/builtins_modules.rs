@@ -34,6 +34,11 @@ use std::sync::Arc;
 mod gh214_names;
 mod gh214_tables;
 
+// gh #220: the _signal face (alarm/setitimer/pthread_sigmask/strsignal/
+// valid_signals + the darwin SIG band + ItimerError). Real libc calls.
+#[path = "signal_mod.rs"]
+pub(crate) mod signal_mod;
+
 use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
 use ap_obj::dict::PyDict;
@@ -1001,7 +1006,8 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_imp", build__imp),
         ("_warnings", build__warnings),
         ("_io", build__io),
-        ("_signal", build__signal),
+        // gh #220: the full _signal face lives in signal_mod.rs (real libc).
+        ("_signal", crate::builtins_modules::signal_mod::build__signal),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -2200,39 +2206,9 @@ pub fn call_tokenize(fname: &str, _args: &[Value], _kwargs: &[(String, Value)]) 
     }
 }
 
-/// 02.03b-fix: `_signal` C surface — signal.py imports it at load; the v0
-/// runtime has no OS signal wiring (no-op stubs + the SIG constants the
-/// stdlib reads at import).
-#[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
-fn build__signal(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("_signal");
-    for (k, v) in [
-        ("SIGINT", 2i64),
-        ("SIGILL", 4),
-        ("SIGABRT", 6),
-        ("SIGFPE", 8),
-        ("SIGKILL", 9),
-        ("SIGSEGV", 11),
-        ("SIGTERM", 15),
-        // T5 forkexec (gh #62): subprocess._posix_spawn/child paths probe
-        // SIGPIPE/SIGXFSZ for restore_signals (darwin values).
-        ("SIGPIPE", 13),
-        ("SIGXFSZ", 25),
-        ("SIG_DFL", 0),
-        ("SIG_IGN", 1),
-    ] {
-        ns_const(&ns, k, i(v));
-    }
-    for n in [
-        "signal",
-        "getsignal",
-        "setDefaultIntHandler",
-        "default_int_handler",
-    ] {
-        fn1(&ns, "_signal", n);
-    }
-    finish(m, ns)
-}
+// gh #220: the old `_signal` stub face (4 no-op fns, 9 SIG constants,
+// setDefaultIntHandler extra) moved to signal_mod.rs — real libc calls,
+// byte-exact dir(_signal) vs CPython 3.14 darwin.
 
 /// 02.03b-fix: marshal C surface — importlib pyc paths only; v0 has no
 /// bytecode serialization, so loads/dumps raise (never on the import gate
@@ -14986,8 +14962,25 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
             "sleep" => {
                 let secs = one_f64_arg(args, "sleep")?;
                 if secs > 0.0 {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                    // gh #220: sleep is a delivery check point — a parked
+                    // itimer delivery (signal_mod trampoline) that came due
+                    // during the nap runs its registered Python handler
+                    // before returning (CPython checks signals after the
+                    // underlying select; the observable contract: the
+                    // handler has run by the time sleep() returns).
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs_f64(secs);
+                    loop {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let chunk = (deadline - now).min(std::time::Duration::from_millis(5));
+                        std::thread::sleep(chunk);
+                        crate::builtins_modules::signal_mod::drain_pending_signals();
+                    }
                 }
+                crate::builtins_modules::signal_mod::drain_pending_signals();
                 Ok(Value::None)
             }
             "gmtime" => {
@@ -24493,20 +24486,8 @@ pub fn call_native(
             crate::mbc::call_bridge(fname, args, kwargs)
         }
         "_tokenize" => call_tokenize(fname, args, kwargs),
-        // 02.03b-fix: _signal — no-op stubs.
-        "_signal" => {
-            let r: BResult = match fname {
-                "signal" => Ok(Value::None),
-                "getsignal" => Ok(Value::None),
-                "setDefaultIntHandler" => Ok(Value::None),
-                "default_int_handler" => Ok(Value::None),
-                _ => Err(raise(
-                    "AttributeError",
-                    format!("module '_signal' has no attribute '{}'", fname),
-                )),
-            };
-            Some(r)
-        }
+        // gh #220: the _signal face dispatch (signal_mod.rs — real libc).
+        "_signal" => crate::builtins_modules::signal_mod::call__signal(fname, args),
         // 02.03b-fix: marshal — v0 has no pyc model.
         "marshal" => {
             let r: BResult = match fname {
