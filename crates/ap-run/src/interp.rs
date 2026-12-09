@@ -2142,6 +2142,24 @@ fn exec_stmt(
             let (qual, scope_path) = if sp.is_empty() || sp == "<module>" {
                 // Module-level def: plain name root.
                 (f.name.clone(), f.name.clone())
+            } else if frame.class_ns.is_some() {
+                // Enclosing frame is a CLASS body: the qualname is the true
+                // dotted CLASS chain (Outer.Inner.Deep.__del__), not the
+                // scope_path (which embeds <locals> between class components
+                // for scope_of matching — CPython puts <locals> only after
+                // FUNCTION scopes). class frames carry the chain in
+                // frame.qualname (seeded by exec_class_def; gh #265 / gc018:
+                // the nested-class __del__ unraisable report reads THIS
+                // qualname from the FnEntry).
+                let root = if frame.qualname.is_empty() {
+                    sp.to_string()
+                } else {
+                    frame.qualname.clone()
+                };
+                (
+                    format!("{}.{}", root, f.name),
+                    format!("{}.<locals>.{}", sp, f.name),
+                )
             } else {
                 // Nested def: CPython qualname chain.
                 (

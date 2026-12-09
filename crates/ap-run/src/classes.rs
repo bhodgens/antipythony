@@ -1222,6 +1222,17 @@ pub fn exec_class_def(
     } else {
         format!("{}.<locals>.{}", frame.scope_path, c.name)
     };
+    // gh #265 / gc018: the class-body frame also carries the TRUE dotted
+    // qualname chain (Outer.Inner) — the scope_path above embeds <locals>
+    // between class components (required for scope_of matching against the
+    // lowerer's scope keys) but CPython's __qualname__ chain has none.
+    // Nested class-body defs join frame.qualname (Stmt::LocalDef) instead of
+    // the scope_path so method/`__del__` qualnames match CPython byte-exact.
+    class_frame_val.qualname = if frame.qualname.is_empty() || frame.qualname == "<module>" {
+        c.name.clone()
+    } else {
+        format!("{}.{}", frame.qualname, c.name)
+    };
     class_frame_val.class_ns_inst = prepared_inst.clone();
     let class_frame = Arc::new(class_frame_val);
     // T1-d: CPython class namespaces carry __module__ (NamedTupleMeta reads
