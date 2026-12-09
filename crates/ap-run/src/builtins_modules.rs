@@ -4918,7 +4918,7 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
                 Some(format!("<built-in function {n}>"));
         }
     }
-    // 
+
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
     let _ = ns.set(
         s("__all__"),
@@ -10672,6 +10672,16 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "statvfs",
         "sync",
         "umask",
+        // gh #230: os.DirEntry — the vendored shutil.py probes
+        // `isinstance(src, os.DirEntry)` in _samefile()/copystat() on every
+        // copy; the attribute must be a TYPE-like value (isinstance arg 2),
+        // not a callable marker. interned_type_pub gives a real interned
+        // type face; isinstance against it answers False for str/bytes path
+        // args, routing vendored shutil down the fspath branches — CPython's
+        // own route for str arguments.
+        // NOTE: "DirEntry" in the fn1 name-surface loop above still mints
+        // the callable marker; the set below OVERWRITES it with the type.
+        "DirEntry",
         // T1-d fix (shutil chains): utime/pipe must exist on the os module
         // supports_* sets — treat all listed fns as supported.
         "get_exec_path",
@@ -10701,6 +10711,19 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     }
     // T2 (pytest tmpdir: os.stat in os.supports_follow_symlinks): the
     // supports_* sets — treat all listed fns as supported.
+    //
+    // gh #230: these MUST be real sets (CPython frozensets), not lists. The
+    // vendored shutil.py module body evaluates
+    // `{os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and
+    //  os.scandir in os.supports_fd and os.stat in os.supports_follow_symlinks`
+    // at import time (the _use_fd_functions rmtree seam); a list on the RHS
+    // of `<=` raises TypeError (set<=list unsupported), which aborted the
+    // module exec at the rmtree block and left the archive registry/chown
+    // half of the surface unbound. Membership (`os.utime in
+    // os.supports_follow_symlinks`) must also answer True for the functions
+    // we actually implement — CPython's sets carry the native function
+    // objects, so identity membership is the honest face; functions we do
+    // NOT implement (statvfs/mkfifo/mknod/chflags/chroot/...) stay out.
     {
         let sup = PyList::from_vec(vec![
             s("stat"),
@@ -11910,6 +11933,17 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // pytest's _pytest.pathlib.scandir does
             // `with os.scandir(path) as it: for entry in it: ...` and uses
             // entry.name / entry.is_file() / entry.is_dir() / entry.path.
+            //
+            // gh #230: `os.DirEntry` must ALSO be a module attribute (CPython
+            // binds the class in the os namespace). The vendored shutil.py
+            // probes `isinstance(src, os.DirEntry)` in _samefile()/copystat()
+            // on EVERY copyfile/copy call — a missing attr is AttributeError
+            // mid-operation, not just a cosmetics gap. We expose the same
+            // opaque marker object the entries carry so isinstance checks
+            // parse; they answer False (our entries are opaque objects, not
+            // true instances), which routes vendored shutil down the
+            // fspath-based branches — the same code path CPython takes for
+            // str/bytes path arguments.
             "scandir" => {
                 // T2 fix: accept os.PathLike (pathlib.Path) args — pytest's
                 // _pytest.pathlib.scandir passes Path objects; silently
@@ -12400,7 +12434,19 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 .unwrap_or(1) as i64)),
             "mkdir" => {
                 let path = str_arg(required(args, "mkdir")?, "mkdir")?;
-                std::fs::create_dir(&path).map_err(|e| os_error(&path, &e))?;
+                // gh #230: exist_ok — vendored shutil copytree's
+                // os.makedirs(dst, exist_ok=dirs_exist_ok) reaches the os
+                // seam with the kwarg; CPython maps EEXIST + exist_ok to a
+                // silent pass (and the plain EEXIST raise must classify as
+                // FileExistsError — the errno table already does).
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                let r = std::fs::create_dir(&path);
+                if r.is_err() && exist_ok
+                    && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
+                {
+                    return Ok(Value::None);
+                }
+                r.map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
             "makedirs" => {
@@ -27215,33 +27261,13 @@ pub fn call_builtin_values(
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
-                    // gh #266: an unhashable key must raise CPython's dict-key
-                    // TypeError (the V043 phrasing — the SAME construction
-                    // interp::contains' Dict arm and methods::call_method's
-                    // (Dict, "get") arm raise), not answer as-if-missing
-                    // (PyDict::get maps a hash failure to None). This arm is
-                    // the bytecode tier's composed terminal for
-                    // `d.get(k, default)` (LoadAttrCall -> PrimValues plan ->
-                    // call_builtin_values) — the exact route the fused arm's
-                    // composed twin takes. Non-TypeError hash failures
-                    // (writable memoryview -> ValueError) keep their own
-                    // class+text, like the `in` arm.
-                    if let Err(herr) = ap_obj::ops::hash(&k) {
-                        if herr.class == "TypeError" {
-                            let outer = crate::methods::key_type_name(&k);
-                            let inner = crate::methods::first_unhashable_type(&k)
-                                .unwrap_or_else(|| outer.clone());
-                            return Err(raise(
-                                "TypeError",
-                                format!(
-                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                    outer, inner
-                                ),
-                            ));
-                        }
-                        return Err(Flow::from_py(herr));
-                    }
-                    return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
+                    // gh #266: the raise-carrying shared terminal — the
+                    // dotted-marker composed route must raise the dict-key
+                    // TypeError on an unhashable key exactly like the tree
+                    // fused arm (the raw Dict::get swallow answered the
+                    // default).
+                    let dv = a(2).unwrap_or(Value::None);
+                    return crate::methods::dict_get_terminal(d, &k, &dv);
                 }
                 Err(raise(
                     "SystemError",

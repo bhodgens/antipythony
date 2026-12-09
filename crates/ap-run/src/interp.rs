@@ -3876,37 +3876,12 @@ pub(crate) fn eval_expr(
                             // composed BoundMethod call, so a key whose user
                             // __hash__ recurses sees one more guard frame
                             // there. Mirror it exactly.
+                            // gh #266: the raise-carrying shared terminal —
+                            // CPython's dict.get raises the dict-key
+                            // TypeError on an unhashable key (the raw
+                            // Dict::get swallow answered the default).
                             interp.enter_call()?;
-                            // gh #266: `d.get(unhashable)` must raise
-                            // CPython's dict-key TypeError exactly like the
-                            // composed route the tree tier runs (the
-                            // (Value::Dict, "get") arm of methods::call_method
-                            // sits on PyDict::get, which swallows a hash
-                            // failure as a miss). The COMPOSED route (one
-                            // call_method dispatch) pays one ops::hash before
-                            // its probe, so raise the SAME error the dict
-                            // subscript/membership arms raise (V043 phrasing,
-                            // first-unhashable-member inner type) — identical
-                            // text and class, no new message. Hashable keys
-                            // keep the fused probe (the perf purpose).
-                            if let Err(herr) = ap_obj::ops::hash(&k) {
-                                if herr.class == "TypeError" {
-                                    let outer = crate::methods::key_type_name(&k);
-                                    let inner = crate::methods::first_unhashable_type(&k)
-                                        .unwrap_or_else(|| outer.clone());
-                                    interp.exit_call();
-                                    return Err(raise(
-                                        "TypeError",
-                                        format!(
-                                            "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                            outer, inner
-                                        ),
-                                    ));
-                                }
-                                interp.exit_call();
-                                return Err(Flow::from_py(herr));
-                            }
-                            let r = d.get(&k).unwrap_or(dv);
+                            let r = crate::methods::dict_get_terminal(&d, &k, &dv)?;
                             interp.exit_call();
                             return Ok(r);
                         }
@@ -20214,6 +20189,71 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
                     return Ok(Some(Value::Obj(m)));
                 }
+                // gh #230: a VENDORED exception instance (UserInstance of a
+                // runtime-defined SameFileError(Error) chain rooted at
+                // OSError) answers CPython's OSError attrs off its __args__
+                // when the class dict misses — the same constructor-args
+                // contract as the ObjKind::Exception arm below.
+                if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
+                    // Resolve the class payload by NAME through the runtime
+                    // class registry (user_class_values) — the instance's
+                    // own class_ref/type_ref are not reliably populated for
+                    // exception instances minted through the raise path.
+                    let mro_has_os_err = Some(current_interp_for_bindings()).map(|interp| {
+                        interp
+                            .user_class_values
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(o.name.as_str())
+                            .cloned()
+                            .and_then(|cv| match cv {
+                                Value::Obj(co) => co
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone(),
+                                _ => None,
+                            })
+                            .map(|t| {
+                                let mut cur = Some(t);
+                                let mut hops = 0;
+                                while let Some(tt) = cur {
+                                    if tt.name == "OSError" {
+                                        return true;
+                                    }
+                                    hops += 1;
+                                    if hops > 12 {
+                                        return false;
+                                    }
+                                    cur = tt.bases.first().cloned();
+                                }
+                                false
+                            })
+                            .unwrap_or(false)
+                    });
+                    let mro_has_os_err = mro_has_os_err.unwrap_or(false);
+                    if mro_has_os_err {
+                        let args = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.get(&Value::Str(PyString::new("__args__")))
+                                .or_else(|| a.get(&Value::Str(PyString::new("args"))))
+                        };
+                        let items: Vec<Value> = match args {
+                            Some(Value::Tuple(t)) => t.0.clone(),
+                            Some(Value::List(l)) => l.items().iter().cloned().collect(),
+                            _ => Vec::new(),
+                        };
+                        let idx = match name {
+                            "errno" => 0,
+                            "strerror" => 1,
+                            "filename" => 2,
+                            _ => 3,
+                        };
+                        return Ok(Some(
+                            items.get(idx).cloned().unwrap_or(Value::None),
+                        ));
+                    }
+                }
                 Ok(None)
             }
             ap_obj::ObjKind::Exception => match name {
@@ -20242,13 +20282,44 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 )),
                 // T1-d (twisted waker wakeUp): OSError.errno/.strerror/
                 // .filename from the constructor args (errno first).
-                "errno" | "strerror" | "filename" => {
+                //
+                // gh #230: SameFileError.filename2 — CPython's
+                // shutil.copyfile(src, src) raises SameFileError with BOTH
+                // paths (filename=src, filename2=dst); the vendored module's
+                // differential asserts both. args[3] carries filename2.
+                "errno" | "strerror" | "filename" | "filename2" => {
                     let args = o.args.lock().unwrap_or_else(|p| p.into_inner());
                     let idx = match name {
                         "errno" => 0,
                         "strerror" => 1,
-                        _ => 2,
+                        "filename" => 2,
+                        _ => 3,
                     };
+                    // gh #230: the STATIC table misses VENDORED exception
+                    // classes (SameFileError(Error) defined by the vendored
+                    // shutil exec) — walk the instance's class MRO for the
+                    // OSError name instead.
+                    let mro_has_os_err = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            let mut cur = Some(t.clone());
+                            let mut hops = 0;
+                            while let Some(tt) = cur {
+                                if tt.name == "OSError" {
+                                    return true;
+                                }
+                                hops += 1;
+                                if hops > 12 {
+                                    return false;
+                                }
+                                cur = tt.bases.first().cloned();
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
                     let is_os_err = matches!(
                         o.name.as_str(),
                         "OSError"
@@ -20266,7 +20337,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // OSError subclass (waitpid ECHILD errno read;
                             // Popen._try_wait catches it).
                             | "ChildProcessError"
-                    );
+                    ) || mro_has_os_err;
                     if !is_os_err {
                         return Ok(None);
                     }

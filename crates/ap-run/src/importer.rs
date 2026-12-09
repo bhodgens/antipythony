@@ -2833,6 +2833,22 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         Some(loaded.ns.clone());
                 }
             }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
+                }
+            }
         }
         return;
     }
