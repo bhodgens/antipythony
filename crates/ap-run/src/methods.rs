@@ -2833,7 +2833,10 @@ pub fn call_method(
         (Value::Dict(d), "get") => {
             let k = one_arg(args)?.clone();
             let dv = args.get(1).cloned().unwrap_or(Value::None);
-            Some(Ok(d.get(&k).unwrap_or(dv)))
+            // gh #266: the composed route shares the raise-carrying
+            // terminal — the raw Dict::get swallow answered the default
+            // for an unhashable key.
+            Some(crate::methods::dict_get_terminal(d, &k, &dv))
         }
         (Value::Dict(d), "pop") => {
             let k = one_arg(args)?;
@@ -3508,5 +3511,35 @@ pub fn first_unhashable_type(key: &Value) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+/// gh #266: the SHARED terminal for every `d.get(key[, default])` dispatch
+/// route (tree fused issue-#39 arm, bytecode LoadAttrCall fast arm, tier-1
+/// jit_hook seam, and the composed call_method pydict-get arm). CPython's
+/// `dict.get` hashes the key via PyObject_Hash and RAISES on unhashable
+/// keys with the dict-key phrasing (same surface as `k in d` — V043's
+/// outer/inner split: outer = the key's own type, inner = the first
+/// unhashable member for tuples/lists). The old routes called
+/// `PyDict::get` raw, whose `hash_of` Err -> None contract silently
+/// answered the DEFAULT for an unhashable key. Hashable keys are
+/// bit-identical to `d.get(&k).unwrap_or(dv)` (same probe, same answer);
+/// the raise is the only behavioral change. ap_obj::PyException::unhashable_dict_key
+/// formats the exact CPython text.
+pub fn dict_get_terminal(d: &ap_obj::dict::PyDict, key: &Value, default: &Value) -> Result<Value, Flow> {
+    match ap_obj::ops::hash(key) {
+        Ok(h) => Ok(d.get_hashed(key, h as u64).unwrap_or_else(|| default.clone())),
+        Err(e) if e.class == "TypeError" => {
+            let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
+            Err(raise(
+                "TypeError",
+                format!(
+                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                    key_type_name(key),
+                    inner
+                ),
+            ))
+        }
+        Err(e) => Err(Flow::from_py(e)),
     }
 }
