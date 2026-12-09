@@ -18372,13 +18372,18 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 return Ok(Some(Value::Int(n.clone())));
             }
             Value::Float(x) => {
-                if name == "imag" {
+                // gh #216 rebalance (3.14.7 oracle): float carries real/imag
+                // ONLY — numerator/denominator are int-getsets PyBool inherits
+                // via PyLong; PyFloat_Type defines neither (float.__dict__
+                // lacks them, `2.5.numerator` raises AttributeError), so a
+                // float receiver must MISS here, not echo self.
+                if name == "numerator" || name == "denominator" {
+                    // fall through to the generic lookup: raises AttributeError
+                } else if name == "imag" {
                     return Ok(Some(Value::Float(0.0)));
-                }
-                if name == "denominator" {
+                } else {
                     return Ok(Some(Value::Float(*x)));
                 }
-                return Ok(Some(Value::Float(*x)));
             }
             _ => {}
         }

@@ -5613,6 +5613,168 @@ pub fn builtin_hasattr(interp: &Interpreter, args: &[Value]) -> BResult {
 /// minimal surface. Without args: the caller's global names (v0 approximation).
 pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
     let mut names: Vec<String> = Vec::new();
+    // gh #215: int/bool/float INSTANCE receivers carry the full CPython
+    // instance-dir face (type dict + class attrs; bool's = int's because
+    // PyBool_Type inherits PyLong's slots). Byte-exact vs 3.14.
+    if let Some(v @ (Value::Int(_) | Value::Bool(_))) = args.first() {
+        let _ = v;
+        let mut base: Vec<&str> = vec![
+            "__abs__",
+            "__add__",
+            "__and__",
+            "__bool__",
+            "__ceil__",
+            "__class__",
+            "__delattr__",
+            "__dir__",
+            "__divmod__",
+            "__doc__",
+            "__eq__",
+            "__float__",
+            "__floor__",
+            "__floordiv__",
+            "__format__",
+            "__ge__",
+            "__getattribute__",
+            "__getnewargs__",
+            "__getstate__",
+            "__gt__",
+            "__hash__",
+            "__index__",
+            "__init__",
+            "__init_subclass__",
+            "__int__",
+            "__invert__",
+            "__le__",
+            "__lshift__",
+            "__lt__",
+            "__mod__",
+            "__mul__",
+            "__ne__",
+            "__neg__",
+            "__new__",
+            "__or__",
+            "__pos__",
+            "__pow__",
+            "__radd__",
+            "__rand__",
+            "__rdivmod__",
+            "__reduce__",
+            "__reduce_ex__",
+            "__repr__",
+            "__rfloordiv__",
+            "__rlshift__",
+            "__rmod__",
+            "__rmul__",
+            "__ror__",
+            "__round__",
+            "__rpow__",
+            "__rrshift__",
+            "__rshift__",
+            "__rsub__",
+            "__rtruediv__",
+            "__rxor__",
+            "__setattr__",
+            "__sizeof__",
+            "__str__",
+            "__sub__",
+            "__subclasshook__",
+            "__truediv__",
+            "__trunc__",
+            "__xor__",
+            "as_integer_ratio",
+            "bit_count",
+            "bit_length",
+            "conjugate",
+            "denominator",
+            "from_bytes",
+            "imag",
+            "is_integer",
+            "numerator",
+            "real",
+            "to_bytes",
+        ];
+        base.sort_unstable();
+        names.extend(base.into_iter().map(String::from));
+        return Ok(Value::List(PyList::from_vec(
+            names
+                .into_iter()
+                .map(|n| Value::Str(PyString::new(n.as_str())))
+                .collect(),
+        )));
+    }
+    if let Some(Value::Float(_)) = args.first() {
+        let mut base: Vec<&str> = vec![
+            "__abs__",
+            "__add__",
+            "__bool__",
+            "__ceil__",
+            "__class__",
+            "__delattr__",
+            "__dir__",
+            "__divmod__",
+            "__doc__",
+            "__eq__",
+            "__float__",
+            "__floor__",
+            "__floordiv__",
+            "__format__",
+            "__ge__",
+            "__getattribute__",
+            "__getformat__",
+            "__getnewargs__",
+            "__getstate__",
+            "__gt__",
+            "__hash__",
+            "__init__",
+            "__init_subclass__",
+            "__int__",
+            "__le__",
+            "__lt__",
+            "__mod__",
+            "__mul__",
+            "__ne__",
+            "__neg__",
+            "__new__",
+            "__pos__",
+            "__pow__",
+            "__radd__",
+            "__rdivmod__",
+            "__reduce__",
+            "__reduce_ex__",
+            "__repr__",
+            "__rfloordiv__",
+            "__rmod__",
+            "__rmul__",
+            "__round__",
+            "__rpow__",
+            "__rsub__",
+            "__rtruediv__",
+            "__setattr__",
+            "__sizeof__",
+            "__str__",
+            "__sub__",
+            "__subclasshook__",
+            "__truediv__",
+            "__trunc__",
+            "as_integer_ratio",
+            "conjugate",
+            "from_number",
+            "fromhex",
+            "hex",
+            "imag",
+            "is_integer",
+            "real",
+        ];
+        base.sort_unstable();
+        names.extend(base.into_iter().map(String::from));
+        return Ok(Value::List(PyList::from_vec(
+            names
+                .into_iter()
+                .map(|n| Value::Str(PyString::new(n.as_str())))
+                .collect(),
+        )));
+    }
     match args.first() {
         None => {
             let g = interp.globals.clone();

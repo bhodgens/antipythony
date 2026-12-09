@@ -146,6 +146,30 @@ pub(crate) fn tuple(v: Vec<Value>) -> Value {
     Value::Tuple(Gc::new(Tuple(v)))
 }
 
+/// gh #215: the shared int/bool numeric-method receiver read (bool tags
+/// pyint — CPython's PyBool_Type inherits PyLong's slots, so one arm set
+/// serves both; the receiver keeps its own type via as_int()).
+fn pyint_recv(recv: &Value, fname: &str) -> Result<ap_obj::Int, Flow> {
+    recv.as_int().ok_or_else(|| {
+        raise(
+            "SystemError",
+            format!(
+                "bad receiver for pydict fn {} (recv={}",
+                fname,
+                recv.type_name()
+            ),
+        )
+    })
+}
+
+/// gh #215: echo an Int receiver back as a Value (the identity members:
+/// numerator/denominator/real/conjugate/__floor__/__ceil__/__trunc__/
+/// __round__/__index__/__int__/__getnewargs__ all answer the int itself —
+/// a bool receiver's CPython answers are ints, so int_val, not recv).
+fn int_val(n: &ap_obj::Int) -> Value {
+    Value::Int(n.clone())
+}
+
 pub(crate) fn list(v: Vec<Value>) -> Value {
     Value::List(PyList::from_vec(v))
 }
@@ -26278,6 +26302,29 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some("pyrange"),
             _ => None,
         };
+        // gh #215: the numbers-tower GETSET members answer VALUES directly
+        // (CPython numerator/denominator/real/imag are getset descriptors,
+        // not methods — minting a BoundMethod would repr as a bound method
+        // where CPython prints the number). int/bool share the pyint tag
+        // (PyBool_Type inherits PyLong's getsets); float carries its own.
+        match (type_tag, name) {
+            (Some("pyint"), "numerator") | (Some("pyint"), "real") => {
+                return obj.as_int().map(|n| int_val(&n));
+            }
+            (Some("pyint"), "denominator") => return obj.as_int().map(|_| i(1)),
+            (Some("pyint"), "imag") => return obj.as_int().map(|_| i(0)),
+            (Some("pyfloat"), "real") => {
+                if let Value::Float(x) = obj {
+                    return Some(Value::Float(*x));
+                }
+            }
+            (Some("pyfloat"), "imag") => {
+                if let Value::Float(_) = obj {
+                    return Some(Value::Float(0.0));
+                }
+            }
+            _ => {}
+        }
         if let Some(tag) = type_tag {
             if builtin_value_method_exists(tag, name) {
                 let bm = PyObject::with_self(
@@ -26444,6 +26491,33 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             | ("pyrange", "count")
             | ("pyrange", "index")
             | ("pyint", "__len__")
+        // gh #215: the numbers-tower surface (int/bool share it via the
+        // pyint tag; CPython PyBool_Type inherits PyLong's slots).
+            | ("pyint", "conjugate")
+            | ("pyint", "as_integer_ratio")
+            | ("pyint", "is_integer")
+            | ("pyint", "__floor__")
+            | ("pyint", "__ceil__")
+            | ("pyint", "__trunc__")
+            | ("pyint", "__round__")
+            | ("pyint", "__index__")
+            | ("pyint", "__int__")
+            | ("pyint", "__float__")
+            | ("pyint", "__getnewargs__")
+            | ("pyint", "__bool__")
+            | ("pyint", "__sizeof__")
+        // gh #215 float tower members (as_integer_ratio/hex/is_integer are
+        // above; CPython PyFloat carries the same math-slot band).
+            | ("pyfloat", "conjugate")
+            | ("pyfloat", "__floor__")
+            | ("pyfloat", "__ceil__")
+            | ("pyfloat", "__trunc__")
+            | ("pyfloat", "__round__")
+            | ("pyfloat", "__int__")
+            | ("pyfloat", "__float__")
+            | ("pyfloat", "__getnewargs__")
+            | ("pyfloat", "__sizeof__")
+            | ("pyfloat", "__bool__")
     )
 }
 
@@ -27633,6 +27707,9 @@ pub fn call_builtin_values(
                     None => kw(kwargs, "signed").map(truthy).unwrap_or(false),
                 };
                 let out = match &recv {
+                    // gh #215: bool receivers ride the pyint tag (PyBool
+                    // inherits PyLong's slots) — as_int() folds True/False
+                    // to 1/0 for the byte materialization.
                     Value::Int(n) => n.to_bytes_exact(len, little, signed),
                     // gh #216: bool IS int — True.to_bytes(1, "big") == b"\x01".
                     // i64::from(bool) is the numeric view; to_bytes_exact does
@@ -30925,9 +31002,34 @@ pub fn call_builtin_values(
                             raw_exp - 1023 - 52,
                         )
                     };
+                    // gh #215 (probe-found): a ZERO significand (0.0/-0.0
+                    // subnormal decode) has num == 0 with exp -1074 — the
+                    // old `1i128 << 1074` PANICKED (shift overflow). Zero
+                    // answers (0, 1) directly; a nonzero subnormal needs a
+                    // denominator beyond i128, so build num/den as ap_obj
+                    // Ints via shl (big) instead of primitive shifts.
+                    if num == 0 {
+                        return Ok(tuple(vec![i(0), i(1)]));
+                    }
                     let mut den: i128 = 1;
                     if exp < 0 {
-                        den = 1i128 << (-exp);
+                        if -exp <= 126 {
+                            den = 1i128 << (-exp);
+                        } else {
+                            // exact big path (gh #215): a nonzero f64
+                            // subnormal's denominator 2^-exp exceeds i128;
+                            // decompose as BigInts and reduce by gcd.
+                            use num_bigint::BigInt;
+                            let nb = BigInt::from(num);
+                            let mut db = BigInt::from(1i8);
+                            db <<= (-exp) as u64;
+                            let g = gcd_bigint(nb.clone(), db.clone());
+                            let nb = &nb / &g;
+                            let db = &db / &g;
+                            let nv = ap_obj::Int::from_big(nb);
+                            let dv = ap_obj::Int::from_big(db);
+                            return Ok(tuple(vec![Value::Int(nv), Value::Int(dv)]));
+                        }
                     } else if exp <= 63 {
                         num <<= exp;
                     } else {
@@ -31023,6 +31125,11 @@ pub fn call_builtin_values(
                 ))
             }
             ("pyfloat", "imag") => Ok(Value::Float(0.0)),
+            // gh #215: the numbers-tower method surface on float receivers
+            // (CPython PyFloat backs __floor__/__ceil__/__trunc__/__round__/
+            // __int__/__float__/conjugate/__getnewargs__/__sizeof__ from the
+            // math slots; receivers stay strictly Float here — a bool/int
+            // receiver never carries the pyfloat tag).
             ("pyfloat", "conjugate") => {
                 if let Value::Float(x) = &recv {
                     return Ok(Value::Float(*x));
@@ -31037,6 +31144,167 @@ pub fn call_builtin_values(
                 ))
             }
             // ==== gh #216 end (numbers-ABC members) ====
+            ("pyfloat", "__floor__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.floor() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__ceil__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.ceil() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__trunc__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.trunc() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__round__") => {
+                if let Value::Float(x) = &recv {
+                    // CPython: no ndigits -> nearest int; ndigits -> float
+                    // rounded to that many places.
+                    let nd = a(1).map(|v| as_int_i64(&v)).transpose()?;
+                    // CPython rounds HALF-TO-EVEN (round(2.5) == 2), so the
+                    // raw f64 round() (half away from zero) misanswers the
+                    // .5 cases the gh #215 differential probes.
+                    let half_even = |v: f64| -> f64 {
+                        let r = v.round();
+                        if (v - v.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
+                            r - v.signum()
+                        } else {
+                            r
+                        }
+                    };
+                    return Ok(match nd {
+                        None => i(half_even(*x) as i64),
+                        Some(0) => i(half_even(*x) as i64),
+                        Some(n) => {
+                            let factor = 10f64.powi(n as i32);
+                            Value::Float(half_even(*x * factor) / factor)
+                        }
+                    });
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__int__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.trunc() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__float__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__getnewargs__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(tuple(vec![Value::Float(*x)]));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__sizeof__") => Ok(i(24)),
+            ("pyfloat", "__bool__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Bool(*x != 0.0));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            // ==== gh #215: int/bool shared numbers-tower surface (bool tags
+            // pyint — CPython's PyBool_Type inherits PyLong's slots, so the
+            // CLASS-level fix is one shared arm set, not per-type copies).
+            ("pyint", "as_integer_ratio") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(tuple(vec![int_val(&n), i(1)]))
+            }
+            ("pyint", "is_integer") => Ok(Value::Bool(true)),
+            ("pyint", "__floor__") | ("pyint", "__ceil__") | ("pyint", "__trunc__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(int_val(&n))
+            }
+            ("pyint", "__round__") => {
+                let n = pyint_recv(&recv, fname)?;
+                // CPython int.__round__(None) -> self; a ndigits arg is
+                // accepted and answers self (ints are already exact).
+                Ok(int_val(&n))
+            }
+            ("pyint", "__index__") | ("pyint", "__int__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(int_val(&n))
+            }
+            ("pyint", "__float__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(Value::Float(n.to_i64().unwrap_or(0) as f64))
+            }
+            ("pyint", "__getnewargs__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(tuple(vec![int_val(&n)]))
+            }
+            ("pyint", "__bool__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(Value::Bool(n.to_i64().unwrap_or(1) != 0))
+            }
+            ("pyint", "__sizeof__") => Ok(i(28)),
             // ==== int extras ====
             ("pyint", "from_bytes") => {
                 // classmethod: int.from_bytes(bytes, byteorder='big', *,
@@ -31639,6 +31907,18 @@ fn big_or_int(v: i128) -> Value {
     } else {
         Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(v)))
     }
+}
+
+/// gh #215: BigInt gcd for the subnormal float.as_integer_ratio path.
+fn gcd_bigint(a: num_bigint::BigInt, b: num_bigint::BigInt) -> num_bigint::BigInt {
+    use num_traits::Zero;
+    let (mut a, mut b) = (a, b);
+    while !b.is_zero() {
+        let t = &a % &b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
 /// CPython float.hex(): 0x1.<13 nibbles>p<exp> form.

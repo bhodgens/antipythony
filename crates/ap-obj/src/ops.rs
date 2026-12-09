@@ -236,6 +236,23 @@ fn repeat_str(s: &[u8], mult: Int) -> Result<Value, PyException> {
 /// self-time on the T121 parallel leg. This wrapper answers the pure-int
 /// shape immediately and defers everything else to `binop`.
 pub fn int_binop(a: &Value, op: BinOp, b: &Value) -> Option<Result<Value, PyException>> {
+    // gh #215: bool<op>bool bitwise stays bool (CPython's PyBool slots
+    // return the receiver type; True & True is True, not 1) — answer BEFORE
+    // the Bool->Int fold below; any int operand widens to int as before.
+    if matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+    ) {
+        if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+            let v = match op {
+                BinOp::BitAnd => xb & yb,
+                BinOp::BitOr => xb | yb,
+                BinOp::BitXor => xb ^ yb,
+                _ => unreachable!(),
+            };
+            return Some(Ok(Value::Bool(v)));
+        }
+    }
     let x = match a {
         Value::Int(i) => i,
         Value::Bool(v) => {
@@ -358,9 +375,30 @@ fn numeric_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> 
             let n = shift_amount(&y)?;
             Ok(Value::Int(x.shr(n)))
         }
-        BinOp::BitAnd => Ok(Value::Int(x.bitand(&y))),
-        BinOp::BitOr => Ok(Value::Int(x.bitor(&y))),
-        BinOp::BitXor => Ok(Value::Int(x.bitxor(&y))),
+        // gh #215: bool<op>bool stays bool (CPython's PyBool slots return
+        // the receiver type; True & True is True, not 1). Any int operand
+        // widens to int as before.
+        BinOp::BitAnd => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb & yb))
+            } else {
+                Ok(Value::Int(x.bitand(&y)))
+            }
+        }
+        BinOp::BitOr => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb | yb))
+            } else {
+                Ok(Value::Int(x.bitor(&y)))
+            }
+        }
+        BinOp::BitXor => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb ^ yb))
+            } else {
+                Ok(Value::Int(x.bitxor(&y)))
+            }
+        }
     }
 }
 
