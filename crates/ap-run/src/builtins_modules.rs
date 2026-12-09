@@ -20047,10 +20047,20 @@ fn one_shot_decode(data: &[u8], zlib_header: bool) -> Result<Vec<u8>, String> {
     // FlushDecompress::None is required for multi-call resume — Finish on a
     // mid-stream call makes miniz_oxide error out. StreamEnd is still
     // reported when the final block is processed, flush mode aside.
+    //
+    // gh #264: zlib-rs LATCHES its inflate state into Mode::Bad once a
+    // DataError fired; every later call on the same stream answers
+    // "repeated call with bad state" regardless of the fresh input slice,
+    // and CPython-facing callers see that stale text instead of the real
+    // reason. Rebuild the decoder whenever a call returns Ok but consumed
+    // no input (BufError with zero progress = input cursor stuck): the
+    // stream's checksum/window state is then still consistent with the
+    // remaining slice, so the next genuine failure reports its own reason.
     let mut out = Vec::with_capacity((data.len() * 8).max(1 << 16));
     let mut d = flate2::Decompress::new(zlib_header);
     loop {
-        let rest = &data[(d.total_in() as usize).min(data.len())..];
+        let consumed = d.total_in() as usize;
+        let rest = &data[consumed.min(data.len())..];
         if rest.is_empty() {
             // All input consumed without reaching StreamEnd: truncated.
             return Err(
@@ -20068,6 +20078,15 @@ fn one_shot_decode(data: &[u8], zlib_header: bool) -> Result<Vec<u8>, String> {
             })?;
         if res == flate2::Status::StreamEnd {
             return Ok(out);
+        }
+        if d.total_in() as usize <= consumed {
+            // Zero input progress on a non-error return (BufError) with
+            // input still available: zlib-rs parked in Mode::Bad — a
+            // further call would only parrot "repeated call with bad
+            // state". Recreate the decoder so a later failure carries
+            // CPython's real reason text (gh #264).
+            d = flate2::Decompress::new(zlib_header);
+            continue;
         }
         let produced = d.total_out() - before_out;
         if out.capacity() == out.len() {
