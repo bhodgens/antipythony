@@ -174,6 +174,18 @@ pub fn call_body(
     // Sync locals back BEFORE mapping the result (exception unwind still
     // leaves partially-updated locals observable — jit_hook discipline).
     crate::jit_hook::aot_store_slots(frame, &names, &ctx, frame);
+    // gh #250 part A: sync the compiled body's last-executed source line
+    // (h_line_note, identical to the JIT boundary) — the frame-exit tb
+    // entry reads frame.last_line; without this the AOT frame attributes
+    // to the def line. (The caller's tb machinery is shared, so the sync
+    // must happen here at the boundary, not at each tb reader.)
+    {
+        let noted = ctx.jit_line as usize;
+        if noted > 0 {
+            frame.last_line.set(noted);
+            frame.line_track.set(noted);
+        }
+    }
 
     match call_r {
         0 => Ok(std::mem::replace(&mut ctx.ret, Value::None)),

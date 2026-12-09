@@ -299,6 +299,54 @@ pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
     if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
         return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
     }
+    // t5-scalar round 9 (the R8-noted mirror, live-lldb grounded 2026-12-06):
+    // the DESCR-INSTANCE arm in _PyObject_New. numpy 2.4.3's PyArray_DescrNew
+    // allocates the heap _PyArray_LegacyDescr with __PyObject_New(descr->ob_type)
+    // (DescrNew+0x20: bl __PyObject_New stub with x0 = the DTypeMeta) — NOT
+    // GC_New. The R8 descr-instance arm is live in GC_New only, so every
+    // DescrNew'ed instance on our image was a bare 0x100 foreign block with NO
+    // +0x3c8 dt_slots tail: numpy's init stores these instances into the
+    // scalar-type slots (PyArray_PyLongDType &co.), and the ufunc identity
+    // pack walk (PyArray_Pack+0x60: ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8)
+    // then read adjacent static memory / NULL — the registration-order wall's
+    // real fault face. Mirror the GC_New arm byte-for-byte: the full 0x400
+    // _PyArray_LegacyDescr window with the meta's LIVE dt_slots at +0x3c8 and
+    // the self-singleton at +0x3a8; DescrNew's own C-field writes
+    // (0x10..0x78 from the static template) land over the head without
+    // touching the tail.
+    if !_type.is_null()
+        && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle)
+        && crate::exports_pyfunc::is_dtypemeta_block(_type as CeHandle)
+    {
+        const DESCR_INSTANCE_BYTES: usize = 0x400;
+        let layout = std::alloc::Layout::from_size_align(DESCR_INSTANCE_BYTES, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_New: descr instance failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed 0x400 window; every write below
+        // is inside it; reads are read_unaligned plausibility-gated.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64); // ob_type
+                                                                                        // The meta's live dt_slots — the Pack walks' only real requirement.
+            let meta = _type as usize;
+            let slots = std::ptr::read_unaligned((meta + 0x3c8) as *const usize);
+            if slots > 0x1000 {
+                std::ptr::write_unaligned(raw.add(0x3c8) as *mut u64, slots as u64);
+            }
+            // Self-singleton: discover returns descr->singleton (meta+0x3a8
+            // posture); our instance IS its own canonical descr.
+            std::ptr::write_unaligned(raw.add(0x3a8) as *mut u64, raw as u64);
+            // Hash seed: unset hashes read -1.
+            std::ptr::write_unaligned(raw.add(0x40) as *mut u64, u64::MAX);
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_New_descr_instance");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
+    }
     // t5-addloop (gh #189 band): numpy's PyArrayMethod_FromSpec_int
     // allocates the ArrayMethod OBJECT with _PyObject_New(&PyArrayMethod_Type)
     // and then writes its FIELDS at the CPython struct offsets it knows:

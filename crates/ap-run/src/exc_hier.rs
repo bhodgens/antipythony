@@ -254,13 +254,19 @@ impl ExceptionValue {
     /// (S-01-24/V043) — the args value is already the key there.
     pub fn from_py(exc: ap_obj::exc::PyException) -> Self {
         let msg = exc.message;
-        if exc.class == "MemoryError" && msg.is_empty() {
-            return ExceptionValue::new("MemoryError", vec![]);
-        }
-        ExceptionValue::new(
-            exc.class,
-            vec![ap_obj::Value::Str(ap_obj::PyString::new(msg))],
-        )
+        // gh #250 part A: re-attach the tb frames the JIT host-call seam
+        // carried across the PyException flatten (flow_to_py); empty = none.
+        let carried_tb = exc.tb_frames;
+        let mut ev = if exc.class == "MemoryError" && msg.is_empty() {
+            ExceptionValue::new("MemoryError", vec![])
+        } else {
+            ExceptionValue::new(
+                exc.class,
+                vec![ap_obj::Value::Str(ap_obj::PyString::new(msg))],
+            )
+        };
+        ev.tb = carried_tb;
+        ev
     }
 
     /// One-arg class-message constructor used all over the executor.

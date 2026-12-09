@@ -615,7 +615,11 @@ pub fn init_tier(explicit: Option<&str>) {
         }
         let interp = crate::interp::current_interp_for_bindings_pub();
         interp.enter_call().map_err(|f| flow_flat(&f))?;
-        let v = d.get(k).unwrap_or_else(|| dv.clone());
+        // gh #266: the raise-carrying shared terminal — an unhashable key
+        // raises the dict-key TypeError rendered through the JIT string
+        // boundary (flow_flat), NOT the silent default the raw Dict::get
+        // swallow answered.
+        let v = crate::methods::dict_get_terminal(d, k, dv).map_err(|f| flow_flat(&f))?;
         interp.exit_call();
         Ok(v)
     }));
@@ -1659,7 +1663,17 @@ fn intern_class(class: &str) -> &'static str {
 
 fn flow_to_py(f: crate::Flow) -> PyException {
     match f {
-        crate::Flow::Raise(ev) => PyException::new(intern_class(&ev.class), str_args(&ev)),
+        crate::Flow::Raise(ev) => {
+            // gh #250 part A: carry the tb frames the nested interpreter
+            // call already recorded (callee frame-exit inserts) through the
+            // flattened payload — jit_call_body's boundary rebuild
+            // re-attaches them. Without this the PyException hop dropped
+            // every JIT'd callee's traceback frame (deep-raise shapes
+            // showed the caller + module frames only).
+            let mut py = PyException::new(intern_class(&ev.class), str_args(&ev));
+            py.tb_frames = ev.tb;
+            py
+        }
         _ => PyException::new("SystemError", "non-raise Flow in JIT helper"),
     }
 }
@@ -1755,34 +1769,15 @@ fn jit_call(
                         h.interp.clone()
                     };
                     interp.enter_call().map_err(flow_to_py)?;
+                    // gh #266: the raise-carrying shared terminal — an
+                    // unhashable key raises the dict-key TypeError through
+                    // the JIT boundary (flow_to_py), matching the tree
+                    // fused arm byte-for-byte (the raw Dict::get swallow
+                    // answered the default).
                     let r = {
                         let k = &args[0];
                         let dv = args.get(1).cloned().unwrap_or(Value::None);
-                        // gh #266: the fused arm must raise CPython's
-                        // dict-key TypeError on an unhashable key — the
-                        // composed route it replaced reaches the same
-                        // methods::call_method terminal AFTER one ops::hash
-                        // (the V043 dict-key phrasing here,
-                        // first-unhashable-member inner type), while
-                        // PyDict::get swallows a hash failure as a miss.
-                        // Hashable keys keep the fused probe.
-                        if let Err(herr) = ap_obj::ops::hash(k) {
-                            interp.exit_call();
-                            if herr.class == "TypeError" {
-                                let outer = crate::methods::key_type_name(k);
-                                let inner = crate::methods::first_unhashable_type(k)
-                                    .unwrap_or_else(|| outer.clone());
-                                return Err(PyException::new(
-                                    "TypeError",
-                                    format!(
-                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                        outer, inner
-                                    ),
-                                ));
-                            }
-                            return Err(flow_to_py(crate::Flow::from_py(herr)));
-                        }
-                        d.get(k).unwrap_or(dv)
+                        crate::methods::dict_get_terminal(&d, k, &dv).map_err(flow_to_py)?
                     };
                     interp.exit_call();
                     ctx.slots[dst_slot as usize] = r;
@@ -2197,6 +2192,22 @@ pub fn jit_call_body(
     // Sync locals back BEFORE mapping the result: an exception unwind
     // still leaves partially-updated locals observable to except blocks.
     store_slots_into_frame(frame, &names, &ctx, frame);
+    // gh #250 part A: sync the compiled body's last-executed source line
+    // into the frame (h_line_note wrote it per block; see runtime.rs).
+    // The frame-exit tb entry (interp.rs call_function's Err arm) and the
+    // catch-entry insert (exec_try's W112 block) both read
+    // frame.last_line — without this sync they fall back to the def line
+    // (JIT frames attributed to `def`). A body that never executed a
+    // marked block (impossible in practice — block 0 always carries the
+    // first marker when the frontend emitted one) leaves the stale value;
+    // the >0 guard keeps hand-built cfgs (tests) at their old behavior.
+    {
+        let noted = ctx.jit_line as usize;
+        if noted > 0 {
+            frame.last_line.set(noted);
+            frame.line_track.set(noted);
+        }
+    }
 
     match call_r {
         Ok(()) => {

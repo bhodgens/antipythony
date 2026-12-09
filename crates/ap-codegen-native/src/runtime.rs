@@ -102,6 +102,18 @@ pub struct ExecCtx {
     /// (region-exit continuation). 0 = from the top. Set by the fast path
     /// before a hand-off; cleared by the host after each call.
     pub twin_start: u32,
+    /// gh #250 part A: the source line of the block the compiled body is
+    /// currently executing (gh-#250 traceback linenos). The baseline /
+    /// twin / prefix emitters bake one `h_line_note(ctx, line)` call at
+    /// each block start (cfg `Block::line` — the ap-ir `Stmt::Line`
+    /// marker); the host boundary (jit_call_body / aot_runtime) syncs it
+    /// into `frame.last_line` after the call, so a raise leaving the
+    /// compiled body attributes its traceback entry to the RAISE line —
+    /// identical with the tree-walker and CPython — instead of falling
+    /// back to the def line. AOT bodies write it too (harmless: the AOT
+    /// boundary currently ignores it). Plain u32: written and read on the
+    /// calling thread within one jit_call_body activation.
+    pub jit_line: u32,
 }
 
 impl ExecCtx {
@@ -122,6 +134,7 @@ impl ExecCtx {
             ic_base: std::ptr::null_mut(),
             ic_len: 0,
             twin_start: 0,
+            jit_line: 0,
         }
     }
 
@@ -2374,6 +2387,18 @@ pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStat
 #[export_name = "apjit_h_truthy_bit"]
 pub extern "C" fn h_truthy_bit(ctx: &mut ExecCtx, a: u32) -> i32 {
     ctx.slots[a as usize].is_truthy() as i32
+}
+
+/// gh #250 part A: per-block source-line note. The baseline / twin /
+/// prefix emitters bake one call at each block start carrying the block's
+/// `Block::line` (the ap-ir `Stmt::Line` marker's line); the host boundary
+/// syncs `ctx.jit_line` into `frame.last_line` after the call so tracebacks
+/// of raises leaving the compiled body carry the raise line (tree-tier /
+/// CPython-exact). Infallible, no side effects beyond the field write.
+#[export_name = "apjit_h_line_note"]
+pub extern "C" fn h_line_note(ctx: &mut ExecCtx, line: i64) -> HelperStatus {
+    ctx.jit_line = line.max(0) as u32;
+    0
 }
 
 /// Return terminator: park the value and complete.

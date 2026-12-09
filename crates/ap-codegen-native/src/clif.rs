@@ -731,6 +731,8 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         "apjit_h_iter_next_t" => &[0, 0, 0],
         // Boxed-prefix lever: the fast-path exec attribution counter.
         "apjit_h_fastpath_exec_note" => &[],
+        // gh #250 part A: per-block source-line note (traceback linenos).
+        "apjit_h_line_note" => &[0],
         _ => &[],
     }
 }
@@ -824,6 +826,11 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "apjit_h_fastpath_exec_note",
             crate::runtime::h_fastpath_exec_note as *const u8,
+        ),
+        // gh #250 part A: per-block source-line note (traceback linenos).
+        (
+            "apjit_h_line_note",
+            crate::runtime::h_line_note as *const u8,
         ),
     ]
 }
@@ -1096,6 +1103,22 @@ fn emit_cfg_with_osr<M: Module>(
             // block is now current; block 0's insts+terminator emit there
             // via the normal path (rebind blocks[0] so internal CFG edges
             // to block 0 land in that same block).
+        }
+        // gh #250 part A: per-block source-line note — ONE infallible
+        // helper call before the block's own insts (after the block-0
+        // twin dispatcher above, which falls through into this same
+        // block). `Block::line` is the ap-ir `Stmt::Line` marker's line
+        // (cfg.rs carries it for exactly this attribution); the host
+        // boundary syncs ctx.jit_line into frame.last_line at call exit
+        // so tb entries name the raise line, not the def line. Blocks
+        // without a marker (entry/emit-synthesized) emit nothing: the
+        // previous line stays current, matching the tree-walker's
+        // marker-before-every-statement coverage.
+        if let Some(l) = block.line {
+            let f = helpers["apjit_h_line_note"];
+            let a1 = iconst!(fb, l as i64);
+            let r = fb.ins().call(f, &[ctx_ptr, a1]);
+            let _ = r; // infallible (documented 0 return)
         }
         // The block's raise edge (helper-failure route). An explicit
         // `raise` carries its target on the terminator; a HELPER failure has
@@ -3027,6 +3050,16 @@ fn emit_prefix_block(
     // failure in an unenclosed block exits the frame with pending_exc —
     // which the TWIN re-derives when it re-runs the failing helper).
     let raise_target: Option<Block> = None;
+    // gh #250 part A: same per-block line note as the twin's emitter —
+    // an explicit raise (or a helper failure) in a PREFIX block must
+    // attribute to the raise line too (the twin continuation re-runs the
+    // block and re-notes it; the fast-path prefix executes it first).
+    if let Some(l) = blk.line {
+        let f = pctx.helpers["apjit_h_line_note"];
+        let a1 = fb.ins().iconst(types::I64, l as i64);
+        let r = fb.ins().call(f, &[pctx.ctx_ptr, a1]);
+        let _ = r; // infallible
+    }
     for inst in &blk.insts {
         match inst {
             Inst::Const(c, dst) => {

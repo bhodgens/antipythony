@@ -89,6 +89,7 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
                     return Err(crate::exc::PyException {
                         class: "ValueError",
                         message: "cannot hash writable memoryview object".to_string(),
+                        tb_frames: Vec::new(),
                     });
                 }
                 if let Some(d) = crate::dict::memoryview_bytes(o) {
