@@ -749,26 +749,36 @@ pub fn init_tier(explicit: Option<&str>) {
             }
         }));
     }
-    ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
-        let ap_obj::value::Value::Dict(d) = o else {
-            return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
-        };
-        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-            (if key == -1 { -2 } else { key }) as u64
-        } else {
-            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                Ok(x) => x as u64,
-                Err(_) => return Err("TypeError: unhashable".to_string()),
-            }
-        };
-        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
-        // The #172-respecting set path: PyDict::set_hashed runs
-        // find_or_claim_safe under the state guard and ABSTAINS to its own
-        // replay when a blocking eq pair is probed — this closure holds NO
-        // other lock.
-        d.set_hashed(kv, v.clone(), h);
-        Ok(())
-    }));
+    // gh #268 wall 1: the WRITE seam install — same hash discipline as the
+    // read above (identity band |x| < 2^61-1 with −1→−2, ops::hash
+    // fallback), full i64 key domain (Stage B' symmetry; the runtime.rs
+    // smi range gate came off). APX_NO_RAW_SETITEM=1 skips this install
+    // per the APX_NO_RAW_GETITEM precedent (A/B bench lever + a
+    // guaranteed-boxed differential mode): the typed seam reads the
+    // unwired DICT_SET_I64_FN → every store sentinels → the twin serves
+    // them boxed (the pre-widening binary; [TIER1-SET-SUBSCRIPT-STEPS]
+    // stays flat). The #172-respecting set path: PyDict::set_hashed runs
+    // find_or_claim_safe under the state guard and ABSTAINS to its own
+    // replay when a blocking eq pair is probed — this closure holds NO
+    // other lock.
+    if std::env::var("APX_NO_RAW_SETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
+            };
+            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                (if key == -1 { -2 } else { key }) as u64
+            } else {
+                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                    Ok(x) => x as u64,
+                    Err(_) => return Err("TypeError: unhashable".to_string()),
+                }
+            };
+            let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+            d.set_hashed(kv, v.clone(), h);
+            Ok(())
+        }));
+    }
     // pp2-tier1 (s023 finding): the FULL compare protocol seam — the
     // JIT'd h_compare routes ordering ops through compare_values_pub
     // (user_compare → __lt__/__gt__ dunders), fixing the silent
@@ -1530,6 +1540,15 @@ pub fn report_line() {
     let subscript_steps = ap_codegen_native::runtime::tier1_subscript_steps();
     if subscript_steps > 0 {
         eprintln!("[TIER1-SUBSCRIPT-STEPS] steps={subscript_steps}");
+    }
+    // gh #268 wall 1: the WIDENED dict STORE seam selection counter
+    // (advances once per store h_set_subscript_dict_t CLAIMED on the
+    // full-i64 seam). Flat under APX_NO_RAW_SETITEM=1 while the boxed
+    // twin serves the stores — the same A/B proof shape as
+    // TIER1-SUBSCRIPT-STEPS (nonzero-only, line-set stability).
+    let set_subscript_steps = ap_codegen_native::runtime::tier1_set_subscript_steps();
+    if set_subscript_steps > 0 {
+        eprintln!("[TIER1-SET-SUBSCRIPT-STEPS] steps={set_subscript_steps}");
     }
     // gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
     // counter (advances once per get h_dict_get_bit_t served). Flat under

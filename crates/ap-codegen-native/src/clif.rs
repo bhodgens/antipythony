@@ -895,6 +895,22 @@ fn emit_cfg<M: Module>(
 /// D3's insert fast path / D5's loop floor landing (P09 leaf order).
 /// Plain [`compile_baseline`] (unit pins, AOT, in-process tests) keeps
 /// lowering the shape so the machinery stays exercised.
+///
+/// gh #268 wall 1 RE-MEASURE (2026-12-09, release, quiet window load
+/// 2.3-2.5, best-of-5 medians, M2 Ultra): the wall-1 widening made the
+/// seam serve the full i64 key domain, but the VERDICT for the committed
+/// dict.build row is UNCHANGED — the decline STAYS. The dictcomp build
+/// shape reaches tier-1 only through a baseline (the cells come from the
+/// baseline route this rule declines), and the measured routes are:
+/// JIT-baseline For+store region ~140-145 ns/store steady-state BUT
+/// ~1.8 us/store through the sync-compile engine shape the dictcomp row
+/// would take (the row calls the build fn once per best-of-5 rep — the
+/// compile+install cost dominates at that call frequency), vs the tuned
+/// tree route's ~168-175 ns/store. The committed row re-measured 0.199x
+/// -> 0.204x (48KiB) / 0.212x -> 0.177x (32k, within noise) — the tree
+/// route still owns the shape and the decline keeps it. Where a For+store
+/// region DOES install (explicit loop bodies, tier1_store_seam_raw pins),
+/// the widened seam serves i64 keys with side_exits=0.
 pub fn compile_baseline_with_osr(func: &Func, fn_key: u64) -> Result<JitFunc, CodegenError> {
     if func.local_names.iter().any(|n| n == "<dictcomp_acc>") {
         return Err(CodegenError::Unsupported(
@@ -2560,6 +2576,10 @@ fn emit_fastpath_body(
                     // P09 Stage B: the GUARDED dict store — same gate
                     // shape as the read (per-access Dict tag re-check;
                     // unhashable/non-dict → twin for the exact TypeError).
+                    // gh #268 wall 1: the key domain is the FULL i64
+                    // register (Stage B' symmetry — the helper's smi
+                    // range gate came off; the SSA consumer is typed i64
+                    // int arithmetic; the value stays boxed verbatim).
                     let f = helpers["apjit_h_set_subscript_dict_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
                     let key_v = load_ssa_temp(k.0);

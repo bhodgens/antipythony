@@ -1463,7 +1463,10 @@ pub extern "C" fn h_subscript(
 //     host body); on a hit the boxed value is cloned into the dst slot
 //     (write-through, the GC floor is preserved);
 //     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
-//   - h_set_subscript_dict_t: the guarded set over the same gate.
+//   - h_set_subscript_dict_t: the guarded set over the same gate (gh
+//     #268 wall 1: the key domain is the FULL i64 register — the smi
+//     range gate is gone, mirroring h_subscript_dict_t's Stage B'
+//     widening; the boxed value is stored verbatim, no classification).
 //   - h_dict_get_bit_t (gh #196 Stage B-prime sibling): the FUSED
 //     `d.get(k[, dv]) is not None` seam over the RAW i64 key register —
 //     the widening that removes the boxed-key slot round-trip from the
@@ -1918,20 +1921,35 @@ pub fn set_host_dict_set_i64(f: Option<HostDictSetI64>) {
 /// boxed value comes from `v` slot. Watcher events fire on the twin ONLY —
 /// the fast path stores through the seam that fires them (parity with
 /// subscript_set's dict arm), so behavior is identical.
+/// gh #268 wall 1: the key domain is the FULL i64 register (Stage B'
+/// symmetry — the smi-only `SMI_MIN..=SMI_MAX` range gate is GONE). The
+/// p09 dict.build row feeds keys `i * 2654435761 % 2^62`, ~7/8 outside
+/// the smi domain: the old range gate sentinel-led every such store into
+/// a per-store side exit, the deopt backoff drove the region to a
+/// Disabled pin, and the row stayed stuck at 0.21x. The host body
+/// (`set_host_dict_set_i64`, jit_hook.rs) already hashes ANY i64 key
+/// exactly (identity band |x| < 2^61-1 with −1→−2, ops::hash fallback)
+/// and stores through `PyDict::set_hashed` — the VALUE is the boxed
+/// `ctx.slots[v]` stored VERBATIM via set_hashed (no classification, no
+/// re-box — unlike the get seam, nothing here inspects the value's
+/// variant or magnitude). Every failure class still funnels to
+/// GUARD_FAIL_SENTINEL → twin (non-dict receiver, unwired seam, host
+/// Err incl. unhashable keys — the twin owns the exact TypeError);
+/// the fast path never raises.
 #[export_name = "apjit_h_set_subscript_dict_t"]
 pub extern "C" fn h_set_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, v: u32) -> i64 {
     let Value::Dict(d) = &ctx.slots[obj as usize] else {
         return GUARD_FAIL_SENTINEL;
     };
-    if !(ap_obj::int::SMI_MIN..=ap_obj::int::SMI_MAX).contains(&key) {
-        return GUARD_FAIL_SENTINEL;
-    }
     let f = DICT_SET_I64_FN.read().ok().and_then(|g| *g);
     let Some(f) = f else {
         return GUARD_FAIL_SENTINEL;
     };
     match f(&Value::Dict(d.clone()), key, &ctx.slots[v as usize]) {
-        Ok(()) => 1,
+        Ok(()) => {
+            TIER1_SET_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            1
+        }
         Err(_) => GUARD_FAIL_SENTINEL,
     }
 }
@@ -2226,6 +2244,22 @@ pub static TIER1_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
 /// Stage B': `(subscript_steps,)` — the [TIER1-SUBSCRIPT-STEPS] stats line.
 pub fn tier1_subscript_steps() -> u64 {
     TIER1_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 1: the WIDENED guarded dict STORE seam selection counter —
+/// advances once per store `h_set_subscript_dict_t` CLAIMED (full i64 key
+/// domain after the smi range gate came off). The A/B contract is
+/// TIER1_SUBSCRIPT_STEPS' exact shape: nkeys per build loop under adaptive
+/// (the stores went through the widened seam, zero deopts), flat under
+/// APX_NO_RAW_SETITEM=1 while the boxed twin serves
+/// ([TIER1-SET-SUBSCRIPT-STEPS] stats line, nonzero-only).
+pub static TIER1_SET_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// gh #268 wall 1: `(set_subscript_steps,)` — the
+/// [TIER1-SET-SUBSCRIPT-STEPS] stats line.
+pub fn tier1_set_subscript_steps() -> u64 {
+    TIER1_SET_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
