@@ -2247,15 +2247,6 @@ mod t5cppfn_roundtrip2 {
     }
 }
 
-/// gh #223 worktree-local shim: interp.rs at this tip calls the doc
-/// readback face, whose real body lives in the sibling session's
-/// uncommitted CE-export edits. Answer None (no doc) — byte-identical to
-/// the real face whenever no foreign add_docstring has run, which is the
-/// case for every probe this worktree executes.
-pub fn pycfunc_doc_for(_module: &str, _name: &str) -> Option<String> {
-    None
-}
-
 #[cfg(test)]
 mod t5cppfn_roundtrip3 {
     #[test]
