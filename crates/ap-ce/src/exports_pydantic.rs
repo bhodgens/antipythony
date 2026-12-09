@@ -137,30 +137,6 @@ apx_exc!(
     "RecursionError",
     py_exc_recursion_error
 );
-// T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen band.
-apx_exc!(
-    apx_PyExc_FloatingPointError,
-    "FloatingPointError",
-    py_exc_floating_point_error
-);
-apx_exc!(
-    apx_PyExc_ImportWarning,
-    "ImportWarning",
-    py_exc_import_warning
-);
-apx_exc!(apx_PyExc_IOError, "IOError", py_exc_io_error);
-apx_exc!(apx_PyExc_NameError, "NameError", py_exc_name_error);
-apx_exc!(apx_PyExc_OSError, "OSError", py_exc_os_error);
-apx_exc!(
-    apx_PyExc_RuntimeWarning,
-    "RuntimeWarning",
-    py_exc_runtime_warning
-);
-apx_exc!(
-    apx_PyExc_UnicodeEncodeError,
-    "UnicodeEncodeError",
-    py_exc_unicode_encode_error
-);
 
 macro_rules! apx_type {
     ($fn_name:ident, $name:expr) => {
@@ -602,111 +578,33 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
     // no-tp_new arm (the ce_bridge __object_new__ route allocates a plain
     // instance + empty payload block when basicsize > 0).
     let h = t as CeHandle;
-    // gh #105 (CE-06): CLASSIFY BEFORE ANY CeObject DEREFERENCE. The C
-    // caller can hand a native-layout PyTypeObject block here — a
-    // heaptype block (pybind's make_static_property_type output, or a
-    // PyType_Type tp_alloc product) whose +0x10 is tp_name / ob_size, NOT
-    // the RwLock state word. The pre-fix code borrowed `(&*h).payload`
-    // first and consulted is_heaptype_block only in the else-arm — a
-    // wrong-layout RwLock borrow (UB) before the guard could fire. The
-    // block/null checks below are pure registry lookups (no deref).
-    if h.is_null() {
-        err_set("SystemError", "PyType_GenericAlloc: NULL type");
-        return std::ptr::null_mut();
-    }
-    // gh #104 (CE-05b): CPython's GenericAlloc sizes the instance
-    // `tp_basicsize + tp_itemsize * n` and stores `n` into ob_size for
-    // VAR types. The pre-fix arm ignored _n entirely.
-    let nitems = if _n < 0 {
-        err_set("SystemError", "PyType_GenericAlloc: negative size");
-        return std::ptr::null_mut();
-    } else {
-        _n as usize
-    };
-    // Heaptype block FIRST (layout face, no payload borrow — note the
-    // block may ALSO be minted-registered; the registry, not is_minted,
-    // is the layout proof here).
-    if crate::state::is_heaptype_block(h) {
-        // gh #104 (CE-05b): size from the type's declared
-        // tp_basicsize@0x20 + tp_itemsize@0x28 * n (CHECKED, fail closed
-        // with MemoryError on absurd requests). The 0x4A8 PyHeapTypeObject
-        // window stays the FLOOR: pybind's dialect pokes its tail words,
-        // so an instance of one of its heaptypes must survive the same
-        // speculative reads the type block does.
-        let raw_bs = unsafe { std::ptr::read_unaligned((h as usize + 0x20) as *const usize) };
-        let basicsize = if (16..=(1usize << 20)).contains(&raw_bs) {
-            raw_bs
-        } else {
-            0
-        };
-        let raw_is = unsafe { std::ptr::read_unaligned((h as usize + 0x28) as *const usize) };
-        let itemsize = if raw_is <= (1 << 16) { raw_is } else { 0 };
-        let floor = crate::exports_pyfunc::ht_off::BLOCK_BYTES;
-        let total = if nitems == 0 || itemsize == 0 {
-            basicsize.max(floor)
-        } else {
-            match itemsize
-                .checked_mul(nitems)
-                .and_then(|tail| basicsize.max(floor).checked_add(tail))
-            {
-                Some(v) if v <= (1usize << 30) => v,
-                _ => {
-                    err_set("MemoryError", "PyType_GenericAlloc: item count too large");
-                    return std::ptr::null_mut();
-                }
-            }
-        };
-        let raw = if total <= floor {
-            // Window shape: the existing pinned allocator (refcnt +
-            // ob_type + slot family pre-seeded; we re-wire ob_type below).
-            unsafe { crate::exports_typelayout::heaptype_alloc_pub() }
-        } else {
-            // Larger variable shape: a zeroed block of the exact size.
-            match std::alloc::Layout::from_size_align(total, 8) {
-                Ok(l) => unsafe { std::alloc::alloc_zeroed(l) },
-                Err(_) => std::ptr::null_mut(),
-            }
-        };
-        if raw.is_null() {
-            err_set(
-                "SystemError",
-                "PyType_GenericAlloc: heaptype allocation failed",
-            );
-            return std::ptr::null_mut();
+    // SAFETY: caller precondition — h is a live minted ce handle (the C callers
+    // null-check per the apx header contract; handles are Box::into_raw'd and
+    // never freed), so the deref is valid; the payload borrow is short.
+    let spec = unsafe {
+        match (&*h).payload.borrow().as_ref() {
+            Some(CePayload::Type { spec_index }) => Some(*spec_index),
+            _ => None,
         }
-        // gh #104 (CE-05b): CPython's tp_alloc wires ob_type = THE SUPPLIED
-        // TYPE and, for VAR types, ob_size = n. heaptype_alloc_pub seeds
-        // ob_type = the PyType_Type CELL (the type-shape pun) — an
-        // INSTANCE allocated through this face must claim `t`, not the
-        // metaclass: rewrite the word (the block is ours) and register the
-        // direct alloc's identity the way heaptype_alloc_pub registers its
-        // window alloc's.
-        unsafe {
-            if total > floor {
-                std::ptr::write_unaligned(raw as *mut usize, 1usize); // ob_refcnt
-                crate::state::note_heaptype_instance(raw as usize);
-                crate::state::note_minted_tag(raw as usize, "genericalloc_var");
-            }
-            std::ptr::write_unaligned(raw.add(8) as *mut usize, h as usize); // ob_type = t
-            if itemsize != 0 {
-                std::ptr::write_unaligned(raw.add(0x10) as *mut usize, nitems); // ob_size = n
-            }
-        }
-        return raw as PyObjPtr;
-    }
-    // Plain-CeObject face: the payload borrow is only reached for
-    // handles that are minted AND not a layout block (gh #105 order).
-    let spec = if crate::state::is_minted(h) {
-        unsafe {
-            match (&*h).payload.borrow().as_ref() {
-                Some(CePayload::Type { spec_index }) => Some(*spec_index),
-                _ => None,
-            }
-        }
-    } else {
-        None
     };
     let Some(idx) = spec else {
+        // T5 reprdef-family: a HEAPTYPE block (allocated by the PyType_Type
+        // +0x130 tp_new face — pybind's make_static_property_type output)
+        // passed as the alloc type. CPython's PyType_GenericAlloc honors the
+        // type's tp_basicsize; mirror that: allocate a zeroed block of the
+        // heaptype size (pybind writes its instance payload through the same
+        // layout dialect it allocated the type with) and hand it back.
+        if crate::state::is_heaptype_block(h) {
+            let raw = unsafe { crate::exports_typelayout::heaptype_alloc_pub() };
+            if raw.is_null() {
+                err_set(
+                    "SystemError",
+                    "PyType_GenericAlloc: heaptype allocation failed",
+                );
+                return std::ptr::null_mut();
+            }
+            return raw as PyObjPtr;
+        }
         // T5 reprdef-family: a type OBJECT we did not mint — a FOREIGN
         // static PyTypeObject (torch/pybind's C++ static-init types —
         // unminted, never FromSpec'd; ob_type may even be 0 pre-Ready).
@@ -722,30 +620,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
         // keeps a garbage word from turning into a huge alloc.
         let f_basicsize = unsafe { std::ptr::read_unaligned((h as usize + 0x20) as *const usize) };
         if (16..=(1 << 20)).contains(&f_basicsize) {
-            // gh #104 (CE-05b): basicsize + itemsize*n, CHECKED; absurd
-            // requests fail closed with MemoryError instead of clamping
-            // into an undersized block.
-            let f_itemsize =
-                unsafe { std::ptr::read_unaligned((h as usize + 0x28) as *const usize) };
-            let itemsize = if f_itemsize <= (1 << 16) {
-                f_itemsize
-            } else {
-                0
-            };
-            let size = if nitems == 0 || itemsize == 0 {
-                f_basicsize
-            } else {
-                match itemsize
-                    .checked_mul(nitems)
-                    .and_then(|tail| f_basicsize.checked_add(tail))
-                {
-                    Some(v) if v <= (1usize << 30) => v,
-                    _ => {
-                        err_set("MemoryError", "PyType_GenericAlloc: item count too large");
-                        return std::ptr::null_mut();
-                    }
-                }
-            };
+            let size = f_basicsize as usize;
             let layout = std::alloc::Layout::from_size_align(size, 8)
                 .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
             let raw = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -759,18 +634,20 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
             // SAFETY: the block is ours (freshly zeroed, size >= 16).
             unsafe {
                 std::ptr::write_unaligned(raw as *mut usize, 1usize);
-                // gh #104 (CE-05b): CPython wires ob_type = THE SUPPLIED
-                // TYPE `t` for a generic alloc. The pre-fix code copied
-                // t's OWN ob_type (its metatype) — the instance then
-                // claimed to be, e.g., `type` instead of `HTObj`, and
-                // every later Py_TYPE()-dispatched slot read the wrong
-                // vtable.
-                std::ptr::write_unaligned(raw.add(8) as *mut usize, h as usize);
-                if itemsize != 0 {
-                    std::ptr::write_unaligned(raw.add(0x10) as *mut usize, nitems);
-                }
+                let ot = std::ptr::read_unaligned((h as usize + 8) as *const usize);
+                let wire = if ot == 0 {
+                    crate::exports_alias::cell_address("PyType_Type").unwrap_or(0)
+                } else {
+                    ot
+                };
+                std::ptr::write_unaligned(raw.add(8) as *mut usize, wire);
             }
-            crate::state::note_heaptype_instance(raw as usize);
+            // MED-10: a heaptype block was already handled + returned
+            // ABOVE (the is_heaptype_block(h) branch at the top of this
+            // else-arm), so `h` here is a FOREIGN static type — never one
+            // of our minted heaptype blocks. The former re-check (+ its
+            // seed_heaptype_slot_family call) was dead code; removed.
+            // (Static foreign images keep their own layout.)
             return raw as PyObjPtr;
         }
         err_set(
@@ -787,17 +664,6 @@ pub unsafe extern "C" fn PyType_GenericAlloc(t: PyObjPtr, _n: isize) -> PyObjPtr
     let basicsize = crate::slots::record_clone(idx)
         .map(|s| s.basicsize)
         .unwrap_or(0);
-    // gh #104 (CE-05c): the spec record carries no itemsize face in this
-    // model; the basicsize payload window honors n only as a lower bound
-    // sanity check — an absurd item count on a fixed-size spec is a
-    // MemoryError (fail closed), not a silently undersized payload.
-    if nitems > 0 && basicsize == 0 {
-        err_set(
-            "MemoryError",
-            "PyType_GenericAlloc: variable size on a zero-basicsize spec",
-        );
-        return std::ptr::null_mut();
-    }
     let block = crate::payloads::payload_alloc(key, idx, basicsize);
     if block.is_null() && basicsize > 0 {
         err_set("SystemError", "PyType_GenericAlloc: allocation failed");

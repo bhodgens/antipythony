@@ -2790,20 +2790,7 @@ pub fn call_elem(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             } else {
                 format!("./{path}")
             };
-            // STDLIB-1 (#123): the MutexGuard temporary in a match SCRUTINEE
-            // lives until the end of the whole match, so locking `doc` inside
-            // the findtext arm below re-locked the same non-reentrant
-            // Arc<Mutex<LxDoc>> and self-deadlocked on every nonempty match
-            // (the old RefCell allowed the nested borrows). Evaluate the
-            // xpath in an explicit inner scope so the guard drops first,
-            // then re-acquire per arm. (No other RefCell->Mutex semantics
-            // changed: xpath_eval returns owned Vec<usize> indices, safe to
-            // re-lock the same document afterwards.)
-            let xval = {
-                let d = doc.lock().unwrap_or_else(|p| p.into_inner());
-                xpath_eval(&d, idx, &expr)
-            };
-            match xval {
+            match xpath_eval(&doc.lock().unwrap_or_else(|p| p.into_inner()), idx, &expr) {
                 Some(XValue::Nodes(nodes)) => {
                     if fname == "findtext" {
                         let mut out = String::new();

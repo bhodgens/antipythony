@@ -133,6 +133,10 @@ struct LoopFrame {
     /// enclosing loop peeks a stale handle). CPython's compiler synthesizes
     /// the same stack unwind on its break arcs.
     is_for: bool,
+    /// The operand-stack depth WITH this loop's iterator handle on it
+    /// (statement boundaries inside the loop sit one deeper than outside
+    /// for For loops). Restored on loop exit paths.
+    opdepth: u32,
 }
 
 impl Lowerer {
@@ -479,40 +483,6 @@ impl Lowerer {
                 // `x op= v`: read-target, AUG (in-place protocol), store-
                 // target. The AugOp opcode (leaf 01-core/01) executes the
                 // __iX__-aware aug — list `+=` aliasing mutation preserved.
-                //
-                // L11: for a SUBSCRIPT target CPython evaluates the obj and
-                // key expressions exactly ONCE (DUP_TOP_TWO) and reuses both
-                // for the store leg. Re-emitting them (lower_load_target then
-                // lower_store_target) double-invokes their side effects
-                // (`f()[g()] += 1`). Stash obj/key in hidden slots and reload
-                // them for the read and the store (the same hidden-slot
-                // discipline the dict-comp k/v path uses).
-                if let Target::Subscript(obj, key) = target {
-                    let oslot = self.alloc_hidden_slot("<aug_obj>");
-                    let kslot = self.alloc_hidden_slot("<aug_key>");
-                    self.lower_expr(obj)?;
-                    self.emit_at_line(Instr::StoreFast(oslot), self.cur_line);
-                    self.lower_expr(key)?;
-                    self.emit_at_line(Instr::StoreFast(kslot), self.cur_line);
-                    // read: old = obj[key]
-                    self.emit_at_line(Instr::LoadFast(oslot), self.cur_line);
-                    self.emit_at_line(Instr::LoadFast(kslot), self.cur_line);
-                    self.emit_at_line(Instr::Subscript, self.cur_line);
-                    // new = old op value
-                    self.lower_expr(value)?;
-                    self.emit_at_line(
-                        Instr::AugOp {
-                            kind: BinKind::from_ir(*op),
-                            sym: op_symbol(*op),
-                        },
-                        self.cur_line,
-                    );
-                    // store: obj[key] = new
-                    self.emit_at_line(Instr::LoadFast(oslot), self.cur_line);
-                    self.emit_at_line(Instr::LoadFast(kslot), self.cur_line);
-                    self.emit_at_line(Instr::StoreSubscript, self.cur_line);
-                    return Ok(());
-                }
                 self.lower_load_target(target)?;
                 self.lower_expr(value)?;
                 self.emit_at_line(
@@ -721,6 +691,7 @@ impl Lowerer {
             breaks: Vec::new(),
             continues: Vec::new(),
             is_for: false,
+            opdepth: self.operand_depth,
         });
         self.lower_stmts(body)?;
         let frame = self.loop_stack.pop().expect("while frame pushed");
@@ -766,6 +737,7 @@ impl Lowerer {
             breaks: Vec::new(),
             continues: Vec::new(),
             is_for: true,
+            opdepth: self.operand_depth,
         });
         self.lower_stmts(body)?;
         let frame = self.loop_stack.pop().expect("for frame pushed");
@@ -773,12 +745,9 @@ impl Lowerer {
         self.emit_jump(Instr::Jump(loop_start));
         let exit_here = self.instrs.len() as u32;
         self.patch_jump(j_exit, exit_here);
-        // L4: the iterator handle is gone once the loop exits, so drop its
-        // operand-depth contribution BEFORE the for-else runs — a `try`
-        // inside the else must record the OUTER stack_depth, not +1.
-        self.operand_depth -= 1;
         self.lower_stmts(orelse)?;
         self.patch_all(&frame.breaks, self.instrs.len() as u32);
+        self.operand_depth -= 1;
         Ok(())
     }
 
@@ -850,8 +819,7 @@ impl Lowerer {
 
     /// try + except handlers (+ else), no finally:
     /// ```text
-    ///   [range: body]
-    ///   else                       (UNGUARDED — outside every handler arc)
+    ///   [range: body+orelse]
     ///   Jump done
     /// matcher-1: <ty-expr>; CheckExcept ->next | CheckExceptBare
     ///            [`as n`: StoreFast(n) | PopTop]
@@ -868,17 +836,11 @@ impl Lowerer {
         let body_start = self.instrs.len() as u32;
         let depth = self.try_depth;
         let opdepth = self.operand_depth;
-        // L5: the matcher prologue's line is the try statement's real source
-        // line (captured before the body/else lower and move cur_line off it).
-        let matcher_line = self.cur_line.max(1);
         self.try_depth += 1;
         self.lower_stmts(&t.body)?;
-        // #164: end the guarded range right after the BODY — the `else`
-        // clause is NOT protected by these except clauses (CPython runs it
-        // only on normal completion; a raise there must propagate outward).
-        let body_end = self.instrs.len() as u32;
         self.lower_stmts(&t.orelse)?;
         self.try_depth -= 1;
+        let body_end = self.instrs.len() as u32;
         let mut done_jumps: Vec<u32> = vec![self.emit_jump(Instr::Jump(u32::MAX))];
         let mut checkexcepts: Vec<u32> = Vec::new();
         for h in &t.handlers {
@@ -890,7 +852,7 @@ impl Lowerer {
                 stack_depth: opdepth,
                 depth,
             });
-            self.cur_line = matcher_line;
+            self.cur_line = body_start.max(1) as usize;
             if let Some(ty) = &h.ty {
                 self.lower_expr(ty)?;
                 // CheckExcept target = the NO-MATCH continuation (next
@@ -953,16 +915,14 @@ impl Lowerer {
         &mut self,
         t: &ap_ir::item::TryStmt,
     ) -> Result<(), Unsupported> {
-        //   [outer range: body+else+handler shapes]  (stops at the normal
-        //                                             epilogue copy 1)
+        //   [outer range: body+orelse+handler shapes]
         //   <handled exits land here> epilogue-normal; Jump done
         // outer-handler: epilogue-unwind; ResumeUnwind
         // done:
-        // Inner arcs: one per matcher (span = body ONLY — the `else` is not
-        // protected by the except clauses) AND the outer arc (span = the
-        // body + else + handler/matcher shapes, i.e. everything up to the
-        // normal epilogue — catches exceptions raised in the `else`, handler
-        // bodies and matchers, which CPython routes through finally too).
+        // Inner arcs: one per matcher (span = body+orelse) AND the outer
+        // arc (span = everything up to the outer handler — catches
+        // exceptions raised inside handler bodies / matchers, which
+        // CPython routes through finally too).
         let outer_start = self.instrs.len() as u32;
         let outer_depth = self.try_depth;
         let outer_opdepth = self.operand_depth;
@@ -976,16 +936,11 @@ impl Lowerer {
         let body_start = self.instrs.len() as u32;
         let inner_depth = self.try_depth;
         let inner_opdepth = self.operand_depth;
-        // L5: real source line of the try/handler prologue (see
-        // lower_try_handlers).
-        let matcher_line = self.cur_line.max(1);
         self.try_depth += 1;
         self.lower_stmts(&t.body)?;
-        // #164 twin: the inner matcher arcs guard the BODY only; the `else`
-        // stays outside them (only the outer finally range may cover it).
-        let body_end = self.instrs.len() as u32;
         self.lower_stmts(&t.orelse)?;
         self.try_depth -= 1;
+        let body_end = self.instrs.len() as u32;
         let mut normal_jumps: Vec<u32> = vec![self.emit_jump(Instr::Jump(u32::MAX))];
         let mut unwind_jumps: Vec<u32> = Vec::new();
         let mut checkexcepts: Vec<u32> = Vec::new();
@@ -998,7 +953,7 @@ impl Lowerer {
                 stack_depth: inner_opdepth,
                 depth: inner_depth,
             });
-            self.cur_line = matcher_line;
+            self.cur_line = body_start.max(1) as usize;
             if let Some(ty) = &h.ty {
                 self.lower_expr(ty)?;
                 // CheckExcept target = NO-MATCH continuation (patched
@@ -1046,12 +1001,7 @@ impl Lowerer {
         let outer_handler = self.instrs.len() as u32;
         self.excs.push(crate::exctable::ExcEntry {
             start: outer_start,
-            // #165: stop the outer range at the START of the normal epilogue
-            // (copy 1). Covering `normal_target..outer_handler` let an
-            // exception raised INSIDE copy 1 match this arc, re-enter copy 2
-            // and run the finally body a second time. Exceptions in copy 1
-            // must propagate outward instead.
-            end: normal_target,
+            end: outer_handler,
             handler: outer_handler,
             stack_depth: outer_opdepth,
             depth: outer_depth,

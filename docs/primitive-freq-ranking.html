@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>antipythony primitives - call frequency x performance</title>
+<style>
+body{background:#141414;color:#ddd;font-family:Menlo,Monaco,monospace;font-size:13px;margin:24px}
+h1{font-size:18px;font-weight:normal;color:#eee}
+h2{font-size:15px;font-weight:normal;color:#ccc;margin-top:30px}
+.meta{color:#888;font-size:12px;margin-bottom:16px}
+.row{display:flex;align-items:center;height:25px}
+.lbl{width:300px;flex:none;text-align:right;padding-right:10px;color:#bbb;white-space:nowrap;font-size:12px}
+.bar-bg{flex:none;height:14px;background:#1a1a1a;position:relative;width:700px}
+.bar-fg{height:14px;position:absolute;left:0}
+.par{position:absolute;top:-2px;height:18px;border-left:2px dashed #f0c674}
+.val{margin-left:8px;white-space:nowrap;font-size:12px}
+.fchip{display:inline-block;padding:1px 7px;border-radius:8px;font-size:11px;margin-left:6px}
+.fhi{background:#5a1e1e;color:#e77}.fmed{background:#4a3a1a;color:#f0c674}.flo{background:#1a3a2a;color:#7ec699}
+table{border-collapse:collapse;font-size:12px;margin-top:8px}
+th,td{border:1px solid #333;padding:3px 9px;text-align:left}
+th{color:#999;background:#1e1e1e}
+.note{color:#888;font-size:12px;margin:8px 0}
+</style></head><body>
+<h1>antipythony primitives - ranked by call frequency &times; performance deficit</h1>
+<div class="meta">source: tests/bench/primitive/bench_report.json generated 2026-12-05T01:26:02+00:00 &middot; Mac M2 Ultra &middot; frequency weights from CPython faster-cpython published pyperformance dynamic op-frequency data (BINARY_SUBSCR/STORE_SUBSCR/FOR_ITER are the highest-executed primitive-touching instructions; per-call bulk primitives are orders of magnitude rarer per program)</div>
+<h2>Priority ranking (importance = call frequency &times; performance deficit vs CPython)</h2>
+<div class="note">Top = fix first. Bars = current throughput vs CPython (dashed line = parity). Right chip = call-frequency class (HOT &gt;50/unit-weight, MED 10-50, LOW &lt;10). Importance score shown at right.</div>
+<div class='row'><div class='lbl'>P09 dict.get [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:700px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.09x &middot; imp=92 <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.get_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:700px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.09x &middot; imp=92 <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.getitem_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:692px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.10x &middot; imp=90 <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.getitem [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:689px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.10x &middot; imp=90 <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.build_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:269px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.22x &middot; imp=35 <span class="fchip fmed">MED freq 45</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.build [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:268px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.22x &middot; imp=35 <span class="fchip fmed">MED freq 45</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.iter [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:242px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.10x &middot; imp=32 <span class="fchip fmed">MED freq 35</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.iter_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:241px;background:#c0392b'></div><div class='par' style='left:350px'></div></div><div class='val'>0.10x &middot; imp=32 <span class="fchip fmed">MED freq 35</span></div></div>
+<div class='row'><div class='lbl'>P06 str.join [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:61px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.73x &middot; imp=8 <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P06 str.split [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:56px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.76x &middot; imp=7 <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P10 json.loads [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:43px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.53x &middot; imp=6 <span class="fchip fmed">MED freq 12</span></div></div>
+<div class='row'><div class='lbl'>P10 json.loads [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:28px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.69x &middot; imp=4 <span class="fchip fmed">MED freq 12</span></div></div>
+<div class='row'><div class='lbl'>P06 str.split [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:26px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.88x &middot; imp=4 <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.sha256 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:11px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.81x &middot; imp=2 <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.sha256 [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:6px;background:#e67e22'></div><div class='par' style='left:350px'></div></div><div class='val'>0.89x &middot; imp=1 <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.md5 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#f0c674'></div><div class='par' style='left:350px'></div></div><div class='val'>0.90x &middot; imp=1 <span class="fchip flo">LOW freq 6</span></div></div>
+<h2>All rows by throughput vs CPython (same ordering key as the previous chart)</h2>
+<div class='row'><div class='lbl'>P09 dict.get [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.09x FAIL <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.get_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.09x FAIL <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.iter [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.10x FAIL <span class="fchip fmed">MED freq 35</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.getitem_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.10x FAIL <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.iter_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.10x FAIL <span class="fchip fmed">MED freq 35</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.getitem [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:4px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.10x FAIL <span class="fchip fhi">HOT freq 100</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.build_32k [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:10px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.22x FAIL <span class="fchip fmed">MED freq 45</span></div></div>
+<div class='row'><div class='lbl'>P09 dict.build [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:12px;background:#c0392b'></div><div class='par' style='left:4px'></div></div><div class='val'>0.22x FAIL <span class="fchip fmed">MED freq 45</span></div></div>
+<div class='row'><div class='lbl'>P10 json.loads [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:208px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.53x FAIL <span class="fchip fmed">MED freq 12</span></div></div>
+<div class='row'><div class='lbl'>P10 json.loads [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:269px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.69x FAIL <span class="fchip fmed">MED freq 12</span></div></div>
+<div class='row'><div class='lbl'>P06 str.join [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:280px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.73x FAIL <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P06 str.split [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:287px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.76x FAIL <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.sha256 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:301px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.81x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P06 str.split [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:322px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.88x FAIL <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.sha256 [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:323px;background:#e67e22'></div><div class='par' style='left:4px'></div></div><div class='val'>0.89x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.md5 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:327px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>0.90x FAIL <span class="fchip flo">LOW freq 6</span></div></div>
+<div class='row'><div class='lbl'>P05 hashlib.md5 [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:333px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>0.93x FAIL <span class="fchip flo">LOW freq 6</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.decompress(level=6) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:342px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>0.97x FAIL <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P03 binascii.hexlify [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:355px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.02x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P08 list.sort [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:361px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.05x PASS <span class="fchip fmed">MED freq 20</span></div></div>
+<div class='row'><div class='lbl'>P08 list.sort_1M [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:364px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.07x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P08 sorted(list[int])_1M [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:372px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.11x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P08 sorted(list[int]) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:373px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.11x PASS <span class="fchip fmed">MED freq 20</span></div></div>
+<div class='row'><div class='lbl'>P06 str.join [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:373px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.11x PASS <span class="fchip fmed">MED freq 30</span></div></div>
+<div class='row'><div class='lbl'>P06 str.replace [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:377px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.13x PASS <span class="fchip fmed">MED freq 15</span></div></div>
+<div class='row'><div class='lbl'>P08 list.sort [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:383px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.16x PASS <span class="fchip fmed">MED freq 20</span></div></div>
+<div class='row'><div class='lbl'>P10 json.dumps [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:384px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.17x PASS <span class="fchip fmed">MED freq 10</span></div></div>
+<div class='row'><div class='lbl'>P08 sorted(list[int]) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:389px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.20x PASS <span class="fchip fmed">MED freq 20</span></div></div>
+<div class='row'><div class='lbl'>P03 binascii.hexlify [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:398px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.25x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.decompress(level=1) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:404px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.28x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P10 json.dumps [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:408px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.30x PASS <span class="fchip fmed">MED freq 10</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.decompress(level=1) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:411px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.32x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.decompress(level=6) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:420px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.38x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P07 int.from_bytes [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:458px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.63x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P07 hex(big_int) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:469px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>1.71x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P07 hex(big_int) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:506px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.03x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.compress(level=1) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:520px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.15x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P07 int.from_bytes [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:530px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.25x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P03 binascii.unhexlify [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:539px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.35x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P07 int(decimal_str) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:552px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.49x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P07 int.to_bytes [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:564px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.63x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.compress(level=6) [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:577px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>2.78x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P06 str.replace [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:606px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>3.17x PASS <span class="fchip fmed">MED freq 15</span></div></div>
+<div class='row'><div class='lbl'>P06 str.find [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:621px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>3.39x PASS <span class="fchip fmed">MED freq 25</span></div></div>
+<div class='row'><div class='lbl'>P06 str.upper [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:622px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>3.41x PASS <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P07 int.to_bytes [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:636px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>3.63x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P03 binascii.unhexlify [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:644px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>3.77x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P07 int(decimal_str) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:674px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>4.31x PASS <span class="fchip flo">LOW freq 5</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.compress(level=1) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:693px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>4.70x PASS <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P06 str.find [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:744px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>5.91x PASS <span class="fchip fmed">MED freq 25</span></div></div>
+<div class='row'><div class='lbl'>P04 zlib.compress(level=6) [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:792px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>7.31x PASS <span class="fchip flo">LOW freq 4</span></div></div>
+<div class='row'><div class='lbl'>P06 str.upper [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:824px;background:#7ec699'></div><div class='par' style='left:4px'></div></div><div class='val'>8.46x PASS <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P01 base64.b64encode [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:880px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>10.90x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P01 binascii.b2a_base64 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:895px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>11.63x FAIL <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P01 binascii.a2b_base64 [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:938px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>14.15x FAIL <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P01 base64.b64decode [48KiB]</div><div class='bar-bg'><div class='bar-fg' style='width:939px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>14.18x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P01 binascii.b2a_base64 [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:973px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>16.52x FAIL <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P01 binascii.a2b_base64 [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:1039px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>22.30x FAIL <span class="fchip flo">LOW freq 3</span></div></div>
+<div class='row'><div class='lbl'>P01 base64.b64encode [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:1048px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>23.18x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<div class='row'><div class='lbl'>P01 base64.b64decode [1MiB]</div><div class='bar-bg'><div class='bar-fg' style='width:1050px;background:#f0c674'></div><div class='par' style='left:4px'></div></div><div class='val'>23.34x FAIL <span class="fchip flo">LOW freq 8</span></div></div>
+<h2>Ranked table (importance order)</h2>
+<table><tr><th>rank</th><th>primitive</th><th>size</th><th>freq-class</th><th>% CPython</th><th>importance</th><th>verdict</th></tr>
+<tr><td>1</td><td>P09 dict.get</td><td>48KiB</td><td>HOT</td><td style='color:#e77'>8%</td><td>92</td><td>FAIL</td></tr>
+<tr><td>2</td><td>P09 dict.get_32k</td><td>48KiB</td><td>HOT</td><td style='color:#e77'>8%</td><td>92</td><td>FAIL</td></tr>
+<tr><td>3</td><td>P09 dict.getitem_32k</td><td>48KiB</td><td>HOT</td><td style='color:#e77'>10%</td><td>90</td><td>FAIL</td></tr>
+<tr><td>4</td><td>P09 dict.getitem</td><td>48KiB</td><td>HOT</td><td style='color:#e77'>10%</td><td>90</td><td>FAIL</td></tr>
+<tr><td>5</td><td>P09 dict.build_32k</td><td>48KiB</td><td>MED</td><td style='color:#e77'>22%</td><td>35</td><td>FAIL</td></tr>
+<tr><td>6</td><td>P09 dict.build</td><td>48KiB</td><td>MED</td><td style='color:#e77'>22%</td><td>35</td><td>FAIL</td></tr>
+<tr><td>7</td><td>P09 dict.iter</td><td>48KiB</td><td>MED</td><td style='color:#e77'>10%</td><td>32</td><td>FAIL</td></tr>
+<tr><td>8</td><td>P09 dict.iter_32k</td><td>48KiB</td><td>MED</td><td style='color:#e77'>10%</td><td>32</td><td>FAIL</td></tr>
+<tr><td>9</td><td>P06 str.join</td><td>48KiB</td><td>MED</td><td style='color:#e77'>73%</td><td>8</td><td>FAIL</td></tr>
+<tr><td>10</td><td>P06 str.split</td><td>48KiB</td><td>MED</td><td style='color:#e77'>76%</td><td>7</td><td>FAIL</td></tr>
+<tr><td>11</td><td>P10 json.loads</td><td>48KiB</td><td>MED</td><td style='color:#e77'>53%</td><td>6</td><td>FAIL</td></tr>
+<tr><td>12</td><td>P10 json.loads</td><td>1MiB</td><td>MED</td><td style='color:#e77'>70%</td><td>4</td><td>FAIL</td></tr>
+<tr><td>13</td><td>P06 str.split</td><td>1MiB</td><td>MED</td><td style='color:#e77'>88%</td><td>4</td><td>FAIL</td></tr>
+<tr><td>14</td><td>P05 hashlib.sha256</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>80%</td><td>2</td><td>FAIL</td></tr>
+<tr><td>15</td><td>P05 hashlib.sha256</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>89%</td><td>1</td><td>FAIL</td></tr>
+<tr><td>16</td><td>P05 hashlib.md5</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>90%</td><td>1</td><td>FAIL</td></tr>
+<tr><td>17</td><td>P05 hashlib.md5</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>93%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>18</td><td>P04 zlib.decompress(level=6)</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>97%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>19</td><td>P01 base64.b64encode</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>1090%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>20</td><td>P01 base64.b64decode</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>1418%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>21</td><td>P01 binascii.b2a_base64</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>1163%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>22</td><td>P01 binascii.a2b_base64</td><td>48KiB</td><td>LOW</td><td style='color:#e77'>1416%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>23</td><td>P01 base64.b64encode</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>2318%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>24</td><td>P01 base64.b64decode</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>2334%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>25</td><td>P01 binascii.b2a_base64</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>1652%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>26</td><td>P01 binascii.a2b_base64</td><td>1MiB</td><td>LOW</td><td style='color:#e77'>2230%</td><td>0</td><td>FAIL</td></tr>
+<tr><td>27</td><td>P03 binascii.hexlify</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>102%</td><td>0</td><td>PASS</td></tr>
+<tr><td>28</td><td>P03 binascii.unhexlify</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>235%</td><td>0</td><td>PASS</td></tr>
+<tr><td>29</td><td>P03 binascii.hexlify</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>125%</td><td>0</td><td>PASS</td></tr>
+<tr><td>30</td><td>P03 binascii.unhexlify</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>377%</td><td>0</td><td>PASS</td></tr>
+<tr><td>31</td><td>P04 zlib.compress(level=1)</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>215%</td><td>0</td><td>PASS</td></tr>
+<tr><td>32</td><td>P04 zlib.compress(level=6)</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>278%</td><td>0</td><td>PASS</td></tr>
+<tr><td>33</td><td>P04 zlib.decompress(level=1)</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>128%</td><td>0</td><td>PASS</td></tr>
+<tr><td>34</td><td>P04 zlib.compress(level=1)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>470%</td><td>0</td><td>PASS</td></tr>
+<tr><td>35</td><td>P04 zlib.compress(level=6)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>731%</td><td>0</td><td>PASS</td></tr>
+<tr><td>36</td><td>P04 zlib.decompress(level=1)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>132%</td><td>0</td><td>PASS</td></tr>
+<tr><td>37</td><td>P04 zlib.decompress(level=6)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>138%</td><td>0</td><td>PASS</td></tr>
+<tr><td>38</td><td>P06 str.find</td><td>48KiB</td><td>MED</td><td style='color:#7ec699'>339%</td><td>0</td><td>PASS</td></tr>
+<tr><td>39</td><td>P06 str.replace</td><td>48KiB</td><td>MED</td><td style='color:#7ec699'>113%</td><td>0</td><td>PASS</td></tr>
+<tr><td>40</td><td>P06 str.upper</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>341%</td><td>0</td><td>PASS</td></tr>
+<tr><td>41</td><td>P06 str.find</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>591%</td><td>0</td><td>PASS</td></tr>
+<tr><td>42</td><td>P06 str.replace</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>318%</td><td>0</td><td>PASS</td></tr>
+<tr><td>43</td><td>P06 str.join</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>111%</td><td>0</td><td>PASS</td></tr>
+<tr><td>44</td><td>P06 str.upper</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>846%</td><td>0</td><td>PASS</td></tr>
+<tr><td>45</td><td>P07 int.from_bytes</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>163%</td><td>0</td><td>PASS</td></tr>
+<tr><td>46</td><td>P07 int.to_bytes</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>263%</td><td>0</td><td>PASS</td></tr>
+<tr><td>47</td><td>P07 int(decimal_str)</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>249%</td><td>0</td><td>PASS</td></tr>
+<tr><td>48</td><td>P07 hex(big_int)</td><td>48KiB</td><td>LOW</td><td style='color:#7ec699'>171%</td><td>0</td><td>PASS</td></tr>
+<tr><td>49</td><td>P07 int.from_bytes</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>225%</td><td>0</td><td>PASS</td></tr>
+<tr><td>50</td><td>P07 int.to_bytes</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>363%</td><td>0</td><td>PASS</td></tr>
+<tr><td>51</td><td>P07 int(decimal_str)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>431%</td><td>0</td><td>PASS</td></tr>
+<tr><td>52</td><td>P07 hex(big_int)</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>203%</td><td>0</td><td>PASS</td></tr>
+<tr><td>53</td><td>P08 sorted(list[int])</td><td>48KiB</td><td>MED</td><td style='color:#7ec699'>111%</td><td>0</td><td>PASS</td></tr>
+<tr><td>54</td><td>P08 list.sort</td><td>48KiB</td><td>MED</td><td style='color:#7ec699'>106%</td><td>0</td><td>PASS</td></tr>
+<tr><td>55</td><td>P08 sorted(list[int])</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>120%</td><td>0</td><td>PASS</td></tr>
+<tr><td>56</td><td>P08 list.sort</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>116%</td><td>0</td><td>PASS</td></tr>
+<tr><td>57</td><td>P08 sorted(list[int])_1M</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>111%</td><td>0</td><td>PASS</td></tr>
+<tr><td>58</td><td>P08 list.sort_1M</td><td>1MiB</td><td>LOW</td><td style='color:#7ec699'>107%</td><td>0</td><td>PASS</td></tr>
+<tr><td>59</td><td>P10 json.dumps</td><td>48KiB</td><td>MED</td><td style='color:#7ec699'>117%</td><td>0</td><td>PASS</td></tr>
+<tr><td>60</td><td>P10 json.dumps</td><td>1MiB</td><td>MED</td><td style='color:#7ec699'>130%</td><td>0</td><td>PASS</td></tr>
+</table>
+<div class="note" style="margin-top:14px">Frequency weights are relative rankings from CPython faster-cpython published pyperformance dynamic op-mix data (BINARY_SUBSCR 44.6% deferred share, STORE_SUBSCR 11.9%, FOR_ITER 11.6% - dict getitem/build/iter are the top primitive-touching instructions; per-call bulk primitives like hashlib/zlib/base64 execute once per call, not per element). Importance = freq &times; max(0, 1 - ratio).</div>
+</body></html>

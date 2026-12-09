@@ -59,18 +59,12 @@ impl CodeObject {
         let n = self.instrs.len();
         for (i, ins) in self.instrs.iter().enumerate() {
             if let Some(t) = ins.jump_target() {
-                // L6: the sentinel check must precede the bounds check (an
-                // unpatched u32::MAX target would otherwise be reported as
-                // "out of bounds" and this branch never reached), and it
-                // must cover EVERY jump variant — `jump_target()` yields the
-                // sentinel for all of Jump/JumpIf*/ForNext/CheckExcept, not
-                // just Jump/ForNext.
-                if t == u32::MAX {
-                    return Err(format!("unpatched jump placeholder at instr {i}"));
-                }
                 let t = t as usize;
                 if t >= n {
                     return Err(format!("jump target {t} out of bounds (n={n})"));
+                }
+                if *ins == Instr::Jump(u32::MAX) || *ins == Instr::ForNext(u32::MAX) {
+                    return Err(format!("unpatched jump placeholder at instr {i}"));
                 }
             }
             if let Some(site) = ins.site_id() {

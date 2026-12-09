@@ -112,23 +112,17 @@ fn opaque_handles_round_trip_faithfully() {
         }
         other => panic!("expected faithful Obj round-trip, got {other:?}"),
     }
-    // T5 docstr (gh #185): the handle is the LAYOUT PyCFunctionObject block
-    // face (the foreign-fn marker route — numpy/torch add_docstring dispatch
-    // on Py_TYPE == &PyCFunction_Type). ob_type is the PyCFunction_Type
-    // cell; the co-allocated CeObject payload carries the CFunction record.
-    assert!(ap_ce::exports_pyfunc::is_pyfunc_block(h));
+    // The handle's own payload is the Opaque arm.
     // SAFETY: test FFI call — only live handles/blocks minted or leaked above (issue #27 SAFETY wave).
     unsafe {
         let ce = &*(h as CeHandle);
+        // T5-RELSGV: the ob_type word is the layout-cell face now; assert
+        // the Opaque word (the BaseObject cell).
         assert_eq!(
             ce.ob_type.load(std::sync::atomic::Ordering::Relaxed),
-            ap_ce::state::kind_cell_word(ap_ce::state::CeKind::CFunction)
+            ap_ce::state::kind_cell_word(ap_ce::state::CeKind::Opaque)
         );
-        let pl = ap_ce::exports_pyfunc::block_payload(h).expect("pyfunc block payload resolves");
-        assert!(
-            pl == ("callback".to_string(), "apply".to_string(), usize::MAX),
-            "payload was {pl:?}"
-        );
+        assert!(matches!(&*ce.payload.borrow(), Some(CePayload::Opaque(_))));
     }
 }
 

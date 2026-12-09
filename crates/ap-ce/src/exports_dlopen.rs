@@ -277,68 +277,12 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
             name: name.clone(),
             handle: h as usize,
         });
-    // gh #110 (CE-11): every error path after the registration push must
-    // roll the transaction back, or a failed import leaves a half-minted
-    // module registered — the retry takes the already-registered fast path
-    // and returns it WITHOUT re-running PyInit/exec. Shared rollback for the
-    // state-alloc / install / exec error arms below.
-    let rollback = |h: usize, name: &str| {
-        crate::api::module_registry()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|r| r.handle != h);
-        crate::api::module_states()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&h);
-        let _ = name;
-    };
-    // gh #107 (CE-08): PEP 489 multiphase modules with m_size >= 0 own a
-    // per-module C state buffer (the exec slot initializes it through
-    // PyModule_GetState). The single-phase route (api::module_create)
-    // allocates + registers this buffer; the multiphase route silently
-    // skipped it, so a standard Py_mod_exec callback dereferencing
-    // ((State *)PyModule_GetState(m))->field crashed on NULL while the
-    // exported GetState promised the buffer. Mirror module_create's
-    // dialect-b shape: m_size at CPython offset +56, zeroed allocation
-    // leaked for process lifetime (ce handles are never freed), keyed by
-    // the minted module handle so PyModule_GetState resolves exactly.
-    // Fail closed: a NULL allocation is a MemoryError, not a module that
-    // exec will crash on.
-    // SAFETY: def passed is_cpython_layout_def (m_name at +40 is a live
-    // static string), so +56 is in-bounds static memory.
-    let m_size: isize =
-        unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME + 16) as *const isize) };
-    if m_size >= 0 {
-        // m_size == 0 is legal in the def (a zero-length state slot):
-        // allocate a minimal 8-byte block — alloc_zeroed(size 0) is UB —
-        // while recording the def's declared size for GetState semantics.
-        let alloc_len = if m_size == 0 { 8 } else { m_size as usize };
-        let buf = unsafe {
-            std::alloc::alloc_zeroed(
-                std::alloc::Layout::from_size_align(alloc_len, 8)
-                    .unwrap_or_else(|_| std::alloc::Layout::from_size_align(8, 8).unwrap()),
-            )
-        };
-        if buf.is_null() {
-            rollback(h as usize, &name);
-            return Err((
-                "MemoryError".to_string(),
-                format!("extension '{name}': module state allocation (m_size={m_size}) failed"),
-            ));
-        }
-        crate::api::module_states()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(h as usize, (buf as usize, m_size as usize));
-    }
     // SAFETY: the def passed the layout gate (the two fns re-check via
     // the contract offsets).
     unsafe {
         install_methods_cpython_layout(h, def);
     }
     if let Err(e) = unsafe { run_slots_cpython_layout(h, def) } {
-        rollback(h as usize, &name);
         return Err((
             "ImportError".to_string(),
             format!("extension '{name}' exec slot failed: {e}"),

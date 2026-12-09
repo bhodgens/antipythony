@@ -23,12 +23,14 @@ use std::process::Command;
 mod common;
 
 fn ap_run_eval() -> String {
-    // Same ladder as crates/ap-cli/tests/common/probe_bin.rs::target_root via
-    // tests/common/mod.rs::ap_run_eval_bin: CARGO_BIN_EXE_ if cargo provides
-    // it, then CARGO_TARGET_DIR, then the workspace's .cargo/config.toml
-    // redirect target-0304c (a plain target/ fallback ENOENTs when
-    // CARGO_TARGET_DIR is unset — cargo never exports that redirect here).
-    common::ap_run_eval_bin().to_string_lossy().into_owned()
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-eval"),
+        Err(_) => {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/ap-run-eval")
+        }
+    }
+    .to_string_lossy()
+    .into_owned()
 }
 
 static CASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

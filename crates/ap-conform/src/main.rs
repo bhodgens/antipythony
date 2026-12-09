@@ -200,15 +200,6 @@ fn run(
                 .unwrap_or_else(|| "antipythony".to_string());
             vec![default]
         };
-        let reference = match ap_conform::find_reference_interpreter() {
-            Some(r) => r,
-            None => {
-                eprintln!("ap-conform: error: no reference interpreter found");
-                return std::process::ExitCode::from(2);
-            }
-        };
-        // G13 (gh #119) hygiene: create the temp dir AFTER the last early
-        // return so a refused precondition can never leak it.
         let tmp = std::env::temp_dir().join(format!(
             "apconform-wasm-{}-{}",
             std::process::id(),
@@ -218,29 +209,28 @@ fn run(
                 .unwrap_or(0)
         ));
         let _ = std::fs::create_dir_all(&tmp);
+        let reference = match ap_conform::find_reference_interpreter() {
+            Some(r) => r,
+            None => {
+                eprintln!("ap-conform: error: no reference interpreter found");
+                return std::process::ExitCode::from(2);
+            }
+        };
         let mut results = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
             let expected = ap_conform::run_with_timeout(&reference, &[], file, timeout);
             // 1. Build the case to wasm (fail-closed per case: an emitter
             //    refusal is an ERROR outcome, never a silent skip).
-            // G13 (gh #119): the build step goes through the SAME bounded
-            // runner as the runtime legs — a hanging builder (compiler bug,
-            // linker stall, user-provided --impl-wasm-builder wedged) now
-            // yields a Timeout verdict at `--timeout` instead of blocking
-            // on an unbounded `Command::output()`. Its stderr is retained
-            // in the case result (the old `Err(_)` discarded the reason).
             let module_path = tmp.join(format!("conform-{i}.wasm"));
             let mut b = std::process::Command::new(&builder[0]);
             b.args(&builder[1..]);
-            b.stdin(std::process::Stdio::null());
             b.arg("build")
                 .arg("--wasm")
                 .arg(file)
                 .arg("-o")
                 .arg(&module_path);
-            let mut build_diagnostic: Option<String> = None;
-            let actual = match ap_conform::spawn_bounded(&mut b, timeout) {
-                Ok(o) if o.exit_code == Some(0) && module_path.exists() => {
+            let actual = match b.output() {
+                Ok(o) if o.status.success() && module_path.exists() => {
                     // 2. The wasm impl consumes the MODULE path (the final
                     //    run_with_timeout argument — `ap-host run <mod>`).
                     let module_str = module_path.to_string_lossy().into_owned();
@@ -251,23 +241,11 @@ fn run(
                         timeout,
                     )
                 }
-                Ok(o) if o.exit_code.is_none() => {
-                    let msg = format!(
-                        "wasm build exceeded {timeout:?} or died on a signal \
-                         (killed/uncaptured)"
-                    );
-                    build_diagnostic = Some(msg.clone());
-                    Err(std::io::Error::other(msg))
-                }
-                Ok(o) => {
-                    let msg = format!(
-                        "wasm build refused (rc {:?}): {}",
-                        o.exit_code,
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    );
-                    build_diagnostic = Some(msg.clone());
-                    Err(std::io::Error::other(msg))
-                }
+                Ok(o) => Err(std::io::Error::other(format!(
+                    "wasm build refused (rc {:?}): {}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ))),
                 Err(e) => Err(std::io::Error::other(format!(
                     "wasm build spawn failed: {e}"
                 ))),
@@ -282,8 +260,7 @@ fn run(
             };
             let outcome_is_timeout =
                 |r: &Option<ap_conform::RunResult>| matches!(r, Some(r) if r.exit_code.is_none());
-            let mut result = if outcome_is_timeout(&expected_res) || outcome_is_timeout(&actual_res)
-            {
+            let result = if outcome_is_timeout(&expected_res) || outcome_is_timeout(&actual_res) {
                 ap_conform::CaseResult {
                     case: file.clone(),
                     outcome: ap_conform::CaseOutcome::Timeout,
@@ -302,12 +279,6 @@ fn run(
                     &reference,
                 )
             };
-            if let Some(reason) = build_diagnostic {
-                result.diff_summary = Some(match result.diff_summary.take() {
-                    Some(prev) => format!("{prev}; builder: {reason}"),
-                    None => format!("build step: {reason}"),
-                });
-            }
             results.push(result);
         }
         let _ = std::fs::remove_dir_all(&tmp);
@@ -318,16 +289,6 @@ fn run(
     // files list is already filtered; build each into a numbered temp path
     // (stable order — the nth case always maps to conform-<n>).
     if !impl_binary.is_empty() {
-        // Resolve the reference BEFORE creating the temp dir (G13 hygiene:
-        // the early return below used to leak it) and BEFORE building (the
-        // build loop never needs it).
-        let reference = match ap_conform::find_reference_interpreter() {
-            Some(r) => r,
-            None => {
-                eprintln!("ap-conform: error: no reference interpreter found");
-                return std::process::ExitCode::from(2);
-            }
-        };
         let tmp = std::env::temp_dir().join(format!(
             "apconform-binary-{}-{}",
             std::process::id(),
@@ -342,12 +303,9 @@ fn run(
             let out_path = tmp.join(format!("conform-{i}"));
             let mut cmd = std::process::Command::new(&impl_binary[0]);
             cmd.args(&impl_binary[1..]);
-            // G13 (gh #119): bounded build like the wasm twin above — the
-            // older native arm had the same unbounded `output()` defect.
-            cmd.stdin(std::process::Stdio::null());
             cmd.arg("build").arg(file).arg("-o").arg(&out_path);
-            let ok = match ap_conform::spawn_bounded(&mut cmd, timeout) {
-                Ok(o) if o.exit_code == Some(0) && out_path.exists() => {
+            let ok = match cmd.output() {
+                Ok(o) if o.status.success() && out_path.exists() => {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -358,18 +316,11 @@ fn run(
                     }
                     true
                 }
-                Ok(o) if o.exit_code.is_none() => {
-                    eprintln!(
-                        "ap-conform: build exceeded {timeout:?} or died on a signal for {file} \
-                         (killed/uncaptured)"
-                    );
-                    false
-                }
                 Ok(o) => {
                     eprintln!(
                         "ap-conform: build refused {} (rc {:?}): {}",
                         file,
-                        o.exit_code,
+                        o.status.code(),
                         String::from_utf8_lossy(&o.stderr).trim()
                     );
                     false
@@ -383,6 +334,13 @@ fn run(
         }
         // Run the corpus case-by-case with per-case impl commands (the
         // generic run_corpus takes ONE impl command — loop here instead).
+        let reference = match ap_conform::find_reference_interpreter() {
+            Some(r) => r,
+            None => {
+                eprintln!("ap-conform: error: no reference interpreter found");
+                return std::process::ExitCode::from(2);
+            }
+        };
         let mut results = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
             let expected = ap_conform::run_with_timeout(&reference, &[], file, timeout);

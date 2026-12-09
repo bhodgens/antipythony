@@ -123,15 +123,11 @@ fn live_in_at(func: &Func, header: BlockId) -> Vec<TempId> {
             Inst::LoadLocal(_, d)
             | Inst::Const(_, d)
             | Inst::LoadGlobal(_, d)
+            | Inst::Truthy(_, d)
+            | Inst::UnaryOp(_, _, d)
             | Inst::MatchExc(_, _, d)
             | Inst::StageExc(d) => (vec![], vec![*d]),
-            // L1: the operand of a truthiness test / unary op is a READ.
-            // It was dropped from the use set, so an OSR-live-in temp read
-            // only through one of these could be omitted from a transfer.
-            Inst::Truthy(a, d) | Inst::UnaryOp(_, a, d) => (vec![*a], vec![*d]),
-            Inst::LoadAttr(o, _, d) => (vec![*o], vec![*d]),
-            // L1: both the object AND the key/index are reads.
-            Inst::Subscript(o, k, d) => (vec![*o, *k], vec![*d]),
+            Inst::LoadAttr(o, _, d) | Inst::Subscript(o, _, d) => (vec![*o], vec![*d]),
             Inst::StoreLocal(s, _) => (vec![*s], vec![]),
             Inst::StoreAttr(o, _, v) => (vec![*o, *v], vec![]),
             Inst::StoreSubscript(o, k, v) => (vec![*o, *k, *v], vec![]),

@@ -52,22 +52,6 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
     let m = msg.into();
     // T5-modattr (gh #94 round 2): record ImportError-family messages so
     // exception_attr can serve exc.msg (numpy reads `.msg` in handlers).
-    //
-    // gh #128 (STDLIB-6) WARNING: this cell is THREAD-GLOBAL, not
-    // exception-owned. Every ImportError/ModuleNotFoundError `.msg` read
-    // resolves through builtins_modules::exception_attr (called by the
-    // attr_get Exception arm in interp.rs), which sees only (class, name)
-    // — not the receiver — and answers from THIS cell. Two simultaneously
-    // live exceptions therefore cross-talk: catching e1, failing a second
-    // import, then reading e1.msg returns the NEWER text; ImportError('x')
-    // constructed directly returns the last importer message. The message
-    // IS already carried exception-owned on the raise value
-    // (ExceptionValue::msg puts it at args[0], which materializes onto the
-    // instance's args) — the permanent fix is reader-side (interp.rs,
-    // outside this lane; exact patch in the fix-wave report): serve
-    // msg/name/path from the instance's OWN args BEFORE falling back to
-    // this TLS cell. The cell stays as the legacy fallback for raises that
-    // predate that patch.
     if class == "ImportError" || class == "ModuleNotFoundError" {
         LAST_IMPORT_MSG.with(|c| *c.borrow_mut() = Some(m.clone()));
     }
@@ -768,59 +752,18 @@ fn load_into(
     file: &str,
     package: &str,
 ) -> Result<Loaded, Flow> {
-    load_into_target(interp, compiled, name, file, package, None)
-}
-
-/// gh #126 (STDLIB-4): `target` = Some(dict) executes INTO that existing
-/// module namespace — CPython's `SourceLoader.exec_module(module)` runs the
-/// code with `module.__dict__` as globals, so preseeded globals, existing
-/// `__dict__` aliases, and function globals captured by earlier defs all
-/// keep pointing at the live dict. The old behavior minted a fresh dict and
-/// swapped it into `m.module_ns`, silently discarding everything the caller
-/// had put there. `None` mints a fresh namespace (the import path's
-/// behavior, byte-for-byte unchanged). Dunder seeding on a reused dict uses
-/// setdefault semantics — CPython never clobbers module attrs the caller
-/// already set — and an existing `__spec__` is preserved, never replaced.
-fn load_into_target(
-    interp: &Arc<Interpreter>,
-    compiled: &Compiled,
-    name: &str,
-    file: &str,
-    package: &str,
-    target: Option<Gc<PyDict>>,
-) -> Result<Loaded, Flow> {
-    let fresh = target.is_none();
-    let ns = target.unwrap_or_else(PyDict::new);
-    if fresh {
-        let _ = ns.set(s("__name__"), s(name));
-        let _ = ns.set(s("__file__"), s(file));
-        let _ = ns.set(s("__package__"), s(package));
-        let _ = ns.set(s("__doc__"), Value::None);
-    } else {
-        // gh #126: setdefault semantics on a reused dict (never overwrite
-        // what the caller's module object already carries).
-        if !ns.contains_str("__name__") {
-            let _ = ns.set(s("__name__"), s(name));
-        }
-        if !ns.contains_str("__file__") {
-            let _ = ns.set(s("__file__"), s(file));
-        }
-        if !ns.contains_str("__package__") {
-            let _ = ns.set(s("__package__"), s(package));
-        }
-        if !ns.contains_str("__doc__") {
-            let _ = ns.set(s("__doc__"), Value::None);
-        }
-    }
+    let ns = PyDict::new();
+    let _ = ns.set(s("__name__"), s(name));
+    let _ = ns.set(s("__file__"), s(file));
+    let _ = ns.set(s("__package__"), s(package));
+    let _ = ns.set(s("__doc__"), Value::None);
     // T3 (pydantic __init__ module-level `_dynamic_imports` dict literal
     // reads __spec__.parent at BODY-execution time): CPython's module
     // loader sets module.__spec__ BEFORE the body runs, so the name is a
     // plain global read inside the body. Seed a minimal spec namespace
     // (name/parent/origin) into the module globals — attach_module_spec
-    // (post-exec) enriches the SAME spec object for importlib.resources.
-    // gh #126: a caller-supplied module that already carries __spec__ keeps
-    // it (exec_module must not replace the caller's spec).
-    if ns.get_str("__spec__").is_none() {
+    // (post-exec) fills richer surfaces for importlib.resources.
+    {
         let spec = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
         {
             let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -839,33 +782,25 @@ fn load_into_target(
             };
             let _ = a.set(s("parent"), s(parent));
             let _ = a.set(s("origin"), s(file));
-            // gh #127 (STDLIB-5): PEP 451 polarity — a PACKAGE's spec
-            // carries submodule_search_locations = the package dir list
-            // (CPython: `email.__spec__.submodule_search_locations` is
-            // non-None and mirrors __path__); a plain MODULE's is None
-            // (CPython: `colorsys.__spec__.submodule_search_locations is
-            // None`). The pre-seed previously had this REVERSED, which
-            // made spec-driven submodule/resource lookups treat packages
-            // as non-packages. six.py's `spec.submodule_search_locations
-            // = []` compat write still lands: Namespace attrs are plain
-            // settable, and attach_module_spec keeps the attribute
-            // present on packages either way.
+            // six.py:987 (PEP 451): `__spec__.submodule_search_locations =
+            // []` unconditionally on EVERY module — the spec namespace must
+            // carry the name or the setattr AttributeErrors (six 1.17
+            // add_six_import_use_byte_exact regression, 2026-11-24). Packages
+            // get None here (real locations ride __path__); plain modules get
+            // an empty list so the write lands.
             let _ = a.set(
                 s("submodule_search_locations"),
                 if compiled.is_package {
-                    Value::List(ap_obj::value::PyList::from_vec(vec![s(compiled
-                        .dir
-                        .clone())]))
-                } else {
                     Value::None
+                } else {
+                    Value::List(ap_obj::value::PyList::from_vec(vec![]))
                 },
             );
         }
         let _ = ns.set(s("__spec__"), Value::Obj(spec));
     }
-    if compiled.is_package && !ns.contains_str("__path__") {
-        // __path__ = [pkg_dir] (CPython: a list of str). gh #126: an
-        // existing __path__ on a reused namespace is left alone.
+    if compiled.is_package {
+        // __path__ = [pkg_dir] (CPython: a list of str).
         let _ = ns.set(
             s("__path__"),
             Value::List(ap_obj::value::PyList::from_vec(vec![s(compiled
@@ -1632,47 +1567,24 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
 /// vendored resources chain suppress()es the AttributeError and falls back
 /// to CompatibilityFiles.files() (a path-backed Traversable), matching the
 /// CPython behavior our probe pins (files(...) is a PosixPath, not callable).
-/// gh #127 (STDLIB-5): the pre-exec seed in load_into already created a
-/// minimal spec BEFORE the body ran; the old `__spec__.is_some()` early
-/// return meant that stub was NEVER enriched (no loader, wrong search
-/// locations). The function now ENRICHES the existing spec object in place
-/// — identity-preserving for code that grabbed module.__spec__ during the
-/// body — and only mints a fresh spec when the namespace lacks one (or
-/// holds something that isn't a ModuleSpec).
 fn attach_module_spec(name: &str) {
     if let Some(Value::Obj(m)) = sys_modules_get(name) {
-        let existing_spec = {
-            let b = m.module_ns.lock().unwrap_or_else(|p| p.into_inner());
-            b.as_ref()
-                .and_then(|ns| ns.get_str("__spec__"))
-                .filter(|v| {
-                    matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "ModuleSpec")
-                })
-        };
-        let spec = match existing_spec {
-            Some(Value::Obj(sp)) => sp,
-            _ => {
-                let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
-                {
-                    let attrs = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("name"), s(name));
-                    let _ = attrs.set(s("origin"), Value::None);
-                } // guard dropped before spec moves
-                spec
+        if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+            if ns.get_str("__spec__").is_some() {
+                return;
             }
-        };
+        }
+        let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
+        {
+            let attrs = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = attrs.set(s("name"), s(name));
+            let _ = attrs.set(s("origin"), Value::None);
+        }
         // T1: CPython's SourceFileLoader implements get_resource_reader, so
         // importlib.resources.files() returns a pathlib.Path for on-disk
         // packages. Model the loader + reader as native namespaces; the
         // reader's files() marker dispatches to pathlib.Path(pkg_dir).
-        // gh #127: idempotent — skip the loader mint when the spec already
-        // carries one (this function may now run on an enriched spec).
-        let has_loader = spec
-            .attrs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_str("loader");
-        if !has_loader {
+        {
             let loader = PyObject::new(ap_obj::ObjKind::Namespace, "SourceFileLoader");
             let reader = PyObject::new(ap_obj::ObjKind::Namespace, "ResourceReader");
             if let Some(Value::List(pl)) = {
@@ -1977,16 +1889,12 @@ fn exec_compiled(
 /// T5 wall-2 F2 (SourceFileLoader.exec_module end-to-end): compile a real
 /// .py from disk and run its body INTO the caller's module object (CPython:
 /// exec_module(module) — the module already exists, the loader executes the
-/// source into its namespace). gh #126 (STDLIB-4): when the module already
-/// has a namespace, load_into_target executes INTO that dict — existing
-/// globals, __dict__ aliases, function globals, and the caller's __spec__
-/// are preserved (CPython runs the code with module.__dict__ as globals;
-/// it never rebuilds the dict). A module with no namespace yet (the spec
-/// was created but never executed) gets a fresh dict that is shared onto
-/// it, same contract as exec_compiled. sys.modules keeps the module's OWN
-/// entry when one exists (exec_module of an already-imported name re-runs
-/// the body in place); fresh names are NOT auto-registered — CPython
-/// leaves sys.modules untouched for direct exec_module calls.
+/// source into its namespace). The namespace is REBUILT through load_into and
+/// re-shared onto the module (same sharing contract as exec_compiled: body
+/// writes must be visible through the module object). sys.modules keeps the
+/// module's OWN entry when one exists (exec_module of an already-imported
+/// name re-runs the body in place); fresh names are NOT auto-registered —
+/// CPython leaves sys.modules untouched for direct exec_module calls.
 pub fn exec_module_file(
     interp: &Arc<Interpreter>,
     module: &Value,
@@ -2010,29 +1918,21 @@ pub fn exec_module_file(
             .unwrap_or("")
             .to_string()
     };
-    // gh #126: reuse the module's EXISTING dict as the exec target.
-    let existing_ns = match module {
-        Value::Obj(m) if m.kind == ap_obj::ObjKind::Module => m
-            .module_ns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone(),
-        _ => None,
-    };
-    let loaded = load_into_target(interp, &compiled, name, path, &package, existing_ns.clone())?;
-    if existing_ns.is_none() {
-        // No dict to reuse: share the fresh one onto the module (same
-        // contract as exec_compiled — body writes must be visible through
-        // the module object). With a reused dict the live binding already
-        // IS loaded.ns; swapping would detach the caller's aliases.
-        if let Value::Obj(m) = module {
-            if m.kind == ap_obj::ObjKind::Module {
-                *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
-            }
+    let loaded = load_into(interp, &compiled, name, path, &package)?;
+    if let Value::Obj(m) = module {
+        if m.kind == ap_obj::ObjKind::Module {
+            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
         }
     }
     let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
-    run_loaded(interp, &loaded, &stmts)
+    let r = run_loaded(interp, &loaded, &stmts);
+    // Re-share post-exec (identical to exec_compiled's post-body arm).
+    if let Value::Obj(m) = module {
+        if m.kind == ap_obj::ObjKind::Module {
+            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
+        }
+    }
+    r
 }
 
 fn module_stmts(

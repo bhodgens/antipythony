@@ -183,65 +183,20 @@ fn crate_apx_none_handle() -> ap_ce::state::CeHandle {
 
 #[test]
 fn exports_have_stable_addresses() {
-    // gh #101: in RELEASE, LLVM MergeFunctions/ICF folds
-    // _PyEval_StartTheWorld and _PyEval_StopTheWorld — both are empty
-    // no-op stubs with identical bodies — into ONE address, so the naive
-    // "all 6 pairwise distinct" assert goes red on behavior that is
-    // correct (the C contract is per-symbol, not per-address; each symbol
-    // remains separately exported/linkable — nm shows both names). The
-    // intent of this pin is to catch ACCIDENTAL ALIASING OF DIFFERENT
-    // stubs (an export wired to the wrong fn), so:
-    //   - every member must be exported (non-zero) in every profile;
-    //   - every distinct SYMBOL NAME must be asserted present (names are
-    //     the linkable identity; a duplicated name here = copy-paste bug);
-    //   - full pairwise address distinctness runs under debug (no folding;
-    //     this is where a real mis-wire is caught with exact addresses);
-    //   - under release, every pair must STILL be distinct EXCEPT the
-    //     documented Start/Stop barrier pair, which may fold to one
-    //     address. A non-barrier member folding with anything is a real
-    //     aliasing bug and stays red in both profiles.
-    let members: [(&str, usize); 6] = [
-        (
-            "_PyEval_EvalFrameDefault",
-            band::_PyEval_EvalFrameDefault as usize,
-        ),
-        ("_PyEval_SliceIndex", band::_PyEval_SliceIndex as usize),
-        (
-            "_PyEval_StartTheWorld",
-            band::_PyEval_StartTheWorld as usize,
-        ),
-        ("_PyEval_StopTheWorld", band::_PyEval_StopTheWorld as usize),
-        (
-            "_PyInterpreterState_GetEvalFrameFunc",
-            band::_PyInterpreterState_GetEvalFrameFunc as usize,
-        ),
-        (
-            "_PyInterpreterState_SetEvalFrameFunc",
-            band::_PyInterpreterState_SetEvalFrameFunc as usize,
-        ),
+    let a = [
+        band::_PyEval_EvalFrameDefault as usize,
+        band::_PyEval_SliceIndex as usize,
+        band::_PyEval_StartTheWorld as usize,
+        band::_PyEval_StopTheWorld as usize,
+        band::_PyInterpreterState_GetEvalFrameFunc as usize,
+        band::_PyInterpreterState_SetEvalFrameFunc as usize,
     ];
-    // Symbol names are the linkable contract — each must appear once
-    // (a duplicated name here is a copy-paste aliasing in the member list).
-    let mut names: Vec<&str> = members.iter().map(|(n, _)| *n).collect();
-    names.sort_unstable();
-    assert!(
-        names.windows(2).all(|w| w[0] != w[1]),
-        "duplicate exported symbol name in the member list: {names:?}"
-    );
-    for (name, addr) in &members {
-        assert_ne!(*addr, 0, "member {name} must be exported");
+    for (i, x) in a.iter().enumerate() {
+        assert_ne!(*x, 0, "member {i} must be exported");
     }
-    // The ONLY fold-permitted pair: the two empty world-barrier stubs.
-    let is_barrier = |n: &str| n == "_PyEval_StartTheWorld" || n == "_PyEval_StopTheWorld";
-    for i in 0..members.len() {
-        for j in (i + 1)..members.len() {
-            let (ni, ai) = members[i];
-            let (nj, aj) = members[j];
-            let fold_allowed = cfg!(not(debug_assertions)) && is_barrier(ni) && is_barrier(nj);
-            if fold_allowed && ai == aj {
-                continue; // documented release folding (gh #101)
-            }
-            assert_ne!(ai, aj, "members {ni} and {nj} must be distinct fns");
+    for i in 0..a.len() {
+        for j in (i + 1)..a.len() {
+            assert_ne!(a[i], a[j], "members {i} and {j} must be distinct fns");
         }
     }
 }

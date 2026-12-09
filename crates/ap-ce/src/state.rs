@@ -358,15 +358,6 @@ cached_exc!(py_exc_future_warning, "FutureWarning");
 cached_exc!(py_exc_module_not_found_error, "ModuleNotFoundError");
 cached_exc!(py_exc_stop_iteration, "StopIteration");
 cached_exc!(py_exc_syntax_error, "SyntaxError");
-// T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen band —
-// the PyExc_* data symbols the wheel binds (nm -u census 2026-12-01).
-cached_exc!(py_exc_floating_point_error, "FloatingPointError");
-cached_exc!(py_exc_import_warning, "ImportWarning");
-cached_exc!(py_exc_io_error, "IOError");
-cached_exc!(py_exc_name_error, "NameError");
-cached_exc!(py_exc_os_error, "OSError");
-cached_exc!(py_exc_runtime_warning, "RuntimeWarning");
-cached_exc!(py_exc_unicode_encode_error, "UnicodeEncodeError");
 
 // ---------------------------------------------------------------------------
 // T5 reprdef restore: the minted-handle + heaptype-block registries
@@ -775,46 +766,20 @@ pub fn from_value(v: &Value) -> CeHandle {
             if let Value::Obj(o) = other {
                 if o.kind == ap_obj::ObjKind::BuiltinFn {
                     if let Some((module, name)) = o.name.clone().split_once('.') {
-                        // gh #106 (CE-07): a `__pycmethod__.<name>#<idx>`
-                        // marker names its exact method-registry row (the
-                        // to_value arm writes the suffix). Recover the
-                        // index from the name FIRST — the old recovery
-                        // scanned the registry for the first row with the
-                        // marker's (module, name), which conflated
-                        // equal-named methods. A no-suffix marker keeps the
-                        // old first-row recovery.
-                        let (bare, embedded_idx) = match name.rsplit_once('#') {
-                            Some((base, idx)) => match idx.parse::<usize>() {
-                                Ok(i) if module == "__pycmethod__" => (base, Some(i)),
-                                _ => (name, None),
-                            },
-                            None => (name, None),
-                        };
-                        let meth_index = embedded_idx.unwrap_or_else(|| {
+                        if let Some(block) = crate::exports_pyfunc::block_for_payload(
+                            module,
+                            name,
+                            // meth_index: recover from the method registry
+                            // (first row with this module+name).
                             crate::api::method_registry()
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .iter()
-                                .position(|m| m.module == module && m.name == bare)
-                                .unwrap_or(usize::MAX)
-                        });
-                        if let Some(block) =
-                            crate::exports_pyfunc::block_for_payload(module, bare, meth_index)
-                        {
+                                .position(|m| m.module == module && m.name == name)
+                                .unwrap_or(usize::MAX),
+                        ) {
                             return block;
                         }
-                        // T5 docstr (gh #185): a BuiltinFn whose fn is NOT a
-                        // registry row (pybind's per-def PyCFunction_NewEx
-                        // adds — torch.abs, numpy ufuncs) round-trips as a
-                        // LAYOUT PyCFunctionObject block. CPython contract:
-                        // the object IS a PyCFunctionObject; numpy/torch
-                        // add_docstring dispatch on Py_TYPE and write
-                        // m_ml->ml_doc. An Opaque mint here made
-                        // THPModule_addDocStr fall to its final
-                        // PyErr_Format arm ("don't know how to add docstring
-                        // to type ...") — the torch-chain stop. Identity:
-                        // one block per (module, name).
-                        return crate::exports_pyfunc::mint_pycfunc_block_for(module, name);
                     }
                 }
                 new_handle(CeKind::Opaque, CePayload::Opaque(o.clone()))

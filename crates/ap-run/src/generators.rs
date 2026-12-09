@@ -97,14 +97,10 @@ thread_local! {
 
 /// Fiber id -> yielder raw pointer, for fibers whose closure has STARTED.
 /// Process-global (fiber resume may migrate threads; thread-locals cannot
-/// carry the mapping across). Written once at closure start, removed when
-/// the closure ENDS — including an abnormal end: the removal is Drop-guarded
-/// (issue #169 RT-09), so a fiber force-dropped mid-suspension (Coroutine
-/// drop -> corosensei force_unwind unwinds the fiber stack, running the
-/// locals' destructors) or a Rust panic inside the body releases the entry.
-/// `gen_yield` reads it to suspend — the yielder lives in the coroutine's
-/// initial frame, which stays alive inside GenState for the whole
-/// suspension window.
+/// carry the mapping across). Written once at closure start, removed at
+/// closure end. `gen_yield` reads it to suspend — the yielder lives in the
+/// coroutine's initial frame, which stays alive inside GenState for the
+/// whole suspension window.
 static YIELDERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -138,31 +134,11 @@ pub fn current_running_fiber_id() -> u64 {
 /// it), run the body, unstash. NO thread-local bookkeeping here — the closure
 /// may start on one thread and finish on another; identity is re-established
 /// per resume slice by resume_tls_push/pop in resume_live.
-///
-/// issue #169 (RT-09): the unstash is Drop-guarded rather than a plain
-/// statement after `f()`. The old shape leaked `YIELDERS[fiber_id]` whenever
-/// the closure ended ABNORMALLY — a fiber dropped while suspended (corosensei
-/// force_unwinds its stack at Drop; the `f()` call site never returns) or a
-/// Rust panic escaping the body — and abandoned suspended generators
-/// (`for x in gen(): break` with the generator later GC'd) grew the map
-/// unboundedly for the process lifetime. Dropping the guard runs the
-/// removal on every exit path, normal or unwound.
 fn run_fiber_body<R>(fiber_id: u64, y: *const FiberYielder, f: impl FnOnce() -> R) -> R {
     stash_yielder(fiber_id, y);
-    let _guard = YielderUnstashGuard { fiber_id };
-    f()
-}
-
-/// RAII half of the RT-09 fix: removes the fiber's YIELDERS entry when the
-/// fiber closure's stack unwinds, whatever the reason.
-struct YielderUnstashGuard {
-    fiber_id: u64,
-}
-
-impl Drop for YielderUnstashGuard {
-    fn drop(&mut self) {
-        unstash_yielder(self.fiber_id);
-    }
+    let r = f();
+    unstash_yielder(fiber_id);
+    r
 }
 
 /// Push/pop the fiber's identity around ONE resume slice (same thread,

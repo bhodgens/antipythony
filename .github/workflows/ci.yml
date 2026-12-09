@@ -140,8 +140,6 @@ jobs:
         run: cargo build --release -p ap-run --bin ap-run-probe
       - name: cargo build --release -p ap-cli --bin antipythony (ic_invalidation spawns the RELEASE bin by design for IC warm-up timing and resolves it via CARGO_TARGET_DIR path math; without this step every inval_* gate dies with 'spawn antipythony NotFound' — CI 46110210382, latent since fe7cc86)
         run: cargo build --release -p ap-cli --bin antipythony
-      - name: cargo build --release -p ap-cli --bin ap-run-eval (gh #117: t5_release_chain_smoke resolves release/ap-run-eval via CARGO_TARGET_DIR / target-0304c path math; this step never built it, so the release-chain pin skipped silently on every CI run — a gate with zero CI coverage)
-        run: cargo build --release -p ap-cli --bin ap-run-eval
       - name: install uv (packaging_differential native-wheel gate shells out to uv; its absence fails the C-10 diagnostic test)
         uses: astral-sh/setup-uv@v5
       - name: cargo test

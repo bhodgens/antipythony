@@ -159,21 +159,7 @@ fn temp_of_inst(i: &crate::cfg::Inst) -> crate::cfg::TempId {
         Inst::MatchExc(_, _, dst) => *dst,
         Inst::StageExc(dst) => *dst,
         Inst::Print(v) => *v,
-        // L2: the iterator protocol insts (and their result temps) were
-        // falling into the catch-all `TempId(0)`, so `num_slots` could
-        // undercount a maximal iterator dst temp and read `ctx.slots` out
-        // of range.
-        Inst::IterNew(src, dst) => pick(&[*src, *dst]),
-        Inst::IterNext(it, dst, st) => pick(&[*it, *dst, *st]),
-        // No temp operands or defs. Listed explicitly (no catch-all) so a
-        // future Inst addition is a compile error here, never a silent
-        // TempId(0) that under-counts the slot space.
-        Inst::PushExcInfo(_)
-        | Inst::PopExcInfo(_)
-        | Inst::ClearExc
-        | Inst::Reraise
-        | Inst::SuspendMarker
-        | Inst::OsrPoll => crate::cfg::TempId(0),
+        _ => crate::cfg::TempId(0),
     }
 }
 

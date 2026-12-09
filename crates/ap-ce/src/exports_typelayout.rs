@@ -145,7 +145,7 @@ const fn w(off: usize) -> usize {
     off / 8
 }
 
-pub const LAYOUT_NAMES: [&str; 33] = [
+pub const LAYOUT_NAMES: [&str; 28] = [
     "PyTuple_Type",
     "PyType_Type",
     "PyBaseObject_Type",
@@ -176,15 +176,6 @@ pub const LAYOUT_NAMES: [&str; 33] = [
     "PyClassMethod_Type",
     "PyStaticMethod_Type",
     "PyInstanceMethod_Type",
-    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
-    // band — the flat-namespace undefined symbols the wheel needs (probed
-    // live: nm -u numpy/_core/_multiarray_umath.so vs our exports). Probed
-    // CPython 3.14.7 arm64 tp_basicsize via id(tp)+32 read.
-    "PyDictProxy_Type",
-    "PyGetSetDescr_Type",
-    "PyMemberDescr_Type",
-    "PyMethodDescr_Type",
-    "PyObject_Type",
 ];
 
 fn name_index(name: &str) -> Option<usize> {
@@ -223,12 +214,6 @@ fn basicsize(name: &str) -> u64 {
         "PyClassMethod_Type" => 32,
         "PyStaticMethod_Type" => 32,
         "PyInstanceMethod_Type" => 24,
-        // ---- T5 docstr sibling band (probed live 2026-12-01, id(tp)+32) ----
-        "PyDictProxy_Type" => 48,
-        "PyGetSetDescr_Type" => 48,
-        "PyMemberDescr_Type" => 48,
-        "PyMethodDescr_Type" => 56,
-        "PyObject_Type" => 16,
         _ => 16,
     }
 }
@@ -265,12 +250,6 @@ fn python_name(name: &str) -> &'static str {
         "PyClassMethod_Type" => "classmethod",
         "PyStaticMethod_Type" => "staticmethod",
         "PyInstanceMethod_Type" => "instancemethod",
-        // ---- T5 docstr sibling band (CPython tp_name values) ----
-        "PyDictProxy_Type" => "mappingproxy",
-        "PyGetSetDescr_Type" => "getset_descriptor",
-        "PyMemberDescr_Type" => "member_descriptor",
-        "PyMethodDescr_Type" => "method_descriptor",
-        "PyObject_Type" => "object",
         _ => "object",
     }
 }
@@ -415,16 +394,10 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// the +0x130 word; a zero slot is `blr` through NULL (the pc=0 SIGSEGV
 /// inside type_caster_generic::cast under the torch enum registration).
 /// CPython semantics (probed live 3.14.7): EVERY slot in the family is
-/// non-null after FromSpec/Ready (inherited from object).
-/// gh #103 (CE-04) correction: the alloc/new signature pun does NOT hold
-/// when a normal 3-arg tp_new call lands on the allocfunc — the args-tuple
-/// POINTER arrives in the nitems register and the allocator multiplies
-/// basicsize by it (huge-alloc attempt; the layout-error fallback then
-/// silently answers a too-small 64-byte block = data corruption, not a
-/// failure). tp_alloc (+0x130, (type, nitems)) keeps heaptype_tp_alloc;
-/// tp_new (+0x138, (type, args, kwds)) gets the dedicated 3-arg face
-/// `heaptype_tp_new_face` below. init/free/dealloc keep the safe-noop
-/// (tp_init's int-0-success pun: NULL == 0 == success).
+/// non-null after FromSpec/Ready (inherited from object). The same pointer
+/// seeds alloc (+0x130, (type, nitems)) and new (+0x138, (type, args,
+/// kwds)) — the signature pun holds at the ABI level; init/free/dealloc get
+/// the safe-noop (tp_init's int-0-success pun: NULL == 0 == success).
 pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     use std::sync::atomic::AtomicU64;
     // t5-heapaudit: the INSTANCE face — allocations through a heaptype
@@ -434,12 +407,11 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     // make_static_property_type TYPE face — mints type blocks that to_value
     // answers with a class Value).
     let alloc_fn = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
-    let new_fn = heaptype_tp_new_face as *const () as u64;
     let noop_fn = heaptype_slot_noop as *const () as u64;
     for (off, v) in [
         (0x128usize, noop_fn), // tp_init
         (0x130, alloc_fn),     // tp_alloc — THE gh #82 slot
-        (0x138, new_fn),       // tp_new — real (type, args, kwds) face (gh #103)
+        (0x138, alloc_fn),     // tp_new (the alloc pun)
         (0x140, noop_fn),      // tp_free
         (48, noop_fn),         // tp_dealloc
     ] {
@@ -458,30 +430,6 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
         std::ptr::write_unaligned(raw.add(0x150) as *mut AtomicU64, AtomicU64::new(tup as u64));
         std::ptr::write_unaligned(raw.add(0x158) as *mut AtomicU64, AtomicU64::new(tup as u64));
     }
-}
-
-/// gh #103 (CE-04): the real tp_new (+0x138) face for seeded heaptype
-/// blocks. CPython's contract is `PyObject *(*)(PyTypeObject *type,
-/// PyObject *args, PyObject *kwds)`; the previous seed reused the
-/// allocfunc `heaptype_tp_alloc` (second parameter `Py_ssize_t nitems`),
-/// so a normal 3-arg call read the args-tuple POINTER as the item count:
-/// `basicsize * nitems` overflows into a huge alloc, whose layout-error
-/// fallback silently answers a 64-byte block (short write = corruption,
-/// not failure). exports_pyfunc's correct 3-arg `heaptype_tp_new` is
-/// module-private (and exports_pyfunc.rs is a separate fix lane), so this
-/// module carries its own thin wrapper: map (type, args, kwds) to the
-/// shared allocator with nitems=0 — CPython's PyType_GenericNew is exactly
-/// `tp_alloc(type, 0)` for fixed-size heap types, and the args/kwds are
-/// legitimately ignored at this face (init does the construction work;
-/// our tp_init is the safe-noop per the ce-handle static dialect).
-/// # Safety
-/// FFI slot — forwards to heaptype_tp_alloc's documented FFI contract.
-unsafe extern "C" fn heaptype_tp_new_face(
-    type_cell: crate::ffi_types::PyObjPtr,
-    _args: crate::ffi_types::PyObjPtr,
-    _kwds: crate::ffi_types::PyObjPtr,
-) -> crate::ffi_types::PyObjPtr {
-    crate::exports_pyfunc::heaptype_tp_alloc(type_cell, 0)
 }
 
 /// A leaked CPython-layout tuple block: ob_refcnt=immortal, ob_type=&tuple
@@ -724,8 +672,7 @@ mod tests {
 
     #[test]
     fn round2_cell_is_the_type_object() {
-        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
-            std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         let cell_addr = cells.as_ptr() as usize;
         // THE round-1 crash shape, verbatim: ldp x9,x10,[x8,#0x68] where
@@ -752,8 +699,7 @@ mod tests {
 
     #[test]
     fn every_layout_populated() {
-        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
-            std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         for i in 0..cells.len() {
             let a = cells.as_ptr() as usize + i * std::mem::size_of::<TypeLayoutCell>();

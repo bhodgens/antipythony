@@ -346,55 +346,6 @@ const PENDING_BATCH: usize = 2048;
 /// seqs as a contiguous run starting at the next global seq.
 static PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// OBJ-M3 (bughunt 2026-12-01): RAII guard for the FLUSHING re-entrancy gate.
-/// The old code set the flag at `flush_pending`'s head and cleared it at three
-/// separate return sites; a panic in the flush ladder (a `__del__`/capsule
-/// destructor / gc.callback that unwinds) skipped the clear, so FLUSHING
-/// stayed true forever and every later `flush_pending` on that thread
-/// silently returned — a permanent registration disable. Drop clears on EVERY
-/// exit, panic included. `new()` returns `None` when already flushing (the
-/// re-entrant inner call), matching the old `if FLUSHING.get() { return; }`.
-struct FlushingGuard;
-impl FlushingGuard {
-    fn new() -> Option<Self> {
-        FLUSHING.with(|f| {
-            if f.get() {
-                None
-            } else {
-                f.set(true);
-                Some(FlushingGuard)
-            }
-        })
-    }
-}
-impl Drop for FlushingGuard {
-    fn drop(&mut self) {
-        FLUSHING.with(|f| f.set(false));
-    }
-}
-
-/// OBJ-M2 (bughunt 2026-12-01): put a detached batch BACK on this thread's
-/// ledger instead of dropping it. `flush_pending`'s re-entrant branch used to
-/// `return` with a batch its caller had already `mem::take`n out of PENDING,
-/// silently discarding those rows (drained worker registrations then became
-/// invisible to the collector forever, leaking cycles). Re-queueing defers
-/// them to the next `flush_all_pending` / threshold flush — the same
-/// "seen by the NEXT pass" contract the mid-collect suppress path already
-/// documents at flush_pending's head.
-fn requeue_pending(batch: &[PendingRow]) {
-    if batch.is_empty() {
-        return;
-    }
-    PENDING.with(|p| {
-        let mut p = p.borrow_mut();
-        p.extend(batch.iter().map(|r| PendingRow {
-            addr: r.addr,
-            seq: r.seq,
-            value: r.value.clone(),
-        }));
-    });
-}
-
 /// A ledger-resident address: registered-in-waiting. Observers
 /// (is_tracked/weakref_alive/get_objects) MUST see these — a fresh container
 /// held by Python is tracked from the mint (gc007).
@@ -409,11 +360,6 @@ fn pending_contains(addr: usize) -> bool {
 /// enumerate (get_objects). Empty for other threads' rows — enumeration
 /// semantics: CPython's get_objects reports objects visible to THIS thread's
 /// heap view; cross-thread rows are reported when their owner flushes.
-/// OBJ-L2 (bughunt 2026-12-01): get_objects now walks PENDING with a
-/// registry-deduped filter instead of calling this, so the plain enumerator
-/// has no caller — kept (allow(dead_code)) as a documented seam rather than
-/// deleted, to minimize merge churn against sibling fix-waves.
-#[allow(dead_code)]
 fn pending_values() -> Vec<Value> {
     PENDING.with(|p| p.borrow().iter().map(|r| r.value.clone()).collect())
 }
@@ -481,15 +427,10 @@ fn flush_pending(batch: &[PendingRow]) {
     // are seen by the NEXT pass — the pre-existing suppress_registration
     // rule. Plain get() (never replace(false): the owner below holds the
     // flag for the whole flush).
-    // OBJ-M2/M3 (bughunt 2026-12-01): the gate now RAII-owns the flag and, on
-    // re-entry, RE-QUEUES the already-detached batch instead of dropping it.
-    let _flushing = match FlushingGuard::new() {
-        Some(g) => g,
-        None => {
-            requeue_pending(batch);
-            return;
-        }
-    };
+    if FLUSHING.with(|f| f.get()) {
+        return;
+    }
+    FLUSHING.with(|f| f.set(true));
     let run_start = PENDING_SEQ.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut young_new: Vec<usize> = Vec::new();
     let mut inserted: usize = 0;
@@ -578,7 +519,7 @@ fn flush_pending(batch: &[PendingRow]) {
     // -> collect_gen -> COLLECT.lock wait). The rows ledger on; the next
     // collect after the pass sees them.
     if suppress {
-        // _flushing (FlushingGuard) clears the flag on drop.
+        FLUSHING.with(|f| f.set(false));
         return;
     }
     let (t0, t1, t2) = *thresholds().lock().unwrap_or_else(|p| p.into_inner());
@@ -589,7 +530,7 @@ fn flush_pending(batch: &[PendingRow]) {
         );
     }
     if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) || t0 == 0 || n < t0 {
-        // _flushing (FlushingGuard) clears the flag on drop.
+        FLUSHING.with(|f| f.set(false));
         return;
     }
     ALLOC_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -615,23 +556,16 @@ fn flush_pending(batch: &[PendingRow]) {
         GEN0_COUNT.store(g0 + 1, std::sync::atomic::Ordering::Relaxed);
         collect_gen(0);
     }
-    // _flushing (FlushingGuard) clears the flag on drop.
+    FLUSHING.with(|f| f.set(false));
 }
 
 pub fn gc_tracked_len() -> usize {
-    // OBJ-L2 (bughunt 2026-12-01): a re-registered address can sit in BOTH
-    // the pending ledger and the registry (gc_register pushes a row for an
-    // object that already has a registry entry; flush_pending skips the
-    // re-insert but the row was already counted). Dedupe by excluding pending
-    // rows whose address is already registered, so each address counts once.
-    let reg = reg_state().lock().unwrap_or_else(|p| p.into_inner());
-    let overlap = PENDING.with(|p| {
-        p.borrow()
-            .iter()
-            .filter(|r| reg.registry.contains_key(&r.addr))
-            .count()
-    });
-    pending_len() + reg.registry.len() - overlap
+    pending_len()
+        + reg_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .registry
+            .len()
 }
 
 /// 02.09b: TEST-ONLY registry reset. The collector state is process-global
@@ -1087,47 +1021,45 @@ fn mark_reachable_scoped(
     // referenced iff sc - 1 (registry) > internal (graph edges): something
     // outside the tracked graph (root dict, live frame, native stack
     // temporary) holds a reference. Scoped mode: iterate SCOPE addrs only.
-    // Plan 10 S2 slice 2/3: capsule objects and transient-CE payloads carry
-    // an immortal ce-handle clone (a capsule's own pinning handle; a borrowed
-    // from_value payload) that is never freed, so their strong count has a
-    // permanent +1 the subtract-refs invariant cannot attribute to the
-    // registry.
-    // OBJ-H2 (bughunt 2026-12-01): the old code SKIPPED the seed outright
-    // (`continue`) for those objects, which also suppressed the seed when the
-    // object's ONLY strong ref is a live frame local — gcsupport's
-    // weakbridge_frame_values feeds NO frame roots, so this seed is the sole
-    // catch for "live frame / native stack temporary". That is unsound:
-    // such an object was judged garbage and prematurely finalized. Instead of
-    // skipping, DISCOUNT the immortal ref from the threshold: an entry seeds
-    // iff `sc > internal + 1 (registry) + immortal`. A capsule/CE-fronted
-    // object held solely by a frame local now reads sc = internal + 1 + 1
-    // (frame) + 1 (handle) and still seeds; one with no external ref reads
-    // sc = internal + 1 + 1 and correctly does not (CPython del semantics the
-    // weakref tier pins). Stacked handle clones only OVER-count the discount
-    // (conservative: errs toward keeping the object alive, never toward an
-    // early free).
+    // Plan 10 S2 slice 2: capsule objects NEVER seed as
+    // externally-referenced. The ce ownership model leaks one Arc per
+    // C-side handle (never freed), so a capsule's strong count includes
+    // that immortal ref forever — the subtract-refs invariant cannot see
+    // the Python-side del. Capsules cannot participate in cycles (their
+    // attrs reference only the name string + raw ints) and nothing is
+    // kept alive THROUGH a capsule, so skipping the seed is sound: the
+    // capsule is judged garbage exactly when no root-reachable object
+    // points at it (CPython semantics).
     let is_capsule = |v: &Value| {
         matches!(
             v,
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule"
         )
     };
-    // The immortal ce-handle clone present on a capsule or a CE-fronted
-    // payload: exactly one per object under the "handles are never freed"
-    // ownership model the seeding comments above rely on.
-    let handle_discount = |addr: usize, v: &Value| -> usize {
-        if is_capsule(v) || transient_ce_fronted(addr) {
-            1
-        } else {
-            0
-        }
-    };
+    // Plan 10 S2 slice 3 (weakref tier): objects fronted by TRANSIENT ce
+    // handles don't seed either. The ce from_value mints a strong Gc
+    // clone into the handle payload (the faithful-handle contract) for
+    // every handle->C projection; that clone bumps the target's strong
+    // count for the handle's lifetime, which would read as an external
+    // reference forever (handles are never freed). CPython's borrowed-
+    // handle convention says a PyObject* the extension didn't INCREF'd
+    // keeps nothing alive — so the bridge notes each projection here and
+    // the seeding skips those targets exactly like capsules (an object
+    // with a live strong ref from a REAL root still seeds through that
+    // root; one projected only into C reads garbage — the CPython del
+    // semantics the weakref tier pins).
     match scope {
         None => {
             for (addr, t) in registry.iter() {
+                if is_capsule(&t.value) {
+                    continue;
+                }
+                if transient_ce_fronted(*addr) {
+                    continue;
+                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
-                if sc > internal + 1 + handle_discount(*addr, &t.value) {
+                if sc > internal + 1 {
                     queue.push(*addr);
                 }
             }
@@ -1137,9 +1069,15 @@ fn mark_reachable_scoped(
                 let Some(t) = registry.get(addr) else {
                     continue;
                 };
+                if is_capsule(&t.value) {
+                    continue;
+                }
+                if transient_ce_fronted(*addr) {
+                    continue;
+                }
                 let sc = strong_count_of(&t.value);
                 let internal = counts.get(addr).copied().unwrap_or(0);
-                if sc > internal + 1 + handle_discount(*addr, &t.value) {
+                if sc > internal + 1 {
                     queue.push(*addr);
                 }
             }
@@ -1385,25 +1323,6 @@ static COLLECT: Mutex<()> = Mutex::new(());
 /// garbage nobody touches), but the walk no longer touches the whole
 /// registry, so N allocations cost O(N) total instead of O(N²). Full
 /// passes (generation >= 1) scan everything, exactly as before.
-thread_local! {
-    /// OBJ-M3 (bughunt 2026-12-01): moved to module scope so the RAII guard's
-    /// Drop can reach it. Same-thread collect re-entry flag (C2).
-    static COLLECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// OBJ-M3 (bughunt 2026-12-01): RAII guard for the COLLECTING gate. The old
-/// set/clear pair skipped the clear when the pass unwound — a `__del__` /
-/// capsule destructor / gc.callback panicking inside collect_gen_guarded
-/// while user finalizers run leaves COLLECTING true forever, so every later
-/// collect_gen on that thread returns 0 (permanent GC disable). Drop clears
-/// on every exit, panic included.
-struct CollectingGuard;
-impl Drop for CollectingGuard {
-    fn drop(&mut self) {
-        COLLECTING.with(|c| c.set(false));
-    }
-}
-
 pub fn collect_gen(generation: usize) -> usize {
     // C2 (bughunt 2026-11-27): a `__del__` that calls gc.collect() runs INSIDE
     // call_del_finalizer while this thread holds COLLECT — locking it again
@@ -1411,12 +1330,16 @@ pub fn collect_gen(generation: usize) -> usize {
     // Same-thread re-entry returns 0 (the outer pass owns the sweep; nothing
     // new was traced since it started). Other threads still serialize on
     // COLLECT as before.
+    thread_local! {
+        static COLLECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     if COLLECTING.with(|c| c.get()) {
         return 0;
     }
     COLLECTING.with(|c| c.set(true));
-    let _collecting = CollectingGuard;
-    collect_gen_guarded(generation)
+    let result = collect_gen_guarded(generation);
+    COLLECTING.with(|c| c.set(false));
+    result
 }
 
 fn collect_gen_guarded(generation: usize) -> usize {
@@ -1519,14 +1442,6 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     // C3: FROZEN is probed under a short borrow (no user code runs inside
     // this block — registry/SEQ_OF reads only). The old per-pass
     // `f.borrow().clone()` was an O(heap) HashSet copy on every collect.
-    // L3 (bughunt 2026-12-01, DOCUMENTED, NOT REORDERED — pre-existing at
-    // base): this block takes FROZEN then REG_STATE; the full-pass retain
-    // below takes REG_STATE then FROZEN. A latent ABBA inversion. Not
-    // reachable at HEAD: every path that holds either lock here runs under
-    // the COLLECT mutex (collect_gen_guarded) or a single short borrow with
-    // no user code between (freeze/unfreeze never hold both), so the two
-    // orders are serialized by COLLECT. Any future caller that takes one of
-    // these locks OUTSIDE COLLECT must pick a single global order first.
     {
         let frozen = frozen().lock().unwrap_or_else(|p| p.into_inner());
         let st = reg_state().lock().unwrap_or_else(|p| p.into_inner());
@@ -1754,14 +1669,6 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
             st.mid.clear();
         }
     }
-    // OBJ-M1 (bughunt 2026-12-01): the transient-CE payload table has NO
-    // other caller — without this it grew unbounded AND a stale address
-    // permanently suppressed seeding (address recycling then wrongly
-    // seed-skipped a live successor). Clear it once per completed sweep, as
-    // its doc comment always claimed. Rows are re-noted on the next
-    // handle->Value projection, so a still-live transient payload is
-    // discounted again by the next pass's mark_reachable.
-    transient_ce_clear();
     garbage.len()
 }
 
@@ -1929,21 +1836,7 @@ pub fn stats() -> GcStats {
 /// hp-nursery: ledger-resident fresh containers are enumerated too (they
 /// are Python-visible allocations from the mint; gc013/gc020 count fence).
 pub fn get_objects() -> Vec<Value> {
-    // OBJ-L2 (bughunt 2026-12-01): dedupe against the registry exactly as
-    // gc_tracked_len now does — the internal fence (gc_invariants: get_objects
-    // .len() == gc_tracked_len()) must hold under re-registration overlap, and
-    // CPython's get_objects never lists an object twice. addr-0 (scalar) rows
-    // are never registry keys, so they are unaffected.
-    let mut out = {
-        let st = reg_state().lock().unwrap_or_else(|p| p.into_inner());
-        PENDING.with(|p| {
-            p.borrow()
-                .iter()
-                .filter(|r| !st.registry.contains_key(&r.addr))
-                .map(|r| r.value.clone())
-                .collect::<Vec<Value>>()
-        })
-    };
+    let mut out: Vec<Value> = pending_values();
     out.extend(
         reg_state()
             .lock()
@@ -1965,28 +1858,8 @@ pub fn get_object_by_addr(addr: usize) -> Option<Value> {
     if addr == 0 {
         return None;
     }
-    // OBJ-L2 (bughunt 2026-12-01): the pending arm used to clone the row's
-    // Value unconditionally — bumping a dead row's strong count from 1 to 2
-    // and defeating flush_pending's dying-young shortcut (sc == 1 at flush
-    // => provably unreachable, skipped from the registry) for every address
-    // any observer probed before its flush. Honor the same liveness rule the
-    // weakref surface documents below (rule (c)): a row holding the ONLY
-    // strong clone means no external holder — report not-found INSTEAD OF
-    // CLONING (the count is read on the row's own value, before any probe
-    // clone, or the probe itself would flip 1 -> 2). Registry rows are
-    // unaffected (the registry always holds one clone by design; the caller
-    // needs it).
-    let pending_live = PENDING.with(|p| {
-        p.borrow()
-            .iter()
-            .find(|r| r.addr == addr)
-            .map(|r| strong_count_of(&r.value) > 1)
-    });
-    if let Some(live) = pending_live {
-        if live {
-            return pending_value_by_addr(addr);
-        }
-        return None;
+    if let Some(v) = pending_value_by_addr(addr) {
+        return Some(v);
     }
     reg_state()
         .lock()

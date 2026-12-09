@@ -71,18 +71,6 @@ pub struct ExecCtx {
     pub pending_exc: Option<PyException>,
     /// Open exception-region stack (PushExcInfo/PopExcInfo discipline).
     pub exc_stack: Vec<u32>,
-    /// #166: the in-flight-exception snapshot captured when each protected
-    /// region was ENTERED (parallel to `exc_stack`; pushed by `h_push_exc`,
-    /// popped by `h_pop_exc`). A handler entry pops its region's record,
-    /// and the snapshot that region entered with is the "previous
-    /// exception" CPython's POP_EXCEPT restores when the handler completes
-    /// — instead of clearing an OUTER in-flight exception.
-    pub saved_exc_stack: Vec<Option<PyException>>,
-    /// #166: the entry snapshot of the region record most recently popped
-    /// (`h_pop_exc`). `h_clear_exc` restores `pending_exc` from it, so a
-    /// nested handler completion cannot destroy an enclosing handler's
-    /// (helper-represented) in-flight exception.
-    pub saved_pending_exc: Option<PyException>,
     /// The exception object bound by MatchExc (host reads for `as n`).
     pub matched_exc: Option<PyException>,
     /// stdout accumulator (h_print writes; the host drains).
@@ -113,8 +101,6 @@ impl ExecCtx {
             ret: Value::None,
             pending_exc: None,
             exc_stack: Vec::new(),
-            saved_exc_stack: Vec::new(),
-            saved_pending_exc: None,
             matched_exc: None,
             out: Vec::new(),
             host,
@@ -556,11 +542,6 @@ pub extern "C" fn h_print(ctx: &mut ExecCtx, v: u32) -> HelperStatus {
 /// PushExcInfo: open a protected region.
 #[export_name = "apjit_h_push_exc"]
 pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
-    // #166: capture the exception state this region ENTERS with (the
-    // enclosing handler's in-flight exception, or None) — the "previous
-    // exception" CPython's PUSH_EXC_INFO/POP_EXCEPT pair saves and
-    // restores, so a nested handler completion cannot destroy it.
-    ctx.saved_exc_stack.push(ctx.pending_exc.clone());
     ctx.exc_stack.push(region);
     0
 }
@@ -571,18 +552,10 @@ pub extern "C" fn h_push_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
 pub extern "C" fn h_pop_exc(ctx: &mut ExecCtx, region: u32) -> HelperStatus {
     // Pop down to (and including) `region`; mismatch = internal bug, but
     // fail-closed: report as a runtime error, never continue silently.
-    let saved = ctx.saved_exc_stack.pop().flatten();
     match ctx.exc_stack.pop() {
-        Some(r) if r == region => {
-            // #166: the record is gone; surface the snapshot it entered
-            // with so a completing handler can restore it (POP_EXCEPT).
-            ctx.saved_pending_exc = saved;
-            0
-        }
+        Some(r) if r == region => 0,
         other => {
             ctx.exc_stack = Vec::new();
-            ctx.saved_exc_stack = Vec::new();
-            ctx.saved_pending_exc = None;
             park_exc(
                 ctx,
                 PyException::new(
@@ -631,17 +604,7 @@ pub extern "C" fn h_stage_exc(ctx: &mut ExecCtx, dst: u32) -> HelperStatus {
 /// a LATER bare `raise` (or a later try's dispatch) would re-raise it.
 #[export_name = "apjit_h_clear_exc"]
 pub extern "C" fn h_clear_exc(ctx: &mut ExecCtx) -> HelperStatus {
-    // #166: CPython's POP_EXCEPT RESTORES the exception state that was in
-    // effect before this handler (the enclosing handler's in-flight
-    // exception, or None) rather than wiping all state. The region's entry
-    // snapshot was captured by `h_push_exc` and surfaced by `h_pop_exc` at
-    // the handler entry (`saved_pending_exc`). Restoring it keeps an OUTER
-    // helper-represented exception alive across a nested inner try/except
-    // — a bare `raise` after the inner handler must still re-raise the
-    // outer exception — while a top-level handler still clears to `None`
-    // (its region entered with nothing in flight), so a later bare `raise`
-    // is still `RuntimeError`.
-    ctx.pending_exc = ctx.saved_pending_exc.take();
+    ctx.pending_exc = None;
     ctx.ret = Value::None;
     ctx.matched_exc = None;
     0

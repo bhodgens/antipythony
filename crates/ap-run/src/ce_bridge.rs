@@ -193,19 +193,8 @@ unsafe extern "C" fn runtime_pycall(
     // gh #100: block-face-aware — a tuple BLOCK (PyTuple_New face) has no
     // CeObject payload at +0x10; a direct borrow here locked the block's
     // ob_size word as an RwLock state (the descfunc mint_call hang).
-    // gh #144 (RT-08): NULL/minted gate FIRST, the same one tuple_arg_values
-    // (ce_bridge.rs:91) got from MED-7. PyObject_Call forwards `args`
-    // unvalidated, so a C caller passing NULL or a foreign (unminted)
-    // pointer used to reach tuple_payload_handles' raw CeObject deref (UB)
-    // on the non-block path. Minted covers BOTH plain tuple tokens and the
-    // PyTuple_New block face (both note_minted); anything else degrades to
-    // "no positional args" — the sibling property-path posture.
-    let arg_handles: Vec<CeHandle> = if !args.is_null() && ap_ce::state::is_minted(args as CeHandle)
-    {
-        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let arg_handles: Vec<CeHandle> =
+        ap_ce::exports_pyfunc::tuple_payload_handles(args as CeHandle).unwrap_or_default();
     let arg_vals: Vec<Value> = arg_handles
         .iter()
         .filter_map(|h| ap_ce::value_conv::to_value(*h))
@@ -727,135 +716,15 @@ pub fn call_ce_module_fn(module: &str, fname: &str, args: &[Value]) -> Option<Re
     if std::env::var_os("APX_CE_TRACE").is_some() {
         eprintln!("[ap-ce] module_fn {module}.{fname} nargs={}", args.len());
     }
-    // gh #106 (CE-07): a `__pycmethod__.<name>#<idx>` marker carries the
-    // minted block's method-registry ROW identity through the conversion
-    // (the old name-only marker dispatched EVERY equal-named PyCMethod to
-    // the first matching registry row, and manufactured `self` from a
-    // module named `__pycmethod__` that PyCMethod_New never installs — the
-    // passed m_self arrived as Py_None). Resolve the row by index, take
-    // the callback from the ROW (the identity source), and pass the
-    // BLOCK's real m_self word as the C self.
-    let (row_idx, bare_fname): (Option<usize>, &str) = if module == "__pycmethod__" {
-        match fname.rsplit_once('#') {
-            Some((base, idx)) => (idx.parse::<usize>().ok(), base),
-            None => (None, fname),
-        }
-    } else {
-        (None, fname)
-    };
-    if let Some(idx) = row_idx {
-        let row = ap_ce::method_registry()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(idx)
-            .cloned();
-        if let Some(rec) = row {
-            let block = ap_ce::exports_pyfunc::pycmethod_block_for_index(idx);
-            let real_self = block
-                .map(|b| ap_ce::exports_pyfunc::pycmethod_block_self(b))
-                .unwrap_or(0);
-            return Some((|| {
-                // The C self: the block's m_self (the pybind capsule the
-                // callback reads). NULL self falls back to the fabricated
-                // module handle ONLY as the pre-fix posture (a NULL
-                // PyCFunction object's C self is Py_None, and the runtime
-                // has no capsule handle model — the address is passed
-                // verbatim for a non-zero m_self).
-                let self_h: PyObjPtr = if real_self != 0 {
-                    real_self as PyObjPtr
-                } else {
-                    from_value(&Value::None) as PyObjPtr
-                };
-                let args_h = args_to_handle(args);
-                let flags = rec.flags;
-                let f = rec.f;
-                // LOW-14 prototype selection stays; METH_METHOD defs whose
-                // row was minted through PyCMethod_New(type_=NULL) are
-                // plain-PyCFunction-ABI in practice (the S0 shape), but a
-                // genuine defining-class arity stays unsupported.
-                let abi = fastcall_abi(flags);
-                if flags & 0x80 != 0 {
-                    if abi == FastcallAbi::MethodUnsupported {
-                        return Err(raise(
-                            "NotImplementedError",
-                            "METH_METHOD (PyCMethod) module functions are not supported on this backend",
-                        ));
-                    }
-                    let vec: Vec<ap_ce::ffi_types::PyObjPtr> = args
-                        .iter()
-                        .map(|v| from_value(v) as ap_ce::ffi_types::PyObjPtr)
-                        .collect();
-                    // SAFETY: f is a registered C fn pointer whose def
-                    // flags carry METH_FASTCALL; the vector outlives the
-                    // call; self_h is the minted block's own m_self word.
-                    let r = unsafe {
-                        match abi {
-                            FastcallAbi::FastWithKw => {
-                                let fast: ap_ce::ffi_types::FastcallRaw =
-                                    std::mem::transmute::<
-                                        ap_ce::ffi_types::PyCFunctionRaw,
-                                        ap_ce::ffi_types::FastcallRaw,
-                                    >(f);
-                                fast(
-                                    self_h as PyObjPtr,
-                                    vec.as_ptr(),
-                                    vec.len() as isize,
-                                    std::ptr::null_mut(),
-                                )
-                            }
-                            _ => {
-                                let fast: FastcallRawNoKw = std::mem::transmute::<
-                                    ap_ce::ffi_types::PyCFunctionRaw,
-                                    FastcallRawNoKw,
-                                >(f);
-                                fast(self_h as PyObjPtr, vec.as_ptr(), vec.len() as isize)
-                            }
-                        }
-                    };
-                    let label = format!(
-                        "<built-in function {}>",
-                        bare_fname.rsplit('.').next().unwrap_or(bare_fname)
-                    );
-                    if r.is_null() {
-                        if let Some((class, msg)) = err_take() {
-                            return Err(raise(&class, msg));
-                        }
-                        return Err(raise(
-                            "SystemError",
-                            format!("{label} returned NULL without setting an exception"),
-                        ));
-                    }
-                    return handle_to_result(r as CeHandle, &label);
-                }
-                // SAFETY: METH_VARARGS-style handle ABI (self, args), the
-                // generic row-call shape.
-                let r = unsafe { (f)(self_h as PyObjPtr, args_h as PyObjPtr) };
-                let label = format!(
-                    "<built-in function {}>",
-                    bare_fname.rsplit('.').next().unwrap_or(bare_fname)
-                );
-                if r.is_null() {
-                    if let Some((class, msg)) = err_take() {
-                        return Err(raise(&class, msg));
-                    }
-                    return Err(raise(
-                        "SystemError",
-                        format!("{label} returned NULL without setting an exception"),
-                    ));
-                }
-                handle_to_result(r as CeHandle, &label)
-            })());
-        }
-    }
     // Plan 10.04: nested ce module fns (pydantic_core.core_schema.__getattr__)
     // arrive with fname = "<submod>.<fn>" after the dotted split; the registry
     // row keys on the FULL module name. Re-split once when the flat lookup
     // misses.
-    let (flags, f) = ap_ce::api::find_method(module, bare_fname).or_else(|| {
+    let (flags, f) = ap_ce::api::find_method(module, fname).or_else(|| {
         // Nested ce module fns ("a.b.c.fn" after the dotted split leaves
         // fname="b.c.fn" with module="a"): the registry row keys on the
         // FULL module name + leaf — reassemble every prefix candidate.
-        bare_fname
+        fname
             .rsplit_once('.')
             .and_then(|(prefix, leaf)| ap_ce::api::find_method(&format!("{module}.{prefix}"), leaf))
     })?;

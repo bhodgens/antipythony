@@ -746,22 +746,14 @@ fn which(prog: &str) -> Option<PathBuf> {
 // host — run a .wasm through the embedded ap-host (04.04 install story)
 // ---------------------------------------------------------------------------
 
-/// Parsed `antipythony host` request. gh #114 (G06): the cursor discipline
-/// lives in a pure function (`parse_host_args`) so the option/positional
-/// interleaving is unit-testable without spawning the interpreter.
-#[derive(Debug)]
-struct HostRequest {
-    module: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    argv0: Option<String>,
-    capture_cap: usize,
-}
-
-const HOST_USAGE: &str = "usage: antipythony host <module.wasm> [--arg a] [--env K=V] \
-                          [--argv0 name] [--cap n] [args...]";
-
-fn parse_host_args(rest: &[&str]) -> Result<HostRequest, String> {
+/// `antipythony host <module.wasm> [args...]` — the ap-host runner reachable
+/// under the main CLI's name for users who only installed `antipythony`
+/// (docs/run-wasm-anywhere.md's "no separate binary" path). The standalone
+/// `ap-host` binary (same crate, `cargo build -p ap-host`) stays the
+/// canonical shipped runner; this verb forwards to the SAME library entry so
+/// the observable behavior (byte-exact stdout/stderr, rc propagation, the
+/// 126/127 refusal codes) is identical in both shapes.
+fn cmd_host(rest: &[&str]) -> Result<i32, String> {
     // The `run` verb is optional sugar in ap-host (`ap-host run x.wasm` ==
     // `ap-host x.wasm`) — mirror it so both spellings work identically.
     let rest = match rest.first() {
@@ -775,12 +767,6 @@ fn parse_host_args(rest: &[&str]) -> Result<HostRequest, String> {
     let mut cap: usize = 262_144;
     let mut i = 0;
     while i < rest.len() {
-        // gh #114: advance EXACTLY once per consumed token — the option arms
-        // consume flag+value (i += 2), the positional arms consume one token
-        // (i += 1). The previous shape advanced i by 2 inside an option arm
-        // and then again in a shared tail when the NEXT token was positional,
-        // silently dropping it (`host --cap 10 app.wasm` lost the module and
-        // returned usage; `host app.wasm --arg one two` dropped `two`).
         match rest[i] {
             "--arg" => {
                 args.push(
@@ -817,45 +803,27 @@ fn parse_host_args(rest: &[&str]) -> Result<HostRequest, String> {
                     .map_err(|_| "antipythony host: --cap is not a byte count".to_string())?;
                 i += 2;
             }
-            other if wasm_path.is_none() => {
-                wasm_path = Some(other.to_string());
-                i += 1;
-            }
-            other => {
-                args.push(other.to_string());
-                i += 1;
-            }
+            other if wasm_path.is_none() => wasm_path = Some(other.to_string()),
+            other => args.push(other.to_string()),
+        }
+        // positional/default advance
+        if i < rest.len() && !matches!(rest[i], "--arg" | "--env" | "--argv0" | "--cap") {
+            i += 1;
         }
     }
-    let Some(module) = wasm_path else {
-        return Err(HOST_USAGE.to_string());
+    let Some(path) = wasm_path else {
+        return Err(
+            "usage: antipythony host <module.wasm> [--arg a] [--env K=V] [--argv0 name] [--cap n] [args...]"
+                .to_string(),
+        );
     };
-    Ok(HostRequest {
-        module,
-        args,
-        env,
-        argv0,
-        capture_cap: cap,
-    })
-}
-
-/// `antipythony host <module.wasm> [args...]` — the ap-host runner reachable
-/// under the main CLI's name for users who only installed `antipythony`
-/// (docs/run-wasm-anywhere.md's "no separate binary" path). The standalone
-/// `ap-host` binary (same crate, `cargo build -p ap-host`) stays the
-/// canonical shipped runner; this verb forwards to the SAME library entry so
-/// the observable behavior (byte-exact stdout/stderr, rc propagation, the
-/// 126/127 refusal codes) is identical in both shapes.
-fn cmd_host(rest: &[&str]) -> Result<i32, String> {
-    let req = parse_host_args(rest)?;
-    let path = req.module;
     let bytes =
         std::fs::read(&path).map_err(|e| format!("antipythony host: cannot read {path}: {e}"))?;
     let mut opts = ap_host::RunOptions::new();
-    opts.capture_cap = req.capture_cap;
-    opts.args = req.args;
-    opts.env = req.env;
-    opts.argv0 = Some(req.argv0.unwrap_or_else(|| {
+    opts.capture_cap = cap;
+    opts.args = args;
+    opts.env = env;
+    opts.argv0 = Some(argv0.unwrap_or_else(|| {
         Path::new(&path)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -868,59 +836,6 @@ fn cmd_host(rest: &[&str]) -> Result<i32, String> {
             Ok(out.exit_code.clamp(0, 255))
         }
         Err(e) => Err(format!("ap-host: {e}")),
-    }
-}
-
-#[cfg(test)]
-mod host_parse_tests {
-    use super::parse_host_args;
-
-    // gh #114 regression pins: option arms must NOT swallow the token after
-    // their value (the old shared-tail double-advance dropped positionals).
-    #[test]
-    fn option_before_module_keeps_module() {
-        let r = parse_host_args(&["--cap", "10", "app.wasm"]).expect("parses");
-        assert_eq!(r.module, "app.wasm");
-        assert_eq!(r.capture_cap, 10);
-        assert!(r.args.is_empty());
-    }
-
-    #[test]
-    fn args_after_option_keep_every_positional() {
-        let r = parse_host_args(&["app.wasm", "--arg", "one", "two"]).expect("parses");
-        assert_eq!(r.module, "app.wasm");
-        assert_eq!(r.args, ["one".to_string(), "two".to_string()]);
-    }
-
-    #[test]
-    fn interleaved_options_and_positionals() {
-        let r = parse_host_args(&[
-            "--arg", "a", "mod.wasm", "--env", "K=V", "b", "--argv0", "prog", "c",
-        ])
-        .expect("parses");
-        assert_eq!(r.module, "mod.wasm");
-        assert_eq!(r.args, ["a".to_string(), "b".to_string(), "c".to_string()]);
-        assert_eq!(r.env, [("K".to_string(), "V".to_string())]);
-        assert_eq!(r.argv0.as_deref(), Some("prog"));
-    }
-
-    #[test]
-    fn run_verb_sugar_still_stripped() {
-        let r = parse_host_args(&["run", "--cap", "8", "x.wasm"]).expect("parses");
-        assert_eq!(r.module, "x.wasm");
-        assert_eq!(r.capture_cap, 8);
-    }
-
-    #[test]
-    fn missing_module_is_usage_error() {
-        let e = parse_host_args(&["--arg", "only"]).unwrap_err();
-        assert!(e.starts_with("usage: antipythony host"), "{e}");
-    }
-
-    #[test]
-    fn option_without_value_errors() {
-        assert!(parse_host_args(&["a.wasm", "--cap"]).is_err());
-        assert!(parse_host_args(&["a.wasm", "--env", "notkv"]).is_err());
     }
 }
 

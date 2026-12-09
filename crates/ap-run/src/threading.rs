@@ -1599,8 +1599,6 @@ fn evict_stale_tables_inner() -> usize {
     // rows whose Match object died (replaces the old SRE_TABLE_CAP ledger
     // eviction that invalidated live matches past 1024 mints).
     let _ = crate::sre::sre_match_evict_dead();
-    // #142 (bughunt-2026-12-01): sweep the address-keyed slot-storage registry.
-    let _ = crate::classes::slot_storage_evict_dead();
     // Worker-allocated objects live in the forward channel until drained —
     // sweep after a drain or a live thread-local dict reads "absent".
     let drained = crate::gcsupport::drain_worker_registrations();

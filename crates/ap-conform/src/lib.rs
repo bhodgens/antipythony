@@ -6,6 +6,8 @@
 //! back to `python3`) and under the implementation under test, then compares
 //! stdout bytes, stderr bytes, and exit code.
 
+use std::process::ExitStatus;
+
 /// Outcome kind for a single corpus case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaseOutcome {
@@ -141,151 +143,56 @@ fn is_python_314(program: &str) -> bool {
 ///
 /// S-06-15 (harness contract): BOTH sides launch with a scrubbed environment
 /// - only PATH/HOME pass through, plus the pinned locale LANG=C. LC_* is
-/// excluded on purpose: CPython's UTF-8-mode auto-detection rewrites
-/// LC_CTYPE in its own environment block, so a Python parent leaks it to
-/// children and silently changes their locale. Without the scrub, the
-/// reference and the implementation can run under different effective
-/// locales, and the byte-exact verdict depends on the developer's shell.
-///
-/// G13/G16 (gh #119 / gh #122): every leg goes through the same bounded
-/// spawn/drain machinery (`spawn_bounded`): deadline-bounded pipe joins and
-/// process-group termination, so neither a hanging builder nor a
-/// descendant holding the pipe write-end can wedge the harness past
-/// `timeout`.
+///   excluded on purpose: CPython's UTF-8-mode auto-detection rewrites
+///   LC_CTYPE in its own environment block, so a Python parent leaks it to
+///   children and silently changes their locale. Without the scrub, the
+///   reference and the implementation can run under different effective
+///   locales, and the byte-exact verdict depends on the developer's shell.
 pub fn run_with_timeout(
     program: &str,
     args: &[String],
     script: &str,
     timeout: std::time::Duration,
 ) -> std::io::Result<RunResult> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .arg(script)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env("LANG", "C");
-    spawn_bounded(&mut cmd, timeout)
-}
-
-/// Bounded pipe-drain grace after the direct child is gone (or killed):
-/// the pipes only stay open while a DESCENDANT holds the write end, which
-/// is exactly the G16 hang. 30s is generous for a well-behaved case and
-/// turns "join forever" into a decidable Timeout outcome.
-const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Run an already-configured command with the full timeout contract:
-/// deadline-bounded wait, concurrent (deadline-bounded) pipe drains, and
-/// process-group kill on timeout so descendant holders die with the child.
-///
-/// This is the seam the `--impl-binary` / `--impl-wasm` BUILD steps use too
-/// (G13, gh #119): a hanging compiler/launcher must yield a Timeout verdict
-/// for the case instead of blocking `Command::output()` forever.
-///
-/// `exit_code: None` signals timeout/kill (same contract as before). On the
-/// timeout path the captured bytes are discarded (a partial capture is
-/// never comparable).
-pub fn spawn_bounded(
-    cmd: &mut std::process::Command,
-    timeout: std::time::Duration,
-) -> std::io::Result<RunResult> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::sync::mpsc;
-
-    // G16: put the child in its OWN process group so the timeout kill can
-    // reach descendants that inherited the stdout/stderr pipe handles (a
-    // forked child holding the write end keeps the drain threads past EOF
-    // forever once the direct parent dies). `process_group` is safe std on
-    // unix; on Windows the direct-children-only kill is the documented
-    // fallback (TerminateProcess does not sweep a tree here).
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd
-        // stdin policy is the CALLER's (run_with_timeout inherits, matching
-        // the historical reference/impl legs; the build seams null it in
-        // main.rs so a builder can never block reading a terminal).
+        .env("LANG", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // Pipe-draining threads so the child never blocks on a full pipe. They
-    // report through channels so the joins can BOUND (G16): a thread still
-    // blocked at the deadline yields `None` instead of hanging the harness.
+    // Pipe-draining threads so the child never blocks on a full pipe.
     let mut stdout_handle = child.stdout.take().expect("stdout piped");
     let mut stderr_handle = child.stderr.take().expect("stderr piped");
-    let (otx, orx) = mpsc::channel();
-    let (etx, erx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let stdout_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout_handle.read_to_end(&mut buf);
-        let _ = otx.send(buf);
+        buf
     });
-    std::thread::spawn(move || {
+    let stderr_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr_handle.read_to_end(&mut buf);
-        let _ = etx.send(buf);
+        buf
     });
 
-    let recv_bounded =
-        |rx: mpsc::Receiver<Vec<u8>>, deadline: std::time::Instant| -> Option<Vec<u8>> {
-            let now = std::time::Instant::now();
-            let budget = deadline.saturating_duration_since(now).min(DRAIN_GRACE);
-            rx.recv_timeout(budget).ok()
-        };
-
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status: ExitStatus = loop {
         match child.try_wait()? {
-            Some(status) => {
-                // Direct child exited — but a live descendant may still
-                // hold the pipes open (G16: the OLD unbounded join here
-                // hung forever). Bounded drain, then a hard timeout
-                // verdict if the writers refuse to die.
-                let drain_deadline = std::time::Instant::now() + DRAIN_GRACE;
-                let stdout = recv_bounded(orx, drain_deadline);
-                let stderr = recv_bounded(erx, drain_deadline);
-                match (stdout, stderr) {
-                    (Some(o), Some(e)) => {
-                        return Ok(RunResult {
-                            stdout: o,
-                            stderr: e,
-                            exit_code: status.code(),
-                        })
-                    }
-                    _ => {
-                        // Pipes never reached EOF: descendant(s) outlived
-                        // the direct child. Kill the group so the next
-                        // case starts clean, and report the timeout shape.
-                        kill_process_group(child.id());
-                        let _ = child.wait();
-                        return Ok(RunResult {
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                            exit_code: None,
-                        });
-                    }
-                }
-            }
+            Some(status) => break status,
             None => {
                 if std::time::Instant::now() >= deadline {
-                    // Kill the whole group, not just the direct child:
-                    // descendants holding the pipe handles are what made
-                    // the old kill+join sequence hang (G16).
                     let _ = child.kill();
-                    kill_process_group(child.id());
                     let _ = child.wait();
-                    // Give the drains a BOUNDED window to hit EOF after
-                    // the group kill; past it the threads are abandoned
-                    // (their pipes die with the OS handles) instead of
-                    // joining forever.
-                    let drain_deadline = std::time::Instant::now() + DRAIN_GRACE;
-                    let _ = recv_bounded(orx, drain_deadline);
-                    let _ = recv_bounded(erx, drain_deadline);
+                    // Join anyway; killed children close their pipes.
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Ok(RunResult {
                         stdout: Vec::new(),
                         stderr: Vec::new(),
@@ -295,32 +202,16 @@ pub fn spawn_bounded(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
-    }
-}
+    };
 
-/// SIGKILL the child's process group (G16). Safe-std implementation: spawn
-/// the `kill` utility with the negative PID (group target). `#![forbid(
-/// unsafe_code)]` on this crate rules out libc::killpg; if the external
-/// `kill` is unavailable the documented fallback is direct-children-only,
-/// which the bounded drain above still converts into a decidable Timeout
-/// verdict instead of a hang.
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-9")
-        .arg(format!("-{pid}"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(RunResult {
+        stdout,
+        stderr,
+        exit_code: status.code(),
+    })
 }
-
-/// Windows fallback (documented, per G16's allowance): unix process groups
-/// do not exist here, so only the direct child is signalled (via
-/// `Child::kill` at the timeout site). The bounded drain still converts a
-/// descendant-held pipe into a decidable Timeout verdict instead of a hang.
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
 
 /// Compare two runs and produce a [`CaseResult`].
 pub fn compare_case(

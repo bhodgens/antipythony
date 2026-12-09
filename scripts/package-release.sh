@@ -47,20 +47,11 @@ cp "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/$NAME/THIRD_PARTY_NOTICES"
 # 04.03 state is recorded in NEXT-0403.md item D3 (making the installed
 # binary self-sufficient needs a build.rs lookup extension — ap-cli is
 # another agent's surface this leaf).
-# G02 (gh #111): the archive MUST carry the SAME-target staticlib the build
-# step just produced. $BIN_DIR is searched FIRST; the repo-root fallbacks are
-# restricted to the SAME target triple (the old unqualified `ls
-# target*/release/...` could package a stale NATIVE-arch archive for a
-# cross-target build — worse than no archive at all). No command
-# substitution anywhere: under `set -euo pipefail` the old
-# `A=("$(ls ... | head -1)" ...)` assignment aborted the script BEFORE the
-# WARNING fallback was reachable (verified shell semantics:
-# `set -euo pipefail; A=("$(false | true)" "x"); echo reached` exits 1).
+CRT_CANDIDATES=("$(cd "$ROOT" && ls target*/release/libap_aot_crt.a 2>/dev/null | head -1)" \
+                "target/release/libap_aot_crt.a")
 CRT=""
-for c in "$BIN_DIR/libap_aot_crt.a" \
-         "$ROOT/target/$TARGET/release/libap_aot_crt.a" \
-         "$ROOT"/target-*/"$TARGET"/release/libap_aot_crt.a; do
-    [ -f "$c" ] && { CRT="$c"; break; }
+for c in "${CRT_CANDIDATES[@]}"; do
+    [ -n "$c" ] && [ -f "$ROOT/$c" ] && { CRT="$ROOT/$c"; break; }
 done
 if [ -n "$CRT" ]; then
     cp "$CRT" "$STAGE/$NAME/libap_aot_crt.a"
@@ -75,9 +66,8 @@ fi
 # (a loud, not silent, limitation — the build verb names the path).
 HYBRID_CRT=""
 for c in "$BIN_DIR/libap_aot_crt_hybrid.a" \
-         "$ROOT/target/$TARGET/release/libap_aot_crt_hybrid.a" \
-         "$ROOT"/target-*/"$TARGET"/release/libap_aot_crt_hybrid.a; do
-    [ -f "$c" ] && { HYBRID_CRT="$c"; break; }
+         "$(cd "$ROOT" && ls target*/release/libap_aot_crt_hybrid.a 2>/dev/null | head -1)"; do
+    [ -n "$c" ] && [ -f "$c" ] && { HYBRID_CRT="$c"; break; }
 done
 if [ -n "$HYBRID_CRT" ]; then
     cp "$HYBRID_CRT" "$STAGE/$NAME/libap_aot_crt_hybrid.a"

@@ -83,12 +83,6 @@ thread_local! {
     static MY_QUEUE: Cell<usize> = const { Cell::new(0) };
     /// True for temporary compensation workers (idle-exit protocol).
     static IS_TEMP: Cell<bool> = const { Cell::new(false) };
-    /// L1/#170: true on THIS OS thread iff it runs a scheduler pool worker
-    /// loop (permanent OR temp), set by `worker_main`. Replaces the global
-    /// `POOL.get().is_some()` probe, which went true on EVERY thread the
-    /// moment the pool initialized (so a non-pool caller's end-of-body
-    /// census uninstall was wrongly skipped).
-    static IS_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn current_task_id() -> u64 {
@@ -121,7 +115,7 @@ pub fn mount_main_ident(ident: i64) {
 /// long-lived worker).
 
 pub fn is_pool_worker() -> bool {
-    IS_POOL_WORKER.with(|c| c.get())
+    POOL.get().is_some()
 }
 
 thread_local! {
@@ -279,6 +273,7 @@ pub struct Task {
     pub state: std::sync::atomic::AtomicU8,
     pub spec: TaskSpec,
     pub done: Arc<std::sync::atomic::AtomicBool>,
+    pub park_seq: AtomicU64,
 }
 
 impl Task {
@@ -391,42 +386,35 @@ impl RunQueue {
     }
     /// Steal HALF of a victim queue's unstarted tasks into OUR queue.
     fn steal_half_from(&self, victim: &RunQueue) -> usize {
-        // H4/#148: take the victim's TAIL under ONLY the victim lock, then
-        // release it BEFORE locking our own queue. Holding both queue mutexes
-        // in victim-then-self order is an AB/BA deadlock: worker A locks
-        // queue B then queue A while worker B locks queue A then queue B
-        // (reachable under any Thread.start() burst once two peers both go
-        // empty). Unstarted tasks are freely movable (M1), so staging them in
-        // a local VecDeque costs nothing.
-        let taken = {
-            let mut v = victim.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let n = v.len();
-            if n < 2 {
-                return 0;
-            }
-            let take = n - n / 2;
-            let split = n - take;
-            v.split_off(split)
-        };
-        let take = taken.len();
-        if take == 0 {
+        let mut v = victim.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let n = v.len();
+        if n < 2 {
             return 0;
         }
-        {
-            let mut mine = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            for t in taken {
+        let take = n - n / 2;
+        let mut mine = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for _ in 0..take {
+            if let Some(t) = v.pop_front() {
                 mine.push_back(t);
             }
         }
-        victim.available.notify_one();
-        self.available.notify_one();
+        drop(mine);
+        if take > 0 {
+            victim.available.notify_one();
+            self.available.notify_one();
+        }
         take
     }
-    // L8/#170: `drain_into` was removed. It held OUR queue lock and called
-    // `dst.push` (which locks `dst.inner`) without releasing ours first — the
-    // same self-then-dst AB/BA inversion as the old steal path — and had no
-    // in-tree caller. If it is ever needed, use the one-lock-at-a-time shape
-    // above (drain to a local under our lock, release, then push to dst).
+    fn drain_into(&self, dst: &RunQueue) -> usize {
+        let mut v = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let n = v.len();
+        for _ in 0..n {
+            if let Some(t) = v.pop_front() {
+                dst.push(t);
+            }
+        }
+        n
+    }
 }
 
 struct Pool {
@@ -465,12 +453,7 @@ fn worker_stack_bytes() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(8);
-    // L5/#170: saturate instead of `<< 20`. APX_WORKER_STACK_MB above ~2^44
-    // overflows the shift (panic in debug / silent wrap in release); an
-    // absurd value now saturates to usize::MAX, which
-    // `thread::Builder::stack_size` rejects with a loud Err rather than
-    // wrapping to a tiny stack.
-    mb.max(4).saturating_mul(1 << 20)
+    mb.max(4) << 20
 }
 
 fn pool() -> &'static Pool {
@@ -522,16 +505,9 @@ fn sched_trace(msg: &str) {
 
 fn worker_main(qidx: usize, temp: bool) {
     MY_QUEUE.with(|c| c.set(qidx));
-    // L1/#170: mark THIS OS thread as a pool worker (thread-local, not the
-    // global pool probe). worker_bootstrap runs on this same thread inside
-    // the task fiber and reads it true -> skips the per-task census uninstall;
-    // a non-pool caller reads false -> its uninstall runs.
-    IS_POOL_WORKER.with(|c| c.set(true));
     crate::gcsupport::install_worker_thread();
     if temp {
-        // #152/M4: this temp worker's slot was already RESERVED (CAS in
-        // ParkGuard::new) before it was spawned; do NOT increment again here
-        // or the count double-books and APX_COMP_CAP is bypassed.
+        TEMP_WORKERS.fetch_add(1, Ordering::Relaxed);
         sched_trace(&format!("temp worker up q{qidx}"));
     }
     let p = pool();
@@ -583,10 +559,7 @@ fn worker_main(qidx: usize, temp: bool) {
                 for t in leftover {
                     p.queues[0].push(t);
                 }
-                // #152/M4: pairs with the AcqRel reservation CAS in
-                // ParkGuard::new — this worker's reserved slot is released
-                // here (worker_main no longer increments at startup).
-                TEMP_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                TEMP_WORKERS.fetch_sub(1, Ordering::Relaxed);
                 sched_trace(&format!("temp worker q{qidx} idle-exit"));
                 crate::gcsupport::uninstall_worker_thread();
                 exiting = true;
@@ -719,12 +692,6 @@ fn finalize_done(task: Arc<Task>, _fiber: Option<TaskFiber>) {
         STARTED_FIBERS.fetch_sub(1, Ordering::Release);
     }
     task.state.store(TaskState::Done as u8, Ordering::Relaxed);
-    // H3/#147: the done ATOM is the join predicate. On the NORMAL path the
-    // body already flipped it (worker_bootstrap's mark_done); on the PANIC
-    // path it never ran, so without this flip a parked joiner re-checks a
-    // still-false predicate and hangs forever — notify_join_waiters only
-    // wakes the CV. mark_done is idempotent (SeqCst store of true).
-    crate::threading::mark_done_pub(task.spec.addr);
     crate::threading::reclaim_worker_payload_pub((
         task.spec.interp.clone(),
         task.spec.target.clone(),
@@ -769,6 +736,7 @@ pub fn submit_task(ident: i64, name: String, spec: TaskSpec) -> u64 {
         state: std::sync::atomic::AtomicU8::new(TaskState::Unstarted as u8),
         spec,
         done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        park_seq: AtomicU64::new(0),
     });
     let p = pool();
     // Round-robin placement at birth; steal-half rebalances when a worker
@@ -804,50 +772,24 @@ impl ParkGuard {
         };
         if parked >= p && pending > 0 {
             let cap = TEMP_CAP.load(Ordering::Relaxed);
-            // #152/M4: RESERVE the slots before spawning. TEMP_WORKERS used to
-            // advance only asynchronously inside worker_main, so two concurrent
-            // ParkGuard::new() callers read the same stale `cur`, computed the
-            // same `want`, and spawned the same cur..want index range — duplicate
-            // `ap-temp-{i}` names and up to concurrency×cap temps, defeating
-            // APX_COMP_CAP. A CAS here makes each caller claim a disjoint range;
-            // worker_main no longer re-increments (the reservation already
-            // counts the worker).
-            let mut cur = TEMP_WORKERS.load(Ordering::Acquire);
-            loop {
-                if cur >= cap {
-                    break;
-                }
-                // Saturate toward the pending count: no point reserving more
+            let cur = TEMP_WORKERS.load(Ordering::Relaxed);
+            if cur < cap {
+                // Saturate toward the pending count: no point spawning more
                 // temps than there are runnable tasks.
                 let want = cur + pending.min(cap - cur);
-                match TEMP_WORKERS.compare_exchange_weak(
-                    cur,
-                    want,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        for i in cur..want {
-                            let q = i % p;
-                            let spawned = std::thread::Builder::new()
-                                .name(format!("ap-temp-{i}"))
-                                .stack_size(worker_stack_bytes())
-                                .spawn(move || worker_main(q, true));
-                            if spawned.is_err() {
-                                // Roll back the unspawned tail of the
-                                // reservation so a spawn failure cannot
-                                // permanently leak cap slots.
-                                TEMP_WORKERS.fetch_sub(want - i, Ordering::AcqRel);
-                                break;
-                            }
-                        }
-                        sched_trace(&format!(
-                            "compensation: parked={parked}/{p} pending={pending} temps→{want}"
-                        ));
+                for i in cur..want {
+                    let q = i % p;
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("ap-temp-{i}"))
+                        .stack_size(worker_stack_bytes())
+                        .spawn(move || worker_main(q, true));
+                    if spawned.is_err() {
                         break;
                     }
-                    Err(actual) => cur = actual,
                 }
+                sched_trace(&format!(
+                    "compensation: parked={parked}/{p} pending={pending} temps→{want}"
+                ));
             }
         }
         ParkGuard { active: true }
@@ -896,6 +838,8 @@ pub enum ParkKey {
     QueueJoin(usize),
     /// join_wait: keyed (obj_addr, serial) — the double-start-safe identity.
     Join(usize, i64),
+    TimerCancel(usize, i64),
+    DaemonDrain,
 }
 
 static PARK_TABLE: OnceLock<Mutex<HashMap<ParkKey, Vec<ParkKeyTuple>>>> = OnceLock::new();
@@ -942,13 +886,6 @@ pub fn park_unregister(key: &ParkKey, task_id: u64, seq: u64) {
     let mut t = park_table().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(v) = t.get_mut(key) {
         v.retain(|&(tid, s)| !(tid == task_id && s == seq));
-        // L7/#170: drop the row once empty. Previously the key stayed mapped
-        // to an empty Vec forever (every recycled prim addr minted a new
-        // permanently-dead row — the dead-park-table-rows leak; a long
-        // join/notify workload grows PARK_TABLE unboundedly).
-        if v.is_empty() {
-            t.remove(key);
-        }
     }
 }
 
