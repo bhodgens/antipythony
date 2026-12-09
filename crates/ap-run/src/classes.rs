@@ -769,7 +769,7 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
                 "error".to_string(),
                 vec![exception_base],
                 PyDict::new(),
-                flags,
+                flags.clone(),
                 None,
             )
             .expect("struct.error MRO");
@@ -779,6 +779,36 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
             );
             let sv = ap_obj::classes::make_class_value(structerr);
             table.insert("struct.error".to_string(), sv);
+        }
+        // gh #220: _signal.ItimerError ⊂ OSError (CPython 3.14 darwin; the
+        // oracle pins the MRO ['ItimerError', 'OSError', 'Exception',
+        // 'BaseException'] and __module__ == 'signal' — signal.py re-exports
+        // the C module's class under its own module name). Registered
+        // EAGERLY: the setitimer error path raises it before any signal
+        // import, and `except OSError`/`except Exception` must catch.
+        if !table.contains_key("signal.ItimerError") {
+            let oserr_base = table
+                .get("OSError")
+                .and_then(|v| type_of(interp, v))
+                .expect("OSError registered first");
+            let itimer_err = TypeObject::create(
+                "ItimerError".to_string(),
+                "ItimerError".to_string(),
+                vec![oserr_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("ItimerError MRO");
+            let _ = itimer_err.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("signal")),
+            );
+            let iv = ap_obj::classes::make_class_value(itimer_err);
+            // Both spellings: the raise path uses the bare "ItimerError"
+            // (type(e).__name__ shape), the module face binds the dotted key.
+            table.insert("ItimerError".to_string(), iv.clone());
+            table.insert("signal.ItimerError".to_string(), iv);
         }
     }
     // `object`/`type` as REAL class values (identity: type(A) is type,
@@ -5285,10 +5315,18 @@ pub fn attr_set_protocol(
         // __suppress_context__/__traceback__) — stored in attrs so the
         // matching read arms (interp 9992 family) see them.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
-            if matches!(
-                name,
-                "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
-            ) || name.starts_with("__ap_")
+            // gh #212 (copytree regression): CPython exceptions carry a
+            // __dict__ and accept ANY attribute write (shutil's
+            // _rmtree_safe_fd_step does `err.filename = path` before
+            // re-raising through onexc). Accept the OSError family's
+            // public face names into the instance dict alongside the
+            // chain dunders.
+            if matches!(name, "errno" | "strerror" | "filename" | "filename2")
+                || matches!(
+                    name,
+                    "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
+                )
+                || name.starts_with("__ap_")
             {
                 // W112: allow runtime bookkeeping dunders (__ap_tb__ and
                 // friends) on legacy Exception-kind instances. CPython
@@ -6000,11 +6038,21 @@ pub fn instantiate(
             };
             if let Some(p) = payload {
                 let built = match builtin.as_str() {
-                    "tuple" => match &p {
-                        Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
-                        Value::List(l) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
-                        _ => None,
-                    },
+                    // gh #222: tuple subclass ctor from ANY single iterable
+                    // (EntryPoints(tuple-genexpr) in importlib.metadata) —
+                    // route through builtin_tuple (drains generators/other
+                    // iterables like CPython tuple(x)).
+                    "tuple" => {
+                        crate::builtins::call_builtin(interp, "tuple", std::slice::from_ref(&p), &[])
+                            .ok()
+                            .or_else(|| match &p {
+                                Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
+                                Value::List(l) => {
+                                    Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec()))))
+                                }
+                                _ => None,
+                            })
+                    }
                     "list" => crate::builtins::builtin_list(std::slice::from_ref(&p)).ok(),
                     "set" => {
                         crate::builtins::call_builtin(interp, "set", std::slice::from_ref(&p), &[])

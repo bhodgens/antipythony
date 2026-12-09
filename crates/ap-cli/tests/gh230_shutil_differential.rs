@@ -249,6 +249,46 @@ print(shutil.rmtree(os.path.join(d, "missing"), ignore_errors=True))
     );
 }
 
+// ------------------------------------------------- copytree + DirEntry.stat --
+
+#[test]
+fn shutil_copytree_direntry_stat_differential() {
+    common::interpreter_gate();
+    // gh #212 residual: DirEntry.stat raised "not supported", so
+    // copytree's _copytree (entry.stat(follow_symlinks=False) per entry
+    // in _stat/copystat) failed on every nested tree. The face answers
+    // with a real os.stat_result for entry.path (follow=True) / the
+    // lstat form (follow=False), cached per entry like CPython. The
+    // stat fields are checked for sanity (not byte-printed — st_ino,
+    // timestamps and the repr vary across the two interpreters).
+    assert_differential(
+        r#"
+import shutil, os, tempfile
+d = tempfile.mkdtemp()
+tree = os.path.join(d, "tree")
+os.makedirs(os.path.join(tree, "sub", "leaf"))
+open(os.path.join(tree, "f.txt"), "w").write("A")
+open(os.path.join(tree, "sub", "g.txt"), "w").write("B")
+open(os.path.join(tree, "sub", "leaf", "h.txt"), "w").write("C")
+dst = os.path.join(d, "copy")
+shutil.copytree(tree, dst)
+print(sorted(os.listdir(dst)))
+print(open(os.path.join(dst, "f.txt")).read(), open(os.path.join(dst, "sub", "g.txt")).read(), open(os.path.join(dst, "sub", "leaf", "h.txt")).read())
+# DirEntry.stat directly: a real stat_result with the fs-type sanity bits
+entries = list(os.scandir(tree))
+e = [x for x in entries if x.name == "f.txt"][0]
+st = e.stat()
+print(st.st_size, os.stat(tree + "/f.txt").st_size)
+print(e.stat(follow_symlinks=False).st_size)
+print(e.stat() is e.stat())  # cached: identical object on re-call
+de = [x for x in entries if x.name == "sub"][0]
+print(de.is_dir())
+print(os.path.samestat(os.lstat(tree), os.fstat(os.open(tree, os.O_RDONLY))))
+print(os.path.isdir(os.path.join(dst, "sub", "leaf")))
+"#,
+    );
+}
+
 // ------------------------------------------------------------- move + which --
 
 #[test]
