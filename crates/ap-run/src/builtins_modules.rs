@@ -25603,7 +25603,13 @@ pub fn call_builtin_values(
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
-                    return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
+                    // gh #266: the raise-carrying shared terminal — the
+                    // dotted-marker composed route must raise the dict-key
+                    // TypeError on an unhashable key exactly like the tree
+                    // fused arm (the raw Dict::get swallow answered the
+                    // default).
+                    let dv = a(2).unwrap_or(Value::None);
+                    return crate::methods::dict_get_terminal(d, &k, &dv);
                 }
                 Err(raise(
                     "SystemError",

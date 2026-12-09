@@ -3999,8 +3999,12 @@ pub(crate) fn eval_expr(
                             // composed BoundMethod call, so a key whose user
                             // __hash__ recurses sees one more guard frame
                             // there. Mirror it exactly.
+                            // gh #266: the raise-carrying shared terminal —
+                            // CPython's dict.get raises the dict-key
+                            // TypeError on an unhashable key (the raw
+                            // Dict::get swallow answered the default).
                             interp.enter_call()?;
-                            let r = d.get(&k).unwrap_or(dv);
+                            let r = crate::methods::dict_get_terminal(&d, &k, &dv)?;
                             interp.exit_call();
                             return Ok(r);
                         }

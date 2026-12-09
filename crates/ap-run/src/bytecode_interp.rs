@@ -1943,9 +1943,11 @@ fn run_frame(
                     }
                     // PyDict::get returns Option<Value>; a missing key is
                     // Value::None — the same answer call_method's dict arm
-                    // gives (dict.get never raises).
+                    // gives. gh #266: via the raise-carrying shared
+                    // terminal — an unhashable key raises the dict-key
+                    // TypeError (the raw Dict::get swallow answered None).
                     (Value::Dict(d), "get") if argc == 1 => {
-                        Some(Ok(d.get(&args[0]).unwrap_or(Value::None)))
+                        Some(crate::methods::dict_get_terminal(d, &args[0], &Value::None))
                     }
                     (Value::Set(s), "add") if argc == 1 => match s.add(args[0].clone()) {
                         Ok(()) => Some(Ok(Value::None)),

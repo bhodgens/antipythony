@@ -585,7 +585,12 @@ pub fn init_tier(explicit: Option<&str>) {
         };
         let interp = crate::interp::current_interp_for_bindings_pub();
         interp.enter_call().map_err(|f| flow_flat(&f))?;
-        let v = d.get(k).unwrap_or_else(|| dv.clone());
+        // gh #266: the raise-carrying shared terminal — an unhashable key
+        // raises the dict-key TypeError rendered through the JIT string
+        // boundary (flow_flat), NOT the silent default the raw Dict::get
+        // swallow answered.
+        let v = crate::methods::dict_get_terminal(d, k, dv)
+            .map_err(|f| flow_flat(&f))?;
         interp.exit_call();
         Ok(v)
     }));
@@ -1608,10 +1613,15 @@ fn jit_call(
                         h.interp.clone()
                     };
                     interp.enter_call().map_err(flow_to_py)?;
+                    // gh #266: the raise-carrying shared terminal — an
+                    // unhashable key raises the dict-key TypeError through
+                    // the JIT boundary (flow_to_py), matching the tree
+                    // fused arm byte-for-byte (the raw Dict::get swallow
+                    // answered the default).
                     let r = {
                         let k = &args[0];
                         let dv = args.get(1).cloned().unwrap_or(Value::None);
-                        d.get(k).unwrap_or(dv)
+                        crate::methods::dict_get_terminal(&d, k, &dv).map_err(flow_to_py)?
                     };
                     interp.exit_call();
                     ctx.slots[dst_slot as usize] = r;
