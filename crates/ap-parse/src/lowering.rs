@@ -147,6 +147,159 @@ pub fn lower(ast: &ModuleAst) -> Result<(ap_ir::Module, ScopeInfoModule), LowerE
     Ok((module, scopes))
 }
 
+/// gh #263: lower a module AND return the compile-time `is`-over-literal
+/// fold records CPython 3.14 warns about at compile time. Entry seams
+/// (run_module / importer compile paths) flush these through the vendored
+/// warnings chain AFTER lowering and BEFORE execution.
+pub fn lower_with_literal_is_warnings(
+    ast: &ModuleAst,
+) -> Result<(ap_ir::Module, ScopeInfoModule, Vec<LiteralIsWarn>), LowerError> {
+    let mut l = Lowerer::new(ast.source(), ast.surrogates());
+    let items = l.lower_stmt_list(&ast.module().body)?;
+    let module = l.b.module(items);
+    let warns = std::mem::take(&mut l.literal_is_warnings);
+    let scopes = l.finish_scopes();
+    Ok((module, scopes, warns))
+}
+
+/// gh #263: can the (left, right) operand pair of a single `is`/`is not`
+/// comparison be folded at COMPILE time the way CPython 3.14's compiler
+/// does? Returns the message's literal-kind word + the fixed identity
+/// result, or None when either side is not a foldable constant display
+/// (CPython leaves any non-constant operand to runtime IS_OP — including
+/// `-1`, set/dict/list displays and tuples containing them).
+///
+/// Probed against /opt/homebrew/bin/python3.14 (3.14.7):
+/// - tuple displays of foldable elements fold (warning 'tuple'), and equal
+///   constant tuples intern to the SAME object -> `is` True;
+/// - list/set/dict displays never fold (no warning, runtime identity False);
+/// - str/int/float/bytes literals fold with their kind word; `-1` is a
+///   unary-op node (not a constant) and does NOT fold; `None`/`True`/
+///   `False`/`...` are names of singletons for the warning's purposes and
+///   do NOT fold either side (runtime identity answers True there anyway).
+fn literal_is_fold(
+    left: &ast::Expr,
+    right: &ast::Expr,
+    is_not: bool,
+) -> Option<(Option<&'static str>, bool)> {
+    // The warning fires when EITHER side is a foldable literal; the kind
+    // word comes from the left side when both fold (CPython checks left
+    // first: `1 is 'a'` says 'int', `'a' is 1` says 'str'). NESTED tuples
+    // fold for IDENTITY (equal all-constant tuples intern to one object)
+    // but do NOT warn — only a top-level simple literal or a FLAT tuple of
+    // simple literals carries the warning (probed on 3.14.7:
+    // `(1, 'a') is (1, 'a')` warns, `(1, ('a',)) is (1, ('a',))` doesn't).
+    let wk = warn_kind(left).or_else(|| warn_kind(right));
+    let same = const_interns_equal(left, right);
+    let result = if is_not { !same } else { same };
+    if wk.is_some() {
+        // Warn + fold.
+        Some((wk, result))
+    } else {
+        let deep = const_tuple_deep(left) && const_tuple_deep(right);
+        if deep {
+            // Identity-only fold (NO warning record): equal nested all-const
+            // tuples intern to one object.
+            Some((None, result))
+        } else {
+            None
+        }
+    }
+}
+
+/// The warning's kind word for an operand: a simple literal, or a FLAT
+/// tuple of simple literals (nested tuples block the warning but not the
+/// identity fold).
+fn warn_kind(e: &ast::Expr) -> Option<&'static str> {
+    match e {
+        ast::Expr::Tuple(t) if t.elts.iter().all(|x| simple_kind(x).is_some()) => Some("tuple"),
+        other => simple_kind(other),
+    }
+}
+
+/// The kind word for a SIMPLE (non-tuple) literal operand.
+fn simple_kind(e: &ast::Expr) -> Option<&'static str> {
+    match e {
+        ast::Expr::StringLiteral(_) => Some("str"),
+        ast::Expr::BytesLiteral(_) => Some("bytes"),
+        ast::Expr::NumberLiteral(n) => match n.value {
+            ast::Number::Int(_) => Some("int"),
+            ast::Number::Float(_) => Some("float"),
+            ast::Number::Complex { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+/// Is this a tuple display whose elements are ALL constants (recursively —
+/// nested all-const tuples count)? Such displays are folded to a single
+/// interned constant by CPython's assembler, so equal ones are `is`-True.
+fn const_tuple_deep(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Tuple(t) => t.elts.iter().all(|x| match x {
+            ast::Expr::Tuple(_) => const_tuple_deep(x),
+            ast::Expr::StringLiteral(_)
+            | ast::Expr::BytesLiteral(_)
+            | ast::Expr::NumberLiteral(_) => true,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Do the two operand ASTs denote the SAME interned constant object under
+/// CPython 3.14's compile-time folding? Equal constant tuples collapse to
+/// one const-pool entry (that is why `() is ()` and `(1,) is (1,)` are
+/// True at compile time); equal str/int/float/bytes literals likewise
+/// dedupe into a single constant.
+fn const_interns_equal(left: &ast::Expr, right: &ast::Expr) -> bool {
+    match (left, right) {
+        (ast::Expr::StringLiteral(a), ast::Expr::StringLiteral(b)) => {
+            a.value.to_str() == b.value.to_str()
+        }
+        (ast::Expr::BytesLiteral(a), ast::Expr::BytesLiteral(b)) => {
+            a.value.bytes().eq(b.value.bytes())
+        }
+        (ast::Expr::NumberLiteral(a), ast::Expr::NumberLiteral(b)) => match (&a.value, &b.value) {
+            (ast::Number::Int(x), ast::Number::Int(y)) => x == y,
+            // Floats keyed by BITS (CPython's constant table: 0.0 and -0.0
+            // are distinct constants; equal bits are one entry).
+            (ast::Number::Float(x), ast::Number::Float(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        },
+        _ => const_tuple_deep(left) && const_tuple_deep(right) && const_tuple_equal(left, right),
+    }
+}
+
+/// Structural equality of two all-constant tuple displays (the interned-
+/// tuple rule: equal constant tuples are the same object).
+fn const_tuple_equal(a: &ast::Expr, b: &ast::Expr) -> bool {
+    match (a, b) {
+        (ast::Expr::Tuple(x), ast::Expr::Tuple(y)) => {
+            x.elts.len() == y.elts.len()
+                && x.elts.iter().zip(y.elts.iter()).all(|(p, q)| match (p, q) {
+                    (ast::Expr::StringLiteral(ps), ast::Expr::StringLiteral(qs)) => {
+                        ps.value.to_str() == qs.value.to_str()
+                    }
+                    (ast::Expr::BytesLiteral(pb), ast::Expr::BytesLiteral(qb)) => {
+                        pb.value.bytes().eq(qb.value.bytes())
+                    }
+                    (ast::Expr::NumberLiteral(pn), ast::Expr::NumberLiteral(qn)) => {
+                        match (&pn.value, &qn.value) {
+                            (ast::Number::Int(px), ast::Number::Int(qy)) => px == qy,
+                            (ast::Number::Float(px), ast::Number::Float(qy)) => {
+                                px.to_bits() == qy.to_bits()
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => const_tuple_equal(p, q),
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Parse and lower in one step.
 pub fn lower_source(src: &str) -> Result<(ap_ir::Module, ScopeInfoModule), LowerError> {
     let parsed = crate::parse(src)?;
@@ -261,6 +414,28 @@ struct Lowerer<'s> {
     /// B2/F1: the parser's lone-surrogate side table (literal range -> true
     /// code points). Empty for nearly every module.
     surrogates: &'s crate::surrogates::SurrogateTable,
+    /// gh #263: compile-time `is`-over-literal folds recorded during
+    /// lowering — `(lineno, kind, is_not)`. CPython 3.14 folds `x is y`
+    /// over constant literals in compile.c and emits a SyntaxWarning there
+    /// (stdout/stderr/rc byte contract lives in gh263_literal_is_
+    /// differential). The lowering replaces the Compare with `LitBool`
+    /// (the identity result) and parks the warning here; the entry seams
+    /// (interp::run_module / importer compile paths) flush these through
+    /// the vendored warnings chain after lowering, before execution.
+    literal_is_warnings: Vec<LiteralIsWarn>,
+}
+
+/// One gh #263 compile-time fold record (see `Lowerer::literal_is_warnings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralIsWarn {
+    /// 1-based source line of the Compare node's FIRST operand (CPython's
+    /// COMPARE_OP instrument line — same convention as s016b below).
+    pub lineno: usize,
+    /// CPython's literal-kind word in the message: 'tuple' | 'str' | 'int'
+    /// | 'float' | 'bytes' (the kinds compile.c classifies).
+    pub kind: &'static str,
+    /// True for `is not` (message says "!=" instead of "==").
+    pub is_not: bool,
 }
 
 impl<'s> Lowerer<'s> {
@@ -281,6 +456,7 @@ impl<'s> Lowerer<'s> {
             finished_bounds: BTreeMap::new(),
             line_starts,
             surrogates,
+            literal_is_warnings: Vec::new(),
         }
     }
 
@@ -1034,6 +1210,37 @@ impl<'s> Lowerer<'s> {
     // -----------------------------------------------------------------------
 
     fn lower_expr(&mut self, e: &ast::Expr) -> Result<Expr, LowerError> {
+        // gh #263: `x is y` / `x is not y` over constant literals — CPython
+        // 3.14 folds it at COMPILE time (compile.c), emitting a SyntaxWarning
+        // and a fixed identity result. Match that here: fold to LitBool and
+        // park the warning for the entry seams to flush.
+        if let ast::Expr::Compare(c) = e {
+            if c.ops.len() == 1 {
+                let op = &c.ops[0];
+                let is_not: Option<bool> = match op {
+                    ast::CmpOp::Is => Some(false),
+                    ast::CmpOp::IsNot => Some(true),
+                    _ => None,
+                };
+                if let Some(is_not) = is_not {
+                    if c.comparators.len() == 1 {
+                        let left = &c.left;
+                        let right = &c.comparators[0];
+                        if let Some((kind, result)) = literal_is_fold(left, right, is_not) {
+                            if let Some(kind) = kind {
+                                let lineno = self.line_at(c.left.start().to_u32() as usize);
+                                self.literal_is_warnings.push(LiteralIsWarn {
+                                    lineno,
+                                    kind,
+                                    is_not,
+                                });
+                            }
+                            return Ok(self.b.bool_lit(result));
+                        }
+                    }
+                }
+            }
+        }
         match e {
             ast::Expr::NumberLiteral(n) => Ok(self.lower_number(&n.value)),
             ast::Expr::StringLiteral(s) => {

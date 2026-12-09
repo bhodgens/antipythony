@@ -117,7 +117,8 @@ pub fn run_module(
             };
         }
     };
-    let (module, scopes) = match ap_parse::lower(&parsed) {
+    let (module, scopes, literal_is_warns) = match ap_parse::lower_with_literal_is_warnings(&parsed)
+    {
         Ok(m) => m,
         Err(e) => {
             let _ = writeln!(stderr, "{e}");
@@ -180,6 +181,21 @@ pub fn run_module(
         }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
+
+    // gh #263: compile-time `is`-over-literal folds warn through the
+    // vendored warnings chain BEFORE the module body (CPython's compile
+    // time). Runs after the sys.path bootstrap (the on-demand warnings
+    // import needs the vendored stdlib path) and before exec_module; a
+    // `-W error` posture escalates here — rc=1, body never runs.
+    if let Err(exc) = flush_literal_is_warnings(&interp, &literal_is_warns) {
+        let text = render_traceback(&interp, &exc);
+        let _ = stderr.write_all(text.as_bytes());
+        return RunOutcome {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code: 1,
+        };
+    }
 
     let outcome = exec_module(&interp, &module, &scopes);
 
@@ -21515,6 +21531,75 @@ fn builtin_method_exists(name: &str) -> bool {
 // Public shims for sibling modules (builtins.rs keyed min/max/sorted,
 // methods.rs user-instance method dispatch)
 // ---------------------------------------------------------------------------
+
+/// gh #263: flush compile-time `is`-over-literal fold warnings through the
+/// vendored warnings chain (filter table honored — `-W error` escalates to
+/// an exception BEFORE the module body runs, matching CPython where the
+/// warning fires at compile time). Best-effort: if `warnings` is not
+/// importable in this posture the VALUES are already folded; only the
+/// message is dropped. Runs AFTER lowering, BEFORE module-body execution.
+pub fn flush_literal_is_warnings(
+    interp: &Arc<Interpreter>,
+    warns: &[ap_parse::LiteralIsWarn],
+) -> Result<(), ExceptionValue> {
+    if warns.is_empty() {
+        return Ok(());
+    }
+    // warnings is NOT pre-imported on this runtime (sys.modules lacks it at
+    // module-run time); import it on demand — CPython has it loaded from
+    // startup, so the filter table is always live there.
+    if crate::importer::sys_modules_get("warnings").is_none() {
+        let _ = crate::importer::import_module(interp, "warnings");
+    }
+    let Some(w) = crate::importer::sys_modules_get("warnings") else {
+        return Ok(());
+    };
+    let Value::Obj(mo) = &w else {
+        return Ok(());
+    };
+    let warn_fn = mo
+        .module_ns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|ns| ns.get(&Value::Str(PyString::new("warn_explicit"))));
+    let Some(warn_fn) = warn_fn else {
+        return Ok(());
+    };
+    let Some(cat) = crate::classes::exc_class_value(interp, "SyntaxWarning") else {
+        return Ok(());
+    };
+    for wi in warns {
+        let op = if wi.is_not { "is not" } else { "is" };
+        let eq = if wi.is_not { "!=" } else { "==" };
+        let msg = format!(
+            "\"{op}\" with '{}' literal. Did you mean \"{eq}\"?",
+            wi.kind
+        );
+        let args = [
+            Value::Str(PyString::new(msg)),
+            cat.clone(),
+            Value::Str(PyString::new(interp.script_path.clone())),
+            Value::Int(ap_obj::Int::from_i64(wi.lineno as i64)),
+        ];
+        // warn_explicit raises when the filter table says "error" — CPython
+        // surfaces that SyntaxError before the module body, so propagate it.
+        if let Err(flow) = call_value(interp, &module_frame(interp), &warn_fn, &args, &[]) {
+            // The warning chain's error action raises through the vendored
+            // warnings machinery; the entry seam's exec_module never ran, so
+            // propagate as a module-level failure (rc=1 + traceback).
+            if let Flow::Raise(exc) = flow {
+                return Err(exc);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A bare module-shaped frame for out-of-band warning-chain calls.
+fn module_frame(interp: &Arc<Interpreter>) -> Arc<Frame> {
+    Arc::new(Frame::new_module(interp.globals.clone()))
+}
 
 /// 3-arg shim (methods.rs): positional-only call on a fresh module frame.
 pub fn call_value_pub3(f: &Value, args: &[Value]) -> EResult {
