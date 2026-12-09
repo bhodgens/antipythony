@@ -240,7 +240,9 @@ fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
 /// P09 tier-1 Stage B admission probe: does the snapshot at this
 /// subscript site's feedback slot record a MONO (Dict, IntI64) pair?
 /// (The str-key shape stays OUT of the v0 region slice: the unboxed key
-/// is an i64 register by construction — a Str key cannot occupy it.)
+/// is an i64 register by construction — a Str key cannot occupy it.
+/// Stage B' widened the SEAM to the full i64 key domain; the admission
+/// probe itself is unchanged — IntI64 already covers keys up to 2^62.)
 pub fn mono_dict_int_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
     use crate::feedback::{FeedbackState, TypeTag};
     // The snapshots ride the InferInfo-adjacent path: the finder has no
@@ -455,15 +457,21 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // ---- P09 tier-1 Stage B: guarded dict-subscript admission ----
             // Subscript/StoreSubscript become REGION-ELIGIBLE under the
             // feasibility-study Stage B rule: the KEY temp must be
-            // unboxable (an i64 register — the smi guard proves it's a
-            // dict-int key every access) AND the site's feedback cell
-            // records MONO (Dict, IntI64). The obj operand stays a ctx-slot
-            // read: the typed seam re-checks the Dict tag PER ACCESS
-            // (h_subscript_dict_t / h_set_subscript_dict_t) and side-exits
-            // on any flip — a miss/unhashable/tuple-key deopts to the twin,
-            // which recomputes with exact semantics (exact KeyError
-            // rendering there). Str-key sites fail the Mono probe here
-            // (the key temp would be a boxed Str — not unboxable anyway).
+            // unboxable (an i64 register — Stage B' widened the typed
+            // seam to the FULL i64 key domain, so any unboxable int key
+            // (smi or IntI64, e.g. the p09 row's 2^62 keys) serves on the
+            // fast path; the seam's per-access Dict re-check + hash
+            // machinery own exactness) AND the site's feedback cell
+            // records MONO (Dict, IntI64). The obj operand stays a
+            // ctx-slot read: the typed seam re-checks the Dict tag PER
+            // ACCESS (h_subscript_dict_t / h_set_subscript_dict_t) and
+            // side-exits on any flip — a miss/unhashable/non-int-key
+            // deopts to the twin, which recomputes with exact semantics
+            // (exact KeyError rendering there). Str-key sites fail the
+            // Mono probe here (the key temp would be a boxed Str — not
+            // unboxable anyway); Obj/tuple-key sites fail it too
+            // (TypeTag::Other) AND could never occupy the unboxed i64
+            // register — they deopt at the seam, never probing (#172).
             //
             // D4 (dict.build typed region): a StoreSubscript is admitted
             // ONLY when its obj temp is PROVABLY a dict-valued ctx slot —
@@ -486,20 +494,32 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
                     return false;
                 }
             }
-            // Tier-1 loop-body leaf: the FUSED `d.get(k) is not None`
+            // Tier-1 loop-body leaf: the FUSED `d.get(k[, dv]) is not None`
             // superinstruction. DictGet is admitted ONLY in the exact
-            // fused shape (no default temp; its result temp feeds an
-            // IsNone(neg=true) LATER IN THE SAME BLOCK whose bit is the
-            // block terminator's Branch condition — temps are block-local
-            // so the pairing is static). The typed seam
-            // (h_dict_get_isnone_t) runs ONE probe: miss → 0, hit with the
-            // None singleton value → 0 (`is not None` is False — exact),
-            // hit with any other value → 1; unhashable/non-dict → the twin
-            // (exact TypeError/value semantics there). The boxed IsNone in
-            // the block is consumed by the emitter (clif.rs typed arm).
+            // fused shape (its result temp feeds an IsNone(neg=true)
+            // LATER IN THE SAME BLOCK whose bit is the block terminator's
+            // Branch condition — temps are block-local so the pairing is
+            // static). The 1-arg shape carries NO default temp (cf6ccef6,
+            // unchanged predicate); the 2-arg shape (gh #196 Stage B-prime
+            // sibling) additionally needs a LITERAL or RESIDENT default
+            // temp (fail-closed — a default consumed by any other inst
+            // stays boxed; a 2-arg get whose result feeds anything other
+            // than the fused IsNone never reaches here either way). The
+            // typed seam (h_dict_get_bit_t) runs ONE probe over the RAW
+            // key register: miss → the default in-path; hit with the None
+            // singleton value → 0 (`is not None` is False — exact); hit
+            // with any other value → 1; non-dict → the twin (exact
+            // composed semantics there). The boxed IsNone in the block is
+            // consumed by the emitter (clif.rs typed arm).
             Inst::DictGet(..) => {
                 if !fused_dictget_isnone_shape(block, inst) {
                     return false;
+                }
+                // The 2-arg default-temp admission (no-op for 1-arg).
+                if let Inst::DictGet(_, _, Some(dv), _) = inst {
+                    if !fused_dictget_default_ok(func, dv) {
+                        return false;
+                    }
                 }
             }
             // The OSR back-edge poll degrades to a NO-OP inside a typed
@@ -531,19 +551,24 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
         )
 }
 
-/// Tier-1 loop-body leaf: the exact FUSED `d.get(k) is not None` shape —
-/// `inst` is a DictGet with NO default whose dst feeds an IsNone(neg=true)
+/// Tier-1 loop-body leaf: the exact FUSED `d.get(k[, dv]) is not None`
+/// shape — `inst` is a DictGet whose dst feeds an IsNone(neg=true)
 /// later in the SAME block, whose bit is that block's Branch condition
 /// (temps are block-local in the statement-tree lowering, so the pairing
 /// is purely positional). Fail-closed: any other DictGet stays boxed.
+///
+/// gh #196 Stage B-prime sibling: the predicate gains a 2-arg arm WITHOUT
+/// changing the 1-arg path (the cf6ccef6 shape admits identically — the
+/// structural pin asserts byte-exactness). The 2-arg default temp must
+/// pass `fused_dictget_default_ok` (checked by the caller, the admission
+/// walk — kept out of this predicate so the 1-arg shape is provably
+/// untouched).
 fn fused_dictget_isnone_shape(block: &crate::cfg::Block, inst: &Inst) -> bool {
-    let Inst::DictGet(_, _, dv, dst) = inst else {
+    let Inst::DictGet(_, _, _dv, dst) = inst else {
         return false;
     };
-    if dv.is_some() {
-        return false;
-    }
-    // Scan forward from the DictGet for its consuming IsNone.
+    // The forward IsNone scan is unchanged (temps are block-local; the
+    // pairing stays positional).
     let mut seen = false;
     for i in &block.insts {
         if std::ptr::eq(i, inst) {
@@ -560,6 +585,78 @@ fn fused_dictget_isnone_shape(block: &crate::cfg::Block, inst: &Inst) -> bool {
         }
     }
     false
+}
+
+/// gh #196 Stage B-prime sibling: the 2-ARG default-temp admission — the
+/// default is servable in-path iff it is a literal `Const` int/str (the
+/// emitter parks the raw i64 / reboxes the literal; no aliasing is
+/// possible) or a LoadLocal of a value that NO inst in the FUNCTION
+/// consumes after the load (checked FUNCTION-wide: temps are block-local
+/// but the SLOT can be re-read in any block of the region; a consumed
+/// default would desync the region's boxed state on an in-path miss
+/// serve). The only legal reader is the seam's own slot read (not an
+/// inst read). Any other producer or any consumer → fail-closed boxed.
+/// The 1-arg predicate never calls this.
+fn fused_dictget_default_ok(func: &Func, dv: &crate::cfg::TempId) -> bool {
+    // Locate the producer: the default temp's defining inst. Temps are
+    // block-local, so scan every block.
+    let mut producer: Option<Inst> = None;
+    let mut def_block: Option<usize> = None;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            if matches!(i, Inst::Const(_, d) | Inst::LoadLocal(_, d) if d.0 == dv.0) {
+                producer = Some(i.clone());
+                def_block = Some(bi);
+                break;
+            }
+        }
+        if producer.is_some() {
+            break;
+        }
+    }
+    match producer {
+        // Literal: the emitter materializes the raw value into the temp
+        // slot right before the probe call — nothing else exists.
+        Some(Inst::Const(..)) => true,
+        // LoadLocal: the SLOT's value must be consumed NOWHERE in the
+        // region except as this default. A consumer is any inst whose
+        // read temps include the default temp itself; a second LoadLocal
+        // of the same src slot is fail-closed too (it feeds another
+        // temp chain we cannot see). The producer load itself is the
+        // only legal shape.
+        Some(Inst::LoadLocal(src, _)) => {
+            let mut skipped_producer = false;
+            for (bi, blk) in func.blocks.iter().enumerate() {
+                for i in &blk.insts {
+                    // The producer load itself (first match, same block
+                    // the scan found it in): fine.
+                    if bi == def_block.unwrap() && !skipped_producer {
+                        if let Inst::LoadLocal(s, _) = i {
+                            if s.0 == src.0 {
+                                skipped_producer = true;
+                                continue;
+                            }
+                        }
+                    }
+                    // A second LoadLocal of the same src slot anywhere:
+                    // the slot feeds another (unknown) temp chain — out.
+                    if let Inst::LoadLocal(s, _) = i {
+                        if s.0 == src.0 {
+                            return false;
+                        }
+                    }
+                    // Any inst reading the default temp: out.
+                    let mut reads = Vec::new();
+                    collect_read_temps(i, &mut reads);
+                    if reads.iter().any(|t| *t == dv.0) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Whether a fused DictGet+IsNone pair covers this IsNone's operand (the

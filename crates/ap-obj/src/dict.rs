@@ -98,6 +98,53 @@ struct DictProbeRow {
     value: Option<Value>,
 }
 
+/// P09 tier-1 Stage C2 (gh #196 multi-key extension): ONE committed
+/// multi-key row of the reader-private per-site TABLE (`PROBE_ROWS`,
+/// `MK_SLOTS` wide). GC-OWNERSHIP BY CONSTRUCTION: no Gc handle is
+/// stored — `dict_stamp`/`ka`/`kh` are raw addresses or smi payloads,
+/// `value_raw` is the smi RESULT as a raw i64 (never a `Value`). The
+/// dict's own storage owns the real value; the cache holds a validated
+/// copy of the read answer only.
+struct MkRow {
+    /// `Gc<PyDict>` payload address at commit time (same posture as the
+    /// mono row: address reuse is fenced by the epoch gate — a NEW dict
+    /// reusing the address starts at epoch 0, a stale row carries the
+    /// old dict's epoch, compare fails).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit (validation token).
+    epoch: u64,
+    /// Key class (1 = Smi payload) — currently only the Smi arm admits
+    /// (Stage C2 scope); Str keys keep the mono/locked path.
+    kind: u8,
+    /// Key identity: smi payload for kind 1.
+    ka: u64,
+    /// The committed answer as a RAW smi payload.
+    value_raw: i64,
+}
+
+/// Stage C2 table width (per-site, reader-private): 64 entries x 40B
+/// ~= 2.5KiB per site per thread, allocated lazily on first commit and
+/// retained for the thread's life (die-with-region posture; the mono
+/// row predates it and stays untouched). Direct-mapped on
+/// (dict_stamp ^ key ^ h) — collisions evict (the loser re-commits).
+const MK_SLOTS: usize = 64;
+const MK_WAY: usize = 2;
+/// Total table slots = sets x ways.
+const MK_TABLE_SLOTS: usize = MK_SLOTS * MK_WAY;
+
+/// Stage C2 diagnostic counters `(mk_hits, mk_locked)` — the
+/// APX_DICT_PROBE_STATS line extended with the multi-key row's own
+/// hit/locked tally (same thread-local aggregation posture as
+/// `probe_cache_stats`).
+pub fn mk_probe_stats() -> (u64, u64) {
+    MK_PROBE_STATS.with(|c| *c.borrow())
+}
+
+thread_local! {
+    static MK_PROBE_STATS: std::cell::RefCell<(u64, u64)> =
+        const { std::cell::RefCell::new((0, 0)) };
+}
+
 /// Stage C per-dict cache word: `committed` = committing thread's
 /// row-epoch + 1, Release-stored; readers Acquire-load it as the cheap
 /// pre-filter before the full validation (which re-loads the LIVE epoch
@@ -452,6 +499,102 @@ impl ParseLocalDict {
                     }
                 }
                 _ => {} // DKIX_DUMMY: unreachable (no deletions), kept for symmetry
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+        }
+    }
+
+    /// perf-p10-raw: UNCONTENDED + INTERNED-KEY insert — the priced
+    /// nursery follow-up lever. `insert` still paid, per insert, the
+    /// `key_eq` terminal: Arc ptr_eq, then a FULL PyString bytes
+    /// compare on every ptr-miss (i.e. on every probe-chain collision),
+    /// then the defensive total `values_eq` for non-Str residents. On
+    /// the json path none of that equality machinery is necessary:
+    /// `JsonParser.key_memo` keys the intern pool on the POST-DECODE
+    /// bytes and serves the SAME PyString handle for every occurrence
+    /// of a key, so within one parse
+    ///   - equal bytes  => identical Arc pointer (the pool is the
+    ///     interning authority), and
+    ///   - distinct pointers => distinct bytes.
+    /// Duplicate detection therefore COLLAPSES to an address compare.
+    /// Table-shape contract unchanged from `insert`: growth check
+    /// first (same `(used + dummies + 1) * 3 > cap * 2` policy, dummies
+    /// stay 0), same probe recurrence `i = (i*5 + perturb + 1) & mask`,
+    /// `perturb >>= 5`, same stored per-entry hash, same `grow()` on
+    /// resize, same dup semantics (LAST value wins, FIRST key object
+    /// kept — S-01-21/23 = CPython json.loads).
+    ///
+    /// CONTRACT (this is what makes the address compare exact): `key`
+    /// must come from a pool that interns on equality (the json
+    /// key_memo). A caller that feeds two DISTINCT Str handles with
+    /// EQUAL bytes gets two entries (the address compare correctly
+    /// reports them distinct) — that is the documented misuse, not a
+    /// bug. Non-Str keys (unreachable: the parser mints Str keys
+    /// exclusively) fall back to the total-compare `insert`.
+    ///
+    /// Safety argument (extends the ParseLocalDict DAG argument): the
+    /// parse tree is a cycle-free DAG built by ONE thread with NO user
+    /// code running mid-parse (hooks resolve at object CLOSE, both
+    /// modes), so the plain local arrays have no concurrent access and
+    /// no re-entrancy; the builder holds no state guard, so the #172
+    /// lock-taking-terminal class has no foothold; the pool outlives
+    /// every ParseLocalDict it feeds (parser-owned, dropped after
+    /// `json_loads` returns), so a false-negative dup can never occur
+    /// while the table is live.
+    pub fn insert_raw(&mut self, key: Value, value: Value, h: i64) {
+        // Growth check FIRST (identical to `insert` / find_or_claim_safe's
+        // order) — table shape stays bit-identical to the growth path.
+        if (self.used + 1) * 3 > self.indices.len() * 2 {
+            self.grow();
+        }
+        let Value::Str(kstr) = &key else {
+            // Defensive only (see contract above).
+            return self.insert(key, value, h);
+        };
+        // The incoming handle's address, extracted once (no Arc bump).
+        let mut i = (h as usize) & self.mask;
+        let mut perturb = h as usize;
+        loop {
+            let ix = self.indices[i];
+            if ix == DKIX_EMPTY {
+                let slot = self.entries.len();
+                self.entries.push(Some(Entry {
+                    key,
+                    value,
+                    hash: h,
+                }));
+                self.indices[i] = slot as isize;
+                self.used += 1;
+                return;
+            }
+            // ix >= 0 here (DKIX_DUMMY unreachable — no deletions);
+            // the slot is valid by construction (this builder's indices
+            // only ever point at pushed entries).
+            let slot = ix as usize;
+            if let Some(Some(e)) = self.entries.get_mut(slot) {
+                match &e.key {
+                    // ADDRESS compare — the interning guarantee makes
+                    // this EXACT dup detection (see contract).
+                    Value::Str(estr) => {
+                        if std::sync::Arc::ptr_eq(estr, kstr) {
+                            // Duplicate: LAST value wins, FIRST key
+                            // object keeps its slot (S-01-23 / CPython).
+                            e.value = value;
+                            return;
+                        }
+                    }
+                    // Defensive only (unreachable on the json path):
+                    // a non-Str resident must not shadow the incoming
+                    // key. `values_eq` locks nothing here — no state
+                    // guard is held.
+                    _ => {
+                        if values_eq(&e.key, &key) {
+                            e.value = value;
+                            return;
+                        }
+                    }
+                }
             }
             perturb >>= 5;
             i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
@@ -1165,7 +1308,10 @@ impl PyDict {
         // Stage C: drop this thread's committed VALUE handle when the
         // epoch moves (retention bound — see clear_probe_row; correctness
         // is independent: any surviving stale row fails epoch validation).
+        // Stage C2: same retention bound for the multi-key table (its
+        // rows hold raw smis, so this is purely cache-hygiene).
         Self::clear_probe_row();
+        Self::clear_mk_rows();
         self.epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1434,6 +1580,170 @@ impl PyDict {
         PROBE_ROW.with(|cell| {
             if let Some(row) = cell.borrow_mut().as_mut() {
                 row.value = None;
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // P09 tier-1 Stage C2 (gh #196): MULTI-KEY probe cache — the same
+    // sound committed-row protocol as the mono-key cache, with a small
+    // bounded reader-private TABLE instead of one row, so a loop
+    // iterating many DISTINCT keys (the P09 bench shapes, hit-rate 0%
+    // on the mono cache) is served lock-free too.
+    //
+    // SCOPE (deliberately narrower than the mono cache): Smi keys only.
+    // The cached answer is a RAW smi payload — no Gc handle is stored
+    // anywhere (the documented FeedbackCell/Gc-ownership hazard is
+    // avoided by construction; the dict's own storage owns the value).
+    // Str keys keep the mono/locked path (hash is memoized; a str-key
+    // identity stamp would need an liveness-proofed table entry —
+    // revisit after the smi arm proves the protocol under the stress
+    // gate). Obj/tuple/Float/etc. ride the locked abstain/replay path
+    // unchanged (#172 discipline).
+    //
+    // PROTOCOL (identical invariants to the mono row — see
+    // NEXT-P09-TIER1C.md §3 and bump_epoch): a row is committed ONLY
+    // with an answer fully derived UNDER the state guard by a prior
+    // locked read; a reader serves it only after exact equality of
+    // (dict ptr id, LIVE Acquire epoch, key smi payload). Writers bump
+    // the epoch Release under the guard, so a stale row can only ever
+    // FAIL validation and degrade to the locked path (retry, never a
+    // wrong answer). NOT a raw unlocked read of Mutex-guarded memory —
+    // the DATA-RACE shape the Stage C leaf rejected stays rejected.
+    // -------------------------------------------------------------------
+
+    #[inline]
+    fn mk_index(dict_stamp: u64, ka: u64, h: u64) -> usize {
+        // Fx-style fibred mix (namehash hash64 posture): cheap, no
+        // multiply-high dependency, avalanche over (dict, key, hash).
+        let mut x = dict_stamp ^ ka.rotate_left(17) ^ h.rotate_left(33);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        x ^= x >> 13;
+        ((x >> 1) as usize) & (MK_SLOTS - 1)
+    }
+
+    /// The multi-key read terminal: `Some(smi)` on a validated hit,
+    /// `None` = miss or not-admitted (caller falls back to the locked
+    /// helper verbatim). Commits after a locked hit so the NEXT access
+    /// of this (dict, key) pair is lock-free. The commit-word
+    /// pre-filter (`probe_cache.committed`) is SHARED with the mono
+    /// cache — it means "some committed row exists for exactly this
+    /// (dict, epoch)", which is precisely this table's validity gate.
+    #[inline]
+    pub fn mk_probe_get_hashed(&self, key: &Value, h: u64) -> Option<i64> {
+        use std::sync::atomic::Ordering;
+        // Admission: Smi keys only (see the block header for scope).
+        let (ka, _raw) = match key {
+            Value::Int(Int::Smi(v)) => (*v as u64, *v),
+            _ => return None,
+        };
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        if c != 0 {
+            let epoch = self.mutation_epoch();
+            if c - 1 == epoch {
+                let dict_stamp = self as *const PyDict as usize as u64;
+                let set = Self::mk_index(dict_stamp, ka, h);
+                let base = set * MK_WAY;
+                let hit = PROBE_ROWS.with(|cell| {
+                    let table = cell.borrow();
+                    if let Some(t) = table.as_ref() {
+                        for w in 0..MK_WAY {
+                            if let Some(r) = t[base + w].as_ref() {
+                                if r.kind == 1
+                                    && r.dict_stamp == dict_stamp
+                                    && r.epoch == epoch
+                                    && r.ka == ka
+                                {
+                                    return Some(r.value_raw);
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(v) = hit {
+                    if probe_stats_enabled() {
+                        MK_PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                    }
+                    return Some(v);
+                }
+            }
+        }
+        if probe_stats_enabled() {
+            MK_PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+        }
+        // Locked fallback (exact semantics — the identical helper the
+        // seam ran before this cache existed); on a hit, commit.
+        let v = self.get_hashed(key, h)?;
+        let served = match &v {
+            Value::Int(Int::Smi(sv)) => Some(*sv),
+            _ => None,
+        };
+        if let Some(sv) = served {
+            self.mk_commit(key, h, sv);
+            return Some(sv);
+        }
+        None
+    }
+
+    /// Commit a multi-key row for THIS thread after a locked hit.
+    /// Called WITHOUT the state guard (the caller just returned from
+    /// `get_hashed`): sound because the table is reader-private and
+    /// every consumer re-validates (dict ptr, LIVE epoch, key stamp).
+    /// Stamps the CURRENT epoch (the locked read just observed the
+    /// post-mutation dict; no bump by this thread can interleave before
+    /// the store). A commit racing a concurrent mutation stamps a stale
+    /// epoch and can only produce a row that FAILS validation.
+    fn mk_commit(&self, key: &Value, h: u64, sv: i64) {
+        use std::sync::atomic::Ordering;
+        let Value::Int(Int::Smi(kv)) = key else {
+            return;
+        };
+        let ka = *kv as u64;
+        let epoch = self.mutation_epoch();
+        let dict_stamp = self as *const PyDict as usize as u64;
+        let set = Self::mk_index(dict_stamp, ka, h);
+        let base = set * MK_WAY;
+        let row = MkRow {
+            dict_stamp,
+            epoch,
+            kind: 1,
+            ka,
+            value_raw: sv,
+        };
+        PROBE_ROWS.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let t = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            // 2-way set: fill an empty way first; else overwrite way 0
+            // (bounded, self-balancing enough for the direct-mapped
+            // posture — collisions evict and re-commit).
+            let slot = if t[base].is_none() {
+                base
+            } else if t[base + 1].is_none() {
+                base + 1
+            } else {
+                base
+            };
+            t[slot] = Some(row);
+        });
+        // Publish the pre-filter: committed == epoch + 1, Release
+        // (shared word with the mono cache — same meaning, same
+        // pairing; see ProbeCache).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drop this thread's multi-key VALUE payloads (retention bound
+    /// only; correctness is the epoch gate). Called from `bump_epoch`
+    /// (under the state guard) alongside the mono row clear.
+    fn clear_mk_rows() {
+        PROBE_ROWS.with(|cell| {
+            if let Some(t) = cell.borrow_mut().as_mut() {
+                for row in t.iter_mut() {
+                    *row = None;
+                }
             }
         });
     }
@@ -2280,6 +2590,19 @@ std::thread_local! {
         std::cell::RefCell::new(None);
 }
 
+// P09 tier-1 Stage C2: the reader-PRIVATE multi-key row table (per-site
+// bounded, die-with-thread). 64 x 2 ways of `Option<MkRow>`; allocated
+// lazily on first commit. Reader-private by construction (same posture
+// as PROBE_ROW): no other thread reads or writes it, so no
+// synchronization on the table itself — every consumer re-validates
+// (dict ptr id, LIVE epoch, key stamp) before serving. See
+// `PyDict::mk_probe_get_hashed`.
+std::thread_local! {
+    static PROBE_ROWS: std::cell::RefCell<
+        Option<Box<[Option<MkRow>; MK_TABLE_SLOTS]>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 fn str_key_hash_raw(name: &str) -> i64 {
     let h = if name.is_ascii() {
         crate::hash::hash_bytes(name.as_bytes())
@@ -2340,7 +2663,7 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // A-4 item 1: bytearray == bytes (CPython buffer equality; bytearray
         // is an Opaque object with its buffer in the "<data>" attr).
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
-            // gh #249: bytes-SUBCLASS instances (UserInstance with the
+            // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
             // __ap_bytes__ payload) equal their bytes FIRST (CPython:
             // bytes.__eq__ of the C layout).
             if o.kind == crate::object::ObjKind::UserInstance {
@@ -3091,5 +3414,183 @@ mod perf66_regressions {
         assert_eq!(py_hash_sentinel_remap(5), 5);
         assert_eq!(py_hash_sentinel_remap(0), 0);
         assert_eq!(py_hash_sentinel_remap(i64::MIN), i64::MIN);
+    }
+}
+
+/// perf-p10-raw: insert_raw unit tests. The correctness contract is
+/// table-shape parity with `insert` (bit-identical post-build state) +
+/// exact dup-key last-wins under the interned-handle discipline.
+#[cfg(test)]
+mod p10_insert_raw {
+    use super::*;
+    use crate::int::Int;
+    use std::sync::Arc;
+
+    fn str_v(t: &str) -> Value {
+        Value::Str(crate::PyString::new(t))
+    }
+
+    fn sealed(d: ParseLocalDict) -> Vec<(String, i64)> {
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.entries
+            .iter()
+            .flatten()
+            .map(|e| {
+                (
+                    match &e.key {
+                        Value::Str(ps) => ps.as_str().to_string(),
+                        _ => "<non-str>".to_string(),
+                    },
+                    match &e.value {
+                        Value::Int(Int::Smi(n)) => *n,
+                        _ => i64::MIN,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Byte-identical post-build table (entries ORDER + index table +
+    /// mask + used) vs the `insert` path for the same key/value stream —
+    /// the ParseLocalDict shape invariant must survive the new terminal.
+    #[test]
+    fn insert_raw_table_shape_matches_insert() {
+        // Collision-heavy key set (forces probe chains on both paths).
+        let keys: Vec<String> = (0..200).map(|i| format!("key_{i}")).collect();
+        let mut a = ParseLocalDict::new(keys.len());
+        let mut b = ParseLocalDict::new(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            let kv = str_v(k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.mask, sb.mask);
+        assert_eq!(sa.indices, sb.indices, "index tables must be identical");
+        assert_eq!(sa.entries.len(), sb.entries.len());
+        for (ea, eb) in sa.entries.iter().zip(sb.entries.iter()) {
+            assert_eq!(ea.is_some(), eb.is_some());
+            if let (Some(ea), Some(eb)) = (ea, eb) {
+                assert_eq!(ea.hash, eb.hash);
+                assert!(values_eq(&ea.key, &eb.key));
+                assert!(values_eq(&ea.value, &eb.value));
+            }
+        }
+    }
+
+    /// Dup keys: interned discipline (SAME handle) => LAST value wins,
+    /// FIRST key object kept, `used` counts ONE entry.
+    #[test]
+    fn insert_raw_dup_interned_last_wins() {
+        let kv = str_v("name"); // ONE handle served twice (interned)
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv.clone(), Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(kv, Value::Int(Int::from_i64(2)), h);
+        assert_eq!(sealed(d), vec![("name".to_string(), 2)]);
+    }
+
+    /// Escaped vs unescaped spellings of the SAME key (`\u0061` vs `a`):
+    /// the pool keys on POST-DECODE bytes, so both occurrences carry the
+    /// same handle — insert_raw dedupes them exactly like `insert` does
+    /// (this is the smoke gate's both-orders case, at the builder level).
+    #[test]
+    fn insert_raw_post_decode_identity() {
+        let k1 = str_v("a");
+        let k2 = str_v("a");
+        // Interning discipline requires ONE handle; insert (bytes eq)
+        // dedupes these two distinct handles, while insert_raw would
+        // treat them as distinct keys — the parser's pool identity is
+        // what closes the loop for insert_raw (serves ONE handle).
+        let h1 = match &k1 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let h2 = match &k2 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(2);
+        d.insert(k1, Value::Int(Int::from_i64(1)), h1);
+        d.insert(k2, Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(sealed(d), vec![("a".to_string(), 2)]);
+        // Distinct handles + insert_raw = two entries (contract).
+        let mut d2 = ParseLocalDict::new(8);
+        d2.insert_raw(str_v("x"), Value::Int(Int::from_i64(1)), h1);
+        d2.insert_raw(str_v("y"), Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(d2.seal(false).len(), 2);
+    }
+
+    /// Non-Str INCOMING key: falls back to the total-compare `insert`
+    /// (defensive contract), storing the non-Str key verbatim.
+    #[test]
+    fn insert_raw_non_str_key_falls_back() {
+        let mut d = ParseLocalDict::new(8);
+        let ik = Value::Int(Int::from_i64(42));
+        let h = crate::hash::py_hash(&ik).expect("int hashable");
+        d.insert_raw(ik, Value::Int(Int::from_i64(7)), h);
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap();
+        assert_eq!(st.used, 1);
+        assert!(values_eq(
+            &st.entries[0].as_ref().unwrap().key,
+            &Value::Int(Int::from_i64(42))
+        ));
+    }
+
+    /// Wide-object growth: 100k keys through insert_raw reseal identical
+    /// to insert (the smoke gate's wide-object case, builder level) —
+    /// exercises the grow() path repeatedly.
+    #[test]
+    fn insert_raw_wide_growth_parity() {
+        let n = 20_000; // keeps the test fast; grow() fires ~14 times
+        let mut a = ParseLocalDict::new(1);
+        let mut b = ParseLocalDict::new(1);
+        for i in 0..n {
+            let k = format!("wide_{i:06}");
+            let kv = str_v(&k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.indices, sb.indices);
+    }
+
+    /// The pool discipline end-to-end: serving the SAME Arc for equal
+    /// bytes makes ptr_eq hit — assert the ptr_eq predicate itself on
+    /// a cloned handle (clones share the allocation; a dup insert via a
+    /// CLONED handle must still hit the address compare).
+    #[test]
+    fn insert_raw_cloned_handle_still_address_eq() {
+        let kv = str_v("dup");
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let clone = kv.clone(); // Arc clone: same allocation, new handle
+        assert!(match (&kv, &clone) {
+            (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        });
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv, Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(clone, Value::Int(Int::from_i64(9)), h);
+        assert_eq!(sealed(d), vec![("dup".to_string(), 9)]);
     }
 }

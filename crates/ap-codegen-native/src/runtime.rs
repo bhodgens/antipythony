@@ -451,8 +451,21 @@ fn a_ptr_eq(a: &Value, b: &Value) -> bool {
         {
             true
         }
-        // Gc-backed arms (Gc<T> = Rc<T>): same allocation ⇒ same object.
+        // Gc-backed arms (Gc<T> = Arc<T>): same allocation ⇒ same object.
         (Value::Str(x), Value::Str(y)) => std::sync::Arc::ptr_eq(x, y),
+        // gh#184 pin finding: the CONTAINER arms were missing here, so any
+        // `x is y` over list/tuple/dict/set/bytes inside a JIT'd body was
+        // unconditionally false (the tree-walker's value_is keeps all of
+        // them). The list-`+=`-aliasing probe (`l1 += [2]; l2 is l1`) is
+        // the observable face: the aug mutates in place, the identity test
+        // must answer True exactly as tier-0 does. Same rule as interp.rs
+        // value_is — every Gc-backed variant is Arc-ptr-equality.
+        (Value::List(x), Value::List(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Set(x), Value::Set(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Frozen(x), Value::Frozen(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Bytes(x), Value::Bytes(y)) => std::sync::Arc::ptr_eq(x, y),
         // 02.05c gate fix (latent 02.05a bug exposed when the h_call
         // arity fix first let class bodies reach the baseline JIT): the
         // Obj arm (classes, instances, functions, modules) — `cls is A`
@@ -1432,10 +1445,19 @@ pub extern "C" fn h_subscript(
 //   - h_slot_dict_v: entry guard — a ctx slot must HOLD a dict.
 //   - h_global_dict_guard: entry guard for a global-name dict operand.
 //   - h_subscript_dict_t: the guarded get — obj slot must be a Dict AND
-//     the key must be an unboxed smi; on a hit the boxed value is cloned
-//     into the dst slot (write-through, the GC floor is preserved);
+//     the key is the unboxed i64 register (Stage B': the FULL i64 domain,
+//     not just the smi range — the hash-identity fast case lives in the
+//     host body); on a hit the boxed value is cloned into the dst slot
+//     (write-through, the GC floor is preserved);
 //     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
 //   - h_set_subscript_dict_t: the guarded set over the same gate.
+//   - h_dict_get_bit_t (gh #196 Stage B-prime sibling): the FUSED
+//     `d.get(k[, dv]) is not None` seam over the RAW i64 key register —
+//     the widening that removes the boxed-key slot round-trip from the
+//     older h_dict_get_isnone_t seam. A get MISS is not a deopt (get
+//     semantics serve the default in-path); only a non-dict receiver /
+//     unwired seam sentinels to the twin. h_dict_get_isnone_t itself is
+//     UNCHANGED (the twin's own fused fast path; cf6ccef6 shape).
 // #172 discipline: the seam bodies take NO dict lock across a lockable-eq
 // pair — probe_safe's abstention replay (dict.rs) owns the lock story.
 // ---------------------------------------------------------------------------
@@ -1517,37 +1539,86 @@ pub fn set_host_dict_get_i64(f: Option<HostDictGetI64>) {
 
 /// The GUARDED dict read (typed-region member): obj slot must be a Dict
 /// (re-checked HERE — the value-level guard convention: nothing is cached
-/// across executions), key must be an unboxed smi. HIT + smi value:
-/// returns the RAW i64 (the caller's SSA register — `total += d[i]` reads
-/// it directly) AND writes the boxed value into `dst` (write-through —
-/// the GC floor and the twin's recompute both see the same slot state).
-/// MISS / non-smi value / unhashable / non-dict → GUARD_FAIL_SENTINEL →
-/// the twin re-executes the block with exact semantics (exact KeyError
-/// text there; a non-smi VALUE deopts too — the typed aug consumer is
-/// smi-only by construction).
+/// across executions), key is the FULL i64 domain (Stage B': the smi-only
+/// range check is gone — the p09 getitem row feeds keys up to 2^62, which
+/// the old `SMI_MIN..=SMI_MAX` gate sentinel-led into a per-access deopt
+/// thrash and a Disabled pin). HIT + i64-magnitude int value: returns the
+/// RAW i64 (the caller's SSA register — `total += d[i]` reads it directly)
+/// AND writes the boxed value into `dst` (write-through — the GC floor and
+/// the twin's recompute both see the same slot state); the write-through
+/// box is `Int::from_i64(v)`, which reproduces the STORED variant for every
+/// canonical dict value (the int.rs normalization invariant: a Big never
+/// holds an smi-range magnitude — see the variant-match note below).
+/// MISS / non-i64-magnitude value (incl. None — the IsNone sentinel-fold
+/// still relies on None never serving) / unhashable / non-dict →
+/// GUARD_FAIL_SENTINEL → the twin re-executes the block with exact
+/// semantics (exact KeyError text there).
+///
+/// Stage B' key-domain note: `|key| < 2^61-1` is the int-hash identity band
+/// (the host body implements it inline); beyond it the host falls back to
+/// the exact `hash_i64` modular reduction — any i64 key hashes exactly.
+/// gh #172 discipline UNCHANGED: the probe runs through the same
+/// `probe_cache_get_hashed` body (dict.rs owns the lock story); Obj/tuple
+/// keys CANNOT reach this seam (they are boxed Values — the unboxed i64
+/// register never carries them; a non-int-key site fails the Mono(Dict,
+/// IntI64) probe at plan time) and any unexpected host answer deopts.
+///
+/// Value classification is VARIANT-MATCH + magnitude, not a re-box of a
+/// value the seam never saw as a variant: `Int::Smi(v)` → raw `v`;
+/// `Int::Big(b)` → `b.to_i64()` (the IntI64 tag domain — dict values hold
+/// i64-magnitude Bigs for the priced shapes). A non-canonical smi-range
+/// Big cannot exist (int.rs normalizes every mint through `from_i64` /
+/// `from_big`), but even if one did, matching the variant FIRST and taking
+/// the payload verbatim would keep the returned raw i64 exact — the
+/// write-through box below is the only place a variant could change, and
+/// it reproduces the canonical form the rest of the runtime would mint.
 #[export_name = "apjit_h_subscript_dict_t"]
 pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
     let Value::Dict(d) = &ctx.slots[obj as usize] else {
         return GUARD_FAIL_SENTINEL;
     };
-    // smi domain: the unboxed key is an i64 register; a value outside the
-    // smi domain cannot exist here (producers are range-checked), but the
-    // defensive re-check keeps the seam total.
-    if !(ap_obj::int::SMI_MIN..=ap_obj::int::SMI_MAX).contains(&key) {
-        return GUARD_FAIL_SENTINEL;
-    }
+    // Stage B': the key domain is the FULL i64 register — no range gate.
+    // (The register physically cannot hold a non-i64 key: producers are
+    // the typed loads; Obj/tuple/str keys never occupy it by construction.)
     let f = DICT_GET_I64_FN.read().ok().and_then(|g| *g);
     let Some(f) = f else {
         return GUARD_FAIL_SENTINEL;
     };
     match f(&Value::Dict(d.clone()), key) {
-        // Only a smi-valued hit stays on the fast path (the SSA consumer
-        // is typed smi arithmetic); anything else → twin (exact).
-        Ok(Value::Int(ap_obj::Int::Smi(v))) => {
-            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::Smi(v));
-            v
+        // Int values whose magnitude fits i64 stay on the fast path: the
+        // Smi arm (payload verbatim) and the IntI64-domain Big arm
+        // (`to_i64`). Anything else (None — the IsNone sentinel-fold's
+        // invariant still requires it, Str, Float, Obj, IntBig-beyond-i64)
+        // → twin (exact).
+        Ok(v @ (Value::Int(ap_obj::Int::Smi(_)) | Value::Int(ap_obj::Int::Big(_)))) => {
+            // Variant-match classification: take the payload of whichever
+            // variant the dict holds, magnitude-checked against i64 (an
+            // IntBig-beyond-i64 value answers None → sentinel → twin).
+            let int = match v {
+                Value::Int(i) => i,
+                _ => unreachable!("arm matched Int only"),
+            };
+            let Some(iv) = int.to_i64() else {
+                return GUARD_FAIL_SENTINEL;
+            };
+            // Write-through box: `from_i64` canonicalizes (Smi in smi
+            // range, Big otherwise) — the SAME variant the stored value's
+            // canonical mint produced. A non-canonical smi-range Big
+            // stored in the dict would re-box as Smi; such a value cannot
+            // exist under the int.rs normalization invariant (every mint
+            // routes through from_i64/from_big), and no is-identity pin
+            // exists on dict values (value_is: int identity is the
+            // -256..=256 value-cache arm, variant-blind).
+            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(iv));
+            TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            iv
         }
-        _ => GUARD_FAIL_SENTINEL,
+        _ => {
+            if std::env::var("APX_SEAMDBG").is_ok() {
+                eprintln!("[SEAMDBG] subscript sentinel");
+            }
+            GUARD_FAIL_SENTINEL
+        }
     }
 }
 
@@ -1583,6 +1654,59 @@ pub extern "C" fn h_dict_get_isnone_t(ctx: &mut ExecCtx, obj: u32, k: u32, dst: 
             bit
         }
         Err(_) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// gh #196 Stage B-prime sibling: the WIDENED fused `d.get(k[, dv]) is
+/// not None` typed seam over the RAW i64 key register (the exact shape
+/// h_subscript_dict_t takes — the boxed-key slot round-trip the older
+/// h_dict_get_isnone_t pays is what this seam removes). Returns the
+/// fused BIT (0/1) on the fast path; GUARD_FAIL_SENTINEL on a non-dict
+/// receiver / seam unwired (the twin recomputes the block — its non-dict
+/// route runs the composed fallback, exact for os.environ-style
+/// receivers). A get MISS is NOT a deopt: get semantics serve the
+/// default in-path. #172-safe by construction: an int key can never be a
+/// lockable-eq pair, and the probe runs the SAME probe_cache_get_hashed
+/// reader the subscript seam uses (lock story owned by dict.rs).
+///
+/// Result classification (the fast path advances TIER1_GET_STEPS — one
+/// increment per fast-path-served get; the sentinel does NOT advance):
+///   hit, None value       → bit 0, write-through the value
+///   hit, any other value  → bit 1, write-through
+///   miss, no default      → bit 0, write-through None
+///   miss, default present → bit = (default is not None) via the same
+///                           a_ptr_eq surface h_is_none uses;
+///                           write-through the default VERBATIM from its
+///                           slot (a handle clone — object defaults keep
+///                           `is`-identity, the exact unwrap_or(dv) clone
+///                           semantics methods.rs:2917 documents)
+///
+/// No enter_call/exit_call pair: an int key cannot dispatch a user
+/// `__hash__`, so no user code can run inside the probe — the recursion
+/// accounting the boxed seam keeps exists only because that seam shares
+/// its closure with arbitrary keys (spec §1.3).
+#[export_name = "apjit_h_dict_get_bit_t"]
+pub extern "C" fn h_dict_get_bit_t(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    key: i64,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let f = DICT_GET_BIT_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, dv, has_dv, dst, ctx) {
+        Ok(bit) => {
+            TIER1_GET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bit
+        }
+        Err(()) => GUARD_FAIL_SENTINEL,
     }
 }
 
@@ -1654,6 +1778,37 @@ fn dict_get_fallback_fn() -> Option<HostDictGetFallback> {
 /// Install the fused d.get body (ap-run calls once at JIT init).
 pub fn set_host_dict_get_method(f: Option<HostDictGetMethod>) {
     if let Ok(mut g) = DICT_GET_METHOD_FN.write() {
+        *g = f;
+    }
+}
+
+/// gh #196 Stage B-prime sibling: the WIDENED fused d.get host body for
+/// the raw-key typed seam (`h_dict_get_bit_t`'s callee). Takes the
+/// receiver (already re-checked Dict by the caller — the value-level
+/// guard convention re-checks here too), the UNBOXED i64 key, the
+/// default's ctx slot + presence flag, the write-through dst slot, and
+/// ctx (the body writes the boxed result itself). `Err(())` → the
+/// caller's GUARD_FAIL_SENTINEL path (non-dict receiver / unhashable —
+/// the latter unreachable for int keys, kept for totality).
+/// The #172-safe probe discipline is inherited from dict.rs's
+/// probe_cache_get_hashed, NOT reimplemented here.
+pub type HostDictGetBit = fn(
+    o: &ap_obj::value::Value,
+    key: i64,
+    dv_slot: u32,
+    has_dv: i64,
+    dst_slot: u32,
+    ctx: &mut ExecCtx,
+) -> Result<i64, ()>;
+
+static DICT_GET_BIT_FN: std::sync::RwLock<Option<HostDictGetBit>> = std::sync::RwLock::new(None);
+
+/// Install the raw-key fused d.get bit body (ap-run at JIT init; gated
+/// by APX_NO_RAW_GET — the kill-switch gates ONLY this install, never
+/// set_host_dict_get_method: the boxed twin must keep serving so the
+/// switch leaves a guaranteed-boxed-but-otherwise-identical binary).
+pub fn set_host_dict_get_bit(f: Option<HostDictGetBit>) {
+    if let Ok(mut g) = DICT_GET_BIT_FN.write() {
         *g = f;
     }
 }
@@ -2042,6 +2197,35 @@ pub fn tier1_raw_steps() -> u64 {
 /// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
 pub fn tier1_raw_val_steps() -> u64 {
     TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage B' (gh #196): the RAW GETITEM path-selection counter — advances
+/// once per subscript the typed dict seam CLAIMED (h_subscript_dict_t's
+/// fast-path return: an i64-domain hit with an i64-magnitude value). The
+/// A/B proof pairs with TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS:
+/// with the i64 seam wired, SUBSCRIPT-STEPS advances by exactly nkeys per
+/// getitem loop (the accesses went through the widened seam, zero deopts);
+/// with APX_NO_RAW_GETITEM=1 it stays flat while the boxed twin serves the
+/// elements ([TIER1-SUBSCRIPT-STEPS] stats line, nonzero-only).
+pub static TIER1_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Stage B': `(subscript_steps,)` — the [TIER1-SUBSCRIPT-STEPS] stats line.
+pub fn tier1_subscript_steps() -> u64 {
+    TIER1_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
+/// counter — advances once per get the raw-key seam (`h_dict_get_bit_t`)
+/// served. The A/B contract is the RAWVAL pair's: nkeys per loop under
+/// adaptive; flat under APX_NO_RAW_GET=1 while the boxed twin keeps
+/// serving ([TIER1-STATS] / [SUBSCRIPT-DISPATCH] prove the routing).
+pub static TIER1_GET_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #196 Stage B-prime sibling: `(get_steps,)` — the
+/// [TIER1-GET-STEPS] stats line + the bench pins.
+pub fn tier1_get_steps() -> u64 {
+    TIER1_GET_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[export_name = "apjit_h_iter_next_t"]

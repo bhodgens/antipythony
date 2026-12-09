@@ -1547,8 +1547,8 @@ pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
 
 /// The DICT-BLOCK registry: block address -> the co-allocated CeObject
 /// address carrying the Dict payload (the pylong-block pattern).
-pub fn pydict_block_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
-{
+pub fn pydict_block_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
     static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
         std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1605,7 +1605,9 @@ pub fn mint_layout_dict(d: ap_obj::int::Gc<ap_obj::dict::PyDict>) -> CeHandle {
         // ob_type@0x8: the PyDict_Type layout cell (PyDict_Check walks it).
         std::ptr::write_unaligned(
             words.add(1),
-            AtomicU64::new(crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64),
+            AtomicU64::new(
+                crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64,
+            ),
         );
         // ma_used@0x10 (kept in lockstep by the dict mutators' sync face).
         std::ptr::write_unaligned(words.add(2), AtomicU64::new(used as u64));
