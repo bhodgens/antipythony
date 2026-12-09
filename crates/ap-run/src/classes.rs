@@ -6038,11 +6038,21 @@ pub fn instantiate(
             };
             if let Some(p) = payload {
                 let built = match builtin.as_str() {
-                    "tuple" => match &p {
-                        Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
-                        Value::List(l) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
-                        _ => None,
-                    },
+                    // gh #222: tuple subclass ctor from ANY single iterable
+                    // (EntryPoints(tuple-genexpr) in importlib.metadata) —
+                    // route through builtin_tuple (drains generators/other
+                    // iterables like CPython tuple(x)).
+                    "tuple" => {
+                        crate::builtins::call_builtin(interp, "tuple", std::slice::from_ref(&p), &[])
+                            .ok()
+                            .or_else(|| match &p {
+                                Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
+                                Value::List(l) => {
+                                    Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec()))))
+                                }
+                                _ => None,
+                            })
+                    }
                     "list" => crate::builtins::builtin_list(std::slice::from_ref(&p)).ok(),
                     "set" => {
                         crate::builtins::call_builtin(interp, "set", std::slice::from_ref(&p), &[])

@@ -126,6 +126,16 @@ pub enum IterState {
         sentinel: Value,
         done: bool,
     },
+    /// gh #222: a USER ITERATOR OBJECT — __iter__() returned an object (often
+    /// `self`) whose __next__ answers pulls (email.feedparser.BufferedSubFile,
+    /// csv.reader-style classes). The old path re-entered iterable_of on the
+    /// result, which re-called __iter__ on the same object -> infinite
+    /// recursion (stack overflow on any `for x in obj` whose __iter__ returns
+    /// self). Pulls route through pull_iter's interp special-case (calls
+    /// obj.__next__ per step; StopIteration = exhaustion).
+    UserNext {
+        obj: Value,
+    },
 }
 
 /// A materialized iterator.
@@ -288,6 +298,14 @@ impl PyIterator {
                     // iter(it) is `it` (CPython identity).
                     let id_opt = *o.gen_id.lock().unwrap_or_else(|p| p.into_inner());
                     match id_opt {
+                        Some(id) if id % 2 != 0 => {
+                            // gh #222: an ODD id is a def-generator. The table
+                            // may hold the LAZY EMPTY ANCHOR iterable_of
+                            // installed at iter() time — cloning it here made
+                            // list(iter(gen)) drain an empty Seq. Route pulls
+                            // through gen_pull instead.
+                            Ok(PyIterator::new(IterState::Generator(id)))
+                        }
                         Some(id) => {
                             let interp = crate::interp::current_interp_for_bindings_pub();
                             let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
@@ -630,6 +648,11 @@ impl PyIterator {
             // 02.08f (s020): CallFn needs interp access — pull_iter's
             // special-case handles it before this method is consulted.
             IterState::CallFn { .. } => None,
+            // gh #222: same interp-access rule as CallFn — the pull goes
+            // through pull_iter's UserNext special-case (obj.__next__ per
+            // step). Answering None here would read as premature exhaustion
+            // if any list()/drain path skips pull_iter.
+            IterState::UserNext { .. } => None,
         };
         if out.is_none() && !self.dict_error.get() {
             // Fence-perf fix 2026-11-06: exhausted iterator — detach own
