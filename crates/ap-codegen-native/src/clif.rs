@@ -624,6 +624,9 @@ fn i64_return(name: &str) -> bool {
             | "apjit_h_subscript_dict_t"
             | "apjit_h_set_subscript_dict_t"
             | "apjit_h_dict_get_isnone_t"
+            // gh #196 Stage B-prime sibling: the WIDENED fused d.get seam
+            // (raw i64 key register; 0/1 bit out; sentinel convention).
+            | "apjit_h_dict_get_bit_t"
             // Boxed-prefix lever: the typed IterNext seam (raw value/flags).
             | "apjit_h_iter_next_t"
     )
@@ -679,6 +682,10 @@ fn extra_params(name: &'static str) -> &'static [usize] {
         // Tier-1 loop-body leaf: fused `d.get(k) is not None` (obj, k, dst)
         // — i64-returning (the 0/1 bit; sentinel convention).
         "apjit_h_dict_get_isnone_t" => &[0, 0, 0],
+        // gh #196 Stage B-prime sibling: the WIDENED fused d.get seam
+        // (obj slot, RAW i64 key, dv slot, has_dv flag, dst slot) —
+        // i64-returning (the 0/1 bit; sentinel convention).
+        "apjit_h_dict_get_bit_t" => &[0, 0, 0, 0, 0],
         // P09 tier-1 Stage B: the guarded dict-subscript family. Entry
         // guards are i64-returning (sentinel convention); the typed
         // get/set carry the unboxed smi key.
@@ -773,6 +780,12 @@ fn helper_symbols() -> Vec<(&'static str, *const u8)> {
         (
             "apjit_h_dict_get_isnone_t",
             crate::runtime::h_dict_get_isnone_t as *const u8,
+        ),
+        // gh #196 Stage B-prime sibling: the WIDENED fused d.get seam
+        // (raw-key register; the typed emitter emits it directly).
+        (
+            "apjit_h_dict_get_bit_t",
+            crate::runtime::h_dict_get_bit_t as *const u8,
         ),
         ("apjit_h_slot_dict_v", h_slot_dict_v as *const u8),
         ("apjit_h_subscript_dict_t", h_subscript_dict_t as *const u8),
@@ -2408,38 +2421,59 @@ fn emit_fastpath_body(
                     );
                 }
                 Inst::DictGet(o, k, dv, dst) => {
-                    // Tier-1 loop-body leaf: the FUSED `d.get(k) is not
-                    // None` superinstruction (region.rs admission: no
-                    // default, feeds an IsNone(neg=true) whose bit is this
-                    // block's Branch condition). ONE probe call emits the
-                    // 0/1 bit straight into the IsNone's SSA temp; the
-                    // boxed IsNone inst is consumed below (its dst is in
-                    // fused_consumed). Any other DictGet shape here is a
-                    // finder bug — fail closed to the twin.
+                    // Tier-1 loop-body leaf: the FUSED `d.get(k[, dv]) is
+                    // not None` superinstruction (region.rs admission: the
+                    // fused consumer shape — an IsNone(neg=true) LATER in
+                    // the block whose bit is this block's Branch condition;
+                    // the 2-arg shape additionally passed the literal-or-
+                    // resident default-temp check at plan time). ONE probe
+                    // call emits the 0/1 bit straight into the IsNone's SSA
+                    // temp; the boxed IsNone inst is consumed below (its
+                    // dst is in fused_consumed). Any other DictGet shape
+                    // here is a finder bug — fail closed to the twin.
                     let Some(isnone_bit) = fused_pair_bit(func, blk, dst) else {
                         return Err(CodegenError::Verify(format!(
                             "typed region contains non-fused DictGet {dst:?} — finder bug"
                         )));
                     };
-                    let _ = dv;
-                    // Boxed-prefix lever correctness fix: the seam reads
-                    // the KEY from the key temp's CTX SLOT, but the key's
-                    // defining LoadLocal wrote only the SSA map — the slot
-                    // holds a stale temp value (None) and every probe
-                    // missed. Refresh the slot from the guarded SSA
-                    // register first (write-through, same convention as
-                    // StoreLocal).
-                    {
-                        let key_v = load_ssa_temp(k.0);
-                        let f = helpers["apjit_h_store_smi"];
-                        let s = fb.ins().iconst(types::I64, temp_slot(*k));
-                        fb.ins().call(f, &[ctx_ptr, s, key_v]);
-                    }
-                    let f = helpers["apjit_h_dict_get_isnone_t"];
+                    // gh #196 Stage B-prime sibling: the WIDENED seam — the
+                    // key rides the RAW i64 SSA register (the exact shape
+                    // the Subscript arm emits); the old h_store_smi slot
+                    // write-through + boxed slot-clone round-trip is GONE.
+                    // Misses are served IN-PATH by the seam (get semantics:
+                    // the default IS the miss answer); only a non-dict
+                    // receiver / unwired seam sentinels → twin.
+                    let f = helpers["apjit_h_dict_get_bit_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*o));
-                    let a2 = fb.ins().iconst(types::I64, temp_slot(*k));
-                    let a3 = fb.ins().iconst(types::I64, temp_slot(*dst)); // write-through slot
-                    let call = fb.ins().call(f, &[ctx_ptr, a1, a2, a3]);
+                    let key_v = load_ssa_temp(k.0);
+                    // gh #196 Stage B-prime sibling (2-arg only): write the
+                    // default INTO its temp ctx slot (write-through, the
+                    // exact convention the old key round-trip used). The
+                    // region body parks defaults in the SSA map only (Const
+                    // parks the raw i64; LoadLocal's guard stores the raw
+                    // smi) — the seam reads the ctx slot verbatim on a
+                    // miss, so without this store the slot holds a stale
+                    // temp value. h_store_smi reboxes from the raw i64
+                    // (exact for both producers — every region-eligible
+                    // default is in the smi domain by admission).
+                    if let Some(dv_t) = dv {
+                        let dv_val = load_ssa_temp(dv_t.0);
+                        let fs = helpers["apjit_h_store_smi"];
+                        let ss = fb.ins().iconst(types::I64, temp_slot(*dv_t));
+                        fb.ins().call(fs, &[ctx_ptr, ss, dv_val]);
+                    }
+                    // The 1-arg shape has no default slot: pass the dst
+                    // slot id with has_dv=0 (the seam ignores it).
+                    let dv_slot = match dv {
+                        Some(dv) => temp_slot(*dv),
+                        None => temp_slot(*dst),
+                    };
+                    let a3 = fb.ins().iconst(types::I64, dv_slot);
+                    let a4 = fb
+                        .ins()
+                        .iconst(types::I64, if dv.is_some() { 1i64 } else { 0i64 });
+                    let a5 = fb.ins().iconst(types::I64, temp_slot(*dst)); // write-through slot
+                    let call = fb.ins().call(f, &[ctx_ptr, a1, key_v, a3, a4, a5]);
                     let v = fb.inst_results(call)[0];
                     let bad = fb.ins().icmp_imm_s(IntCC::Equal, v, GUARD_FAIL_SENTINEL);
                     guard_or_cont(fb, bad, tail, ctx_ptr, helpers, b, &flush_ctx);
@@ -2457,12 +2491,16 @@ fn emit_fastpath_body(
                     // value 0 — d[0] = 0 must count as not-None, but the
                     // raw register cannot distinguish int zero from a
                     // None sentinel. The exact constant fold: every value
-                    // a region register can hold is a REAL smi — the
+                    // a region register can hold is a REAL i64 int — the
                     // guards sentinel on None (h_slot_smi_v), the typed
                     // seams deopt on None values (h_subscript_dict_t
-                    // matches only Ok(Smi)), and non-smi constants never
-                    // enter — so `x is None` is provably FALSE for every
-                    // reachable state and `x is not None` provably TRUE.
+                    // matches only Ok(Int) with i64 magnitude — Stage B'
+                    // widened the value domain to the full IntI64 tag
+                    // domain, None STILL sentinels so the fold's
+                    // soundness argument carries over unchanged), and
+                    // non-smi constants never enter — so `x is None` is
+                    // provably FALSE for every reachable state and
+                    // `x is not None` provably TRUE.
                     // (The fused DictGet pair is the exception — its
                     // operand CAN be None — and that IsNone is consumed
                     // by the seam above, never reaches this arm; the
@@ -2477,10 +2515,14 @@ fn emit_fastpath_body(
                     // is the SSA register; the obj operand stays a boxed
                     // ctx-slot read (the seam re-checks the Dict tag per
                     // access — value-level guard convention). Returns the
-                    // RAW smi into the SSA map (the AugOp consumer reads
+                    // RAW i64 into the SSA map (the AugOp consumer reads
                     // the register) AND boxes it into the dst slot
                     // (write-through GC floor). Sentinel → twin (exact
-                    // KeyError there; non-smi VALUES deopt too).
+                    // KeyError there). Stage B': the key domain is the
+                    // FULL i64 register (the SSA consumer is typed i64
+                    // int arithmetic) — the seam serves i64-magnitude
+                    // hits natively; non-int-magnitude VALUES still
+                    // deopt (None included — the IsNone fold below).
                     let f = helpers["apjit_h_subscript_dict_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
                     let key_v = load_ssa_temp(k.0);
@@ -2806,17 +2848,25 @@ fn emit_fastpath_body(
     Ok(())
 }
 
-/// Tier-1 loop-body leaf: for the FUSED `d.get(k) is not None` shape, the
-/// IsNone bit temp the pair's probe must produce (region.rs's shape rule:
-/// the IsNone(neg=true) reading the DictGet dst whose bit is the block's
-/// Branch condition). Returns None for any non-fused DictGet.
+/// Tier-1 loop-body leaf: for the FUSED `d.get(k[, dv]) is not None`
+/// shape, the IsNone bit temp the pair's probe must produce (region.rs's
+/// shape rule: the IsNone(neg=true) reading the DictGet dst whose bit is
+/// the block's Branch condition; the 2-arg shape rides the same scan —
+/// region.rs's default-temp admission is the plan-time gate). Returns
+/// None for any non-fused DictGet.
 fn fused_pair_bit(_func: &Func, block: &crate::cfg::Block, dictget_dst: &TempId) -> Option<TempId> {
     // Walk forward from the DictGet.
     let mut started = false;
     for i in &block.insts {
         if !started {
             if let Inst::DictGet(_, _, dv, dst) = i {
-                if dst.0 == dictget_dst.0 && dv.is_none() {
+                // gh #196 Stage B-prime sibling: the 2-arg shape is
+                // admitted here too — the default temp's plan-time check
+                // (literal or resident slot) lives entirely in region.rs's
+                // fused_dictget_isnone_shape (fail-closed BEFORE the
+                // emitter ever sees it).
+                let _ = dv;
+                if dst.0 == dictget_dst.0 {
                     started = true;
                 }
             }

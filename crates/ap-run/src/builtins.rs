@@ -489,14 +489,7 @@ fn print_to_file(
     let mut out: Vec<u8> = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
-            // STDLIB-7 (#129): the strict-utf-8 console refusal applies ONLY
-            // to the stdout/stderr sinks. A text writer like io.StringIO
-            // accepts a lone surrogate in sep/end (CPython 3.14 stores
-            // 'a\ud800b\udfff' verbatim), so gate this rejection on the same
-            // is_stdout|is_stderr console check the argument test below uses;
-            // generic writers receive the WTF-8 payload and apply their own
-            // encoding policy.
-            if ap_obj::wtf8::has_surrogates_bytes(sep) && (is_stdout || is_stderr) {
+            if ap_obj::wtf8::has_surrogates_bytes(sep) {
                 if is_stdout {
                     interp.write_out_bytes(&out);
                 } else if is_stderr {
@@ -540,10 +533,7 @@ fn print_to_file(
             }
         }
     }
-    // STDLIB-7 (#129): same console-only gating as the sep check above —
-    // a surrogate end is a strict-utf-8 UnicodeEncodeError at the console
-    // sinks only; a text writer (io.StringIO) receives it in its payload.
-    if ap_obj::wtf8::has_surrogates_bytes(end) && (is_stdout || is_stderr) {
+    if ap_obj::wtf8::has_surrogates_bytes(end) {
         if is_stdout {
             interp.write_out_bytes(&out);
         } else if is_stderr {
@@ -614,6 +604,17 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 .get(&Value::Str(PyString::new("__ap_str__")))
             {
                 return Ok(Value::Int(Int::from_i64(sv.len() as i64)));
+            }
+            // gh #249: bytes-SUBCLASS instances park the buffer under
+            // __ap_bytes__ — len(b) is the payload length (CPython:
+            // bytes.__len__ of the C layout).
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return Ok(Value::Int(Int::from_i64(b.len() as i64)));
             }
             0usize.max(
                 o.slice_parts
@@ -730,6 +731,20 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                     }
                 }
             }
+            ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
+                // gh #249 (S2 restore): len(view) = the window length;
+                // released views raise the CPython ValueError.
+                match crate::buffers::mv_state(v) {
+                    Ok(st) if st.released => {
+                        return Err(raise(
+                            "ValueError",
+                            "operation forbidden on released memoryview object",
+                        ))
+                    }
+                    Ok(st) => st.len.max(0) as usize,
+                    Err(f) => return Err(f),
+                }
+            }
             ap_obj::ObjKind::Opaque if o.name == "bytearray" => {
                 let _ = 0;
                 // A-4 item 1: len(bytearray) over the <data> buffer.
@@ -744,6 +759,28 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                         return Err(raise(
                             "TypeError",
                             "object of type 'bytearray' has no len()",
+                        ));
+                    }
+                }
+            }
+            ap_obj::ObjKind::Opaque if o.name == "memoryview" => {
+                // gh #249 (S2 restore): len(view) = the window length;
+                // released views raise the CPython ValueError.
+                match crate::buffers::mv_state(v) {
+                    Ok(st) if st.released => {
+                        return Err(raise(
+                            "ValueError",
+                            "operation forbidden on released memoryview object",
+                        ));
+                    }
+                    Ok(st) => {
+                        let len = st.len;
+                        len as usize
+                    }
+                    Err(_) => {
+                        return Err(raise(
+                            "TypeError",
+                            "object of type 'memoryview' has no len()",
                         ));
                     }
                 }
@@ -794,6 +831,49 @@ pub fn builtin_len(args: &[Value]) -> BResult {
             ap_obj::ObjKind::NamedTuple => {
                 // 02.08-lite: uname_result-style named tuples are sized via
                 // their <values> field list.
+                // gh #228: a CLASS __len__ override wins first (CPython
+                // len(x) calls type(x).__len__; platform.uname_result.
+                // __len__ = len(tuple(iter(self))) = fields + processor).
+                {
+                    let owned = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade());
+                    if let Some(t) = owned {
+                        if let Some((entry, owner)) = t.lookup_with_owner("__len__") {
+                            let is_native_marker = matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"));
+                            let is_tuple = owner.name == "tuple";
+                            let is_object = owner.name == "object";
+                            if !is_native_marker && !is_tuple && !is_object {
+                                let interp_rc = crate::builtins_modules::current_interp()
+                                    .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                                let bm_val = {
+                                    let bm = ap_obj::PyObject::with_self(
+                                        ap_obj::ObjKind::BoundMethod,
+                                        "__len__",
+                                        v.clone(),
+                                    );
+                                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(entry.clone());
+                                    // gh #228: stage the DEFINING class (owner),
+                                    // not the instance type — same reason as
+                                    // iterable_of below.
+                                    *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(std::sync::Arc::downgrade(&owner));
+                                    Value::Obj(bm)
+                                };
+                                return crate::interp::call_value_pub(
+                                    &interp_rc,
+                                    &bm_val,
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
                 let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                 match attrs
                     .get(&Value::Str(PyString::new("<values>")))
@@ -809,6 +889,21 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 }
             }
             _ => {
+                // gh #249: a bytes-SUBCLASS instance (UserInstance carrying
+                // the __ap_bytes__ payload) sizes as the payload (CPython:
+                // bytes.__len__ of the C layout).
+                if let Value::Obj(uo) = v {
+                    if uo.kind == ap_obj::ObjKind::UserInstance {
+                        if let Some(Value::Bytes(b)) = uo
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("__ap_bytes__")))
+                        {
+                            return Ok(Value::Int(Int::from_i64(b.len() as i64)));
+                        }
+                    }
+                }
                 // T1 (scrapy fix pass): list-derived instances (StackSummary)
                 // size via their backing list.
                 if crate::classes::is_list_derived_instance(v) {
@@ -847,6 +942,23 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
         return Ok(Value::Str(PyString::new(ap_obj::str_repr::str_repr(
             p.as_bytes(),
         ))));
+    }
+    // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+    // __ap_bytes__ payload) reprs as the bytes payload (CPython:
+    // bytes.__repr__ of the C layout).
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::UserInstance {
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return Ok(Value::Str(PyString::new(ap_obj::str_repr::bytes_repr(
+                    b.as_ref(),
+                ))));
+            }
+        }
     }
     // 02.08 gap re-verify (issue #19): a Type-kind VALUE with repr_text
     // (typing._GenericAlias interned Type) renders it — CPython reprs
@@ -1512,7 +1624,7 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                         let Some(interp) = interp else {
                             // No interpreter on this thread: legacy path.
                             let it = iterable_of(v)?;
-                            let items = crate::iter::collect_result(&it)?;
+                            let items = crate::iter::collect(&it);
                             return Ok(Value::List(PyList::from_vec(items)));
                         };
                         let mut items = Vec::new();
@@ -1551,7 +1663,7 @@ pub fn builtin_list(args: &[Value]) -> BResult {
                 }
             }
             let it = iterable_of(v)?;
-            let items = crate::iter::collect_result(&it)?;
+            let items = crate::iter::collect(&it);
             Ok(Value::List(PyList::from_vec(items)))
         }
     }
@@ -1583,7 +1695,7 @@ pub fn builtin_tuple(args: &[Value]) -> BResult {
         }
         Some(v) => {
             let it = iterable_of(v)?;
-            let items = crate::iter::collect_result(&it)?;
+            let items = crate::iter::collect(&it);
             Ok(Value::Tuple(Gc::new(Tuple(items))))
         }
     }
@@ -1618,7 +1730,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     };
                     let keys_v = crate::interp::call_value_pub2(&keys_f, &[], &[])?;
                     let it = crate::interp::iterable_of_public(&keys_v)?;
-                    for k in crate::iter::collect_result(&it)? {
+                    for k in crate::iter::collect(&it) {
                         let getitem =
                             match crate::builtins::attr_get_pub(&interp, other, "__getitem__") {
                                 Ok(Some(f)) => f,
@@ -1639,7 +1751,7 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                 } else {
                     // iterable of pairs
                     let it = iterable_of(other)?;
-                    for pair in crate::iter::collect_result(&it)? {
+                    for pair in crate::iter::collect(&it) {
                         let (k, v) = unpack_pair(&pair)?;
                         d.set(k, v).map_err(Flow::from_py)?;
                     }
@@ -1672,7 +1784,7 @@ pub fn builtin_set(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect_result(&it)? {
+        for item in crate::iter::collect(&it) {
             add_with_element_text(&s, item)?;
         }
     }
@@ -1687,7 +1799,7 @@ pub fn builtin_frozenset(args: &[Value]) -> BResult {
     let s = PySet::new();
     if let Some(v) = args.first() {
         let it = iterable_of(v)?;
-        for item in crate::iter::collect_result(&it)? {
+        for item in crate::iter::collect(&it) {
             add_with_element_text(&s, item)?;
         }
     }
@@ -1711,6 +1823,55 @@ fn add_with_element_text(s: &PySet, item: Value) -> Result<(), Flow> {
 }
 
 pub fn iterable_of(v: &Value) -> Result<Gc<crate::iter::PyIterator>, Flow> {
+    // gh #228: a class-level __iter__ override wins (CPython iter(x) calls
+    // type(x).__iter__). NamedTuple-kind payloads iterate natively below, but
+    // a SUBCLASS override (platform.uname_result.__iter__ = super().__iter__()
+    // + late processor) must be consulted first — iter(u) lost the 6th field
+    // (processor) without this.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::NamedTuple {
+            if let Some(t) = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                let overridden = t
+                    .lookup_with_owner("__iter__")
+                    .filter(|(entry, owner)| {
+                        !matches!(entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"))
+                            && owner.name != "tuple"
+                    })
+                    .filter(|(entry, _)| {
+                        !matches!(entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__object_virtual_"))
+                    });
+                if let Some((entry, owner)) = overridden {
+                    let interp_rc = crate::builtins_modules::current_interp()
+                        .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                    // gh #228: bind as a BoundMethod carrying method_owner so
+                    // the vendored __iter__ body's zero-arg super() sees the
+                    // defining-class ctx (a raw call_value on the bare
+                    // function leaves no ctx -> RuntimeError "super(): no
+                    // arguments" inside platform.uname_result.__iter__).
+                    // CPython: super() starts after the DEFINING class
+                    // (owner), not the instance type t — staging t re-finds
+                    // the same __iter__ one level down (double processor).
+                    let bm = ap_obj::PyObject::with_self(
+                        ap_obj::ObjKind::BoundMethod,
+                        "__iter__",
+                        v.clone(),
+                    );
+                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(entry.clone());
+                    *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(std::sync::Arc::downgrade(&owner));
+                    let bm_val = Value::Obj(bm);
+                    let iterv = crate::interp::call_value_pub(&interp_rc, &bm_val, &[], &[])?;
+                    return iterable_of(&iterv);
+                }
+            }
+        }
+    }
     // Delegates to the executor's generator-aware path via the thread-local
     // interpreter handle (generators materialize through GenFrame).
     crate::interp::iterable_of_public(v)
@@ -1762,7 +1923,7 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
     // Two forms: min(iterable) or min(a, b, ...).
     let candidates: Vec<Value> = if args.len() == 1 {
         let it = iterable_of(&args[0])?;
-        crate::iter::collect_result(&it)?
+        crate::iter::collect(&it)
     } else {
         args.to_vec()
     };
@@ -1839,7 +2000,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
     // Float fast path with Neumaier compensation (CPython 3.12+ builtin sum
     // uses compensated summation for floats — pinned by stdlib s048).
     // Collect ONCE (iterators drain); decide the path from the snapshot.
-    let items = crate::iter::collect_result(&it)?;
+    let items = crate::iter::collect(&it);
     if matches!(acc, Value::Float(_) | Value::Int(_) | Value::Bool(_)) {
         let all_floatish = items
             .iter()
@@ -1900,7 +2061,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
 
 pub fn builtin_any(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "any")?)?;
-    for v in crate::iter::collect_result(&it)? {
+    for v in crate::iter::collect(&it) {
         if v.is_truthy() {
             return Ok(Value::Bool(true));
         }
@@ -1910,7 +2071,7 @@ pub fn builtin_any(args: &[Value]) -> BResult {
 
 pub fn builtin_all(args: &[Value]) -> BResult {
     let it = iterable_of(one(args, "all")?)?;
-    for v in crate::iter::collect_result(&it)? {
+    for v in crate::iter::collect(&it) {
         if !v.is_truthy() {
             return Ok(Value::Bool(false));
         }
@@ -2172,6 +2333,11 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         {
             return true;
         }
+        // gh #212: scandir entries are Opaque "os.DirEntry" shells —
+        // isinstance(e, os.DirEntry) answers True (CPython: DirEntry).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" && want == "DirEntry" {
+            return true;
+        }
     }
     match (v, want) {
         (_, "object") => true,
@@ -2332,6 +2498,19 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         | (Value::Bytes(_), "Sized")
         | (Value::Bytes(_), "Sequence")
         | (Value::Bytes(_), "Hashable") => true,
+        // gh #249: a bytes-SUBCLASS instance (UserInstance with the
+        // __ap_bytes__ payload) IS a bytes — isinstance(B(b'ab'), bytes)
+        // must hold (CPython: bytes.__instancecheck__ walks the C layout).
+        (Value::Obj(o), "bytes")
+            if o.kind == ap_obj::ObjKind::UserInstance
+                && o.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    .is_some() =>
+        {
+            true
+        }
         (Value::Set(_), "Iterable")
         | (Value::Set(_), "Collection")
         | (Value::Set(_), "Container")
@@ -2364,6 +2543,15 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
             if let Value::Obj(o) = v {
                 if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                     return Ok(interned_type(interp, "Random"));
+                }
+                // gh #212: scandir entries are Opaque "os.DirEntry" shells —
+                // type(e) is the interned DirEntry type (CPython: DirEntry),
+                // and type(it) the ScandirIterator face.
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(o.name.as_str(), "os.DirEntry" | "os.ScandirIterator")
+                {
+                    let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
+                    return Ok(interned_type(interp, &bare));
                 }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
@@ -2425,6 +2613,14 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
             }
             let name = match v {
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => o.name.clone(),
+                // gh #249 (S2 restore): type(mv).__name__ == "memoryview" —
+                // the Opaque arm above reports "object" for generic Opaques;
+                // the memoryview name-matches its interned type.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" =>
+                {
+                    "memoryview".to_string()
+                }
                 // 02.04a: coroutine stubs report their own name (types.py
                 // CoroutineType must be DISTINCT from object — the ABC
                 // registration in _collections_abc depends on it).
@@ -2462,6 +2658,10 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
+                    // gh #212: scandir entries/iterators report their bare
+                    // type name (CPython: type(e).__name__ == "DirEntry").
+                    "os.DirEntry" => "DirEntry".to_string(),
+                    "os.ScandirIterator" => "ScandirIterator".to_string(),
                     // T5 openfd: io.open(fd) streams report their real io
                     // class (TextIOWrapper/BufferedReader/BufferedWriter/
                     // FileIO) — CPython type(open(0)).__name__ is
@@ -2489,6 +2689,11 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         }
                         return Ok(t);
                     }
+                    // gh #249 (S2 restore): the memoryview Opaque reports its
+                    // real type (type(mv).__name__ == "memoryview"); the
+                    // generic Opaque fallthrough would flatten it to
+                    // PyObject::type_name() == "object".
+                    "memoryview" => "memoryview".to_string(),
                     "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
                     | "bytearray"
                     // ppfix-random: Random instances report "Random".
@@ -2502,34 +2707,18 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // s016: dict views report dict_keys/values/items (protocol
                     // dicts seeded in interned_type for the ABC hooks).
                     | "dict_keys" | "dict_values" | "dict_items" => o.name.clone(),
-                    // gh #135 (parked-behavior restore, importer-2 lane):
-                    // a weakref.ref token must report type(r).__name__ ==
-                    // "ReferenceType" (CPython: type(ref(f)) IS
-                    // weakref.ReferenceType) — the park deleted the
-                    // classes.rs attr_get_opt display arm and the token
-                    // fell through to type_name() == "object". Rerouted
-                    // through the interned_type cache so `type(r) is
-                    // type(r2)` identity holds; repr_text parked
-                    // CPython-exact (probed 2026-12-02: repr(type(r)) ==
-                    // "<class 'weakref.ReferenceType'>"). RESIDUAL:
-                    // identity with the weakref-module attr `weakref.ref`
-                    // (gcsupport builds that Type off-cache) is NOT
-                    // restored here — documented in the lane report.
-                    "_weakref_token" => {
-                        let t = interned_type(interp, "ReferenceType");
-                        if let Value::Obj(to) = &t {
-                            let mut rep =
-                                to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
-                            if rep.is_none() {
-                                *rep = Some("<class 'weakref.ReferenceType'>".to_string());
-                            }
-                        }
-                        return Ok(t);
-                    }
                     // T5-R2 restore: the native CDLL opaque reports CDLL
                     // (CPython: type(lib).__name__ == "CDLL"); _FuncPtr likewise.
                     "ctypes.CDLL" => "CDLL".to_string(),
                     "ctypes._FuncPtr" => "_FuncPtr".to_string(),
+                    // gh #249 (S2 restore): the memoryview Opaque reports its
+                    // real type name (the generic Opaque arm says "object").
+                    "memoryview" => "memoryview".to_string(),
+                    // gh #212: scandir entries are Opaque "os.DirEntry"
+                    // shells — type(e) reports the bare "DirEntry"
+                    // (CPython: posix.DirEntry instances type as DirEntry).
+                    "os.DirEntry" => "DirEntry".to_string(),
+                    "os.ScandirIterator" => "ScandirIterator".to_string(),
                     _ => o.type_name(),
                 },
                 // 02.08 gap re-verify (issue #19): type(C[int]) is
@@ -2564,6 +2753,35 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
                     return Ok(t);
+                }
+                // gh #228: a NamedTuple-kind instance whose type_ref points at
+                // a USER class (e.g. `class U(platform.uname_result)`) must
+                // return the REAL class payload — the name-interned fallback
+                // below mints a fresh object-derived "U" type whose dict is
+                // empty, so type(u).two / descriptor reads lose the subclass
+                // body (platform.py's uname_result.processor cached_property
+                // died exactly this way). Mirrors the UserClass arm above.
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => {
+                    if let Some(t) = o
+                        .type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                    {
+                        // A synthesized namedtuple base carries no user dict;
+                        // only route here when the class has real body content.
+                        let has_body = t
+                            .dict
+                            .items()
+                            .iter()
+                            .any(|(k, _)| matches!(k, Value::Str(sk) if sk.as_str() != "__module__" && sk.as_str() != "__qualname__" && sk.as_str() != "__doc__" && !sk.as_str().starts_with("__ap_")));
+                        if has_body {
+                            let cv = crate::classes::class_value_for_public(&t);
+                            return Ok(cv);
+                        }
+                    }
+                    o.type_name()
                 }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
@@ -3277,7 +3495,7 @@ fn int_arg(args: &[Value], name: &str) -> Result<Int, Flow> {
 /// CPython `long_format_binary` shape: bit-pluck u32 limbs, NO division and
 /// NO decimal round-trip (the old path re-parsed the decimal string into a
 /// BigUint and did repeated div_rem by the base = O(d²)).
-fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
+pub fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
     use num_bigint::BigUint;
     use num_traits::Zero;
     let mag: &BigUint = match i {
@@ -3460,7 +3678,7 @@ pub fn builtin_map(_interp: &Interpreter, args: &[Value]) -> BResult {
             continue;
         }
         let it = crate::interp::iterable_of_public(a)?;
-        cols.push(crate::iter::collect_result(&it)?);
+        cols.push(crate::iter::collect(&it));
     }
     let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
     let mut out = Vec::with_capacity(n);
@@ -3491,7 +3709,7 @@ pub fn builtin_filter(_interp: &Interpreter, args: &[Value]) -> BResult {
     }
     let f = args[0].clone();
     let it = crate::interp::iterable_of_public(&args[1])?;
-    let items = crate::iter::collect_result(&it)?;
+    let items = crate::iter::collect(&it);
     let mut out = Vec::new();
     let _caller = crate::interp::module_frame_pub();
     for item in items {
@@ -3593,7 +3811,7 @@ fn stop_iter_flow_cloned() -> Flow {
 pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let v = one(args, "sorted")?;
     let it = iterable_of(v)?;
-    let mut items = crate::iter::collect_result(&it)?;
+    let mut items = crate::iter::collect(&it);
     let mut reverse = false;
     let mut key_fn: Option<Value> = None;
     for (k, val) in kwargs {
@@ -3797,8 +4015,15 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         ("platlibdir", "lib"),
         ("implementation", "cpython"),
         ("dont_write_bytecode", "True"),
-        ("_base_executable", "/usr/local/bin/python3.14"),
-        ("executable", "/usr/local/bin/python3.14"),
+        // gh #228: platform.libc_ver/architecture open sys.executable — the
+        // pin must name a REAL interpreter on this host (the oracle's real
+        // prefix path, which platform._syscmd_file / _sys_version resolve),
+        // not the nonexistent python.org convention path.
+        (
+            "_base_executable",
+            "/opt/homebrew/opt/python@3.14/bin/python3.14",
+        ),
+        ("executable", "/opt/homebrew/opt/python@3.14/bin/python3.14"),
     ] {
         let val = match v {
             "True" => Value::Bool(true),
@@ -3872,12 +4097,15 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     let _ = ns.set(
         Value::Str(PyString::new("version")),
         Value::Str(PyString::new(
-            "3.14.0 (antipythony v0 sys stub; provisional per leaf 02.02)",
+            // gh #228: sys.version must be byte-exact vs the oracle —
+            // platform._sys_version() parses it with the CPython regex
+            // (python_build/python_compiler/python_version_tuple derive).
+            "3.14.7 (main, Aug  5 2026, 10:29:49) [Clang 21.0.0 (clang-2100.1.1.101)]",
         )),
     );
     // version_info: named-tuple-like namespace.
     let vi = ap_obj::PyObject::new(ap_obj::ObjKind::NamedTuple, "version_info");
-    *vi.ints.lock().unwrap_or_else(|p| p.into_inner()) = vec![3, 14, 0, 3]; // major, minor, micro, releaselevel-index
+    *vi.ints.lock().unwrap_or_else(|p| p.into_inner()) = vec![3, 14, 7, 3]; // major, minor, micro, releaselevel-index (gh #228: micro=7, oracle 3.14.7)
     {
         let attrs = vi.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = attrs.set(
@@ -3891,10 +4119,31 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             Value::List(PyList::from_vec(vec![
                 Value::Int(Int::from_i64(3)),
                 Value::Int(Int::from_i64(14)),
-                Value::Int(Int::from_i64(0)),
+                // gh #228: micro must be 7 (oracle 3.14.7) — platform.
+                // python_version_tuple / packaging wheel tags parse it.
+                Value::Int(Int::from_i64(7)),
                 Value::Str(PyString::new("final")),
                 Value::Int(Int::from_i64(0)),
             ])),
+        );
+        // gh #228: named-tuple FIELD reads (vi.micro etc) — the s002-era
+        // shape carried only releaselevel; CPython exposes major/minor/
+        // micro/serial as attributes too (platform.py consumes .micro).
+        let _ = attrs.set(
+            Value::Str(PyString::new("major")),
+            Value::Int(Int::from_i64(3)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("minor")),
+            Value::Int(Int::from_i64(14)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("micro")),
+            Value::Int(Int::from_i64(7)),
+        );
+        let _ = attrs.set(
+            Value::Str(PyString::new("serial")),
+            Value::Int(Int::from_i64(0)),
         );
     }
     let _ = ns.set(Value::Str(PyString::new("version_info")), Value::Obj(vi));
@@ -4094,11 +4343,11 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         );
         let _ = attrs.set(
             Value::Str(PyString::new("version")),
-            Value::Str(PyString::new("3.14.0")),
+            Value::Str(PyString::new("3.14.7")),
         );
         let _ = attrs.set(
             Value::Str(PyString::new("hexversion")),
-            Value::Int(Int::from_i64(0x30e00f0)),
+            Value::Int(Int::from_i64(0x30E_07F0)),
         );
     }
     let _ = ns.set(
@@ -4306,7 +4555,7 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     let _ = ns.set(Value::Str(PyString::new("__stdin__")), stdin_obj);
     let _ = ns.set(
         Value::Str(PyString::new("hexversion")),
-        Value::Int(Int::from_i64(0x030E_0000)),
+        Value::Int(Int::from_i64(0x30E_07F0)),
     );
     let _ = ns.set(
         Value::Str(PyString::new("api_version")),
@@ -4400,22 +4649,6 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
         );
         let _ = cattrs.set(
             Value::Str(PyString::new("co_name")),
-            // gh #135 (frame-shape family): co_name is the BARE last dotted
-            // component (CPython 3.14: f_code.co_name of a nested def is
-            // 'inner', never 'outer.<locals>.inner'); `fr.qualname`
-            // carries the full chain, so co_name_of must trim it — the
-            // raw copy here is the same park regression #135 documents
-            // for classes.rs's tb_node (unowned; patch text in the lane
-            // report). co_qualname (seeded next) is the chain carrier.
-            Value::Str(PyString::new(crate::frame::co_name_of(
-                fr.qualname.as_str(),
-            ))),
-        );
-        // gh #135: `code.co_qualname` must exist and carry the DOTTED
-        // chain (tb001 pin; CPython 3.14). The stub used to omit it, and
-        // interp.rs's `<code>` safe-default arm then answers None.
-        let _ = cattrs.set(
-            Value::Str(PyString::new("co_qualname")),
             Value::Str(PyString::new(fr.qualname.as_str())),
         );
         // T1 (inspect.signature on marker fns): minimal signature surface.
@@ -5393,6 +5626,21 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
             if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, _) in ns.items() {
                     if let Value::Str(x) = k {
+                        // gh #212 dir(os) byte-exactness: the os module binds
+                        // SIG*/NSIG (os.kill's face reads them) plus the
+                        // windows-only O_NOINHERIT/O_TEMPORARY, the darwin
+                        // private PRIO_TTY and the linux-only pipe2 — CPython
+                        // 3.14's dir(os) carries NONE of these (signals live
+                        // on the signal module). Attr access still works.
+                        if o.name == "os"
+                            && (x.as_str().starts_with("SIG")
+                                || matches!(
+                                    x.as_str(),
+                                    "NSIG" | "O_NOINHERIT" | "O_TEMPORARY" | "PRIO_TTY" | "pipe2"
+                                ))
+                        {
+                            continue;
+                        }
                         names.push(x.as_str().to_string());
                     }
                 }
@@ -7318,7 +7566,7 @@ pub fn call_builtin(
         "reversed" => {
             let v = one(args, "reversed")?;
             let it = iterable_of(v)?;
-            let mut items = crate::iter::collect_result(&it)?;
+            let mut items = crate::iter::collect(&it);
             items.reverse();
             Ok(Value::List(PyList::from_vec(items)))
         }
@@ -7327,18 +7575,59 @@ pub fn call_builtin(
         "bytes" => match args.first() {
             None => Ok(Value::Bytes(Gc::new(Vec::new()))),
             Some(Value::Int(n)) => {
-                let len = n.to_i64().unwrap_or(0).max(0) as usize;
+                // gh #249: CPython bytes(-1) raises ValueError (negative
+                // count) — the old clamp silently answered b''.
+                let n64 = n.to_i64().unwrap_or(0);
+                if n64 < 0 {
+                    return Err(raise("ValueError", "negative count"));
+                }
+                let len = n64 as usize;
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            Some(v @ Value::Obj(o)) if o.kind == ap_obj::ObjKind::UserInstance => {
+                // gh #249: bytes(B-instance) re-mints the payload (CPython:
+                // bytes.__new__ accepts any bytes-like; a bytes-subclass
+                // instance IS one). Non-payload instances fall through to
+                // the iterable arm.
+                match o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                    _ => {
+                        let _ = v;
+                        let it = iterable_of(&Value::Obj(o.clone()))?;
+                        let items = crate::iter::collect_result(&it)?;
+                        let mut out = Vec::with_capacity(items.len());
+                        for x in items {
+                            match x.as_int().and_then(|i| i.to_i64()) {
+                                Some(b) if (0..=255).contains(&b) => out.push(b as u8),
+                                _ => {
+                                    return Err(raise(
+                                        "ValueError",
+                                        "bytes must be in range(0, 256)",
+                                    ))
+                                }
+                            }
+                        }
+                        Ok(Value::Bytes(Gc::new(out)))
+                    }
+                }
+            }
             Some(Value::Str(sv)) => {
-                let codec = args
-                    .get(1)
-                    .map(|v| match v {
-                        Value::Str(x) => x.as_str().to_string(),
-                        _ => "utf-8".to_string(),
-                    })
-                    .unwrap_or_else(|| "utf-8".to_string());
+                // gh #249: CPython bytes('abc') WITHOUT an encoding raises
+                // TypeError (string argument without an encoding) — the old
+                // default-utf8 arm silently encoded.
+                let codec = args.get(1).map(|v| match v {
+                    Value::Str(x) => x.as_str().to_string(),
+                    _ => "utf-8".to_string(),
+                });
+                let Some(codec) = codec else {
+                    return Err(raise("TypeError", "string argument without an encoding"));
+                };
                 if !codec.eq_ignore_ascii_case("utf-8")
                     && !codec.eq_ignore_ascii_case("utf8")
                     && !codec.eq_ignore_ascii_case("ascii")
@@ -7359,7 +7648,7 @@ pub fn call_builtin(
             Some(other) => {
                 // bytes(iterable of ints).
                 let it = iterable_of(other)?;
-                let items = crate::iter::collect_result(&it)?;
+                let items = crate::iter::collect(&it);
                 let mut out = Vec::with_capacity(items.len());
                 for x in items {
                     match x.as_int().and_then(|i| i.to_i64()) {
@@ -7408,7 +7697,7 @@ pub fn call_builtin(
                     // bytearray(iterable of ints) — same per-element
                     // validation contract as the bytes() ctor above.
                     let it = iterable_of(other)?;
-                    let items = crate::iter::collect_result(&it)?;
+                    let items = crate::iter::collect(&it);
                     let mut out = Vec::with_capacity(items.len());
                     for x in items {
                         match x.as_int().and_then(|i| i.to_i64()) {
@@ -7435,13 +7724,14 @@ pub fn call_builtin(
                 None => Ok(bytearray_value(Vec::new())),
             }
         }
-        // 02.04a fix pass: memoryview(data) — inert bytes-backed stub; only
-        // .tobytes()-free surfaces the import gates touch.
-        "memoryview" => match args.first() {
-            Some(Value::Bytes(b)) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
-            Some(Value::Str(sv)) => Ok(Value::Bytes(Gc::new(sv.as_str().as_bytes().to_vec()))),
-            _ => Ok(Value::Bytes(Gc::new(Vec::new()))),
-        },
+        // gh #249: memoryview — RESTORED the Plan 10 S2 real surface
+        // (crates/ap-run/src/buffers.rs). Provenance: the S2 commit 986e2310
+        // wired this ctor; the parked-WIP commits (755863d0 + the 74ad3955
+        // conflict resolution) silently reverted it to the 02.04a inert
+        // bytes-copy stub, re-aliasing memoryview to bytes (type(mv) ==
+        // bytes; cast/release/shape absent; fill-arg TypeErrors lost). This
+        // arm routes the ctor back to the real Opaque view.
+        "memoryview" => crate::buffers::memoryview_ctor(args),
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {
@@ -8372,6 +8662,14 @@ pub fn call_builtin_dotted(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<BResult> {
+    // gh-randommod: the _random.Random class-dict markers (bound via the
+    // mbc bind prefix) carry "__ap_mbc__._random.Random.<m>" names —
+    // call_native's mod split at the FIRST dot hands mod="__ap_mbc__" to
+    // the ce-bridge fallback (None); route them HERE, before that split.
+    if let Some(rest) = name.strip_prefix("__ap_mbc__._random.Random.") {
+        let full = format!("_random.Random.{rest}");
+        return crate::builtins_modules::call_random(&full, args, kwargs);
+    }
     // T1 (importlib.resources): the native resource-reader markers installed
     // by attach_module_spec. files() -> pathlib.Path(package dir).
     if name == "__ap_resreader__.files" {

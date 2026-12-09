@@ -145,14 +145,18 @@ pub fn infer(func: &Func, snapshots: &[CellSnapshot]) -> InferInfo {
                     let _ = snapshots;
                 }
                 // P09 Stage B: a MONO(Dict,IntI64) Subscript site's result
-                // is a GUARD-CHECKED smi — the typed seam returns the raw
-                // i64 (h_subscript_dict_t) and deopts on any non-smi
-                // value, so the dst temp is unboxable exactly like a
-                // SmiBin result. A site without the hot snapshot stays
-                // Unknown (boxed) — the region finder then rejects any
-                // block consuming its result. The slot numbering is the
-                // same deterministic walk (snap_idx mirrors the site
-                // count incremented above).
+                // is a GUARD-CHECKED unboxed i64 int — the typed seam
+                // returns the raw i64 (h_subscript_dict_t) and deopts on
+                // any value outside the IntI64 tag domain (None included),
+                // so the dst temp is unboxable exactly like a SmiBin
+                // result (Stage B': the VALUE domain is the full i64
+                // int range — keys up to 2^62 serve natively; the dst
+                // register holds any i64 the dict value carried). A site
+                // without the hot snapshot stays Unknown (boxed) — the
+                // region finder then rejects any block consuming its
+                // result. The slot numbering is the same deterministic
+                // walk (snap_idx mirrors the site count incremented
+                // above).
                 //
                 // D4 (dict.build typed region): a STORE site's KEY temp
                 // rides the same contract mirrored — h_set_subscript_dict_t

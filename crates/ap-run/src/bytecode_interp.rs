@@ -1943,9 +1943,32 @@ fn run_frame(
                     }
                     // PyDict::get returns Option<Value>; a missing key is
                     // Value::None — the same answer call_method's dict arm
-                    // gives (dict.get never raises).
+                    // gives (dict.get never raises) — EXCEPT an unhashable
+                    // key (gh #266): the composed route reaches call_method
+                    // after the attr mint and its terminal sits on the same
+                    // PyDict::get miss, but CPython raises the dict-key
+                    // TypeError. Reuse the exact error construction the
+                    // dict-subscript/membership arms raise (interp::contains'
+                    // V043 phrasing). Hashable keys keep the fused probe.
                     (Value::Dict(d), "get") if argc == 1 => {
-                        Some(Ok(d.get(&args[0]).unwrap_or(Value::None)))
+                        if let Err(herr) = ap_obj::ops::hash(&args[0]) {
+                            if herr.class == "TypeError" {
+                                let outer = crate::methods::key_type_name(&args[0]);
+                                let inner = crate::methods::first_unhashable_type(&args[0])
+                                    .unwrap_or_else(|| outer.clone());
+                                Some(Err(raise_flow(
+                                    "TypeError",
+                                    format!(
+                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                        outer, inner
+                                    ),
+                                )))
+                            } else {
+                                Some(Err(Flow::from_py(herr)))
+                            }
+                        } else {
+                            Some(Ok(d.get(&args[0]).unwrap_or(Value::None)))
+                        }
                     }
                     (Value::Set(s), "add") if argc == 1 => match s.add(args[0].clone()) {
                         Ok(()) => Some(Ok(Value::None)),
@@ -1960,7 +1983,12 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Err(f) => break Err((cur_line, f)),
+                        // fp-exceptions: an INLINE-CONSTRUCTED raise must
+                        // reach the exception table like the helper raises
+                        // do (raise_or_propagate) — a direct `break` would
+                        // skip the handler arc and unwind past an enclosing
+                        // try (gh #266 bytecode-arm regression).
+                        Err(f) => raise_or_propagate!(f),
                     }
                 }
                 // PRIMITIVE-RECEIVER DIRECT DISPATCH (leaf fp-calls): str/
@@ -2018,7 +2046,12 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Some(Err(f)) => break Err((cur_line, f)),
+                        // fp-exceptions: same raise_or_propagate contract as
+                        // the fast arms above — call_method's (Dict, "get")
+                        // arm now raises the gh #266 dict-key TypeError and
+                        // an inline `break` would unwind past an enclosing
+                        // try instead of finding the handler.
+                        Some(Err(f)) => raise_or_propagate!(f),
                         // call_method answered None = name unknown on
                         // this receiver. NOT always an AttributeError:
                         // e.g. dict.set_int_max_str_digits-style marker
@@ -2056,7 +2089,11 @@ fn run_frame(
                             pc += 1;
                             continue;
                         }
-                        Some(Err(f)) => break Err((cur_line, f)),
+                        // fp-exceptions: same raise_or_propagate contract —
+                        // the table arms can raise (gh #266's dict-key
+                        // TypeError rides here once the IC has pinned
+                        // PrimValues for a d.get site).
+                        Some(Err(f)) => raise_or_propagate!(f),
                         // Table claims the name but no arm answered
                         // (marker/subclass shapes) — fall to the generic
                         // route, identical semantics.

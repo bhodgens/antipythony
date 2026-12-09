@@ -73,6 +73,10 @@ fn unique_probe_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (dir, path)
 }
 
+
+/// Unique-per-call temp dir suffix (see assert_all_tiers' harness-race note).
+static ISSUE179_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Run `src` under the reference and under both tiers; assert stdout bytes
 /// and exit code match the reference exactly for every repo run.
 ///
@@ -91,7 +95,21 @@ fn assert_all_tiers(name: &str, src: &str) {
         Some(py) => py,
         None => return,
     };
-    let (dir, path) = unique_probe_dir("aprun-issue179");
+    let dir = std::env::temp_dir().join(format!(
+        "aprun-issue179-{}-{}",
+        std::process::id(),
+        // Harness race (found while gating gh #200): the nanos timestamp
+        // COLLIDED across parallel test threads on this host's coarse
+        // clock (macOS SystemTime resolution), two assert_all_tiers calls
+        // got the SAME dir, each wrote its own probe.py into it, and a
+        // CPython reference run executed the OTHER probe's content —
+        // flaky cross-probe left/right mismatches (reproduced at base
+        // 70cf218b: 3 of 4 runs red). A process-global counter is unique
+        // per call by construction.
+        ISSUE179_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create probe dir");
+    let path = dir.join("probe.py");
     std::fs::write(&path, src).expect("write probe.py");
 
     let expected = common::diagnostic_env::clean_command(py)

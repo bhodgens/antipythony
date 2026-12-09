@@ -2436,6 +2436,26 @@ pub fn marker_for(module: &str, name: &str) -> Value {
 // Re-export Arc for value_conv's Instance reconstruction.
 pub use std::sync::Arc as CeArc;
 
+
+
+/// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
+///
+/// One pair of indirection shells for EVERY consumer of the descr-band
+/// tail chain. Ground truth (R16 watchpoint + live read at the +7428
+/// stop): the word base+0x2f55e0 is BOTH CFLOAT_Descr+0x8 (ob_type, read
+/// by the +7428 walk) AND LONG_Descr+0x3c8 (read by the Pack transfer
+/// walk) — the 0x78-stride overlap. No single STATIC value can serve
+/// both: Pack needs word0 = CODE (blr), the +7428 walk needs a non-zero
+/// +0x3c8 whose +0x1a8 is 0 (lazy-dict mint). The shell satisfies both:
+///   walk_meta:  0x400 zeroed heap bytes;
+///     word0        = the rebased discover fn (Pack's blr transfers);
+///     +0x8         = &PyArrayDescr_TypeFull (the pre-wrap ob_type face);
+///     +0x3c8       = walk_slots.
+///   walk_slots: 0x200 zeroed heap bytes ([+0x1a8] = 0 → the +7428
+///     lazy-dict cbnz fires and PyDict_New str's INTO the shell — pure
+///     heap words, never a strided-static word).
+/// Returns (0, 0) before the image base is known or on alloc failure —
+/// callers must gate on walk_meta > 0x10000.
 #[cfg(test)]
 mod high1_immortal_block_refcnt {
     use super::*;

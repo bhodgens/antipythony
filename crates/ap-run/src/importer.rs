@@ -276,6 +276,29 @@ pub(crate) fn sys_path_entries() -> Vec<String> {
         use crate::runtime_state as rs;
         rs::with_active(rs::SYS_PATH_VIEW_T_acc(), |v| v.clone())
     };
+    // gh #222: a user `sys.path = <new list>` REBINDS the module attribute
+    // (CPython: sys.path is a plain attr — any rebind is live for imports).
+    // The cached view still references the OLD list object, so prefer the
+    // live sys-module attribute when one is installed.
+    if let Some(m) = sys_modules_get("sys") {
+        if let Value::Obj(mo) = &m {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(Value::List(l)) = ns.get(&s("path")) {
+                    let entries: Vec<String> = l
+                        .items()
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Str(sp) => Some(sp.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        return entries;
+                    }
+                }
+            }
+        }
+    }
     if let Some(l) = view {
         return l
             .items()
@@ -1113,13 +1136,32 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // wholesale): its vendored exec re-exports _weakref marker fns that
         // don't dispatch, so the native callables must win.
         | "weakref" | "textwrap" | "heapq" | "random"
-        // gh #230: shutil — vendored wholesale serve at import (the
-        // native stub under-fills dir() by 25 names).
+        // gh #232: tempfile — the vendored CPython Lib/tempfile.py carries
+        // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
+        // tempdir/template lazy globals) the native stub under-fills.
+        | "tempfile"
+        // gh #230: shutil — vendored CPython shutil.py IS the face
+        // (25 public names; native v1 stub answered "out of the v1 surface").
         | "shutil"
+        // gh #228: platform — vendored pristine CPython Lib/platform.py
+        // name-gated over the native stub; every name it defines IS the
+        // oracle face on this host.
+        | "platform"
+        // gh #222: importlib.metadata — wholesale vendored
+        // metadata/__init__.py (pristine sha 5476c7c2) carries the full
+        // class face (Distribution/EntryPoint/EntryPoints/FastPath/
+        // PathDistribution/...); the native six-marker stub must not
+        // shadow any of it.
+        | "importlib.metadata"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
-            augment_with_vendored(interp, name, &m);
+            // gh #222: insert BEFORE augmenting — the vendored metadata body
+            // imports `from importlib import import_module` etc. and a
+            // recursive import of the half-built module must find it in
+            // sys.modules (CPython's partial-module contract), or the
+            // import arm re-enters the builder and loops to stack overflow.
             sys_modules_insert(name, &m);
+            augment_with_vendored(interp, name, &m);
             return Ok(m);
         }
     }
@@ -2618,12 +2660,35 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
     // Locate the vendored file.
     let entries = sys_path_entries();
     for base in entries {
-        let file = std::path::Path::new(&base).join(format!("{name}.py"));
-        if !file.is_file() {
-            continue;
-        }
+        // gh #222: vendored PACKAGE faces (importlib.metadata =
+        // importlib/metadata/__init__.py) — the package __init__ answers
+        // before the flat <name>.py probe (CPython FileFinder order).
+        let pkg_init = std::path::Path::new(&base)
+            .join(name.replace('.', "/"))
+            .join("__init__.py");
+        let is_pkg_face = pkg_init.is_file();
+        let file = if is_pkg_face {
+            pkg_init
+        } else {
+            let f = std::path::Path::new(&base).join(format!("{name}.py"));
+            if !f.is_file() {
+                continue;
+            }
+            f
+        };
         let path = file.to_string_lossy().into_owned();
-        let Ok(compiled) = compile_file(&path, false, String::new()) else {
+        // gh #222: a package face needs its real DIR as the seed __path__
+        // (the empty label made `from . import _adapters` at call time
+        // search '' and miss the vendored private submodules).
+        let seed_dir = if is_pkg_face {
+            std::path::Path::new(&base)
+                .join(name.replace('.', "/"))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let Ok(compiled) = compile_file(&path, is_pkg_face, seed_dir) else {
             return;
         };
         let loaded = match load_into(interp, &compiled, name, &path, name) {
@@ -2713,16 +2778,25 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // in.
             || name == "textwrap"
             || name == "heapq"
-                        // gh #230: shutil wholesale — the vendored CPython shutil.py IS
-                        // the face (25 public names incl. the exception hierarchy and
-                        // the archive registry); the native stub's markers are
-                        // replaced everywhere the vendored file defines a real impl.
-                        // get_terminal_size/which/rmtree re-resolve through os/posix
-                        // inside the vendored code, so behavior stays on the native
-                        // OS seams.
+            // gh #232: tempfile IS wholesale — the vendored copy's
+            // mkstemp/mkdtemp/gettempdir route through os.open/os.mkdir and
+            // dispatch fine; the native stub faces (incl. gettempdir's
+            // trailing-slash temp_dir()) would otherwise shadow the real
+            // CPython semantics (TMPDIR env, abspath, TMP_MAX=20 retries).
             || name == "tempfile"
+            // gh #230: shutil — vendored CPython shutil.py IS the face
+            // (25 public names incl. SameFileError + archive registry).
+            || name == "shutil"
+            // gh #243: random wholesale — vendored random.py exec needs
+            // the _random face; native random stub under-fills dir().
             || name == "random"
-            || name == "shutil";
+            // gh #228: platform — vendored pristine CPython Lib/platform.py;
+            // every name it defines IS the oracle face on this host.
+            || name == "platform"
+            // gh #222: importlib.metadata — the vendored metadata/__init__.py
+            // (pristine sha 5476c7c2) IS the class face; the native
+            // six-marker stub must not shadow any of it.
+            || name == "importlib.metadata";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
@@ -2733,6 +2807,31 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     }
                 }
                 let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+                // gh #243: for WHOLESALE modules the view below is REPLACED
+                // by loaded.ns — the marker must live on the SHARED ns or it
+                // is wiped the moment the share lands (shutil/random showed
+                // _ap_vendored_augmented False post-import).
+                if wholesale {
+                    let _ = loaded
+                        .ns
+                        .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
+            }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
+                }
             }
             // gh #232: wholesale augment MUST share the namespace — the
             // vendored functions' globals are loaded.ns, and CPython
