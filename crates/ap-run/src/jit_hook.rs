@@ -607,27 +607,37 @@ pub fn init_tier(explicit: Option<&str>) {
     // every miss/unhashable/tag-flip to the twin via the sentinel — the
     // fast path never raises, so the exact KeyError/TypeError rendering
     // comes from the twin's h_subscript / h_set_subscript arms.
-    ap_codegen_native::runtime::set_host_dict_get_i64(Some(|o, key| {
-        let ap_obj::value::Value::Dict(d) = o else {
-            return Err("TypeError: dict-get-i64 seam got non-dict".to_string());
-        };
-        // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
-        // an int is the identity (except -1 -> -2) — the exact hash the
-        // tree-walker's py_hash would produce, no Int reify needed.
-        let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-            (if key == -1 { -2 } else { key }) as u64
-        } else {
-            match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                Ok(v) => v as u64,
-                Err(_) => return Err("TypeError: unhashable".to_string()),
+    // Stage B' (gh #196): the READ seam serves the FULL i64 key domain
+    // (the widened h_subscript_dict_t no longer gates the key to the smi
+    // range; the hash-identity fast case + ops::hash fallback below hash
+    // ANY i64 key exactly). APX_NO_RAW_GETITEM=1 skips this install per
+    // the APX_NO_RAW_ITER precedent (A/B bench lever + a guaranteed-boxed
+    // differential mode): the typed seam reads the unwired DICT_GET_I64_FN
+    // → every subscript sentinels → the twin serves them boxed (the
+    // pre-Stage-B' binary; [TIER1-SUBSCRIPT-STEPS] stays flat).
+    if std::env::var("APX_NO_RAW_GETITEM").as_deref() != Ok("1") {
+        ap_codegen_native::runtime::set_host_dict_get_i64(Some(|o, key| {
+            let ap_obj::value::Value::Dict(d) = o else {
+                return Err("TypeError: dict-get-i64 seam got non-dict".to_string());
+            };
+            // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
+            // an int is the identity (except -1 -> -2) — the exact hash the
+            // tree-walker's py_hash would produce, no Int reify needed.
+            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
+                (if key == -1 { -2 } else { key }) as u64
+            } else {
+                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
+                    Ok(v) => v as u64,
+                    Err(_) => return Err("TypeError: unhashable".to_string()),
+                }
+            };
+            let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
+            match d.probe_cache_get_hashed(&kv, h) {
+                Some(v) => Ok(v),
+                None => Err("KeyError: (miss)".to_string()),
             }
-        };
-        let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
-        match d.probe_cache_get_hashed(&kv, h) {
-            Some(v) => Ok(v),
-            None => Err("KeyError: (miss)".to_string()),
-        }
-    }));
+        }));
+    }
     ap_codegen_native::runtime::set_host_dict_set_i64(Some(|o, key, v| {
         let ap_obj::value::Value::Dict(d) = o else {
             return Err("TypeError: dict-set-i64 seam got non-dict".to_string());
@@ -1401,6 +1411,14 @@ pub fn report_line() {
     let raw_val_steps = ap_codegen_native::runtime::tier1_raw_val_steps();
     if raw_val_steps > 0 {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
+    }
+    // Stage B' (gh #196): the raw-getitem path-selection counter (advances
+    // once per subscript h_subscript_dict_t CLAIMED on the widened i64
+    // seam). Flat under APX_NO_RAW_GETITEM=1 while the boxed twin serves
+    // the elements — the same A/B proof shape as RAW-STEPS/RAWVAL-STEPS.
+    let subscript_steps = ap_codegen_native::runtime::tier1_subscript_steps();
+    if subscript_steps > 0 {
+        eprintln!("[TIER1-SUBSCRIPT-STEPS] steps={subscript_steps}");
     }
     // P09 tier-1 Stage C: the mono-key probe-cache hit rate (the
     // lock-free-serve share of eligible dict reads). Stage C2: the

@@ -2457,12 +2457,16 @@ fn emit_fastpath_body(
                     // value 0 — d[0] = 0 must count as not-None, but the
                     // raw register cannot distinguish int zero from a
                     // None sentinel. The exact constant fold: every value
-                    // a region register can hold is a REAL smi — the
+                    // a region register can hold is a REAL i64 int — the
                     // guards sentinel on None (h_slot_smi_v), the typed
                     // seams deopt on None values (h_subscript_dict_t
-                    // matches only Ok(Smi)), and non-smi constants never
-                    // enter — so `x is None` is provably FALSE for every
-                    // reachable state and `x is not None` provably TRUE.
+                    // matches only Ok(Int) with i64 magnitude — Stage B'
+                    // widened the value domain to the full IntI64 tag
+                    // domain, None STILL sentinels so the fold's
+                    // soundness argument carries over unchanged), and
+                    // non-smi constants never enter — so `x is None` is
+                    // provably FALSE for every reachable state and
+                    // `x is not None` provably TRUE.
                     // (The fused DictGet pair is the exception — its
                     // operand CAN be None — and that IsNone is consumed
                     // by the seam above, never reaches this arm; the
@@ -2477,10 +2481,14 @@ fn emit_fastpath_body(
                     // is the SSA register; the obj operand stays a boxed
                     // ctx-slot read (the seam re-checks the Dict tag per
                     // access — value-level guard convention). Returns the
-                    // RAW smi into the SSA map (the AugOp consumer reads
+                    // RAW i64 into the SSA map (the AugOp consumer reads
                     // the register) AND boxes it into the dst slot
                     // (write-through GC floor). Sentinel → twin (exact
-                    // KeyError there; non-smi VALUES deopt too).
+                    // KeyError there). Stage B': the key domain is the
+                    // FULL i64 register (the SSA consumer is typed i64
+                    // int arithmetic) — the seam serves i64-magnitude
+                    // hits natively; non-int-magnitude VALUES still
+                    // deopt (None included — the IsNone fold below).
                     let f = helpers["apjit_h_subscript_dict_t"];
                     let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
                     let key_v = load_ssa_temp(k.0);

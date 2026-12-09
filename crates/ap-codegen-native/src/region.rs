@@ -240,7 +240,9 @@ fn subscript_site_index(func: &Func, target: &crate::cfg::Inst) -> usize {
 /// P09 tier-1 Stage B admission probe: does the snapshot at this
 /// subscript site's feedback slot record a MONO (Dict, IntI64) pair?
 /// (The str-key shape stays OUT of the v0 region slice: the unboxed key
-/// is an i64 register by construction — a Str key cannot occupy it.)
+/// is an i64 register by construction — a Str key cannot occupy it.
+/// Stage B' widened the SEAM to the full i64 key domain; the admission
+/// probe itself is unchanged — IntI64 already covers keys up to 2^62.)
 pub fn mono_dict_int_site(func: &Func, inst: &crate::cfg::Inst) -> bool {
     use crate::feedback::{FeedbackState, TypeTag};
     // The snapshots ride the InferInfo-adjacent path: the finder has no
@@ -455,15 +457,21 @@ fn block_eligible(func: &Func, bi: usize, info: &InferInfo) -> bool {
             // ---- P09 tier-1 Stage B: guarded dict-subscript admission ----
             // Subscript/StoreSubscript become REGION-ELIGIBLE under the
             // feasibility-study Stage B rule: the KEY temp must be
-            // unboxable (an i64 register — the smi guard proves it's a
-            // dict-int key every access) AND the site's feedback cell
-            // records MONO (Dict, IntI64). The obj operand stays a ctx-slot
-            // read: the typed seam re-checks the Dict tag PER ACCESS
-            // (h_subscript_dict_t / h_set_subscript_dict_t) and side-exits
-            // on any flip — a miss/unhashable/tuple-key deopts to the twin,
-            // which recomputes with exact semantics (exact KeyError
-            // rendering there). Str-key sites fail the Mono probe here
-            // (the key temp would be a boxed Str — not unboxable anyway).
+            // unboxable (an i64 register — Stage B' widened the typed
+            // seam to the FULL i64 key domain, so any unboxable int key
+            // (smi or IntI64, e.g. the p09 row's 2^62 keys) serves on the
+            // fast path; the seam's per-access Dict re-check + hash
+            // machinery own exactness) AND the site's feedback cell
+            // records MONO (Dict, IntI64). The obj operand stays a
+            // ctx-slot read: the typed seam re-checks the Dict tag PER
+            // ACCESS (h_subscript_dict_t / h_set_subscript_dict_t) and
+            // side-exits on any flip — a miss/unhashable/non-int-key
+            // deopts to the twin, which recomputes with exact semantics
+            // (exact KeyError rendering there). Str-key sites fail the
+            // Mono probe here (the key temp would be a boxed Str — not
+            // unboxable anyway); Obj/tuple-key sites fail it too
+            // (TypeTag::Other) AND could never occupy the unboxed i64
+            // register — they deopt at the seam, never probing (#172).
             //
             // D4 (dict.build typed region): a StoreSubscript is admitted
             // ONLY when its obj temp is PROVABLY a dict-valued ctx slot —

@@ -1445,8 +1445,10 @@ pub extern "C" fn h_subscript(
 //   - h_slot_dict_v: entry guard — a ctx slot must HOLD a dict.
 //   - h_global_dict_guard: entry guard for a global-name dict operand.
 //   - h_subscript_dict_t: the guarded get — obj slot must be a Dict AND
-//     the key must be an unboxed smi; on a hit the boxed value is cloned
-//     into the dst slot (write-through, the GC floor is preserved);
+//     the key is the unboxed i64 register (Stage B': the FULL i64 domain,
+//     not just the smi range — the hash-identity fast case lives in the
+//     host body); on a hit the boxed value is cloned into the dst slot
+//     (write-through, the GC floor is preserved);
 //     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
 //   - h_set_subscript_dict_t: the guarded set over the same gate.
 // #172 discipline: the seam bodies take NO dict lock across a lockable-eq
@@ -1530,37 +1532,86 @@ pub fn set_host_dict_get_i64(f: Option<HostDictGetI64>) {
 
 /// The GUARDED dict read (typed-region member): obj slot must be a Dict
 /// (re-checked HERE — the value-level guard convention: nothing is cached
-/// across executions), key must be an unboxed smi. HIT + smi value:
-/// returns the RAW i64 (the caller's SSA register — `total += d[i]` reads
-/// it directly) AND writes the boxed value into `dst` (write-through —
-/// the GC floor and the twin's recompute both see the same slot state).
-/// MISS / non-smi value / unhashable / non-dict → GUARD_FAIL_SENTINEL →
-/// the twin re-executes the block with exact semantics (exact KeyError
-/// text there; a non-smi VALUE deopts too — the typed aug consumer is
-/// smi-only by construction).
+/// across executions), key is the FULL i64 domain (Stage B': the smi-only
+/// range check is gone — the p09 getitem row feeds keys up to 2^62, which
+/// the old `SMI_MIN..=SMI_MAX` gate sentinel-led into a per-access deopt
+/// thrash and a Disabled pin). HIT + i64-magnitude int value: returns the
+/// RAW i64 (the caller's SSA register — `total += d[i]` reads it directly)
+/// AND writes the boxed value into `dst` (write-through — the GC floor and
+/// the twin's recompute both see the same slot state); the write-through
+/// box is `Int::from_i64(v)`, which reproduces the STORED variant for every
+/// canonical dict value (the int.rs normalization invariant: a Big never
+/// holds an smi-range magnitude — see the variant-match note below).
+/// MISS / non-i64-magnitude value (incl. None — the IsNone sentinel-fold
+/// still relies on None never serving) / unhashable / non-dict →
+/// GUARD_FAIL_SENTINEL → the twin re-executes the block with exact
+/// semantics (exact KeyError text there).
+///
+/// Stage B' key-domain note: `|key| < 2^61-1` is the int-hash identity band
+/// (the host body implements it inline); beyond it the host falls back to
+/// the exact `hash_i64` modular reduction — any i64 key hashes exactly.
+/// gh #172 discipline UNCHANGED: the probe runs through the same
+/// `probe_cache_get_hashed` body (dict.rs owns the lock story); Obj/tuple
+/// keys CANNOT reach this seam (they are boxed Values — the unboxed i64
+/// register never carries them; a non-int-key site fails the Mono(Dict,
+/// IntI64) probe at plan time) and any unexpected host answer deopts.
+///
+/// Value classification is VARIANT-MATCH + magnitude, not a re-box of a
+/// value the seam never saw as a variant: `Int::Smi(v)` → raw `v`;
+/// `Int::Big(b)` → `b.to_i64()` (the IntI64 tag domain — dict values hold
+/// i64-magnitude Bigs for the priced shapes). A non-canonical smi-range
+/// Big cannot exist (int.rs normalizes every mint through `from_i64` /
+/// `from_big`), but even if one did, matching the variant FIRST and taking
+/// the payload verbatim would keep the returned raw i64 exact — the
+/// write-through box below is the only place a variant could change, and
+/// it reproduces the canonical form the rest of the runtime would mint.
 #[export_name = "apjit_h_subscript_dict_t"]
 pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
     let Value::Dict(d) = &ctx.slots[obj as usize] else {
         return GUARD_FAIL_SENTINEL;
     };
-    // smi domain: the unboxed key is an i64 register; a value outside the
-    // smi domain cannot exist here (producers are range-checked), but the
-    // defensive re-check keeps the seam total.
-    if !(ap_obj::int::SMI_MIN..=ap_obj::int::SMI_MAX).contains(&key) {
-        return GUARD_FAIL_SENTINEL;
-    }
+    // Stage B': the key domain is the FULL i64 register — no range gate.
+    // (The register physically cannot hold a non-i64 key: producers are
+    // the typed loads; Obj/tuple/str keys never occupy it by construction.)
     let f = DICT_GET_I64_FN.read().ok().and_then(|g| *g);
     let Some(f) = f else {
         return GUARD_FAIL_SENTINEL;
     };
     match f(&Value::Dict(d.clone()), key) {
-        // Only a smi-valued hit stays on the fast path (the SSA consumer
-        // is typed smi arithmetic); anything else → twin (exact).
-        Ok(Value::Int(ap_obj::Int::Smi(v))) => {
-            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::Smi(v));
-            v
+        // Int values whose magnitude fits i64 stay on the fast path: the
+        // Smi arm (payload verbatim) and the IntI64-domain Big arm
+        // (`to_i64`). Anything else (None — the IsNone sentinel-fold's
+        // invariant still requires it, Str, Float, Obj, IntBig-beyond-i64)
+        // → twin (exact).
+        Ok(v @ (Value::Int(ap_obj::Int::Smi(_)) | Value::Int(ap_obj::Int::Big(_)))) => {
+            // Variant-match classification: take the payload of whichever
+            // variant the dict holds, magnitude-checked against i64 (an
+            // IntBig-beyond-i64 value answers None → sentinel → twin).
+            let int = match v {
+                Value::Int(i) => i,
+                _ => unreachable!("arm matched Int only"),
+            };
+            let Some(iv) = int.to_i64() else {
+                return GUARD_FAIL_SENTINEL;
+            };
+            // Write-through box: `from_i64` canonicalizes (Smi in smi
+            // range, Big otherwise) — the SAME variant the stored value's
+            // canonical mint produced. A non-canonical smi-range Big
+            // stored in the dict would re-box as Smi; such a value cannot
+            // exist under the int.rs normalization invariant (every mint
+            // routes through from_i64/from_big), and no is-identity pin
+            // exists on dict values (value_is: int identity is the
+            // -256..=256 value-cache arm, variant-blind).
+            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(iv));
+            TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            iv
         }
-        _ => GUARD_FAIL_SENTINEL,
+        _ => {
+            if std::env::var("APX_SEAMDBG").is_ok() {
+                eprintln!("[SEAMDBG] subscript sentinel");
+            }
+            GUARD_FAIL_SENTINEL
+        }
     }
 }
 
@@ -2055,6 +2106,22 @@ pub fn tier1_raw_steps() -> u64 {
 /// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
 pub fn tier1_raw_val_steps() -> u64 {
     TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage B' (gh #196): the RAW GETITEM path-selection counter — advances
+/// once per subscript the typed dict seam CLAIMED (h_subscript_dict_t's
+/// fast-path return: an i64-domain hit with an i64-magnitude value). The
+/// A/B proof pairs with TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS:
+/// with the i64 seam wired, SUBSCRIPT-STEPS advances by exactly nkeys per
+/// getitem loop (the accesses went through the widened seam, zero deopts);
+/// with APX_NO_RAW_GETITEM=1 it stays flat while the boxed twin serves the
+/// elements ([TIER1-SUBSCRIPT-STEPS] stats line, nonzero-only).
+pub static TIER1_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Stage B': `(subscript_steps,)` — the [TIER1-SUBSCRIPT-STEPS] stats line.
+pub fn tier1_subscript_steps() -> u64 {
+    TIER1_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[export_name = "apjit_h_iter_next_t"]
