@@ -1083,7 +1083,21 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             | "textwrap"
             | "heapq"
             | "random"
+            // gh #222: importlib.metadata — wholesale vendored CPython
+            // metadata/__init__.py (pristine sha 5476c7c2) over the native
+            // six-marker stub; the class face (Distribution/EntryPoint/
+            // EntryPoints/FastPath/PathDistribution/...) IS the vendored
+            // file. Requires __path__ = the metadata package dir (set in
+            // build_importlib_metadata) or the vendored private-submodule
+            // imports (_meta/_collections/_functools/_itertools) miss.
+            | "importlib.metadata"
     ) {
+        // gh #222: cache the module BEFORE augmenting — the vendored
+        // metadata body imports importlib.abc/_meta etc. and a re-entrant
+        // get_or_make_module("importlib.metadata") during that exec must
+        // find the partial module in the cache, not rebuild + re-augment
+        // (unbounded recursion = stack overflow).
+        module_cache_insert(name, &m);
         crate::importer::augment_with_vendored(interp, name, &m);
     }
     // Submodule links: `os.path`, `encodings.aliases` style attribute access.
@@ -23644,6 +23658,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 };
                 Ok(stream_payload(v, out))
             }
+            // gh #222 dependency: email.feedparser's BufferedSubFile.push
+            // drives StringIO.seek/readlines/seek/truncate; readlines was
+            // absent from the stream face (readline existed, plural didn't).
+            "readlines" => {
+                let v = required(args, name)?;
+                let (data, pos, _) = stream_parts(v)?;
+                let text = String::from_utf8_lossy(&data[pos..]).into_owned();
+                let mut lines: Vec<Value> = Vec::new();
+                let mut rest = text.as_str();
+                while let Some(p) = rest.find('\n') {
+                    lines.push(s(&rest[..p + 1]));
+                    rest = &rest[p + 1..];
+                }
+                if !rest.is_empty() {
+                    lines.push(s(rest));
+                }
+                let consumed = text.len();
+                stream_set_pos(v, pos + consumed);
+                Ok(Value::List(ap_obj::value::PyList::from_vec(lines)))
+            }
             "read_legacy" => {
                 let v = required(args, "read")?;
                 let (data, pos, _) = stream_parts(v)?;
@@ -25909,7 +25943,8 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         return Some(io_v);
                     }
                     let mname = match name {
-                        "read" | "readline" | "write" | "tell" | "seek" | "getvalue" | "close"
+                        "read" | "readline" | "readlines" | "write" | "tell" | "seek"
+                        | "getvalue" | "close"
                         | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
                         | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
@@ -32647,6 +32682,31 @@ fn build_importlib_metadata(_i: &crate::frame::Interpreter) -> Value {
         s("distributions"),
         marker("importlib.metadata.distributions"),
     );
+    // gh #222: the vendored metadata subpackage is a PACKAGE dir
+    // (vendored_stdlib/importlib/metadata/) — the native stub must carry
+    // __path__ pointing AT IT, not inherit importlib's package dir.
+    // import_module_inner's dotted walk reads module_path_dir(sys.modules[
+    // "importlib.metadata"]).__path__[0] to resolve the NEXT segment
+    // (importlib.metadata._meta), so a wrong __path__ makes every vendored
+    // private submodule (needed by the wholesale vendored exec of
+    // metadata/__init__.py) miss with ModuleNotFoundError.
+    {
+        let entries: Vec<String> = crate::importer::sys_path_entries();
+        for base in entries {
+            let dir = std::path::Path::new(&base)
+                .join("importlib")
+                .join("metadata");
+            if dir.join("__init__.py").is_file() {
+                let _ = ns.set(
+                    s("__path__"),
+                    Value::List(ap_obj::value::PyList::from_vec(vec![s(dir
+                        .to_string_lossy()
+                        .into_owned())])),
+                );
+                break;
+            }
+        }
+    }
     finish(m, ns)
 }
 

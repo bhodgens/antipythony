@@ -276,6 +276,29 @@ pub(crate) fn sys_path_entries() -> Vec<String> {
         use crate::runtime_state as rs;
         rs::with_active(rs::SYS_PATH_VIEW_T_acc(), |v| v.clone())
     };
+    // gh #222: a user `sys.path = <new list>` REBINDS the module attribute
+    // (CPython: sys.path is a plain attr — any rebind is live for imports).
+    // The cached view still references the OLD list object, so prefer the
+    // live sys-module attribute when one is installed.
+    if let Some(m) = sys_modules_get("sys") {
+        if let Value::Obj(mo) = &m {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(Value::List(l)) = ns.get(&s("path")) {
+                    let entries: Vec<String> = l
+                        .items()
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Str(sp) => Some(sp.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        return entries;
+                    }
+                }
+            }
+        }
+    }
     if let Some(l) = view {
         return l
             .items()
@@ -1124,10 +1147,21 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // name-gated over the native stub; every name it defines IS the
         // oracle face on this host.
         | "platform"
+        // gh #222: importlib.metadata — wholesale vendored
+        // metadata/__init__.py (pristine sha 5476c7c2) carries the full
+        // class face (Distribution/EntryPoint/EntryPoints/FastPath/
+        // PathDistribution/...); the native six-marker stub must not
+        // shadow any of it.
+        | "importlib.metadata"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
-            augment_with_vendored(interp, name, &m);
+            // gh #222: insert BEFORE augmenting — the vendored metadata body
+            // imports `from importlib import import_module` etc. and a
+            // recursive import of the half-built module must find it in
+            // sys.modules (CPython's partial-module contract), or the
+            // import arm re-enters the builder and loops to stack overflow.
             sys_modules_insert(name, &m);
+            augment_with_vendored(interp, name, &m);
             return Ok(m);
         }
     }
@@ -2626,12 +2660,35 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
     // Locate the vendored file.
     let entries = sys_path_entries();
     for base in entries {
-        let file = std::path::Path::new(&base).join(format!("{name}.py"));
-        if !file.is_file() {
-            continue;
-        }
+        // gh #222: vendored PACKAGE faces (importlib.metadata =
+        // importlib/metadata/__init__.py) — the package __init__ answers
+        // before the flat <name>.py probe (CPython FileFinder order).
+        let pkg_init = std::path::Path::new(&base)
+            .join(name.replace('.', "/"))
+            .join("__init__.py");
+        let is_pkg_face = pkg_init.is_file();
+        let file = if is_pkg_face {
+            pkg_init
+        } else {
+            let f = std::path::Path::new(&base).join(format!("{name}.py"));
+            if !f.is_file() {
+                continue;
+            }
+            f
+        };
         let path = file.to_string_lossy().into_owned();
-        let Ok(compiled) = compile_file(&path, false, String::new()) else {
+        // gh #222: a package face needs its real DIR as the seed __path__
+        // (the empty label made `from . import _adapters` at call time
+        // search '' and miss the vendored private submodules).
+        let seed_dir = if is_pkg_face {
+            std::path::Path::new(&base)
+                .join(name.replace('.', "/"))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let Ok(compiled) = compile_file(&path, is_pkg_face, seed_dir) else {
             return;
         };
         let loaded = match load_into(interp, &compiled, name, &path, name) {
@@ -2735,7 +2792,11 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             || name == "random"
             // gh #228: platform — vendored pristine CPython Lib/platform.py;
             // every name it defines IS the oracle face on this host.
-            || name == "platform";
+            || name == "platform"
+            // gh #222: importlib.metadata — the vendored metadata/__init__.py
+            // (pristine sha 5476c7c2) IS the class face; the native
+            // six-marker stub must not shadow any of it.
+            || name == "importlib.metadata";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {

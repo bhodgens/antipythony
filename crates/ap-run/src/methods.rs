@@ -1010,6 +1010,49 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             crate::buffers::mv_subscript(&st, obj, key)
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // gh #222: a USER __getitem__ on the class answers BEFORE payload
+            // delegation (CPython tp_subscript is the subclass slot —
+            // EntryPoints.__getitem__(str) over its tuple payload). Classes
+            // without __getitem__ (AttrsClass payloads) miss the lookup and
+            // take the payload path unchanged.
+            if let Some(t) = {
+                let tr = o
+                    .type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .and_then(|w| w.upgrade());
+                match tr {
+                    Some(t) => Some(t),
+                    None => o.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                }
+            } {
+                if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
+                    if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+                        if let Some(interp) = crate::builtins_modules::current_interp() {
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((gowner, obj.clone(), false));
+                            let r = crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop();
+                            return r;
+                        }
+                        return crate::interp::call_value_pub3(
+                            &gf,
+                            &[obj.clone(), key.clone()],
+                        );
+                    }
+                }
+            }
             // T1-d (attr/_make.py): builtin-backed subclass instances carry
             // __ap_tuple_payload__ — subscript/iteration delegate to it
             // (AttrsClass instances ARE tuples).
@@ -1035,7 +1078,67 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             }
             // T2 (pygments _TokenType / traceback StackSummary): tuple- and
             // list-derived instances subscript through their backing builtin.
+            // gh #222: a SUBCLASS __getitem__ override wins first (CPython
+            // tp_subscript is the subclass slot) — EntryPoints.__getitem__
+            // (importlib.metadata) answers str names via select(); the
+            // backing-tuple fast path bypassed it entirely.
             if crate::classes::is_tuple_derived_instance(obj) {
+                if let Some(t) = {
+                    // gh #222: builtin-backed subclass instances may carry the
+                    // USER class in class_ref (type_ref can hold the builtin
+                    // base); consult both.
+                    let g = match obj {
+                        Value::Obj(o) => {
+                            let tr = o
+                                .type_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                                .and_then(|w| w.upgrade());
+                            match tr {
+                                Some(t) => Some(t),
+                                None => {
+                                    let cr = o
+                                        .class_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone();
+                                    cr
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    g
+                } {
+                    if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
+                        if matches!(&gf, Value::Obj(fo)
+                            if fo.kind == ap_obj::ObjKind::Function)
+                        {
+                            if let Some(interp) = crate::builtins_modules::current_interp() {
+                                interp
+                                    .super_stack
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push((gowner, obj.clone(), false));
+                                let r = crate::interp::call_value_pub3(
+                                    &gf,
+                                    &[obj.clone(), key.clone()],
+                                );
+                                interp
+                                    .super_stack
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .pop();
+                                return r;
+                            }
+                            return crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                        }
+                    }
+                }
                 return subscript_get(
                     &Value::Tuple(crate::classes::tuple_backing_or_new(obj)),
                     key,
@@ -1164,10 +1267,34 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 // (typing._overload_registry = defaultdict(
                                 // partial(defaultdict, dict)) depends on it).
                                 // Misses without the hook raise KeyError.
-                                if let Some((mf, _)) = t.lookup_with_owner("__missing__") {
+                                // gh #222: stage the super context like the
+                                // __getitem__ arm above — FreezableDefaultDict
+                                // (importlib.metadata) calls zero-arg super()
+                                // inside __missing__; an unstaged context died
+                                // with "super(): no arguments".
+                                if let Some((mf, mowner)) = t.lookup_with_owner("__missing__") {
                                     if matches!(&mf, Value::Obj(fo)
                                         if fo.kind == ap_obj::ObjKind::Function)
                                     {
+                                        if let Some(interp) =
+                                            crate::builtins_modules::current_interp()
+                                        {
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .push((mowner, obj.clone(), false));
+                                            let r = crate::interp::call_value_pub3(
+                                                &mf,
+                                                &[obj.clone(), key.clone()],
+                                            );
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .pop();
+                                            return r;
+                                        }
                                         return crate::interp::call_value_pub3(
                                             &mf,
                                             &[obj.clone(), key.clone()],
@@ -1183,9 +1310,33 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
                 // 02.03 user __getitem__ (S-03-23 read side).
-                if let Some((gf, _)) = t.lookup_with_owner("__getitem__") {
+                // gh #222: stage the super context like the __missing__/dict
+                // arm above — importlib.metadata._adapters.Message.__getitem__
+                // calls zero-arg super().__getitem__; an unstaged context died
+                // with "super(): no arguments".
+                if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
-                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
+                        if let Some(interp) = crate::builtins_modules::current_interp() {
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((gowner, obj.clone(), false));
+                            let r = crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop();
+                            return r;
+                        }
+                        return crate::interp::call_value_pub3(
+                            &gf,
+                            &[obj.clone(), key.clone()],
+                        );
                     }
                 }
             }
