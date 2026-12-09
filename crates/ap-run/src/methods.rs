@@ -2915,6 +2915,27 @@ pub fn call_method(
         (Value::Dict(d), "get") => {
             let k = one_arg(args)?.clone();
             let dv = args.get(1).cloned().unwrap_or(Value::None);
+            // gh #266: an unhashable key must raise CPython's dict-key
+            // TypeError (V043 phrasing, first-unhashable-member inner type —
+            // the SAME construction interp::contains' Dict arm raises for
+            // `in`), not answer as-if-missing (PyDict::get maps a hash
+            // failure to None). Non-TypeError hash failures (writable
+            // memoryview -> ValueError) propagate with their own class+text,
+            // exactly like the `in` arm. Hashable keys keep the plain probe.
+            if let Err(herr) = ap_obj::ops::hash(&k) {
+                if herr.class == "TypeError" {
+                    let outer = key_type_name(&k);
+                    let inner = first_unhashable_type(&k).unwrap_or_else(|| outer.clone());
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                            outer, inner
+                        ),
+                    )));
+                }
+                return Some(Err(Flow::from_py(herr)));
+            }
             Some(Ok(d.get(&k).unwrap_or(dv)))
         }
         (Value::Dict(d), "pop") => {

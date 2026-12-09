@@ -3877,6 +3877,35 @@ pub(crate) fn eval_expr(
                             // __hash__ recurses sees one more guard frame
                             // there. Mirror it exactly.
                             interp.enter_call()?;
+                            // gh #266: `d.get(unhashable)` must raise
+                            // CPython's dict-key TypeError exactly like the
+                            // composed route the tree tier runs (the
+                            // (Value::Dict, "get") arm of methods::call_method
+                            // sits on PyDict::get, which swallows a hash
+                            // failure as a miss). The COMPOSED route (one
+                            // call_method dispatch) pays one ops::hash before
+                            // its probe, so raise the SAME error the dict
+                            // subscript/membership arms raise (V043 phrasing,
+                            // first-unhashable-member inner type) — identical
+                            // text and class, no new message. Hashable keys
+                            // keep the fused probe (the perf purpose).
+                            if let Err(herr) = ap_obj::ops::hash(&k) {
+                                if herr.class == "TypeError" {
+                                    let outer = crate::methods::key_type_name(&k);
+                                    let inner = crate::methods::first_unhashable_type(&k)
+                                        .unwrap_or_else(|| outer.clone());
+                                    interp.exit_call();
+                                    return Err(raise(
+                                        "TypeError",
+                                        format!(
+                                            "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                            outer, inner
+                                        ),
+                                    ));
+                                }
+                                interp.exit_call();
+                                return Err(Flow::from_py(herr));
+                            }
                             let r = d.get(&k).unwrap_or(dv);
                             interp.exit_call();
                             return Ok(r);

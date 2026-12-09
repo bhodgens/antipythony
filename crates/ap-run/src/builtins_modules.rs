@@ -26999,6 +26999,32 @@ pub fn call_builtin_values(
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
+                    // gh #266: an unhashable key must raise CPython's dict-key
+                    // TypeError (the V043 phrasing — the SAME construction
+                    // interp::contains' Dict arm and methods::call_method's
+                    // (Dict, "get") arm raise), not answer as-if-missing
+                    // (PyDict::get maps a hash failure to None). This arm is
+                    // the bytecode tier's composed terminal for
+                    // `d.get(k, default)` (LoadAttrCall -> PrimValues plan ->
+                    // call_builtin_values) — the exact route the fused arm's
+                    // composed twin takes. Non-TypeError hash failures
+                    // (writable memoryview -> ValueError) keep their own
+                    // class+text, like the `in` arm.
+                    if let Err(herr) = ap_obj::ops::hash(&k) {
+                        if herr.class == "TypeError" {
+                            let outer = crate::methods::key_type_name(&k);
+                            let inner = crate::methods::first_unhashable_type(&k)
+                                .unwrap_or_else(|| outer.clone());
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                    outer, inner
+                                ),
+                            ));
+                        }
+                        return Err(Flow::from_py(herr));
+                    }
                     return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
                 }
                 Err(raise(
