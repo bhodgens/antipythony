@@ -14658,7 +14658,29 @@ pub fn special_call(
         }
     }
     let (f, _owner) = crate::classes::special_lookup(interp, obj, dunder)
-        .ok_or_else(|| raise("TypeError", format!("no {}", dunder)))?;
+        .ok_or_else(|| {
+            // gh #223: a failed CONTEXT-MANAGER dunder lookup carries
+            // CPython 3.14's protocol message (probed: `with select.kqueue()`
+            // -> "'select.kqueue' object does not support the context manager
+            // protocol (missed __exit__ method)") instead of the old generic
+            // "no __enter__" (no test or corpus line pins the old text).
+            // Python-side __enter__ providers still answer above; this is
+            // the fallthrough only.
+            if matches!(dunder, "__enter__" | "__exit__") {
+                let tn = match obj {
+                    Value::Obj(o) => o.name.clone(),
+                    other => other.type_name().to_string(),
+                };
+                raise(
+                    "TypeError",
+                    format!(
+                        "'{tn}' object does not support the context manager protocol (missed __exit__ method)"
+                    ),
+                )
+            } else {
+                raise("TypeError", format!("no {dunder}"))
+            }
+        })?;
     let mut full = vec![obj.clone()];
     full.extend_from_slice(args);
     call_value(interp, &module_frame_pub(), &f, &full, &[])
