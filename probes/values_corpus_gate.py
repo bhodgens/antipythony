@@ -13,7 +13,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 CORPUS = REPO / "tests" / "corpus" / "values"
-BIN = REPO / "target-0304c" / "release" / "antipythony"
+import os
+BIN = Path(os.environ.get("AP_VALUES_BIN") or (REPO / "target-0304c" / "release" / "antipythony"))
 
 sources = sorted(CORPUS.glob("*.py"))
 if len(sources) != 53:
