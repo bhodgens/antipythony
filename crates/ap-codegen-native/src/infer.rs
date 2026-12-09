@@ -266,7 +266,13 @@ pub fn has_int_hotness(snapshots: &[CellSnapshot]) -> bool {
         // an IterNext here produced smi values (the dedicated `for k in d:
         // n += 1` bench shape has NO other specializable site). Only
         // h_iter_next writes the IterVal marker, so no other site shape
-        // can collide with this arm.
+        // can collide with this arm. gh #268 wall 2 (blocked): the tag is
+        // the VALUE's tag, so an i64-Big-yielding loop ALSO records
+        // (IntI64, IterVal) Mono — and the finder then admits a region the
+        // yield seam cannot serve raw (see the soundness comment at
+        // h_iter_next_t's boxed arm). No probe change lands with this
+        // leaf; the finder's admission gate for i64-band yields is the
+        // wall-4-adjacent follow-up.
         Some((TypeTag::IntI64, TypeTag::IterVal)) => s.state == FeedbackState::Mono,
         _ => false,
     })

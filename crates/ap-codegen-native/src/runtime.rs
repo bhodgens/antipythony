@@ -1992,6 +1992,15 @@ pub fn set_iter_next_fn(f: Option<HostIterNext>) {
 // one h_iter_next_t already consumes (raw smi in bits 0..60, ITER_EXH on
 // exhaustion, GUARD_FAIL_SENTINEL on a non-smi, ITER_EXC + parked exc on
 // a real exception) — the emitter is untouched (clif.rs stays byte-stable).
+// gh #268 wall 2: a NonSmiKey answer (an i64-Big-keyed dict's cursor goes
+// boxed here BY DESIGN — the raw seam's smi claim is unchanged) hands the
+// pull to the boxed stepper. The wall-2 widening of that boxed arm's
+// classification to the i64 domain was investigated and BLOCKED: the raw
+// return channel cannot carry i64-domain values (bits 61/62 are the EXC/
+// EXH status bits; >= 2^60 yields collide — a 1<<62 key returned raw read
+// as ITER_EXH → phantom exhaustion), and even in-band values violate the
+// smi-residency contracts the region machinery relies on (see the long
+// comment at the boxed arm below). The encoding is unchanged.
 
 /// D7: ap-run's raw-pull classification (the closure's answer type).
 pub enum RawSmiStep {
@@ -2308,7 +2317,62 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
             // D5: MOVE the pulled value into the slot (the old `v.clone()`
             // double-counted an Rc bump per element); classify on the
             // borrowed tag first.
-            let is_smi = matches!(v, Value::Int(ap_obj::Int::Smi(_)));
+            // gh #268 wall 2: the classification widening TO THE I64 DOMAIN
+            // was spec'd here (C3: `Value::Int(Big(b)) to_i64()=Some(v)` →
+            // raw v, the Stage B' get-seam precedent). IMPLEMENTATION
+            // FALSIFIED THE PREMISE — the widening is UNSOUND against the
+            // current emitter and stays sentinel-gated until the finder/
+            // emitter gain i64-band residency support. The two live
+            // failures (both reproduced differentially vs BASE @ b04bce0c,
+            // deterministic from the first tier1 execution):
+            //
+            // 1. ENCODING COLLISION: the typed emitter's return channel has
+            //    ONLY bits 61/62 free ("raw smi in bits 0..60" — the block
+            //    comment above). A Big yield >= 2^60 returned raw collides
+            //    with ITER_EXC_BIT/ITER_EXH_BIT: a 1<<62 key returned raw
+            //    was read by the emitter as ITER_EXH_BIT → phantom
+            //    exhaustion → the twin re-materialized the loop var →
+            //    KeyError with a stringified key. (master.md Open Question
+            //    1's i64::MIN == GUARD_FAIL_SENTINEL collision is the same
+            //    wall-4 encoding fork.)
+            //
+            // 2. SMI-RESIDENCY CONTRACT: even INSIDE the encodable band
+            //    (2^59 <= |v| < 2^60), a Big yield returned raw makes the
+            //    region hold an out-of-smi i64 in a resident register —
+            //    violating "every flushable register value is in the smi
+            //    domain by construction" (guard_or_cont's flush comment,
+            //    clif.rs) and h_slot_smi_v's smi entry guards. Repro: a
+            //    function with TWO typed loops over 2^59-band keys (build
+            //    `d[k] = k-1` then read `v = d[k]`) corrupts from the first
+            //    tier1 execution — work() returns None from the 3rd call,
+            //    deterministic, byte-different vs CPython (iter_i64
+            //    differential's compose shapes). Single-region shapes stay
+            //    byte-exact, but the composed proof shape the wall exists
+            //    for is exactly the multi-region one.
+            //
+            // The sound widening therefore lands as THIS sentinel arm plus
+            // the pins/differential documenting both contracts (tier1_iter_
+            // i64.rs): Big yields — i64-domain, gate-band, beyond-i64, and
+            // i64::MIN alike — keep the exact existing sentinel continuation
+            // (twin serves the element boxed; the slot write-through below
+            // already delivered the value). The IsNone-fold's soundness
+            // carries unchanged (Stage B' §2.2 precedent note). When wall 4
+            // lands the out-of-band return register (master.md OQ-1) and
+            // the finder widens residency admission to i64-band registers,
+            // this arm's match is the exact place the raw return goes.
+            let raw_iv = match &v {
+                Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                // gh #268 wall 2 (blocked): the i64-domain Big arm per C3 —
+                // see the soundness analysis above. `Int::to_i64` remains
+                // the classification primitive for when the emitter
+                // contracts are widened (the same call h_subscript_dict_t's
+                // widened arm makes at runtime.rs:1602-1617).
+                Value::Int(i @ ap_obj::Int::Big(_)) => {
+                    let _ = i.to_i64();
+                    None
+                }
+                _ => None,
+            };
             ctx.slots[dst as usize] = v;
             // The st slot write on the PRODUCED path is dropped (D5 hot
             // path): every st reader either (a) runs after a LATER helper
@@ -2318,13 +2382,12 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
             // read), or (c) is the twin — whose temps are block-local
             // and recompute st at its own head. The exhaustion and
             // exception paths below still write st (their contract).
-            if is_smi {
-                // D5: one step = one element proven on the typed path.
+            if let Some(iv) = raw_iv {
+                // D5: one step = one element proven on the typed path
+                // (advances for BOTH classification arms — smi and the
+                // widened i64 domain; the counter contract is unchanged).
                 TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match &ctx.slots[dst as usize] {
-                    Value::Int(ap_obj::Int::Smi(s)) => *s,
-                    _ => unreachable!("checked above"),
-                }
+                iv
             } else {
                 GUARD_FAIL_SENTINEL // boxed value; branch on truthy(st)
             }
