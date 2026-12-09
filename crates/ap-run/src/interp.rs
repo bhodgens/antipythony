@@ -10908,6 +10908,15 @@ fn call_type_ctor(
         }
         return Ok(Value::Obj(o));
     }
+    // gh #243 (random wholesale augment): os.terminal_size is bound as the
+    // interned named-tuple TYPE (ns_const over the fn1 marker); vendored
+    // shutil.get_terminal_size constructs os.terminal_size((cols, lines))
+    // — route the Type call to call_os's terminal_size ctor arm (the same
+    // NamedTuple instance shape os.get_terminal_size returns).
+    if name == "terminal_size" {
+        return crate::builtins_modules::call_os("terminal_size", args, &[])
+            .unwrap_or_else(|| Ok(Value::None));
+    }
     // 02.08-c fix: string.Formatter / string.Template — the native string
     // module surface interned name-Types (logging imports Formatter at module
     // scope and instantiates it). v0 ctor: a Namespace instance whose methods
@@ -13807,6 +13816,52 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
     // T121-bisect fix: the probe below locks the SHARED iterators Mutex +
     // the iterator's state Mutex on EVERY pull. Skip it entirely unless a
     // CallFn iterator exists process-wide (set once by the iter() builtin).
+    // gh #222: USER ITERATOR OBJECT pulls — __iter__() returned an object
+    // whose __next__ answers (email.feedparser.BufferedSubFile). Same
+    // interp-access rule as CallFn: call obj.__next__ per pull;
+    // StopIteration = exhaustion (NOT an error).
+    let is_usernext = {
+        let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+        its.get(&id)
+            .map(|it| {
+                matches!(
+                    &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
+                    IterState::UserNext { .. }
+                )
+            })
+            .unwrap_or(false)
+    };
+    if is_usernext {
+        let obj = {
+            let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+            its.get(&id)
+                .and_then(|it| match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
+                    IterState::UserNext { obj } => Some(obj.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| raise("SystemError", "UserNext iterator lost its object"))?
+        };
+        let nf = match crate::classes::special_lookup(interp, &obj, "__next__") {
+            Some((f, _)) => f,
+            None => {
+                // The object lost __next__: exhausted by CPython's protocol
+                // (iter returns something without __next__ = TypeError at
+                // first pull; treat as exhaustion to keep the loop shape).
+                return Ok(None);
+            }
+        };
+        return match crate::interp::call_value_pub(interp, &nf, std::slice::from_ref(&obj), &[]) {
+            Ok(r) => Ok(Some(r)),
+            Err(Flow::Raise(e)) if e.class == "StopIteration" => {
+                // Natural exhaustion: prune the table entry (same bookkeeping
+                // as CallFn's exhaustion arm).
+                let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+                its.remove(&id);
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        };
+    }
     if !crate::iter::CALLFN_ITER_EXISTS.load(std::sync::atomic::Ordering::Acquire) {
         // fall through to the plain table pull below
     } else {
@@ -16774,6 +16829,18 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
             eprintln!("[UIDBG] NO __iter__ found");
         }
     }
+    // gh #222: tuple-derived instances iterate their backing tuple BEFORE
+    // any __iter__/__getitem__ fallback probing. EntryPoints(tuple) carries
+    // only __getitem__ (str-key select); the legacy __getitem__-sequence
+    // fallback recursed through select() forever. CPython inherits tuple's
+    // iterator through the MRO — same observable behavior. (Same documented
+    // divergence shape as the list-derived arm: a user __iter__ override on
+    // a tuple subclass would be shadowed.)
+    if crate::classes::is_tuple_derived_instance(v) {
+        let t = crate::classes::tuple_backing_or_new(v);
+        let items: Vec<Value> = t.0.to_vec();
+        return Ok(PyIterator::new(IterState::Seq(items, 0)));
+    }
     if let Some((f, _)) = crate::classes::special_lookup(interp, v, "__iter__") {
         let r = call_value(
             interp,
@@ -16782,6 +16849,30 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
             std::slice::from_ref(v),
             &[],
         )?;
+        // gh #222: CPython's iter() contract — when __iter__() returns an
+        // object exposing __next__, that object IS the iterator (the standard
+        // `return self` protocol). Re-entering iterable_of on it re-calls
+        // __iter__ and recurses forever (stack overflow on every
+        // `for x in obj` with __iter__: return self — BufferedSubFile etc.).
+        // Route such results through the UserNext state (pulls call
+        // obj.__next__ per step).
+        let result_is_self = match (&r, v) {
+            (Value::Obj(a), Value::Obj(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        // Only USER-INSTANCE results take the UserNext route — native kinds
+        // (Generator/Iterator/lists) have their own iterable_of arms and a
+        // hijack here broke list() over them (native drains read IterState
+        // directly, where UserNext answers None).
+        let result_is_userish = matches!(&r, Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::UserInstance
+                || (o.kind == ap_obj::ObjKind::Opaque
+                    && o.class_ref.read().unwrap_or_else(|p| p.into_inner()).is_some()));
+        let result_has_next = result_is_userish
+            && crate::classes::special_lookup(interp, &r, "__next__").is_some();
+        if result_is_self || result_has_next {
+            return Ok(PyIterator::new(IterState::UserNext { obj: r }));
+        }
         return iterable_of(&r);
     }
     // 02.03b: dict-derived instances without __iter__ iterate their
@@ -16839,6 +16930,24 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
 /// iter() over a user instance: __iter__ result or legacy __getitem__
 /// sequence protocol (S-03-24).
 fn user_iter(interp: &Arc<Interpreter>, v: &Value) -> EResult {
+    // gh #222: tuple-derived instances iterate their backing tuple first
+    // (CPython inherits tuple's iterator through the MRO). Without this the
+    // legacy __getitem__ fallback below recursed forever through
+    // EntryPoints.__getitem__ (select -> genexpr over self -> iter -> ...).
+    if crate::classes::is_tuple_derived_instance(v) {
+        let t = crate::classes::tuple_backing_or_new(v);
+        let items: Vec<Value> = t.0.to_vec();
+        let it = crate::iter::PyIterator::new(crate::iter::IterState::Seq(items, 0));
+        let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+        let id = interp
+            .next_iter_id
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+        let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+        it.table_id.set(Some(id));
+        its.insert(id, it);
+        return Ok(Value::Obj(obj));
+    }
     if let Some((f, _)) = crate::classes::special_lookup(interp, v, "__iter__") {
         return call_value(
             interp,
