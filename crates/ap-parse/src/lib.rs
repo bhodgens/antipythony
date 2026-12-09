@@ -393,7 +393,10 @@ pub mod lowering;
 pub mod surrogates;
 pub mod verify_bridge;
 
-pub use lowering::{lower, lower_source, LowerError, LoweringBug, ScopeInfo, ScopeInfoModule};
+pub use lowering::{
+    lower, lower_source, lower_with_literal_is_warnings, LiteralIsWarn, LowerError, LoweringBug,
+    ScopeInfo, ScopeInfoModule,
+};
 pub use verify_bridge::{
     verify_ir_with_positions, verify_source, VerifyPositionMap, VerifyPositionMiss,
 };

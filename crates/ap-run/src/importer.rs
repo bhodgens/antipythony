@@ -688,6 +688,9 @@ fn embedded_store_source_for_label(path: &str) -> Option<String> {
 struct Compiled {
     module: ap_ir::Module,
     scopes: ap_parse::ScopeInfoModule,
+    /// gh #263: compile-time `is`-over-literal fold records (lowering-time
+    /// capture; flushed through the warnings chain right before body exec).
+    literal_is_warnings: Vec<ap_parse::LiteralIsWarn>,
     is_package: bool,
     dir: String,
 }
@@ -718,11 +721,13 @@ fn compile_file(path: &str, is_package: bool, dir: String) -> Result<Compiled, F
             format!("{} (line {}): {}", path, e.line, e.message),
         )
     })?;
-    let (module, scopes) =
-        ap_parse::lower(&parsed).map_err(|e| raise("SyntaxError", format!("{e}")))?;
+    let (module, scopes, literal_is_warnings) =
+        ap_parse::lower_with_literal_is_warnings(&parsed)
+            .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
+        literal_is_warnings,
         is_package,
         dir,
     })
@@ -744,11 +749,13 @@ fn compile_embedded(
             format!("{} (line {}): {}", file_label, e.line, e.message),
         )
     })?;
-    let (module, scopes) =
-        ap_parse::lower(&parsed).map_err(|e| raise("SyntaxError", format!("{e}")))?;
+    let (module, scopes, literal_is_warnings) =
+        ap_parse::lower_with_literal_is_warnings(&parsed)
+            .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
+        literal_is_warnings,
         is_package,
         dir,
     })
@@ -1982,6 +1989,11 @@ fn exec_compiled(
     }
     // BEFORE body execution (design: CPython circular-import semantics).
     sys_modules_insert(name, &v);
+    // gh #263: compile-time `is`-over-literal folds warn through the
+    // warnings chain BEFORE the imported body runs (CPython compile-time
+    // warning); an "error" filter escalates ahead of any body statement.
+    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
+        .map_err(Flow::Raise)?;
     let stmts = module_stmts(interp, compiled, &loaded.reg, &loaded.frame);
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::StmtDbg)
         && name.contains("http")
@@ -2089,6 +2101,10 @@ pub fn exec_module_file(
         }
     }
     let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
+    // gh #263: flush compile-time folds before the body (same seam as the
+    // importer's exec_compiled path above).
+    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
+        .map_err(Flow::Raise)?;
     run_loaded(interp, &loaded, &stmts)
 }
 
@@ -2815,6 +2831,22 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     let _ = loaded
                         .ns
                         .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
+            }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
                 }
             }
             // gh #232: wholesale augment MUST share the namespace — the

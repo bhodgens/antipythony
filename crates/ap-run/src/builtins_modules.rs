@@ -1083,6 +1083,14 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             | "textwrap"
             | "heapq"
             | "random"
+            // gh #230: shutil — same posture as textwrap/heapq/random: the
+            // vendored CPython shutil.py (pristine, sha-pinned in
+            // DEVIATIONS.toml) carries the full dir() face (the 25 missing
+            // public names: copyfileobj/copymode/copystat/chown/SameFileError/
+            // the archive registry + module attrs). The native stub's
+            // get_terminal_size/rmtree/which remain the callable faces the
+            // vendored file's own calls dispatch to.
+            | "shutil"
             // gh #222: importlib.metadata — wholesale vendored CPython
             // metadata/__init__.py (pristine sha 5476c7c2) over the native
             // six-marker stub; the class face (Distribution/EntryPoint/
@@ -4918,7 +4926,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
                 Some(format!("<built-in function {n}>"));
         }
     }
-    // 
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
     let _ = ns.set(
         s("__all__"),
@@ -10672,6 +10679,16 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "statvfs",
         "sync",
         "umask",
+        // gh #230: os.DirEntry — the vendored shutil.py probes
+        // `isinstance(src, os.DirEntry)` in _samefile()/copystat() on every
+        // copy; the attribute must be a TYPE-like value (isinstance arg 2),
+        // not a callable marker. interned_type_pub gives a real interned
+        // type face; isinstance against it answers False for str/bytes path
+        // args, routing vendored shutil down the fspath branches — CPython's
+        // own route for str arguments.
+        // NOTE: "DirEntry" in the fn1 name-surface loop above still mints
+        // the callable marker; the set below OVERWRITES it with the type.
+        "DirEntry",
         // T1-d fix (shutil chains): utime/pipe must exist on the os module
         // supports_* sets — treat all listed fns as supported.
         "get_exec_path",
@@ -10701,6 +10718,19 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     }
     // T2 (pytest tmpdir: os.stat in os.supports_follow_symlinks): the
     // supports_* sets — treat all listed fns as supported.
+    //
+    // gh #230: these MUST be real sets (CPython frozensets), not lists. The
+    // vendored shutil.py module body evaluates
+    // `{os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and
+    //  os.scandir in os.supports_fd and os.stat in os.supports_follow_symlinks`
+    // at import time (the _use_fd_functions rmtree seam); a list on the RHS
+    // of `<=` raises TypeError (set<=list unsupported), which aborted the
+    // module exec at the rmtree block and left the archive registry/chown
+    // half of the surface unbound. Membership (`os.utime in
+    // os.supports_follow_symlinks`) must also answer True for the functions
+    // we actually implement — CPython's sets carry the native function
+    // objects, so identity membership is the honest face; functions we do
+    // NOT implement (statvfs/mkfifo/mknod/chflags/chroot/...) stay out.
     {
         let sup = PyList::from_vec(vec![
             s("stat"),
@@ -11910,6 +11940,17 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // pytest's _pytest.pathlib.scandir does
             // `with os.scandir(path) as it: for entry in it: ...` and uses
             // entry.name / entry.is_file() / entry.is_dir() / entry.path.
+            //
+            // gh #230: `os.DirEntry` must ALSO be a module attribute (CPython
+            // binds the class in the os namespace). The vendored shutil.py
+            // probes `isinstance(src, os.DirEntry)` in _samefile()/copystat()
+            // on EVERY copyfile/copy call — a missing attr is AttributeError
+            // mid-operation, not just a cosmetics gap. We expose the same
+            // opaque marker object the entries carry so isinstance checks
+            // parse; they answer False (our entries are opaque objects, not
+            // true instances), which routes vendored shutil down the
+            // fspath-based branches — the same code path CPython takes for
+            // str/bytes path arguments.
             "scandir" => {
                 // T2 fix: accept os.PathLike (pathlib.Path) args — pytest's
                 // _pytest.pathlib.scandir passes Path objects; silently
@@ -12400,7 +12441,19 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 .unwrap_or(1) as i64)),
             "mkdir" => {
                 let path = str_arg(required(args, "mkdir")?, "mkdir")?;
-                std::fs::create_dir(&path).map_err(|e| os_error(&path, &e))?;
+                // gh #230: exist_ok — vendored shutil copytree's
+                // os.makedirs(dst, exist_ok=dirs_exist_ok) reaches the os
+                // seam with the kwarg; CPython maps EEXIST + exist_ok to a
+                // silent pass (and the plain EEXIST raise must classify as
+                // FileExistsError — the errno table already does).
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                let r = std::fs::create_dir(&path);
+                if r.is_err() && exist_ok
+                    && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
+                {
+                    return Ok(Value::None);
+                }
+                r.map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
             "makedirs" => {
@@ -25212,6 +25265,12 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
