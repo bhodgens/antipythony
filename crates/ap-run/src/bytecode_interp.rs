@@ -1943,32 +1943,11 @@ fn run_frame(
                     }
                     // PyDict::get returns Option<Value>; a missing key is
                     // Value::None — the same answer call_method's dict arm
-                    // gives (dict.get never raises) — EXCEPT an unhashable
-                    // key (gh #266): the composed route reaches call_method
-                    // after the attr mint and its terminal sits on the same
-                    // PyDict::get miss, but CPython raises the dict-key
-                    // TypeError. Reuse the exact error construction the
-                    // dict-subscript/membership arms raise (interp::contains'
-                    // V043 phrasing). Hashable keys keep the fused probe.
+                    // gives. gh #266: via the raise-carrying shared
+                    // terminal — an unhashable key raises the dict-key
+                    // TypeError (the raw Dict::get swallow answered None).
                     (Value::Dict(d), "get") if argc == 1 => {
-                        if let Err(herr) = ap_obj::ops::hash(&args[0]) {
-                            if herr.class == "TypeError" {
-                                let outer = crate::methods::key_type_name(&args[0]);
-                                let inner = crate::methods::first_unhashable_type(&args[0])
-                                    .unwrap_or_else(|| outer.clone());
-                                Some(Err(raise_flow(
-                                    "TypeError",
-                                    format!(
-                                        "cannot use '{}' as a dict key (unhashable type: '{}')",
-                                        outer, inner
-                                    ),
-                                )))
-                            } else {
-                                Some(Err(Flow::from_py(herr)))
-                            }
-                        } else {
-                            Some(Ok(d.get(&args[0]).unwrap_or(Value::None)))
-                        }
+                        Some(crate::methods::dict_get_terminal(d, &args[0], &Value::None))
                     }
                     (Value::Set(s), "add") if argc == 1 => match s.add(args[0].clone()) {
                         Ok(()) => Some(Ok(Value::None)),

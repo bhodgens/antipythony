@@ -7119,6 +7119,8 @@ fn call_value_inner_impl(
                                         | "statvfs_result"
                                         | "struct_time"
                                         | "bytearray"
+                                        // gh #249 (S2 restore): type(mv) is memoryview.
+                                        | "memoryview"
                                         // ppfix-random: Random instances
                                         // report "Random" (the class value
                                         // is the dotted marker).
@@ -9776,13 +9778,90 @@ fn call_value_inner_impl(
                                 };
                                 // Empty format spec == str(); nonzero spec on
                                 // int members formats the int value.
+                                // gh #260: a NON-empty spec on the format
+                                // virtual must route through format_value
+                                // (CPython object.__format__ defers to
+                                // str.__format__(str(x), spec)) — the old
+                                // empty-spec-only check made every dotted
+                                // str.__format__(s, '>40') drop the padding.
                                 if base.trim_start_matches('_') == "format" {
-                                    if let Some(Value::Str(sv)) = args.get(1) {
-                                        if sv.as_str().is_empty() {
+                                    // Call shapes: BOUND marker (receiver rides
+                                    // slice_parts) -> args = (spec,); UNBOUND
+                                    // (object.__format__(x, spec)) ->
+                                    // args = (x, spec). gh #260: the old
+                                    // args.get(1)-only read missed the bound
+                                    // shape (Plain().__format__('>5') fell to
+                                    // the str() arm and answered the raw spec).
+                                    let spec_arg: Option<Vec<u8>> = match args {
+                                        [_, Value::Str(sv)] => Some(sv.as_bytes().to_vec()),
+                                        [Value::Str(sv)] => Some(sv.as_bytes().to_vec()),
+                                        _ => None,
+                                    };
+                                    if let Some(spec_bytes) = spec_arg {
+                                        if spec_bytes.is_empty() {
                                             let s = crate::builtins::py_str_of(&subject)
                                                 .map_err(Flow::from_py)?;
                                             return Ok(Value::Str(PyString::new(s)));
                                         }
+                                        // gh #260 (strict): CPython
+                                        // object.__format__(x, spec) with a
+                                        // non-empty spec raises the
+                                        // RECEIVER-named TypeError. The
+                                        // format_value call re-enters this
+                                        // very marker for plain instances
+                                        // (classes.rs strict face) — detect
+                                        // the no-user-__format__ case and
+                                        // raise here with the receiver's
+                                        // class name.
+                                        let marker_owned = match &subject {
+                                            Value::Obj(io)
+                                                if io.kind == ap_obj::ObjKind::UserInstance =>
+                                            {
+                                                let has_fmt = io
+                                                    .type_ref
+                                                    .read()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .as_ref()
+                                                    .and_then(|w| w.upgrade())
+                                                    .map(|t| {
+                                                        t.mro.lock().unwrap().iter().any(|m| {
+                                                            m.name != "object"
+                                                                && m.dict
+                                                                    .get_str("__format__")
+                                                                    .is_some()
+                                                        })
+                                                    })
+                                                    .unwrap_or(false);
+                                                !has_fmt
+                                            }
+                                            _ => false,
+                                        };
+                                        if marker_owned {
+                                            let tn = match &subject {
+                                                Value::Obj(io) => io
+                                                    .type_ref
+                                                    .read()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .as_ref()
+                                                    .and_then(|w| w.upgrade())
+                                                    .map(|t| t.name.clone())
+                                                    .unwrap_or_else(|| {
+                                                        subject.type_name().to_string()
+                                                    }),
+                                                other => other.type_name().to_string(),
+                                            };
+                                            return Err(raise(
+                                                "TypeError",
+                                                format!(
+                                                    "unsupported format string passed to {}.__format__",
+                                                    tn
+                                                ),
+                                            ));
+                                        }
+                                        let out =
+                                            crate::format::format_value(&subject, &spec_bytes)
+                                                .map_err(Flow::from_py)?;
+                                        return Ok(Value::Str(out));
                                     }
                                 }
                                 let s = match &subject {
@@ -10420,6 +10499,16 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None)];
+                    // gh #260: an object-virtual __format__ BoundMethod rides
+                    // the receiver as full[0] AND the func marker carries it
+                    // in slice_parts — the marker arm's unbound-shape read
+                    // (args.get(1)) would see args=(spec,) and miss the spec.
+                    // Strip the prepended receiver for __format__ markers so
+                    // the arm's BOUND-shape match ([Value::Str]) fires.
+                    let strip_recv_for_fmt = o.name == "__object_virtual___format____";
+                    if strip_recv_for_fmt {
+                        full.clear();
+                    }
                     full.extend_from_slice(args);
                     if let (Some(owner_t), Some(recv)) = (
                         owner,
@@ -14196,6 +14285,17 @@ fn render_interp_value(
                     }
                 }
             }
+            // gh #260 adjacency: a conversion re-renders `base` and the
+            // spec applies to the RE-RENDERED text (CPython: f'{s!r:>8}'
+            // pads the REPR "'hi'", not the raw str 'hi'). The old path
+            // dropped `base` for any spec — format_value re-str'd the RAW
+            // value and the !r quotes vanished.
+            if matches!(conv, Some(Conversion::R) | Some(Conversion::A)) {
+                let pv = Value::Str(PyString::from_wtf8(base.clone()));
+                return crate::format::format_value(&pv, &spec_bytes)
+                    .map(|ps: ap_obj::Gc<ap_obj::PyString>| ps.as_bytes().to_vec())
+                    .map_err(Flow::from_py);
+            }
             crate::format::format_value(v, &spec_bytes)
                 .map(|ps: ap_obj::Gc<ap_obj::PyString>| ps.as_bytes().to_vec())
                 .map_err(Flow::from_py)
@@ -15332,8 +15432,30 @@ fn class_protocol_builtin(
             // B2/F1 (issue #48): read the payload HANDLE (a lone surrogate
             // cannot round-trip through `String`; the old `as_str_opt` path
             // returned None and str(t) fell back to the object repr).
-            if let Some(p) = crate::classes::str_derived_payload_pystr(subject.unwrap()) {
-                Some(Ok(Value::Str(p)))
+            // gh #260: an ENUM member (carries _name_) str()s through the
+            // CLASS __str__ dispatch — CPython str(NS.X) == 'NS.X'
+            // (Enum.__str__ wins over the str payload for enum members).
+            let is_enum_member = matches!(subject.unwrap(), Value::Obj(io) if {
+                io.kind == ap_obj::ObjKind::UserInstance
+                    && io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("_name_")))
+                        .is_some()
+            });
+            if !is_enum_member {
+                if let Some(p) = crate::classes::str_derived_payload_pystr(subject.unwrap()) {
+                    Some(Ok(Value::Str(p)))
+                } else {
+                    Some(match user_repr(interp, subject.unwrap(), "__str__") {
+                        Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
+                        Ok(None) => Ok(Value::Str(PyString::new(default_instance_repr(
+                            subject.unwrap(),
+                        )))),
+                        Err(f) => Err(f),
+                    })
+                }
             } else {
                 Some(match user_repr(interp, subject.unwrap(), "__str__") {
                     Ok(Some(s)) => Ok(Value::Str(PyString::new(s))),
@@ -17491,7 +17613,6 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 }
             }
         }
-        return Ok(Some(Value::None));
     }
     // gh #249: the memoryview released gate runs BEFORE every other arm —
     // CPython raises ValueError on ANY member access of a released view
@@ -20230,6 +20351,69 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
                     return Ok(Some(Value::Obj(m)));
                 }
+                // gh #230: a VENDORED exception instance (UserInstance of a
+                // runtime-defined SameFileError(Error) chain rooted at
+                // OSError) answers CPython's OSError attrs off its __args__
+                // when the class dict misses — the same constructor-args
+                // contract as the ObjKind::Exception arm below.
+                if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
+                    // Resolve the class payload by NAME through the runtime
+                    // class registry (user_class_values) — the instance's
+                    // own class_ref/type_ref are not reliably populated for
+                    // exception instances minted through the raise path.
+                    let mro_has_os_err = Some(current_interp_for_bindings()).map(|interp| {
+                        interp
+                            .user_class_values
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(o.name.as_str())
+                            .cloned()
+                            .and_then(|cv| match cv {
+                                Value::Obj(co) => co
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone(),
+                                _ => None,
+                            })
+                            .map(|t| {
+                                let mut cur = Some(t);
+                                let mut hops = 0;
+                                while let Some(tt) = cur {
+                                    if tt.name == "OSError" {
+                                        return true;
+                                    }
+                                    hops += 1;
+                                    if hops > 12 {
+                                        return false;
+                                    }
+                                    cur = tt.bases.first().cloned();
+                                }
+                                false
+                            })
+                            .unwrap_or(false)
+                    });
+                    let mro_has_os_err = mro_has_os_err.unwrap_or(false);
+                    if mro_has_os_err {
+                        let args = {
+                            let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.get(&Value::Str(PyString::new("__args__")))
+                                .or_else(|| a.get(&Value::Str(PyString::new("args"))))
+                        };
+                        let items: Vec<Value> = match args {
+                            Some(Value::Tuple(t)) => t.0.clone(),
+                            Some(Value::List(l)) => l.items().iter().cloned().collect(),
+                            _ => Vec::new(),
+                        };
+                        let idx = match name {
+                            "errno" => 0,
+                            "strerror" => 1,
+                            "filename" => 2,
+                            _ => 3,
+                        };
+                        return Ok(Some(items.get(idx).cloned().unwrap_or(Value::None)));
+                    }
+                }
                 Ok(None)
             }
             ap_obj::ObjKind::Exception => match name {
@@ -20258,13 +20442,44 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 )),
                 // T1-d (twisted waker wakeUp): OSError.errno/.strerror/
                 // .filename from the constructor args (errno first).
-                "errno" | "strerror" | "filename" => {
+                //
+                // gh #230: SameFileError.filename2 — CPython's
+                // shutil.copyfile(src, src) raises SameFileError with BOTH
+                // paths (filename=src, filename2=dst); the vendored module's
+                // differential asserts both. args[3] carries filename2.
+                "errno" | "strerror" | "filename" | "filename2" => {
                     let args = o.args.lock().unwrap_or_else(|p| p.into_inner());
                     let idx = match name {
                         "errno" => 0,
                         "strerror" => 1,
-                        _ => 2,
+                        "filename" => 2,
+                        _ => 3,
                     };
+                    // gh #230: the STATIC table misses VENDORED exception
+                    // classes (SameFileError(Error) defined by the vendored
+                    // shutil exec) — walk the instance's class MRO for the
+                    // OSError name instead.
+                    let mro_has_os_err = o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|t| {
+                            let mut cur = Some(t.clone());
+                            let mut hops = 0;
+                            while let Some(tt) = cur {
+                                if tt.name == "OSError" {
+                                    return true;
+                                }
+                                hops += 1;
+                                if hops > 12 {
+                                    return false;
+                                }
+                                cur = tt.bases.first().cloned();
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
                     let is_os_err = matches!(
                         o.name.as_str(),
                         "OSError"
@@ -20282,7 +20497,7 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                             // OSError subclass (waitpid ECHILD errno read;
                             // Popen._try_wait catches it).
                             | "ChildProcessError"
-                    );
+                    ) || mro_has_os_err;
                     if !is_os_err {
                         return Ok(None);
                     }

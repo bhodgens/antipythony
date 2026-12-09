@@ -4300,8 +4300,12 @@ fn instance_attr(
             );
         }
     }
-    // 02.04a (interp bug #4b): object's virtual methods answer on plain
-    // instances too (types.py: MethodWrapperType = type(object().__str__)).
+    // gh #260: __format__ answers on plain instances ONLY as a strict face —
+    // CPython Plain().__format__(spec) resolves object.__format__: the
+    // EMPTY spec returns str(self); any non-empty spec raises
+    // TypeError 'unsupported format string passed to Plain.__format__'
+    // (type name = the RECEIVER's class, not object). The marker call arm
+    // enforces both halves via format_value's strict gate.
     if t.name == "object"
         && matches!(
             name,
@@ -4309,6 +4313,9 @@ fn instance_attr(
                 // T1-d (twisted _deprecateAttribute): object.__setattr__ /
                 // object.__getattribute__ read off the object class.
                 | "__setattr__" | "__getattribute__"
+                // gh #260: strict object.__format__ face (empty spec ok,
+                // non-empty spec raises the receiver-named TypeError).
+                | "__format__"
         )
     {
         // 02.08 gap (s028): stable marker (see object_virtual_marker_cached).
@@ -4322,6 +4329,27 @@ fn instance_attr(
     if matches!(name, "__init_subclass__" | "__subclasshook__") {
         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
         return Ok(Value::Obj(f));
+    }
+    // gh #260: a PLAIN instance's __format__ (object.__format__ inherited,
+    // no class-dict entry anywhere in the MRO) is the STRICT face: the
+    // empty spec returns str(self); any non-empty spec raises
+    // TypeError 'unsupported format string passed to T.__format__'
+    // (T = the RECEIVER's class name). The marker call arm enforces both
+    // halves through format_value's strict gate.
+    if name == "__format__"
+        && !t
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.name != "object" && m.dict.get_str("__format__").is_some())
+    {
+        // gh #260: PARK the receiver (NOT the shared no-recv cached marker —
+        // a bare cached marker here leaves slice_parts empty and the call
+        // arm answers the SPEC as its subject).
+        let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_virtual___format____");
+        *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![obj.clone()];
+        return Ok(Value::Obj(m));
     }
     // T2 (contextlib _BaseExitStack.__exit__): exception-chain dunders
     // must answer on every exception-typed value, defaulting to None.

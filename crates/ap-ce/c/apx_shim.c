@@ -1162,3 +1162,41 @@ int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kw,
                                    va_list va) {
     return apx_parse_fmt(args, fmt, va);
 }
+
+/* ------------------------------------------------------------------ */
+/* t5-scalar R13 face (b) — the dladdr image-base face + the EARLY     */
+/* __common cache anchor.                                              */
+/*                                                                     */
+/* The cache word (numpy's `_global_pytype_to_type_dict`, so+0x32c9c8, */
+/* a zero-fill __common word) reads NON-NULL junk on our image by the  */
+/* FIRST _PyArray_MapPyTypeToDType — all of which runs INSIDE the      */
+/* PyInit exec (R12 ground truth: watchpoint, old 0 -> junk inside     */
+/* the first registration; numpy's own lazy PyDict_New at d45e4 never  */
+/* fires because the `cbz x0` gate sees the junk). The R12 anchor      */
+/* face (leaked mint_layout_dict block into the word) is verified      */
+/* working but only fired at the identity-pack band — every pre-anchor */
+/* reader saw junk first. THE FIX: anchor between dlopen and PyInit,   */
+/* i.e. at exec ENTRY — before the first registration can read it.     */
+/*                                                                     */
+/* Base derivation: dladdr(&PyObject_SetItem...) against the dlopen'd  */
+/* handle is unreliable for data symbols; instead we dladdr the        */
+/* PyInit address ITSELF (the `init` fn pointer the caller already     */
+/* holds — a code address INSIDE the target image). dli_fbase is the   */
+/* slide base the data section offsets (0x32c9c8) are relative to.     */
+/* Requires <dlfcn.h> + _GNU_SOURCE dladdr — available on Apple and    */
+/* glibc (both define dladdr; Apple in libSystem, glibc behind         */
+/* _GNU_SOURCE which build.rs already sets).                           */
+/* ------------------------------------------------------------------ */
+#include <dlfcn.h>
+
+int apx_image_base_of(const void *addr, unsigned long *base_out) {
+    Dl_info info;
+    if (!addr || !base_out) {
+        return 0;
+    }
+    if (dladdr(addr, &info) == 0 || info.dli_fbase == 0) {
+        return 0;
+    }
+    *base_out = (unsigned long)(uintptr_t)info.dli_fbase;
+    return 1;
+}
