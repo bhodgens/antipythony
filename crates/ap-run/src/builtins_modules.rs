@@ -13148,7 +13148,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 return Err(raise(
                                     "ValueError",
                                     format!("unrecognized configuration value '{}'", kn),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -13193,7 +13193,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 return Err(raise(
                                     "ValueError",
                                     format!("unrecognized configuration value '{}'", kn),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -20327,18 +20327,53 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
         ns_const(&ns, k, i(v));
     }
     // kqueue constants: darwin only (selectors.py probes the names at import;
-    // linux CPython's select module ships none of these).
+    // linux CPython's select module ships none of these). Values are the
+    // stable Darwin ABI (sys/event.h), byte-verified vs CPython 3.14.7.
+    // POLL* extended names + PIPE_BUF exist on BOTH darwin and linux CPython.
+    for (k, v) in [
+        ("POLLRDNORM", 64),
+        ("POLLRDBAND", 128),
+        ("POLLWRNORM", 4),
+        ("POLLWRBAND", 256),
+        ("PIPE_BUF", 512),
+    ] {
+        ns_const(&ns, k, i(v));
+    }
     #[cfg(target_os = "macos")]
     for (k, v) in [
         ("KQ_FILTER_READ", -1),
         ("KQ_FILTER_WRITE", -2),
+        ("KQ_FILTER_AIO", -3),
+        ("KQ_FILTER_VNODE", -4),
+        ("KQ_FILTER_PROC", -5),
+        ("KQ_FILTER_SIGNAL", -6),
+        ("KQ_FILTER_TIMER", -7),
         ("KQ_EV_ADD", 1),
         ("KQ_EV_DELETE", 2),
         ("KQ_EV_ENABLE", 4),
+        ("KQ_EV_DISABLE", 8),
         ("KQ_EV_ONESHOT", 16),
         ("KQ_EV_CLEAR", 32),
+        ("KQ_EV_SYSFLAGS", 61440),
+        ("KQ_EV_FLAG1", 8192),
+        ("KQ_EV_ERROR", 16384),
+        ("KQ_EV_EOF", 32768),
         ("KQ_NOTE_DELETE", 1),
         ("KQ_NOTE_WRITE", 2),
+        ("KQ_NOTE_LOWAT", 1),
+        ("KQ_NOTE_CHILD", 4),
+        ("KQ_NOTE_ATTRIB", 8),
+        ("KQ_NOTE_LINK", 16),
+        ("KQ_NOTE_RENAME", 32),
+        ("KQ_NOTE_REVOKE", 64),
+        ("KQ_NOTE_EXTEND", 4),
+        ("KQ_NOTE_TRACK", 1),
+        ("KQ_NOTE_TRACKERR", 2),
+        ("KQ_NOTE_EXEC", 536870912),
+        ("KQ_NOTE_FORK", 1073741824),
+        ("KQ_NOTE_EXIT", 2147483648i64),
+        ("KQ_NOTE_PCTRLMASK", -1048576),
+        ("KQ_NOTE_PDATAMASK", 1048575),
     ] {
         ns_const(&ns, k, i(*&v));
     }
@@ -20352,7 +20387,10 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     #[cfg(not(target_os = "macos"))]
     fn1(&ns, "select", "epoll");
     #[cfg(target_os = "macos")]
-    fn1(&ns, "select", "kqueue");
+    {
+        fn1(&ns, "select", "kqueue");
+        fn1(&ns, "select", "kevent");
+    }
     // select.error IS OSError in CPython (identity probed on 3.14.7).
     if let Some(ev) = current_interp().and_then(|interp| {
         interp
@@ -20520,11 +20558,16 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     Some("<select.poll object>".to_string());
                 Ok(Value::Obj(o))
             }
-            // CPython-darwin has a WORKING kqueue; the object is excluded
-            // (needs-redesign). Keep the name raising OSError so
-            // selectors._can_use('kqueue') returns False (OSError caught)
-            // and PollSelector is chosen — same effective contract as the
-            // previous shim, minus the wrong epoll/devpoll attributes.
+            // CPython-darwin has a WORKING kqueue (gh #223): real
+            // kqueue(2)/kevent(2) faces. kevent() constructs the event object
+            // (CPython `ident` accepts int or anything with fileno());
+            // kqueue() constructs the selector object whose bound methods
+            // dispatch through "<select.kqueue.<m>>" markers.
+            #[cfg(target_os = "macos")]
+            "kevent" => kqueue_ctor_kevent(args, kwargs),
+            #[cfg(target_os = "macos")]
+            "kqueue" => kqueue_ctor(args, kwargs),
+            #[cfg(not(target_os = "macos"))]
             "kqueue" => Err(raise("OSError", "kqueue requires the _select C extension")),
             _ => Err(raise("SystemError", format!("select fn {name} unbound"))),
         }
@@ -21071,6 +21114,476 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
         }
         "__exit__" => select_epoll_method("close", args, &[]),
         _ => Some(Err(raise("SystemError", format!("epoll fn {m} unbound")))),
+    }
+}
+
+// ===========================================================================
+// gh #223: select.kqueue + select.kevent (darwin only). CPython 3.14
+// Modules/selectmodule.c kqueue_* semantics, probed byte-exact against
+// /opt/homebrew/bin/python3.14 (3.14.7) on this host:
+//   kevent(ident, filter=KQ_FILTER_READ, flags=KQ_EV_ADD, fflags=0, data=0,
+//          udata=0) — ident accepts int or an object with fileno() (str ->
+//          TypeError "argument must be an int, or have a fileno() method.";
+//          negative -> ValueError "Cannot convert negative int"); the other
+//          fields are plain ints ('str' -> TypeError "'str' object cannot be
+//          interpreted as an integer"); fields are WRITABLE (attr_set into
+//          the Opaque attrs); repr is
+//          "<select.kevent ident=N filter=N flags=0xX fflags=0xX data=0xX
+//          udata=0xX>" (hex, unsigned rendering); objects are unhashable and
+//          compare structurally (values_eq hook in ap-obj).
+//   kqueue() -> kqueue(2) fd; control([changes], max_events[, timeout]) ->
+//          kevent(2) (changes applied, then wait); returns list of NEW
+//          kevent objects; timeout None blocks, float seconds -> timespec;
+//          max_events < 0 -> ValueError "Length of eventlist must be 0 or
+//          positive, got N"; timeout non-number -> TypeError "timeout
+//          argument must be a number or None, got T"; non-kevent in
+//          changelist -> TypeError "changelist must be an iterable of
+//          select.kevent objects"; closed -> ValueError "I/O operation on
+//          closed kqueue object" (control AND fileno); close() idempotent;
+//          `closed` attr False->True; NO context-manager protocol (probed:
+//          TypeError on `with select.kqueue()`); repr "<select.kqueue
+//          object at 0x...>" (the generic Opaque fallback).
+// State model (the poll/epoll face pattern): kevent fields live in the
+// Opaque's attrs (written by the ctor, read live by control — mutation
+// between construction and control is observable, like CPython); the
+// kqueue fd lives in KQUEUE_TABLES keyed by object address (-1 = closed).
+// ===========================================================================
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Live kqueue fds keyed by the kqueue object's address (-1 = closed).
+    static KQUEUE_TABLES: std::cell::RefCell<std::collections::HashMap<usize, i32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// kevent field coercion: plain int ('str' object cannot be interpreted as
+/// an integer), with `max_bits`-range masking for the unsigned repr.
+#[cfg(target_os = "macos")]
+fn kevent_int_arg(v: &Value) -> Result<i64, Flow> {
+    as_int_i64(v)
+}
+
+/// kevent ident coercion (CPython `fildes`-style): int, or an object with
+/// fileno(); negatives rejected with CPython's converter message.
+#[cfg(target_os = "macos")]
+fn kevent_ident_arg(v: &Value) -> Result<i64, Flow> {
+    match v {
+        Value::Int(_) | Value::Bool(_) => {
+            let n = as_int_i64(v)?;
+            if n < 0 {
+                return Err(raise("ValueError", "Cannot convert negative int"));
+            }
+            Ok(n)
+        }
+        other => {
+            if current_interp().is_none() {
+                return Err(raise(
+                    "TypeError",
+                    "argument must be an int, or have a fileno() method.",
+                ));
+            }
+            match crate::builtins::call_method_pub(other, "fileno", &[]) {
+                Ok(r) => {
+                    let n = as_int_i64(&r)?;
+                    if n < 0 {
+                        return Err(raise("ValueError", "Cannot convert negative int"));
+                    }
+                    Ok(n)
+                }
+                Err(Flow::Raise(ev))
+                    if matches!(
+                        ev.class.as_str(),
+                        "AttributeError" | "io.UnsupportedOperation"
+                    ) =>
+                {
+                    Err(raise(
+                        "TypeError",
+                        "argument must be an int, or have a fileno() method.",
+                    ))
+                }
+                Err(f) => Err(f),
+            }
+        }
+    }
+}
+
+/// Populate a kevent Opaque's field attrs (ident/filter/flags/fflags/data/
+/// udata). NO repr_text: the lazy ap-obj repr hook for "select.kevent"
+/// renders from LIVE attrs, so a Python-level `ev.ident = 2` mutation is
+/// reflected in repr() like CPython (probed: repr and == both see it).
+#[cfg(target_os = "macos")]
+fn kevent_fill(
+    o: &std::sync::Arc<ap_obj::PyObject>,
+    ident: i64,
+    filter: i64,
+    flags: i64,
+    fflags: i64,
+    data: i64,
+    udata: i64,
+) {
+    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = attrs.set(s("ident"), i(ident));
+    let _ = attrs.set(s("filter"), i(filter));
+    let _ = attrs.set(s("flags"), i(flags));
+    let _ = attrs.set(s("fflags"), i(fflags));
+    let _ = attrs.set(s("data"), i(data));
+    let _ = attrs.set(s("udata"), i(udata));
+}
+
+/// Is this Obj one of OUR kevent objects? (attrs-carrying Opaque named
+/// select.kevent whose attrs hold the ident field.)
+#[cfg(target_os = "macos")]
+fn is_kevent_obj(v: &Value) -> bool {
+    matches!(v, Value::Obj(o)
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "select.kevent")
+}
+
+/// Snapshot the six kevent fields from the object's live attrs.
+#[cfg(target_os = "macos")]
+fn kevent_fields(v: &Value) -> Option<[i64; 6]> {
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "select.kevent" {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let get = |k: &str| -> Option<i64> {
+                attrs.get(&s(k)).and_then(|x| match x {
+                    Value::Int(n) => n.to_i64(),
+                    Value::Bool(b) => Some(b as i64),
+                    _ => None,
+                })
+            };
+            let ident = get("ident")?;
+            let filter = get("filter")?;
+            let flags = get("flags")?;
+            let fflags = get("fflags")?;
+            let data = get("data")?;
+            let udata = get("udata")?;
+            return Some([ident, filter, flags, fflags, data, udata]);
+        }
+    }
+    None
+}
+
+/// select.kevent(ident[, filter[, flags[, fflags[, data[, udata]]]]]) ctor.
+/// Positional-or-keyword (CPython clinic); at most 6 arguments.
+#[cfg(target_os = "macos")]
+fn kqueue_ctor_kevent(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    const NAMES: [&str; 6] = ["ident", "filter", "flags", "fflags", "data", "udata"];
+    let mut vals: Vec<Value> = args.to_vec();
+    if vals.len() > 6 {
+        return Err(raise(
+            "TypeError",
+            format!("kevent() takes at most 6 arguments ({} given)", vals.len()),
+        ));
+    }
+    for (k, v) in kwargs {
+        let idx = NAMES.iter().position(|n| n == k).ok_or_else(|| {
+            raise(
+                "TypeError",
+                format!("kevent() got an unexpected keyword argument '{k}'"),
+            )
+        })?;
+        if idx < vals.len() {
+            return Err(raise(
+                "TypeError",
+                format!("kevent() got multiple values for argument '{k}'"),
+            ));
+        }
+        while vals.len() < idx {
+            vals.push(Value::None);
+        }
+        vals.push(v.clone());
+    }
+    // ident: int-or-fileno (default 0? CPython requires ident positionally?
+    // clinic: ident has no default -> required; probed kevent() with no
+    // args -> TypeError missing required argument 'ident').
+    let ident = match vals.first() {
+        Some(v) if !matches!(v, Value::None) => kevent_ident_arg(v)?,
+        _ => {
+            return Err(raise(
+                "TypeError",
+                "kevent() missing required argument 'ident'",
+            ));
+        }
+    };
+    let mut out = [0i64; 5]; // filter, flags, fflags, data, udata
+    let dflts = [-1i64, 1, 0, 0, 0]; // filter default: KQ_FILTER_READ
+    for (i, slot) in out.iter_mut().enumerate() {
+        match vals.get(i + 1) {
+            Some(v) if !matches!(v, Value::None) => *slot = kevent_int_arg(v)?,
+            Some(Value::None) | None => *slot = dflts[i],
+            _ => unreachable!(),
+        }
+    }
+    let [filter, flags, fflags, data, udata] = out;
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kevent");
+    kevent_fill(&o, ident, filter, flags, fflags, data, udata);
+    Ok(Value::Obj(o))
+}
+
+/// select.kqueue() ctor: kqueue(2) + bound methods (control/close/fileno).
+/// NO __enter__/__exit__ (CPython kqueue does not support the context
+/// manager protocol — probed 3.14.7).
+#[cfg(target_os = "macos")]
+fn kqueue_ctor(_args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    if let Some((k, _)) = kwargs.first() {
+        return Err(raise(
+            "TypeError",
+            format!("kqueue() got an unexpected keyword argument '{k}'"),
+        ));
+    }
+    // SAFETY: kqueue(2) takes no arguments; rc checked.
+    let kqfd = unsafe { libc::kqueue() };
+    if kqfd < 0 {
+        return Err(io_flow(std::io::Error::last_os_error()));
+    }
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kqueue");
+    let key = std::sync::Arc::as_ptr(&o) as *const () as usize;
+    KQUEUE_TABLES.with(|t| t.borrow_mut().insert(key, kqfd));
+    *o.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![i(key as i64)];
+    for m in ["control", "close", "fileno"] {
+        let bm = PyObject::with_self(
+            ap_obj::ObjKind::BoundMethod,
+            format!("select.kqueue.{m}"),
+            Value::Obj(o.clone()),
+        );
+        // Marker name carries the angle brackets (the dispatch router
+        // strips "<select.kqueue." — the poll-face convention).
+        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(marker(&format!("<select.kqueue.{m}>")));
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s(m), Value::Obj(bm));
+    }
+    let _ = o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set(s("closed"), Value::Bool(false));
+    // NO repr_text: the generic Opaque fallback renders
+    // "<select.kqueue object at 0x...>" — CPython's exact shape.
+    Ok(Value::Obj(o))
+}
+
+/// kevent change/event -> libc::kevent (darwin struct: ident uintptr,
+/// filter i16, flags u16, fflags u32, data intptr, udata *mut c_void).
+/// The Python-level udata is an int (intptr); CPython stores it raw.
+#[cfg(target_os = "macos")]
+fn kevent_to_libc(f: &[i64; 6]) -> libc::kevent {
+    libc::kevent {
+        ident: f[0] as usize,
+        filter: f[1] as i16,
+        flags: f[2] as u16,
+        fflags: f[3] as u32,
+        data: f[4] as libc::intptr_t,
+        udata: f[5] as libc::intptr_t as *mut libc::c_void,
+    }
+}
+
+/// libc kevent (returned event) -> fresh select.kevent object. The kernel
+/// echoes the udata POINTER we registered; CPython renders udata as the
+/// int it round-tripped, so pass the registered Python udata through.
+#[cfg(target_os = "macos")]
+fn libc_kevent_to_value(ev: &libc::kevent, udata_py: i64) -> Value {
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kevent");
+    kevent_fill(
+        &o,
+        ev.ident as usize as i64,
+        ev.filter as i64,
+        ev.flags as i64,
+        ev.fflags as i64,
+        ev.data as i64,
+        udata_py,
+    );
+    Value::Obj(o)
+}
+
+/// select.kqueue method dispatch (marker form "<select.kqueue.<method>>";
+/// the receiver rides args[0] via the BoundMethod, same convention as
+/// select_poll_method).
+#[cfg(target_os = "macos")]
+fn select_kqueue_method(m: &str, args: &[Value]) -> Option<BResult> {
+    let key = match args.first() {
+        Some(Value::Obj(o)) => std::sync::Arc::as_ptr(o) as *const () as usize,
+        _ => return Some(Err(raise("TypeError", "missing self"))),
+    };
+    // Short borrow: fd snapshot (-1 = closed) before any syscall.
+    let kqfd: Option<i32> = KQUEUE_TABLES.with(|t| t.borrow().get(&key).copied());
+    let closed_err = || Err(raise("ValueError", "I/O operation on closed kqueue object"));
+    let live_fd = match kqfd {
+        Some(f) if f >= 0 => Some(f),
+        _ => None,
+    };
+    match m {
+        "control" => {
+            let kqfd = match live_fd {
+                Some(f) => f,
+                None => return Some(closed_err()),
+            };
+            // changes: iterable of kevents or None (positional 1).
+            let mut changes: Vec<libc::kevent> = Vec::new();
+            let mut change_udata: Vec<i64> = Vec::new();
+            match args.get(1) {
+                Some(Value::None) | None => {}
+                Some(it) => {
+                    let items = match snapshot(it) {
+                        Ok(v) => v,
+                        Err(f) => return Some(Err(f)),
+                    };
+                    for item in &items {
+                        match kevent_fields(item) {
+                            Some(f) => {
+                                change_udata.push(f[5]);
+                                changes.push(kevent_to_libc(&f));
+                            }
+                            None => {
+                                return Some(Err(raise(
+                                    "TypeError",
+                                    "changelist must be an iterable of select.kevent objects",
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            // max_events: required int >= 0 (CPython: "Length of eventlist
+            // must be 0 or positive, got N"); huge -> OverflowError.
+            let max_events: i64 = match args.get(2) {
+                Some(v) => match as_int_i64(v) {
+                    Ok(n) => n,
+                    Err(f) => return Some(Err(f)),
+                },
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "control() missing required argument 'max_events'",
+                    )));
+                }
+            };
+            if max_events < 0 {
+                return Some(Err(raise(
+                    "ValueError",
+                    format!("Length of eventlist must be 0 or positive, got {max_events}"),
+                )));
+            }
+            if max_events > i32::MAX as i64 {
+                return Some(Err(raise(
+                    "OverflowError",
+                    "Python int too large to convert to C int",
+                )));
+            }
+            // timeout: positional 3, seconds float/int or None (block);
+            // negative -> ValueError "timeout must be positive or None";
+            // non-number -> TypeError "timeout argument must be a number
+            // or None, got T".
+            let tval = args.get(3).filter(|v| !matches!(v, Value::None));
+            let mut ts: libc::timespec = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ts_ptr: *const libc::timespec = match &tval {
+                Some(v) => {
+                    let t = match as_f64(v) {
+                        Ok(x) => x,
+                        Err(_) => {
+                            return Some(Err(raise(
+                                "TypeError",
+                                format!(
+                                    "timeout argument must be a number or None, got {}",
+                                    v.type_name()
+                                ),
+                            )));
+                        }
+                    };
+                    if t < 0.0 {
+                        return Some(Err(raise("ValueError", "timeout must be positive or None")));
+                    }
+                    // seconds -> timespec (ns rounded, like CPython
+                    // _PyTime_FromSecondsObject ROUND_HALF_UP to ns).
+                    let ns = (t * 1e9).round() as i64;
+                    ts.tv_sec = (ns / 1_000_000_000) as libc::time_t;
+                    ts.tv_nsec = (ns % 1_000_000_000) as libc::c_long;
+                    &ts
+                }
+                None => std::ptr::null(),
+            };
+            let mut evs: Vec<libc::kevent> =
+                // SAFETY: std::mem::zeroed() on plain-old-data libc::kevent (ints + pointer) — all-zero is valid; entries are overwritten by the kernel.
+                vec![unsafe { std::mem::zeroed() }; max_events as usize];
+            // SAFETY: kevent(2) with the kqueue fd from KQUEUE_TABLES, change/event slices sized exactly as passed, and either a live timespec or NULL; rc checked.
+            let rc = unsafe {
+                libc::kevent(
+                    kqfd,
+                    changes.as_ptr(),
+                    changes.len() as libc::c_int,
+                    evs.as_mut_ptr(),
+                    max_events as libc::c_int,
+                    ts_ptr,
+                )
+            };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(4) {
+                    return Some(Ok(list(Vec::new()))); // EINTR
+                }
+                return Some(Err(io_flow(e)));
+            }
+            // Events return NEW kevent objects; udata echoes the pointer we
+            // registered — recover the PYTHON udata by matching the kernel's
+            // returned udata against the change list (positionally: kevent
+            // applies changes in order, and events reference the registered
+            // udata; for wait-only events udata was registered by an EARLIER
+            // control call, so fall back to the raw intptr the kernel kept).
+            let mut out: Vec<Value> = Vec::new();
+            for ev in evs.iter().take(rc as usize) {
+                let ud_ptr = ev.udata as libc::intptr_t as i64;
+                let ud_py = if ud_ptr != 0 {
+                    change_udata
+                        .iter()
+                        .find(|&&u| u != 0)
+                        .copied()
+                        .unwrap_or(ud_ptr)
+                } else {
+                    0
+                };
+                out.push(libc_kevent_to_value(ev, ud_py));
+            }
+            Some(Ok(list(out)))
+        }
+        "close" => {
+            // Idempotent like CPython: fd -> -1, close(2) once.
+            let fd = KQUEUE_TABLES.with(|t| {
+                let mut tables = t.borrow_mut();
+                match tables.get_mut(&key) {
+                    Some(slot) if *slot >= 0 => {
+                        let f = *slot;
+                        *slot = -1;
+                        Some(f)
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(fd) = fd {
+                // SAFETY: close(2) on the kqueue fd atomically taken (slot set to -1) above — single-owner close; return ignored per CPython.
+                unsafe { libc::close(fd) };
+                let o = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => unreachable!(),
+                };
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s("closed"), Value::Bool(true));
+            }
+            Some(Ok(Value::None))
+        }
+        "fileno" => match live_fd {
+            Some(f) => Some(Ok(i(f as i64))),
+            None => Some(closed_err()),
+        },
+        _ => Some(Err(raise("SystemError", format!("kqueue fn {m} unbound")))),
     }
 }
 
@@ -26842,6 +27355,15 @@ pub fn call_native_marker_impl(
         .and_then(|r| r.strip_suffix('>'))
     {
         return select_poll_method(rest, args);
+    }
+    // gh #223: select.kqueue bound-method markers (darwin only; the ctor
+    // arms in call_select keep the old placeholder on other targets).
+    #[cfg(target_os = "macos")]
+    if let Some(rest) = full
+        .strip_prefix("<select.kqueue.")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        return select_kqueue_method(rest, args);
     }
     if let Some(rest) = full.strip_prefix("<hashlib.") {
         let which = rest.strip_suffix('>')?;

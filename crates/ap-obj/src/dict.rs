@@ -2818,6 +2818,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                         (a, b) => values_eq(a, b),
                     });
             }
+            // gh #223: select.kevent compares structurally over its six
+            // fields (CPython kevent_cmp); vs a non-kevent -> False.
+            {
+                let xa = ap_run_kevent_fields(&Value::Obj(x.clone()));
+                let ya = ap_run_kevent_fields(&Value::Obj(y.clone()));
+                if xa.is_some() || ya.is_some() {
+                    return xa == ya;
+                }
+            }
             // A-4 item 1: two bytearrays compare by buffer content.
             // W111: int-payload instances (IntEnum members) compare by
             // PAYLOAD — HTTPStatus.OK == HTTPStatus.OK (same value).
@@ -2892,6 +2901,37 @@ pub(crate) fn int_payload(v: &Value) -> Option<Int> {
             .unwrap_or_else(|p| p.into_inner())
             .get_str("__ap_int__")
             .and_then(|p| p.as_int()),
+        _ => None,
+    }
+}
+
+/// 02.08 (s024 StrEnum): the string payload of a str-derived member
+/// (parked under _value_; CPython: the member IS the string). None for
+/// plain objects.
+/// gh #223: the six kevent fields of a select.kevent Opaque (None for
+/// other Objs) — structural equality per CPython kevent_cmp.
+pub(crate) fn ap_run_kevent_fields(v: &Value) -> Option<[i64; 6]> {
+    match v {
+        Value::Obj(o) if o.kind == crate::object::ObjKind::Opaque && o.name == "select.kevent" => {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let get = |k: &str| -> Option<i64> {
+                attrs
+                    .get(&crate::value::Value::Str(crate::PyString::new(k)))
+                    .and_then(|x| match x {
+                        crate::value::Value::Int(n) => n.to_i64(),
+                        crate::value::Value::Bool(b) => Some(b as i64),
+                        _ => None,
+                    })
+            };
+            Some([
+                get("ident")?,
+                get("filter")?,
+                get("flags")?,
+                get("fflags")?,
+                get("data")?,
+                get("udata")?,
+            ])
+        }
         _ => None,
     }
 }

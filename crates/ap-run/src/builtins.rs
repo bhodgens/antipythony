@@ -795,6 +795,17 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                 {
                     Some(Value::List(l)) => l.len(),
                     _ => {
+                        // gh #223: select.kevent/select.kqueue are NOT
+                        // sized — raise with CPython's type name (the
+                        // generic Opaque fallback renders 'object'). The
+                        // slice_parts fallback below must NOT see them
+                        // (kqueue's fd-table key would answer len()==1).
+                        if matches!(o.name.as_str(), "select.kevent" | "select.kqueue") {
+                            return Err(raise(
+                                "TypeError",
+                                format!("object of type '{}' has no len()", o.name),
+                            ));
+                        }
                         // A-3 item 5: stat_result (and friends) carry their
                         // sequence in slice_parts, not attrs.
                         drop(attrs);

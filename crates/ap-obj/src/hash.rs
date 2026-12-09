@@ -68,6 +68,11 @@ pub fn py_hash(v: &Value) -> Result<i64, PyException> {
         // Exception: weakref tokens hash BY TARGET (CPython ref semantics —
         // refs to the same object dedupe in sets/dicts; WeakSet/WKD keys).
         Value::Obj(o) => {
+            // gh #223: select.kevent is UNHASHABLE in CPython (mutable
+            // fields, __hash__ = None).
+            if o.kind == crate::object::ObjKind::Opaque && o.name == "select.kevent" {
+                return Err(PyException::unhashable("select.kevent"));
+            }
             // A-4 item 1: bytearray is UNHASHABLE in CPython (mutable buffer)
             // — hash(bytearray(b'a')) raises TypeError exactly like list/dict.
             if o.kind == crate::object::ObjKind::Opaque
