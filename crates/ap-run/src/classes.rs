@@ -5315,10 +5315,18 @@ pub fn attr_set_protocol(
         // __suppress_context__/__traceback__) — stored in attrs so the
         // matching read arms (interp 9992 family) see them.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
-            if matches!(
-                name,
-                "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
-            ) || name.starts_with("__ap_")
+            // gh #212 (copytree regression): CPython exceptions carry a
+            // __dict__ and accept ANY attribute write (shutil's
+            // _rmtree_safe_fd_step does `err.filename = path` before
+            // re-raising through onexc). Accept the OSError family's
+            // public face names into the instance dict alongside the
+            // chain dunders.
+            if matches!(name, "errno" | "strerror" | "filename" | "filename2")
+                || matches!(
+                    name,
+                    "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
+                )
+                || name.starts_with("__ap_")
             {
                 // W112: allow runtime bookkeeping dunders (__ap_tb__ and
                 // friends) on legacy Exception-kind instances. CPython

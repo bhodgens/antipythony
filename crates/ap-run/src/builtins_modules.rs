@@ -11721,8 +11721,75 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .unwrap_or(false);
                 Ok(Value::Bool(d))
             }
-            "DirEntry.is_symlink" => Ok(Value::Bool(false)),
-            "DirEntry.stat" => Err(raise("OSError", "DirEntry.stat not supported")),
+            "DirEntry.is_symlink" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => return Err(raise("TypeError", "unbound DirEntry method")),
+                };
+                let l = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s("<is_symlink>"))
+                    .map(|v| v.is_truthy())
+                    .unwrap_or(false);
+                Ok(Value::Bool(l))
+            }
+            // gh #212: DirEntry.stat(follow_symlinks=True) — CPython returns
+            // an os.stat_result for entry.path (equivalent to
+            // os.stat(entry.path)); follow_symlinks=False is the lstat form.
+            // The result is cached on the entry per CPython semantics (the
+            // d_type-backed first call is stored; shutil's copytree relies
+            // on repeated entry.stat() calls in _stat/copystat).
+            "DirEntry.stat" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => return Err(raise("TypeError", "unbound DirEntry method")),
+                };
+                let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
+                let cache_key = if follow { "<stat>" } else { "<stat_nofollow>" };
+                if let Some(v) = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s(cache_key))
+                {
+                    return Ok(v.clone());
+                }
+                let (p, dirfd) = {
+                    let a = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let p = match a.get(&s("path")) {
+                        Some(Value::Str(p)) => p.as_str().to_string(),
+                        _ => return Err(raise("OSError", "DirEntry.stat not supported")),
+                    };
+                    let dirfd = match a.get(&s("<dirfd>")) {
+                        Some(v) => as_int_i64(&v).ok().map(|n| n as i32),
+                        None => None,
+                    };
+                    (p, dirfd)
+                };
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+                // gh #212: fd-scan entries resolve their bare name against
+                // the SCANNED directory fd (CPython fd-scan semantics);
+                // path-scan entries use AT_FDCWD with the full entry.path.
+                // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, validated dirfd/flags; rc checked (OSError with the entry path on failure).
+                let rc = unsafe {
+                    libc::fstatat(dirfd.unwrap_or(libc::AT_FDCWD), c_path.as_ptr(), &mut st, flags)
+                };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                let v = stat_result_value(&st);
+                recv.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s(cache_key), v.clone());
+                Ok(v)
+            }
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
@@ -11865,6 +11932,77 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                             }
                         }
                     },
+                    // gh #212: an Int arg is a DIRECTORY FD — shutil's
+                    // _rmtree_safe_fd_step scans `os.scandir(topfd)`. The
+                    // old fall-through silently scanned "." instead, so the
+                    // fd-rmtree walked the wrong directory. List via
+                    // fdopendir(3) on a dup of the caller's fd (the dup is
+                    // closed when the iterator's entries are built; the
+                    // caller's fd stays open per CPython semantics). The
+                    // DirEntry.path face for fd scans is the bare name
+                    // (CPython: no directory prefix for fd-based scans).
+                    Some(v @ Value::Int(_)) => {
+                        let fd32 = as_int_i64(v)? as i32;
+                        // SAFETY: dup(2) on a caller-supplied open dirfd; rc checked (EBADF surfaces as OSError).
+                        let dupfd = unsafe { libc::dup(fd32) };
+                        if dupfd < 0 {
+                            return Err(io_flow(std::io::Error::last_os_error()));
+                        }
+                        // SAFETY: fdopendir(3) takes ownership of the dup'd fd; dirp closed after the read_dir iteration completes.
+                        let dirp = unsafe { libc::fdopendir(dupfd) };
+                        if dirp.is_null() {
+                            // SAFETY: close(2) on the dup'd fd we still own after the failed fdopendir.
+                            unsafe { libc::close(dupfd) };
+                            return Err(io_flow(std::io::Error::last_os_error()));
+                        }
+                        let mut entries: Vec<Value> = Vec::new();
+                        loop {
+                            // SAFETY: readdir(3) on the fdopendir stream above; NULL = end-of-directory (dirp streams terminate on NULL here — the fd-scanned dirs are small and per-call).
+                            let de = unsafe { libc::readdir(dirp) };
+                            if de.is_null() {
+                                break;
+                            }
+                            // SAFETY: d_name is a NUL-terminated fixed array in the dirent the pointer above yielded.
+                            let name_cstr = unsafe {
+                                std::ffi::CStr::from_ptr((*de).d_name.as_ptr())
+                            };
+                            let fname = name_cstr.to_string_lossy().to_string();
+                            if fname == "." || fname == ".." {
+                                continue;
+                            }
+                            let d_type = unsafe { (*de).d_type };
+                            let is_dir = d_type == libc::DT_DIR;
+                            let is_file = d_type == libc::DT_REG;
+                            let is_symlink = d_type == libc::DT_LNK;
+                            let entry =
+                                ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.DirEntry");
+                            {
+                                let a = entry.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = a.set(s("name"), s(fname.clone()));
+                                // CPython: fd-scan entries carry the bare
+                                // name as .path (no directory prefix).
+                                let _ = a.set(s("path"), s(fname.clone()));
+                                let _ = a.set(s("<is_dir>"), Value::Bool(is_dir));
+                                let _ = a.set(s("<is_file>"), Value::Bool(is_file));
+                                let _ = a.set(s("<is_symlink>"), Value::Bool(is_symlink));
+                                // gh #212: the scandir fd rides the entry so
+                                // entry.stat()/os.open(..., dir_fd=) family
+                                // calls resolve the bare name against the
+                                // SCANNED directory (CPython fd-scan
+                                // semantics), not the CWD.
+                                let _ = a.set(s("<dirfd>"), i(fd32 as i64));
+                            }
+                            *entry.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Vec::new();
+                            entries.push(Value::Obj(entry));
+                        }
+                        // SAFETY: closedir(3) on the stream fdopendir returned (closes the dup'd fd too).
+                        unsafe { libc::closedir(dirp) };
+                        let it =
+                            ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.ScandirIterator");
+                        *it.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = entries;
+                        return Ok(Value::Obj(it));
+                    }
                     _ => ".".to_string(),
                 };
                 let rd = std::fs::read_dir(&path).map_err(|e| os_error(&path, &e))?;
@@ -11873,8 +12011,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     let e = e.map_err(|e| os_error(&path, &e))?;
                     let fname = e.file_name().to_string_lossy().to_string();
                     let full = format!("{}/{}", path.trim_end_matches('/'), fname);
-                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+                    let ft = e.file_type().ok();
+                    let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
+                    let is_file = ft.map(|t| t.is_file()).unwrap_or(false);
+                    let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
                     let entry = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.DirEntry");
                     {
                         let a = entry.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -11882,6 +12022,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         let _ = a.set(s("path"), s(full));
                         let _ = a.set(s("<is_dir>"), Value::Bool(is_dir));
                         let _ = a.set(s("<is_file>"), Value::Bool(is_file));
+                        let _ = a.set(s("<is_symlink>"), Value::Bool(is_symlink));
                     }
                     *entry.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
                     entries.push(Value::Obj(entry));
@@ -12266,14 +12407,24 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 std::fs::create_dir_all(&path).map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
-            "remove" | "unlink" => {
+            // gh #212 (copytree regression family): dir_fd support —
+            // shutil's fd-rmtree calls os.unlink(entry.name, dir_fd=topfd)
+            // and os.rmdir(name, dir_fd=dirfd); the old arms ignored dir_fd
+            // and resolved the name against the CWD (ENOTEMPTY cascade).
+            "remove" | "unlink" | "rmdir" => {
                 let path = str_arg(required(args, name)?, name)?;
-                std::fs::remove_file(&path).map_err(|e| os_error(&path, &e))?;
-                Ok(Value::None)
-            }
-            "rmdir" => {
-                let path = str_arg(required(args, "rmdir")?, "rmdir")?;
-                std::fs::remove_dir(&path).map_err(|e| os_error(&path, &e))?;
+                let dfd = match kw(_kwargs, "dir_fd") {
+                    Some(v) if !matches!(v, Value::None) => as_int_i64(&v)? as i32,
+                    _ => libc::AT_FDCWD,
+                };
+                let c_path = std::ffi::CString::new(path.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let flags = if name == "rmdir" { libc::AT_REMOVEDIR } else { 0 };
+                // SAFETY: unlinkat(2) with a NUL-terminated CString alive at the call; dfd from a validated int (AT_FDCWD default); rc checked (OSError with the path on failure).
+                let rc = unsafe { libc::unlinkat(dfd, c_path.as_ptr(), flags) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &path));
+                }
                 Ok(Value::None)
             }
             // T2 (pytest capsys): real fd-backed fdopen. fd=0/1/2 wrap
@@ -13769,7 +13920,13 @@ pub fn call_posixpath(
             _ => Err(Flow::Next),
         }
     })();
-    if r.is_err() && module == "genericpath" {
+    // gh #212 (copytree regression): posixpath.py does
+    // `from genericpath import *` — the names it re-exports (samestat/
+    // sameopenfile/exists/isdir/isfile/getsize/commonprefix) must ANSWER
+    // when called through the os.path face, not fall through
+    // Err(Flow::Next) (which silently swallows the statement). Route the
+    // fall-through to the genericpath dispatcher for posixpath too.
+    if r.is_err() && (module == "genericpath" || module == "posixpath" || module == "os.path") {
         return call_genericpath(name, args, _kwargs);
     }
     Some(r)
@@ -13778,6 +13935,40 @@ pub fn call_posixpath(
 fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match name {
+            // gh #212 (copytree regression): genericpath.samestat — the
+            // vendored genericpath.py defines it and posixpath.py re-exports
+            // it (`from genericpath import *`). shutil's
+            // _rmtree_safe_fd_step calls os.path.samestat(orig_st,
+            // os.fstat(topfd)); CPython compares (st_ino, st_dev).
+            "samestat" => {
+                let a = required(args, "samestat")?;
+                let b = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "samestat() missing required argument"))?;
+                let field = |v: &Value, name: &str| -> Result<i64, Flow> {
+                    match v {
+                        Value::Obj(o) => match o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&s(name))
+                        {
+                            Some(x) => as_int_i64(&x),
+                            None => Err(raise(
+                                "TypeError",
+                                format!("stat_result has no {name}"),
+                            )),
+                        },
+                        _ => Err(raise(
+                            "TypeError",
+                            "samestat() args must be stat results",
+                        )),
+                    }
+                };
+                let ino = |v: &Value| field(v, "st_ino");
+                let dev = |v: &Value| field(v, "st_dev");
+                Ok(Value::Bool(ino(a)? == ino(b)? && dev(a)? == dev(b)?))
+            }
             "exists" => {
                 let p = str_arg(required(args, "exists")?, "exists")?;
                 Ok(Value::Bool(std::path::Path::new(&p).exists()))
