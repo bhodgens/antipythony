@@ -1083,6 +1083,14 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             | "textwrap"
             | "heapq"
             | "random"
+            // gh #230: shutil — same posture as textwrap/heapq/random: the
+            // vendored CPython shutil.py (pristine, sha-pinned in
+            // DEVIATIONS.toml) carries the full dir() face (the 25 missing
+            // public names: copyfileobj/copymode/copystat/chown/SameFileError/
+            // the archive registry + module attrs). The native stub's
+            // get_terminal_size/rmtree/which remain the callable faces the
+            // vendored file's own calls dispatch to.
+            | "shutil"
             // gh #222: importlib.metadata — wholesale vendored CPython
             // metadata/__init__.py (pristine sha 5476c7c2) over the native
             // six-marker stub; the class face (Distribution/EntryPoint/
@@ -4918,7 +4926,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
                 Some(format!("<built-in function {n}>"));
         }
     }
-
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
     let _ = ns.set(
         s("__all__"),
@@ -25239,6 +25246,12 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
@@ -27261,13 +27274,33 @@ pub fn call_builtin_values(
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
-                    // gh #266: the raise-carrying shared terminal — the
-                    // dotted-marker composed route must raise the dict-key
-                    // TypeError on an unhashable key exactly like the tree
-                    // fused arm (the raw Dict::get swallow answered the
-                    // default).
-                    let dv = a(2).unwrap_or(Value::None);
-                    return crate::methods::dict_get_terminal(d, &k, &dv);
+                    // gh #266: an unhashable key must raise CPython's dict-key
+                    // TypeError (the V043 phrasing — the SAME construction
+                    // interp::contains' Dict arm and methods::call_method's
+                    // (Dict, "get") arm raise), not answer as-if-missing
+                    // (PyDict::get maps a hash failure to None). This arm is
+                    // the bytecode tier's composed terminal for
+                    // `d.get(k, default)` (LoadAttrCall -> PrimValues plan ->
+                    // call_builtin_values) — the exact route the fused arm's
+                    // composed twin takes. Non-TypeError hash failures
+                    // (writable memoryview -> ValueError) keep their own
+                    // class+text, like the `in` arm.
+                    if let Err(herr) = ap_obj::ops::hash(&k) {
+                        if herr.class == "TypeError" {
+                            let outer = crate::methods::key_type_name(&k);
+                            let inner = crate::methods::first_unhashable_type(&k)
+                                .unwrap_or_else(|| outer.clone());
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                    outer, inner
+                                ),
+                            ));
+                        }
+                        return Err(Flow::from_py(herr));
+                    }
+                    return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
                 }
                 Err(raise(
                     "SystemError",
