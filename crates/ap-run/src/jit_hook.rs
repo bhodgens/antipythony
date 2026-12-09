@@ -1659,7 +1659,17 @@ fn intern_class(class: &str) -> &'static str {
 
 fn flow_to_py(f: crate::Flow) -> PyException {
     match f {
-        crate::Flow::Raise(ev) => PyException::new(intern_class(&ev.class), str_args(&ev)),
+        crate::Flow::Raise(ev) => {
+            // gh #250 part A: carry the tb frames the nested interpreter
+            // call already recorded (callee frame-exit inserts) through the
+            // flattened payload — jit_call_body's boundary rebuild
+            // re-attaches them. Without this the PyException hop dropped
+            // every JIT'd callee's traceback frame (deep-raise shapes
+            // showed the caller + module frames only).
+            let mut py = PyException::new(intern_class(&ev.class), str_args(&ev));
+            py.tb_frames = ev.tb;
+            py
+        }
         _ => PyException::new("SystemError", "non-raise Flow in JIT helper"),
     }
 }
@@ -2197,6 +2207,22 @@ pub fn jit_call_body(
     // Sync locals back BEFORE mapping the result: an exception unwind
     // still leaves partially-updated locals observable to except blocks.
     store_slots_into_frame(frame, &names, &ctx, frame);
+    // gh #250 part A: sync the compiled body's last-executed source line
+    // into the frame (h_line_note wrote it per block; see runtime.rs).
+    // The frame-exit tb entry (interp.rs call_function's Err arm) and the
+    // catch-entry insert (exec_try's W112 block) both read
+    // frame.last_line — without this sync they fall back to the def line
+    // (JIT frames attributed to `def`). A body that never executed a
+    // marked block (impossible in practice — block 0 always carries the
+    // first marker when the frontend emitted one) leaves the stale value;
+    // the >0 guard keeps hand-built cfgs (tests) at their old behavior.
+    {
+        let noted = ctx.jit_line as usize;
+        if noted > 0 {
+            frame.last_line.set(noted);
+            frame.line_track.set(noted);
+        }
+    }
 
     match call_r {
         Ok(()) => {
