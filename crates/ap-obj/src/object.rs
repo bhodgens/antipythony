@@ -201,8 +201,29 @@ impl PyObject {
     /// The Python type name this object reports (`type(v).__name__`).
     pub fn type_name(&self) -> String {
         match self.kind {
-            ObjKind::Function | ObjKind::BuiltinFn => "function".to_string(),
-            ObjKind::BoundMethod => "method".to_string(),
+            // Class-1 kind taxonomy split (gh #327): CPython reports
+            // builtin_function_or_method for C callables (`type(math.sqrt)
+            // is types.BuiltinFunctionType`) while Python-level defs stay
+            // `function`. BoundMethod follows the underlying callable:
+            // bound of a builtin (func slot None or a BuiltinFn marker)
+            // reports builtin_function_or_method (`type(''.join)`), bound
+            // of a user def stays `method`.
+            ObjKind::BuiltinFn => "builtin_function_or_method".to_string(),
+            ObjKind::BoundMethod => {
+                let builtin_bound =
+                    match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                        Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
+                        // Receiver-less native placeholder (method-surface mint
+                        // with no func slot): CPython's bound C method shape.
+                        None => true,
+                    };
+                if builtin_bound {
+                    "builtin_function_or_method".to_string()
+                } else {
+                    "method".to_string()
+                }
+            }
+            ObjKind::Function => "function".to_string(),
             ObjKind::Type | ObjKind::UserClass => "type".to_string(),
             ObjKind::Module => "module".to_string(),
             ObjKind::Range => "range".to_string(),
@@ -454,6 +475,16 @@ impl PyObject {
                     }
                 }
             }
+            // Class-1 (gh #327): C callables repr CPython's
+            // `<built-in function NAME>` (bare last path component —
+            // repr(math.sqrt) is `<built-in function sqrt>`); the old
+            // default fell through to the obj-at-0x form. Marker reprs
+            // parked in repr_text (operator faces, class factories) still
+            // win at the top of this fn.
+            ObjKind::BuiltinFn => {
+                let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
+                format!("<built-in function {bare}>")
+            }
             // CPython: `<function QUALNAME at 0x...>` — class-qualified for a
             // method (`A.m`, issue #55 residual 3). The qualname comes from
             // the existing `attrs["__qualname__"]` the class-creation paths
@@ -464,18 +495,46 @@ impl PyObject {
             ObjKind::Function => {
                 format!("<function {} at 0x{:x}>", self.repr_qualname(), ptr)
             }
-            // CPython: `<bound method QUALNAME of RECEIVER-REPR>` (issue #55
-            // residual 2). The qualname rides the underlying Function (the
-            // `func` slot bind_function copies — same Gc, same attrs); the
-            // receiver renders through its own repr, recursively. Both the
-            // method address (in the receiver repr) and the receiver address
-            // are live pointers, so pins mask `0x...` and two live receivers
-            // still print differently.
+            // CPython: a bound of a USER def is `<bound method QUALNAME of
+            // RECEIVER-REPR>` (issue #55 residual 2); a bound of a BUILTIN
+            // (func slot None or a BuiltinFn marker) is
+            // `<built-in method NAME of RECEIVER-REPR>`. The qualname rides
+            // the underlying Function (the `func` slot bind_function copies
+            // — same Gc, same attrs); the receiver renders through its own
+            // repr, recursively. Both the method address (in the receiver
+            // repr) and the receiver address are live pointers, so pins mask
+            // `0x...` and two live receivers still print differently.
             ObjKind::BoundMethod => {
+                let func_builtin =
+                    match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                        Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
+                        None => true,
+                    };
                 let qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                     Some(crate::value::Value::Obj(f)) => f.repr_qualname(),
                     _ => self.name.clone(),
                 };
+                if func_builtin {
+                    let bare = self.name.rsplit('.').next().unwrap_or(&self.name);
+                    let recv = self
+                        .self_value
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    return match recv {
+                        Some(crate::value::Value::Obj(r)) => format!(
+                            "<built-in method {bare} of {}>",
+                            r.default_repr(crate::value::addr_of(&r))
+                        ),
+                        Some(other) => {
+                            let mut out = String::new();
+                            let mut active = std::collections::HashSet::new();
+                            other.fmt_repr(&mut out, &mut active);
+                            format!("<built-in method {bare} of {out}>")
+                        }
+                        None => format!("<built-in method {bare}>"),
+                    };
+                }
                 // Snapshot the receiver OUT of the lock before recursing:
                 // the receiver's repr may reach back into this object.
                 let recv = self

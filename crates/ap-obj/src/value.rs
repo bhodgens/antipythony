@@ -119,7 +119,13 @@ pub fn weakref_target_addr(o: &PyObject) -> Option<usize> {
 /// render it; this returns the container-neutral names for error messages.
 pub(crate) fn obj_static_type_name(kind: ObjKind) -> &'static str {
     match kind {
-        ObjKind::Function | ObjKind::BuiltinFn => "function",
+        // Class-1 taxonomy split (gh #327): C callables report CPython's
+        // builtin_function_or_method; plain Function keeps `function`. The
+        // BoundMethod arm stays container-neutral `method` here (the static
+        // fallback cannot see the func slot; error-message surfaces route
+        // through PyObject::type_name() for the precise name).
+        ObjKind::BuiltinFn => "builtin_function_or_method",
+        ObjKind::Function => "function",
         ObjKind::BoundMethod => "method",
         ObjKind::Type | ObjKind::UserClass => "type",
         ObjKind::Module => "module",

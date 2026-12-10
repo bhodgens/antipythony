@@ -23,7 +23,7 @@ use ap_obj::int::Gc;
 use ap_obj::value::{interned_key, PyList, PyString, Tuple, Value};
 use ap_obj::PyObject;
 
-use crate::builtins_modules::{i, s, BResult};
+use crate::builtins_modules::{i, interned_type_pub, s, BResult};
 use crate::exc_hier::ExceptionValue;
 
 pub type EResult = Result<Value, Flow>;
@@ -958,7 +958,14 @@ pub fn build_weakref_module_pub() -> Value {
     );
     // The mapping/set surfaces (02.04 completion): Opaque-backed native
     // classes over the weakref token machinery (keys/values weakly held).
-    for cls in [WKD, WVD, WS, "WeakMethod"] {
+    // Class-1b (gh #327): CPython's WeakKeyDictionary/WeakValueDictionary
+    // are _collections_abc ABCMeta classes — mint the module-attr Types
+    // through interned_type so the ABCMeta flavor (type-name match + repr)
+    // applies; constructor dispatch stays on call_weakref.
+    for cls in [WKD, WVD] {
+        let _ = ns.set(s(cls), interned_type_pub(cls));
+    }
+    for cls in [WS, "WeakMethod"] {
         let _ = ns.set(
             s(cls),
             Value::Obj(PyObject::new(ap_obj::ObjKind::Type, cls)),

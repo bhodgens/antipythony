@@ -2106,6 +2106,18 @@ pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeR
                 None,
             )
             .map_err(|_| raise("TypeError", "cannot synthesize builtin base class"))?;
+            // Class-1b (gh #327): the _collections_abc-backed stub Types
+            // (os.PathLike, io.IOBase family, collections.ChainMap family,
+            // ...) carry the ABCMeta flavor — the synthesized payload must
+            // too, so vendored subclasses (zipfile.ZipExtFile(BufferedIOBase))
+            // resolve their metaclass from the base chain the CPython way.
+            if crate::builtins::ABC_META_FLAVORED_REPR
+                .iter()
+                .any(|(n, _)| *n == o.name.as_str())
+            {
+                *(t.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(crate::builtins::abcmeta_class(interp));
+            }
             // T1-d (attr/_make.py): dynamic tuple subclasses
             // (type("XAttributes", (tuple,), body)) must CONSTRUCT from an
             // iterable like tuple() does — mark the synthesized base so

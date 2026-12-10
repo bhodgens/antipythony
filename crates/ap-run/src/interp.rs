@@ -10432,6 +10432,14 @@ fn call_value_inner_impl(
                                                     // type(f) == _lru_cache_wrapper
                                                     // (CPython C closure type).
                                                     "_lru_cache_wrapper".to_string()
+                                                } else if o.kind == ap_obj::ObjKind::Type
+                                                    && crate::builtins::ABC_META_FLAVORED_REPR
+                                                        .iter()
+                                                        .any(|(n, _)| *n == o.name.as_str())
+                                                {
+                                                    // Class-1b (gh #327): stub ABC
+                                                    // types mint through ABCMeta.
+                                                    "ABCMeta".to_string()
                                                 } else {
                                                     o.type_name().to_string()
                                                 }

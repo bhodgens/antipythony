@@ -11126,6 +11126,25 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
         }
         fn1(ns, "os", n);
     }
+    // Class-1b (gh #327): os.Mapping/os.MutableMapping ARE the
+    // collections.abc ABCMeta classes in CPython (`os.Mapping is
+    // collections.abc.Mapping`; repr <class 'collections.abc.Mapping'>).
+    // The fn1 loop above minted callable markers; OVERWRITE with the real
+    // ABCMeta-backed class values when collections.abc is importable
+    // (it always is: CPython's os.py imports abc at exec time too).
+    if let Some(cabc) = get_or_make_module_cached("collections.abc") {
+        if let Some(interp) = current_interp() {
+            for (os_name, abc_name) in
+                [("Mapping", "Mapping"), ("MutableMapping", "MutableMapping")]
+            {
+                if let Ok(Some(cv)) =
+                    crate::interp::attr_get_public(&interp.rc(), &cabc, abc_name)
+                {
+                    let _ = ns.set(s(os_name), cv);
+                }
+            }
+        }
+    }
     // Supports_* sets: frozensets with honest membership (gh #230 posture:
     // vendored shutil evaluates {os.open,...} <= os.supports_dir_fd — a
     // set<=list raises TypeError mid-exec). The fn names listed above are

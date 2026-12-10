@@ -2810,6 +2810,16 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     }
                     o.type_name()
                 }
+                // Class-1b (gh #327): _collections_abc-backed stub types
+                // mint through ABCMeta — type(os.PathLike).__name__ etc.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Type
+                        && ABC_META_FLAVORED_REPR
+                            .iter()
+                            .any(|(n, _)| *n == o.name.as_str()) =>
+                {
+                    "ABCMeta".to_string()
+                }
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
             };
@@ -5571,6 +5581,33 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 Some("<class 'functools._lru_cache_wrapper'>".to_string());
         }
     }
+    // Class-1b (gh #327): _collections_abc-backed stub classes mint THROUGH
+    // ABCMeta in CPython — install the metaclass so type(name) answers it
+    // (classes.rs `__class__` arm returns the metaclass value when set).
+    // Also stamp the module-qualified repr CPython carries
+    // (`<class 'os.PathLike'>`, `<class 'collections.ChainMap'>`, ...).
+    if let Some(qualifier) = ABC_META_FLAVORED_REPR.get(name) {
+        if let Value::Obj(to) = &t {
+            if to
+                .repr_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            {
+                *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("<class '{qualifier}'>"));
+            }
+            if let Some(tc) = to
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                *(tc.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                    Some(abcmeta_class(interp));
+            }
+        }
+    }
     interp
         .type_objects
         .lock()
@@ -5580,9 +5617,61 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
 }
 
 /// Build a function-object Value for the function table id.
+/// `kind` follows the callable's Python shape: plain `Function` for
+/// Python-level defs (the def/lambda exec paths); call it through
+/// `make_function` only for def-shaped bodies (Class-1 gh #327: native
+/// registry faces mint `BuiltinFn`, never this).
 pub fn make_function(fn_id: u32, name: &str) -> Value {
     let o = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, name, fn_id);
     Value::Obj(o)
+}
+
+/// Class-1b (gh #327): the `_collections_abc`-backed stub classes CPython
+/// mints THROUGH ABCMeta — `type(name).__name__` must report "ABCMeta", not
+/// "type". Native stub faces intern plain object-derived Types; these names
+/// get an ABCMeta-flavored metaclass installed on the interned Type so the
+/// class-value read path (classes.rs `__class__` arm) answers the metaclass,
+/// plus the module-qualified repr CPython carries.
+pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
+    ("PathLike", "os.PathLike"),
+    ("IOBase", "io.IOBase"),
+    ("BufferedIOBase", "io.BufferedIOBase"),
+    ("RawIOBase", "io.RawIOBase"),
+    ("Reader", "io.Reader"),
+    ("Writer", "io.Writer"),
+    ("TextIOBase", "io.TextIOBase"),
+    ("ChainMap", "collections.ChainMap"),
+    ("UserDict", "collections.UserDict"),
+    ("UserList", "collections.UserList"),
+    ("UserString", "collections.UserString"),
+    ("WeakKeyDictionary", "weakref.WeakKeyDictionary"),
+    ("WeakValueDictionary", "weakref.WeakValueDictionary"),
+    ("ZipExtFile", "zipfile.ZipExtFile"),
+    ("_ChainMap", "configparser._ChainMap"),
+];
+
+/// The ABCMeta metaclass handle for [`ABC_META_FLAVORED_REPR`]. Resolves
+/// the REAL vendored `abc.ABCMeta` class payload when the abc module has
+/// been imported (identity with the metaclass user classes chain through);
+/// otherwise mints a standalone object-derived TypeRef named ABCMeta.
+pub fn abcmeta_class(interp: &Interpreter) -> std::sync::Arc<ap_obj::classes::TypeRef> {
+    if let Some(cv) = crate::importer::sys_modules_get("abc") {
+        if let Ok(Some(meta_v)) = crate::interp::attr_get_public(&interp.rc(), &cv, "ABCMeta") {
+            if let Some(t) = crate::classes::class_of_value(interp, &meta_v) {
+                return t;
+            }
+        }
+    }
+    // Not imported (or no class payload): standalone ABCMeta flavor.
+    ap_obj::classes::TypeObject::create(
+        "ABCMeta".to_string(),
+        "ABCMeta".to_string(),
+        vec![crate::classes::type_class(interp)],
+        PyDict::new(),
+        ap_obj::classes::TypeFlags::default(),
+        None,
+    )
+    .expect("ABCMeta flavor mro")
 }
 
 /// Lazy sys-module singleton (import sys).
