@@ -897,12 +897,36 @@ pub fn init_tier(explicit: Option<&str>) {
 /// next_key_raw, true = values / next_value_raw) — a claim only
 /// survives while the state stays in that exact arm; the other arm
 /// invalidates (boxed owns it).
+/// gh #268 wall 4: `arm` generalizes the flag to a discriminant over the
+/// whole claimed-shape set (dict-keys / dict-values / list / tuple /
+/// range / set). The hit path re-verifies state-shape == claimed arm on
+/// EVERY pull exactly as the bool flag did; any mismatch invalidates
+/// (boxed owns the iterator). The address fingerprints are the container
+/// the claim was captured on (the list/tuple/set/range object's Arc).
 struct SmiCursorCacheEntry {
     id: u64,
-    dict_addr: usize,
+    addr: usize,
     it: Arc<crate::iter::PyIterator>,
-    /// gh #196: the captured claim's column (keys vs values).
+    /// gh #196: the captured claim's column (keys vs values) — the dict
+    /// families' two-value view of [`RawArm`].
     values: bool,
+    /// gh #268 wall 4: the captured claim's arm discriminant. Kept
+    /// alongside `values` (dict arms still select on the bool) so the
+    /// dict hit-path code is untouched; the new families match on `arm`.
+    arm: RawArm,
+}
+
+/// gh #268 wall 4: the claimed-arm discriminant (see
+/// [`SmiCursorCacheEntry`]). DictKeys/DictValues preserve the D7/gh#196
+/// two-arm story; List/Tuple/Range/Set are the wall-4 families.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawArm {
+    DictKeys,
+    DictValues,
+    List,
+    Tuple,
+    Range,
+    Set,
 }
 
 thread_local! {
@@ -949,9 +973,13 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     // through DictCursor/next_key_raw, a values claim through
     // DictValuesCursor/next_value_raw; the OTHER arm invalidates
     // (the boxed path owns that iterator, byte-identical fallback).
+    // gh #268 wall 4: the four non-dict family arms join the same
+    // protocol (see `next_nondict_raw` for the pull contract and the
+    // per-pull refusal rules).
     enum RawPull {
         Keys(Result<Option<i64>, ap_obj::dict::RawKeyPull>),
         Values(Result<Option<i64>, ap_obj::dict::RawValuePull>),
+        NonDict(crate::iter::RawNondictPull),
     }
     let hit: Result<Option<RawPull>, ()> = SMI_CURSOR.with(|c| {
         let mut slot = c.borrow_mut();
@@ -962,8 +990,8 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             return Ok(None);
         }
         let mut st = e.it.state.lock().unwrap_or_else(|p| p.into_inner());
-        match (&mut *st, e.values) {
-            (crate::iter::IterState::DictCursor(d, cur), false) => {
+        match (&mut *st, e.values, e.arm) {
+            (crate::iter::IterState::DictCursor(d, cur), false, RawArm::DictKeys) => {
                 // LIVE and still our dict: pull through the shared
                 // cursor IN PLACE (the cursor lives in the shared
                 // state — interleaved user next() pulls and the
@@ -971,11 +999,32 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                 // boxed path's shared-state story).
                 Ok(Some(RawPull::Keys(d.next_key_raw(cur))))
             }
-            (crate::iter::IterState::DictValuesCursor(d, cur), true) => {
+            (crate::iter::IterState::DictValuesCursor(d, cur), true, RawArm::DictValues) => {
                 // gh #196: the values claim — same shared-cursor
                 // story, over the entry VALUE column.
                 Ok(Some(RawPull::Values(d.next_value_raw(cur))))
             }
+            (crate::iter::IterState::SharedList(l, cur), _, RawArm::List) => {
+                // gh #268 wall 4: the list claim — reads the SHARED
+                // container in place (Fix-C semantics: current
+                // contents exactly like the boxed arm).
+                Ok(Some(RawPull::NonDict(crate::iter::next_list_raw(l, cur))))
+            }
+            (crate::iter::IterState::SharedTuple(t, cur), _, RawArm::Tuple) => {
+                Ok(Some(RawPull::NonDict(crate::iter::next_tuple_raw(t, cur))))
+            }
+            (crate::iter::IterState::Range { .. }, _, RawArm::Range) => {
+                // The T121 lock-free cursor is the LIVE range cursor
+                // (next() answers from it, not the state Mutex copy).
+                // The raw pull rides the same atomic so interleaved
+                // boxed pulls and raw pulls share one cursor.
+                let it2 = e.it.clone();
+                drop(st);
+                Ok(Some(RawPull::NonDict(it2.next_range_raw())))
+            }
+            (crate::iter::IterState::SetCursor(s, elems, cur), _, RawArm::Set) => Ok(Some(
+                RawPull::NonDict(crate::iter::next_set_raw(s, elems, cur)),
+            )),
             _ => {
                 // State swapped away from the claimed arm: invalidate —
                 // the boxed path owns this iterator now.
@@ -988,6 +1037,29 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     match hit {
         Err(()) => return RawSmiStep::Boxed,
         Ok(None) => {} // miss -> capture below
+        Ok(Some(RawPull::NonDict(r))) => {
+            // gh #268 wall 4: the family pull answer — one protocol for
+            // all four families. Refused (NonSmiElement, the lazy
+            // i64::MIN / non-Smi / non-positive gate) invalidates the
+            // cache WITHOUT advancing the cursor (the boxed pull takes
+            // exactly that element — the NonSmiKey precedent); Ok(None)
+            // is clean exhaustion (already disarmed for set/tuple-style
+            // state where a disarm exists; list/range have no Mutated
+            // channel — stable views, pinned invariant).
+            return match r {
+                crate::iter::RawNondictPull::Yield(k) => match k {
+                    crate::iter::RawYield::List(v) => RawSmiStep::SmiList(v),
+                    crate::iter::RawYield::Tuple(v) => RawSmiStep::SmiTuple(v),
+                    crate::iter::RawYield::Range(v) => RawSmiStep::SmiRange(v),
+                    crate::iter::RawYield::Set(v) => RawSmiStep::SmiSet(v),
+                },
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Exhausted,
+                crate::iter::RawNondictPull::NonSmiElement => {
+                    SMI_CURSOR.with(|c| *c.borrow_mut() = None);
+                    RawSmiStep::Boxed
+                }
+            };
+        }
         Ok(Some(RawPull::Keys(r))) => {
             return match r {
                 Ok(Some(k)) => RawSmiStep::Smi(k),
@@ -1061,6 +1133,8 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
     // ---- miss path: probe + capture, one raw pull ----
     // gh #196: EITHER cursor arm is claimable; the captured column
     // rides the cache entry (the hit path re-verifies the exact arm).
+    // gh #268 wall 4: the four non-dict families join (see the Capture
+    // arms for the per-family claim gates).
     enum Capture {
         Keys(
             Arc<crate::iter::PyIterator>,
@@ -1072,6 +1146,74 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             Arc<ap_obj::dict::PyDict>,
             ap_obj::dict::DictCursor,
         ),
+        List(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::value::PyList>,
+            usize,
+        ),
+        Tuple(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::value::Tuple>,
+            usize,
+        ),
+        Range(Arc<crate::iter::PyIterator>),
+        Set(
+            Arc<crate::iter::PyIterator>,
+            ap_obj::Gc<ap_obj::dict::PySet>,
+        ),
+    }
+    // OQ-1 / wall-4 claim gates, applied at CAPTURE time:
+    //   * range — the yield domain is the arithmetic window; if the
+    //     window can produce a non-encodable yield (any bound outside
+    //     the positive-smi band: i64::MIN collision per OQ-1 AND the
+    //     >= 2^60 status-bit collision — one invariant, "every raw yield
+    //     survives the emitter's return-channel classification"), the
+    //     claim is REFUSED for the whole iterator (byte-exact Boxed).
+    //     A live in-band window can still go out of band mid-loop? No:
+    //     stop/step are immutable after construction (iter.rs Range
+    //     contract), so the window check is exhaustive.
+    //   * list/tuple/set — lazy per-pull check inside the pull fns
+    //     (element not a positive smi, including i64::MIN, refuses that
+    //     pull; the cursor is parked ON the element, cache cleared, the
+    //     boxed pull takes exactly it — NonSmiKey precedent).
+    fn range_window_raw_encodable(cur: i64, stop: i64, step: i64) -> bool {
+        // Every value the loop can deliver must be a positive smi
+        // (1..=SMI_MAX): negatives collide with the emitter's sign-bit
+        // slow-classification channel, zero would be a legal-but-
+        // non-positive yield (kept boxed for one uniform per-family
+        // rule), > SMI_MAX collides with the status bits. The FIRST
+        // delivered value is `cur` itself and the delivered domain is
+        // {cur + k*step : cont-check passes}, so the extremes of the
+        // walk are min(cur, last) .. max(cur, last) in the delivered
+        // order. Computing the exact last element: floor-divide the
+        // (stop - cur) span; overflow-proof via i128.
+        if !(1..=ap_obj::int::SMI_MAX).contains(&cur) {
+            return false;
+        }
+        if step == 0 {
+            return false; // unreachable (range() rejects), defensive
+        }
+        // The largest magnitude the walk can DELIVER is bounded by the
+        // largest in-window value; the window is [min, max] of
+        // (cur, last-delivered). last = cur + k*step where k = the
+        // largest integer with cont(last) true. For step > 0:
+        // k = ceil((stop - cur) / step) - 1; step < 0 symmetric.
+        let span = (stop as i128) - (cur as i128);
+        let st = step as i128;
+        let last = if st > 0 {
+            // smallest v >= stop: cur + ceil(span/st)*st; last = that - st
+            let q = span.div_euclid(st) + i128::from(span.rem_euclid(st) != 0);
+            cur as i128 + (q - 1) * st
+        } else {
+            // smallest v <= stop: cur + ceil(span/st)*st (span <= 0, st < 0)
+            let q = if span % st == 0 {
+                span / st
+            } else {
+                span / st + 1
+            };
+            cur as i128 + (q - 1) * st
+        };
+        (1..=ap_obj::int::SMI_MAX as i128).contains(&last)
     }
     let interp = crate::interp::current_interp_for_bindings_pub();
     let capture: Option<Capture> = (|| {
@@ -1085,11 +1227,79 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
             crate::iter::IterState::DictValuesCursor(d, cur) => {
                 Some(Capture::Values(it.clone(), Arc::clone(d), *cur))
             }
+            crate::iter::IterState::SharedList(l, cur) => {
+                Some(Capture::List(it.clone(), l.clone(), *cur))
+            }
+            crate::iter::IterState::SharedTuple(t, cur) => {
+                Some(Capture::Tuple(it.clone(), t.clone(), *cur))
+            }
+            crate::iter::IterState::Range {
+                cur,
+                stop,
+                step,
+                big,
+            } => {
+                // big is the DORMANT bigint escape hatch (zero writers);
+                // a Some(big) window is unbounded i64-wise → refuse.
+                if big.is_some() || !range_window_raw_encodable(*cur, *stop, *step) {
+                    return None;
+                }
+                Some(Capture::Range(it.clone()))
+            }
+            crate::iter::IterState::SetCursor(s, _elems, _cur) => {
+                // The snapshot rides the SHARED state (the boxed arm's
+                // own snapshot slot) — captured lazily at first pull by
+                // next_set_raw, byte-identical order/content.
+                Some(Capture::Set(it.clone(), s.clone()))
+            }
             _ => None,
         }
     })();
     match capture {
         None => return RawSmiStep::Boxed,
+        Some(Capture::List(it, l, cur)) => {
+            // gh #268 wall 4: the first family pull runs IN PLACE against
+            // the SHARED state (one lock, cursor advanced inside it) —
+            // the same shared-state story the dict captures keep. On a
+            // yielded smi, claim (seed the cache); on refusal, the
+            // cursor is already parked ON the element inside the state
+            // (the boxed pull takes exactly it); on exhaustion at the
+            // first pull, do NOT claim (byte-identical to the dict
+            // exhaustion-first-pull contract: the boxed path re-runs
+            // this pull + its bookkeeping).
+            let mut cur = cur;
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SharedList(_, back) => {
+                        let r = crate::iter::next_list_raw(&l, back);
+                        cur = *back;
+                        r
+                    }
+                    _ => unreachable!("List capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::List(v) => v,
+                        _ => unreachable!("next_list_raw yields only RawYield::List"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&l),
+                            it,
+                            values: false,
+                            arm: RawArm::List,
+                        });
+                    });
+                    RawSmiStep::SmiList(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
+            }
+        }
         Some(Capture::Keys(it, d, mut cur)) => {
             let r = d.next_key_raw(&mut cur);
             match r {
@@ -1107,9 +1317,10 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     SMI_CURSOR.with(|c| {
                         *c.borrow_mut() = Some(SmiCursorCacheEntry {
                             id,
-                            dict_addr,
+                            addr: dict_addr,
                             it,
                             values: false,
+                            arm: RawArm::DictKeys,
                         });
                     });
                     RawSmiStep::Smi(k)
@@ -1162,9 +1373,10 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     SMI_CURSOR.with(|c| {
                         *c.borrow_mut() = Some(SmiCursorCacheEntry {
                             id,
-                            dict_addr,
+                            addr: dict_addr,
                             it,
                             values: true,
+                            arm: RawArm::DictValues,
                         });
                     });
                     RawSmiStep::SmiVal(v)
@@ -1189,6 +1401,112 @@ fn iter_next_smi_pull(h: &Value) -> ap_codegen_native::runtime::RawSmiStep {
                     // cursor parked on the entry.
                     RawSmiStep::Boxed
                 }
+            }
+        }
+        Some(Capture::Tuple(it, t, cur)) => {
+            // gh #268 wall 4: the tuple first-pull mirror (immutable
+            // container: no Mutated channel — pinned stable-view
+            // invariant).
+            let mut cur = cur;
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SharedTuple(_, back) => {
+                        let r = crate::iter::next_tuple_raw(&t, back);
+                        cur = *back;
+                        r
+                    }
+                    _ => unreachable!("Tuple capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Tuple(v) => v,
+                        _ => unreachable!("next_tuple_raw yields only RawYield::Tuple"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&t),
+                            it,
+                            values: false,
+                            arm: RawArm::Tuple,
+                        });
+                    });
+                    RawSmiStep::SmiTuple(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
+            }
+        }
+        Some(Capture::Range(it)) => {
+            // gh #268 wall 4: the range first pull through the SAME
+            // lock-free cursor the boxed next() uses (the T121 atomic —
+            // interleaved boxed/raw pulls share one cursor). The window
+            // gate already ran at capture (exhaustive — stop/step
+            // immutable), so the pull cannot refuse.
+            let r = it.next_range_raw();
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Range(v) => v,
+                        _ => unreachable!("next_range_raw yields only RawYield::Range"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&it),
+                            it,
+                            values: false,
+                            arm: RawArm::Range,
+                        });
+                    });
+                    RawSmiStep::SmiRange(v)
+                }
+                // Range exhaustion through the raw seam STILL does not
+                // claim (boxed re-runs the pull + its bookkeeping — the
+                // same exhaustion-first-pull contract as dict).
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => {
+                    unreachable!("in-band range windows never refuse")
+                }
+            }
+        }
+        Some(Capture::Set(it, s)) => {
+            // gh #268 wall 4: the set first pull. The snapshot rides the
+            // SHARED state's Option<Vec<Value>> slot — next_set_raw
+            // populates it on first pull with the boxed arm's exact
+            // elements_snapshot order/content, and the lazy-snapshot
+            // window (issue #169) is shared by construction.
+            let r = {
+                let mut st = it.state.lock().unwrap_or_else(|p| p.into_inner());
+                match &mut *st {
+                    crate::iter::IterState::SetCursor(sh, elems, back) => {
+                        crate::iter::next_set_raw(&s, elems, back)
+                    }
+                    _ => unreachable!("Set capture against a swapped state"),
+                }
+            };
+            match r {
+                crate::iter::RawNondictPull::Yield(k) => {
+                    let v = match k {
+                        crate::iter::RawYield::Set(v) => v,
+                        _ => unreachable!("next_set_raw yields only RawYield::Set"),
+                    };
+                    SMI_CURSOR.with(|c| {
+                        *c.borrow_mut() = Some(SmiCursorCacheEntry {
+                            id,
+                            addr: ap_obj::value::addr_of(&s),
+                            it,
+                            values: false,
+                            arm: RawArm::Set,
+                        });
+                    });
+                    RawSmiStep::SmiSet(v)
+                }
+                crate::iter::RawNondictPull::Exhausted => RawSmiStep::Boxed,
+                crate::iter::RawNondictPull::NonSmiElement => RawSmiStep::Boxed,
             }
         }
     }
@@ -1532,6 +1850,26 @@ pub fn report_line() {
     let raw_val_steps = ap_codegen_native::runtime::tier1_raw_val_steps();
     if raw_val_steps > 0 {
         eprintln!("[TIER1-RAWVAL-STEPS] steps={raw_val_steps}");
+    }
+    // gh #268 wall 4: the per-family raw-pull selection counters (the
+    // RAW/RAWVAL split generalized — one counter per claimed non-dict
+    // family). Same A/B contract: flat under APX_NO_RAW_ITER=1 while
+    // ELEM-STEPS advances. Nonzero-only (line-set stability).
+    let raw_list_steps = ap_codegen_native::runtime::tier1_raw_list_steps();
+    if raw_list_steps > 0 {
+        eprintln!("[TIER1-RAWLIST-STEPS] steps={raw_list_steps}");
+    }
+    let raw_tuple_steps = ap_codegen_native::runtime::tier1_raw_tuple_steps();
+    if raw_tuple_steps > 0 {
+        eprintln!("[TIER1-RAWTUPLE-STEPS] steps={raw_tuple_steps}");
+    }
+    let raw_range_steps = ap_codegen_native::runtime::tier1_raw_range_steps();
+    if raw_range_steps > 0 {
+        eprintln!("[TIER1-RAWRANGE-STEPS] steps={raw_range_steps}");
+    }
+    let raw_set_steps = ap_codegen_native::runtime::tier1_raw_set_steps();
+    if raw_set_steps > 0 {
+        eprintln!("[TIER1-RAWSET-STEPS] steps={raw_set_steps}");
     }
     // Stage B' (gh #196): the raw-getitem path-selection counter (advances
     // once per subscript h_subscript_dict_t CLAIMED on the widened i64

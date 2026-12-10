@@ -2019,6 +2019,34 @@ pub fn set_iter_next_fn(f: Option<HostIterNext>) {
 // as ITER_EXH → phantom exhaustion), and even in-band values violate the
 // smi-residency contracts the region machinery relies on (see the long
 // comment at the boxed arm below). The encoding is unchanged.
+//
+// gh #268 wall 4 (OQ-1 RESOLVED HERE — the i64::MIN encoding collision):
+// GUARD_FAIL_SENTINEL == i64::MIN (the guard-load failure sentinel) and
+// the emitter's slow-classification treats EVERY negative raw return as
+// slow (sign bit → sentinel branch), so i64::MIN — and indeed any
+// negative value — can never ride the raw return as a VALUE without the
+// fast path misreading it. The resolution is OPTION (a-lazy), the plan-
+// recommended shape: an iterator whose yield domain can contain
+// i64::MIN must never claim raw —
+//   * range: the claim is REFUSED AT CAPTURE TIME if the range window
+//     can produce a non-encodable yield (any bound outside the smi band,
+//     which subsumes i64::MIN AND the >= 2^60 status-bit collision —
+//     both are the same "yield must survive the emitter's return-channel
+//     classification" invariant);
+//   * list/tuple/set: a LAZY PER-PULL check — an element == i64::MIN
+//     refuses the claim (invalidate cache + Boxed), the exact
+//     RawPull::NonSmiKey precedent at jit_hook.rs (keys arm).
+// The return protocol (i64 return + out-of-band status bits) is
+// UNCHANGED — option (b), a (value, status) pair return, is priced out.
+// NEGATIVE smis in general: the pre-D7 dict keys/values claims and these
+// new families share one deliberate refinement — the raw claim answers
+// only values in (0, SMI_MAX] (strictly positive smis). A negative smi
+// (or zero) IS legal in the yield domain but its two's-complement
+// pattern collides with the emitter's sign-bit slow-classification
+// channel, so per-pull refusal hands those elements to the boxed stepper
+// (byte-exact; the i64::MIN rule above is the |v| == 2^63 extreme of the
+// same rule). The boxed pull re-delivers the element exactly; after a
+// refusal the loop continues boxed (the NonSmiKey thrash precedent).
 
 /// D7: ap-run's raw-pull classification (the closure's answer type).
 pub enum RawSmiStep {
@@ -2030,6 +2058,20 @@ pub enum RawSmiStep {
     /// selection counter advances instead of the keys counter — the A/B
     /// proof distinguishes the columns.
     SmiVal(i64),
+    /// gh #268 wall 4: a raw smi pulled from a LIST iteration (the claimed
+    /// SharedList shape). Encoding identical to `Smi`; the LIST-family
+    /// selection counter advances (the RAW/RAWVAL split generalized to
+    /// one counter per claimed family — pick pinned: four per-family
+    /// counters, not one combined, so the bench can attribute wins per
+    /// shape and a refusal in one family can't mask another's traffic).
+    SmiList(i64),
+    /// gh #268 wall 4: the claimed SharedTuple shape (TUPLE counter).
+    SmiTuple(i64),
+    /// gh #268 wall 4: the claimed IterState::Range shape (RANGE counter).
+    SmiRange(i64),
+    /// gh #268 wall 4: the claimed SetCursor shape (SET counter; the
+    /// snapshot is taken at first pull exactly like the boxed arm).
+    SmiSet(i64),
     /// Exhausted (the loop's exit edge; st==True semantics).
     Exhausted,
     /// A real exception, already flattened "Class: msg" (parked by the
@@ -2239,6 +2281,48 @@ pub fn tier1_raw_val_steps() -> u64 {
     TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// --- gh #268 wall 4: per-family raw-pull selection counters ---------------
+// The RAW vs RAWVAL split convention generalized: ONE counter per claimed
+// non-dict family (list / tuple / range / set). Same A/B contract as
+// TIER1_RAW_STEPS: advances once per element the raw seam CLAIMED on that
+// family's shape; flat under APX_NO_RAW_ITER=1 while TIER1_ELEM_STEPS
+// still advances (pure path-selection delta). Stats lines are nonzero-only
+// ([TIER1-RAWLIST-STEPS] etc.) so the line set stays stable for existing
+// parsers. PICK PINNED: four per-family counters (not one combined
+// NONDICT counter) — per-shape bench attribution + refusal isolation.
+
+/// The claimed SharedList shape (`for x in some_list`).
+pub static TIER1_RAW_LIST_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed SharedTuple shape (`for x in some_tuple`).
+pub static TIER1_RAW_TUPLE_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed IterState::Range shape (`for i in range(...)`).
+pub static TIER1_RAW_RANGE_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed SetCursor shape (`for x in some_set`; snapshot-at-first-pull).
+pub static TIER1_RAW_SET_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #268 wall 4: `(list_steps,)` — the [TIER1-RAWLIST-STEPS] stats line.
+pub fn tier1_raw_list_steps() -> u64 {
+    TIER1_RAW_LIST_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(tuple_steps,)` — the [TIER1-RAWTUPLE-STEPS] stats line.
+pub fn tier1_raw_tuple_steps() -> u64 {
+    TIER1_RAW_TUPLE_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(range_steps,)` — the [TIER1-RAWRANGE-STEPS] stats line.
+pub fn tier1_raw_range_steps() -> u64 {
+    TIER1_RAW_RANGE_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(set_steps,)` — the [TIER1-RAWSET-STEPS] stats line.
+pub fn tier1_raw_set_steps() -> u64 {
+    TIER1_RAW_SET_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Stage B' (gh #196): the RAW GETITEM path-selection counter — advances
 /// once per subscript the typed dict seam CLAIMED (h_subscript_dict_t's
 /// fast-path return: an i64-domain hit with an i64-magnitude value). The
@@ -2315,6 +2399,33 @@ pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -
                 // the values-path counter advances (keys counter stays).
                 TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TIER1_RAW_VAL_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            // gh #268 wall 4: the non-dict family claims — encoding
+            // identical to Smi (the value rides bits 0..60; the claim
+            // gates guarantee the value is a positive smi, so it can
+            // never collide with the status bits / the sign-bit
+            // sentinel classification), but the FAMILY counter advances.
+            // The four raw semantics (advance+ELEM_STEPS / Exhausted /
+            // Exc / Boxed) are byte-identical to the dict arms.
+            RawSmiStep::SmiList(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_LIST_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiTuple(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_TUPLE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiRange(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_RANGE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiSet(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_SET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return k;
             }
             RawSmiStep::Exhausted => {
