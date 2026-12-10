@@ -3055,6 +3055,20 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             .map(|&c| c as char)
             .collect::<String>()
             .into_bytes()),
+        // gh #277: a str-SUBCLASS instance IS a str for the re engine —
+        // configparser's _Line(str) flows straight into
+        // NONSPACECRE.search(line). Contribute the __ap_str__ payload
+        // (the same de-str the % formatter does).
+        Value::Obj(_) => match crate::classes::str_derived_payload_pystr(v) {
+            Some(p) => Ok(p.as_bytes().to_vec()),
+            None => Err(raise(
+                "TypeError",
+                format!(
+                    "expected string or bytes-like object, got '{}'",
+                    v.type_name()
+                ),
+            )),
+        },
         other => {
             let _ = fname;
             Err(raise(
@@ -32295,14 +32309,22 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 Err(_) => return None,
             };
             let text = String::from_utf8_lossy(&data[pos..]).to_string();
+            // gh #277: CPython stream iteration yields lines WITH their
+            // trailing newline (keepends=True) — the old splitter dropped
+            // it, so configparser's NONSPACECRE.search(line) over
+            // StringIO-fed lines and every other line-oriented consumer
+            // saw unterminated lines. A trailing '\r' before EOF is kept.
             let mut lines: Vec<Value> = Vec::new();
             let mut cur = String::new();
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    cur.push('\r');
+                    cur.push('\n');
                     lines.push(s(std::mem::take(&mut cur)));
                 } else if c == '\n' || c == '\r' {
+                    cur.push(c);
                     lines.push(s(std::mem::take(&mut cur)));
                 } else {
                     cur.push(c);
