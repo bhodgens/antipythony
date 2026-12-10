@@ -1503,6 +1503,52 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         )),
         Some(Value::Str(s)) => parse_float_str(s.as_str()),
         Some(Value::Bytes(b)) => parse_float_str(&String::from_utf8_lossy(b)),
+        Some(other @ Value::Obj(_)) => {
+            // gh #286: CPython float(obj) protocol — __float__ first, then
+            // __index__ (PEP 3141: numbers.Real → float). fractions.Fraction
+            // defines __float__ via its numerator/denominator truediv; the
+            // old path raised TypeError for ANY object.
+            let interp = crate::builtins_modules::current_interp()
+                .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, other, "__float__") {
+                let r = crate::interp::call_value_pub(&interp, &f, std::slice::from_ref(other), &[])?;
+                return match r {
+                    Value::Float(x) => Ok(Value::Float(x)),
+                    Value::Int(i) => Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    )),
+                    other2 => Err(raise(
+                        "TypeError",
+                        format!(
+                            "__float__ returned non-float (type {})",
+                            other2.type_name()
+                        ),
+                    )),
+                };
+            }
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, other, "__index__") {
+                let r = crate::interp::call_value_pub(&interp, &f, std::slice::from_ref(other), &[])?;
+                return match r {
+                    Value::Int(i) => Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    )),
+                    other2 => Err(raise(
+                        "TypeError",
+                        format!(
+                            "__index__ returned non-int (type {})",
+                            other2.type_name()
+                        ),
+                    )),
+                };
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "float() argument must be a string or a real number, not '{}'",
+                    other.type_name()
+                ),
+            ))
+        }
         Some(other) => Err(raise(
             "TypeError",
             format!(

@@ -101,6 +101,66 @@ pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
             )
         }),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
+        // gh #312: an IntEnum member (signal.Signals.SIGINT) reaching a
+        // native int slot — CPython converts via __index__. Read the
+        // parked __ap_int__ payload (the vendored enum face stores the
+        // member value there); fall back to a user __index__/__int__ call.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
+            if let Some(pv) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_int__")))
+            {
+                if let Value::Int(i) = pv {
+                    return i.to_i64().ok_or_else(|| {
+                        raise(
+                            "OverflowError",
+                            "Python int too large to convert to C ssize_t",
+                        )
+                    });
+                }
+                return as_int_i64(&pv.clone());
+            }
+            // gh #312: vendored enum IntEnum members carry `_value_` (the
+            // member int) and derive int; their class face has no explicit
+            // __index__/__int__, so the dunder probe below misses. Try the
+            // slots first, then the _value_ payload.
+            let interp = current_interp().ok_or_else(|| {
+                raise("SystemError", "no live interpreter")
+            })?;
+            for slot in ["__index__", "__int__"] {
+                if let Some((f, _)) = crate::classes::special_lookup(&interp, v, slot) {
+                    if let Ok(r) = crate::interp::call_value_pub(
+                        &interp,
+                        &f,
+                        std::slice::from_ref(v),
+                        &[],
+                    ) {
+                        if matches!(r, Value::Int(_)) {
+                            return as_int_i64(&r);
+                        }
+                    }
+                }
+            }
+            if let Some(vv) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("_value_")))
+            {
+                if matches!(vv, Value::Int(_)) {
+                    return as_int_i64(&vv.clone());
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    v.type_name()
+                ),
+            ))
+        }
         other => Err(raise(
             "TypeError",
             format!(

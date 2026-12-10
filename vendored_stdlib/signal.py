@@ -100,3 +100,10 @@ if 'set_wakeup_fd' in _globals:
 if 'siginterrupt' in _globals:
     def siginterrupt(signalnum, flag):
         return _signal.siginterrupt(signalnum, flag)
+
+
+# gh #312: CPython installs SIGINT -> default_int_handler at interpreter
+# startup (pymain, C level); the shim replays it at import so
+# getsignal(SIGINT) answers the handler callable like the oracle.
+if 'default_int_handler' in _globals:
+    _signal.signal(2, default_int_handler)
