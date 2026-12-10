@@ -1223,6 +1223,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // build_importlib_metadata) or the vendored private-submodule
             // imports (_meta/_collections/_functools/_itertools) miss.
             | "importlib.metadata"
+            // gh #301: os — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner). The vendored helper face fills the
+            // private dir() rows + the _Environ environ/environb rebinds.
+            | "os"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -11310,6 +11315,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "getenv",
         "putenv",
         "unsetenv",
+        // gh #301: the posix C re-export — oracle kind
+        // builtin_function_or_method; real libc::_exit dispatch below.
+        "_exit",
         "getcwd",
         "chdir",
         "getcwdb",
@@ -11476,16 +11484,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // needs a type, not a callable; interned type answers False for
     // str/bytes args, the same route CPython takes for str arguments).
     let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
-    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
-    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
-    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
-    // on darwin (os.walk in os.py reads both).
+    // gh #230 + gh #301: os._walk_symlinks_as_files — CPython 3.14
+    // walk-seam constant the vendored shutil rmtree/copytree read. The
+    // string-marker form stays as the pre-augment fallback; the vendored
+    // os.py body REPLACES it with the oracle object() sentinel via
+    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
+    // darwin dir(os) has no such name, and no vendored file reads it;
+    // removed.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -12486,6 +12496,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let st = unsafe { libc::system(ccmd.as_ptr()) };
                 Ok(i(st as i64))
             }
+            // gh #301: os._exit(n) — posix _exit(2): immediate termination,
+            // no unwinding, no atexit/finally. CPython re-exports it from
+            // posix; the face must ACTUALLY terminate the process.
+            "_exit" => {
+                let n = as_int_i64(required(args, "_exit")?)?;
+                // SAFETY: _exit(2) with an int status; never returns.
+                unsafe { libc::_exit(n as libc::c_int) }
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -12609,22 +12627,38 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                if let Value::Dict(env) = os_environ()? {
-                    match env.get(&s(k)) {
-                        Some(v) => Ok(v),
-                        None => Ok(dflt),
-                    }
-                } else {
-                    Ok(dflt)
+                // gh #301: os.environ is now a vendored _Environ INSTANCE
+                // (Obj), not the plain dict — route through the process env
+                // (kept in sync by putenv/unsetenv, which both the native
+                // dict writes and the vendored __setitem__ calls hit).
+                match std::env::var(&k) {
+                    Ok(v) => Ok(s(v)),
+                    Err(_) => Ok(dflt),
                 }
             }
             "putenv" => {
-                let k = str_arg(required(args, "putenv")?, "putenv")?;
-                let v = str_arg(
-                    args.get(1)
-                        .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
-                    "putenv",
-                )?;
+                // gh #301: the vendored _Environ.__setitem__ passes the
+                // ENCODED (bytes) key/value per CPython posix semantics —
+                // accept both spellings.
+                let k_raw = required(args, "putenv")?;
+                let v_raw = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?;
+                let bytes_to_str = |v: &Value| -> Result<String, Flow> {
+                    match v {
+                        Value::Str(x) => Ok(x.as_str().to_string()),
+                        Value::Bytes(b) => Ok(String::from_utf8_lossy(b.as_slice()).into_owned()),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "putenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let k = bytes_to_str(k_raw)?;
+                let v = bytes_to_str(v_raw)?;
                 // B1: CPython raises ValueError("illegal environment variable name")
                 // for names containing '=' or NUL; std::env::set_var Rust-panics on
                 // those (and on empty names on some platforms).
@@ -12638,7 +12672,20 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::None)
             }
             "unsetenv" => {
-                let k = str_arg(required(args, "unsetenv")?, "unsetenv")?;
+                let k_raw = required(args, "unsetenv")?;
+                let k = match k_raw {
+                    Value::Str(x) => x.as_str().to_string(),
+                    Value::Bytes(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "unsetenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 std::env::remove_var(&k);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.pop(&s(k));

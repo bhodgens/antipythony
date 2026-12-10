@@ -2726,6 +2726,8 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "_opcode.stack_effect"
             // gh #322: the _uuid C-accel face
             | "_uuid.generate_time_safe"
+            // gh #301: os._exit (posix C re-export)
+            | "os._exit"
             // gh #323 warnings — C warn() face
             | "_warnings.warn"
             | "_warnings.warn_explicit"
