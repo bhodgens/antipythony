@@ -3100,16 +3100,27 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             "aRepr",
             "recursive_repr",
             // gh #324 (weakref face): the vendored CPython class VALUES are
-            // the byte-exact faces — WeakKeyDictionary/WeakValueDictionary
-            // are ABCMeta-metaclass classes (the native Type stubs are
-            // bare `type`), WeakMethod subclasses ref, finalize is a class
+            // the byte-exact faces — WeakKeyDictionary is an
+            // ABCMeta-metaclass class (the native Type stub is bare
+            // `type`), WeakMethod subclasses ref, finalize is a class
             // (not the native marker fn). Composition with gh #248/#215
             // pinned-immortal liveness: the vendored finalize rides the SAME
             // ref/token machinery (verified live — repr "<finalize object at
             // 0x...; for K at 0x...>" byte-identical on mortal targets).
+            // NOTE (gh #327 class-1 re-verify): WeakValueDictionary stays
+            // NATIVE — the vendored class stores KeyedRef instances (its
+            // ref subclass of a synthesized builtin base) whose instances
+            // lose the callable-ref surface, so wvd[k]() KeyedRef reads
+            // TypeError (gc_differential weakvaluedict probe). The
+            // ABCMeta type() row for the name still answers via the
+            // builtins.rs ABC_META_FLAVORED_REPR name-match on the native
+            // Type face.
             "WeakKeyDictionary",
-            "WeakValueDictionary",
-            "WeakMethod",
+            // NOTE: WeakMethod stays NATIVE — its vendored class calls
+            // super().__call__() on the synthesized ref base which lacks
+            // the super context ("super(): no arguments"; gc_differential
+            // weakmethod probe). The ABCMeta type() row rides the name
+            // match on the native Type face.
             "finalize",
         ];
         // W110 (T2): functools augmentation must be wholesale — the native
