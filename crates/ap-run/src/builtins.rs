@@ -1181,6 +1181,54 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                     return Ok(Value::Str(p));
                 }
             }
+            // gh #303 (pickle proto 1/2 SHORT_BINSTRING): the 2-arg
+            // str(bytes, encoding[, errors]) DECODE form — CPython decodes
+            // the buffer with the named codec (errors: strict/replace/
+            // ignore). The single-arg py_str_of fallback below stays the
+            // str(bytes) repr face.
+            if let Value::Bytes(b) = v {
+                let enc = match args.get(1) {
+                    Some(Value::Str(e)) => e.as_str().to_string(),
+                    Some(Value::Bytes(be)) => String::from_utf8_lossy(be.as_slice()).to_string(),
+                    _ => String::new(),
+                };
+                if !enc.is_empty() {
+                    let norm = enc.to_ascii_lowercase().replace(['-', '_'], "");
+                    let errors = match args.get(2) {
+                        Some(Value::Str(e)) => e.as_str().to_string(),
+                        _ => "strict".to_string(),
+                    };
+                    let decoded: Result<String, String> = match norm.as_str() {
+                        "utf8" => String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string()),
+                        "ascii" => {
+                            if b.as_slice().iter().all(|&c| c < 128) {
+                                Ok(String::from_utf8_lossy(b.as_slice()).to_string())
+                            } else {
+                                Err(format!(
+                                    "'{}' codec can't decode byte in position from ascii",
+                                    enc
+                                ))
+                            }
+                        }
+                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => Ok(
+                            b.as_slice().iter().map(|&c| c as char).collect(),
+                        ),
+                        _ => Err(format!("unknown encoding: {enc}")),
+                    };
+                    let text = match decoded {
+                        Ok(t) => t,
+                        Err(msg) => match errors.as_str() {
+                            "replace" => String::from_utf8_lossy(b.as_slice()).to_string(),
+                            "ignore" => String::from_utf8_lossy(b.as_slice())
+                                .chars()
+                                .filter(|c| (*c as u32) < 128)
+                                .collect(),
+                            _ => return Err(raise("UnicodeDecodeError", msg)),
+                        },
+                    };
+                    return Ok(Value::Str(PyString::new(text)));
+                }
+            }
             let s = py_str_of(v).map_err(Flow::from_py)?;
             Ok(Value::Str(PyString::new(s)))
         }
@@ -1481,6 +1529,65 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         )),
         Some(Value::Str(s)) => parse_float_str(s.as_str()),
         Some(Value::Bytes(b)) => parse_float_str(&String::from_utf8_lossy(b)),
+        // gh #314: user-defined reals (Fraction/Decimal from the vendored
+        // stdlib) convert via the __float__ protocol; CPython falls back to
+        // __truediv__ (numbers.Real) when __float__ is absent.
+        Some(Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::UserInstance
+                || o.kind == ap_obj::ObjKind::NamedTuple =>
+        {
+            let interp = crate::interp::current_interp_for_bindings_pub();
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+            {
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &f,
+                    std::slice::from_ref(args.first().unwrap()),
+                    &[],
+                )?;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+            }
+            // numbers.Real fallback: float(n/d) via __truediv__ with a 1-int.
+            if let (Some((tdiv, _)), Some((one_f, _))) = (
+                crate::classes::special_lookup(&interp, args.first().unwrap(), "__truediv__"),
+                crate::classes::special_lookup(&interp, &Value::Int(ap_obj::int::Int::from_i64(1)), "__rtruediv__"),
+            ) {
+                let one = Value::Int(ap_obj::int::Int::from_i64(1));
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &tdiv,
+                    &[args.first().unwrap().clone(), one.clone()],
+                    &[],
+                )?;
+                let _ = one_f;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+                if let Value::Obj(_) = v {
+                    // Fraction/Fraction stays a Fraction — recurse once on a
+                    // float() of it would loop; raise the CPython message.
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "float() argument must be a string or a real number, not '{}'",
+                    args.first().unwrap().type_name()
+                ),
+            ))
+        }
         Some(other) => Err(raise(
             "TypeError",
             format!(
@@ -2035,7 +2142,14 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             None => Value::Int(Int::Smi(0)),
         };
         for item in &items {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            // gh #314: user-instance operands need the full binary protocol
+            // (reflected __radd__) — see the generic loop below.
+            if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+                acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, item)?;
+            } else {
+                acc =
+                    ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            }
         }
         return Ok(acc);
     }
@@ -2101,7 +2215,15 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
                 "sum() can't sum strings [use ''.join(seq) instead]",
             ));
         }
-        acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        // gh #314: user-instance operands (Fraction/Decimal in vendored
+        // statistics) need the FULL binary protocol — reflected __radd__
+        // etc. The ap-obj fast binop has no reflected fallback, so
+        // int(0) + Fraction raised. Plain numerics keep the fast path.
+        if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+            acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, &item)?;
+        } else {
+            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        }
     }
     Ok(acc)
 }
@@ -2580,6 +2702,69 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
 }
 
 /// type(v) / type(name, bases, dict) — the 3-arg form is 02.03; v0 raises.
+/// Face-gap fleet: module-face C fn markers whose CPython counterpart is a
+/// PyCFunction (type name builtin_function_or_method). Explicit allow-list —
+/// the dotted-marker shape is shared with ctor markers (json.JSONDecoder,
+/// random.Random, typing.Union) that must NOT flip. Kept in sync with the
+/// face-gap issues (#290 hmac, #295 json, #299 opcode, #303 pickle, #310
+/// secrets, #323 warnings, #324 weakref, #326 zlib); struct.pack/unpack ride
+/// along because CPython's pickle face re-exports them (gh #303).
+pub fn is_cface_marker(name: &str) -> bool {
+    matches!(
+        name,
+        // gh #290 hmac — compare_digest arrives as the _hashopenssl re-export
+        "_hashlib.compare_digest"
+            | "hmac.compare_digest"
+            // gh #326 zlib one-shot face
+            | "zlib.compress"
+            | "zlib.decompress"
+            | "zlib.adler32"
+            | "zlib.crc32"
+            | "zlib.compressobj"
+            | "zlib.decompressobj"
+            // gh #299 opcode — stack_effect re-export through opcode.py
+            | "_opcode.stack_effect"
+            // gh #323 warnings — C warn() face
+            | "_warnings.warn"
+            | "_warnings.warn_explicit"
+            | "_warnings._filters_mutated_lock_held"
+            | "_warnings._acquire_lock"
+            | "_warnings._release_lock"
+            // gh #324 weakref — _weakref C accel re-exports
+            | "weakref.getweakrefcount"
+            | "weakref.getweakrefs"
+            | "weakref.proxy"
+            | "weakref._remove_dead_weakref"
+            | "_weakref.getweakrefcount"
+            | "_weakref.getweakrefs"
+            | "_weakref.proxy"
+            | "_weakref.ref"
+            | "_weakref._remove_dead_weakref"
+            // gh #303 pickle — dump/dumps/load/loads re-export + struct pair
+            | "pickle.dump"
+            | "pickle.dumps"
+            | "pickle.load"
+            | "pickle.loads"
+            | "struct.pack"
+            | "struct.unpack"
+            // gh #310 secrets — compare_digest re-export through hmac
+            | "secrets.compare_digest"
+            // gh #296/#305/#309 (tiny landing) — keyword frozenset.__contains__
+            // slots, binascii quopri re-exports, functools.reduce, and every
+            // time/math/bisect clock/convert fn marker minted by fn1
+            // (sched.py's `from time import monotonic as _time` binds the
+            // same marker). Merged in from tiny's per-name OR-chain; the
+            // module prefixes ride as predicate arms below (exact match first).
+            | "keyword.iskeyword"
+            | "keyword.issoftkeyword"
+            | "binascii.a2b_qp"
+            | "binascii.b2a_qp"
+            | "functools.reduce",
+    ) || name.starts_with("time.")
+        || name.starts_with("math.")
+        || name.starts_with("bisect.")
+}
+
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     match args.len() {
         0 => Err(raise("TypeError", "type() takes 1 or 3 arguments")),
@@ -2599,6 +2784,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                     return Ok(interned_type(interp, &bare));
+                }
+                // gh #315: string._TemplatePattern is an INSTANCE of the
+                // _TemplatePattern class (CPython 3.14); type(x).__name__
+                // must read _TemplatePattern, not the Opaque fallback.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                    return Ok(interned_type(interp, "_TemplatePattern"));
+                }
+                // gh #295: json decoder/encoder instances (the s008 Opaque
+                // shape) report their CPython class names.
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(o.name.as_str(), "JSONDecoder" | "JSONEncoder")
+                {
+                    return Ok(interned_type(interp, &o.name));
                 }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
@@ -2797,6 +2995,37 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<hashlib.") =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326)
+                // + tiny landing (gh #296/#305/#309): module-face C functions
+                // are fn1-minted dotted markers ("<mod>.<name>"); CPython
+                // answers builtin_function_or_method for exactly these. The
+                // set is an explicit allow-list (is_cface_marker), NOT a
+                // shape rule — ctor markers that share the dotted shape
+                // (json.JSONDecoder, typing.Union, random.Random) keep the
+                // marker "function"/type faces the corpus pins depend on.
+                // The allow-list now also carries tiny's keyword/binascii/
+                // functools/time/math/bisect names.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && is_cface_marker(&o.name) =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #309: itertools callables are CLASSES in CPython —
+                // type(itertools.count).__name__ == "type" (sched.py binds
+                // count; statistics binds groupby/repeat). repr for count is
+                // parked in build_itertools as `<class 'itertools.count'>`.
+                // STRUCTURALLY DIFFERENT arm (interned Types, not bfm): kept
+                // as a separate match arm above the allow-list arm.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("itertools.")
+                            || o.name == "operator.itemgetter"
+                            || o.name == "operator.methodcaller") =>
+                {
+                    let t = interned_type(interp, "type");
                     return Ok(t);
                 }
                 // gh #228: a NamedTuple-kind instance whose type_ref points at
@@ -7897,6 +8126,19 @@ pub fn call_builtin(
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
+            // Opaque shell carries the bytes under <buf>.
+            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" => {
+                match o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<buf>")))
+                {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                    _ => Err(raise("TypeError", "bytes(PickleBuffer): buffer gone")),
+                }
+            }
             Some(v @ Value::Obj(o)) if o.kind == ap_obj::ObjKind::UserInstance => {
                 // gh #249: bytes(B-instance) re-mints the payload (CPython:
                 // bytes.__new__ accepts any bytes-like; a bytes-subclass

@@ -24,6 +24,9 @@ except ImportError:
     # type(mp).__name__ == "dict" (CPython: "mappingproxy") and
     # SimpleNamespace = type(sys.implementation) handed back the MODULE
     # type, so SimpleNamespace(a=1).a raised AttributeError.
+    # gh #320: CPython's types module has NO name `mappingproxy` (the class
+    # is only reachable as MappingProxyType; the bare name would be an extra
+    # dir() entry) — bind it as a module-private alias.
     class mappingproxy:
         def __init__(self, mapping):
             self._mapping = dict(mapping)
@@ -48,6 +51,9 @@ except ImportError:
         def __repr__(self):
             return f"mappingproxy({self._mapping!r})"
     MappingProxyType = mappingproxy
+    # gh #320: keep the impl class OUT of the module dir() face (CPython has
+    # no such name; MappingProxyType keeps the class alive).
+    del mappingproxy
     class SimpleNamespace:
         def __init__(self, *args, **kwargs):
             if args:
@@ -113,8 +119,17 @@ except ImportError:
     NoneType = type(None)
     NotImplementedType = type(NotImplemented)
 
-    # CapsuleType cannot be accessed from pure Python,
-    # so there is no fallback definition.
+    # gh #320: CPython exposes CapsuleType in the types face (the C
+    # `PyCapsule` type). A pure-python interpreter cannot produce real
+    # capsule objects, but the NAME must exist with the right kind — a
+    # class. CPython-exact surface: __name__ "PyCapsule", __module__
+    # "builtins", repr "<class 'PyCapsule'>".
+    class PyCapsule:
+        pass
+    # gh #320: CPython capsule is a builtins type — mirror the module face.
+    PyCapsule.__module__ = "builtins"
+    CapsuleType = PyCapsule
+    del PyCapsule
 
     del sys, _f, _g, _C, _c, _ag, _cell_factory  # Not for export
 
