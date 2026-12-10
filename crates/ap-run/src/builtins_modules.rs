@@ -2633,15 +2633,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in [
-        "simplefilter",
-        "filterwarnings",
-        "resetwarnings",
-        "_filters_version",
-        "_defaultaction",
-        "_onceregistry",
-        "_filters",
-    ] {
+    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -2650,16 +2642,38 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             fn1(&ns, "_warnings", n);
         }
     }
+    // gh #353: `_defaultaction`/`_onceregistry` are DATA in the CPython C
+    // module (`_warnings._defaultaction == 'default'` str; `_onceregistry`
+    // a dict — a FRESH object per the oracle: `w._onceregistry is
+    // _py_warnings.onceregistry` answers False). The fn1 stubs leaked a
+    // FUNCTION as `_defaultaction`; vendored warnings.py then bound
+    // `from _warnings import _defaultaction as defaultaction` to that
+    // function, and _py_warnings.warn_explicit's action dispatch fell
+    // through every known-action arm into the "Unrecognized action"
+    // RuntimeError — whose format references `item`, a name warn_explicit
+    // never binds (CPython's own latent bug in this path) => the NameError
+    // that killed timeit.main's reliability warning (the
+    // timeit_main_cli_shape pin). Oracle faces: the real str + a fresh dict.
+    if ns.get(&s("_defaultaction")).is_none() {
+        if let Some(pns_v) = pyw.as_ref().and_then(|pyw| match pyw {
+            Value::Obj(po) => po.module_ns.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            _ => None,
+        })
+        .and_then(|pns2| pns2.get(&s("defaultaction")))
+        {
+            let _ = ns.set(s("_defaultaction"), pns_v.clone());
+        }
+    }
+    if ns.get(&s("_onceregistry")).is_none() {
+        let _ = ns.set(s("_onceregistry"), Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
-    ns_const(
-        &ns,
-        "_filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
-    // warnings.py imports `filters` (no underscore) from _warnings.
+    // gh #353: the oracle `_warnings` module has NO `_filters` attribute
+    // (only `filters`); the old unconditional ns_const published a phantom
+    // attr. warnings.py binds `filters` (no underscore) from this module.
     ns_const(
         &ns,
         "filters",

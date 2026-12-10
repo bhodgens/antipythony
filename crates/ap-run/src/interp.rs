@@ -21723,6 +21723,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                         let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "float.fromhex");
                         Ok(Some(Value::Obj(m)))
                     }
+                    // gh #353: itertools.chain.from_iterable — CPython 3.14
+                    // exposes it as a classmethod on the chain type (vendored
+                    // importlib/metadata entry_points() and zipfile/_path call
+                    // it at import-consumption time). The native face already
+                    // exists (call_itertools' "chain.from_iterable" arm); this
+                    // attr read just needed to mint the marker — the dotted
+                    // name routes call_builtin_dotted ->
+                    // call_native("itertools", "chain.from_iterable") -> the
+                    // existing arm.
+                    "from_iterable" if o.name == "chain" => {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            "itertools.chain.from_iterable",
+                        );
+                        Ok(Some(Value::Obj(m)))
+                    }
                     // 02.04a (interp bug #5c): types.py reads
                     // FunctionType.__code__ / FunctionType.__globals__ at import.
                     "__code__" | "__globals__" if o.name == "function" => Ok(Some(Value::Obj(
