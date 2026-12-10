@@ -11042,6 +11042,32 @@ fn call_type_ctor(
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, format!("string.{name}"));
         return Ok(Value::Obj(o));
     }
+    // gh #295: json.JSONDecoder is the interned Type (kind face) while the
+    // instance stays the s008 Opaque the call_json ctor arm mints — route
+    // the Type call through the existing arm (repr/attr surfaces unchanged).
+    if name == "JSONDecoder" {
+        return crate::builtins_modules::call_json("JSONDecoder", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #303: itertools.batched is a TYPE in CPython 3.14 (class batched);
+    // the ctor reuses call_native's batched arm (same instance shape the
+    // fn-marker path minted).
+    if name == "batched" {
+        return crate::builtins_modules::call_native("itertools", "batched", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #326: zlib._ZlibDecompressor(wbits) — the streaming decompressor
+    // TYPE; construction mints the Opaque instance over the flate2 state.
+    if name == "_ZlibDecompressor" {
+        return crate::builtins_modules::call_zlib("_ZlibDecompressor", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #303: _pickle.PickleBuffer(buffer) — a real buffer handle (CPython
+    // 3.14 class). Instances carry the bytes under <buf>; raw/getbuffer/
+    // release/close bind through native_attr.
+    if name == "PickleBuffer" {
+        return crate::builtins_modules::call_pickle_buffer_ctor(args);
+    }
     // Issue #13: _multibytecodec mixin types — an Opaque instance whose
     // `codec` class attr (set by the encodings wrappers) carries the codec
     // namespace; encode/decode route through mbc_incremental_method.

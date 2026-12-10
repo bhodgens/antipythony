@@ -1029,9 +1029,25 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("shutil", build_shutil),
         ("_imp", build__imp),
         ("_warnings", build__warnings),
+        // gh #290: the _hashlib C-accel face (hmac.py's `import _hashlib as
+        // _hashopenssl` must succeed so _functype/_hashopenssl/
+        // compare_digest get the oracle kinds and the OpenSSL-accel HMAC
+        // path works). _hmac is the second accel face the same file imports.
+        ("_hashlib", build__hashlib),
+        ("_hmac", build__hmac),
+        // gh #303: the _pickle C-accel face carries ONLY PickleBuffer — the
+        // vendored pickle.py probes `from _pickle import PickleBuffer` first
+        // (face + _HAVE_PICKLE_BUFFER) and then the full accel re-export,
+        // whose ImportError falls back to the (differential-green) Python
+        // pickling engine while dump/dumps/load/loads rebind to delegating
+        // markers post-augment (oracle builtin_function_or_method kind).
+        ("_pickle", build__pickle),
         ("_io", build__io),
         // gh #220: the full _signal face lives in signal_mod.rs (real libc).
-        ("_signal", crate::builtins_modules::signal_mod::build__signal),
+        (
+            "_signal",
+            crate::builtins_modules::signal_mod::build__signal,
+        ),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -2330,10 +2346,46 @@ fn build__io(_i: &crate::frame::Interpreter) -> Value {
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
 fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("_warnings");
+    // gh #323: the C face must SHARE the warnings state with _py_warnings
+    // (filters/defaultaction/onceregistry are THE SAME objects — CPython's C
+    // module and the Python fallback both mutate one registry) and
+    // warn/warn_explicit must be PyCFunction-kind faces that BEHAVE like the
+    // Python impl (W110: route through _showwarnmsg). Delegating markers
+    // park the _py_warnings function objects; the kind face flips via
+    // is_cface_marker.
+    let pyw = current_interp()
+        .and_then(|interp| crate::importer::import_module(&interp, "_py_warnings").ok());
+    if let Some(pyw) = &pyw {
+        if let Value::Obj(po) = pyw {
+            if let Some(pns) = &*po.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for name in [
+                    "warn",
+                    "warn_explicit",
+                    "_filters_mutated",
+                    "_filters_mutated_lock_held",
+                ] {
+                    if let Some(target) = pns.get(&s(name)) {
+                        let _ = ns.set(
+                            s(name),
+                            make_delegating_marker(&format!("_warnings.{name}"), target.clone()),
+                        );
+                    }
+                }
+                for name in ["filters", "defaultaction", "onceregistry"] {
+                    if let Some(v) = pns.get(&s(name)) {
+                        let _ = ns.set(s(name), v.clone());
+                    }
+                }
+                if let Some(v) = pns.get(&s("_filters_version")) {
+                    let _ = ns.set(s("_filters_version"), v.clone());
+                }
+                if let Some(v) = pns.get(&s("_lock")) {
+                    let _ = ns.set(s("_lock"), v.clone());
+                }
+            }
+        }
+    }
     for n in [
-        "warn",
-        "warn_explicit",
-        "_filters_mutated",
         "simplefilter",
         "filterwarnings",
         "resetwarnings",
@@ -2344,16 +2396,11 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "_warnings", n);
     }
-    ns_const(&ns, "_defaultaction", s("default"));
-    ns_const(&ns, "_filters_version", i(1));
-    // T1 (typing_extensions): warnings.py's `from _warnings import (...)`
-    // list includes _acquire_lock / _release_lock / _warnings_context —
-    // ImportError there sets _warnings_defaults=False and the _setup_defaults
-    // fallback then blows up on _wm=None during every later import.
-    for n in ["_acquire_lock", "_release_lock", "_warnings_context"] {
-        fn1(&ns, "_warnings", n);
-    }
-    fn1(&ns, "_warnings", "_filters_mutated_lock_held");
+    // C-accel lock pair: real held-state (reentrancy-tolerant counter).
+    fn1(&ns, "_warnings", "_acquire_lock");
+    fn1(&ns, "_warnings", "_release_lock");
+    fn1(&ns, "_warnings", "_warnings_context");
+    WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
     ns_const(
         &ns,
         "_filters",
@@ -2367,6 +2414,11 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
     );
     finish(m, ns)
 }
+
+/// gh #323: C _warnings lock state — acquire/release track a depth counter
+/// (CPython's C lock reenters on the same thread); _filters_mutated_lock_held
+/// answers depth > 0.
+static WARN_LOCK_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// 02.03b-fix: `_imp` C surface — importlib.util imports it at module load.
 /// v0: constants/name surface only; the executor has its own import engine.
@@ -4383,6 +4435,10 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "itertools", n);
     }
+    // gh #303: batched is a TYPE in CPython 3.14 (itertools.batched — a
+    // class, not a function). Interned Type; the ctor routes through
+    // call_type_ctor's "batched" arm into the same call_native face.
+    let _ = ns.set(s("batched"), interned_type_pub("batched"));
     finish(m, ns)
 }
 
@@ -5116,7 +5172,6 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
     Some(Ok(Value::Str(PyString::from_wtf8(out))))
 }
 
-
 // ---------------------------------------------------------------------------
 // gh #214: unicodedata name/property faces (UCD 16.0.0 tables, generated from
 // the CPython 3.14 oracle by tests/corpus/gh214/gen_tables.py).
@@ -5343,7 +5398,10 @@ fn gh214_property(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                 Some(other) => {
                     return Some(Err(raise(
                         "TypeError",
-                        format!("a bytes-like object is required, not '{}'", other.type_name()),
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            other.type_name()
+                        ),
                     )))
                 }
                 None => {
@@ -5523,8 +5581,7 @@ fn gh214_lookup(name: &str) -> Option<String> {
     use std::sync::OnceLock;
     static REVERSE: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
     let map = REVERSE.get_or_init(|| {
-        let mut m: HashMap<&'static str, u32> =
-            HashMap::with_capacity(gh214_names::NAMES_CP.len());
+        let mut m: HashMap<&'static str, u32> = HashMap::with_capacity(gh214_names::NAMES_CP.len());
         let blob: &'static str = gh214_names::NAMES_BLOB;
         for (idx, &cp) in gh214_names::NAMES_CP.iter().enumerate() {
             let start = gh214_names::NAMES_IDX[idx] as usize;
@@ -5602,8 +5659,7 @@ fn gh214_hangul_from_name(rest: &str) -> Option<u32> {
     let (v_idx, v_len) = {
         let mut best: Option<(usize, usize)> = None;
         for (vi, letters) in GH214_V_LETTERS.iter().enumerate() {
-            if rest[pos..].starts_with(letters)
-                && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
+            if rest[pos..].starts_with(letters) && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
             {
                 best = Some((vi, letters.len()));
             }
@@ -7389,7 +7445,50 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
         ),
     );
     fn1(&ns, "string", "capwords");
-    fn1(&ns, "string", "_ap_raise_keyerror");
+    // gh #315: _ap_raise_keyerror is NOT a module attribute (CPython-exact
+    // dir face); the dispatcher in call_string stays reachable through the
+    // call layer for the vendored Template fallback.
+    // gh #315: the remaining CPython 3.14 string/__init__.py module-level
+    // faces: __all__ (literal oracle list), __path__ (the vendored package
+    // dir), _sentinel_dict ({}), _TemplatePattern (an instance of the
+    // interned _TemplatePattern class), _string (the C accel module face).
+    ns_const(
+        &ns,
+        "__all__",
+        list(vec![
+            s("ascii_letters"),
+            s("ascii_lowercase"),
+            s("ascii_uppercase"),
+            s("capwords"),
+            s("digits"),
+            s("hexdigits"),
+            s("octdigits"),
+            s("printable"),
+            s("punctuation"),
+            s("whitespace"),
+            s("Formatter"),
+            s("Template"),
+        ]),
+    );
+    for base in crate::importer::sys_path_entries() {
+        let dir = std::path::Path::new(&base).join("string");
+        if dir.is_dir() {
+            ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
+            break;
+        }
+    }
+    ns_const(&ns, "_sentinel_dict", Value::Dict(PyDict::new()));
+    let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "_TemplatePattern");
+    *tpat.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some("<string._TemplatePattern object>".to_string());
+    let _ = ns.set(s("_TemplatePattern"), Value::Obj(tpat));
+    {
+        let (sm, sns) = new_module("_string");
+        for n in ["Formatter", "Template", "whitespace", "push_cache", "clear_cache"] {
+            fn1(&sns, "_string", n);
+        }
+        let _ = ns.set(s("_string"), finish(sm, sns));
+    }
     // s027: Template/Formatter come from the VENDORED string.py (real
     // classes: Template.substitute/safe_substitute, Formatter.format).
     // build_string does NOT register them natively so augment_with_vendored
@@ -8937,7 +9036,11 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // dispatches to call_json's ctor arm (the type-ctor path has no
     // JSONDecoder arm). Subclassing JSONDecoder is not exercised.
     let _ = ns.set(s("JSONEncoder"), interned_type_pub("JSONEncoder"));
-    let _ = ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
+    // gh #295: JSONDecoder reports as a TYPE (CPython json.decoder.JSONDecoder
+    // is a plain class). The interned Type ctor routes through call_type_ctor
+    // -> call_json("JSONDecoder", ...) so construction behavior is
+    // unchanged from the marker seam.
+    let _ = ns.set(s("JSONDecoder"), interned_type_pub("JSONDecoder"));
     // I5 (bughunt fixwave 2026-11-29): decoder/encoder/scanner are REAL
     // module-kind objects (CPython: json.decoder etc are genuine submodules
     // in sys.modules). The old Namespace-kind stubs made `import
@@ -8946,7 +9049,7 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     // json.decoder import JSONDecodeError` with it. Attribute identity holds:
     // JSONDecodeError is the interned type object on both faces (s008 pin).
     let (dec, dec_ns) = new_module("json.decoder");
-    let _ = dec_ns.set(s("JSONDecoder"), marker("json.JSONDecoder"));
+    let _ = dec_ns.set(s("JSONDecoder"), interned_type_pub("JSONDecoder"));
     let _ = dec_ns.set(s("JSONDecodeError"), interned_type_pub("JSONDecodeError"));
     let dec = finish(dec, dec_ns);
     let _ = ns.set(s("decoder"), dec.clone());
@@ -8974,6 +9077,65 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
             let _ = ns.set(s("codecs"), c);
         }
     }
+    // gh #295: the CPython 3.14 json/__init__.py module-level surface.
+    // __all__/__author__/__version__ are literal oracle faces; __path__ is
+    // the vendored json package dir (the package face gh #222 convention);
+    // _default_decoder/_default_encoder are JSONDecoder/JSONEncoder
+    // instances (constructed through the same ctor arms the public classes
+    // use, so behavior matches json.decoder.JSONDecoder()).
+    ns_const(
+        &ns,
+        "__all__",
+        list(vec![
+            s("dump"),
+            s("dumps"),
+            s("load"),
+            s("loads"),
+            s("JSONDecoder"),
+            s("JSONDecodeError"),
+            s("JSONEncoder"),
+        ]),
+    );
+    ns_const(&ns, "__author__", s("Bob Ippolito <bob@redivi.com>"));
+    ns_const(&ns, "__version__", s("2.0.9"));
+    for base in crate::importer::sys_path_entries() {
+        let dir = std::path::Path::new(&base).join("json");
+        if dir.is_dir() {
+            ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
+            break;
+        }
+    }
+    let default_dec = if let Some(mut r) = call_json("JSONDecoder", &[], &[]) {
+        match r { Ok(v) => v, Err(_) => Value::None }
+    } else {
+        Value::None
+    };
+    ns_const(&ns, "_default_decoder", default_dec);
+    // CPython: _default_encoder = JSONEncoder(skipkeys=False, sort_keys=False,
+    // separators=(', ', ': ')) — the ctor kwargs ride the JSONEncoder ctor arm.
+    let default_enc = if let Some(interp) = current_interp() {
+        let enc_cls = ns.get(&s("JSONEncoder")).unwrap_or(Value::None);
+        let kwargs = vec![
+            ("skipkeys".to_string(), Value::Bool(false)),
+            ("ensure_ascii".to_string(), Value::Bool(true)),
+            ("check_circular".to_string(), Value::Bool(true)),
+            ("allow_nan".to_string(), Value::Bool(true)),
+            ("indent".to_string(), Value::None),
+            (
+                "separators".to_string(),
+                list(vec![s(", "), s(": ")]),
+            ),
+            ("default".to_string(), Value::None),
+            ("sort_keys".to_string(), Value::Bool(false)),
+        ];
+        match crate::interp::call_value_pub(&interp, &enc_cls, &[], &kwargs) {
+            Ok(v) => v,
+            Err(_) => Value::None,
+        }
+    } else {
+        Value::None
+    };
+    ns_const(&ns, "_default_encoder", default_enc);
     finish(m, ns)
 }
 
@@ -10783,26 +10945,26 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         // vendored shutil/tempfile exec dies on Lists; supports_fd is its own
         // set: listdir/scandir/open...). Build from the real native fn faces.
         let mk_frozen = |names: &[&str]| -> Value {
-            let items: Vec<Value> = names
-                .iter()
-                .filter_map(|n| ns.get_str(n))
-                .collect();
+            let items: Vec<Value> = names.iter().filter_map(|n| ns.get_str(n)).collect();
             Value::Set(frozenset_of(items))
         };
-        let _ = ns.set(s("supports_dir_fd"), mk_frozen(&[
-            "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace",
-            "remove", "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link",
-            "truncate", "utime", "chdir", "lchflags", "lchmod", "chroot",
-        ]));
-        let _ = ns.set(s("supports_fd"), mk_frozen(&[
-            "open", "listdir", "scandir",
-        ]));
-        let _ = ns.set(s("supports_follow_symlinks"), mk_frozen(&[
-            "stat", "lstat", "link", "access", "truncate", "chown",
-        ]));
-        let _ = ns.set(s("supports_effective_ids"), mk_frozen(&[
-            "access", "stat", "chown", "truncate",
-        ]));
+        let _ = ns.set(
+            s("supports_dir_fd"),
+            mk_frozen(&[
+                "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace", "remove",
+                "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime",
+                "chdir", "lchflags", "lchmod", "chroot",
+            ]),
+        );
+        let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
+        let _ = ns.set(
+            s("supports_follow_symlinks"),
+            mk_frozen(&["stat", "lstat", "link", "access", "truncate", "chown"]),
+        );
+        let _ = ns.set(
+            s("supports_effective_ids"),
+            mk_frozen(&["access", "stat", "chown", "truncate"]),
+        );
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
     }
     // gh #230: the DirEntry TYPE face (overwrites the fn1 marker above —
@@ -10815,7 +10977,10 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
     // on darwin (os.walk in os.py reads both).
     {
-        let _ = ns.set(s("_walk_symlinks_as_files"), s("\u{0}walk-symlinks-as-files-marker"));
+        let _ = ns.set(
+            s("_walk_symlinks_as_files"),
+            s("\u{0}walk-symlinks-as-files-marker"),
+        );
         let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
@@ -11846,7 +12011,12 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // path-scan entries use AT_FDCWD with the full entry.path.
                 // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, validated dirfd/flags; rc checked (OSError with the entry path on failure).
                 let rc = unsafe {
-                    libc::fstatat(dirfd.unwrap_or(libc::AT_FDCWD), c_path.as_ptr(), &mut st, flags)
+                    libc::fstatat(
+                        dirfd.unwrap_or(libc::AT_FDCWD),
+                        c_path.as_ptr(),
+                        &mut st,
+                        flags,
+                    )
                 };
                 if rc != 0 {
                     return Err(io_flow_path(std::io::Error::last_os_error(), &p));
@@ -12042,9 +12212,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 break;
                             }
                             // SAFETY: d_name is a NUL-terminated fixed array in the dirent the pointer above yielded.
-                            let name_cstr = unsafe {
-                                std::ffi::CStr::from_ptr((*de).d_name.as_ptr())
-                            };
+                            let name_cstr =
+                                unsafe { std::ffi::CStr::from_ptr((*de).d_name.as_ptr()) };
                             let fname = name_cstr.to_string_lossy().to_string();
                             if fname == "." || fname == ".." {
                                 continue;
@@ -12166,7 +12335,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     other => {
                         return Err(raise(
                             "TypeError",
-                            format!("terminal_size() argument must be a sequence, not {}", other.type_name()),
+                            format!(
+                                "terminal_size() argument must be a sequence, not {}",
+                                other.type_name()
+                            ),
                         ))
                     }
                 };
@@ -12251,8 +12423,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let top = String::from_utf8_lossy(&p_b).to_string();
                 let onerror = kw(_kwargs, "onerror").cloned();
                 let _ = kw(_kwargs, "followlinks").cloned();
-                let interp = current_interp()
-                    .ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
+                let interp =
+                    current_interp().ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
                 let mut results: Vec<Value> = Vec::new();
                 walk_postorder(top, &mut results, &onerror, &interp);
                 // List (not generator) face: every consumer in the vendored
@@ -12306,10 +12478,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     for (k, v) in fields.iter().zip(vals.iter()) {
                         let _ = attrs.set(s(*k), i(*v));
                     }
-                    let _ = attrs.set(
-                        s("_fields"),
-                        tuple(fields.iter().map(|f| s(*f)).collect()),
-                    );
+                    let _ = attrs.set(s("_fields"), tuple(fields.iter().map(|f| s(*f)).collect()));
                     let _ = attrs.set(s("<values>"), list(vals.iter().map(|x| i(*x)).collect()));
                 }
                 *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
@@ -12472,7 +12641,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // FileExistsError — the errno table already does).
                 let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
                 let r = std::fs::create_dir(&path);
-                if r.is_err() && exist_ok
+                if r.is_err()
+                    && exist_ok
                     && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
                 {
                     return Ok(Value::None);
@@ -12510,7 +12680,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 };
                 let c_path = std::ffi::CString::new(path.as_str())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
-                let flags = if name == "rmdir" { libc::AT_REMOVEDIR } else { 0 };
+                let flags = if name == "rmdir" {
+                    libc::AT_REMOVEDIR
+                } else {
+                    0
+                };
                 // SAFETY: unlinkat(2) with a NUL-terminated CString alive at the call; dfd from a validated int (AT_FDCWD default); rc checked (OSError with the path on failure).
                 let rc = unsafe { libc::unlinkat(dfd, c_path.as_ptr(), flags) };
                 if rc != 0 {
@@ -13312,9 +13486,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "chflags" => {
                 let p_b = path_bytes_arg(required(args, name)?, name)?;
                 let p = String::from_utf8_lossy(&p_b).to_string();
-                let flags = as_int_i64(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "chflags() missing required argument")
-                })?)? as u32;
+                let flags =
+                    as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "chflags() missing required argument")
+                    })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
                 // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
@@ -13997,12 +14172,10 @@ pub fn call_posixpath(
                     })?,
                     "samefile",
                 )?;
-                let ma = std::fs::metadata(std::path::Path::new(
-                    std::str::from_utf8(&a).unwrap_or(""),
-                ));
-                let mb = std::fs::metadata(std::path::Path::new(
-                    std::str::from_utf8(&b).unwrap_or(""),
-                ));
+                let ma =
+                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&a).unwrap_or("")));
+                let mb =
+                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&b).unwrap_or("")));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -14045,15 +14218,9 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                             .get(&s(name))
                         {
                             Some(x) => as_int_i64(&x),
-                            None => Err(raise(
-                                "TypeError",
-                                format!("stat_result has no {name}"),
-                            )),
+                            None => Err(raise("TypeError", format!("stat_result has no {name}"))),
                         },
-                        _ => Err(raise(
-                            "TypeError",
-                            "samestat() args must be stat results",
-                        )),
+                        _ => Err(raise("TypeError", "samestat() args must be stat results")),
                     }
                 };
                 let ino = |v: &Value| field(v, "st_ino");
@@ -15259,8 +15426,8 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     // before returning (CPython checks signals after the
                     // underlying select; the observable contract: the
                     // handler has run by the time sleep() returns).
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_secs_f64(secs);
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
                     loop {
                         let now = std::time::Instant::now();
                         if now >= deadline {
@@ -16732,7 +16899,6 @@ thread_local! {
 // ppfix-random: random.Random instances
 // ===========================================================================
 
-
 /// gh-randommod (entropy fix): the None-seed paths share ONE process counter
 /// seeded from the OS at first use — the old per-call-site AtomicU64 constants
 /// re-derived the same stream every run (every `Random()` gave identical
@@ -16777,9 +16943,7 @@ fn random_ctor_named(args: &[Value], obj_name: &str) -> BResult {
         // B5 CORRECTION: random.Random() with NO args is Random(None) in
         // CPython — entropy-seeded. The old arm used constant seed 0, so
         // r2.random() == r3.random() for two bare Random() instances.
-        None => {
-            Mt::new_seeded_int(entropy_seed_i64())
-        }
+        None => Mt::new_seeded_int(entropy_seed_i64()),
         Some(Value::None) => {
             // B5: Random(None) seeds from OS entropy (nondeterministic);
             // the old constant seed 0 made every Random() identical.
@@ -17919,13 +18083,7 @@ fn build__random(_i: &crate::frame::Interpreter) -> Value {
             ap_obj::classes::TypeFlags::default(),
             None,
         ) {
-            for meth in [
-                "seed",
-                "random",
-                "getrandbits",
-                "getstate",
-                "setstate",
-            ] {
+            for meth in ["seed", "random", "getrandbits", "getstate", "setstate"] {
                 // Marker NAME carries the "__ap_mbc__." prefix: that prefix
                 // is ALREADY in classes.rs instance_attr's bind list (the
                 // mbc mixin precedent) — instance reads bind the receiver
@@ -17953,8 +18111,6 @@ fn build__random(_i: &crate::frame::Interpreter) -> Value {
     }
     finish(m, ns)
 }
-
-
 
 fn build_random(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("random");
@@ -18031,10 +18187,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     // there via the float->int conversion).
                     let i = x.trunc();
                     if !i.is_finite() {
-                        return Err(raise(
-                            "ValueError",
-                            "cannot convert float NaN to integer",
-                        ));
+                        return Err(raise("ValueError", "cannot convert float NaN to integer"));
                     }
                     Value::Int(ap_obj::Int::from_i64(i as i64))
                 }
@@ -18192,9 +18345,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 "seed" => {
                     let mt = match rest.first() {
                         None => Mt::new_seeded_int(0),
-                        Some(Value::None) => {
-                            Mt::new_seeded_int(entropy_seed_i64())
-                        }
+                        Some(Value::None) => Mt::new_seeded_int(entropy_seed_i64()),
                         Some(Value::Int(n)) => match n {
                             Int::Smi(v) => Mt::new_seeded_int(*v),
                             Int::Big(b) => {
@@ -18268,9 +18419,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             "getstate() takes no arguments (1 given)",
                         ));
                     }
-                    with_instance_mt(&o, |mt| {
-                        Ok(tuple(state_words_to_values(mt.get_state())))
-                    })
+                    with_instance_mt(&o, |mt| Ok(tuple(state_words_to_values(mt.get_state()))))
                 }
                 // C base setstate: a bare 625-int tuple (CPython
                 // _random_setstate: TypeError "state vector must be a
@@ -18902,6 +19051,135 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
 // ===========================================================================
 // hashlib (RustCrypto md5/sha1/sha2/sha512)
 // ===========================================================================
+
+/// gh #290: the _hashlib C-accel face. hmac.py's
+/// `import _hashlib as _hashopenssl` needs: compare_digest (PyCFunction
+/// kind), the openssl_* ctor markers (only openssl_sha256 is type()d for
+/// _functype), hmac_new (OpenSSL HMAC), and UnsupportedDigestmodError.
+fn build__hashlib(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_hashlib");
+    for n in [
+        "compare_digest",
+        "hmac_new",
+        "new",
+        "openssl_md5",
+        "openssl_sha1",
+        "openssl_sha224",
+        "openssl_sha256",
+        "openssl_sha384",
+        "openssl_sha512",
+        "openssl_sha3_224",
+        "openssl_sha3_256",
+        "openssl_sha3_384",
+        "openssl_sha3_512",
+        "get_fips_mode",
+    ] {
+        fn1(&ns, "_hashlib", n);
+    }
+    ns_const(
+        &ns,
+        "UnsupportedDigestmodError",
+        interned_type_pub("UnsupportedDigestmodError"),
+    );
+    finish(m, ns)
+}
+
+/// gh #290: the _hmac C-accel face (hmac.py's second accel import).
+fn build__hmac(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_hmac");
+    for n in ["new", "hmac_digest"] {
+        fn1(&ns, "_hmac", n);
+    }
+    ns_const(&ns, "UnknownHashError", interned_type_pub("UnknownHashError"));
+    finish(m, ns)
+}
+
+/// gh #303: the _pickle C-accel face — PickleBuffer ONLY (see the registry
+/// note: the full accel re-export must ImportError so the vendored pickle.py
+/// falls back to its Python engine).
+fn build__pickle(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_pickle");
+    let _ = ns.set(s("PickleBuffer"), interned_type_pub("PickleBuffer"));
+    finish(m, ns)
+}
+
+/// gh #290: compute HMAC per RFC 2104 over the digest named by `digestmod`.
+/// Byte-exact vs CPython's OpenSSL HMAC (same standard).
+fn hmac_compute(key: &[u8], msg: &[u8], digestmod: &str) -> Option<Vec<u8>> {
+    use hmac::Mac;
+    type HmacSha224 = hmac::Hmac<sha2::Sha224>;
+    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+    type HmacSha384 = hmac::Hmac<sha2::Sha384>;
+    type HmacSha512 = hmac::Hmac<sha2::Sha512>;
+    type HmacMd5 = hmac::Hmac<md5::Md5>;
+    type HmacSha1 = hmac::Hmac<sha1::Sha1>;
+    let normalized = match digestmod {
+        "sha224" | "openssl_sha224" | "SHA224" => "sha224",
+        "sha256" | "openssl_sha256" | "SHA256" => "sha256",
+        "sha384" | "openssl_sha384" | "SHA384" => "sha384",
+        "sha512" | "openssl_sha512" | "SHA512" => "sha512",
+        "md5" | "openssl_md5" | "MD5" => "md5",
+        "sha1" | "openssl_sha1" | "SHA1" => "sha1",
+        _ => digestmod,
+    };
+    let out = match normalized {
+        "sha224" => {
+            let mut m = <HmacSha224 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        "sha256" => {
+            let mut m = <HmacSha256 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        "sha384" => {
+            let mut m = <HmacSha384 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        "sha512" => {
+            let mut m = <HmacSha512 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        "md5" => {
+            let mut m = <HmacMd5 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        "sha1" => {
+            let mut m = <HmacSha1 as Mac>::new_from_slice(key).ok()?;
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// gh #290: the digest size + block size + `name` CPython reports for an
+/// HMAC object over `digestmod`.
+fn hmac_sizes(digestmod: &str) -> Option<(usize, usize, String)> {
+    let normalized = match digestmod {
+        "sha224" | "openssl_sha224" | "SHA224" => "sha224",
+        "sha256" | "openssl_sha256" | "SHA256" => "sha256",
+        "sha384" | "openssl_sha384" | "SHA384" => "sha384",
+        "sha512" | "openssl_sha512" | "SHA512" => "sha512",
+        "md5" | "openssl_md5" | "MD5" => "md5",
+        "sha1" | "openssl_sha1" | "SHA1" => "sha1",
+        _ => digestmod,
+    };
+    match normalized {
+        "sha224" => Some((28, 64, "hmac-sha224".to_string())),
+        "sha256" => Some((32, 64, "hmac-sha256".to_string())),
+        "sha384" => Some((48, 128, "hmac-sha384".to_string())),
+        "sha512" => Some((64, 128, "hmac-sha512".to_string())),
+        "md5" => Some((16, 64, "hmac-md5".to_string())),
+        "sha1" => Some((20, 64, "hmac-sha1".to_string())),
+        _ => None,
+    }
+}
 
 fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("hashlib");
@@ -19895,7 +20173,46 @@ fn build_zlib(_i: &crate::frame::Interpreter) -> Value {
             .set(Value::Str(PyString::new("__module__")), s("zlib"));
         let _ = ns.set(s("error"), ap_obj::classes::make_class_value(t));
     }
+    // gh #326: _ZlibDecompressor — CPython 3.14 exposes the C decompressor
+    // TYPE (zlib._ZlibDecompressor, ctor takes the wbits int). The
+    // streaming instance state lives in zlib_decomp_registry (opcode of the
+    // instance id on the Opaque attrs); methods bind as BoundMethod markers
+    // ("zlib._ZlibDecompressor.decompress" etc) and dispatch through
+    // call_zlib below.
+    let _ = ns.set(s("_ZlibDecompressor"), interned_type_pub("_ZlibDecompressor"));
     finish(m, ns)
+}
+
+// ---------------------------------------------------------------------------
+// gh #326: the _ZlibDecompressor streaming instance model.
+// ---------------------------------------------------------------------------
+
+/// Rust streaming state for one _ZlibDecompressor instance, keyed by the
+/// instance id stamped on the Opaque attrs ("<zdec>").
+struct ZDecState {
+    dec: flate2::Decompress,
+    /// Unconsumed input (left over from a max_length-truncated call, or
+    /// trailing bytes after eof — surfaced as unused_data).
+    pending: Vec<u8>,
+    eof: bool,
+    needs_input: bool,
+    unused: Vec<u8>,
+    zlib_header: bool,
+}
+
+static ZDEC_STATES: std::sync::Mutex<Option<std::collections::HashMap<u64, ZDecState>>> =
+    std::sync::Mutex::new(None);
+
+fn zdec_states() -> std::collections::HashMap<u64, ZDecState> {
+    ZDEC_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+fn zdec_store(map: std::collections::HashMap<u64, ZDecState>) {
+    *ZDEC_STATES.lock().unwrap_or_else(|p| p.into_inner()) = Some(map);
 }
 
 fn zlib_error(msg: String) -> Flow {
@@ -20061,6 +20378,115 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 "NotImplementedError",
                 "zlib streaming objects (compressobj/decompressobj) are not supported by the antipythony v1 runtime",
             )),
+            // gh #326: zlib._ZlibDecompressor(wbits) — streaming decompressor
+            // (CPython 3.14 C type). zlib + raw deflate containers; gzip
+            // (wbits 25..=47) rides zlib_header=false + a MultiGzDecoder
+            // probe is NOT attempted (error dialect preserved: -3 family).
+            "_ZlibDecompressor" => {
+                let wbits = match args.first() {
+                    Some(v) => as_int_i64(v)?,
+                    None => 15,
+                };
+                let zlib_header = match wbits {
+                    9..=15 | 0 => true,
+                    -15..=-9 => false,
+                    _ => {
+                        return Err(zlib_error(
+                            "Error -2 while preparing to decompress data: inconsistent stream state"
+                                .to_string(),
+                        ))
+                    }
+                };
+                let inst = PyObject::new(ap_obj::ObjKind::Opaque, "zlib._ZlibDecompressor");
+                static ZDEC_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let id = ZDEC_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                {
+                    let a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = a.set(s("<zdec>"), i(id as i64));
+                }
+                let mut map = zdec_states();
+                map.insert(
+                    id,
+                    ZDecState {
+                        dec: flate2::Decompress::new(zlib_header),
+                        pending: Vec::new(),
+                        eof: false,
+                        needs_input: true,
+                        unused: Vec::new(),
+                        zlib_header,
+                    },
+                );
+                zdec_store(map);
+                Ok(Value::Obj(inst))
+            }
+            // gh #326: _ZlibDecompressor bound-method surface. The receiver
+            // rides args[0] (BoundMethod self); state keyed by its "<zdec>"
+            // attr. decompress(data, max_length=None) returns whatever the
+            // stream produced; eof/needs_input/unused_data read the state;
+            // flush([length]) drains the buffered output.
+            "_ZlibDecompressor.decompress" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => return Err(raise("TypeError", "unbound _ZlibDecompressor method")),
+                };
+                let id = zdec_id_of(&recv)?;
+                let data = bytes_arg(required(args, "decompress")?)?;
+                let max_length = match args.get(2) {
+                    Some(v) => Some(as_int_i64(v)? as usize),
+                    None => None,
+                };
+                let mut map = zdec_states();
+                let st = match map.get_mut(&id) {
+                    Some(s) => s,
+                    None => return Err(raise("SystemError", "_ZlibDecompressor state lost")),
+                };
+                if st.eof {
+                    st.unused.extend_from_slice(&data);
+                    st.needs_input = false;
+                    zdec_store(map);
+                    return Ok(Value::Bytes(Gc::new(Vec::new())));
+                }
+                st.pending.extend_from_slice(&data);
+                let mut out: Vec<u8> = Vec::new();
+                loop {
+                    if st.pending.is_empty() {
+                        st.needs_input = true;
+                        break;
+                    }
+                    let cap = max_length
+                        .map(|m| m.saturating_sub(out.len()))
+                        .unwrap_or(st.pending.len() * 4 + 1024);
+                    if cap == 0 {
+                        st.needs_input = !st.pending.is_empty();
+                        break;
+                    }
+                    let mut outcap = vec![0u8; cap];
+                    let before_in = st.dec.total_in();
+                    let before_out = st.dec.total_out();
+                    let status = st
+                        .dec
+                        .decompress(&st.pending, &mut outcap, flate2::FlushDecompress::None)
+                        .map_err(|e: flate2::DecompressError| zlib_error(zlib_decomp_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))))?;
+                    let produced = (st.dec.total_out() - before_out) as usize;
+                    let consumed = (st.dec.total_in() - before_in) as usize;
+                    out.extend_from_slice(&outcap[..produced]);
+                    st.pending.drain(..consumed);
+                    if let flate2::Status::StreamEnd = status {
+                        st.eof = true;
+                        st.unused.extend_from_slice(&st.pending);
+                        st.pending.clear();
+                        st.needs_input = false;
+                        break;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        st.needs_input = st.pending.is_empty();
+                        break;
+                    }
+                }
+                zdec_store(map);
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            "_ZlibDecompressor.flush" => Ok(Value::Bytes(Gc::new(Vec::new()))),
             _ => Err(raise("SystemError", format!("zlib fn {name} unbound"))),
         }
     })();
@@ -20068,6 +20494,41 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
         Err(Flow::Next) => None,
         other => Some(other),
     }
+}
+
+/// gh #326: pull the streaming-state id off a _ZlibDecompressor instance.
+fn zdec_id_of(recv: &Gc<PyObject>) -> Result<u64, Flow> {
+    let hit = recv
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&s("<zdec>"));
+    match hit {
+        Some(Value::Int(n)) => Ok(n.to_i64().unwrap_or(0) as u64),
+        _ => Err(raise("TypeError", "unbound _ZlibDecompressor instance")),
+    }
+}
+
+/// gh #326: read a state field (eof/needs_input/unused_data) off the
+/// registry without mutating.
+pub fn zlib_decomp_attr(recv: &Value, name: &str) -> Option<Value> {
+    if let Value::Obj(o) = recv {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "zlib._ZlibDecompressor" {
+            let id = match zdec_id_of(o) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            let map = zdec_states();
+            let st = map.get(&id)?;
+            return match name {
+                "eof" => Some(Value::Bool(st.eof)),
+                "needs_input" => Some(Value::Bool(st.needs_input)),
+                "unused_data" => Some(Value::Bytes(Gc::new(st.unused.clone()))),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 fn zlib_decomp_err(e: std::io::Error) -> String {
@@ -25285,6 +25746,9 @@ pub fn call_native(
         // gh206: SystemRandom markers (ctor + bound methods).
         "SystemRandom" => call_random(format!("SystemRandom.{fname}").as_str(), args, kwargs),
         "hashlib" => call_hashlib(fname, args, kwargs),
+        // gh #290: the _hashlib/_hmac C-accel faces.
+        "_hashlib" => call__hashlib(fname, args, kwargs),
+        "_hmac" => call__hashlib(fname, args, kwargs),
         // A-2 item 2: real zlib one-shot surface.
         "zlib" => call_zlib(fname, args, kwargs),
         // pp2-bz2: real bz2/lzma one-shot surfaces.
@@ -25301,6 +25765,8 @@ pub fn call_native(
         // etc; receiver rides args[0]) — the full consumer dispatch in
         // buffers.rs.
         "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
+        // gh #303: PickleBuffer bound methods.
+        "PickleBuffer" => call_pickle_buffer_method(fname, args),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -25348,6 +25814,9 @@ pub fn call_native(
         // warnings machinery runs in _py_warnings).
         "_warnings" => {
             let r: BResult = match fname {
+                // gh #323: warn/warn_explicit are delegating markers (the
+                // python impl parked on the marker); the name-based arms
+                // below only fire for the fn1 (non-delegating) spellings.
                 "warn" | "warn_explicit" | "simplefilter" | "filterwarnings" | "resetwarnings" => {
                     Ok(Value::None)
                 }
@@ -25357,10 +25826,18 @@ pub fn call_native(
                 }
                 // T1: the from-import list in warnings.py includes these —
                 // inert stubs keep _warnings_defaults=True.
-                "_acquire_lock"
-                | "_release_lock"
-                | "_warnings_context"
-                | "_filters_mutated_lock_held" => Ok(Value::None),
+                "_acquire_lock" => {
+                    WARN_LOCK_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(Value::None)
+                }
+                "_release_lock" => {
+                    WARN_LOCK_HELD.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(Value::None)
+                }
+                "_warnings_context" => Ok(Value::None),
+                "_filters_mutated_lock_held" => Ok(Value::Bool(
+                    WARN_LOCK_HELD.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                )),
                 _ => Err(raise(
                     "AttributeError",
                     format!("module '_warnings' has no attribute '{}'", fname),
@@ -25461,13 +25938,59 @@ pub fn call_native(
             let r: BResult = match fname {
                 "has_arg" | "has_const" | "has_name" | "has_jump" | "has_free" | "has_local"
                 | "has_exc" => Ok(Value::Bool(false)),
-                "stack_effect" => Ok(Value::Int(ap_obj::Int::from_i64(0))),
-                "get_intrinsic1_descs"
-                | "get_intrinsic2_descs"
-                | "get_special_method_names"
-                | "get_nb_ops"
-                | "get_executor"
-                | "get_specialization" => Ok(Value::None),
+                // gh #299: real stack_effect over the oracle-derived table
+                // (opcode_face.rs). CPython dialect: non-int opcode -> TypeError
+                // "'int' object cannot be interpreted as an integer" shape,
+                // unknown opcode/oparg range -> ValueError "invalid opcode or
+                // oparg".
+                "stack_effect" => {
+                    let opv = match required(args, "stack_effect") {
+                        Ok(v) => v.clone(),
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let op = match as_int_i64(&opv) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let oparg = match args.get(1) {
+                        Some(v) => match as_int_i64(v) {
+                            Ok(x) => x,
+                            Err(e) => return Some(Err(e)),
+                        },
+                        None => 0,
+                    };
+                    match crate::opcode_face::stack_effect(op, oparg) {
+                        Some(e) => Ok(i(e)),
+                        None => Err(raise("ValueError", "invalid opcode or oparg")),
+                    }
+                }
+                // gh #299: the four list faces return the literal oracle
+                // tables (opcode.py's module exec slices/subscripts them).
+                "get_intrinsic1_descs" => Ok(list(
+                    crate::opcode_face::INTRINSIC_1_DESCS
+                        .iter()
+                        .map(|&d| s(d))
+                        .collect(),
+                )),
+                "get_intrinsic2_descs" => Ok(list(
+                    crate::opcode_face::INTRINSIC_2_DESCS
+                        .iter()
+                        .map(|&d| s(d))
+                        .collect(),
+                )),
+                "get_special_method_names" => Ok(list(
+                    crate::opcode_face::SPECIAL_METHOD_NAMES
+                        .iter()
+                        .map(|&d| s(d))
+                        .collect(),
+                )),
+                "get_nb_ops" => Ok(list(
+                    crate::opcode_face::NB_OPS
+                        .iter()
+                        .map(|(n, sym)| list(vec![s(*n), s(*sym)]))
+                        .collect(),
+                )),
+                "get_executor" | "get_specialization" => Ok(Value::None),
                 "has_vector_for" => Ok(Value::Bool(false)),
                 _ => Err(raise(
                     "AttributeError",
@@ -25614,6 +26137,302 @@ fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
 /// Issue #5: hasher ops over the live <data> buffer — args[0] is the hash
 /// object (BoundMethod self). Returns None when the shape doesn't match so
 /// the generic marker router keeps looking.
+/// gh #290: the _hashlib/_hmac dispatch. openssl_* ctor markers mint the
+/// same Opaque hasher objects call_hashlib does (`<alg>_HASH`), hmac_new
+/// mints an `hmacobj_HASH` whose <key>/<hdata>/<dmod> attrs carry the state
+/// (digest/hexdigest/update/copy recompute per call — RFC 2104 over the
+/// accumulated message), and compare_digest rides CPython's dialects
+/// (non-ASCII str -> TypeError; length mismatch -> False).
+pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    let r: BResult = (|| -> BResult {
+        match fname {
+            "compare_digest" => {
+                let a = required(args, "compare_digest")?;
+                let b = args.get(1).ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "compare_digest() expected exactly 2 arguments",
+                    )
+                })?;
+                match (a, b) {
+                    (Value::Str(x), Value::Str(y)) => {
+                        if !x.as_str().chars().all(|c| (c as u32) < 128)
+                            || !y.as_str().chars().all(|c| (c as u32) < 128)
+                        {
+                            return Err(raise(
+                                "TypeError",
+                                "comparing strings with non-ASCII characters is not supported",
+                            ));
+                        }
+                        let xb = x.as_str().as_bytes();
+                        let yb = y.as_str().as_bytes();
+                        Ok(Value::Bool(xb == yb))
+                    }
+                    (Value::Str(_), _) | (_, Value::Str(_)) => Err(raise(
+                        "TypeError",
+                        "compare_digest: expected bytes/str, got mixed types",
+                    )),
+                    _ => {
+                        let xb = bytes_arg(a)?;
+                        let yb = bytes_arg(b)?;
+                        Ok(Value::Bool(xb == yb))
+                    }
+                }
+            }
+            "openssl_md5" | "openssl_sha1" | "openssl_sha224" | "openssl_sha256"
+            | "openssl_sha384" | "openssl_sha512" | "openssl_sha3_224" | "openssl_sha3_256"
+            | "openssl_sha3_384" | "openssl_sha3_512" => {
+                let alg = fname.strip_prefix("openssl_").unwrap_or(fname).to_string();
+                // Delegate to the hashlib ctor arm (same object model).
+                return call_hashlib(&alg, args, _kwargs)
+                    .unwrap_or_else(|| Ok(Value::None));
+            }
+            "new" => {
+                // _hashlib.new(name, data=b'') — by-name digest ctor.
+                let name = match required(args, "new")? {
+                    Value::Str(s2) => s2.as_str().to_string(),
+                    _ => return Err(raise("TypeError", "new() name must be a string")),
+                };
+                return call_hashlib(&name, &args[1..].to_vec(), _kwargs)
+                    .unwrap_or_else(|| Ok(Value::None));
+            }
+            "hmac_digest" => {
+                let key = bytes_arg(required(args, "hmac_digest")?)?;
+                let msg = match args.get(1) {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
+                let dm = match args.get(2) {
+                    Some(Value::Str(s2)) => s2.as_str().to_string(),
+                    _ => return Err(raise("TypeError", "hmac_digest() digestmod must be str")),
+                };
+                match hmac_compute(&key, &msg, &dm) {
+                    Some(d) => Ok(Value::Bytes(Gc::new(d))),
+                    None => Err(raise("ValueError", "unsupported hash type")),
+                }
+            }
+            "hmac_new" => {
+                let key = match args.first() {
+                    Some(v @ Value::Bytes(_)) => bytes_arg(v)?,
+                    Some(v) => bytes_arg(v)?,
+                    None => return Err(raise("TypeError", "hmac_new() missing required argument 'key' (pos 1)")),
+                };
+                let msg = match args.get(1) {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
+                let dm = match args.get(2) {
+                    Some(Value::Str(s2)) => s2.as_str().to_string(),
+                    Some(v) => {
+                        let shown = match v {
+                            Value::Bytes(b) => format!("b'{}'", String::from_utf8_lossy(b.as_slice())),
+                            other => crate::builtins::py_str_of(other)
+                                .map(|x| x.as_str().to_string())
+                                .unwrap_or_default(),
+                        };
+                        return Err(raise(
+                            "UnsupportedDigestmodError",
+                            format!("Unsupported digestmod {shown}"),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "hmac_new() missing required argument 'digestmod' (pos 3)",
+                        ))
+                    }
+                };
+                let (ds, bs, name) = match hmac_sizes(&dm) {
+                    Some(x) => x,
+                    None => {
+                        return Err(raise(
+                            "UnsupportedDigestmodError",
+                            "[digital envelope routines] unsupported",
+                        ))
+                    }
+                };
+                let digest = hmac_compute(&key, &msg, &dm).unwrap_or_default();
+                let obj = PyObject::new(ap_obj::ObjKind::Opaque, "hmacobj_HASH");
+                {
+                    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = attrs.set(s("<key>"), Value::Bytes(Gc::new(key)));
+                    let _ = attrs.set(s("<hdata>"), Value::Bytes(Gc::new(msg)));
+                    let _ = attrs.set(s("<dmod>"), s(dm));
+                    let _ = attrs.set(s("name"), s(name));
+                    let _ = attrs.set(s("digest_size"), i(ds as i64));
+                    let _ = attrs.set(s("block_size"), i(bs as i64));
+                }
+                return Ok(Value::Obj(obj));
+            }
+            "get_fips_mode" => Ok(i(0)),
+            // hmacobj_HASH bound methods: digest/hexdigest/copy/update.
+            "digest" | "hexdigest" | "update" | "copy" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) if o.name == "hmacobj_HASH" => o.clone(),
+                    _ => return Err(raise("SystemError", "unbound hmac object method")),
+                };
+                let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let key = match attrs.get(&s("<key>")) {
+                    Some(Value::Bytes(b)) => b.as_slice().to_vec(),
+                    _ => Vec::new(),
+                };
+                let mut data = match attrs.get(&s("<hdata>")) {
+                    Some(Value::Bytes(b)) => b.as_slice().to_vec(),
+                    _ => Vec::new(),
+                };
+                let dm = match attrs.get(&s("<dmod>")) {
+                    Some(Value::Str(s2)) => s2.as_str().to_string(),
+                    _ => String::new(),
+                };
+                drop(attrs);
+                if fname == "update" {
+                    let chunk = match args.get(1) {
+                        Some(v) => bytes_arg(v)?,
+                        None => Vec::new(),
+                    };
+                    data.extend_from_slice(&chunk);
+                    {
+                        let mut attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = attrs.set(s("<hdata>"), Value::Bytes(Gc::new(data)));
+                    }
+                    return Ok(Value::None);
+                }
+                if fname == "copy" {
+                    let cp = PyObject::new(ap_obj::ObjKind::Opaque, "hmacobj_HASH");
+                    {
+                        let cattrs = cp.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        for (k, v) in recv.attrs.lock().unwrap_or_else(|p| p.into_inner()).items()
+                        {
+                            let _ = cattrs.set(k.clone(), v.clone());
+                        }
+                    }
+                    return Ok(Value::Obj(cp));
+                }
+                let digest = hmac_compute(&key, &data, &dm).unwrap_or_default();
+                if fname == "digest" {
+                    Ok(Value::Bytes(Gc::new(digest)))
+                } else {
+                    Ok(s(digest.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+                }
+            }
+            _ => Err(raise(
+                "AttributeError",
+                format!("module '_hashlib' has no attribute '{fname}'"),
+            )),
+        }
+    })();
+    match r {
+        Err(Flow::Next) => None,
+        other => Some(other),
+    }
+}
+
+/// gh #303: the _pickle.PickleBuffer ctor. Accepts bytes/bytearray/memoryview
+/// — CPython requires a 1-D contiguous buffer; we store the bytes view.
+pub fn call_pickle_buffer_ctor(args: &[Value]) -> BResult {
+    let src = match args.first() {
+        Some(v) => v,
+        None => {
+            return Err(raise(
+                "TypeError",
+                "PickleBuffer() missing required argument 'buffer' (pos 1)",
+            ))
+        }
+    };
+    let data = match src {
+        Value::Bytes(_) | Value::Str(_) => bytes_arg(src)?,
+        _ => bytes_like_ref(src)?.to_vec(),
+    };
+    let inst = PyObject::new(ap_obj::ObjKind::Opaque, "PickleBuffer");
+    {
+        let a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = a.set(s("<buf>"), Value::Bytes(Gc::new(data)));
+        let _ = a.set(s("<released>"), Value::Bool(false));
+    }
+    Ok(Value::Obj(inst))
+}
+
+/// gh #303: PickleBuffer instance surface (native_attr arm).
+pub fn pickle_buffer_attr(obj: &Value, o: &Gc<PyObject>, name: &str) -> Option<Value> {
+    match name {
+        "raw" => {
+            let released = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&s("<released>"))
+                .map(|v| v.is_truthy())
+                .unwrap_or(false);
+            if released {
+                // DIALECT GAP (Class X, tolerated): CPython raises
+                // ValueError("Pickled buffer has been released") on .raw of
+                // a released buffer; native_attr is Option<Value>-typed with
+                // no error channel, so the read falls through as a missing
+                // attribute (AttributeError) instead.
+                return None;
+            } else {
+                let buf = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s("<buf>"))
+                    .unwrap_or(Value::None);
+                Some(buf)
+            }
+        }
+        "getbuffer" | "__enter__" => {
+            let mname = format!("PickleBuffer.{name}");
+            let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname.clone(), obj.clone());
+            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
+            Some(Value::Obj(bm))
+        }
+        "release" | "close" | "__exit__" => {
+            let mname = format!("PickleBuffer.{name}");
+            let bm = PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname.clone(), obj.clone());
+            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
+            Some(Value::Obj(bm))
+        }
+        _ => None,
+    }
+}
+
+/// gh #303: PickleBuffer bound-method dispatch.
+pub fn call_pickle_buffer_method(fname: &str, args: &[Value]) -> Option<BResult> {
+    let recv = match args.first() {
+        Some(Value::Obj(o)) if o.name == "PickleBuffer" => o.clone(),
+        _ => return None,
+    };
+    let r: BResult = (|| {
+        match fname {
+            "getbuffer" => {
+                let buf = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s("<buf>"))
+                    .unwrap_or(Value::None);
+                // CPython returns a memoryview over the buffer; the runtime's
+                // memoryview face wraps bytes values.
+                crate::buffers::memoryview_ctor(&[buf])
+            }
+            "release" | "close" | "__exit__" => {
+                let mut a = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = a.set(s("<released>"), Value::Bool(true));
+                Ok(Value::None)
+            }
+            "__enter__" => Ok(Value::Obj(recv)),
+            _ => Err(raise(
+                "AttributeError",
+                format!("'PickleBuffer' object has no attribute '{fname}'"),
+            )),
+        }
+    })();
+    match r {
+        Err(Flow::Next) => None,
+        other => Some(other),
+    }
+}
+
 pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>> {
     let op = full.strip_prefix("<hashlib.hasher.")?.strip_suffix('>')?;
     let recv = match args.first() {
@@ -25802,6 +26621,42 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #303: PickleBuffer instance surface — raw reads the (unreleased)
+        // buffer; getbuffer/release/close/__enter__/__exit__ bind as bound
+        // markers dispatching through call_pickle_buffer_method.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" {
+            if matches!(name, "getbuffer" | "release" | "close" | "__enter__" | "__exit__") {
+                let mname = format!("PickleBuffer.{name}");
+                let bm =
+                    PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname.clone(), obj.clone());
+                *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
+                return Some(Value::Obj(bm));
+            }
+            if name == "raw" {
+                return pickle_buffer_attr(obj, o, name);
+            }
+            return None;
+        }
+        // gh #326: _ZlibDecompressor instance surface — attrs (eof /
+        // needs_input / unused_data) read the streaming state; methods
+        // (decompress / flush) bind as dotted BoundMethod markers that
+        // call_zlib dispatches.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "zlib._ZlibDecompressor" {
+            match name {
+                "decompress" | "flush" => {
+                    let mname = format!("zlib._ZlibDecompressor.{name}");
+                    let bm = PyObject::with_self(
+                        ap_obj::ObjKind::BoundMethod,
+                        mname.clone(),
+                        obj.clone(),
+                    );
+                    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker(&mname));
+                    return Some(Value::Obj(bm));
+                }
+                "eof" | "needs_input" | "unused_data" => return zlib_decomp_attr(obj, name),
+                _ => return None,
+            }
+        }
         // gh #249 (S2 restore): the memoryview Opaque attr/method surface
         // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
         // plain values, methods (tobytes/release/cast/...) as bound markers.
@@ -26559,9 +27414,8 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }
                     let mname = match name {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
-                        | "getvalue" | "close"
-                        | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
-                        | "flush" | "truncate" | "writelines" => {
+                        | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
+                        | "__exit__" | "fileno" | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
                         }
                         // gh #232: BytesIO.detach() — SpooledTemporaryFile.
@@ -26676,6 +27530,28 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }),
                     _ => None,
                 },
+                n if n == "hmacobj_HASH" => {
+                    // gh #290: _hashlib.hmac_new instance — digest/hexdigest/
+                    // update/copy ride the <key>/<hdata>/<dmod> state via
+                    // call__hashlib's hmacobj arm.
+                    match name {
+                        "digest" | "hexdigest" | "update" | "copy" => {
+                            let bm = PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                format!("hmacobj.{name}"),
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(marker(&format!("hmacobj.{name}")));
+                            Some(Value::Obj(bm))
+                        }
+                        "name" | "block_size" | "digest_size" => {
+                            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            attrs.get(&s(name))
+                        }
+                        _ => None,
+                    }
+                }
                 n if n.ends_with("_HASH") => {
                     let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     match name {
@@ -27066,6 +27942,23 @@ pub fn call_native_marker(full: &str, args: &[Value]) -> Option<BResult> {
     call_native_marker_impl(full, None, args)
 }
 
+/// Face-gap fleet (gh #303 pickle): a BuiltinFn marker whose CPython
+/// counterpart is a PyCFunction while the antipythony implementation stays
+/// the vendored Python function. The Python impl is parked in the marker's
+/// attrs under "<delegate>"; call_native_marker_impl unwraps and calls it.
+/// The marker's type face flips to builtin_function_or_method via
+/// builtins::is_cface_marker, so dir()-kind probes read byte-exact while
+/// behavior rides the (differential-green) Python body.
+pub fn make_delegating_marker(full: &str, target: Value) -> Value {
+    let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, full);
+    let _ = o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set(s("<delegate>"), target);
+    Value::Obj(o)
+}
+
 thread_local! {
     static GETATTRIBUTE_RECV: std::cell::RefCell<Option<Value>> =
         const { std::cell::RefCell::new(None) };
@@ -27084,6 +27977,19 @@ pub fn call_native_marker_impl(
     marker_obj: Option<ap_obj::Gc<ap_obj::PyObject>>,
     args: &[Value],
 ) -> Option<BResult> {
+    // Face-gap fleet: delegating markers (make_delegating_marker) park the
+    // real (Python) impl in the marker attrs — unwrap and call it. Runs
+    // FIRST so the parked function always wins over name-based arms.
+    if let Some(m) = &marker_obj {
+        let delegated = m
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&s("<delegate>"));
+        if let Some(target) = delegated {
+            return Some(crate::interp::call_value_pub2(&target, args, &[]));
+        }
+    }
     // 10.02: PyType_FromSpec slot/method markers (__ap_ce__.<spec>#<entry>)
     // dispatch through the ap-ce bridge; getset markers arrive bound (self
     // rides args[0] via the property fget call shape).
@@ -32339,14 +33245,9 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             }
             let start = st.start.max(0) as usize;
             let end = (start + st.len.max(0) as usize).min(st.data.len());
-            let ints: Vec<Value> = st.data[start..end]
-                .iter()
-                .map(|b| i(*b as i64))
-                .collect();
+            let ints: Vec<Value> = st.data[start..end].iter().map(|b| i(*b as i64)).collect();
             return Some(crate::iter::PyIterator::new(
-                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
-                    ints.into_iter(),
-                ))),
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
             ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element

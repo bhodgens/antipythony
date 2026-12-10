@@ -2562,6 +2562,54 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
 }
 
 /// type(v) / type(name, bases, dict) — the 3-arg form is 02.03; v0 raises.
+/// Face-gap fleet: module-face C fn markers whose CPython counterpart is a
+/// PyCFunction (type name builtin_function_or_method). Explicit allow-list —
+/// the dotted-marker shape is shared with ctor markers (json.JSONDecoder,
+/// random.Random, typing.Union) that must NOT flip. Kept in sync with the
+/// face-gap issues (#290 hmac, #295 json, #299 opcode, #303 pickle, #310
+/// secrets, #323 warnings, #324 weakref, #326 zlib); struct.pack/unpack ride
+/// along because CPython's pickle face re-exports them (gh #303).
+pub fn is_cface_marker(name: &str) -> bool {
+    matches!(
+        name,
+        // gh #290 hmac — compare_digest arrives as the _hashopenssl re-export
+        "_hashlib.compare_digest"
+            | "hmac.compare_digest"
+            // gh #326 zlib one-shot face
+            | "zlib.compress"
+            | "zlib.decompress"
+            | "zlib.adler32"
+            | "zlib.crc32"
+            | "zlib.compressobj"
+            | "zlib.decompressobj"
+            // gh #299 opcode — stack_effect re-export through opcode.py
+            | "_opcode.stack_effect"
+            // gh #323 warnings — C warn() face
+            | "_warnings.warn"
+            | "_warnings.warn_explicit"
+            | "_warnings._filters_mutated_lock_held"
+            // gh #324 weakref — _weakref C accel re-exports
+            | "weakref.getweakrefcount"
+            | "weakref.getweakrefs"
+            | "weakref.proxy"
+            | "weakref._remove_dead_weakref"
+            | "_weakref.getweakrefcount"
+            | "_weakref.getweakrefs"
+            | "_weakref.proxy"
+            | "_weakref.ref"
+            | "_weakref._remove_dead_weakref"
+            // gh #303 pickle — dump/dumps/load/loads re-export + struct pair
+            | "pickle.dump"
+            | "pickle.dumps"
+            | "pickle.load"
+            | "pickle.loads"
+            | "struct.pack"
+            | "struct.unpack"
+            // gh #310 secrets — compare_digest re-export through hmac
+            | "secrets.compare_digest"
+    )
+}
+
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     match args.len() {
         0 => Err(raise("TypeError", "type() takes 1 or 3 arguments")),
@@ -2777,6 +2825,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o)
                     if o.kind == ap_obj::ObjKind::BoundMethod
                         && o.name.starts_with("<hashlib.") =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326):
+                // module-face C functions are fn1-minted dotted markers
+                // ("<mod>.<name>"); CPython answers builtin_function_or_method
+                // for exactly these. The set is an explicit allow-list, NOT a
+                // shape rule — ctor markers that share the dotted shape
+                // (json.JSONDecoder, typing.Union, random.Random) keep the
+                // marker "function"/type faces the corpus pins depend on.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && is_cface_marker(&o.name) =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
                     return Ok(t);
