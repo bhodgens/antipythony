@@ -11156,6 +11156,61 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
             }
         }
     }
+    // Class-1 (gh #327): these os faces are pure-Python DEFS in CPython's
+    // os.py (`def execl(...)`, `def walk(...)`, ...) — the native marker
+    // faces must report `function`, not builtin_function_or_method. The
+    // post-mint kind_override (object.rs; 2 = report `function`) re-kinds
+    // them without touching the immutable kind field (call dispatch is
+    // kind-agnostic — the marker call arm routes by name).
+    const OS_PY_DEF_FACES: &[&str] = &[
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execvp",
+        "execvpe",
+        "fdopen",
+        "fsdecode",
+        "fsencode",
+        "fwalk",
+        "get_exec_path",
+        "getenv",
+        "getenvb",
+        "makedirs",
+        "popen",
+        "reload_environ",
+        "removedirs",
+        "renames",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "walk",
+    ];
+    for n in OS_PY_DEF_FACES {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // Class-3 posture (gh #327): os.abc/os.st/os.sys are MODULE attrs in
+    // CPython (os.py `import abc, sys` + the stat alias) — bind the real
+    // modules over the fn1 markers. Dispatch is unaffected (call_os is
+    // name-keyed), only the type face changes.
+    if let Some(interp) = current_interp() {
+        for (attr, mod_name) in [("abc", "abc"), ("st", "stat"), ("sys", "sys")] {
+            if let Ok(mv) = crate::importer::import_module(&interp, mod_name) {
+                let _ = ns.set(s(attr), mv);
+            }
+        }
+    }
+    // Class-1 (gh #327): os.GenericAlias IS types.GenericAlias (a type,
+    // not a function) — same interned Type face io.GenericAlias binds.
+    let _ = ns.set(s("GenericAlias"), interned_type_pub("GenericAlias"));
     // Supports_* sets: frozensets with honest membership (gh #230 posture:
     // vendored shutil evaluates {os.open,...} <= os.supports_dir_fd — a
     // set<=list raises TypeError mid-exec). The fn names listed above are
@@ -23632,9 +23687,14 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(n), interned_type_pub(n));
     }
-    for n in ["open", "text_encoding", "IncrementalNewlineDecoder"] {
+    for n in ["open", "text_encoding"] {
         fn1(&ns, "io", n);
     }
+    // Class-1 (gh #327): IncrementalNewlineDecoder is a CLASS in CPython
+    // (io.py `class IncrementalNewlineDecoder(TextIOBase)`) — mint the
+    // interned Type face; construction routes through call_type_ctor to
+    // the same make_stream the fn1 marker arm used.
+    let _ = ns.set(s("IncrementalNewlineDecoder"), interned_type_pub("IncrementalNewlineDecoder"));
     for t in [
         "IOBase",
         "RawIOBase",
@@ -23666,6 +23726,12 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(s("Reader"), interned_type_pub("Reader"));
     let _ = ns.set(s("Writer"), interned_type_pub("Writer"));
     finish(m, ns)
+}
+
+/// Class-1 (gh #327) ctor seam: the interned `IncrementalNewlineDecoder`
+/// Type face constructs the same stream Opaque the fn1 marker arm minted.
+pub fn make_stream_pub(kind: &str) -> Value {
+    make_stream(kind, Vec::new(), None)
 }
 
 fn make_stream(kind: &str, data: Vec<u8>, encoding: Option<String>) -> Value {

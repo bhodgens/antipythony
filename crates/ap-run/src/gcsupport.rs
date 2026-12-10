@@ -945,9 +945,12 @@ pub fn build_weakref_module_pub() -> Value {
     // of the ref type — construction produces the same token.
     let _ = ns.set(s("KeyedRef"), ref_type);
     let _ = ns.set(s("proxy"), marker("weakref.proxy"));
-    for n in ["getweakrefcount", "getweakrefs", "finalize"] {
+    // Class-1 (gh #327): weakref.finalize is a CLASS in CPython (repr
+    // <class 'weakref.finalize'>); getweakrefcount/getweakrefs stay fns.
+    for n in ["getweakrefcount", "getweakrefs"] {
         let _ = ns.set(s(n), marker(&format!("weakref.{n}")));
     }
+    let _ = ns.set(s("finalize"), interned_type_pub("finalize"));
     let proxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "ProxyType"));
     let cproxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "CallableProxyType"));
     let _ = ns.set(s("ProxyType"), proxy_type.clone());

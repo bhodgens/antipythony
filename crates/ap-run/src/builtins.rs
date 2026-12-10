@@ -5605,6 +5605,14 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
                 Some("<class 'functools._lru_cache_wrapper'>".to_string());
         }
     }
+    // Class-1 (gh #327): os/io.GenericAlias IS types.GenericAlias —
+    // repr stays module-qualified <class 'types.GenericAlias'>.
+    if name == "GenericAlias" {
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 'types.GenericAlias'>".to_string());
+        }
+    }
     // Class-1b (gh #327): _collections_abc-backed stub classes mint THROUGH
     // ABCMeta in CPython — install the metaclass so type(name) answers it
     // (classes.rs `__class__` arm returns the metaclass value when set).

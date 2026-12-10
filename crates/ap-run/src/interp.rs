@@ -11151,6 +11151,20 @@ fn call_type_ctor(
         return crate::gcsupport::call_weakref(name, args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
     }
+    // Class-1 (gh #327): weakref.finalize is a CLASS — the interned Type
+    // face calls through the gcsupport finalize ctor.
+    if name == "finalize" {
+        return crate::gcsupport::call_weakref(name, args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // Class-1 (gh #327): io.IncrementalNewlineDecoder is a CLASS — the
+    // interned Type face constructs the same stream Opaque the marker arm
+    // minted.
+    if name == "IncrementalNewlineDecoder" {
+        return Ok(crate::builtins_modules::make_stream_pub(
+            "IncrementalNewlineDecoder",
+        ));
+    }
     // Interned type objects double as the builtin callables (bool/str/int
     // ...); route class-protocol subjects through the 02.03 layer first.
     if matches!(
