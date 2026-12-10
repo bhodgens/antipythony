@@ -5153,6 +5153,28 @@ fn eval_compare_body(
 ) -> Result<bool, Flow> {
     // Bound methods == by (__func__, __self__) (S-03-21; c024).
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
+        // (CPython namedtuple inherits tuple.__eq__); the identity default
+        // answers False for distinct instances of equal value.
+        if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
+            if a.kind == ap_obj::ObjKind::NamedTuple && b.kind == ap_obj::ObjKind::NamedTuple {
+                let vals_of = |o: &ap_obj::PyObject| -> Option<Vec<Value>> {
+                    o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<values>")))
+                        .map(|v| match v {
+                            Value::List(l) => l.items().to_vec(),
+                            other => vec![other.clone()],
+                        })
+                };
+                if let (Some(xs), Some(ys)) = (vals_of(a), vals_of(b)) {
+                    let eq = xs.len() == ys.len()
+                        && xs.iter().zip(ys.iter()).all(|(x, y)| ap_obj::ops::eq(x, y));
+                    return Ok(if op == CmpOp::Eq { eq } else { !eq });
+                }
+            }
+        }
         if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
             if a.kind == ap_obj::ObjKind::BoundMethod && b.kind == ap_obj::ObjKind::BoundMethod {
                 let funcs_eq = match (
@@ -5265,6 +5287,66 @@ fn eval_compare_body(
                     _ => unreachable!(),
                 };
                 return Ok(b);
+            }
+        }
+    }
+    // gh #309: vendored namedtuple instances (sched.Event) inherit
+    // tuple.__lt__ in CPython — elementwise ordering, NOT a TypeError.
+    // Try the namedtuple conversion first; fall through to the reject
+    // when neither side is a vendored namedtuple.
+    if matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE) {
+        let to_tuple = |o: &ap_obj::PyObject| -> Option<Value> {
+            if o.kind != ap_obj::ObjKind::UserInstance {
+                return None;
+            }
+            let t = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())?;
+            let mut fields = t
+                .dict
+                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
+            if fields.is_none() {
+                for m in t.mro.lock().unwrap().iter() {
+                    if let Some(v) = m
+                        .dict
+                        .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")))
+                    {
+                        fields = Some(v);
+                        break;
+                    }
+                }
+            }
+            let fields = fields?;
+            let Value::List(fl) = fields else {
+                return None;
+            };
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut items = Vec::with_capacity(fl.items().len());
+            for fv in fl.items().iter() {
+                if let Value::Str(fname) = fv {
+                    let v = attrs
+                        .get(&Value::Str(PyString::new(fname.as_str().to_string())))?;
+                    items.push(v.clone());
+                } else {
+                    return None;
+                }
+            }
+            Some(Value::Tuple(Gc::new(Tuple(items))))
+        };
+        if let (Value::Obj(lo), Value::Obj(ro)) = (left, right) {
+            if let (Some(lt), Some(rt)) = (to_tuple(lo), to_tuple(ro)) {
+                let ord = ap_obj::dict::values_cmp(&lt, &rt).map_err(Flow::from_py)?;
+                use std::cmp::Ordering as CmpOrdering;
+                return Ok(match op {
+                    CmpOp::Lt => ord == CmpOrdering::Less,
+                    CmpOp::LtE => ord != CmpOrdering::Greater,
+                    CmpOp::Gt => ord == CmpOrdering::Greater,
+                    CmpOp::GtE => ord != CmpOrdering::Less,
+                    _ => unreachable!(),
+                });
             }
         }
     }
@@ -5397,17 +5479,89 @@ fn eval_compare_body(
             // CPython: version_info IS a tuple; compare over the <values>.
             if let Value::Obj(o) = left {
                 if o.kind == ap_obj::ObjKind::NamedTuple {
-                    if let Some(vals) = o
+                    let vals = o
                         .attrs
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(&Value::Str(PyString::new("<values>")))
-                    {
+                        .or_else(|| {
+                            // gh #309: vendored namedtuple instances carry
+                            // field values as instance attrs (the class has
+                            // __ap_namedtuple_fields__), not a <values> list.
+                            // Same tuple semantics — CPython namedtuple
+                            // inherits tuple.__lt__.
+                            let t = o
+                                .type_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .and_then(|w| w.upgrade())?;
+                            let mut fields = t
+                                .dict
+                                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
+                            if fields.is_none() {
+                                for m in t.mro.lock().unwrap().iter() {
+                                    if let Some(v) = m
+                                        .dict
+                                        .get(&Value::Str(PyString::new(
+                                            "__ap_namedtuple_fields__"
+                                        )))
+                                    {
+                                        fields = Some(v);
+                                        break;
+                                    }
+                                }
+                            }
+                            let fields = fields?;
+                            let Value::List(fl) = fields else {
+                                return None;
+                            };
+                            let attrs =
+                                o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut items = Vec::with_capacity(fl.items().len());
+                            for fv in fl.items().iter() {
+                                if let Value::Str(fname) = fv {
+                                    items.push(
+                                        attrs
+                                            .get(&Value::Str(PyString::new(
+                                                fname.as_str().to_string()
+                                            )))?
+                                            .clone(),
+                                    );
+                                } else {
+                                    return None;
+                                }
+                            }
+                            Some(Value::Tuple(Gc::new(Tuple(items))))
+                        });
+                    if let Some(vals) = vals {
                         let tup = Value::Tuple(Gc::new(Tuple(match vals {
                             Value::List(l) => l.items().to_vec(),
                             other => vec![other.clone()],
                         })));
-                        let ord = ap_obj::dict::values_cmp(&tup, right).map_err(Flow::from_py)?;
+                        // gh #309: right may be another namedtuple instance
+                        // (sched heapq pops compare Event<Event>) — normalize
+                        // to its tuple form too, else values_cmp compares a
+                        // tuple against an opaque Obj and answers non-Less.
+                        let right_cmp = match right {
+                            Value::Obj(ro2)
+                                if ro2.kind == ap_obj::ObjKind::NamedTuple =>
+                            {
+                                ro2.attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("<values>")))
+                                    .map(|v| match v {
+                                        Value::List(l) => {
+                                            Value::Tuple(Gc::new(Tuple(l.items().to_vec())))
+                                        }
+                                        other => Value::Tuple(Gc::new(Tuple(vec![other.clone()]))),
+                                    })
+                                    .unwrap_or_else(|| right.clone())
+                            }
+                            _ => right.clone(),
+                        };
+                        let ord = ap_obj::dict::values_cmp(&tup, &right_cmp).map_err(Flow::from_py)?;
                         return Ok(match op {
                             CmpOp::Lt => ord == Ordering::Less,
                             CmpOp::LtE => ord != Ordering::Greater,

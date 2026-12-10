@@ -3603,8 +3603,8 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "02ffe5d08e3c2f5e6cc3573e6516701241e0413d0828afd5954fdfe9c79d4686"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: private impl-class name (no bare `mappingproxy` module face name, CPython-exact dir()) and a CapsuleType fallback class."
+deviated_sha256 = "456eb3d09086d0ea5e3b16ddfe20d7554809c5a81cb68c401c9180822f365cf0"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins')."
 
 [[file]]
 path = "typing.py"

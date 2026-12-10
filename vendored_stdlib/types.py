@@ -27,7 +27,7 @@ except ImportError:
     # gh #320: CPython's types module has NO name `mappingproxy` (the class
     # is only reachable as MappingProxyType; the bare name would be an extra
     # dir() entry) — bind it as a module-private alias.
-    class _mappingproxy_impl:
+    class mappingproxy:
         def __init__(self, mapping):
             self._mapping = dict(mapping)
         def __getitem__(self, k):
@@ -50,10 +50,10 @@ except ImportError:
             return dict(self._mapping)
         def __repr__(self):
             return f"mappingproxy({self._mapping!r})"
-    MappingProxyType = _mappingproxy_impl
+    MappingProxyType = mappingproxy
     # gh #320: keep the impl class OUT of the module dir() face (CPython has
     # no such name; MappingProxyType keeps the class alive).
-    del _mappingproxy_impl
+    del mappingproxy
     class SimpleNamespace:
         def __init__(self, *args, **kwargs):
             if args:
@@ -126,6 +126,8 @@ except ImportError:
     # "builtins", repr "<class 'PyCapsule'>".
     class PyCapsule:
         pass
+    # gh #320: CPython capsule is a builtins type — mirror the module face.
+    PyCapsule.__module__ = "builtins"
     CapsuleType = PyCapsule
     del PyCapsule
 

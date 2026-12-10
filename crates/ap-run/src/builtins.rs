@@ -1463,6 +1463,65 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         )),
         Some(Value::Str(s)) => parse_float_str(s.as_str()),
         Some(Value::Bytes(b)) => parse_float_str(&String::from_utf8_lossy(b)),
+        // gh #314: user-defined reals (Fraction/Decimal from the vendored
+        // stdlib) convert via the __float__ protocol; CPython falls back to
+        // __truediv__ (numbers.Real) when __float__ is absent.
+        Some(Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::UserInstance
+                || o.kind == ap_obj::ObjKind::NamedTuple =>
+        {
+            let interp = crate::interp::current_interp_for_bindings_pub();
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+            {
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &f,
+                    std::slice::from_ref(args.first().unwrap()),
+                    &[],
+                )?;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+            }
+            // numbers.Real fallback: float(n/d) via __truediv__ with a 1-int.
+            if let (Some((tdiv, _)), Some((one_f, _))) = (
+                crate::classes::special_lookup(&interp, args.first().unwrap(), "__truediv__"),
+                crate::classes::special_lookup(&interp, &Value::Int(ap_obj::int::Int::from_i64(1)), "__rtruediv__"),
+            ) {
+                let one = Value::Int(ap_obj::int::Int::from_i64(1));
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &tdiv,
+                    &[args.first().unwrap().clone(), one.clone()],
+                    &[],
+                )?;
+                let _ = one_f;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+                if let Value::Obj(_) = v {
+                    // Fraction/Fraction stays a Fraction — recurse once on a
+                    // float() of it would loop; raise the CPython message.
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "float() argument must be a string or a real number, not '{}'",
+                    args.first().unwrap().type_name()
+                ),
+            ))
+        }
         Some(other) => Err(raise(
             "TypeError",
             format!(

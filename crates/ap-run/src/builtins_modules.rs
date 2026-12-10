@@ -271,8 +271,7 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
             let t = o.type_ref.read().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|w| w.upgrade())?;
             let mut fields = t
                 .dict
-                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")))
-                .cloned();
+                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
             if fields.is_none() {
                 for m in t.mro.lock().unwrap().iter() {
                     if let Some(v) = m
@@ -290,7 +289,7 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
             };
             let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let mut items = Vec::with_capacity(fl.items().len());
-            for fv in fl.items() {
+            for fv in fl.items().iter() {
                 if let Value::Str(fname) = fv {
                     items.push(attrs.get(&Value::Str(PyString::new(fname.as_str().to_string())))?.clone());
                 } else {

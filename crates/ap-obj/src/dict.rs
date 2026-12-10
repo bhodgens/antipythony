@@ -2767,6 +2767,28 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // gh #309: NamedTuple instances compare element-wise over their
+            // <values> (CPython namedtuple inherits tuple.__eq__); the
+            // identity default answers False for distinct equal instances
+            // (sched.Event equality inside heapq/sched bookkeeping).
+            if x.kind == crate::object::ObjKind::NamedTuple
+                && y.kind == crate::object::ObjKind::NamedTuple
+            {
+                let vals = |o: &crate::object::PyObject| -> Option<Vec<Value>> {
+                    o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(crate::PyString::new("<values>")))
+                        .map(|v| match v {
+                            Value::List(l) => l.items().to_vec(),
+                            other => vec![other.clone()],
+                        })
+                };
+                if let (Some(xs), Some(ys)) = (vals(x), vals(y)) {
+                    return xs.len() == ys.len()
+                        && xs.iter().zip(ys.iter()).all(|(a, b)| values_eq(a, b));
+                }
+            }
             // gh #249: bytes-SUBCLASS instances are bytes values —
             // payload-payload eq (dict lookups by bytes-subclass keys).
             {
