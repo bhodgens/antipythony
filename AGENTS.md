@@ -14,6 +14,23 @@ GIL, uv-backed deps at build time. Byte-exact differential conformance vs CPytho
 - Locked decisions are in master.md. Do not re-litigate them in leaves.
 - This file: operational state + durable conventions only.
 
+## Worktree placement rule (binding, user directive 2026-12-07)
+
+- ALL git worktrees for this repo live under `/Volumes/tmp/apwt/<name>` —
+  never under `~/git/antipythony/.worktrees/`, `~/git/`, `~/private/tmp/`, or
+  the home disk (`/` runs at 94%+; `/Volumes/tmp` is the 233G scratch volume).
+  Create with: `git worktree add /Volumes/tmp/apwt/<branch-slug> <base>`.
+- Each worktree gets its OWN `CARGO_TARGET_DIR=/Volumes/tmp/aptarget/<name>`
+  (absolute path - relative values break test-binary spawning with ENOENT).
+  Do NOT share one target dir between worktrees (build races, stale-fingerprint).
+- Disposal rule: a worktree is deletable when ALL of (a) `git status --porcelain`
+  clean, (b) `git rev-list --count origin/main..HEAD` == 0 (fully merged),
+  (c) no live process has it as cwd (`lsof -n +D <path>`), (d) not `main-land`.
+  Verify (a)-(c) IMMEDIATELY before `git worktree remove --force`; sibling
+  sessions create/keep worktrees without notice - stale analysis is stale.
+  Batch-clean monthly or when either disk passes 85%.
+
+
 ## License state
 - Project: Apache-2.0 WITH LLVM-exception.
 - pon (can1357/Can Bölük, me@can.ac): DUAL LICENSE MIT/Apache-2.0 GRANTED via
