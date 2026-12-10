@@ -1154,6 +1154,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // gh #322: the _uuid C-accel face — vendored uuid.py's `import _uuid`
+        // must SUCCEED so _uuid/_generate_time_safe/_has_stable_extractable_
+        // node get the oracle kinds (module / builtin_function_or_method /
+        // int). darwin: generate_time_safe exists, UuidCreate does NOT, and
+        // has_stable_extractable_node is the INT 0 (falsy — getnode() skips
+        // _unix_getnode exactly like CPython on this host).
+        ("_uuid", build__uuid),
     ]
 }
 
@@ -2787,6 +2794,39 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
     ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
+}
+
+// gh #322: the _uuid C-accel face (darwin posture — the only host the
+// byte-exact contract pins). generate_time_safe is a callable C fn
+// (returns (16 random bytes, None)); has_uuid_generate_time_safe and
+// has_stable_extractable_node are the INT 0 on this host; UuidCreate is
+// ABSENT (Windows-only). Vendored uuid.py binds _generate_time_safe =
+// getattr(_uuid, "generate_time_safe", None) and
+// _has_stable_extractable_node = _uuid.has_stable_extractable_node, so the
+// module face picks up the oracle kinds through the normal import.
+fn build__uuid(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_uuid");
+    fn1(&ns, "_uuid", "generate_time_safe");
+    ns_const(&ns, "has_uuid_generate_time_safe", i(0));
+    ns_const(&ns, "has_stable_extractable_node", i(0));
+    finish(m, ns)
+}
+
+/// `_uuid.generate_time_safe` dispatch (gh #322): darwin's
+/// uuid_generate_time_safe returns (uuid_bytes, status); the status rides
+/// None on success. The bytes face is what vendored uuid.py's
+/// _unix_getnode unpacks — with has_stable_extractable_node == 0 the getter
+/// is never reached, so a well-formed 16-byte tuple is the honest surface.
+fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
+    if name != "generate_time_safe" {
+        return None;
+    }
+    let _ = args;
+    let b = sysrandom_urandom(16);
+    Some(Ok(tuple(vec![
+        Value::Bytes(Gc::new(b)),
+        Value::None,
+    ])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -27168,6 +27208,7 @@ pub fn call_native(
             };
             Some(r)
         }
+        "_uuid" => call__uuid(fname, args),
         "_opcode" => {
             let r: BResult = match fname {
                 // gh #299: the CPython 3.14 predicate faces — the literal

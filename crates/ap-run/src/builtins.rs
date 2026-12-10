@@ -2724,6 +2724,8 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "zlib.decompressobj"
             // gh #299 opcode — stack_effect re-export through opcode.py
             | "_opcode.stack_effect"
+            // gh #322: the _uuid C-accel face
+            | "_uuid.generate_time_safe"
             // gh #323 warnings — C warn() face
             | "_warnings.warn"
             | "_warnings.warn_explicit"
