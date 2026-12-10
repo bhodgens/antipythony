@@ -3226,6 +3226,48 @@ fn emit_prefix_block(
                 let r = fb.ins().call(f2, &[ctx_ptr, a0, a1, a2, a3, a4]);
                 check_prefix_status(fb, r, pctx, block_id);
             }
+            Inst::Subscript(obj, idx, dst) => {
+                // gh #268 wall 3: the PREFIX d[k] — emitted as the ordinary
+                // boxed h_subscript with the TWIN's site id (the SlotPlan
+                // walk order — the SiteKind::Subscript key; the recorded
+                // Mono(Dict, IntI64) snapshot routes the dispatch to the
+                // dict-specialized baseline helper exactly like a twin
+                // execution). Re-run safety (the miss-idempotence
+                // argument — region.rs prefix_eligible_inst's wall-3
+                // comment block, pinned by tier1_prefix_subscript.rs
+                // (c)/(d)): a FAILED read parks the exception here and
+                // the twin CONTINUES at this block (check_prefix_status
+                // below); a dict read is probe-only, so the twin's
+                // re-execution is idempotent — it consumed nothing and a
+                // later failing inst drops this result via the slot
+                // overwrite (the IterNew/D4 prune precedent). A mutation
+                // between prefix run and twin re-run answers from the
+                // CURRENT dict (the region never committed a value the
+                // twin did not recompute). StoreSubscript stays OUT — a
+                // store is NOT idempotent on re-run.
+                let site_id = {
+                    // Replay the twin's site-id walk up to this inst.
+                    let mut idx = 0usize;
+                    'outer_sub: for (bi, b) in pctx.func.blocks.iter().enumerate() {
+                        for i in &b.insts {
+                            if bi as u32 == block_id && std::ptr::eq(i, inst) {
+                                break 'outer_sub;
+                            }
+                            if specializable(i).is_some() {
+                                idx += 1;
+                            }
+                        }
+                    }
+                    idx
+                };
+                let f = pctx.helpers["apjit_h_subscript"];
+                let a0 = fb.ins().iconst(types::I64, site_id as i64);
+                let a1 = fb.ins().iconst(types::I64, temp_slot(*obj));
+                let a2 = fb.ins().iconst(types::I64, temp_slot(*idx));
+                let a3 = fb.ins().iconst(types::I64, temp_slot(*dst));
+                let r = fb.ins().call(f, &[ctx_ptr, a0, a1, a2, a3]);
+                check_prefix_status(fb, r, pctx, block_id);
+            }
             Inst::OsrPoll => {
                 // The fast path never OSRs out of itself (the region IS
                 // the optimized code); the twin's poll is unchanged.

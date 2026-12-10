@@ -1,0 +1,50 @@
+{
+  "shape": "gh #268 wall 3 prefix Subscript admission — workload_main(d, keys): `a = d[1]; b = d[2]` prefix reads + `for k in keys: if d[k] is not None: n += 1` typed loop, d passed as a PARAMETER (the wall-3 local-slot receiver shape), 1000 smi keys x 40 reps, adaptive tier (APX_SYNC_TIERUP=1), probe tests/bench/tier1/probes/gh268_prefix_sub_e2e.py, driver tests/bench/tier1/gh268_prefix_sub_bench.sh",
+  "date": "2026-12-09",
+  "leaf": "gh #268 wall 3: prefix Subscript admission (branch perf/268-prefix-sub @ worktree /private/tmp/w268-prefix, base 7fbd7e53)",
+  "fix": "region.rs prefix_eligible_inst + prefix_eligible_inst_verified (wall-3 func-carrying predicate): Subscript admits into the BOXED PREFIX under plan-time verification (site snapshot Mono(Dict,IntI64) at subscript_site_index + LOCAL-SLOT dict receiver — obj temp's defining LoadLocal + obj-only positional reads, block-locally); re-run-safety (miss-idempotence) argument (a)-(d) written at region.rs; clif.rs emit_prefix_block gains the Subscript arm mirroring the baseline twin arm (apjit_h_subscript, twin site id, check_prefix_status raise route); StoreSubscript stays OUT (not idempotent on re-run). first_disqualifier keeps the shared mono-fail string EXACT and adds the prefix-specific 'subscript (prefix receiver not a local dict-slot class)'.",
+  "branch": "perf/268-prefix-sub",
+  "load": "quiet at measurement legs (1-min loadavg 2.9-3.4 across the runs; one leg at 6.8 re-verified in-window)",
+  "method": "3-run medians of best-of-5 per process per config; identical binary for on/kill legs (APX_NO_RAW_GETITEM=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14.7)",
+  "runs_ms": {
+    "adaptive_main_on": [138, 138, 138],
+    "adaptive_main_kill": [138, 138, 138],
+    "adaptive_control_on": [123, 121, 121],
+    "adaptive_control_kill": [120, 121, 121],
+    "reverify_main_on": [151, 151, 152],
+    "reverify_main_kill": [150, 149, 151],
+    "reverify_control_on": [134, 135, 132],
+    "reverify_control_kill": [132, 133, 131],
+    "cpython_main": [35, 45]
+  },
+  "medians_ms": {
+    "adaptive_main_on": 138,
+    "adaptive_main_kill": 138,
+    "adaptive_control_on": 121,
+    "adaptive_control_kill": 121,
+    "cpython_main": 40
+  },
+  "ratio_vs_cpython": {
+    "main": 0.29,
+    "control": 0.30
+  },
+  "committed_row_before": {
+    "note": "NO committed bench row matches this shape — the p09 dict rows are dictcomp builds (StoreSubscript route, tree-served); the i259 row is the values() harness. Per the leaf T4 contract: the NEW probe file documents the win and no committed-row claim is made."
+  },
+  "honest_result": {
+    "win": "NONE MEASURED on this shape — main_on == main_kill within noise (138 vs 138 ms) and control_on == control_kill (121 vs 121 ms). The prefix subscript executes through the BOXED h_subscript baseline arm by design (the prefix is boxed-EXACT — no raw seam on the prefix path), so APX_NO_RAW_GETITEM=1 (which gates only the TYPED region-body seam h_subscript_dict_t) does not change the prefix route and the wall's lever is not time-visible on a shape whose loop body ALSO rides the region body seam in both configs. The win the leaf priced is ADMISSION (the region forms + FAST_EXECS advance instead of the whole-fn demotion): before this leaf the dict-display workload compiled tier1=0 disabled=1 (measured: [TIERUP-STATS] tier0=0 disabled=1 on tmp thrash shapes with an in-body dict display — the wall-3 gap's exact symptom), after it installs regions=1 side_exits=0 (counter lines above). The remaining cost gap to CPython (138ms vs 40ms) is the boxed per-element loop floor (tier-0 territory), not the prefix admission.",
+    "control_delta": "main (prefix subs) vs control: +17ms/1000-elem x 40 reps = the two boxed prefix h_subscript calls + SlotPlan bookkeeping per call — the honest cost of carrying the reads through the boxed prefix."
+  },
+  "counter_proof": {
+    "install": "[TIER1-STATS] install fn=workload_main regions=1 installs=1 side_exits=0 (both on and kill configs)",
+    "tierup": "[TIERUP-STATS] tier0=0 queued=0 tier1=1 deferred=0 disabled=0 retained=1",
+    "pre_leaf_symptom": "[TIERUP-STATS] tier0=0 disabled=1 on the dict-display shape (the whole-fn demotion this leaf removes for the param-dict shape)",
+    "fast_execs": "pinned at the harness level: tier1_prefix_subscript.rs::prefix_subscript_admitted_region_installs_and_executes asserts tier1_stats_with_execs().3 advances through the PREFIXED fast path"
+  },
+  "byte_exact": {
+    "differential_battery": "5 shapes x 3 configs (tree / adaptive / adaptive+APX_NO_RAW_GETITEM=1) byte-exact stdout+rc vs CPython 3.14.7 (prefix_subscript_differential.rs GREEN, 9/9 incl the gate-internal subtests)",
+    "keyerror_bytes": "the prefix-miss KeyError byte divergence FOUND AND FIXED during this leaf: str(e) and repr(e) on a JIT-carried KeyError double-quoted the key (\"'2'\" / KeyError('2') vs CPython '2' / KeyError(2)) — fixed via the prerendered_str marker (exc_hier from_py) + __apr__ attr (exception_instance) + verbatim arms in py_str_of / str_of_value / repr_with_classes; byte-exact vs CPython post-fix"
+  },
+  "pins": "crates/ap-codegen-native/tests/tier1_prefix_subscript.rs: 7 GREEN (admission + install + FAST_EXECS; non-Mono/Obj-key demotion with the exact shared disqualifier string; miss twin-exact + re-run-safe; mutation-between-runs answers from current state; control unchanged; StoreSubscript never prefix-eligible)",
+  "spdx": "Apache-2.0 WITH LLVM-exception"
+}

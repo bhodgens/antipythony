@@ -205,10 +205,28 @@ pub fn py_str_of(v: &Value) -> Result<String, ap_obj::exc::PyException> {
             if let Some(msg) = crate::interp::unicode_error_instance_msg(o) {
                 return Ok(msg);
             }
-            let exc = crate::exc_hier::ExceptionValue::new(
-                &o.name,
-                o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            );
+            let args = o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            // gh #268 wall 3: a JIT-carried KeyError (the twin's parked
+            // exception rebuilt through from_py -> exception_instance)
+            // carries args[0] = Str holding the ALREADY-RENDERED key repr;
+            // the hidden __apr__ attr marks it. Return it verbatim —
+            // repr-ing again double-quotes every JIT-carried miss
+            // (str(e) == "'2'" vs CPython '2').
+            if o.name == "KeyError" {
+                let pre = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(ap_obj::PyString::new("__apr__")))
+                    .map(|a| matches!(a, ap_obj::value::Value::Bool(true)))
+                    .unwrap_or(false);
+                if pre {
+                    if let Some(ap_obj::value::Value::Str(sv)) = args.first() {
+                        return Ok(sv.as_str_opt().unwrap_or_default().to_string());
+                    }
+                }
+            }
+            let exc = crate::exc_hier::ExceptionValue::new(&o.name, args);
             return exc.py_str();
         }
         // Real-class exception instances (S-03-32 UserInstance payloads):
@@ -2627,9 +2645,7 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // gh #249 (S2 restore): type(mv).__name__ == "memoryview" —
                 // the Opaque arm above reports "object" for generic Opaques;
                 // the memoryview name-matches its interned type.
-                Value::Obj(o)
-                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" =>
-                {
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     "memoryview".to_string()
                 }
                 // 02.04a: coroutine stubs report their own name (types.py

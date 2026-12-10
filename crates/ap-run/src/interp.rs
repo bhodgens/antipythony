@@ -2939,6 +2939,17 @@ fn exception_instance(exc: &ExceptionValue) -> Value {
     }
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::Exception, exc.class.clone());
     *o.args.lock().unwrap_or_else(|p| p.into_inner()) = exc.args.clone();
+    // gh #268 wall 3: carry the prerendered marker onto the instance so
+    // py_str_of's KeyError arm returns args[0] verbatim (see the py_str_of
+    // note — the twin's parked KeyError flattens the key through the
+    // (class, msg) string channel and repr-ing again would double-quote
+    // every JIT-carried miss).
+    if exc.prerendered_str {
+        o.attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("__apr__")), Value::Bool(true));
+    }
     // fp-exceptions: materialize the chain dunders onto the instance so
     // `e.__context__` / `e.__cause__` read the REAL chains (CPython pin:
     // raise-from sets __cause__ + suppresses __context__; an in-flight
@@ -13940,10 +13951,12 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
         let obj = {
             let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
             its.get(&id)
-                .and_then(|it| match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
-                    IterState::UserNext { obj } => Some(obj.clone()),
-                    _ => None,
-                })
+                .and_then(
+                    |it| match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
+                        IterState::UserNext { obj } => Some(obj.clone()),
+                        _ => None,
+                    },
+                )
                 .ok_or_else(|| raise("SystemError", "UserNext iterator lost its object"))?
         };
         let nf = match crate::classes::special_lookup(interp, &obj, "__next__") {
@@ -14315,10 +14328,28 @@ fn str_of_value(interp: &Arc<Interpreter>, _frame: &Arc<Frame>, v: &Value) -> Re
             if let Some(msg) = unicode_error_instance_msg(o) {
                 return Ok(msg);
             }
-            let exc = ExceptionValue::new(
-                &o.name,
-                o.args.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            );
+            let args = o.args.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            // gh #268 wall 3: a JIT-carried KeyError (the twin's parked
+            // exception rebuilt through from_py -> exception_instance)
+            // carries args[0] = Str holding the ALREADY-RENDERED key repr;
+            // the hidden __apr__ attr marks it. Return it verbatim —
+            // repr-ing again double-quotes every JIT-carried miss
+            // (str(e) == "'2'" vs CPython '2').
+            if o.name == "KeyError" {
+                let pre = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__apr__")))
+                    .map(|a| matches!(a, Value::Bool(true)))
+                    .unwrap_or(false);
+                if pre {
+                    if let Some(Value::Str(sv)) = args.first() {
+                        return Ok(sv.as_str_opt().unwrap_or_default().to_string());
+                    }
+                }
+            }
+            let exc = ExceptionValue::new(&o.name, args);
             exc.py_str().map_err(Flow::from_py)
         }
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => {
@@ -16091,6 +16122,19 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
             }
             Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
                 // Exception instances: ClassName('arg', ...) (V043).
+                // gh #268 wall 3: a JIT-carried KeyError (the twin's parked
+                // exception rebuilt through from_py -> exception_instance)
+                // carries args[0] = Str holding the ALREADY-RENDERED key
+                // repr; the hidden __apr__ attr marks it. Use it verbatim —
+                // repr-ing again double-quotes (KeyError('2') vs CPython
+                // KeyError(2)).
+                let prerendered = o.name == "KeyError"
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("__apr__")))
+                        .map(|a| matches!(a, Value::Bool(true)))
+                        .unwrap_or(false);
                 let mut s = o.name.clone();
                 s.push('(');
                 for (i, a) in o
@@ -16102,6 +16146,12 @@ fn repr_with_classes(interp: &Arc<Interpreter>, v: &Value) -> EResult {
                 {
                     if i > 0 {
                         s.push_str(", ");
+                    }
+                    if prerendered && i == 0 {
+                        if let Value::Str(sv) = a {
+                            s.push_str(sv.as_str_opt().unwrap_or_default());
+                            continue;
+                        }
                     }
                     s.push_str(&ap_obj::ops::repr(a).map_err(Flow::from_py)?);
                 }
@@ -17028,8 +17078,8 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
             if o.kind == ap_obj::ObjKind::UserInstance
                 || (o.kind == ap_obj::ObjKind::Opaque
                     && o.class_ref.read().unwrap_or_else(|p| p.into_inner()).is_some()));
-        let result_has_next = result_is_userish
-            && crate::classes::special_lookup(interp, &r, "__next__").is_some();
+        let result_has_next =
+            result_is_userish && crate::classes::special_lookup(interp, &r, "__next__").is_some();
         if result_is_self || result_has_next {
             return Ok(PyIterator::new(IterState::UserNext { obj: r }));
         }

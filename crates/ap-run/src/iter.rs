@@ -133,9 +133,7 @@ pub enum IterState {
     /// recursion (stack overflow on any `for x in obj` whose __iter__ returns
     /// self). Pulls route through pull_iter's interp special-case (calls
     /// obj.__next__ per step; StopIteration = exhaustion).
-    UserNext {
-        obj: Value,
-    },
+    UserNext { obj: Value },
 }
 
 /// A materialized iterator.
@@ -190,6 +188,162 @@ pub fn dead_iter_ids_pending() -> bool {
     DEAD_ITER_IDS
         .try_with(|d| !d.borrow().is_empty())
         .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// gh #268 wall 4: the non-dict raw pull fns. Protocol (the next_key_raw
+// template): the cursor lives in the SHARED iterator state and every pull
+// runs IN PLACE under the caller's state guard — parked-on-refusal (no
+// advance), clean exhaustion answers Exhausted. There is NO Mutated path
+// for list/tuple/range: they are STABLE VIEWS (list/tuple share the live
+// container — mutation is visible through the same reads the boxed arm
+// makes, never an error; range bounds are immutable after construction).
+// The set snapshot rides the SHARED Option<Vec<Value>> slot — taken at the
+// FIRST raw pull exactly like the boxed arm's first pull (same
+// elements_snapshot source, same order/content; issue #169's
+// lazy-snapshot window is shared by construction).
+//
+// OQ-1 per-pull refusal (the encoding rule): an element that cannot ride
+// the raw return channel — non-Smi, an i64::MIN Smi (== GUARD_FAIL_
+// SENTINEL), or any negative/non-positive smi (the emitter's sign-bit
+// slow-classification channel) — answers NonSmiElement with the cursor
+// parked ON that element; the caller clears the cache and boxes; the
+// boxed pull takes exactly that element and the loop continues.
+// ---------------------------------------------------------------------------
+
+/// The one pull answer for all four non-dict families.
+pub enum RawNondictPull {
+    /// The family's positive-smi payload (matches the RawSmiStep variant
+    /// the jit_hook hit path maps it to).
+    Yield(RawYield),
+    /// Clean exhaustion (the loop's exit edge).
+    Exhausted,
+    /// Per-pull refusal: the cursor is parked ON the element; the boxed
+    /// pull must take exactly it (NonSmiKey precedent).
+    NonSmiElement,
+}
+
+/// The per-family yield payload (family = which RawSmiStep variant +
+/// selection counter the consumer advances).
+pub enum RawYield {
+    List(i64),
+    Tuple(i64),
+    Range(i64),
+    Set(i64),
+}
+
+/// Classify one element for the raw channel: Some(v) iff the element is
+/// a positive smi (the wall-4 claim gate — see the module comment).
+fn raw_encodable(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(Int::Smi(s)) if *s > 0 => Some(*s),
+        _ => None,
+    }
+}
+
+/// The list raw pull (Fix-C semantics: reads the CURRENT contents via
+/// `PyList::get` — append extends, shrink truncates, exactly like the
+/// boxed SharedList arm; `get` is O(1) on both storage arms).
+pub fn next_list_raw(l: &Gc<PyList>, cur: &mut usize) -> RawNondictPull {
+    let v = l.get(*cur);
+    match v {
+        None => RawNondictPull::Exhausted,
+        Some(elem) => match raw_encodable(&elem) {
+            Some(n) => {
+                *cur += 1;
+                RawNondictPull::Yield(RawYield::List(n))
+            }
+            None => RawNondictPull::NonSmiElement, // parked ON *cur
+        },
+    }
+}
+
+/// The tuple raw pull (immutable container).
+pub fn next_tuple_raw(t: &Gc<Tuple>, cur: &mut usize) -> RawNondictPull {
+    if *cur >= t.0.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&t.0[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Tuple(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+/// The set raw pull: snapshot at the first pull through the SHARED slot
+/// (the boxed arm's exact snapshot source + order), then classify.
+pub fn next_set_raw(
+    s: &Gc<ap_obj::dict::PySet>,
+    elems: &mut Option<Vec<Value>>,
+    cur: &mut usize,
+) -> RawNondictPull {
+    if elems.is_none() {
+        *elems = Some(s.iter().collect());
+    }
+    // Just-populated (or pre-existing) snapshot: the is_none() arm above
+    // guarantees Some here (clippy::unwrap_used is crate-allowed; the
+    // let-else form keeps the invariant local).
+    let Some(items) = elems.as_ref() else {
+        return RawNondictPull::Exhausted;
+    };
+    if *cur >= items.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&items[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Set(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+impl PyIterator {
+    /// The range raw pull — the T121 LOCK-FREE cursor is the live range
+    /// cursor (boxed next() answers from this atomic), so the raw pull
+    /// rides the same RMW: interleaved boxed/raw pulls share one cursor
+    /// and the advance semantics (cont-check, checked-add overflow
+    /// termination) are byte-identical to the boxed fast path. The claim
+    /// gate guarantees the in-band window, so the value never collides
+    /// with the return-channel status bits.
+    pub fn next_range_raw(&self) -> RawNondictPull {
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return RawNondictPull::Exhausted;
+        }
+        let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let (stop, step) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*st {
+                IterState::Range { stop, step, .. } => (*stop, *step),
+                _ => {
+                    drop(st);
+                    return RawNondictPull::Exhausted;
+                }
+            }
+        };
+        let cont = if step >= 0 { cur < stop } else { cur > stop };
+        if !cont {
+            return RawNondictPull::Exhausted;
+        }
+        // Same checked-advance contract as the boxed pull (iter.rs
+        // next_range / next_slow Range arm): on overflow the final
+        // element is delivered and the cursor parks at the extreme.
+        let next = match cur.checked_add(step) {
+            Some(next) => next,
+            None => {
+                if step >= 0 {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }
+            }
+        };
+        self.range_cursor
+            .store(next, std::sync::atomic::Ordering::Relaxed);
+        RawNondictPull::Yield(RawYield::Range(cur))
+    }
 }
 
 impl Drop for PyIterator {
@@ -364,10 +518,7 @@ impl PyIterator {
     /// Pull the next value: None = exhausted.
     pub fn next(&self) -> Option<Value> {
         // T121-perf: Range fast path — one Relaxed RMW, no Mutex.
-        if !self
-            .range_active
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
             return self.next_slow();
         }
         let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);

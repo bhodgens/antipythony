@@ -49,9 +49,43 @@ use crate::runtime as rt;
 /// Whether one inst is admissible in a BOXED PREFIX block. The prefix runs
 /// the baseline helpers, but the guard-failure / raise continuation re-runs
 /// the failing BLOCK in the twin, so every inst in it must be pure or
-/// idempotent (no user-visible side effects on re-execution). Subscript
-/// traffic, print, and exception machinery fail this rule — a body whose
-/// prefix carries one stays demoted to the twin exactly as today.
+/// idempotent (no user-visible side effects on re-execution). Print and
+/// exception machinery fail this rule; Subscript and LoadAttr admit ONLY
+/// under their block-level verifications in [`block_prefix_eligible`] —
+/// a body whose prefix carries one of the UNVERIFIED shapes stays demoted
+/// to the twin exactly as today.
+///
+/// gh #268 wall 3 (prefix Subscript admission): `Inst::Subscript` is
+/// admissible ONLY under the plan-time verification implemented at
+/// [`block_prefix_eligible`] level (site snapshot Mono(Dict, IntI64) at
+/// the subscript_site_index id + a LOCAL-SLOT dict receiver). The
+/// re-run-safety (miss-idempotence) argument, stated at the prefix level —
+/// weaker than LoadAttr's purity, and pinned by
+/// tier1_prefix_subscript.rs (c)/(d):
+///   (a) a FAILED/missing d[k] raises KeyError IN the prefix: the boxed
+///       arm (apjit_h_subscript) parks the exception via check_prefix_
+///       status's raise route (twin_start = the failing block) and the
+///       twin continues there — re-execution is idempotent because a dict
+///       read is probe-only: it consumed nothing and produced no side
+///       effect before failing.
+///   (b) a receiver rebound between prefix runs: the boxed arm's
+///       subscript_dispatch re-checks the receiver PER ACCESS (exact, no
+///       new guard state) — and the plan-time admission admits only
+///       LOCAL-SLOT receivers, whose slot lifetime is the frame's own
+///       (no cross-frame rebinding exists to observe).
+///   (c) a d[k] whose LATER same-block inst fails: the twin re-runs the
+///       whole block; the earlier d[k] result is dropped (the slot is
+///       overwritten — the IterNew/D4 unreachable-value prune precedent),
+///       and a KeyError from the re-run produces identical bytes (the
+///       read is side-effect-free).
+///   (d) the dict mutated between the prefix run and the twin re-run:
+///       the re-run's read answers from the CURRENT dict — the same
+///       boxed re-execution semantics as any twin continuation, and
+///       CPython-visible semantics are identical because the region never
+///       committed a value the twin did not recompute.
+/// NO new helper: the prefix runs the existing boxed apjit_h_subscript
+/// (exactness inherited); the admission is the only new surface.
+/// StoreSubscript stays OUT (a store is NOT idempotent on re-run).
 ///
 /// D4 (dict.build typed region) exception — the dict-initializer Call:
 /// `acc = dict()` (a zero-arg Call whose callee is LoadGlobal("dict") in
@@ -61,7 +95,9 @@ use crate::runtime as rt;
 /// unreachable after the twin continuation overwrites the slot — the
 /// first dict is dropped (the same unreachable-value prune discipline the
 /// IterNew admission records). Block-level verification lives in
-/// [`block_prefix_eligible`] (the pairing is positional within the block).
+/// [`block_prefix_eligible`] (the pairing is positional within the block;
+/// for `Inst::Subscript` the wall-3 `func`-carrying overload below performs
+/// the same block-level verification).
 ///
 /// gh #259 (the values() tier-up): LoadAttr and POSITIONAL-ARG method
 /// Calls are admitted — `for v in d.values():` lowers its block 0 as
@@ -80,7 +116,17 @@ use crate::runtime as rt;
 ///     Fail-closed: kwargs-bearing or star-arg calls NEVER reach this
 ///     cfg inst (the lowering rejects them); the emitter handles only
 ///     the positional shape and the plan admission matches it exactly.
+///
+/// WALL-3 NOTE: the Subscript decision lives in the `func`-carrying
+/// [`prefix_eligible_inst_verified`] below — the bare form FAILS CLOSED
+/// on Subscript (a body whose prefix carries an unverified one stays
+/// demoted, exactly as before wall 3).
 fn prefix_eligible_inst(inst: &Inst) -> bool {
+    if matches!(inst, Inst::Subscript(..)) {
+        // Wall 3: Subscript NEVER admits without the func-level
+        // verification (prefix_eligible_inst_verified). Fail-closed here.
+        return false;
+    }
     matches!(
         inst,
         Inst::Const(..)
@@ -99,11 +145,88 @@ fn prefix_eligible_inst(inst: &Inst) -> bool {
     )
 }
 
+/// Wall 3 (gh #268): the `func`-carrying prefix predicate. Everything the
+/// bare form admits stays admitted UNCHANGED (the gh #259 / D4 admission
+/// diff proves no drift); a Subscript admits ONLY when BOTH hold at plan
+/// time:
+///   * the site's feedback snapshot at this inst's subscript_site_index
+///     id records Mono(Dict, IntI64) — the same probe the REGION-BODY
+///     admission uses, so the prefix can never admit a shape the body
+///     would reject (the key is an unboxable i64 register value);
+///   * the obj temp's slot is a LOCAL slot in the dict_guard_slots class —
+///     the temp's defining LoadLocal reads a frame slot whose only
+///     positional reads are seam obj operands. The region.rs:368-372
+///     GLOBAL-receiver lever (mono_dict_global_site +
+///     global_feeds_dict_operands) is a REGION-BODY admission: a
+///     prefix-level global dict-receiver check does NOT exist (no
+///     entry-guard infrastructure covers a prefix-executed global), so
+///     GLOBAL receivers stay OUT this leaf — noted gap, they keep the
+///     exact pre-leaf demotion.
+/// Fail-closed otherwise: any other shape keeps the block prefix-
+/// ineligible (the exact pre-leaf behavior) and first_disqualifier
+/// reports the subscript string.
+fn prefix_eligible_inst_verified(func: &Func, block: &crate::cfg::Block, inst: &Inst) -> bool {
+    if let Inst::Subscript(obj, _, _) = inst {
+        // 1. The site snapshot: Mono(Dict, IntI64) at the deterministic
+        //    specializable-walk id (the same counter the twin's emitter
+        //    and the region-body admission use — one walk order).
+        if !mono_dict_int_site(func, inst) {
+            return false;
+        }
+        // 2. The receiver: the obj temp's defining LoadLocal must exist
+        //    (temps are block-local — one definition) and its slot must
+        //    be a LOCAL dict-slot-class slot (the temp feeds ONLY seam
+        //    obj operands in its block — the same shape dict_guard_slots
+        //    classes). A LoadGlobal-produced receiver (the global lever)
+        //    is NOT admitted at the prefix level this leaf: fail-closed.
+        let defines_obj = block
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::LoadLocal(_, d) if d.0 == obj.0));
+        if !defines_obj {
+            return false;
+        }
+        // The temp must not be consumed in any non-obj position within
+        // its own block (the dict_guard_slots classification, block-
+        // locally — the prefix block IS the whole world for a temp).
+        // The DEFINING LoadLocal is the definition edge, not a read
+        // (collect_read_temps reports the dst — the same fix
+        // temp_reads_all_non_obj records for the region-body scan).
+        for i in &block.insts {
+            match i {
+                Inst::LoadLocal(_, d) if d.0 == obj.0 => {}
+                Inst::Subscript(o, k, d) | Inst::DictGet(o, k, _, d) => {
+                    if o.0 == obj.0 {
+                        continue;
+                    }
+                    if k.0 == obj.0 || d.0 == obj.0 {
+                        return false;
+                    }
+                }
+                other => {
+                    if inst_touches_temp(other, obj.0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    prefix_eligible_inst(inst)
+}
+
 /// Whether a block may appear in a boxed prefix (insts allowlisted above —
-/// PLUS the D4 dict-initializer Call shape and the gh #259 zero-arg
-/// method-view mint; terminator must be an internal edge, a return, or an
-/// explicit raise — all three route exactly).
-pub fn block_prefix_eligible(block: &crate::cfg::Block) -> bool {
+/// PLUS the D4 dict-initializer Call shape, the gh #259 zero-arg
+/// method-view mint, and the wall-3 verified Subscript; terminator must
+/// be an internal edge, a return, or an explicit raise — all three route
+/// exactly).
+///
+/// Wall 3: takes `func` because the Subscript verification needs the
+/// WHOLE-function site walk (subscript_site_index) + the snapshot
+/// carriage (set_region_snapshots — compile_tier1 publishes the slice
+/// before plan_function, exactly like the region-body admission). The
+/// bare-block callers (tests) pass the function they lowered.
+pub fn block_prefix_eligible(func: &Func, block: &crate::cfg::Block) -> bool {
     // The dict-init Call shapes of this block: dst temps minted by a
     // zero-arg Call whose callee is a LoadGlobal("dict") result in the
     // SAME block (the desugar's exact construction).
@@ -149,7 +272,7 @@ pub fn block_prefix_eligible(block: &crate::cfg::Block) -> bool {
                     .iter()
                     .any(|p| matches!(p, Inst::LoadAttr(_, _, ad) if ad.0 == callee.0))
         }
-        other => prefix_eligible_inst(other),
+        other => prefix_eligible_inst_verified(func, block, other),
     }) && matches!(
         block.term,
         Some(Terminator::Goto(_))
@@ -976,7 +1099,7 @@ pub fn plan_regions(func: &Func, info: &InferInfo) -> RegionPlan {
         if regions.iter().any(|r| r.contains(bi as u32)) {
             continue;
         }
-        boxed_blocks.push((bi as u32, first_disqualifier(block, info)));
+        boxed_blocks.push((bi as u32, first_disqualifier(func, block, info)));
     }
     RegionPlan {
         regions,
@@ -984,14 +1107,27 @@ pub fn plan_regions(func: &Func, info: &InferInfo) -> RegionPlan {
     }
 }
 
-fn first_disqualifier(block: &crate::cfg::Block, info: &InferInfo) -> &'static str {
+fn first_disqualifier(func: &Func, block: &crate::cfg::Block, info: &InferInfo) -> &'static str {
     for inst in &block.insts {
         let why = match inst {
             Inst::Call(..) => "call",
             Inst::LoadGlobal(..) => "global load",
             Inst::LoadAttr(..) => "attr load",
             Inst::StoreAttr(..) => "attr store",
-            Inst::Subscript(..) => "subscript (site feedback not Mono(Dict,Int))",
+            // Wall 3: the shared mono-fail string stays EXACT (body and
+            // prefix demotions share it — the existing pins reference it
+            // verbatim); the PREFIX-specific arm fires only when the site
+            // is Mono but the receiver-shape verification declined — a
+            // shape only a PREFIX demotion can produce (a body block with
+            // a Mono site admits its subscripts outright, so it is never
+            // boxed for subscript reasons there).
+            Inst::Subscript(..) => {
+                if mono_dict_int_site(func, inst) {
+                    "subscript (prefix receiver not a local dict-slot class)"
+                } else {
+                    "subscript (site feedback not Mono(Dict,Int))"
+                }
+            }
             Inst::StoreSubscript(..) => "subscript store (site feedback not Mono(Dict,Int))",
             Inst::Print(..) => "print",
             Inst::DictGet(..) => "fused dict.get",
