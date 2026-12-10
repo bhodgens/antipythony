@@ -19,6 +19,7 @@ pub mod aot_runtime;
 // Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
 // hand-pokeable _py_abc class attribute).
 pub mod abc_mod;
+pub mod opcode_face;
 // gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
 // verbatim CPython 3.14 def-band installer.
 pub mod ast_bridge;
@@ -76,9 +77,9 @@ pub mod iter;
 /// Leaf 02.05a: the JIT entry hook + tier-dispatch seam (tier mode
 /// resolution, HostCallbacks impl, compile cache, jit_call_body).
 pub mod jit_hook;
-pub mod lxml;
 pub mod locale_data;
 pub mod locale_face;
+pub mod lxml;
 pub mod mbc;
 pub mod methods;
 pub mod rss_guard;

@@ -1315,6 +1315,13 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // constant tables + helpers (26 names) fill the native face
         // (name-gated; the native callables keep their dispatch slots).
         | "base64"
+        // gh #303: pickle — the vendored CPython pickle.py IS the engine
+        // (round-trips proto 1..5 differential-green); the native _pickle
+        // face carries only PickleBuffer. The augment's pickle rebind wraps
+        // dump/dumps/load/loads as delegating markers so the module face
+        // reports them PyCFunction-kind (is_cface_marker) while behavior
+        // rides the vendored bodies.
+        | "pickle"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             // gh #222: insert BEFORE augmenting — the vendored metadata body
@@ -1839,6 +1846,34 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
             }
         }
         parent_dir = module_path_dir(&m);
+    }
+    // gh #303: the vendored pickle module IS the engine, but CPython's
+    // module face reports dump/dumps/load/loads as PyCFunctions (the _pickle
+    // accel). Wrap the vendored functions as delegating markers so the type
+    // face flips via is_cface_marker while behavior rides the vendored
+    // bodies. (pickle has no native registry face, so augment_with_vendored
+    // never runs for it — this is the hook at the vendored-import completion.)
+    if name == "pickle" {
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for fname in ["dump", "dumps", "load", "loads"] {
+                    let key = s(fname);
+                    if let Some(target) = pns.get(&key) {
+                        if let Value::Obj(to) = &target {
+                            if to.kind != ap_obj::ObjKind::BuiltinFn {
+                                let _ = pns.set(
+                                    key.clone(),
+                                    crate::builtins_modules::make_delegating_marker(
+                                        &format!("pickle.{fname}"),
+                                        target.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     sys_modules_get(name)
         .ok_or_else(|| raise_mnf(name, format!("No module named {}", py_name_repr(name))))
@@ -2683,13 +2718,11 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     let _ = lock_type.dict.set(s("__enter__"), Value::Obj(enter_fn));
     let _ = lock_type.dict.set(s("__exit__"), Value::Obj(exit_fn));
     let lock_class_value = ap_obj::classes::make_class_value(lock_type);
-    // gh #232: the class VALUE stays for `isinstance` / repr fidelity, but
-    // the module attr RLock routes CONSTRUCTION through the real prim ctor
-    // (a marker, like threading.RLock's own module face).
-    let _ = ns.set(
-        s("RLock"),
-        crate::builtins_modules::marker("threading.RLock"),
-    );
+    // Class-1b (gh #327): the module attr IS the RLock type in CPython
+    // (type(_thread.RLock).__name__ == "type"). The class value constructs
+    // through the normal Type-instantiate path (the dict __enter__/__exit__
+    // markers ride), so the old ctor-routing marker is unnecessary here.
+    let _ = ns.set(s("RLock"), lock_class_value.clone());
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2993,6 +3026,37 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // fn-markers (compile_command/_maybe_compile) must ALL be replaced
         // by the vendored real implementations; a name-gated copy would
         // keep the always-None stubs.
+        // Class-1 (gh #327): modules CPython backs with a C accel — the
+        // vendored .py re-execs Python defs whose KIND must report
+        // builtin_function_or_method (the def bodies stay the executor;
+        // only the taxonomy flips). Names here are re-kinded post-exec.
+        const C_ACCEL_FACES: &[(&str, &[&str])] = &[
+            (
+                "heapq",
+                &[
+                    "heappush",
+                    "heappop",
+                    "heapify",
+                    "heapreplace",
+                    "heappushpop",
+                    "_heappush_max",
+                    "_heappop_max",
+                    "_heapify_max",
+                    "_heapreplace_max",
+                    "_heappushpop_max",
+                    "heappush_max",
+                    "heappop_max",
+                    "heapify_max",
+                    "heapreplace_max",
+                    "heappushpop_max",
+                ],
+            ),
+            (
+                "stat",
+                &["S_ISDIR", "S_ISREG", "S_ISPORT", "S_ISDOOR", "S_ISWHT"],
+            ),
+            ("functools", &["reduce", "cmp_to_key"]),
+        ];
         const VENDORED_WINS: &[&str] = &[
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
@@ -3035,6 +3099,18 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             "Repr",
             "aRepr",
             "recursive_repr",
+            // gh #324 (weakref face): the vendored CPython class VALUES are
+            // the byte-exact faces — WeakKeyDictionary/WeakValueDictionary
+            // are ABCMeta-metaclass classes (the native Type stubs are
+            // bare `type`), WeakMethod subclasses ref, finalize is a class
+            // (not the native marker fn). Composition with gh #248/#215
+            // pinned-immortal liveness: the vendored finalize rides the SAME
+            // ref/token machinery (verified live — repr "<finalize object at
+            // 0x...; for K at 0x...>" byte-identical on mortal targets).
+            "WeakKeyDictionary",
+            "WeakValueDictionary",
+            "WeakMethod",
+            "finalize",
         ];
         // W110 (T2): functools augmentation must be wholesale — the native
         // WRAPPER_ASSIGNMENTS stub lacks '__wrapped__' so a name-gated copy
@@ -3096,6 +3172,59 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     .unwrap_or_else(|p| p.into_inner())
                     .set(s("_ap_vendored_augmented"), Value::Bool(true))
                     .unwrap_or_else(|_| ());
+                // gh #303: pickle's dump/dumps/load/loads stay the vendored
+                // PYTHON engine (the _pickle accel face deliberately carries
+                // only PickleBuffer), but CPython's module face reports them
+                // as PyCFunctions. Rebind to delegating markers parking the
+                // python impl — the type face flips via is_cface_marker and
+                // behavior rides the differential-green python bodies.
+                if name == "pickle" {
+                    for fname in ["dump", "dumps", "load", "loads"] {
+                        let key = s(fname);
+                        if let Some(target) = cns.get(&key) {
+                            let _ = cns.set(
+                                key.clone(),
+                                crate::builtins_modules::make_delegating_marker(
+                                    &format!("pickle.{fname}"),
+                                    target.clone(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+                // gh #243: for WHOLESALE modules the view below is REPLACED
+                // by loaded.ns — the marker must live on the SHARED ns or it
+                // is wiped the moment the share lands (shutil/random showed
+                // _ap_vendored_augmented False post-import).
+                if wholesale {
+                    let _ = loaded
+                        .ns
+                        .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
+                // Class-1 (gh #327): names CPython backs with a C accel module
+                // re-exec as Python defs through the vendored file — the def
+                // kind (`function`) diverges from CPython's
+                // builtin_function_or_method. Re-kind those PyObjects
+                // Function -> BuiltinFn (call dispatch is kind-agnostic: the
+                // BuiltinFn-with-fn_id arm routes to the same call_function).
+                // Behavior unchanged; only the taxonomy surface flips.
+                if let Some((_, accel)) =
+                    C_ACCEL_FACES.iter().find(|(mn, _)| *mn == name)
+                {
+                    for accel_name in *accel {
+                        if let Some(Value::Obj(fo)) =
+                            loaded.ns.get(&Value::Str(PyString::new(*accel_name)))
+                        {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override.store(
+                                    1,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             // gh #232: wholesale augment MUST share the namespace — the
             // vendored functions' globals are loaded.ns, and CPython

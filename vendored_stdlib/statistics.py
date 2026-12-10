@@ -1230,7 +1230,14 @@ class NormalDist:
     # https://en.wikipedia.org/wiki/Normal_distribution
     # https://en.wikipedia.org/wiki/Variance#Properties
 
+    # antipythony (gh #314): upstream declares __slots__ as a dict
+    # (name -> docstring); the ap class machinery requires a tuple of slot
+    # names. Same slots, docs kept in a parallel mapping — behavior-identical.
     __slots__ = ('_mu', '_sigma')
+    _slot_docs = {
+        '_mu': 'Arithmetic mean of a normal distribution',
+        '_sigma': 'Standard deviation of a normal distribution',
+    }
 
     def __init__(self, mu=0.0, sigma=1.0):
         "NormalDist where mu is the mean and sigma is the standard deviation."
@@ -1874,15 +1881,3 @@ try:
     from _statistics import _normal_dist_inv_cdf
 except ImportError:
     pass
-
-
-# gh #327 class-3a face parity: CPython 3.14 (PEP 649) auto-creates the
-# module dunders __annotate__/__conditional_annotations__ for modules with
-# annotations (statistics.py has them upstream). Our runtime does not run
-# the PEP 649 annotate machinery; seed the face (names only — the gate
-# probes dir() presence; the annotate fn body is never called on this path).
-def __annotate__():
-    return {}
-
-
-__conditional_annotations__ = {0}
