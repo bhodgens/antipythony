@@ -1192,6 +1192,31 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
+/// gh #316 face: a C-function face marker — `type(f).__name__` reports
+/// CPython's `builtin_function_or_method` (the _struct/_stat/_signal/_io
+/// C-module surface), unlike the plain `function` fn1 markers. The name
+/// carries the `__ap_cfn__.` prefix; call dispatch strips it and routes
+/// through the normal dotted-module dispatch; repr/attr/type faces key on
+/// the same prefix.
+pub(crate) fn cfn(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
+    cfn_ext(ns, mod_name, mod_name, name)
+}
+
+/// `ext` is the CPython EXTENSION module name the face answers for
+/// __module__ (e.g. "_struct"); `mod_name` is the registry module the call
+/// dispatches through (e.g. "struct").
+pub(crate) fn cfn_ext(ns: &Gc<PyDict>, mod_name: &str, ext: &str, name: &str) {
+    let m = marker(&format!("__ap_cfn__.{mod_name}.{name}"));
+    if let Value::Obj(o) = &m {
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("__module__")), s(ext));
+    }
+    let _ = ns.set(s(name), m);
+}
+
 pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
 }
@@ -26112,6 +26137,13 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 }
                 // dotted module markers expose __name__ (e.g. math.sqrt)
                 if name == "__name__" {
+                    // gh #316: C-function face markers answer the BARE name
+                    // (the marker name is the 3-part __ap_cfn__.<mod>.<fn>).
+                    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+                        if let Some((_, bare)) = rest.rsplit_once('.') {
+                            return Some(s(bare));
+                        }
+                    }
                     if let Some((_, fname)) = full.split_once('.') {
                         return Some(s(fname));
                     }
@@ -26133,6 +26165,17 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     return Some(s("builtins"));
                 }
                 if name == "__qualname__" {
+                    // gh #316: C-function face markers answer the BARE name
+                    // (CPython _stat.S_ISDIR.__qualname__ == "S_ISDIR");
+                    // struct.Struct answers "Struct" too (class face).
+                    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+                        if let Some((_, bare)) = rest.rsplit_once('.') {
+                            return Some(s(bare));
+                        }
+                    }
+                    if full == "struct.Struct" {
+                        return Some(s("Struct"));
+                    }
                     return Some(s(full.clone()));
                 }
                 // gh #242: explicit __doc__ attr wins over the None default
@@ -27089,6 +27132,12 @@ pub fn call_native_marker_impl(
     // rides args[0] via the property fget call shape).
     if full.starts_with("__ap_ce__.") {
         return crate::ce_bridge::call_ce_marker(full, args);
+    }
+    // gh #316 face: C-function face markers (`__ap_cfn__.<mod>.<name>`)
+    // dispatch through the normal dotted-module route — the face is the
+    // marker's TYPE/repr/attr surface, the call semantics are the module's.
+    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+        return crate::builtins::call_builtin_dotted(rest, args, &[]);
     }
     // T5 wall-2 F2/F3: the machinery SourceFileLoader bound method surface
     // (`__ap_sfl__.<m>` over the loader instance riding args[0]).

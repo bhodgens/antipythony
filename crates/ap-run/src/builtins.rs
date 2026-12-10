@@ -2766,6 +2766,23 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "methodcaller".to_string()
                 }
+                // gh #316 face: C-function face markers report CPython's
+                // builtin_function_or_method (the _struct/_stat/_signal/_io
+                // C-module surface), not the plain `function` of fn1 markers.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("__ap_cfn__.") =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #316: struct.Struct is a TYPE in CPython (<class
+                // '_struct.Struct'>); the call face stays the marker ctor.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == "struct.Struct" =>
+                {
+                    "type".to_string()
+                }
                 Value::Obj(o)
                     if o.kind == ap_obj::ObjKind::BuiltinFn
                         && o.name.starts_with("<itemgetter:") =>
@@ -2806,6 +2823,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         if has_body {
                             let cv = crate::classes::class_value_for_public(&t);
                             return Ok(cv);
+                        }
+                    }
+                    // gh #316/#302: C-function face markers report
+                    // builtin_function_or_method; struct.Struct and
+                    // itertools.chain report type.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn {
+                        if o.name.starts_with("__ap_cfn__.") {
+                            let t = interned_type(interp, "builtin_function_or_method");
+                            return Ok(t);
+                        }
+                        if o.name == "struct.Struct" || o.name == "itertools.chain" {
+                            let t = interned_type(interp, "type");
+                            return Ok(t);
                         }
                     }
                     o.type_name()

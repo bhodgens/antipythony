@@ -9,10 +9,56 @@
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Tuple, Value};
 
-use crate::builtins_modules::{finish, new_module, raise, s};
+use crate::builtins_modules::{finish, marker, new_module, ns_const, raise, s};
+/// gh #316: CPython 3.14.7 struct.__doc__ (byte-exact module docstring).
+const STRUCT_DOC: &str = "Functions to convert between Python values and C structs.
+Python bytes objects are used to hold the data representing the C struct.
+The format string (explained below) describes the layout of data
+in the C struct.
+
+The optional first format char indicates byte order, size and alignment:
+  @: native order, size & alignment (default)
+  =: native order, std. size & alignment
+  <: little-endian, std. size & alignment
+  >: big-endian, std. size & alignment
+  !: same as >
+
+The remaining characters indicate types of args and must match exactly;
+these can be preceded by a decimal repeat count:
+  x: pad byte (no data); c: char; b: signed byte; B: unsigned byte;
+  ?: _Bool; h: short; H: unsigned short; i: int; I: unsigned int;
+  l: long; L: unsigned long; q: long long; Q: unsigned long long;
+  f: float; d: double; e: half-float;
+  F: float complex; D: double complex.
+Special cases (preceding decimal count indicates length):
+  s: byte string (array of char); p: Pascal string (with count byte).
+Special cases (only available in native format):
+  n: ssize_t; N: size_t;
+  P: an integer type that is wide enough to hold a pointer.
+Whitespace between formats is ignored.
+
+The variable struct.error is an exception raised on errors.
+";
 
 pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("struct");
+    // gh #316 face: the C-module functions are builtin_function_or_method
+    // faces (cfn markers); __all__ + __doc__ carry CPython's byte-exact
+    // module identity surface.
+    ns_const(&ns, "__doc__", s(STRUCT_DOC));
+    let _ = ns.set(
+        s("__all__"),
+        Value::List(ap_obj::value::PyList::from_vec(vec![
+            s("calcsize"),
+            s("pack"),
+            s("pack_into"),
+            s("unpack"),
+            s("unpack_from"),
+            s("iter_unpack"),
+            s("Struct"),
+            s("error"),
+        ])),
+    );
     for n in [
         "pack",
         "unpack",
@@ -20,12 +66,24 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
         "pack_into",
         "unpack_from",
         "iter_unpack",
-        "Struct",
     ] {
-        let _ = ns.set(
-            s(n),
-            crate::builtins_modules::marker(&format!("struct.{n}")),
-        );
+        crate::builtins_modules::cfn_ext(&ns, "struct", "_struct", n);
+    }
+    // gh #316: struct._clearcache (CPython 3.14 face) — accept-and-discard
+    // (the v0 codecs have no internal cache to clear).
+    crate::builtins_modules::cfn_ext(&ns, "struct", "_struct", "_clearcache");
+    {
+        let st = marker("struct.Struct");
+        // gh #316 class face: __module__ == "_struct" (CPython), __qualname__
+        // == "Struct"; type()/repr faces live in builtin_type/object.rs.
+        if let Value::Obj(o) = &st {
+            let _ = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("__module__")), s("_struct"));
+        }
+        let _ = ns.set(s("Struct"), st);
     }
     let _ = ns.set(
         s("error"),
@@ -43,6 +101,11 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
 
 /// Entry from call_native("struct", ...) AND from the module markers.
 pub(crate) fn call_struct(name: &str, args: &[Value]) -> Option<crate::builtins_modules::BResult> {
+    // gh #316: _clearcache takes no args and clears nothing in the v0
+    // engine — handle before the fmt-arg coercion.
+    if name.rsplit('.').next() == Some("_clearcache") {
+        return Some(Ok(Value::None));
+    }
     // Module-level functions take fmt first; instance methods carry the
     // Opaque self (attrs `<fmt>`) first.
     let (fmt, rest): (String, &[Value]) = match args.first() {
@@ -85,6 +148,11 @@ pub(crate) fn call_struct(name: &str, args: &[Value]) -> Option<crate::builtins_
         name,
         "calcsize" | "pack" | "unpack" | "pack_into" | "unpack_from" | "iter_unpack"
     ) {
+        // gh #316: _clearcache is accept-and-discard (no internal format
+        // cache in the v0 engine).
+        if name == "_clearcache" {
+            return Some(Ok(Value::None));
+        }
         return None;
     }
     let r: crate::builtins_modules::BResult = (|| -> crate::builtins_modules::BResult {

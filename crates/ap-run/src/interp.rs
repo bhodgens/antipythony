@@ -7215,6 +7215,24 @@ fn call_value_inner_impl(
                                     "builtin_function_or_method",
                                 ));
                             }
+                            // gh #316 face: C-function face markers report
+                            // CPython's builtin_function_or_method.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && so.name.starts_with("__ap_cfn__.")
+                            {
+                                return Ok(builtins::interned_type(
+                                    interp,
+                                    "builtin_function_or_method",
+                                ));
+                            }
+                            // gh #316: struct.Struct is a TYPE in CPython
+                            // (<class '_struct.Struct'>); the call face stays
+                            // the marker ctor.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && (so.name == "struct.Struct" || so.name == "itertools.chain")
+                            {
+                                return Ok(builtins::interned_type(interp, "type"));
+                            }
                             // gh #228: NamedTuple-kind instances with a USER
                             // class payload return the REAL class (same fix
                             // as builtin_type's arm — this is the interp's
@@ -10432,6 +10450,53 @@ fn call_value_inner_impl(
                                                     // type(f) == _lru_cache_wrapper
                                                     // (CPython C closure type).
                                                     "_lru_cache_wrapper".to_string()
+                                                } else if o.kind == ap_obj::ObjKind::Type
+                                                    && o.class_ref
+                                                        .read()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .as_ref()
+                                                        .and_then(|t| {
+                                                            t.metaclass
+                                                                .read()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .clone()
+                                                        })
+                                                        .is_some()
+                                                {
+                                                    // gh #293: a Type-kind value whose
+                                                    // payload carries a metaclass
+                                                    // (the io ABC faces report ABCMeta)
+                                                    // reports the metaclass name.
+                                                    let tn2 = o
+                                                        .class_ref
+                                                        .read()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .as_ref()
+                                                        .and_then(|t| {
+                                                            t.metaclass
+                                                                .read()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .clone()
+                                                        })
+                                                        .map(|m| m.name.clone())
+                                                        .unwrap_or_else(|| "type".to_string());
+                                                    tn2
+                                                } else if o.kind == ap_obj::ObjKind::BuiltinFn
+                                                    && (o.name.starts_with("__ap_cfn__.")
+                                                        || o.name == "struct.Struct"
+                                                        || o.name == "itertools.chain")
+                                                {
+                                                    // gh #316 face: C-function face
+                                                    // markers report CPython's
+                                                    // builtin_function_or_method;
+                                                    // struct.Struct/chain are types.
+                                                    if o.name == "struct.Struct"
+                                                        || o.name == "itertools.chain"
+                                                    {
+                                                        "type".to_string()
+                                                    } else {
+                                                        "builtin_function_or_method".to_string()
+                                                    }
                                                 } else {
                                                     o.type_name().to_string()
                                                 }
@@ -15711,6 +15776,22 @@ fn class_protocol_builtin(
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") {
                         let t = crate::builtins::interned_type(interp, "itemgetter");
+                        return Some(Ok(t));
+                    }
+                    // gh #316 face: C-function face markers report CPython's
+                    // builtin_function_or_method (the _struct/_stat/_signal/_io
+                    // C-module surface); struct.Struct reports type.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("__ap_cfn__.")
+                            || o.name == "struct.Struct"
+                            || o.name == "itertools.chain")
+                    {
+                        let want = if o.name.starts_with("__ap_cfn__.") {
+                            "builtin_function_or_method"
+                        } else {
+                            "type"
+                        };
+                        let t = crate::builtins::interned_type(interp, want);
                         return Some(Ok(t));
                     }
                     // 02.07: threading objects report their <class> attr
