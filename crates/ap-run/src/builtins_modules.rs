@@ -1031,7 +1031,10 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_warnings", build__warnings),
         ("_io", build__io),
         // gh #220: the full _signal face lives in signal_mod.rs (real libc).
-        ("_signal", crate::builtins_modules::signal_mod::build__signal),
+        (
+            "_signal",
+            crate::builtins_modules::signal_mod::build__signal,
+        ),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -5116,7 +5119,6 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
     Some(Ok(Value::Str(PyString::from_wtf8(out))))
 }
 
-
 // ---------------------------------------------------------------------------
 // gh #214: unicodedata name/property faces (UCD 16.0.0 tables, generated from
 // the CPython 3.14 oracle by tests/corpus/gh214/gen_tables.py).
@@ -5343,7 +5345,10 @@ fn gh214_property(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                 Some(other) => {
                     return Some(Err(raise(
                         "TypeError",
-                        format!("a bytes-like object is required, not '{}'", other.type_name()),
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            other.type_name()
+                        ),
                     )))
                 }
                 None => {
@@ -5523,8 +5528,7 @@ fn gh214_lookup(name: &str) -> Option<String> {
     use std::sync::OnceLock;
     static REVERSE: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
     let map = REVERSE.get_or_init(|| {
-        let mut m: HashMap<&'static str, u32> =
-            HashMap::with_capacity(gh214_names::NAMES_CP.len());
+        let mut m: HashMap<&'static str, u32> = HashMap::with_capacity(gh214_names::NAMES_CP.len());
         let blob: &'static str = gh214_names::NAMES_BLOB;
         for (idx, &cp) in gh214_names::NAMES_CP.iter().enumerate() {
             let start = gh214_names::NAMES_IDX[idx] as usize;
@@ -5602,8 +5606,7 @@ fn gh214_hangul_from_name(rest: &str) -> Option<u32> {
     let (v_idx, v_len) = {
         let mut best: Option<(usize, usize)> = None;
         for (vi, letters) in GH214_V_LETTERS.iter().enumerate() {
-            if rest[pos..].starts_with(letters)
-                && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
+            if rest[pos..].starts_with(letters) && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
             {
                 best = Some((vi, letters.len()));
             }
@@ -10783,26 +10786,26 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         // vendored shutil/tempfile exec dies on Lists; supports_fd is its own
         // set: listdir/scandir/open...). Build from the real native fn faces.
         let mk_frozen = |names: &[&str]| -> Value {
-            let items: Vec<Value> = names
-                .iter()
-                .filter_map(|n| ns.get_str(n))
-                .collect();
+            let items: Vec<Value> = names.iter().filter_map(|n| ns.get_str(n)).collect();
             Value::Set(frozenset_of(items))
         };
-        let _ = ns.set(s("supports_dir_fd"), mk_frozen(&[
-            "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace",
-            "remove", "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link",
-            "truncate", "utime", "chdir", "lchflags", "lchmod", "chroot",
-        ]));
-        let _ = ns.set(s("supports_fd"), mk_frozen(&[
-            "open", "listdir", "scandir",
-        ]));
-        let _ = ns.set(s("supports_follow_symlinks"), mk_frozen(&[
-            "stat", "lstat", "link", "access", "truncate", "chown",
-        ]));
-        let _ = ns.set(s("supports_effective_ids"), mk_frozen(&[
-            "access", "stat", "chown", "truncate",
-        ]));
+        let _ = ns.set(
+            s("supports_dir_fd"),
+            mk_frozen(&[
+                "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace", "remove",
+                "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link", "truncate", "utime",
+                "chdir", "lchflags", "lchmod", "chroot",
+            ]),
+        );
+        let _ = ns.set(s("supports_fd"), mk_frozen(&["open", "listdir", "scandir"]));
+        let _ = ns.set(
+            s("supports_follow_symlinks"),
+            mk_frozen(&["stat", "lstat", "link", "access", "truncate", "chown"]),
+        );
+        let _ = ns.set(
+            s("supports_effective_ids"),
+            mk_frozen(&["access", "stat", "chown", "truncate"]),
+        );
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
     }
     // gh #230: the DirEntry TYPE face (overwrites the fn1 marker above —
@@ -10815,7 +10818,10 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
     // on darwin (os.walk in os.py reads both).
     {
-        let _ = ns.set(s("_walk_symlinks_as_files"), s("\u{0}walk-symlinks-as-files-marker"));
+        let _ = ns.set(
+            s("_walk_symlinks_as_files"),
+            s("\u{0}walk-symlinks-as-files-marker"),
+        );
         let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
@@ -11846,7 +11852,12 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // path-scan entries use AT_FDCWD with the full entry.path.
                 // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, validated dirfd/flags; rc checked (OSError with the entry path on failure).
                 let rc = unsafe {
-                    libc::fstatat(dirfd.unwrap_or(libc::AT_FDCWD), c_path.as_ptr(), &mut st, flags)
+                    libc::fstatat(
+                        dirfd.unwrap_or(libc::AT_FDCWD),
+                        c_path.as_ptr(),
+                        &mut st,
+                        flags,
+                    )
                 };
                 if rc != 0 {
                     return Err(io_flow_path(std::io::Error::last_os_error(), &p));
@@ -12042,9 +12053,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 break;
                             }
                             // SAFETY: d_name is a NUL-terminated fixed array in the dirent the pointer above yielded.
-                            let name_cstr = unsafe {
-                                std::ffi::CStr::from_ptr((*de).d_name.as_ptr())
-                            };
+                            let name_cstr =
+                                unsafe { std::ffi::CStr::from_ptr((*de).d_name.as_ptr()) };
                             let fname = name_cstr.to_string_lossy().to_string();
                             if fname == "." || fname == ".." {
                                 continue;
@@ -12166,7 +12176,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     other => {
                         return Err(raise(
                             "TypeError",
-                            format!("terminal_size() argument must be a sequence, not {}", other.type_name()),
+                            format!(
+                                "terminal_size() argument must be a sequence, not {}",
+                                other.type_name()
+                            ),
                         ))
                     }
                 };
@@ -12251,8 +12264,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let top = String::from_utf8_lossy(&p_b).to_string();
                 let onerror = kw(_kwargs, "onerror").cloned();
                 let _ = kw(_kwargs, "followlinks").cloned();
-                let interp = current_interp()
-                    .ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
+                let interp =
+                    current_interp().ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
                 let mut results: Vec<Value> = Vec::new();
                 walk_postorder(top, &mut results, &onerror, &interp);
                 // List (not generator) face: every consumer in the vendored
@@ -12306,10 +12319,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     for (k, v) in fields.iter().zip(vals.iter()) {
                         let _ = attrs.set(s(*k), i(*v));
                     }
-                    let _ = attrs.set(
-                        s("_fields"),
-                        tuple(fields.iter().map(|f| s(*f)).collect()),
-                    );
+                    let _ = attrs.set(s("_fields"), tuple(fields.iter().map(|f| s(*f)).collect()));
                     let _ = attrs.set(s("<values>"), list(vals.iter().map(|x| i(*x)).collect()));
                 }
                 *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
@@ -12472,7 +12482,8 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 // FileExistsError — the errno table already does).
                 let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
                 let r = std::fs::create_dir(&path);
-                if r.is_err() && exist_ok
+                if r.is_err()
+                    && exist_ok
                     && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
                 {
                     return Ok(Value::None);
@@ -12510,7 +12521,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 };
                 let c_path = std::ffi::CString::new(path.as_str())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
-                let flags = if name == "rmdir" { libc::AT_REMOVEDIR } else { 0 };
+                let flags = if name == "rmdir" {
+                    libc::AT_REMOVEDIR
+                } else {
+                    0
+                };
                 // SAFETY: unlinkat(2) with a NUL-terminated CString alive at the call; dfd from a validated int (AT_FDCWD default); rc checked (OSError with the path on failure).
                 let rc = unsafe { libc::unlinkat(dfd, c_path.as_ptr(), flags) };
                 if rc != 0 {
@@ -13312,9 +13327,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "chflags" => {
                 let p_b = path_bytes_arg(required(args, name)?, name)?;
                 let p = String::from_utf8_lossy(&p_b).to_string();
-                let flags = as_int_i64(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "chflags() missing required argument")
-                })?)? as u32;
+                let flags =
+                    as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "chflags() missing required argument")
+                    })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
                 // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
@@ -13997,12 +14013,10 @@ pub fn call_posixpath(
                     })?,
                     "samefile",
                 )?;
-                let ma = std::fs::metadata(std::path::Path::new(
-                    std::str::from_utf8(&a).unwrap_or(""),
-                ));
-                let mb = std::fs::metadata(std::path::Path::new(
-                    std::str::from_utf8(&b).unwrap_or(""),
-                ));
+                let ma =
+                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&a).unwrap_or("")));
+                let mb =
+                    std::fs::metadata(std::path::Path::new(std::str::from_utf8(&b).unwrap_or("")));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -14045,15 +14059,9 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                             .get(&s(name))
                         {
                             Some(x) => as_int_i64(&x),
-                            None => Err(raise(
-                                "TypeError",
-                                format!("stat_result has no {name}"),
-                            )),
+                            None => Err(raise("TypeError", format!("stat_result has no {name}"))),
                         },
-                        _ => Err(raise(
-                            "TypeError",
-                            "samestat() args must be stat results",
-                        )),
+                        _ => Err(raise("TypeError", "samestat() args must be stat results")),
                     }
                 };
                 let ino = |v: &Value| field(v, "st_ino");
@@ -15259,8 +15267,8 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     // before returning (CPython checks signals after the
                     // underlying select; the observable contract: the
                     // handler has run by the time sleep() returns).
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_secs_f64(secs);
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
                     loop {
                         let now = std::time::Instant::now();
                         if now >= deadline {
@@ -16732,7 +16740,6 @@ thread_local! {
 // ppfix-random: random.Random instances
 // ===========================================================================
 
-
 /// gh-randommod (entropy fix): the None-seed paths share ONE process counter
 /// seeded from the OS at first use — the old per-call-site AtomicU64 constants
 /// re-derived the same stream every run (every `Random()` gave identical
@@ -16777,9 +16784,7 @@ fn random_ctor_named(args: &[Value], obj_name: &str) -> BResult {
         // B5 CORRECTION: random.Random() with NO args is Random(None) in
         // CPython — entropy-seeded. The old arm used constant seed 0, so
         // r2.random() == r3.random() for two bare Random() instances.
-        None => {
-            Mt::new_seeded_int(entropy_seed_i64())
-        }
+        None => Mt::new_seeded_int(entropy_seed_i64()),
         Some(Value::None) => {
             // B5: Random(None) seeds from OS entropy (nondeterministic);
             // the old constant seed 0 made every Random() identical.
@@ -17919,13 +17924,7 @@ fn build__random(_i: &crate::frame::Interpreter) -> Value {
             ap_obj::classes::TypeFlags::default(),
             None,
         ) {
-            for meth in [
-                "seed",
-                "random",
-                "getrandbits",
-                "getstate",
-                "setstate",
-            ] {
+            for meth in ["seed", "random", "getrandbits", "getstate", "setstate"] {
                 // Marker NAME carries the "__ap_mbc__." prefix: that prefix
                 // is ALREADY in classes.rs instance_attr's bind list (the
                 // mbc mixin precedent) — instance reads bind the receiver
@@ -17953,8 +17952,6 @@ fn build__random(_i: &crate::frame::Interpreter) -> Value {
     }
     finish(m, ns)
 }
-
-
 
 fn build_random(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("random");
@@ -18031,10 +18028,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     // there via the float->int conversion).
                     let i = x.trunc();
                     if !i.is_finite() {
-                        return Err(raise(
-                            "ValueError",
-                            "cannot convert float NaN to integer",
-                        ));
+                        return Err(raise("ValueError", "cannot convert float NaN to integer"));
                     }
                     Value::Int(ap_obj::Int::from_i64(i as i64))
                 }
@@ -18192,9 +18186,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 "seed" => {
                     let mt = match rest.first() {
                         None => Mt::new_seeded_int(0),
-                        Some(Value::None) => {
-                            Mt::new_seeded_int(entropy_seed_i64())
-                        }
+                        Some(Value::None) => Mt::new_seeded_int(entropy_seed_i64()),
                         Some(Value::Int(n)) => match n {
                             Int::Smi(v) => Mt::new_seeded_int(*v),
                             Int::Big(b) => {
@@ -18268,9 +18260,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             "getstate() takes no arguments (1 given)",
                         ));
                     }
-                    with_instance_mt(&o, |mt| {
-                        Ok(tuple(state_words_to_values(mt.get_state())))
-                    })
+                    with_instance_mt(&o, |mt| Ok(tuple(state_words_to_values(mt.get_state()))))
                 }
                 // C base setstate: a bare 625-int tuple (CPython
                 // _random_setstate: TypeError "state vector must be a
@@ -26559,9 +26549,8 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     }
                     let mname = match name {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
-                        | "getvalue" | "close"
-                        | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
-                        | "flush" | "truncate" | "writelines" => {
+                        | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
+                        | "__exit__" | "fileno" | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
                         }
                         // gh #232: BytesIO.detach() — SpooledTemporaryFile.
@@ -32339,14 +32328,9 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             }
             let start = st.start.max(0) as usize;
             let end = (start + st.len.max(0) as usize).min(st.data.len());
-            let ints: Vec<Value> = st.data[start..end]
-                .iter()
-                .map(|b| i(*b as i64))
-                .collect();
+            let ints: Vec<Value> = st.data[start..end].iter().map(|b| i(*b as i64)).collect();
             return Some(crate::iter::PyIterator::new(
-                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
-                    ints.into_iter(),
-                ))),
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(ints.into_iter()))),
             ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element

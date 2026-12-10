@@ -95,7 +95,10 @@ fn assert_row_differential() {
     ));
     std::fs::write(&path, &src).expect("write gh263 probe");
 
-    let expected = Command::new(py).arg(&path).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn python3.14");
 
     let bin = common::antipythony_bin();
     let actual_tier0 = common::fenced_output(
@@ -126,7 +129,8 @@ fn assert_row_differential() {
     ] {
         let got = (out.status.code(), out.stdout.clone(), out.stderr.clone());
         assert_eq!(
-            ref_block, got,
+            ref_block,
+            got,
             "gh263 literal-is differential ({label}) not byte-exact:\n\
              -- ref rc {:?} stdout --\n{}\n-- ref stderr --\n{}\n\
              -- ours rc {:?} stdout --\n{}\n-- ours stderr --\n{}",
@@ -172,7 +176,10 @@ fn gh263_literal_is_error_filter_escalates_before_body() {
     ));
     std::fs::write(&path, src).expect("write gh263 error-filter probe");
 
-    let expected = Command::new(py).arg(&path).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn python3.14");
     let bin = common::antipythony_bin();
     let actual = common::fenced_output(Command::new(&bin).arg("run").arg(&path));
     let _ = std::fs::remove_file(&path);
@@ -212,12 +219,19 @@ print('done')
     let dir = std::env::temp_dir();
     let path = dir.join(format!("gh263_kind_{}.py", std::process::id()));
     std::fs::write(&path, src).expect("write kind probe");
-    let expected = Command::new(py).arg(&path).output().expect("spawn python3.14");
+    let expected = Command::new(py)
+        .arg(&path)
+        .output()
+        .expect("spawn python3.14");
     let bin = common::antipythony_bin();
     let actual = common::fenced_output(Command::new(&bin).arg("run").arg(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(expected.status.code(), actual.status.code());
     assert_eq!(expected.stdout, actual.stdout);
     assert_eq!(expected.stderr, actual.stderr);
-    assert!(expected.stdout == b"done\n", "ref sanity: {:?}", expected.stdout);
+    assert!(
+        expected.stdout == b"done\n",
+        "ref sanity: {:?}",
+        expected.stdout
+    );
 }

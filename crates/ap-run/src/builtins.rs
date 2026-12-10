@@ -2627,9 +2627,7 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // gh #249 (S2 restore): type(mv).__name__ == "memoryview" —
                 // the Opaque arm above reports "object" for generic Opaques;
                 // the memoryview name-matches its interned type.
-                Value::Obj(o)
-                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" =>
-                {
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     "memoryview".to_string()
                 }
                 // 02.04a: coroutine stubs report their own name (types.py

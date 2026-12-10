@@ -13940,10 +13940,12 @@ fn pull_iter_inner(interp: &Arc<Interpreter>, id: u64) -> Result<Option<Value>, 
         let obj = {
             let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
             its.get(&id)
-                .and_then(|it| match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
-                    IterState::UserNext { obj } => Some(obj.clone()),
-                    _ => None,
-                })
+                .and_then(
+                    |it| match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
+                        IterState::UserNext { obj } => Some(obj.clone()),
+                        _ => None,
+                    },
+                )
                 .ok_or_else(|| raise("SystemError", "UserNext iterator lost its object"))?
         };
         let nf = match crate::classes::special_lookup(interp, &obj, "__next__") {
@@ -17028,8 +17030,8 @@ fn user_iter_to_iterator(interp: &Arc<Interpreter>, v: &Value) -> Result<Gc<PyIt
             if o.kind == ap_obj::ObjKind::UserInstance
                 || (o.kind == ap_obj::ObjKind::Opaque
                     && o.class_ref.read().unwrap_or_else(|p| p.into_inner()).is_some()));
-        let result_has_next = result_is_userish
-            && crate::classes::special_lookup(interp, &r, "__next__").is_some();
+        let result_has_next =
+            result_is_userish && crate::classes::special_lookup(interp, &r, "__next__").is_some();
         if result_is_self || result_has_next {
             return Ok(PyIterator::new(IterState::UserNext { obj: r }));
         }

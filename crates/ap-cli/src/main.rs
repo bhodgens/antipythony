@@ -544,6 +544,18 @@ fn cmd_run(
     let exit_code = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
+            // t5-scalar R32 — the deliberate-lifetime mint auditor (env-gated,
+            // read-only): sizes the pin-for-process-lifetime face's leak bound
+            // (registry entries + the estimated pinned bytes). Runs on the
+            // interpreter thread right BEFORE the module executes (a crash
+            // mid-run would otherwise kill the report; the count is monotone
+            // — post-run reads would only grow it).
+            if std::env::var_os("APX_CE_R32_MINTS").is_some() {
+                let (n, bytes) = ap_run::ce_bridge::mint_pin_report();
+                eprintln!(
+                    "[t5scalar] R32 mint pin: {n} registry entries, ~{bytes} bytes pinned (leak-by-design)"
+                );
+            }
             // fast-path leaf 02: forward the pre-scanned --tier into
             // run_module's init seam (thread_local — set ON the interpreter
             // thread, same discipline as ap_run_eval's spawned closure).

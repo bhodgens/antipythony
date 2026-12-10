@@ -384,13 +384,61 @@ pub fn minted_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
     T.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+/// t5-scalar R32 — the deliberate-lifetime mint accounting counter (the
+/// env-gated auditor for the pin-for-process-lifetime face): an upper
+/// bound on the bytes the mint sites keep alive so their registered
+/// addresses can never be freed-and-reused (see note_minted_tag). One
+/// (block + tail-pad) estimate per registration; duplicates inflate the
+/// estimate (the registry dedupes) — it is a bound, not an exact figure.
+pub static MINT_PIN_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The R32 auditor: registry size + pinned-byte bound (APX_CE_R32_MINTS).
+pub fn mint_pin_report() -> (usize, usize) {
+    (
+        minted_handles()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len(),
+        MINT_PIN_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Record a minted CeObject address (call at EVERY mint site).
 pub fn note_minted(addr: usize) {
     note_minted_tag(addr, "untagged");
 }
 
 /// T5-POISON diagnosis (gh #100): mint-origin tag per handle (diagnostic only).
+///
+/// t5-scalar R32 — THE LIFETIME FACE (pin-for-process-lifetime, priced
+/// option (b) of NEXT-T5-SCALAR-R31.md step 1): every mint site behind
+/// this registry is a NEW-REFERENCE mint of a block the emulation
+/// declares NEVER FREED (new_handle_sized's alloc_zeroed blocks, the
+/// block+CeObject mints, the singleton first-touch face). The R31
+/// ground truth names the consequence of NOT honoring that declaration:
+/// the registry is append-only, a foreign allocation later REUSED a
+/// freed mint address, `is_minted` classified the foreign junk block as
+/// ours, a descr walk treated its word as a code pointer, and Pack blr'd
+/// through it (rc=-10, pc_class=minted_new_handle 11/11 in R31; re-pinned
+/// 4/4 at this round's baseline). Two sound closes exist: retire-on-drop
+/// (infeasible — handles are copied freely across the FFI boundary with
+/// no owning Drop) and THIS pin: the mint sites' blocks are deliberately
+/// leaked so the registered ADDRESS never re-enters the allocator. The
+/// mint count is small and bounded (hundreds per run; the block+pad mints
+/// are ~100-600 bytes) and the process exits after a run — the same
+/// conscious-lifetime posture as CPython's immortal statics and our own
+/// walk shells (`numpy_walk_shells`, leaked by design). The registry
+/// entry therefore stays VALID for the process lifetime: an is_minted
+/// hit can only ever name a block whose bytes are still ours.
+///
+/// The auditor counter (env-gated read at any later leaf) sizes the
+/// deliberate leak: APX_CE_R32_MINTS prints the registry size + the
+/// estimated pinned bytes at interpreter shutdown.
 pub fn note_minted_tag(addr: usize, tag: &'static str) {
+    MINT_PIN_BYTES.fetch_add(
+        std::mem::size_of::<CeObject>() + 64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     minted_handles()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -413,6 +461,130 @@ fn mint_origin() -> &'static std::sync::Mutex<std::collections::HashMap<usize, &
     static T: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, &'static str>>> =
         OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+// ---------------------------------------------------------------------------
+// t5-scalar R31 — THE MINT-REGISTRY SNAPSHOT (signal-handler-safe read).
+//
+// The R31 far-page word dump runs INSIDE the fault handler, where taking a
+// Mutex is not async-signal-safe. The snapshot is a fully-owned Vec built
+// UNDER the registries' locks at the identity-pack seam (every event, right
+// before the crash window) and published through an AtomicPtr: the handler
+// reads the published pointer and NEVER locks. Building a fresh snapshot per
+// seam event is cheap (the registries hold hundreds of words, not
+// thousands) and always current.
+
+pub type MintSnapshotEntry = (usize, &'static str);
+
+fn mint_snapshot_cell() -> &'static std::sync::atomic::AtomicPtr<Vec<MintSnapshotEntry>> {
+    static T: std::sync::OnceLock<std::sync::atomic::AtomicPtr<Vec<MintSnapshotEntry>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+}
+
+/// Build the classification snapshot from the live registries and publish
+/// it for the fault handler. Called at the identity-pack seam (env-gated).
+pub fn publish_mint_snapshot(trace: bool) {
+    let mut v: Vec<MintSnapshotEntry> = Vec::with_capacity(256);
+    let base = numpy_image_base();
+    if base > 0x10000 {
+        // The identity statics (always the first classification candidates).
+        v.push((base + 0x2f5218, "LONG_Descr_static"));
+        v.push((base + 0x2f9828, "PyLongArrType_Type_static"));
+        v.push((base + 0x302468, "PyArrayDTypeMeta_Type_static"));
+        v.push((base + 0x301510, "ArrayDescr_TypeFull_static"));
+        // The walk shells (our process-lifetime blocks the repair faces wire).
+        let (walk_meta, walk_slots) = numpy_walk_shells();
+        if walk_meta > 0x10000 {
+            v.push((walk_meta, "walk_meta_shell"));
+        }
+        if walk_slots > 0x10000 {
+            v.push((walk_slots, "walk_slots_shell"));
+        }
+    }
+    for (a, t) in mint_origin()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+    {
+        v.push((
+            *a,
+            match *t {
+                "singleton" => "minted_singleton",
+                "type_token" => "minted_type_token",
+                "new_handle" => "minted_new_handle",
+                _ => "minted_other",
+            },
+        ));
+    }
+    for a in heaptype_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+    {
+        v.push((*a, "heaptype_block"));
+    }
+    {
+        let reg = minted_handles().lock().unwrap_or_else(|p| p.into_inner());
+        for a in reg.iter() {
+            // De-dup with origin tags: only add when no entry recorded yet.
+            if !v.iter().any(|(x, _)| x == a) {
+                v.push((*a, "minted_untagged"));
+            }
+        }
+    }
+    // The walk-band descr statics the repair faces maintain (0x2f5a10 band).
+    if base > 0x10000 {
+        for k in 0..24usize {
+            let cell = base + 0x2f5a10 + k * 0x8;
+            // SAFETY: the cell table is inside numpy's mapped image (the
+            // same words repair_all_numpy_descr_blocks reads every event).
+            let target = unsafe { std::ptr::read_unaligned(cell as *const usize) };
+            if target > 0x10000 {
+                v.push((cell, "walk_band_cell"));
+            }
+        }
+        // The live [LONG_Descr+0x3c8] block: the prime suspect the R30 doc
+        // names. Whatever it points at RIGHT NOW is one snapshot entry.
+        let ld = base + 0x2f5218;
+        let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+        if blk > 0x10000 {
+            v.push((blk, "live_ld_c8_block"));
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    // Publish: build boxed, then swap the pointer. The previous snapshot
+    // (if any) is deliberately leaked — the handler may be reading it
+    // concurrently when a crash interrupts THIS rebuild (a few hundred
+    // words per event; bounded by the event count, and this process dies
+    // at the stop anyway).
+    let boxed = Box::into_raw(Box::new(v));
+    mint_snapshot_cell().swap(boxed, std::sync::atomic::Ordering::SeqCst);
+    if trace {
+        if let Some(cur) = unsafe {
+            mint_snapshot_cell()
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .as_ref()
+        } {
+            eprintln!(
+                "[descr-wire] R31 mint snapshot published: {} entries",
+                cur.len()
+            );
+        }
+    }
+}
+
+/// Handler-side classification (NO locks): binary search the published
+/// snapshot. Returns None when nothing was published or the address is
+/// unregistered.
+pub fn mint_snapshot_classify(addr: usize) -> Option<&'static str> {
+    let p = mint_snapshot_cell().load(std::sync::atomic::Ordering::SeqCst);
+    let v: &Vec<MintSnapshotEntry> = unsafe { p.as_ref()? };
+    if let Ok(i) = v.binary_search_by_key(&addr, |e| e.0) {
+        return Some(v[i].1);
+    }
+    None
 }
 
 /// The heap-type blocks allocated by the PyType_Type tp_new slot (pybind's
@@ -708,6 +880,52 @@ pub fn wire_numpy_static_descr_tails() {
                         );
                     }
                 }
+                // t5-scalar R22 — THE PROTO+0x80 WORD (the memcpy SOURCE
+                // word for every legacy-wrap heap copy). R21 A/B ground
+                // truth: dtypemeta_wrap_legacy_descriptor memcpy's its
+                // 1000-byte copy from proto+0x80, and the IN-MEMORY word
+                // there rebases to the UNALIGNED base+0xd106f (file tag
+                // byte 0x3b @ file 0x3083) — Pack's blr transfers into
+                // 0xd106f itself (EXC_ARM_DA_ALIGN, rc=138 3/3). The R21
+                // one-byte FILE patch flipped the fault into progress;
+                // this is the same correction as a mapped-writable
+                // __DATA store: overwrite the word with the rebased
+                // _pylongdtype_slots pointer (base+0x2ffd78) — a REAL
+                // dt_slots-shaped static whose word0 is the discover fn
+                // base+0xd1038 (R21-verified). Gate: only when the live
+                // word is exactly the R21-observed bad pattern
+                // (base+0xd106f) — precise, idempotent, and it never
+                // touches a word real numpy already rewrote.
+                let proto80 = base + 0x302080 + 0x80;
+                let cur80 = unsafe { std::ptr::read_unaligned(proto80 as *const usize) };
+                let slots_ptr = base + 0x2ffd78;
+                // R22 DIAGNOSTIC: always report the live word + neighbors so
+                // the gate can be keyed to the REAL observed pattern.
+                if std::env::var_os("APX_CE_TRACE").is_some() {
+                    let n80 = unsafe { std::ptr::read_unaligned((proto80 + 8) as *const usize) };
+                    let p7c = unsafe { std::ptr::read_unaligned((proto80 - 4) as *const usize) };
+                    eprintln!(
+                        "[descr-wire] proto80 diag: base={base:#x} proto+0x80={proto80:#x} cur80={cur80:#x} next={n80:#x} [0x7c..]={p7c:#x} slots={slots_ptr:#x} expect={:#x}",
+                        base + 0xd106f
+                    );
+                }
+                // t5-scalar R22 — THE DEAD GATE, REPLACED. The WIP's
+                // proto+0x80 gate keyed on cur80 == base+0xd106f can never
+                // fire: live-verified this round (the authorized byte read),
+                // proto+0x80 is 0x0 at the early wire AND at fault time
+                // (lldb: PROTO80=0x0, proto base W0 = the repaired discover
+                // fn). R21's "the memcpy SOURCE is proto+0x80" reading is
+                // WRONG for this image: the faulting heap block's word0 =
+                // base+0xd106f (= discover_descriptor_from_pylong+55, a
+                // mid-function relocated LABEL — lldb symbol ground truth:
+                // discover start=0xd1038 size=120) is installed by numpy's
+                // OWN wrap via PyArray_NewLegacyWrappingArrayMethod
+                // (fault-bt frame: that fn+0x2a0 <- get_initial_from_ufunc
+                // <- PyArray_Pack), and real numpy never blrs [descr+0x3c8]
+                // ->[block+0] as CODE — our Pack walk does. THE REPAIR FACE
+                // (repair_numpy_long_descr_block, below) rewrites the heap
+                // block's word0 to the aligned entry at the seams.
+                let _ = (proto80, cur80, slots_ptr);
             }
         }
     }
@@ -991,6 +1209,13 @@ pub fn wire_numpy_static_descr_tails() {
                         std::ptr::write_unaligned((ld + 0x3c8) as *mut u64, walk_meta as u64);
                     }
                 }
+                // t5-scalar R22: also repair numpy's OWN wrapped block when
+                // it holds the tail (the wrap wins between our calls): its
+                // word0 = the unaligned relocated label base+0xd106f faults
+                // the Pack blr. Repairing the BLOCK in place (not fighting
+                // the tail word) keeps both consumers honest.
+                let trace = std::env::var_os("APX_CE_TRACE").is_some();
+                let _ = repair_numpy_long_descr_block(trace);
                 if std::env::var_os("APX_CE_TRACE").is_some() {
                     eprintln!(
                         "[descr-wire] FALLBACK LONG_Descr tail wired: ld={ld:#x} tail={walk_meta:#x} cur_c8={cur_c8:#x}"
@@ -1162,6 +1387,136 @@ pub fn wire_numpy_walk_band_tails() {
 fn numpy_image_base_cell() -> &'static std::sync::OnceLock<usize> {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     &B
+}
+
+/// t5-scalar R22 — THE LONG-TAIL HEAP BLOCK WORD0 REPAIR.
+///
+/// Live ground truth (this round's lldb batch, fault + break hits):
+/// numpy's PyArray_NewLegacyWrappingArrayMethod installs a wrapped descr
+/// block at [LONG_Descr+0x3c8] whose word0 = base+0xd106f — the relocated
+/// address of a LABEL 0x37 bytes INSIDE discover_descriptor_from_pylong
+/// (symbol ground truth: start=0xd1038, size=120; 0xd106f is unaligned,
+/// 8|7). Real numpy never blrs [descr+0x3c8]->[block+0] as code; OUR
+/// Pack walk (R13 ground truth: Pack+96/100/116 ldr/ldr/blr) does —
+/// EXC_ARM_DA_ALIGN, rc=138 3/3. The block is numpy's own heap product
+/// (NOT the proto static's memcpy: proto+0x80 is 0x0 live at wire AND at
+/// fault), so the repair is an in-place heap store: when the live block's
+/// word0 is EXACTLY base+0xd106f, rewrite it to the aligned function
+/// entry base+0xd1038 (bytes 1..7 are identical — a 1-byte delta, the
+/// same correction the R21 file A/B proved advances the probe).
+/// Gated to the exact bad word: idempotent, never touches a block real
+/// numpy already rewrote to another value.
+pub fn repair_numpy_long_descr_block(trace: bool) -> bool {
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 {
+        return false;
+    }
+    let ld = base + 0x2f5218; // the LONG_Descr static (nm ground truth)
+                              // SAFETY: ld is inside numpy's mapped image; see the R22 repair note.
+    let blk = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+    if trace {
+        eprintln!(
+            "[descr-wire] LONG repair probe: base={base:#x} ld+3c8->blk={blk:#x} plausible={} w0={:#x}",
+            blk > base + 0x1000 && blk < base + 0x100000000 && blk & 0x7 == 0,
+            if blk > 0x10000 {
+                unsafe { std::ptr::read_unaligned(blk as *const usize) }
+            } else {
+                0
+            }
+        );
+    }
+    // Plausibility: the block is a malloc'd HEAP product (NOT in-image —
+    // live ground truth: blk=0x8c5b0dc00 vs base=0x10b430000), so the gate
+    // is only "positive, aligned, not a small int / tag word".
+    if blk <= 0x10000 || blk & 0x7 != 0 {
+        return false;
+    }
+    let w0 = unsafe { std::ptr::read_unaligned(blk as *const usize) };
+    // t5-scalar R23 — THE GATE GENERALIZATION (live ground truth this
+    // round): the bad word is not a single constant. lldb on the fresh
+    // fault caught word0 = base+0xd1057 (the previous rounds saw
+    // base+0xd106f and base+0xd1067): every observed value is
+    // discover_addr | 0x7 — a mid-function UNALIGNED label (low 3 bits
+    // 111) with the aligned base varying in {+0x18, +0x28, +0x30} of the
+    // discover fn (start=0xd1038, size=120 per the R22 lldb symbol
+    // ground truth). Gate on the FAMILY: low-3-bits-tagged pointer whose
+    // untagged value lands inside the discover fn's extent — never a
+    // block real numpy filled with an aligned fn pointer or data.
+    let tagged = w0 & 0x7 == 0x7;
+    let untagged = w0 & !0x7usize;
+    let entry = base + 0xd1038;
+    let in_discover = untagged >= entry && untagged < entry + 0x78;
+    if !(tagged && in_discover) {
+        return false;
+    }
+    unsafe {
+        std::ptr::write_unaligned(blk as *mut u64, entry as u64);
+    }
+    if trace {
+        eprintln!(
+            "[descr-wire] LONG-tail heap block word0 repaired: blk={blk:#x} {w0:#x} -> discover entry {entry:#x}"
+        );
+    }
+    true
+}
+
+/// t5-scalar R22 — THE WALK-BAND BLOCK REPAIR (the LONG-only face's twin).
+///
+/// The fault lldb ground truth: Pack's FIRST crashing pass walks a
+/// walk-band descr's heap copy (e.g. BOOL band 0x2f4ed0), not just LONG —
+/// every 0x78-strided band descr carries the same wrapped block with
+/// word0 = the unaligned relocated label. Repairs every in-image descr
+/// in the band cell table (0x2f5a10..0x2f5ac8) whose [+0x3c8] block
+/// carries the exact bad word. Idempotent; each block is repaired at most
+/// once per call, and a block real numpy rewrote to anything else is
+/// never touched.
+pub fn repair_all_numpy_descr_blocks(trace: bool) -> usize {
+    let base = numpy_image_base();
+    if base < 0x10000 || base & 0xfff != 0 {
+        return 0;
+    }
+    // The same 0x78-strided band cell table the walk-band uses
+    // (set_typeinfo order; see the walk-band wire's WALK_CELLS note).
+    const REPAIR_CELLS: [usize; 24] = [
+        0x2f5a10, 0x2f5a18, 0x2f5a20, 0x2f5a28, 0x2f5a30, 0x2f5a38, 0x2f5a40, 0x2f5a48, 0x2f5a50,
+        0x2f5a58, 0x2f5a60, 0x2f5a68, 0x2f5a70, 0x2f5a78, 0x2f5a80, 0x2f5a88, 0x2f5a90, 0x2f5a98,
+        0x2f5aa0, 0x2f5aa8, 0x2f5ab0, 0x2f5ab8, 0x2f5ac0, 0x2f5ac8,
+    ];
+    let bad = base + 0xd106f;
+    let entry = base + 0xd1038;
+    let mut n = 0usize;
+    for off in REPAIR_CELLS {
+        // SAFETY: the cell table is numpy's mapped __DATA_CONST band; each
+        // read is gated to a plausible image-internal pointer before the
+        // deref chain continues.
+        let cell = base + off;
+        let descr = unsafe { std::ptr::read_unaligned(cell as *const usize) };
+        if descr <= base + 0x1000 || descr >= base + 0x400000 || descr & 0x7 != 0 {
+            continue;
+        }
+        let blk = unsafe { std::ptr::read_unaligned((descr + 0x3c8) as *const usize) };
+        if blk <= 0x10000 || blk & 0x7 != 0 {
+            continue;
+        }
+        let w0 = unsafe { std::ptr::read_unaligned(blk as *const usize) };
+        // t5-scalar R23: same FAMILY gate as the LONG face — any
+        // discover|0x7-tagged mid-function label repairs to the aligned
+        // entry (the R22 single-word d106f gate missed the d1057/d1067
+        // variants the live faults rotate through).
+        let tagged = w0 & 0x7 == 0x7;
+        let untagged = w0 & !0x7usize;
+        let in_discover = untagged >= entry && untagged < entry + 0x78;
+        if tagged && in_discover {
+            unsafe {
+                std::ptr::write_unaligned(blk as *mut u64, entry as u64);
+            }
+            n += 1;
+        }
+    }
+    if trace && n > 0 {
+        eprintln!("[descr-wire] walk-band block word0 repair: {n} blocks");
+    }
+    n
 }
 
 /// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
@@ -1758,6 +2113,20 @@ pub fn new_handle(kind: CeKind, payload: CePayload) -> CeHandle {
 /// 0xa8+8 on a 64-bit build, so that write went out of bounds — the heap
 /// corruption behind the g10new/heaptype SIGBUS (gh #87/#96). Callers that
 /// touch CPython-layout offsets past the pad pass the required total here.
+///
+/// t5-scalar R32 — THE LIFETIME FACE (the registry side lives in
+/// note_minted_tag): the allocation here is DELIBERATELY LEAKED. The
+/// registry this mint registers into is process-lifetime append-only; if
+/// this block could ever be freed, a foreign allocation could reuse the
+/// address and `is_minted` would classify the foreign bytes as ours —
+/// the R31-named blr-through-a-reused-mint crash (pc_class=minted_new_handle,
+/// 11/11 in R31; 4/4 re-pinned at this round's baseline). The Box /
+/// alloc_zeroed product is therefore never deallocated by this layer: the
+/// address stays ours for the process, so a registry hit always names
+/// LIVE bytes of ours (CPython's immortal-statics posture; the walk
+/// shells' same leaked-by-design lifetime). Bounded by the mint count
+/// (~hundreds per run; the MINT_PIN_BYTES counter in note_minted_tag
+/// sizes the bound for the env-gated auditor).
 pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> CeHandle {
     // T5-mint: 64 zero tail bytes (see immortal — foreign speculative reads
     // at CPython offsets must see 0, not RefCell internals).
@@ -1767,8 +2136,20 @@ pub fn new_handle_sized(kind: CeKind, payload: CePayload, min_total: usize) -> C
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(72, 8).unwrap());
     // SAFETY: layout is size/align-valid (fallback pinned); the null case takes
     // the Box::into_raw path below, so raw is only used when non-null.
+    // R32: LEAK-BY-DESIGN — the raw pointer is never passed to dealloc
+    // anywhere in this layer (grep-audited: the only dealloc sites are the
+    // thread-state token lifecycle, which never mints through here).
     let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CeObject;
+    // R32 LIFETIME AUDIT (the face's second tooth): if this mint address is
+    // EVER seen again in the registry (a freed-and-reminted address would
+    // re-register), the insert below still holds exactly one entry — the
+    // registry keys on the address, so the audit is the registry itself.
+    // What MUST NOT happen is a free, and the deliberate leak above makes
+    // a free unreachable from this layer.
     if raw.is_null() {
+        // R32: this Box is into_raw'd and never reclaimed (the same
+        // deliberate leak as the alloc_zeroed arm — a freed Box would let
+        // a foreign allocation reuse a registered address).
         let boxed = Box::into_raw(Box::new(CeObject {
             ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
             ob_type: std::sync::atomic::AtomicU64::new(kind_cell_word(kind)),
@@ -2435,8 +2816,6 @@ pub fn marker_for(module: &str, name: &str) -> Value {
 
 // Re-export Arc for value_conv's Instance reconstruction.
 pub use std::sync::Arc as CeArc;
-
-
 
 /// t5-scalar R16 — THE SHARED WALK SHELLS (singleton process-lifetime).
 ///

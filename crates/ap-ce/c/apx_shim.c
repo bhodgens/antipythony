@@ -424,6 +424,38 @@ int apx_foreign_cpython_object(const void *obj) {
  * type dialect: tp_name is the one field the image always carries). So:
  * foreign TYPE iff (the object probe fires) OR (tp_name resolves to a
  * plausible printable C string through the fault-free cstr probe). */
+/* t5-scalar R31: fault-free 4-word read for the far-page word dump inside
+ * the fault handler (ce_bridge.rs). The dump must not fault the handler —
+ * one vm_read_overwrite covers the whole 32-byte window; *ok stays 0 on
+ * any unreadable target. Async-signal-safe (a syscall wrapper, no locks,
+ * no allocation). Byte value semantics: *ok = 1 iff ALL 4 words were read;
+ * words beyond a short read are left zero and *got reports the bytes read.
+ */
+void apx_read_words(unsigned long addr, unsigned long *out, unsigned long *got, int *ok);
+
+void apx_read_words(unsigned long addr, unsigned long *out, unsigned long *got, int *ok) {
+    *ok = 0;
+    if (got) {
+        *got = 0;
+    }
+    if (addr < 4096 || !out) {
+        return;
+    }
+    unsigned char buf[32];
+    vm_size_t nbytes = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)addr, (vm_size_t)sizeof(buf),
+        (vm_address_t)(uintptr_t)buf, &nbytes);
+    if (kr != KERN_SUCCESS || nbytes == 0) {
+        return;
+    }
+    __builtin_memcpy(out, buf, nbytes < 32 ? (size_t)nbytes : 32);
+    if (got) {
+        *got = (unsigned long)nbytes;
+    }
+    *ok = (nbytes >= 32);
+}
+
 int apx_cstr_plausible(const void *addr);
 int apx_foreign_cpython_type(const void *obj) {
     if ((uintptr_t)obj < 4096) {

@@ -133,9 +133,7 @@ pub enum IterState {
     /// recursion (stack overflow on any `for x in obj` whose __iter__ returns
     /// self). Pulls route through pull_iter's interp special-case (calls
     /// obj.__next__ per step; StopIteration = exhaustion).
-    UserNext {
-        obj: Value,
-    },
+    UserNext { obj: Value },
 }
 
 /// A materialized iterator.
@@ -364,10 +362,7 @@ impl PyIterator {
     /// Pull the next value: None = exhausted.
     pub fn next(&self) -> Option<Value> {
         // T121-perf: Range fast path — one Relaxed RMW, no Mutex.
-        if !self
-            .range_active
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
             return self.next_slow();
         }
         let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);

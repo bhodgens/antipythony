@@ -37,7 +37,8 @@ fn run_reference(py: &str, src: &str) -> Vec<u8> {
 fn run_aprun_tier(src: &str, tier: &str) -> Vec<u8> {
     let (out, err, code) = common::run_aprun_eval_with_env(src, &[("APX_TIER", tier)]);
     assert_eq!(
-        code, 0,
+        code,
+        0,
         "tier {tier}: probe exited {code}\nstderr:\n{}",
         String::from_utf8_lossy(&err)
     );
@@ -52,7 +53,8 @@ fn check_tier(name: &str, src: &str, tier: &str) {
     let reference = run_reference(py, src);
     let ours = run_aprun_tier(src, tier);
     assert_eq!(
-        reference, ours,
+        reference,
+        ours,
         "probe {name} [{tier}]: stdout mismatch\n ref: {}\n ours: {}",
         String::from_utf8_lossy(&reference),
         String::from_utf8_lossy(&ours)

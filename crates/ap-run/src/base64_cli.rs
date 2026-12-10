@@ -78,11 +78,10 @@ pub fn install_base64_cli_face(ns: &ap_obj::Gc<ap_obj::dict::PyDict>) {
                     _ => None,
                 });
                 if let Some(doc) = doc {
-                    let _ = fo
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .set(Value::Str(PyString::new("__doc__")), Value::Str(PyString::new(doc)));
+                    let _ = fo.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                        Value::Str(PyString::new("__doc__")),
+                        Value::Str(PyString::new(doc)),
+                    );
                 }
                 // Wave-75: __module__ = 'base64' (inspect/wraps chains).
                 let _ = fo

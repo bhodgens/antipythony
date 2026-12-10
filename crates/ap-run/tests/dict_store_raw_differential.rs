@@ -88,7 +88,10 @@ fn dict_store_raw_differential_battery() {
             mode,
             &[("APX_TIER", "adaptive"), ("APX_NO_RAW_SETITEM", "1")],
         );
-        assert_eq!(kill_out, ref_stdout, "{mode}: APX_NO_RAW_SETITEM=1 diverges");
+        assert_eq!(
+            kill_out, ref_stdout,
+            "{mode}: APX_NO_RAW_SETITEM=1 diverges"
+        );
         assert_eq!(kill_rc, 0, "{mode}: APX_NO_RAW_SETITEM=1 rc {kill_rc}");
     }
 }

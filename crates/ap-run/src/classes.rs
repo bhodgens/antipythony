@@ -563,7 +563,6 @@ pub fn exc_qualified_name_for_class(interp: &Interpreter, class_name: &str) -> S
     class_name.to_string()
 }
 
-
 /// Class Value for an exception INSTANCE's class (for type(e) etc.).
 pub fn class_value_of_exc(interp: &Interpreter, name: &str) -> Option<Value> {
     exc_class_value(interp, name)
@@ -6070,17 +6069,18 @@ pub fn instantiate(
                     // (EntryPoints(tuple-genexpr) in importlib.metadata) —
                     // route through builtin_tuple (drains generators/other
                     // iterables like CPython tuple(x)).
-                    "tuple" => {
-                        crate::builtins::call_builtin(interp, "tuple", std::slice::from_ref(&p), &[])
-                            .ok()
-                            .or_else(|| match &p {
-                                Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
-                                Value::List(l) => {
-                                    Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec()))))
-                                }
-                                _ => None,
-                            })
-                    }
+                    "tuple" => crate::builtins::call_builtin(
+                        interp,
+                        "tuple",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )
+                    .ok()
+                    .or_else(|| match &p {
+                        Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
+                        Value::List(l) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
+                        _ => None,
+                    }),
                     "list" => crate::builtins::builtin_list(std::slice::from_ref(&p)).ok(),
                     "set" => {
                         crate::builtins::call_builtin(interp, "set", std::slice::from_ref(&p), &[])
@@ -6112,14 +6112,12 @@ pub fn instantiate(
                     // ints, B('abc') TypeError, B(-1) ValueError. The error
                     // cases must PROPAGATE (the .ok() swallow would leave
                     // them silently succeeding with no payload).
-                    "bytes" => {
-                        Some(crate::builtins::call_builtin(
-                            interp,
-                            "bytes",
-                            std::slice::from_ref(&p),
-                            &[],
-                        )?)
-                    }
+                    "bytes" => Some(crate::builtins::call_builtin(
+                        interp,
+                        "bytes",
+                        std::slice::from_ref(&p),
+                        &[],
+                    )?),
                     // property(fget): the fget rides the descriptor.
                     "property" => {
                         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
@@ -6285,9 +6283,9 @@ pub fn instantiate(
             {
                 let data = match args.first() {
                     Some(Value::Bytes(b)) => Some(Value::Bytes(b.clone())),
-                    Some(Value::Str(s)) => Some(Value::Bytes(Gc::new(
-                        s.as_str().as_bytes().to_vec(),
-                    ))),
+                    Some(Value::Str(s)) => {
+                        Some(Value::Bytes(Gc::new(s.as_str().as_bytes().to_vec())))
+                    }
                     _ => None,
                 };
                 if let Some(data) = data {

@@ -76,9 +76,9 @@ pub mod iter;
 /// Leaf 02.05a: the JIT entry hook + tier-dispatch seam (tier mode
 /// resolution, HostCallbacks impl, compile cache, jit_call_body).
 pub mod jit_hook;
-pub mod lxml;
 pub mod locale_data;
 pub mod locale_face;
+pub mod lxml;
 pub mod mbc;
 pub mod methods;
 pub mod rss_guard;

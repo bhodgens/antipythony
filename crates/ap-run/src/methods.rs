@@ -1024,7 +1024,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     .and_then(|w| w.upgrade());
                 match tr {
                     Some(t) => Some(t),
-                    None => o.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                    None => o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
                 }
             } {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
@@ -1035,10 +1039,8 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push((gowner, obj.clone(), false));
-                            let r = crate::interp::call_value_pub3(
-                                &gf,
-                                &[obj.clone(), key.clone()],
-                            );
+                            let r =
+                                crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                             interp
                                 .super_stack
                                 .lock()
@@ -1046,10 +1048,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .pop();
                             return r;
                         }
-                        return crate::interp::call_value_pub3(
-                            &gf,
-                            &[obj.clone(), key.clone()],
-                        );
+                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                     }
                 }
             }
@@ -1322,10 +1321,8 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push((gowner, obj.clone(), false));
-                            let r = crate::interp::call_value_pub3(
-                                &gf,
-                                &[obj.clone(), key.clone()],
-                            );
+                            let r =
+                                crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                             interp
                                 .super_stack
                                 .lock()
@@ -1333,10 +1330,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .pop();
                             return r;
                         }
-                        return crate::interp::call_value_pub3(
-                            &gf,
-                            &[obj.clone(), key.clone()],
-                        );
+                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                     }
                 }
             }
@@ -3759,9 +3753,15 @@ pub fn first_unhashable_type(key: &Value) -> Option<String> {
 /// bit-identical to `d.get(&k).unwrap_or(dv)` (same probe, same answer);
 /// the raise is the only behavioral change. ap_obj::PyException::unhashable_dict_key
 /// formats the exact CPython text.
-pub fn dict_get_terminal(d: &ap_obj::dict::PyDict, key: &Value, default: &Value) -> Result<Value, Flow> {
+pub fn dict_get_terminal(
+    d: &ap_obj::dict::PyDict,
+    key: &Value,
+    default: &Value,
+) -> Result<Value, Flow> {
     match ap_obj::ops::hash(key) {
-        Ok(h) => Ok(d.get_hashed(key, h as u64).unwrap_or_else(|| default.clone())),
+        Ok(h) => Ok(d
+            .get_hashed(key, h as u64)
+            .unwrap_or_else(|| default.clone())),
         Err(e) if e.class == "TypeError" => {
             let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
             Err(raise(

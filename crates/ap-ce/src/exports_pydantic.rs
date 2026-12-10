@@ -2310,7 +2310,6 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
 // Capsule / free / sequence / misc
 // ---------------------------------------------------------------------------
 
-
 /// PyObject_Free — the GC owns memory; the emulated free is a no-op.
 ///
 /// # Safety

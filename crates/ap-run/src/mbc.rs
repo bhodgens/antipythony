@@ -1631,10 +1631,7 @@ pub fn encode(name: &str, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::F
 pub fn decode(name: &str, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let t = tables_for(name)
         .ok_or_else(|| raise("LookupError", format!("unknown encoding: {}", name)))?;
-    let known = matches!(
-        errors,
-        "strict" | "replace" | "ignore" | "backslashreplace"
-    );
+    let known = matches!(errors, "strict" | "replace" | "ignore" | "backslashreplace");
     let r = if t.hz {
         hz_decode(t, b, errors)
     } else if t.iso.is_some() {
