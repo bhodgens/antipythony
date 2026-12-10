@@ -413,10 +413,12 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("sqlite3", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sqlite3/__init__.py"))),
     ("ssl", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/ssl.py"))),
     ("stat", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/stat.py"))),
+    ("statistics", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/statistics.py"))),
     ("string", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/string.py"))),
     ("subprocess", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/subprocess.py"))),
     ("sysconfig", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__init__.py"))),
     ("sysconfig.__main__", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__main__.py"))),
+    ("tempfile", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/tempfile.py"))),
     ("textwrap", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/textwrap.py"))),
     ("threading", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/threading.py"))),
     ("timeit", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/timeit.py"))),
@@ -493,4 +495,4 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).
-pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 479;
+pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 481;

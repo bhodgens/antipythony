@@ -3503,6 +3503,14 @@ deviated_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b
 note = ""
 
 [[file]]
+path = "statistics.py"
+upstream_path = "statistics.py"
+status = "pristine"
+upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+deviated_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+note = ""
+
+[[file]]
 path = "string.py"
 upstream_path = ""
 status = "deviated"

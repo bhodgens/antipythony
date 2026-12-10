@@ -1415,6 +1415,28 @@ pub fn exec_class_def(
                     out
                 }
                 Value::None => vec![],
+                // gh #314: CPython accepts ANY iterable for __slots__ — a
+                // dict iterates its KEYS (statistics.py NormalDist declares
+                // `__slots__ = {'_mu': 'doc', '_sigma': 'doc'}`, 3.14 slot
+                // docstrings). Values are ignored by type.__new__.
+                Value::Dict(d) => {
+                    let mut out = Vec::new();
+                    for (k, _) in d.items() {
+                        match k {
+                            Value::Str(sk) => out.push(sk.as_str().to_string()),
+                            other => {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__slots__ items must be strings, not '{}'",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
                 other => {
                     return Err(raise(
                         "TypeError",
