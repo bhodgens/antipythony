@@ -13993,6 +13993,10 @@ pub fn iterable_of_public(v: &Value) -> Result<Gc<PyIterator>, Flow> {
 }
 
 /// thread-local interpreter handle (set at run entry).
+pub fn interp_rc_pub() -> Arc<Interpreter> {
+    interp_rc()
+}
+
 fn interp_rc() -> Arc<Interpreter> {
     CURRENT_INTERP
         .with(|c| c.borrow().clone())
