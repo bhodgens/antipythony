@@ -929,3 +929,88 @@ static inline int apx_iter_next_impl(PyObject *it, PyObject **out) {
 #define apx_tuple_type()         (&PyTuple_Type)
 #define apx_unicode_type()       (&PyUnicode_Type)
 #define apx_modinit PyObject *
+
+/* ------------------------------------------------------------------ */
+/* gh #189 — the numpy band's _Py* FUNCTION faces. CPython spells      */
+/* these with the leading underscore; the declarations ride here so    */
+/* build-ext modules (and the wheel-compiled extensions) see the real  */
+/* prototypes. The antipythony arm resolves them against the exporting */
+/* binary (the band faces in exports_numpy.rs / apx_shim.c); the       */
+/* CPython arm (APX_CPYTHON_BUILD) resolves against libpython.         */
+/* ------------------------------------------------------------------ */
+typedef unsigned int Py_UCS4;
+typedef struct _apx_tstate_fwd PyThreadState;
+typedef void PyVarObject;
+typedef void PyTypeObject;
+#include <stdarg.h>
+#include <stdio.h>
+/* helpers the family differential uses (existing S1 faces; declared here
+ * for the build-ext consumer) */
+char *PyBytes_AsString(PyObject *o);
+PyObject *Py_BuildValue(const char *fmt, ...);
+PyObject *PyImport_AddModule(const char *name);
+PyObject *PyIter_Next(PyObject *iter);
+Py_ssize_t PySequence_Size(PyObject *o);
+PyObject *PyNumber_Absolute(PyObject *o);
+Py_ssize_t PyNumber_AsSsize_t(PyObject *o, PyObject *exc);
+PyObject *PyNumber_Divmod(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_FloorDivide(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Lshift(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Multiply(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Negative(PyObject *o);
+PyObject *PyNumber_Positive(PyObject *o);
+PyObject *PyNumber_Power(PyObject *o1, PyObject *o2, PyObject *o3);
+PyObject *PyNumber_Rshift(PyObject *o1, PyObject *o2);
+PyObject *PyNumber_Subtract(PyObject *o1, PyObject *o2);
+PyObject *PyUnicode_AsASCIIString(PyObject *u, const char *errors);
+PyObject *PyUnicode_AsLatin1String(PyObject *u, const char *errors);
+Py_UCS4 *PyUnicode_AsUCS4(PyObject *u, Py_UCS4 *buf, Py_ssize_t buflen, int copy_null);
+Py_UCS4 *PyUnicode_AsUCS4Copy(PyObject *u);
+int PyUnicode_CompareWithASCIIString(PyObject *u, const char *str);
+PyObject *PyUnicode_Concat(PyObject *left, PyObject *right);
+int PyUnicode_Contains(PyObject *u, PyObject *element);
+PyObject *PyUnicode_Format(PyObject *fmt, PyObject *args);
+PyObject *PyUnicode_FromEncodedObject(PyObject *o, const char *enc, const char *errors);
+PyObject *PyUnicode_Replace(PyObject *s, PyObject *s1, PyObject *s2, Py_ssize_t n);
+PyObject *PyUnicode_Substring(PyObject *s, Py_ssize_t start, Py_ssize_t end);
+int PyUnicode_Tailmatch(PyObject *s, PyObject *substr, Py_ssize_t start, Py_ssize_t end, int dir);
+PyObject *PySequence_Concat(PyObject *o1, PyObject *o2);
+PyObject *PySequence_InPlaceConcat(PyObject *o1, PyObject *o2);
+PyObject *PySequence_InPlaceRepeat(PyObject *o, Py_ssize_t n);
+PyObject *PySequence_Repeat(PyObject *o, Py_ssize_t n);
+PyObject *PySeqIter_New(PyObject *o);
+int PyOS_snprintf(char *str, size_t size, const char *format, ...);
+double PyOS_string_to_double(const char *s, char **endptr, PyObject *exc);
+long PyOS_strtol(const char *s, char **endptr, int base);
+unsigned long PyOS_strtoul(const char *s, char **endptr, int base);
+PyObject *PyDictProxy_New(PyObject *dict);
+int PyErr_CheckSignals(void);
+PyObject *PyErr_FormatV(PyThreadState *tstate, PyObject *exc, const char *fmt, va_list vargs);
+PyObject *PyErr_SetFromErrno(PyObject *exc);
+int PyErr_WarnFormat(PyObject *cat, Py_ssize_t level, const char *fmt, ...);
+PyObject *PyFloat_FromString(PyObject *v);
+PyThreadState *PyInterpreterState_Main(void);
+PyObject *PyLong_FromUnicodeObject(PyObject *s, int base);
+int PyLong_IsZero(PyObject *o);
+int PyModule_AddIntConstant(PyObject *m, const char *name, long value);
+PyObject *PyModule_GetDict(PyObject *m);
+PyObject *PyObject_Bytes(PyObject *o);
+PyObject *PyObject_Format(PyObject *o, PyObject *spec);
+int PyObject_InitVar(PyVarObject *op, PyTypeObject *t, Py_ssize_t size);
+void *PyObject_Malloc(size_t size);
+int PyObject_Print(PyObject *o, FILE *fp, int flags);
+void *PyObject_Realloc(void *p, size_t n);
+PyObject *PySys_GetObject(const char *name);
+int PyTraceMalloc_Track(unsigned int domain, uintptr_t ptr, size_t size);
+void PyTraceMalloc_Untrack(unsigned int domain, uintptr_t ptr);
+int PyUnstable_Object_IsUniquelyReferenced(PyObject *o);
+int PyUnstable_Object_IsUniqueReferencedTemporary(PyObject *o);
+PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict);
+PyObject *PyContextVar_New(const char *name, PyObject *def);
+int PyContextVar_Get(PyObject *var, PyObject *def, PyObject **value);
+PyObject *PyContextVar_Set(PyObject *var, PyObject *value);
+PyObject *Py_GenericAlias(PyObject *origin, PyObject *item);
+int Py_EnterRecursiveCall(const char *where);
+void Py_LeaveRecursiveCall(void);
+int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min, Py_ssize_t max, ...);
+int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kw, const char *fmt, char **kwlist, va_list va);

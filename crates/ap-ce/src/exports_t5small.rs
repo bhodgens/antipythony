@@ -299,6 +299,92 @@ pub unsafe extern "C" fn _PyObject_New(_type: PyObjPtr) -> PyObjPtr {
     if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
         return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
     }
+    // t5-scalar round 9 (the R8-noted mirror, live-lldb grounded 2026-12-06):
+    // the DESCR-INSTANCE arm in _PyObject_New. numpy 2.4.3's PyArray_DescrNew
+    // allocates the heap _PyArray_LegacyDescr with __PyObject_New(descr->ob_type)
+    // (DescrNew+0x20: bl __PyObject_New stub with x0 = the DTypeMeta) — NOT
+    // GC_New. The R8 descr-instance arm is live in GC_New only, so every
+    // DescrNew'ed instance on our image was a bare 0x100 foreign block with NO
+    // +0x3c8 dt_slots tail: numpy's init stores these instances into the
+    // scalar-type slots (PyArray_PyLongDType &co.), and the ufunc identity
+    // pack walk (PyArray_Pack+0x60: ldr x8,[x23,#0x3c8]; ldr x8,[x8]; blr x8)
+    // then read adjacent static memory / NULL — the registration-order wall's
+    // real fault face. Mirror the GC_New arm byte-for-byte: the full 0x400
+    // _PyArray_LegacyDescr window with the meta's LIVE dt_slots at +0x3c8 and
+    // the self-singleton at +0x3a8; DescrNew's own C-field writes
+    // (0x10..0x78 from the static template) land over the head without
+    // touching the tail.
+    if !_type.is_null()
+        && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle)
+        && crate::exports_pyfunc::is_dtypemeta_block(_type as CeHandle)
+    {
+        const DESCR_INSTANCE_BYTES: usize = 0x400;
+        let layout = std::alloc::Layout::from_size_align(DESCR_INSTANCE_BYTES, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_New: descr instance failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed 0x400 window; every write below
+        // is inside it; reads are read_unaligned plausibility-gated.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64); // ob_type
+                                                                                        // The meta's live dt_slots — the Pack walks' only real requirement.
+            let meta = _type as usize;
+            let slots = std::ptr::read_unaligned((meta + 0x3c8) as *const usize);
+            if slots > 0x1000 {
+                std::ptr::write_unaligned(raw.add(0x3c8) as *mut u64, slots as u64);
+            }
+            // Self-singleton: discover returns descr->singleton (meta+0x3a8
+            // posture); our instance IS its own canonical descr.
+            std::ptr::write_unaligned(raw.add(0x3a8) as *mut u64, raw as u64);
+            // Hash seed: unset hashes read -1.
+            std::ptr::write_unaligned(raw.add(0x40) as *mut u64, u64::MAX);
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_New_descr_instance");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
+    }
+    // t5-addloop (gh #189 band): numpy's PyArrayMethod_FromSpec_int
+    // allocates the ArrayMethod OBJECT with _PyObject_New(&PyArrayMethod_Type)
+    // and then writes its FIELDS at the CPython struct offsets it knows:
+    // dtypes_met@+0x10 (the PyMem_Malloc'd DType** array), n_dtypes@+0x18,
+    // ... the info tuple's second slot IS this object and AddLoop hands it
+    // to IsSubtype(x, PyArrayMethod_Type) — a +0x8 word read. A CeObject
+    // token's ob_type is the CeKind discriminant => AddLoop crashed at the
+    // load (far=0x9). Face: mint a ZEROED CPYTHON-LAYOUT BLOCK (the
+    // funrec-instance posture): ob_refcnt@0 = 1, ob_type@+0x8 = the type
+    // argument AS PASSED (numpy's static PyArrayMethod_Type — IsSubtype's
+    // identity/tp_base walk then answers on real memory), +0x10/+0x18 and
+    // the whole tail ZEROED — numpy writes dtypes_met@+0x10 itself right
+    // after (the FromSpec_int store sequence). Registered minted + a
+    // heaptype-INSTANCE-style opaque registration so to_value answers the
+    // token face (never a payload borrow on block-shaped memory).
+    if !_type.is_null() && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle) {
+        // 0x60: PyArrayMethodObject_tag head window (numpy writes through
+        // +0x58; a 0x100 zeroed window covers every early-field write).
+        let total = 0x100usize;
+        let layout = std::alloc::Layout::from_size_align(total, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_New: block allocation failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed; two word writes in bounds.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(
+                raw.add(0x8) as *mut u64,
+                _type as usize as u64, // ob_type = the caller's type object
+            );
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_New_block");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
+    }
     // A bare object of type `object` carrying no payload. The C caller
     // initializes the payload via its own layout knowledge — which under
     // our ABI contract (payload is OURS, apx_python.h) means the caller
@@ -324,6 +410,83 @@ pub unsafe extern "C" fn _PyObject_GC_New(_type: PyObjPtr) -> PyObjPtr {
     // GC/tracked distinction does not exist at the block layer).
     if crate::exports_pyfunc::is_funcrec_block(_type as CeHandle) {
         return crate::exports_pyfunc::mint_funcrec_instance_block(_type as CeHandle) as PyObjPtr;
+    }
+    // t5-scalar round 8 (the R7 face (b), live-lldb grounded 2026-12-06):
+    // the DESCR-INSTANCE arm. numpy's PyArray_DescrNew allocates the heap
+    // _PyArray_LegacyDescr with __PyObject_GC_New(descr->ob_type) — the
+    // ob_type being the WRAPPED DTypeMeta heap block. On our image that
+    // meta's dt_slots (meta+0x3c8) is fully wired (ground-truthed live:
+    // slots[0]=discover, slots[0x30]=setitem, real fn pointers). Pack's
+    // setitem walk (PyArray_Pack+116: ldr x8,[x23,#0x3c8]; ldr x8,[x8];
+    // blr x8) dereferences descr+0x3c8 — a word that exists ONLY on the
+    // heap instance; the raw 0x78-byte static PROTO reaches that walk on
+    // our image and reads ADJACENT STATIC MEMORY (the R7 SIGSEGV). Serve
+    // the full 0x400 _PyArray_LegacyDescr window here with the tail numpy
+    // needs, and DescrNew's own C-field writes (0x10..0x78 from the static
+    // template) land over the head without touching the tail:
+    //   +0x3c8 = *(meta + 0x3c8) — the LIVE dt_slots (both Pack walks)
+    //   +0x3a8 = the instance itself (self-singleton; discover returns it)
+    // GATE: the type arg is a foreign block classified as a numpy DTypeMeta
+    // (is_dtypemeta_block: ob_type @+0x8 -> a type whose tp_name @+0x18 is
+    // "numpy._DTypeMeta"). Every other foreign type keeps the generic arm
+    // (ufunc/ArrayMethod allocations — byte-exact-verified consumers).
+    if !_type.is_null()
+        && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle)
+        && crate::exports_pyfunc::is_dtypemeta_block(_type as CeHandle)
+    {
+        const DESCR_INSTANCE_BYTES: usize = 0x400;
+        let layout = std::alloc::Layout::from_size_align(DESCR_INSTANCE_BYTES, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_GC_New: descr instance failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed 0x400 window; every write
+        // below is inside it; reads are read_unaligned plausibility-gated.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64); // ob_type
+            // The meta's live dt_slots — the Pack walks' only real requirement.
+            let meta = _type as usize;
+            let slots = std::ptr::read_unaligned((meta + 0x3c8) as *const usize);
+            if slots > 0x1000 {
+                std::ptr::write_unaligned(raw.add(0x3c8) as *mut u64, slots as u64);
+            }
+            // Self-singleton: discover returns descr->singleton (meta+0x3a8
+            // posture); our instance IS its own canonical descr.
+            std::ptr::write_unaligned(raw.add(0x3a8) as *mut u64, raw as u64);
+            // Hash seed: unset hashes read -1 (CPython's tp_alloc zeroed
+            // shape reinterpreted as a signed hash sentinel).
+            std::ptr::write_unaligned(raw.add(0x40) as *mut u64, u64::MAX);
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_GC_New_descr_instance");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
+    }
+    // t5-addloop: FOREIGN TYPE arm — mirrors _PyObject_New's block face.
+    // numpy allocates the UFUNC objects with _PyObject_GC_New(&PyUFUNC_Type)
+    // (a STATIC type) and then writes its C struct (n_types@+0x18 ..
+    // loops@+0xe0) straight through the pointer; a plain CeObject mint
+    // gets its payload region clobbered (the measured garbage-CFunction
+    // marker_for memmove crash in InitOperators' SetItemString).
+    if !_type.is_null() && crate::exports_pyfunc::apx_foreign_type_probe(_type as CeHandle) {
+        let total = 0x100usize;
+        let layout = std::alloc::Layout::from_size_align(total, 8)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+        let raw = std::alloc::alloc_zeroed(layout);
+        if raw.is_null() {
+            err_set("MemoryError", "_PyObject_GC_New: block allocation failed");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: non-null fresh alloc_zeroed; two word writes in bounds.
+        unsafe {
+            std::ptr::write_unaligned(raw as *mut u64, 1); // ob_refcnt
+            std::ptr::write_unaligned(raw.add(0x8) as *mut u64, _type as usize as u64);
+        }
+        crate::state::note_minted_tag(raw as usize, "_PyObject_GC_New_block");
+        crate::state::note_heaptype_instance(raw as usize);
+        return raw as PyObjPtr;
     }
     // SAFETY/owner: same new_handle route as _PyObject_New (documented
     // equivalence — see the section header). Null type is tolerated like
@@ -720,6 +883,8 @@ pub extern "C" fn PyEval_GetFrameLocals() -> PyObjPtr {
 
 /// CPython's Py_tracefunc: (PyObject *obj, PyFrameObject *frame, int what,
 /// PyObject *arg) -> int.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed/read as CPython's tstate trace function pointer.
 pub type PyTracefunc = Option<unsafe extern "C" fn(usize, usize, c_int, usize) -> c_int>;
 
 /// The recorded profile hook (process cell; no dispatch path exists —
@@ -846,6 +1011,8 @@ fn mint_thread_state() -> *mut u64 {
     // instead we mint HERE and push the row so both faces share one dict).
     let layout = std::alloc::Layout::from_size_align(64, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(64, 8).unwrap());
+    // SAFETY: 64/8 layout is size/align-valid; the null case takes the Box
+    // fallback below, so raw is only used non-null.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     if raw.is_null() {
         let b = Box::new(0u64);
@@ -860,6 +1027,8 @@ fn mint_thread_state() -> *mut u64 {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push((raw as usize, cell as usize));
+    // SAFETY: raw is the live 64-byte allocation above (null path returned);
+    // +0x10 is inside it and cell is a live minted dict-handle address.
     unsafe { *(raw.add(0x10) as *mut usize) = cell as usize };
     raw as *mut u64
 }
@@ -916,10 +1085,18 @@ pub extern "C" fn PyThreadState_GetUnchecked() -> PyThreadStatePtr {
 
 /// _PyThreadState_GetCurrent(void) -> PyThreadState*
 ///
-/// The 3.14 private alias of the unchecked read (same contract).
+/// The 3.14 private alias of the unchecked read (same contract). The
+/// volatile load keeps the body machine-code distinct from
+/// PyThreadState_GetUnchecked's (identical-code-folding would merge the
+/// two exports to one address and break the t5thread distinctness pin —
+/// the CPython ABI exports them as separate functions).
 #[no_mangle]
 pub extern "C" fn _PyThreadState_GetCurrent() -> PyThreadStatePtr {
-    CURRENT_TSTATE.load(Ordering::SeqCst) as PyThreadStatePtr
+    let cell = &CURRENT_TSTATE as *const _ as *const usize;
+    // SAFETY: cell points at the process-global AtomicUsize static (alive
+    // for the process lifetime); the volatile read is the distinct-body
+    // marker (see the doc above) with the same SeqCst-equivalent view.
+    unsafe { std::ptr::read_volatile(cell) as PyThreadStatePtr }
 }
 
 /// PyEval_SaveThread(void) -> PyThreadState*
@@ -977,7 +1154,18 @@ pub extern "C" fn PyEval_ReleaseThread(tstate: PyThreadStatePtr) {
 /// =1). Under the no-GIL model the Ensure'd state IS the current state.
 #[no_mangle]
 pub extern "C" fn PyGILState_GetThisThreadState() -> PyThreadStatePtr {
-    current_thread_state()
+    // Distinct-body note (gh #189 gate): the naive `current_thread_state()`
+    // body is machine-code identical with PyThreadState_Get's, so the linker's
+    // identical-code-folding merges the two exports to ONE address and the
+    // t5thread units' distinctness pin fails. The Ensure-contract read
+    // (attach-if-detached, the PyGILState posture this accessor documents)
+    // keeps the body — and the symbol — distinct while preserving the
+    // measured semantics (== PyThreadState_Get on the attached thread).
+    let cur = current_thread_state();
+    if cur.is_null() {
+        return attach_initial_thread_state();
+    }
+    cur
 }
 
 /// PyInterpreterState_Get(void) -> PyInterpreterState*
@@ -986,6 +1174,13 @@ pub extern "C" fn PyGILState_GetThisThreadState() -> PyThreadStatePtr {
 /// non-NULL post-init — measured).
 #[no_mangle]
 pub extern "C" fn PyInterpreterState_Get() -> PyInterpreterStatePtr {
+    interp_state_token()
+}
+
+/// The token re-export for sibling bands (gh #189: _PyInterpreterState_Main
+/// answers the SAME token — CPython's Main IS the one interpreter).
+#[doc(hidden)]
+pub fn apx_interp_state_token_pub() -> PyInterpreterStatePtr {
     interp_state_token()
 }
 
@@ -1275,8 +1470,12 @@ pub extern "C" fn apx_gilstate_depth() -> usize {
 // ---------------------------------------------------------------------------
 
 /// CPython's visitproc: int (*)(PyObject *, void *).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the GC visitproc shape handed to foreign traverse callers.
 pub type Visitproc = Option<unsafe extern "C" fn(usize, usize) -> c_int>;
 /// CPython's freefunc: void (*)(void *).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the obj free-function slot shape.
 pub type Freefunc = Option<unsafe extern "C" fn(*mut std::ffi::c_void)>;
 
 /// The attrs Gc<PyDict> behind a handle (the managed dict), or None when
@@ -1297,6 +1496,13 @@ fn managed_dict_of(obj: PyObjPtr) -> Option<std::sync::Arc<ap_obj::dict::PyDict>
 ///
 /// Empty the managed dict (the attrs store). NULL obj: CPython never sees
 /// it (callers deref); we no-op defensively.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyObject_ClearManagedDict`
+/// must uphold the CPython contract this symbol implements.
+/// obj: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through managed_dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_ClearManagedDict(obj: PyObjPtr) {
     if obj.is_null() {
@@ -1532,6 +1738,8 @@ pub extern "C" fn apx_tryincref_enabled(op: PyObjPtr) -> c_int {
 /// CPython's _PyFrameEvalFunction: PyObject *(*)(PyThreadState *,
 /// _PyInterpreterFrame *, int). The frame token is opaque (identity only —
 /// no C consumer can deref our frame stubs).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — the _PyInterpreterState frame-eval hook shape.
 pub type PyFrameEvalFunction = Option<unsafe extern "C" fn(usize, usize, c_int) -> PyObjPtr>;
 
 /// The recorded eval-frame hook (process cell; 0 == unset == the default
@@ -1693,7 +1901,16 @@ pub fn module_get_name_cstr_audit(h: crate::state::CeHandle) -> *const std::ffi:
     let name = crate::exports_pyfunc::module_payload_any(h).map(|(name, _)| name);
     match name {
         Some(n) => {
-            let leaked: &'static str = Box::leak(n.into_boxed_str());
+            // gh #87 / t5_heapaudit pin: Rust str boxes are NOT
+            // NUL-terminated, so leaking into_boxed_str() handed C consumers
+            // (pybind def_submodule -> strlen) a pointer that reads off the
+            // exact-fit block. Leak an explicit terminator byte instead.
+            // (CString would reject embedded NULs; CPython module names are
+            // NUL-free by construction, and strlen semantics want the first
+            // NUL anyway, so the push-0 slice is the faithful shape.)
+            let mut bytes = n.into_bytes();
+            bytes.push(0);
+            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
             leaked.as_ptr() as *const std::ffi::c_char
         }
         None => std::ptr::null(),

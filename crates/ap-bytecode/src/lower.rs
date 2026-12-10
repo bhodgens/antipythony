@@ -101,12 +101,22 @@ struct Lowerer {
     /// Current try-nesting depth (the ExcEntry tiebreak).
     try_depth: u16,
     /// FINALLY-PENDING (leaf fp-exceptions): the open try-finally bodies
-    /// (innermost last). A Return/Break/Continue fired while this stack
+    /// (innermost last) paired with each try's ENTERED-FLAG hidden slot
+    /// (issue #178). A Return/Break/Continue fired while this stack
     /// is non-empty INLINES every open finalbody at the exit site
     /// (CPython 3.10's duplicated-block discipline — no runtime pending
     /// slot needed; return-in-finally / break-in-finally override falls
-    /// out of the copy's own direct emission).
-    fin_bodies: Vec<Vec<Stmt>>,
+    /// out of the copy's own direct emission). Each inline copy sets its
+    /// try's flag True first and resets it False on completion: the flag
+    /// makes the epilogue (and the except matchers of a try/except/finally)
+    /// re-run-proof, so a raise FROM a copy propagates instead of
+    /// re-dispatching into the same finally (double-run) or self-matching
+    /// its own except handler. Entries also record the loop-nesting
+    /// depth at region open: a break/continue only leaves a finally
+    /// region (and must run its copy inline) if the region was opened
+    /// INSIDE the loop the exit fires from; a region whose body merely
+    /// CONTAINS the loop keeps the pending finally for its own epilogue.
+    fin_bodies: Vec<(u16, usize, Vec<Stmt>)>,
     /// True while lowering a finally body (inline copy OR the exception-
     /// unwind epilogue copy): inner control flow emits DIRECTLY (its
     /// return/break wins; no re-inlining — also bounds code growth).
@@ -460,6 +470,99 @@ impl Lowerer {
         self.instrs = out;
     }
 
+    /// Issue #178: inline the open finally bodies at a non-local exit
+    /// site. Copies emit INNERMOST-FIRST (CPython's unwind order: the
+    /// inner finally runs before the outer — the trunk's outer-first
+    /// iteration double-fired nested finallys, d11/d12 probes). Each
+    /// copy SETS its try's entered flag (`True` → `StoreFast`) BEFORE
+    /// the body; `clear_on_exit` (break/continue sites, where control
+    /// can flow onward through the same tables again) resets it after.
+    /// The inline copies sit INSIDE the enclosing tries' exception arcs
+    /// (zero-cost-table design), so a raise from a copy re-dispatches
+    /// at the raising pc — the entered flag makes the matcher/epilogue
+    /// dispatch targets re-run-proof: the same finally never runs twice
+    /// and a try/except/finally never self-catches the exception its
+    /// own finally raised (CPython's split arcs skip the copies
+    /// entirely; the flag is this tier's equivalent — the wasm tier
+    /// shipped it for #72, native truncates regions for #74/#85).
+    ///
+    /// `only_deeper_than`: break/continue only LEAVES the regions opened
+    /// inside the firing loop (loop_depth at region open >= current
+    /// loop_stack.len()); a try whose body merely CONTAINS the loop
+    /// keeps its pending finally for its own epilogue (trunk inlined
+    /// those too — the i1 early-`F` double-print).
+    ///
+    /// Copies lower with `inside_finally` set AND `fin_bodies` emptied:
+    /// nested control flow inside a copy emits DIRECTLY (its return/
+    /// break wins, CPython's override semantics; also bounds code
+    /// growth and recursion).
+    fn emit_finally_copies(
+        &mut self,
+        copies: &[(u16, usize, Vec<Stmt>)],
+        only_deeper_than: Option<usize>,
+        clear_on_exit: bool,
+    ) -> Result<(), Unsupported> {
+        let saved = self.inside_finally;
+        let saved_fin = std::mem::take(&mut self.fin_bodies);
+        self.inside_finally = true;
+        let r = (|| {
+            let mut fired: Vec<u16> = Vec::new();
+            for (flag, loop_depth, fb) in copies.iter().rev() {
+                if only_deeper_than.is_some_and(|d| loop_depth < &d) {
+                    continue; // the exit does not leave this region
+                }
+                self.emit_at_line(Instr::LoadConstTrue, self.cur_line);
+                self.emit_at_line(Instr::StoreFast(*flag), self.cur_line);
+                self.lower_stmts(fb)?;
+                fired.push(*flag);
+            }
+            if clear_on_exit {
+                // Clears AFTER the whole copy sequence: a raise from a
+                // LATER (enclosing) copy must still see the EARLIER
+                // (inner) flags set, or the inner epilogue would re-run
+                // (d11 double-'f2'). Only a sequence that COMPLETES
+                // resets — and its exit Jump then lands outside (or on
+                // a fresh entry-CLR of) every copied region, so later
+                // legit dispatch into the same tables sees False (h1).
+                for flag in fired.iter().rev() {
+                    self.emit_at_line(Instr::LoadConstFalse, self.cur_line);
+                    self.emit_at_line(Instr::StoreFast(*flag), self.cur_line);
+                }
+            }
+            Ok::<(), Unsupported>(())
+        })();
+        self.inside_finally = saved;
+        self.fin_bodies = saved_fin;
+        r
+    }
+
+    /// Open a FINALLY-PENDING frame: reserve the entered-flag hidden
+    /// slot, emit its `False` init at region entry (re-runs on every
+    /// region entry, so a loop-passed stale flag self-heals), and push
+    /// the frame with the current loop-nesting depth. Hidden slot:
+    /// never syncs back to the frame namespace (comprehension-scope
+    /// machinery, `local_names` carries visible names only).
+    fn begin_finally_region(&mut self, finalbody: Vec<Stmt>) -> u16 {
+        let flag = self.alloc_hidden_slot("<finally_entered>");
+        self.emit_at_line(Instr::LoadConstFalse, self.cur_line);
+        self.emit_at_line(Instr::StoreFast(flag), self.cur_line);
+        self.fin_bodies
+            .push((flag, self.loop_stack.len(), finalbody));
+        flag
+    }
+
+    /// Issue #178: the re-entry guard prefix for a finally dispatch
+    /// target (unwind epilogue head): `if entered: goto ru_skip`. The
+    /// jump site is returned UNPATCHED; the caller patches it to the
+    /// ResumeUnwind past the epilogue copy. Only table dispatch reaches
+    /// the guard — a raise from an inline copy whose finally already
+    /// ran — so the fresh exception resumes the unwind instead of
+    /// re-running the body.
+    fn emit_entered_guard(&mut self, flag: u16) -> u32 {
+        self.emit_at_line(Instr::LoadFast(flag), self.cur_line);
+        self.emit_jump(Instr::JumpIfTrue(u32::MAX))
+    }
+
     fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), Unsupported> {
         for s in stmts {
             self.lower_stmt(s)?;
@@ -483,6 +586,40 @@ impl Lowerer {
                 // `x op= v`: read-target, AUG (in-place protocol), store-
                 // target. The AugOp opcode (leaf 01-core/01) executes the
                 // __iX__-aware aug — list `+=` aliasing mutation preserved.
+                //
+                // L11: for a SUBSCRIPT target CPython evaluates the obj and
+                // key expressions exactly ONCE (DUP_TOP_TWO) and reuses both
+                // for the store leg. Re-emitting them (lower_load_target then
+                // lower_store_target) double-invokes their side effects
+                // (`f()[g()] += 1`). Stash obj/key in hidden slots and reload
+                // them for the read and the store (the same hidden-slot
+                // discipline the dict-comp k/v path uses).
+                if let Target::Subscript(obj, key) = target {
+                    let oslot = self.alloc_hidden_slot("<aug_obj>");
+                    let kslot = self.alloc_hidden_slot("<aug_key>");
+                    self.lower_expr(obj)?;
+                    self.emit_at_line(Instr::StoreFast(oslot), self.cur_line);
+                    self.lower_expr(key)?;
+                    self.emit_at_line(Instr::StoreFast(kslot), self.cur_line);
+                    // read: old = obj[key]
+                    self.emit_at_line(Instr::LoadFast(oslot), self.cur_line);
+                    self.emit_at_line(Instr::LoadFast(kslot), self.cur_line);
+                    self.emit_at_line(Instr::Subscript, self.cur_line);
+                    // new = old op value
+                    self.lower_expr(value)?;
+                    self.emit_at_line(
+                        Instr::AugOp {
+                            kind: BinKind::from_ir(*op),
+                            sym: op_symbol(*op),
+                        },
+                        self.cur_line,
+                    );
+                    // store: obj[key] = new
+                    self.emit_at_line(Instr::LoadFast(oslot), self.cur_line);
+                    self.emit_at_line(Instr::LoadFast(kslot), self.cur_line);
+                    self.emit_at_line(Instr::StoreSubscript, self.cur_line);
+                    return Ok(());
+                }
                 self.lower_load_target(target)?;
                 self.lower_expr(value)?;
                 self.emit_at_line(
@@ -520,12 +657,7 @@ impl Lowerer {
                 };
                 // Inline copies are finally bodies: their inner control
                 // flow emits DIRECTLY (no re-inline — bounds recursion).
-                let saved = self.inside_finally;
-                self.inside_finally = true;
-                for fb in &fin_bodies {
-                    self.lower_stmts(fb)?;
-                }
-                self.inside_finally = saved;
+                self.emit_finally_copies(&fin_bodies, None, false)?;
                 self.emit_at_line(Instr::ReturnValue, self.cur_line);
                 Ok(())
             }
@@ -535,12 +667,7 @@ impl Lowerer {
                 } else {
                     self.fin_bodies.clone()
                 };
-                let saved = self.inside_finally;
-                self.inside_finally = true;
-                for fb in &fin_bodies {
-                    self.lower_stmts(fb)?;
-                }
-                self.inside_finally = saved;
+                self.emit_finally_copies(&fin_bodies, None, false)?;
                 self.emit_at_line(Instr::ReturnNone, self.cur_line);
                 Ok(())
             }
@@ -594,14 +721,12 @@ impl Lowerer {
                 } else {
                     self.fin_bodies.clone()
                 };
-                // Inline copies are finally bodies: their inner control
-                // flow emits DIRECTLY (no re-inline — bounds recursion).
-                let saved = self.inside_finally;
-                self.inside_finally = true;
-                for fb in &fin_bodies {
-                    self.lower_stmts(fb)?;
-                }
-                self.inside_finally = saved;
+                // Issue #178: innermost-first, SET-the-flag, and only
+                // the regions the break actually LEAVES (opened inside
+                // the firing loop). Copies clear the flag on completion:
+                // the break lands on a later pass through the loop's
+                // tables (next iteration may re-enter a region).
+                self.emit_finally_copies(&fin_bodies, Some(self.loop_stack.len()), true)?;
                 if self.loop_stack.last().is_some_and(|f| f.is_for) {
                     self.emit_at_line(Instr::PopTop, self.cur_line);
                 }
@@ -620,12 +745,7 @@ impl Lowerer {
                 } else {
                     self.fin_bodies.clone()
                 };
-                let saved = self.inside_finally;
-                self.inside_finally = true;
-                for fb in &fin_bodies {
-                    self.lower_stmts(fb)?;
-                }
-                self.inside_finally = saved;
+                self.emit_finally_copies(&fin_bodies, Some(self.loop_stack.len()), true)?;
                 let j = self.emit_jump(Instr::Jump(u32::MAX));
                 if let Some(frame) = self.loop_stack.last_mut() {
                     frame.continues.push(j);
@@ -779,10 +899,13 @@ impl Lowerer {
 
     /// try + finally (no except handlers):
     /// ```text
+    ///   flag = False                    (issue #178 entered-guard init)
     ///   [range: body]                       (table arc -> unwinding epilogue)
     ///   epilogue-normal (duplicated copy)
     ///   Jump done
     /// handler:
+    ///   if flag: goto RU              (copy already ran -> skip re-run)
+    ///   flag = True
     ///   epilogue-unwind (duplicated copy); ResumeUnwind
     /// done:
     /// ```
@@ -791,27 +914,58 @@ impl Lowerer {
     /// finally that are loop breaks/continues/returns route through the
     /// ordinary lower_stmt machinery, which emits the winning
     /// jump/return — CPython's break-in-finally-override falls out.
+    ///
+    /// Issue #178: the FINALLY-PENDING inline copies at break/continue/
+    /// return sites sit INSIDE this arc (zero-cost-table design), so a
+    /// raise from a copy used to re-dispatch into the unwinding epilogue
+    /// (finally ran TWICE). Each inline copy sets `flag` first; the
+    /// epilogue's guard turns a re-dispatch into a skip-to-ResumeUnwind,
+    /// so the fresh exception propagates outward with the finally run
+    /// exactly once — the native route's region truncation (#74/#85) and
+    /// the wasm entered-flag (#72) expressed in this tier's tables.
     fn lower_try_finally_only(&mut self, t: &ap_ir::item::TryStmt) -> Result<(), Unsupported> {
         let (start, depth, opdepth) = self.begin_range();
+        let flag = self.begin_finally_region(t.finalbody.clone());
         // FINALLY-PENDING: the finalbody is open for everything lowered
         // inside the guarded body (returns/breaks/continues inline it).
-        self.fin_bodies.push(t.finalbody.clone());
         self.lower_stmts(&t.body)?;
         self.fin_bodies.pop();
         let end = self.instrs.len() as u32;
         // Normal path: run the epilogue copy (direct emission — a return
         // inside it emits ReturnValue, CPython's override), then jump
-        // over the unwinding copy.
+        // over the unwinding copy. The flag stays False here unless a
+        // nested-region copy set it while its own body fell through —
+        // the copies clear on completion, so the normal epilogue needs
+        // no guard.
         let saved_inside = self.inside_finally;
+        let saved_fin = std::mem::take(&mut self.fin_bodies);
         self.inside_finally = true;
-        self.lower_stmts(&t.finalbody)?;
+        let r = self.lower_stmts(&t.finalbody);
         self.inside_finally = saved_inside;
+        self.fin_bodies = saved_fin;
+        r?;
         let j_done = self.emit_jump(Instr::Jump(u32::MAX));
         let handler = self.instrs.len() as u32;
         self.end_range(start, end, handler, depth, opdepth);
-        // Unwinding path: same body, then resume the parked unwind.
-        self.lower_stmts(&t.finalbody)?;
+        // Re-entry guard: a raise from an inline copy dispatches HERE
+        // (the copy's pcs are inside [start,end)); the copy already ran,
+        // so skip the body and resume the unwind with the copy's fresh
+        // exception.
+        let guard = self.emit_entered_guard(flag);
+        // Unwinding path: same body, then resume the parked unwind. No
+        // flag clear: ResumeUnwind leaves the region for good.
+        let saved_inside = self.inside_finally;
+        let saved_fin = std::mem::take(&mut self.fin_bodies);
+        self.inside_finally = true;
+        self.emit_at_line(Instr::LoadConstTrue, self.cur_line);
+        self.emit_at_line(Instr::StoreFast(flag), self.cur_line);
+        let r = self.lower_stmts(&t.finalbody);
+        self.inside_finally = saved_inside;
+        self.fin_bodies = saved_fin;
+        r?;
         self.emit_at_line(Instr::ResumeUnwind, self.cur_line);
+        let ru = self.cur_instr_idx();
+        self.patch_jump(guard, ru);
         let done = self.instrs.len() as u32;
         self.patch_jump(j_done, done);
         Ok(())
@@ -915,22 +1069,29 @@ impl Lowerer {
         &mut self,
         t: &ap_ir::item::TryStmt,
     ) -> Result<(), Unsupported> {
-        //   [outer range: body+orelse+handler shapes]
-        //   <handled exits land here> epilogue-normal; Jump done
-        // outer-handler: epilogue-unwind; ResumeUnwind
+        //   [outer range: body+orelse+matcher/handler shapes -> outer_handler]
+        //   <handled exits land here> epilogue-normal; Jump done   (UNGUARDED)
+        // outer-handler: if entered: goto RU; epilogue-unwind; ResumeUnwind
         // done:
         // Inner arcs: one per matcher (span = body+orelse) AND the outer
-        // arc (span = everything up to the outer handler — catches
+        // arc (span = everything up to the normal epilogue — catches
         // exceptions raised inside handler bodies / matchers, which
         // CPython routes through finally too).
+        //
+        // Issue #178 restructure (vs trunk): the outer arc used to end AT
+        // the unwinding epilogue, so it also guarded the NORMAL epilogue
+        // copy — a raise from a completed normal-path finally re-dispatched
+        // into the unwind copy (finally ran twice, d8b). The arc now ends
+        // at the normal epilogue head; only table dispatch (never fall-
+        // through) reaches the unwind copy, whose entered-guard skips it
+        // when a non-local-exit inline copy already ran the finally. The
+        // matcher heads get the same guard jumping past self-catch: CPython
+        // never guards a finally with its own except.
         let outer_start = self.instrs.len() as u32;
         let outer_depth = self.try_depth;
         let outer_opdepth = self.operand_depth;
         self.try_depth += 1;
-
-        // FINALLY-PENDING: open for the body/orelse AND all handler
-        // bodies (a return inside any of them inlines the finalbody).
-        self.fin_bodies.push(t.finalbody.clone());
+        let flag = self.begin_finally_region(t.finalbody.clone());
 
         // --- inner handlers shape (exit routing deferred) ---
         let body_start = self.instrs.len() as u32;
@@ -944,12 +1105,22 @@ impl Lowerer {
         let mut normal_jumps: Vec<u32> = vec![self.emit_jump(Instr::Jump(u32::MAX))];
         let mut unwind_jumps: Vec<u32> = Vec::new();
         let mut checkexcepts: Vec<u32> = Vec::new();
+        // Matcher-head guard jump sites (patched once outer_handler exists).
+        let mut matcher_guards: Vec<u32> = Vec::new();
         for h in &t.handlers {
-            let matcher_at = self.instrs.len() as u32;
+            // #178: the arc handler is the GUARD head — dispatch from a
+            // copy pc whose finally already ran must not self-match this
+            // try's own except (CPython's break-copy arcs skip the
+            // matcher entirely). The CheckExcept fall-through chain
+            // re-passes each guard; the flag never changes mid-chain, so
+            // the re-check is a no-op there.
+            let dispatch_head = self.instrs.len() as u32;
+            let guard = self.emit_entered_guard(flag);
+            matcher_guards.push(guard);
             self.excs.push(crate::exctable::ExcEntry {
                 start: body_start,
                 end: body_end,
-                handler: matcher_at,
+                handler: dispatch_head,
                 stack_depth: inner_opdepth,
                 depth: inner_depth,
             });
@@ -990,30 +1161,58 @@ impl Lowerer {
         // epilogue (unwinding copy), then re-raises.
         unwind_jumps.push(self.emit_jump(Instr::Jump(u32::MAX)));
 
-        // --- normal-path epilogue (duplicated copy 1) ---
+        // --- normal-path epilogue (duplicated copy 1; UNGUARDED pc
+        // space — outside the outer arc, so a raise here propagates
+        // without re-running the finally) ---
         let normal_target = self.instrs.len() as u32;
         let saved_inside = self.inside_finally;
+        let saved_fin = std::mem::take(&mut self.fin_bodies);
         self.inside_finally = true;
-        self.lower_stmts(&t.finalbody)?;
+        let r = self.lower_stmts(&t.finalbody);
+        self.inside_finally = saved_inside;
+        self.fin_bodies = saved_fin;
+        r?;
         let j_done = self.emit_jump(Instr::Jump(u32::MAX));
 
         // --- outer handler arc: in-flight unwinding epilogue (copy 2) ---
         let outer_handler = self.instrs.len() as u32;
+        // Arc ends at the NORMAL epilogue head: handled fallthrough and
+        // its copy live OUTSIDE the guarded range (#178 d8b double-run).
         self.excs.push(crate::exctable::ExcEntry {
             start: outer_start,
-            end: outer_handler,
+            end: normal_target,
             handler: outer_handler,
             stack_depth: outer_opdepth,
             depth: outer_depth,
         });
         self.try_depth -= 1;
-        self.lower_stmts(&t.finalbody)?;
+        // #178 re-entry guard: a raise from an inline copy (or from the
+        // normal epilogue of a NESTED finally reached before this copy)
+        // dispatches here after the finally already ran — skip to the
+        // ResumeUnwind so the fresh exception propagates once-guarded.
+        let guard = self.emit_entered_guard(flag);
+        let saved_inside = self.inside_finally;
+        let saved_fin = std::mem::take(&mut self.fin_bodies);
+        self.inside_finally = true;
+        self.emit_at_line(Instr::LoadConstTrue, self.cur_line);
+        self.emit_at_line(Instr::StoreFast(flag), self.cur_line);
+        let r = self.lower_stmts(&t.finalbody);
         self.inside_finally = saved_inside;
+        self.fin_bodies = saved_fin;
+        r?;
         self.emit_at_line(Instr::ResumeUnwind, self.cur_line);
+        let ru = self.cur_instr_idx();
+        self.patch_jump(guard, ru);
         let done = self.instrs.len() as u32;
         self.patch_jump(j_done, done);
         self.patch_all(&normal_jumps, normal_target);
         self.patch_all(&unwind_jumps, outer_handler);
+        // Matcher guards jump past self-catch into the unwinding epilogue
+        // head (its own guard then resumes the unwind — the finally's
+        // entered flag is set on every path that reaches here from a copy).
+        for &g in &matcher_guards {
+            self.patch_jump(g, outer_handler);
+        }
         // CheckExcept NO-MATCH arcs -> the next matcher (or the no-match
         // arc, which routes to the unwinding epilogue = outer_handler).
         let matcher_starts: Vec<u32> = self

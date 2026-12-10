@@ -27,6 +27,8 @@ use crate::ffi_types::PyObjPtr;
 
 /// The call-back ABI: (callable, args tuple, kwargs dict-or-NULL) -> result
 /// handle. NULL return == error state set (CPython convention).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed once by ap-run ce_bridge (install_pycall's once-pin).
 pub type PycallFn = unsafe extern "C" fn(PyObjPtr, PyObjPtr, PyObjPtr) -> PyObjPtr;
 
 static PYCALL: OnceLock<PycallFn> = OnceLock::new();
@@ -94,6 +96,8 @@ pub enum ErrTbOp {
 /// (or Unit for None) into `out` and returns 0; failure returns -1 with
 /// the runtime's error state NOT touched (ops are total — they answer
 /// Option semantics).
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed once by ap-run ce_bridge for the errtb op table.
 pub type ErrTbFn = unsafe extern "C" fn(op: *const ErrTbOp, out: *mut ErrTbOut) -> c_int;
 
 /// The op result carrier. `Value` for Some(Value); `None_` for None;
@@ -272,6 +276,8 @@ pub enum BufferOp {
 }
 
 /// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed once by ap-run ce_bridge for the buffer op table.
 pub type BufferFn = unsafe extern "C" fn(op: *const BufferOp, out: *mut ErrTbOut) -> c_int;
 
 static BUFFER_FN: OnceLock<BufferFn> = OnceLock::new();
@@ -409,6 +415,8 @@ pub enum FrameEvalOp {
 }
 
 /// The entry ABI: (op-by-move, out) -> 0 success / -1 no-answer.
+// SAFETY: fn-pointer TYPE ALIAS (not a definition): callers keep the
+// pointers behind these values C-ABI-valid — installed once by ap-run ce_bridge for the frame-eval seam.
 pub type FrameEvalFn = unsafe extern "C" fn(op: *const FrameEvalOp, out: *mut ErrTbOut) -> c_int;
 
 static FRAME_EVAL_FN: OnceLock<FrameEvalFn> = OnceLock::new();

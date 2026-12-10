@@ -26,6 +26,35 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
     Flow::Raise(ExceptionValue::msg(class, msg.into()))
 }
 
+/// gh #242: emit a DeprecationWarning through the vendored warnings chain
+/// (best-effort: if `warnings` isn't importable in this tier the call still
+/// proceeds — the VALUE behavior never depends on the warning firing).
+fn warn_deprecated(msg: &str) {
+    let Some(interp) = crate::builtins_modules::current_interp() else {
+        return;
+    };
+    let Some(w) = crate::importer::sys_modules_get("warnings") else {
+        return;
+    };
+    let Value::Obj(mo) = &w else {
+        return;
+    };
+    let warn_fn = mo
+        .module_ns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|ns| ns.get(&s("warn")));
+    let Some(warn_fn) = warn_fn else {
+        return;
+    };
+    let args = [
+        Value::Str(PyString::new(msg)),
+        crate::classes::exc_class_value(&interp, "DeprecationWarning").unwrap_or(Value::None),
+    ];
+    let _ = crate::interp::call_value_pub(&interp, &warn_fn, &args, &[]);
+}
+
 fn obj_addr(v: &Value) -> Result<usize, Flow> {
     match v {
         Value::Obj(o) => Ok(Arc::as_ptr(o).addr()),
@@ -73,11 +102,62 @@ fn opt_f64(v: &Value) -> Result<Option<f64>, Flow> {
 // threading module construction
 // ===========================================================================
 
+/// gh #242: the settrace/setprofile hook storage (CPython keeps these in
+/// module globals; we keep them here so gettrace/getprofile round-trip).
+static TRACE_HOOK: std::sync::OnceLock<Mutex<Option<Value>>> = std::sync::OnceLock::new();
+static PROFILE_HOOK: std::sync::OnceLock<Mutex<Option<Value>>> = std::sync::OnceLock::new();
+
+fn trace_hook_cell() -> &'static Mutex<Option<Value>> {
+    TRACE_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+fn profile_hook_cell() -> &'static Mutex<Option<Value>> {
+    PROFILE_HOOK.get_or_init(|| Mutex::new(None))
+}
+
 pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
     let (m, ns) = crate::builtins_modules::new_module("threading");
     // TIMEOUT_MAX: the CPython 9223372036.0 pin (spec G-3: value not
     // corpus-gated; this is the reference-measured constant).
     let _ = ns.set(s("TIMEOUT_MAX"), Value::Float(9223372036.0));
+    // gh #242: byte-exact CPython 3.14 __all__ (module attribute order
+    // matters only for repr(dict); the LIST is pinned by the differential).
+    let _ = ns.set(
+        s("__all__"),
+        crate::builtins_modules::list([
+            "get_ident",
+            "active_count",
+            "Condition",
+            "current_thread",
+            "enumerate",
+            "main_thread",
+            "TIMEOUT_MAX",
+            "Event",
+            "Lock",
+            "RLock",
+            "Semaphore",
+            "BoundedSemaphore",
+            "Thread",
+            "Barrier",
+            "BrokenBarrierError",
+            "Timer",
+            "ThreadError",
+            "setprofile",
+            "settrace",
+            "local",
+            "stack_size",
+            "excepthook",
+            "ExceptHookArgs",
+            "gettrace",
+            "getprofile",
+            "setprofile_all_threads",
+            "settrace_all_threads",
+            "get_native_id",
+        ]
+        .into_iter()
+        .map(|n| Value::Str(PyString::new(n)))
+        .collect()),
+    );
     for f in [
         "current_thread",
         "main_thread",
@@ -85,11 +165,7 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
         "enumerate",
         "get_ident",
         "get_native_id",
-        "settrace",
-        "setprofile",
         "stack_size",
-        "settrace_all_threads",
-        "setprofile_all_threads",
     ] {
         let _ = ns.set(
             s(f),
@@ -136,6 +212,121 @@ pub fn build_threading_module(interp: &crate::frame::Interpreter) -> Value {
         s("ExceptHookArgs"),
         crate::builtins_modules::interned_type_pub("ExceptHookArgs"),
     );
+    // gh #242: deprecated aliases (dir() surface, NOT in __all__). Each is a
+    // module function that warns + delegates; the DISPATCH arms live in
+    // call_threading below. Marker-based like the other faces.
+    for f in ["currentThread", "activeCount"] {
+        let _ = ns.set(
+            s(f),
+            crate::builtins_modules::marker(&format!("threading.{f}")),
+        );
+    }
+    // gh #242: gettrace/getprofile round-trip face (accept + store + get).
+    // The markers carry CPython 3.14's byte-exact docstrings (__doc__ reads
+    // ride the Function-explicit-attr arm; the marker mint pins them as
+    // attrs so the differential sees the same bytes).
+    let gettrace_marker = crate::builtins_modules::marker("threading.gettrace");
+    if let Value::Obj(m) = &gettrace_marker {
+        let _ = m
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(
+                s("__doc__"),
+                Value::Str(PyString::new(
+                    "Get the trace function as set by threading.settrace().",
+                )),
+            );
+    }
+    let _ = ns.set(s("gettrace"), gettrace_marker);
+    let getprofile_marker = crate::builtins_modules::marker("threading.getprofile");
+    if let Value::Obj(m) = &getprofile_marker {
+        let _ = m
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(
+                s("__doc__"),
+                Value::Str(PyString::new(
+                    "Get the profiler function as set by threading.setprofile().",
+                )),
+            );
+    }
+    let _ = ns.set(s("getprofile"), getprofile_marker);
+    // settrace/setprofile (+ _all_threads) carry CPython's docstrings too —
+    // the faces differential pins __name__/__module__/__doc__.
+    for (f, doc) in [
+        (
+            "settrace",
+            "Set a trace function for all threads started from the threading module.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+        ),
+        (
+            "setprofile",
+            "Set a profile function for all threads started from the threading module.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+        ),
+        (
+            "settrace_all_threads",
+            "Set a trace function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+        ),
+        (
+            "setprofile_all_threads",
+            "Set a profile function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+        ),
+        (
+            "currentThread",
+            "Return the current Thread object, corresponding to the caller's thread of control.\n\nThis function is deprecated, use current_thread() instead.\n\n",
+        ),
+        (
+            "activeCount",
+            "Return the number of Thread objects currently alive.\n\nThis function is deprecated, use active_count() instead.\n\n",
+        ),
+    ] {
+        let mk = crate::builtins_modules::marker(&format!("threading.{f}"));
+        if let Value::Obj(m) = &mk {
+            let _ = m.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                s("__doc__"),
+                Value::Str(PyString::new(doc)),
+            );
+            let _ = m
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("__module__"), s("threading"));
+        }
+        let _ = ns.set(s(f), mk);
+    }
+    // gh #242: module docstring (CPython 3.14 pins this string).
+    let _ = ns.set(
+        s("__doc__"),
+        Value::Str(PyString::new(
+            "Thread module emulating a subset of Java's threading model.",
+        )),
+    );
+    // gh #242: private surface (issue text + oracle dir()). The type names
+    // resolve to the closest interned engine face; _HAVE_THREAD_NATIVE_ID /
+    // _SHUTTING_DOWN are the pinned bool constants.
+    let _ = ns.set(s("WeakSet"), crate::threading::interned_type_pub("WeakSet"));
+    for ty in ["_MainThread", "_DummyThread", "_DeleteDummyThreadOnDel"] {
+        let _ = ns.set(s(ty), crate::threading::interned_type_pub(ty));
+    }
+    let _ = ns.set(
+        s("_PyRLock"),
+        crate::builtins_modules::interned_type_pub("RLock"),
+    );
+    let _ = ns.set(
+        s("_CRLock"),
+        crate::builtins_modules::interned_type_pub("RLock"),
+    );
+    let _ = ns.set(
+        s("_LockType"),
+        crate::builtins_modules::interned_type_pub("lock"),
+    );
+    let _ = ns.set(
+        s("_ThreadHandle"),
+        crate::builtins_modules::interned_type_pub("_ThreadHandle"),
+    );
+    let _ = ns.set(s("_HAVE_THREAD_NATIVE_ID"), Value::Bool(true));
+    let _ = ns.set(s("_SHUTTING_DOWN"), Value::Bool(false));
     // _main_thread seed: current_thread() materializes MainThread on first
     // touch; bootstrap_main ran at run entry.
     crate::builtins_modules::finish(m, ns)
@@ -195,24 +386,105 @@ pub fn call_threading(
     let _ = crate::gcsupport::drain_worker_registrations();
     let r: BResult = (|| {
         match name {
-            "current_thread" | "currentThread" => Ok(crate::threading::current_thread_value()),
+            "current_thread" => Ok(crate::threading::current_thread_value()),
             "main_thread" => Ok(crate::threading::main_thread_value()),
-            "active_count" | "activeCount" => Ok(smi(crate::threading::active_count() as i64)),
+            "active_count" => Ok(smi(crate::threading::active_count() as i64)),
             "enumerate" => Ok(crate::builtins_modules::list(
                 crate::threading::enumerate_values(),
             )),
             "get_ident" => Ok(smi(crate::threading::get_ident_value())),
             "get_native_id" => Ok(smi(crate::threading::get_native_id_value())),
             "get_time" => Ok(Value::Float(monotonic_secs())),
+            // gh #242: gettrace/getprofile round-trip (METH_NOARGS — extra
+            // args raise TypeError). The setter stores the hook (None
+            // clears); the getter reads it back — CPython's threading
+            // .settrace stores for the threads it starts, and
+            // threading.gettrace reads the same slot.
+            "gettrace" => {
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        format!("gettrace() takes no arguments ({} given)", args.len()),
+                    ));
+                }
+                let g = trace_hook_cell().lock().unwrap_or_else(|p| p.into_inner());
+                Ok(g.clone().unwrap_or(Value::None))
+            }
+            "getprofile" => {
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        format!("getprofile() takes no arguments ({} given)", args.len()),
+                    ));
+                }
+                let g = profile_hook_cell().lock().unwrap_or_else(|p| p.into_inner());
+                Ok(g.clone().unwrap_or(Value::None))
+            }
             "settrace" | "setprofile" | "settrace_all_threads" | "setprofile_all_threads" => {
-                // Minimal hook surface: accept + store (documented).
+                // Minimal hook surface: accept + store (documented). The
+                // hook is NOT invoked on thread events in this tier.
+                let f = args.first().cloned().unwrap_or(Value::None);
+                let cell = if name.starts_with("settrace") {
+                    trace_hook_cell()
+                } else {
+                    profile_hook_cell()
+                };
+                let mut g = cell.lock().unwrap_or_else(|p| p.into_inner());
+                *g = if matches!(f, Value::None) {
+                    None
+                } else {
+                    Some(f)
+                };
                 Ok(Value::None)
             }
+            // gh #242: deprecated aliases — warn + delegate (CPython 3.14:
+            // DeprecationWarning at call, then the modern face runs).
+            "currentThread" => {
+                warn_deprecated(
+                    "currentThread() is deprecated, use current_thread() instead",
+                );
+                Ok(crate::threading::current_thread_value())
+            }
+            "activeCount" => {
+                warn_deprecated(
+                    "activeCount() is deprecated, use active_count() instead",
+                );
+                Ok(smi(crate::threading::active_count() as i64))
+            }
             "stack_size" => {
+                // gh #242: CPython contract — the SETTER returns the PREVIOUS
+                // size; the getter returns the stored one (0 = platform
+                // default). Values below the platform minimum raise
+                // ValueError (macOS floor: 53248); non-int raises TypeError.
+                const STACK_MIN: i64 = 53248; // macOS _thread StackSizeMin
+                static STACK_SIZE_CELL: std::sync::OnceLock<Mutex<i64>> =
+                    std::sync::OnceLock::new();
+                let cell = STACK_SIZE_CELL.get_or_init(|| Mutex::new(0));
+                let mut cur = cell.lock().unwrap_or_else(|p| p.into_inner());
+                let prev = *cur;
                 if let Some(v) = args.first() {
-                    let _ = f64_arg(v)?; // validated, then ignored (64MB fixed)
+                    let n = match v {
+                        Value::Int(n) => n
+                            .to_i64()
+                            .ok_or_else(|| raise("OverflowError", "int too large")),
+                        Value::Bool(b) => Ok(i64::from(*b)),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                other.type_name()
+                            ),
+                        )),
+                    }?;
+                    if n != 0 && n < STACK_MIN {
+                        return Err(raise(
+                            "ValueError",
+                            format!("size must be at least {STACK_MIN} bytes"),
+                        ));
+                    }
+                    *cur = n;
                 }
-                Ok(smi(64 << 20))
+                Ok(smi(prev))
             }
             // W112: park exit hooks (twisted reactor cleanup registers here;
             // v0 never fires them — cleanup paths only need the call to exist).
@@ -657,7 +929,7 @@ fn thread_method(
             // evict_stale_tables at the major-GC drain hook.
             Ok(Value::None)
         }
-        "is_alive" | "isAlive" => {
+        "is_alive" => {
             let alive = crate::threading::entry_for_pub(addr)
                 .map(|e| {
                     let b = e.lock().unwrap_or_else(|p| p.into_inner());
@@ -689,15 +961,21 @@ fn thread_method(
             };
             crate::interp::call_value_pub(interp, &target, &fargs, &fkwargs)
         }
-        "getName" => Ok(Value::Str(PyString::new(
-            attr_v(o, "<name>")
-                .and_then(|v| match v {
-                    Value::Str(sv) => Some(sv.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-        ))),
+        "getName" => {
+            // gh #242: deprecated in 3.14 — warn then return the name attr.
+            warn_deprecated("getName() is deprecated, get the name attribute instead");
+            Ok(Value::Str(PyString::new(
+                attr_v(o, "<name>")
+                    .and_then(|v| match v {
+                        Value::Str(sv) => Some(sv.as_str().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            )))
+        }
         "setName" => {
+            // gh #242: deprecated in 3.14 — warn then set the name attr.
+            warn_deprecated("setName() is deprecated, set the name attribute instead");
             let v = required(args, "setName")?;
             let sval = str_arg(v, "setName")?;
             attr_set(o, "<name>", s(sval));
@@ -1658,8 +1936,38 @@ pub fn build_queue_module(interp: &crate::frame::Interpreter) -> Value {
                 .unwrap_or_else(|| queue_exc_class(interp, cls)),
         );
     }
-    for cls in ["Queue", "LifoQueue", "PriorityQueue", "SimpleQueue"] {
+    for cls in ["Queue", "LifoQueue", "PriorityQueue", "SimpleQueue", "_PySimpleQueue"] {
         let _ = ns.set(s(cls), crate::builtins_modules::interned_type_pub(cls));
+    }
+    // gh #243/#244: the module attrs CPython's queue.py leaves behind —
+    // deque/heappop/heappush (its imports) + threading/time/types. NOTE:
+    // CPython's queue does `from time import monotonic as time`, so
+    // queue.time is monotonic, NOT the time module — bind the function.
+    if let Some(p) = crate::builtins_modules::get_or_make_module_cached("collections") {
+        if let Value::Obj(co) = &p {
+            if let Some(cns) = &*co.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(d) = cns.get(&s("deque")) {
+                    let _ = ns.set(s("deque"), d.clone());
+                }
+            }
+        }
+    }
+    for attr in ["threading", "types"] {
+        if let Some(p) = crate::builtins_modules::get_or_make_module_cached(attr) {
+            let _ = ns.set(s(attr), p);
+        } else if let Some(ic) = crate::builtins_modules::current_interp() {
+            // `types` is a vendored-FILE module (not the native registry);
+            // route through the real importer so queue.types IS types.
+            if let Ok(p) = crate::importer::import_module(&ic, attr) {
+                let _ = ns.set(s(attr), p);
+            }
+        }
+    }
+    for n in ["heappop", "heappush"] {
+        let _ = ns.set(
+            s(n),
+            crate::builtins_modules::marker(&format!("queue.{n}")),
+        );
     }
     let _ = ns.set(
         s("__all__"),
@@ -2041,8 +2349,29 @@ pub fn native_thread_attr(obj: &Value, name: &str) -> Option<Value> {
                         .unwrap_or_else(|| "Thread".to_string());
                     Some(crate::threading::interned_type_pub(&cls))
                 }
-                "join" | "start" | "run" | "is_alive" | "isAlive" | "getName" | "setName"
-                | "isDaemon" | "is_daemon" | "cancel" => Some(bound_method(obj, name)),
+                "join" | "start" | "run" | "is_alive" | "getName" | "setName" | "isDaemon"
+                | "is_daemon" | "cancel" => {
+                    // gh #242: the deprecated name methods carry CPython's
+                    // byte-exact docstrings (differential-pinned).
+                    let bm = bound_method(obj, name);
+                    let doc = match name {
+                        "getName" => Some("Return a string used for identification purposes only.\n\nThis method is deprecated, use the name attribute instead.\n\n"),
+                        "setName" => Some("Set the name string for this thread.\n\nThis method is deprecated, use the name attribute instead.\n\n"),
+                        _ => None,
+                    };
+                    if let (Some(doc), Value::Obj(b)) = (doc, &bm) {
+                        if let Some(Value::Obj(f)) =
+                            b.func.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            let _ = f
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .set(s("__doc__"), Value::Str(PyString::new(doc)));
+                        }
+                    }
+                    Some(bm)
+                }
                 _ => None,
             }
         }

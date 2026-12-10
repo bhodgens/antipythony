@@ -16,6 +16,40 @@ pub struct MethodRecord {
     pub name: String,
     pub flags: i32,
     pub f: PyCFunctionRaw,
+    /// t5-detach (gh #188): TRUE when `f` is a FOREIGN fn (registered by the
+    /// extension's own PyCMethod_New / a foreign tp_methods image row — the
+    /// pybind cpp_function dispatcher class). Such fns read `m_self` at the
+    /// CPython ABI offsets as THEIR pybind function_record capsule; the
+    /// dotted dispatch's synthetic module-self (a plain CeObject mint whose
+    /// +0x10 word is the payload RefCell borrow flag — 0 unborrowed) made
+    /// libtorch's dispatcher read rec->flags at NULL+0x59: the
+    /// KERN_INVALID_ADDRESS 0x59 atexit-drain crash. Foreign rows stay
+    /// find_method-addressable (the attr FACE — `TensorBase.detach` returns
+    /// a callable marker) but call time must never blr them through the
+    /// synthetic self (call_ce_module_fn answers a python-visible
+    /// TypeError).
+    pub foreign: bool,
+    /// t5-detach (gh #188): the m_self the extension PASSED to PyCMethod_New
+    /// (its pybind function_record capsule / module handle). 0 = none — the
+    /// row was registered by our own spec code and call time mints the
+    /// synthetic module-self. NON-zero: call time passes THIS pointer as
+    /// self (the CPython PyCFunctionObject contract: f is called with the
+    /// object's OWN m_self — never a fabricated one).
+    pub self_word: usize,
+}
+
+impl MethodRecord {
+    /// The our-own-fn constructor (every ap_ce module spec registration).
+    pub fn own(module: String, name: String, flags: i32, f: PyCFunctionRaw) -> Self {
+        Self {
+            module,
+            name,
+            flags,
+            f,
+            foreign: false,
+            self_word: 0,
+        }
+    }
 }
 
 /// One registered module (handle stored as usize to stay Send).
@@ -100,6 +134,12 @@ extern "C" {
 /// real string constant never has. Read (a) first; on an implausible
 /// pointer, probe (b).
 /// Returns the module handle (new ref).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
     // PyModuleDef layout (our header, CPython source shape):
     // m_name at offset 0, then m_doc, m_size, m_methods.
@@ -115,14 +155,22 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
     // is the pre-fix crash shape — so the byte-reads themselves need the
     // plausible-pointer pre-filter).
     let cand_a = name_ptr as usize;
+    // SAFETY: def_base is a PyModuleDef pointer from a dlopen'd image (mapped
+    // for process lifetime); reading the 9-slot header as *const c_char words is
+    // in-bounds — cand_b is only range/probe-checked below, never deref'd here.
     let cand_b = unsafe { (*(def_base as *const [*const std::ffi::c_char; 9]))[5] } as usize;
     // SAFETY: the shim probes with vm_read_overwrite (never faults).
     let plausible_a = unsafe { apx_cstr_plausible(cand_a) == 1 };
+    // SAFETY: apx_cstr_plausible probes with vm_read_overwrite (never faults),
+    // so the unvalidated cand_b address is safe to test.
     let plausible_b = unsafe { apx_cstr_plausible(cand_b) == 1 };
     if !plausible_a && plausible_b {
         // Dialect (b): CPython full PyModuleDef — m_name at +40 (after
         // the 40-byte PyModuleDef_Base), m_methods at +64.
         name_ptr = cand_b as *const std::ffi::c_char;
+        // SAFETY: reached only when plausible_b says cand_b is a readable string —
+        // def_base is the mapped image's full PyModuleDef, slot [8] (m_methods) lies
+        // inside the header; the pointer is installed only after this dialect check.
         methods_ptr = unsafe { (*(def_base as *const [*const std::ffi::c_char; 9]))[8] }
             as *const ApxCMethodDef;
     }
@@ -205,6 +253,12 @@ pub unsafe fn module_create(def_base: PyObjPtr) -> CeHandle {
 
 /// Add a function to a registered module (the PyModule_AddFunctions route;
 /// the header shim walks the C method table and calls this per entry).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: PyCFunctionRaw) {
     // Find the module name from the handle.
     let mod_name = {
@@ -251,12 +305,7 @@ pub unsafe fn module_add_function(module: CeHandle, name: &str, flags: i32, f: P
     method_registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push(MethodRecord {
-            module: mod_name,
-            name: name.to_string(),
-            flags,
-            f,
-        });
+        .push(MethodRecord::own(mod_name, name.to_string(), flags, f));
 }
 
 /// Lookup: the dotted dispatch target for `mod.name` markers.
@@ -353,6 +402,12 @@ pub fn spec_snapshot(spec_index: usize) -> Option<SpecSnapshot> {
 
 /// Call a registered slot fn: (self_or_cls, args tuple handle) -> handle.
 /// NULL return + err_is_set => Python exception in flight.
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn call_slot(
     f: SlotFn,
     slf: PyObjPtr,

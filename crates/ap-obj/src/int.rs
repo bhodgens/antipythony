@@ -458,6 +458,36 @@ impl Int {
         }
     }
 
+    /// P08: Python ordering WITHOUT cloning payloads — the P08 sort leaf's
+    /// reference comparator. `cmp_int` above deep-clones both BigInts
+    /// (`to_big`) per comparison; this version compares `Big: Ord` through
+    /// the shared Arcs and resolves the mixed Smi/Big arms exactly WITHOUT
+    /// allocation via the `Int::Big` normalization invariant (a Big is
+    /// never within [-2^59, 2^59), so any Smi outranks every negative Big
+    /// and ranks under every non-negative Big). Semantically identical to
+    /// `cmp_int` on every input.
+    #[must_use]
+    pub fn cmp_ref(&self, other: &Int) -> Ordering {
+        match (self, other) {
+            (Int::Smi(a), Int::Smi(b)) => a.cmp(b),
+            (Int::Big(a), Int::Big(b)) => (**a).cmp(&**b),
+            (Int::Smi(_), Int::Big(b)) => {
+                if b.is_negative() {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Int::Big(a), Int::Smi(_)) => {
+                if a.is_negative() {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        }
+    }
+
     /// Python `==` (exact across widths; `2**60 == 2**60` regardless of arm).
     pub fn eq_int(&self, other: &Int) -> bool {
         self.cmp_int(other) == Ordering::Equal
@@ -599,24 +629,32 @@ impl Int {
             None => (false, t.strip_prefix('+').unwrap_or(t)),
         };
         // Optional 0x/0o/0b prefix when it matches the base (CPython allows
-        // it only for base 16/8/2 respectively, base 0 = infer).
-        let rest = match (base, rest.get(0..2)) {
-            (16, Some(p)) if p.eq_ignore_ascii_case("0x") => &rest[2..],
-            (8, Some(p)) if p.eq_ignore_ascii_case("0o") => &rest[2..],
-            (2, Some(p)) if p.eq_ignore_ascii_case("0b") => &rest[2..],
-            _ => rest,
+        // it only for base 16/8/2 respectively, base 0 = infer). An
+        // underscore directly after the prefix is legal (gh #257 sweep:
+        // int('0x_f', 0) == 15).
+        let (rest, had_prefix) = match (base, rest.get(0..2)) {
+            (16, Some(p)) if p.eq_ignore_ascii_case("0x") => (&rest[2..], true),
+            (8, Some(p)) if p.eq_ignore_ascii_case("0o") => (&rest[2..], true),
+            (2, Some(p)) if p.eq_ignore_ascii_case("0b") => (&rest[2..], true),
+            _ => (rest, false),
         };
         if rest.is_empty() {
             return Err(());
         }
         // Underscores allowed between digits (Python literal syntax carries
-        // into int()); a leading/trailing/doubled underscore is invalid.
-        let cleaned: String = rest.chars().filter(|&c| c != '_').collect();
-        let underscores_ok = !rest.starts_with('_')
-            && !rest.ends_with('_')
-            && !rest.contains("__")
-            && rest.chars().filter(|&c| c == '_').count()
-                == rest.chars().count() - cleaned.chars().count();
+        // into int()); a leading/trailing/doubled underscore is invalid —
+        // except a single underscore right after a 0x/0o/0b prefix.
+        let rest_wo_us = if had_prefix && rest.starts_with('_') {
+            &rest[1..]
+        } else {
+            rest
+        };
+        let cleaned: String = rest_wo_us.chars().filter(|&c| c != '_').collect();
+        let underscores_ok = !rest_wo_us.starts_with('_')
+            && !rest_wo_us.ends_with('_')
+            && !rest_wo_us.contains("__")
+            && rest_wo_us.chars().filter(|&c| c == '_').count()
+                == rest_wo_us.chars().count() - cleaned.chars().count();
         if !underscores_ok {
             return Err(());
         }

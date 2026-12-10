@@ -42,12 +42,30 @@ use crate::region::{plan_regions, RegionPlan, TypedRegion};
 /// guard (`h_slot_smi_v`). The guard order is slot-index ascending
 /// (deterministic emission); `constants` pins the in-region smi literals
 /// (documented; they need no runtime guard — statically exact).
+/// The boxed-prefix lever adds `dict_slots`: slots holding DICTS (the
+/// operands of the region's Subscript/DictGet seams) — guarded with
+/// h_slot_dict_v, never the smi guard (a dict would sentinel instantly).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EntryGuards {
-    /// ctx slot indices loaded through the guard, ascending.
+    /// ctx slot indices loaded through the smi guard, ascending.
     pub guarded_slots: Vec<u32>,
+    /// ctx slot indices loaded through the dict guard, ascending (the
+    /// boxed-prefix lever: dict-aware entry admission).
+    pub dict_slots: Vec<u32>,
     /// In-region smi literals (temp id → literal), ascending by temp.
     pub constants: Vec<(u32, i64)>,
+    /// D5 (unboxed-slot region body): ctx slots REGISTER-RESIDENT in this
+    /// region — the emitter keeps their values in SSA registers + CLIF
+    /// stack homes (the twin's slot reads/writes stay exact because every
+    /// side-exit flushes them back into the ctx slots). Ascending.
+    pub resident_slots: Vec<u32>,
+    /// D5: ctx slots whose region-local def-before-use makes the slot's
+    /// VALUE UNDEFINED at region entry (the For-target `k`: written by the
+    /// body before the body ever loads it). These are excluded from the
+    /// entry guard chain (a guard would read the stale twin value — for a
+    /// first iteration `k` is unbound) AND from the residency flush map:
+    /// their region entry value is never observable.
+    pub entry_undefined_slots: Vec<u32>,
 }
 
 /// Fast-path metadata the typed emitter consumes.
@@ -72,6 +90,12 @@ pub struct OptimizingPlan {
     pub boxed_blocks: Vec<(u32, &'static str)>,
     /// The inference input (retained for tests/verification).
     pub infer_info: InferInfo,
+    /// The boxed-prefix lever: for plan.regions[0], the CFG blocks [0, E)
+    /// the fast path executes through the EXISTING boxed helper arms
+    /// before the region-entry guard chain (empty when E == 0 — the
+    /// historical entry==0 shapes keep the old layout). None = the region
+    /// was NOT prefix-admissible and was demoted (the old behavior).
+    pub prefix_blocks: Option<Vec<u32>>,
 }
 
 /// Build the full OptimizingPlan (pon `plan_function` analogue).
@@ -85,33 +109,77 @@ pub fn plan_function(
         mut regions,
         boxed_blocks,
     } = plan_regions(func, &info);
-    // FAST-ENTRY SOUNDNESS (02.05c gate fix): the typed fast path enters
-    // the region AT ITS ENTRY BLOCK from the function entry — value guards
-    // establish TYPES, but they cannot establish the BRANCH CONDITION that
-    // guards a mid-function entry (e.g. the `count = 0` then-arm of
-    // `if count is None`). A region whose entry is a branch target would
-    // execute unconditionally on the fast path, corrupting control flow
-    // (live repro: functools/argparse corpus, two-region bodies flipping
-    // results on call 2). pon enters typed regions ONLY at function entry
-    // (guards on parameters); we adopt the same discipline: keep regions
-    // rooted at block 0, demote everything else to the twin. The finder's
-    // other regions remain REPORTED (never silently dropped).
-    regions.retain(|r| r.entry.0 == 0);
+    // FAST-ENTRY SOUNDNESS (02.05c gate fix) — now SUPERSEDED by the
+    // boxed-prefix lever, not weakened. The old rule demoted every region
+    // whose entry E != 0 because value guards cannot establish the BRANCH
+    // CONDITION guarding a mid-function entry. The prefix emitter closes
+    // exactly that hole: for an admissible region the fast path EXECUTES
+    // blocks [0, E) through the same boxed helper arms the twin runs
+    // (identical branches computed on identical values), so the region is
+    // entered only after the real conditions are computed — no speculation
+    // crosses into the region. A region that is NOT prefix-admissible
+    // (prefix block carries a re-execution-unsafe inst, or an outside
+    // predecessor of E other than block 0) is still demoted, exactly as
+    // the old rule did.
+    regions.retain(|r| region_prefix_admissible(func, r));
     let mut guards = Vec::with_capacity(regions.len());
     let mut typed_temps_set = std::collections::BTreeSet::new();
     for region in &regions {
-        let guarded = guarded_slots(func, region, &info);
+        let smi = guarded_slots(func, region, &info);
+        let dict = crate::region::dict_guard_slots(func, region);
+        // A slot classified BOTH ways is fail-closed to the smi guard
+        // (the conservative arm; the seams re-check the Dict tag per
+        // access either way).
+        let smi: Vec<u32> = smi.into_iter().filter(|s| !dict.contains(s)).collect();
         let constants = region_constants(func, region, &info);
         for t in region_temps(func, region) {
             if temp_unboxable(&info, t) {
                 typed_temps_set.insert(t.0);
             }
         }
-        guards.push(EntryGuards {
-            guarded_slots: guarded,
+        let mut entry_guards = EntryGuards {
+            guarded_slots: smi,
+            dict_slots: dict,
             constants,
-        });
+            resident_slots: Vec::new(),
+            entry_undefined_slots: Vec::new(),
+        };
+        // D5 (unboxed-slot region body): classify the region's smi locals
+        // REGISTER-RESIDENT. Soundness contract (see `residency_plan`):
+        // every side-exit flushes resident slots back into the ctx slots
+        // write-through, so the twin's boxed reads stay exact.
+        let (res, undef) = residency_plan(func, region, &entry_guards, &info);
+        entry_guards.resident_slots = res;
+        entry_guards.entry_undefined_slots = undef;
+        // D5: a resident slot whose loads can see its ENTRY value (NOT
+        // entry-undefined — the loop counter `n` shape: bound before the
+        // loop, loaded before the in-region store) must be
+        // ENTRY-ESTABLISHED: guard it in the entry chain (h_slot_smi_v)
+        // so the raw smi can park in its register home. The historical
+        // rule excluded ALL written slots from the chain (they'd be
+        // unbound at entry); the residency analysis refines that: only
+        // the truly-undefined ones (the For-target `k`) stay excluded —
+        // for those the register is born at the first in-region store.
+        for s in &entry_guards.resident_slots {
+            if !entry_guards.entry_undefined_slots.contains(s)
+                && !entry_guards.guarded_slots.contains(s)
+                && !entry_guards.dict_slots.contains(s)
+            {
+                entry_guards.guarded_slots.push(*s);
+            }
+        }
+        entry_guards.guarded_slots.sort_unstable();
+        entry_guards.guarded_slots.dedup();
+        for s in &entry_guards.resident_slots {
+            typed_temps_set.insert(*s);
+        }
+        guards.push(entry_guards);
     }
+    // The prefix blocks of the FIRST region (the emitter executes only
+    // plan.regions[0] — unchanged contract).
+    let prefix_blocks = regions
+        .first()
+        .map(|r| crate::region::boxed_prefix(func, r.entry.0).unwrap_or_default());
     OptimizingPlan {
         regions,
         fast_path: FastPathMeta {
@@ -121,21 +189,242 @@ pub fn plan_function(
         cold_twin,
         boxed_blocks,
         infer_info: info,
+        prefix_blocks,
     }
+}
+
+/// The boxed-prefix admission rule for one region (SUPERSEDES the
+/// entry==0 demotion):
+/// 1. entry == 0: admissible with an EMPTY prefix (the historical shape).
+/// 2. entry E > 0: every block in [0, E) must be prefix-eligible
+///    (pure-or-idempotent insts; re-executable by the twin continuation)
+///    AND every non-member predecessor of E must be block 0 (the entry
+///    edge comes from the prefix's own fall-through). Anything else stays
+///    demoted to the twin — the old rule's conservative arm, unchanged.
+fn region_prefix_admissible(func: &Func, region: &TypedRegion) -> bool {
+    if region.entry.0 == 0 {
+        return true;
+    }
+    let Some(prefix) = crate::region::boxed_prefix(func, region.entry.0) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    // Every prefix block must be re-executable boxed code.
+    if !prefix
+        .iter()
+        .all(|&b| crate::region::block_prefix_eligible(func, &func.blocks[b as usize]))
+    {
+        return false;
+    }
+    // The region entry's outside predecessors: the for-head-chain shape's
+    // only outside pred is block 0 (the finder admits exactly that edge);
+    // any other region shape with E > 0 keeps the old demotion.
+    // Compute predecessor sets (same walk as find_regions).
+    let n = func.blocks.len();
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut add = |t: u32| {
+            if !preds[t as usize].contains(&(bi as u32)) {
+                preds[t as usize].push(bi as u32);
+            }
+        };
+        match &b.term {
+            Some(crate::cfg::Terminator::Goto(t)) => add(t.0),
+            Some(crate::cfg::Terminator::Branch(_, t, f)) => {
+                add(t.0);
+                add(f.0);
+            }
+            _ => {}
+        }
+    }
+    let outside: Vec<u32> = preds[region.entry.0 as usize]
+        .iter()
+        .copied()
+        .filter(|p| !region.contains(*p))
+        .collect();
+    crate::region::entry_reachable_from_prefix(region, &outside)
 }
 
 /// The ctx slot indices the region loads through the guard: locals read by
 /// `LoadLocal` inside the region (the SmiLocal admission is guard-backed).
+/// Boxed-prefix lever: locals the region ITSELF stores (StoreLocal
+/// targets — the For-target `k`, the loop counter) are EXCLUDED — they
+/// are UNBOUND at region entry (None) and the body's per-load guard
+/// (the LoadLocal arm's h_slot_smi_v) covers them on every iteration;
+/// an entry guard on them would sentinel instantly and demote every
+/// For-loop shape to the twin.
 fn guarded_slots(func: &Func, region: &TypedRegion, _info: &InferInfo) -> Vec<u32> {
     let mut slots = std::collections::BTreeSet::new();
+    let mut region_written = std::collections::BTreeSet::new();
     for &b in &region.blocks {
         for inst in &func.blocks[b as usize].insts {
-            if let crate::cfg::Inst::LoadLocal(src, _) = inst {
-                slots.insert(src.0);
+            match inst {
+                crate::cfg::Inst::LoadLocal(src, _) => {
+                    slots.insert(src.0);
+                }
+                crate::cfg::Inst::StoreLocal(_, dst) => {
+                    region_written.insert(dst.0);
+                }
+                _ => {}
             }
         }
     }
-    slots.into_iter().collect()
+    // D5 (unboxed-slot region body): written slots whose region-local
+    // STORE dominates every LOAD (the For-target `k` shape) are
+    // ENTRY-UNDEFINED — the slot holds a stale twin value at entry
+    // (first iteration: the name is unbound, i.e. None) and guarding it
+    // would sentinel instantly. residency_plan classifies them
+    // precisely; the coarse conservative filter here (exclude ALL
+    // written slots from the ENTRY GUARD CHAIN) is unchanged — the
+    // refinement lives in residency_plan, and a written-but-live slot
+    // (`n`) is covered by the region BODY's per-load guard... which D5
+    // converts to a register read for resident slots. So written slots
+    // stay out of the entry chain either way; residency decides how
+    // their loads are served.
+    slots
+        .into_iter()
+        .filter(|s| !region_written.contains(s))
+        .collect()
+}
+
+/// D5 (unboxed-slot region body): the register-residency analysis.
+///
+/// For each ctx slot S touched by the region's LoadLocal/StoreLocal
+/// traffic, classify:
+///
+///   * `resident`  — S's value lives in an SSA register + a CLIF stack
+///     home for the whole region body; the emitter lowers the region's
+///     LoadLocal/StoreLocal traffic on S to register traffic and FLUSHES
+///     S back into its ctx slot on every side-exit (guard tail) and at
+///     the region exits (write-through, twin-exact).
+///   * `entry_undefined` — S is written inside the region before (on
+///     every entry path) it is ever loaded; its slot value at region
+///     entry is dead. Such slots are excluded from the entry guard chain
+///     (the historical rule excluded ALL written slots; this refines it
+///     to just the truly-undefined ones, which is what makes the loop
+///     counter `n` guardable at entry).
+///
+/// SOUNDNESS of residency (why dropping the per-load h_slot_smi_v guard
+/// is exact): inside the fast path, between the establishment of S's
+/// register and its uses, the only writers of S's ctx slot are the
+/// emitter's own StoreLocal emissions (now register stores) and helper
+/// calls — and every helper the region body calls writes only TEMP
+/// slots (num_locals + t); no helper writes a local slot except
+/// h_store_smi, which this emitter no longer calls for resident slots.
+/// So a register stays coherent with the slot it shadows... and even if
+/// it did not, the flush-on-exit contract means the TWIN only ever
+/// reads slots the fast path flushed — the flush is the exactness
+/// boundary, the register is the perf optimization. A slot is resident
+/// only if:
+///   1. every LoadLocal of S inside the region has an UNBOXABLE dst
+///      temp (a raw i64 register), and
+///   2. every StoreLocal into S inside the region has an UNBOXABLE src
+///      temp, and
+///   3. S is both loaded and stored in the region (live both ways — a
+///      load-only slot gains nothing: its single entry-guard load is
+///      already one call for the whole region, not per element).
+///
+/// Entry-undefined classification: S is entry-undefined iff S is stored
+/// in the region AND S is NOT loaded at any point that is not dominated
+/// by an in-region store. The sound approximation (never claims
+/// undefined when a load could see the entry value): block-local check —
+/// every in-region LOAD of S lives in a block that also contains an
+/// earlier (same-block) STORE to S. For the For-head desugar the body
+/// block is `StoreLocal(val→k); ...LoadLocal(k)...`, which satisfies
+/// this; a loop counter `n` (loaded in the body, stored in the body
+/// AFTER the load) does NOT — correctly so: `n`'s entry value IS live.
+///
+/// Slots NOT resident keep the existing per-load guard / h_store_smi
+/// behavior bit-for-bit.
+fn residency_plan(
+    func: &Func,
+    region: &TypedRegion,
+    guards: &EntryGuards,
+    info: &InferInfo,
+) -> (Vec<u32>, Vec<u32>) {
+    use crate::cfg::Inst;
+    let mut resident = Vec::new();
+    let mut entry_undefined = Vec::new();
+    // Per-slot tallies.
+    let mut loaded: std::collections::BTreeMap<u32, Vec<(u32, usize)>> =
+        std::collections::BTreeMap::new(); // slot -> [(block, inst idx)]
+    let mut stored: std::collections::BTreeMap<u32, Vec<(u32, usize)>> =
+        std::collections::BTreeMap::new();
+    for &b in &region.blocks {
+        for (i, inst) in func.blocks[b as usize].insts.iter().enumerate() {
+            match inst {
+                Inst::LoadLocal(src, dst) => {
+                    loaded.entry(src.0).or_default().push((b, i));
+                    let _ = dst;
+                }
+                Inst::StoreLocal(src, dst) => {
+                    stored.entry(dst.0).or_default().push((b, i));
+                    let _ = src;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Per-slot unboxability (recompute precisely: a slot is resident only
+    // if all ITS loads/stores carry unboxable temps).
+    let slot_unboxable = |_slot: u32, sites: &[(u32, usize)], is_load: bool| -> bool {
+        for &(b, i) in sites {
+            let inst = &func.blocks[b as usize].insts[i];
+            let t = match (inst, is_load) {
+                (Inst::LoadLocal(_, d), true) => *d,
+                (Inst::StoreLocal(s, _), false) => *s,
+                _ => unreachable!(),
+            };
+            if !temp_unboxable(info, t) {
+                return false;
+            }
+        }
+        true
+    };
+    // Dict slots are never resident (the region reads them through the
+    // per-access tag-rechecking seams, not as smi registers).
+    // STORE-ONLY slots (the For-target `k` shape in `for k in d: n += 1`:
+    // stored every iteration, never loaded in-region) are resident +
+    // entry-undefined: the register is born at the store, the ctx slot is
+    // flushed on exit, and no in-region load can ever see staleness.
+    for (slot, ssites) in &stored {
+        if guards.dict_slots.contains(slot) || loaded.contains_key(slot) {
+            continue;
+        }
+        if !slot_unboxable(*slot, ssites, false) {
+            continue;
+        }
+        resident.push(*slot);
+        entry_undefined.push(*slot);
+    }
+    // LOADED-AND-STORED slots: the classic resident shape.
+    for (slot, lsites) in &loaded {
+        if guards.dict_slots.contains(slot) {
+            continue;
+        }
+        let Some(ssites) = stored.get(slot) else {
+            continue; // load-only: keep the entry guard (condition 3)
+        };
+        if !slot_unboxable(*slot, lsites, true) || !slot_unboxable(*slot, ssites, false) {
+            continue;
+        }
+        resident.push(*slot);
+        // Entry-undefined: every in-region load of the slot is preceded
+        // (same block) by a store to it.
+        if lsites
+            .iter()
+            .all(|&(lb, li)| ssites.iter().any(|&(sb, si)| sb == lb && si < li))
+        {
+            entry_undefined.push(*slot);
+        }
+    }
+    resident.sort_unstable();
+    resident.dedup();
+    entry_undefined.sort_unstable();
+    entry_undefined.dedup();
+    (resident, entry_undefined)
 }
 
 /// In-region smi literals (temp id → literal), deterministic order.
@@ -236,6 +525,8 @@ fn writes_of(inst: &crate::cfg::Inst) -> Option<TempId> {
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d)
         | Inst::BinOp(_, _, _, d)
+        | Inst::AugOp(_, _, _, d)
+        | Inst::DictGet(_, _, _, d)
         | Inst::Compare(_, _, _, d)
         | Inst::Call(_, _, d)
         | Inst::MatchExc(_, _, d)
@@ -253,9 +544,21 @@ fn temps_of(inst: &crate::cfg::Inst) -> Vec<TempId> {
         | Inst::LoadAttr(_, _, d)
         | Inst::Subscript(_, _, d)
         | Inst::Truthy(_, d) => vec![*d],
+        // Tier-1 loop-body leaf: IsNone reads the operand, writes the bit.
+        Inst::IsNone(_, d, _) => vec![*d],
         Inst::StoreLocal(s, _) => vec![*s],
         Inst::UnaryOp(_, a, d) => vec![*a, *d],
-        Inst::BinOp(_, a, b, d) | Inst::Compare(_, a, b, d) => vec![*a, *b, *d],
+        Inst::BinOp(_, a, b, d) | Inst::AugOp(_, a, b, d) | Inst::Compare(_, a, b, d) => {
+            vec![*a, *b, *d]
+        }
+        // P09 Stage B: fused d.get.
+        Inst::DictGet(o, k, dv, d) => {
+            let mut r = vec![*o, *k, *d];
+            if let Some(dv) = dv {
+                r.push(*dv);
+            }
+            r
+        }
         Inst::Call(f, args, d) => {
             let mut r = vec![*f, *d];
             r.extend(args.iter().copied());

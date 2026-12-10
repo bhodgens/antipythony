@@ -286,6 +286,9 @@ pub fn fire_capsule_destructor(v: &Value) {
     // NEW handle for the call (from_value; handles are never freed, so
     // the C side's PyCapsule_GetName probe inside the destructor is
     // valid — this is the probe_dtor contract).
+    // SAFETY: dtor is the C function pointer registered at New/SetDestructor
+    // time under the CPython capsule contract (void(*)(PyObject*)); the
+    // usize->fn transmute is an identity cast of a live extern-C entry.
     let f: unsafe extern "C" fn(usize) = unsafe { std::mem::transmute(dtor) };
     let h = ap_ce::state::from_value(v) as usize;
     // SAFETY: the destructor pointer was supplied by the C extension at

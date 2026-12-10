@@ -58,7 +58,12 @@ use corosensei::{Coroutine, CoroutineResult};
 // is one Relaxed load here.
 // ---------------------------------------------------------------------------
 
-pub static SAFEPOINT: AtomicU64 = AtomicU64::new(0);
+// T121-perf: own 128B line — every statement poll on every worker loads
+// this word; if a sibling static with written atomics shares the line,
+// each poll is a coherence miss (suspected 2-thread slowdown owner).
+#[repr(align(128))]
+pub struct SafepointWord(pub AtomicU64);
+pub static SAFEPOINT: SafepointWord = SafepointWord(AtomicU64::new(0));
 
 pub const SAFEPPOINT_STW: u64 = 1;
 pub const SAFEPPOINT_QUANTUM: u64 = 2;
@@ -199,7 +204,7 @@ fn can_yield() -> bool {
 /// held (the safepoint-latency invariant: bounded by one statement).
 #[inline]
 pub fn maybe_poll() {
-    if SAFEPOINT.load(Ordering::Relaxed) & SAFEPPOINT_STW != 0 {
+    if SAFEPOINT.0.load(Ordering::Relaxed) & SAFEPPOINT_STW != 0 {
         // STW requested (reserved for the gc leaf; never set in this leaf).
         // The wait protocol is that leaf's; nothing to acknowledge yet.
     }

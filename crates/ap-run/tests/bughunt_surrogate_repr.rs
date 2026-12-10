@@ -16,18 +16,14 @@
 
 mod common;
 
-fn ap_run_eval() -> &'static str {
-    ap_run_eval_dyn().leak()
-}
-
-fn ap_run_eval_dyn() -> String {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(d) => std::path::Path::new(&d).join("debug/ap-run-probe"),
-        Err(_) => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target-0304c/debug/ap-run-probe"),
-    }
-    .to_string_lossy()
-    .into_owned()
+/// `ap-run-probe`, resolved by the ONE shared helper resolver (gh #71).
+///
+/// The old per-suite copy joined a RELATIVE `CARGO_TARGET_DIR` against the
+/// CHILD's working directory, so this suite reported 24/24 failures in 0.12 s
+/// with `spawn fenced cmd: No such file or directory` — a setup break that
+/// read as a product regression.
+fn ap_run_eval() -> std::path::PathBuf {
+    common::probe_bin_path()
 }
 
 fn check(name: &str, src: &str) {
@@ -923,6 +919,218 @@ enc('iso2022jp-enc-unmapped', '\u00e9', 'iso2022_jp',
     ('iso2022_jp', '\u00e9', 0, 1, 'illegal multibyte sequence'))
 enc('hz-enc-unmapped', '\u0628', 'hz',
     ('hz', '\u0628', 0, 1, 'illegal multibyte sequence'))
+"#,
+    );
+}
+
+/// gh #86: the three codec residuals the #70 leaf left open, plus the
+/// handler/span neighbours they expose.
+///
+/// Every `want` below is CPython 3.14.7 truth (probed with
+/// `/opt/homebrew/bin/python3.14`), and the `check` harness runs this same
+/// source under the reference interpreter, so a wrong `want` fails on the
+/// reference side too.
+#[test]
+fn i86_codec_residuals() {
+    common::interpreter_gate();
+    check(
+        "i86-codec-residuals",
+        r#"
+def dec(tag, b, codec, want):
+    try:
+        r = b.decode(codec)
+        print(tag, 'NO-ERROR', ascii(r))
+    except UnicodeDecodeError as e:
+        got = (e.encoding, e.object, e.start, e.end, e.reason)
+        print(tag, 'exact' if got == want else ('DIVERGE', ascii(got), ascii(want)))
+        print('  str', ascii(str(e)))
+        print('  args', 'match' if e.args == got else ('ARGS-DIVERGE', ascii(e.args)))
+
+def ok(tag, b, codec, want):
+    got = b.decode(codec)
+    print(tag, 'text-exact' if got == want else ('TEXT-DIVERGE', ascii(got), ascii(want)))
+
+def rep(tag, b, codec, want):
+    got = b.decode(codec, 'replace')
+    print(tag, 'text-exact' if got == want else ('TEXT-DIVERGE', ascii(got), ascii(want)))
+    print('  cps', [hex(ord(c)) for c in got])
+
+def ign(tag, b, codec, want):
+    ok(tag, b, codec, want)
+
+def bsr(tag, b, codec, want):
+    got = b.decode(codec, 'backslashreplace')
+    print(tag, 'text-exact' if got == want else ('TEXT-DIVERGE', ascii(got), ascii(want)))
+
+# --- (1) utf-7: direct high bytes are 'unexpected special character' --------
+dec('u7-direct', b'\x80', 'utf-7',
+    ('utf7', b'\x80', 0, 1, 'unexpected special character'))
+dec('u7-longer', b'Hello, \x80World', 'utf-7',
+    ('utf7', b'Hello, \x80World', 7, 8, 'unexpected special character'))
+dec('u7-mid', b'ab\x80cd', 'utf-7',
+    ('utf7', b'ab\x80cd', 2, 3, 'unexpected special character'))
+# high byte terminating a shift: three distinct CPython reasons
+dec('u7-shift-empty', b'+\x80', 'utf-7',
+    ('utf7', b'+\x80', 0, 2, 'ill-formed sequence'))
+dec('u7-shift-partial', b'+A\x80-', 'utf-7',
+    ('utf7', b'+A\x80-', 0, 3, 'partial character in shift sequence'))
+dec('u7-shift-clean', b'+AFw\x80', 'utf-7',
+    ('utf7', b'+AFw\x80', 4, 5, 'unexpected special character'))
+# runs left open at EOF
+dec('u7-eof-partial', b'+A', 'utf-7',
+    ('utf7', b'+A', 0, 2, 'unterminated shift sequence'))
+dec('u7-eof-surrogate', b'+2AA', 'utf-7',
+    ('utf7', b'+2AA', 0, 4, 'unterminated shift sequence'))
+dec('u7-dash-partial', b'+A-', 'utf-7',
+    ('utf7', b'+A-', 0, 3, 'partial character in shift sequence'))
+rep('u7-replace-direct', b'a\x80b', 'utf-7', 'a\ufffdb')
+rep('u7-replace-shift', b'+AFw\x80', 'utf-7', '\\\ufffd')
+ign('u7-ignore-direct', b'a\x80b', 'utf-7', 'ab')
+
+# --- (1b) utf-7 valid shapes must stay green --------------------------------
+ok('u7-ascii', b'Hello', 'utf-7', 'Hello')
+ok('u7-b64', b'Hi Mom -+Jjo--!', 'utf-7', 'Hi Mom -\u263a-!')
+ok('u7-backslash', b'+AFw-', 'utf-7', '\\')
+ok('u7-lone-high-surrogate', b'+2AA-', 'utf-7', '\ud800')
+ok('u7-lone-low-surrogate', b'+3AA', 'utf-7', '\udc00')
+ok('u7-japanese', b'+ZeVnLIqe-', 'utf-7', '\u65e5\u672c\u8a9e')
+ok('u7-bare-plus', b'+', 'utf-7', '')
+ok('u7-plus-minus', b'+-', 'utf-7', '+')
+bsr('u7-bsr-direct', b'a\x80b', 'utf-7', 'a\\x80b')
+dec('u7-padding', b'+ABC-', 'utf-7',
+    ('utf7', b'+ABC-', 0, 5, 'non-zero padding bits in shift sequence'))
+
+# --- (3) hz: one byte consumed per replacement ------------------------------
+dec('hz-unmapped', b'~{"!~}', 'hz',
+    ('hz', b'~{"!~}', 2, 3, 'illegal multibyte sequence'))
+rep('hz-unmapped-replace', b'~{"!~}', 'hz', '\ufffd\u3013\ufffd')
+ign('hz-unmapped-ignore', b'~{"!~}', 'hz', '\u3013')
+dec('hz-trunc', b'~{abc', 'hz',
+    ('hz', b'~{abc', 4, 5, 'incomplete multibyte sequence'))
+rep('hz-trunc-replace', b'~{abc', 'hz', '\u5f95\ufffd')
+rep('hz-mixed', b'a~{abc~}d', 'hz', 'a\u5f95\u6cfe\ufffd\ufffd')
+# '~' is only special in ASCII mode for ~{ ~~ ~\n, and only ~} in GB mode
+dec('hz-gb-tilde-tilde', b'~{~~}', 'hz',
+    ('hz', b'~{~~}', 2, 3, 'illegal multibyte sequence'))
+rep('hz-gb-tilde-tilde-replace', b'~{~~}', 'hz', '\ufffd\ufffd')
+dec('hz-ascii-tilde-x', b'~x', 'hz',
+    ('hz', b'~x', 0, 1, 'illegal multibyte sequence'))
+rep('hz-ascii-tilde-x-replace', b'~x', 'hz', '\ufffdx')
+dec('hz-ascii-tilde-brace', b'~}', 'hz',
+    ('hz', b'~}', 0, 1, 'illegal multibyte sequence'))
+rep('hz-ascii-tilde-brace-replace', b'~}', 'hz', '\ufffd}')
+ok('hz-line-continuation', b'~\n', 'hz', '')
+rep('hz-nested', b'~{~{~{ab~}~}', 'hz', '\ufffd\ufffd\ufffd\ufffd\u5f95\ufffd}')
+ok('hz-valid', b'~{VP4N~}', 'hz', '\u4e2d\u6587')
+
+# --- (2) iso-2022: payload-error span after a designation -------------------
+dec('iso-jp-escI', b'\x1b(I ', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b(I ', 0, 3, 'illegal multibyte sequence'))
+dec('iso-jp-escI-bang', b'\x1b(I!', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b(I!', 0, 3, 'illegal multibyte sequence'))
+dec('iso-jp-escB-space', b'\x1b$B ', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$B ', 3, 4, 'incomplete multibyte sequence'))
+dec('iso-jp-escB-two-spaces', b'\x1b$B  ', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$B  ', 3, 5, 'illegal multibyte sequence'))
+dec('iso-jp-escB-high-lead', b'\x1b$B\xa1', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$B\xa1', 3, 4, 'illegal multibyte sequence'))
+dec('iso-jp-escB-high-pair', b'\x1b$B\xa1\xa1', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$B\xa1\xa1', 3, 4, 'illegal multibyte sequence'))
+rep('iso-jp-high-pair-replace', b'\x1b$B\xa1\xa1', 'iso2022_jp', '\ufffd\ufffd')
+dec('iso-jp-escB-high-trail', b'\x1b$B!\xa1', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$B!\xa1', 3, 5, 'illegal multibyte sequence'))
+# malformed escape: the handler consumes the whole reported span
+rep('iso-jp-bad-esc-replace', b'\x1b(X', 'iso2022_jp', '\ufffd')
+ign('iso-jp-bad-esc-ignore', b'\x1b(X', 'iso2022_jp', '')
+ok('iso-jp-double-esc', b'\x1b\x1b', 'iso2022_jp', '\x1b\x1b')
+# G1-only designations: rejected by jp, accepted (payload stays G0) by jp_2/kr
+dec('iso-jp-g1-ksc', b'\x1b$)C ', 'iso2022_jp',
+    ('iso2022_jp', b'\x1b$)C ', 0, 4, 'illegal multibyte sequence'))
+ok('iso-jp2-g1-ksc', b'\x1b$)C!!', 'iso2022_jp_2', '!!')
+ok('iso-kr-g1-ksc', b'\x1b$)Cab', 'iso2022_kr', 'ab')
+ok('iso-jp-valid', b'\x1b$B$3$s$K$A$O\x1b(B', 'iso2022_jp', '\u3053\u3093\u306b\u3061\u306f')
+ok('iso-jp2-valid', b'\x1b$B$3$s$K$A$O\x1b(B', 'iso2022_jp_2', '\u3053\u3093\u306b\u3061\u306f')
+# JIS X 0212 payloads resolve only through the 0x8F rows: a plain JIS 0208 row
+# is unmappable over the full width (CPython jisx0212 decoder), not U+3000.
+dec('iso-jp2-x0212-plain-row', b'\x1b$(D!!', 'iso2022_jp_2',
+    ('iso2022_jp_2', b'\x1b$(D!!', 4, 6, 'illegal multibyte sequence'))
+ok('iso-jp2-x0212-valid', b'\x1b$(D\x2b\x31', 'iso2022_jp_2', '\u00e9')
+
+# --- control: utf-8 must not move ------------------------------------------
+dec('utf8-control', b'\x80', 'utf-8',
+    ('utf-8', b'\x80', 0, 1, 'invalid start byte'))
+dec('utf8-trunc-control', b'\xe2\x82', 'utf-8',
+    ('utf-8', b'\xe2\x82', 0, 2, 'unexpected end of data'))
+"#,
+    );
+}
+
+/// gh #86 second half: errors='replace'/'ignore' handler WIDTHS for hz and
+/// utf-7 (plus the neighbouring iso2022 / plain_decode replace rows).
+/// Ground truth from /opt/homebrew/bin/python3.14 (3.14.7): every reported
+/// error span of width W yields W consumed bytes and (replace) exactly ONE
+/// U+FFFD per span, per CPython's error-handler call shape.
+#[test]
+fn i86b_replace_handlers() {
+    common::interpreter_gate();
+    check(
+        "i86b-replace-handlers",
+        r#"
+# --- hz replace/ignore widths ---
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='replace')))
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='ignore')))
+print(ascii(b'a~'.decode('hz', errors='replace')), ascii(b'a~'.decode('hz', errors='ignore')))
+print(ascii(b'a~ab'.decode('hz', errors='replace')), ascii(b'a~ab'.decode('hz', errors='ignore')))
+print(ascii(b'~{"!~}'.decode('hz', errors='replace')), ascii(b'~{"!~}'.decode('hz', errors='ignore')))
+print(ascii(b'~{\x80!}'.decode('hz', errors='replace')))
+print(ascii(b'a~{abc~}d'.decode('hz', errors='replace')))
+# --- utf-7 replace/ignore widths ---
+print(ascii(b'\x80'.decode('utf-7', errors='replace')), ascii(b'\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'a\x80b'.decode('utf-7', errors='replace')), ascii(b'a\x80b'.decode('utf-7', errors='ignore')))
+print(ascii(b'\x80\x81\xfe'.decode('utf-7', errors='replace')), ascii(b'\x80\x81\xfe'.decode('utf-7', errors='ignore')))
+print(ascii(b'+2AA\x80'.decode('utf-7', errors='replace')), ascii(b'+2AA\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2AB-\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2A'.decode('utf-7', errors='replace')), ascii(b'hi+2A'.decode('utf-7', errors='ignore')))
+print(ascii(b'hi+2A'.decode('utf-7', errors='backslashreplace')))
+# --- neighbouring replace rows (verify, do not regress) ---
+print(ascii(b'a\x1b$B!\xff'.decode('iso2022_jp', errors='replace')), ascii(b'a\x1b$B!\xff'.decode('iso2022_jp', errors='ignore')))
+print(ascii(b'\x1b$B\x21\xff'.decode('iso2022_jp', errors='replace')))
+print(ascii(b'a\x8130'.decode('gb18030', errors='replace')), ascii(b'a\x8130'.decode('gb18030', errors='ignore')))
+print(ascii(b'a\x81'.decode('gbk', errors='replace')))
+print(ascii(b'a\x81!b'.decode('gbk', errors='replace')), ascii(b'a\x81!b'.decode('gbk', errors='ignore')))
+print(ascii(b'\x1b(X'.decode('iso2022_jp', errors='replace')), ascii(b'\x1b$B\xa1\xa1'.decode('iso2022_jp', errors='replace')))
+# --- gh #86: `errors=` is a KEYWORD on bytes.decode / str.encode. The v0
+# BoundMethod dispatch dropped kwargs entirely (the decoder arms above are
+# handler-aware, but they never saw a non-strict handler), so every
+# errors='replace'/'ignore' call below raised strict at base. ---
+print(ascii(b'a~\xc1\xc1b'.decode('hz', errors='replace')))
+print(ascii(b'\x80'.decode('utf-7', errors='replace')))
+print(ascii(b'\x80'.decode('utf-7', errors='ignore')))
+print(ascii(b'a\x80b'.decode('utf-7', errors='replace')))
+print(ascii(b'\x80'.decode('utf-8', errors='ignore')))
+print(ascii(b'\x80'.decode(errors='replace')))
+try:
+    b''.decode('utf-8', 'strict', errors='x')
+except TypeError as e:
+    print('U7-ARITY', e)
+try:
+    b''.decode('utf-8', encoding='x')
+except TypeError as e:
+    print('U7-DUPKIND', e)
+try:
+    b''.decode(foo=1)
+except TypeError as e:
+    print('U7-BADKW', e)
+print(ascii('\u4e2d'.encode('hz', errors='ignore')))
+print(ascii('a\u4e2db'.encode('ascii', errors='replace')))
+# --- second real divergence: the shared plain_decode engine's Replace arm
+# consumed ONE byte while CPython's handler resumes at the reported span END
+# (gb18030 reports an INCOMPLETE span over the whole truncated sequence).
+print(ascii(b'\x81\x30'.decode('gb18030', 'replace')))
+print(ascii(b'\x81\x30\x81'.decode('gb18030', 'replace')))
+print(ascii(b'\x81\x30'.decode('gb18030', 'ignore')))
+print(ascii(b'a\x8130'.decode('gb18030', 'replace')))
+print(ascii(b'a\x8130'.decode('gb18030', 'ignore')))
 "#,
     );
 }

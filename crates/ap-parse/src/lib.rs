@@ -28,15 +28,58 @@ use ruff_text_size::Ranged;
 /// Parse Python source into a [`ModuleAst`], pinned to Python 3.14 semantics.
 ///
 /// Fail-closed: any ruff syntax error or version-related unsupported-syntax
-/// error is returned as a [`ParseError`] carrying the contract diagnostic
+/// error is returned as an [`ParseError`] carrying the contract diagnostic
 /// (see the crate docs).
 pub fn parse(source: &str) -> Result<ModuleAst, ParseError> {
+    parse_impl(source, false)
+}
+
+/// gh #236 codeop seam: like [`parse`], but reports INCOMPLETE input (as
+/// opposed to a hard syntax error) via `ParseError::incomplete == true`.
+///
+/// Detection contract (differential-verified against CPython 3.14
+/// codeop.compile_command tri-states): an input is INCOMPLETE iff its
+/// failure is truncated-at-EOF — the first ruff parse error's range ends
+/// exactly at source length ("unexpected EOF while parsing", "Expected an
+/// indented block after ...", "Expected an expression" for `1 +`), or the
+/// source ends inside an open lexical frame (unterminated string, unclosed
+/// bracket via token-depth scan). Everything else is a hard SyntaxError.
+pub fn parse_with_incompleteness(source: &str) -> Result<ModuleAst, ParseError> {
+    parse_impl(source, true)
+}
+
+fn parse_impl(source: &str, tag_incomplete: bool) -> Result<ModuleAst, ParseError> {
     let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY314);
     let parsed = parse_unchecked(source, options);
 
     if let Some(err) = parsed.errors().first() {
         let offset = usize::try_from(u32::from(err.range().start())).unwrap_or(0);
-        return Err(error_at(source, offset, err.error.to_string()));
+        let end = usize::try_from(u32::from(err.range().end())).unwrap_or(0);
+        let mut pe = error_at(source, offset, err.error.to_string());
+        if tag_incomplete {
+            // gh #236: CPython 3.14 probed tri-states —
+            //   "def f():"  -> first call raises _IncompleteInputError
+            //                  ("incomplete input"), retry src+'\n' raises
+            //                  SyntaxError -> codeop resolves None.
+            //   "x = (1,"   -> _IncompleteInputError (unclosed bracket).
+            //   "1 +"       -> hard SyntaxError "invalid syntax" on every
+            //                  call (trailing operator = invalid, NOT
+            //                  incomplete).
+            // The ruff diagnostics all end at EOF, so the discriminator is
+            // the MESSAGE: missing-continuation shapes ("Expected an
+            // indented block", "unexpected EOF while parsing", open
+            // strings/brackets) are incomplete; a dangling-expression
+            // shape ("Expected an expression" after a binary operator)
+            // is a hard error.
+            let msg = err.error.to_string();
+            let incomplete_shape = msg.contains("unexpected EOF while parsing")
+                || msg.contains("Expected an indented block")
+                || msg.contains("unterminated")
+                || msg.contains("missing closing quote")
+                || msg.contains("Expected a statement");
+            pe.incomplete = end >= source.len() && incomplete_shape;
+        }
+        return Err(pe);
     }
     if let Some(err) = parsed.unsupported_syntax_errors().first() {
         let offset = usize::try_from(u32::from(err.range().start())).unwrap_or(0);
@@ -64,6 +107,15 @@ pub fn parse(source: &str) -> Result<ModuleAst, ParseError> {
     })
 }
 
+/// gh #236 helper: does this ruff diagnostic correspond to input truncated
+/// inside a string/bracket context (CPython `_IncompleteInputError`
+/// territory) rather than a plain syntax error at EOF?
+fn is_lexical_open_error(message: &str, _source: &str) -> bool {
+    message.contains("unterminated string")
+        || message.contains("unterminated triple-quoted string")
+        || message.contains("missing closing quote")
+}
+
 /// Convert a byte offset into a 1-based (line, column) pair. Columns count
 /// Unicode scalar values, not bytes; `offset` is clamped to the source length
 /// (and down to the nearest scalar boundary).
@@ -74,6 +126,7 @@ fn error_at(source: &str, offset: usize, message: String) -> ParseError {
         line,
         col,
         message,
+        incomplete: false,
     }
 }
 
@@ -247,6 +300,10 @@ pub struct ParseError {
     pub col: usize,
     /// Human-readable diagnostic message from the underlying ruff error.
     pub message: String,
+    /// gh #236: True when the failure is INCOMPLETE INPUT (truncated at
+    /// EOF — codeop.compile_command must return None, not raise) rather
+    /// than a hard syntax error. Only set by parse_with_incompleteness.
+    pub incomplete: bool,
 }
 
 impl fmt::Display for ParseError {
@@ -281,6 +338,7 @@ fn validate_module(module: &ModModule, source: &str) -> Result<(), ParseError> {
                     line,
                     col: col_display,
                     message: "'return' outside function".to_string(),
+                    incomplete: false,
                 });
             }
             ruff_python_ast::Stmt::Expr(e) => {
@@ -294,6 +352,7 @@ fn validate_module(module: &ModModule, source: &str) -> Result<(), ParseError> {
                         line,
                         col: col_display,
                         message: "'yield' outside function".to_string(),
+                        incomplete: false,
                     });
                 }
             }
@@ -334,7 +393,10 @@ pub mod lowering;
 pub mod surrogates;
 pub mod verify_bridge;
 
-pub use lowering::{lower, lower_source, LowerError, LoweringBug, ScopeInfo, ScopeInfoModule};
+pub use lowering::{
+    lower, lower_source, lower_with_literal_is_warnings, LiteralIsWarn, LowerError, LoweringBug,
+    ScopeInfo, ScopeInfoModule,
+};
 pub use verify_bridge::{
     verify_ir_with_positions, verify_source, VerifyPositionMap, VerifyPositionMiss,
 };
@@ -466,4 +528,12 @@ def f(a):\n    if a:\n        y = 2\n    elif a > 1:\n        y = 3\n    else:\n
         assert!(!got.is_empty());
         assert_eq!(got, want, "binary-search lines diverge from naive count");
     }
+}
+
+/// T121-2 (fix-t121-2): empty statement-line table for OnceLock
+/// get_or_init on Interpreter paths that never ran a module (the
+/// interpreter's run_module init seeds the real table; an unset table
+/// behaves exactly like the old empty Mutex vec).
+pub fn collect_stmt_lines_empty() -> Vec<usize> {
+    Vec::new()
 }

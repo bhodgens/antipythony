@@ -16,7 +16,13 @@
 //! The tier-0 tree-walking executor (leaf 02.02).
 
 pub mod aot_runtime;
+// Issue #97: the _abc C accelerator face (registry in Rust state, NOT the
+// hand-pokeable _py_abc class attribute).
+pub mod abc_mod;
+// gh #240: base64 legacy CLI-helper faces (encode/decode/main) — the
+// verbatim CPython 3.14 def-band installer.
 pub mod ast_bridge;
+pub mod base64_cli;
 pub mod builtins;
 pub mod builtins_modules;
 // pp2-bz2: real bz2/lzma one-shot surfaces (replaces the raise-shims).
@@ -29,6 +35,30 @@ pub mod ce_bridge;
 pub mod ce_objproto;
 pub mod cell_slot;
 pub mod classes;
+// perf-p05-sha (ruling #191 item 2): system-crypto sha256/md5 backend behind
+// the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
+// default + wasm keep pure-Rust sha2/md-5.
+pub mod crypto_backend;
+// SHA256H-KERNEL leaf: direct FEAT_SHA256 NEON sha256 kernel (opt-in via
+// AP_SHA256_KERNEL=1; CommonCrypto binding stays the default — measured
+// verdict is NO-WIN, see the module doc).
+#[cfg(all(feature = "crypto-ffi", target_os = "macos"))]
+pub mod sha256_kernel;
+// gh #197 (HW policy): FEAT_SHA1 aarch64 kernel for hashlib.sha1 (sha1-asm,
+// MIT). Runtime-gated by the sysctl FEAT_SHA1 check; see the module doc.
+#[cfg(all(feature = "crypto-ffi", target_os = "macos", target_arch = "aarch64"))]
+pub mod sha1_kernel;
+// gh #197 (HW policy, NEEDS-OTHER-HOST): x86-64 SHA-NI kernels for
+// sha256+sha1 — the aarch64 kernels' twins. Compiled ONLY under
+// cfg(x86_64) (aarch64/wasm never see a line of it), runtime-gated by
+// is_x86_feature_detected!("sha"); correctness pinned by the in-module
+// differential sweeps vs the sha2/sha1 crates, which run on the first
+// x86_64 host that executes the suite. Not measurable on this host; see
+// docs/gh197-hw-hash-report.md.
+#[cfg(target_arch = "x86_64")]
+pub mod sha1_x86_kernel;
+#[cfg(target_arch = "x86_64")]
+pub mod sha256_x86_kernel;
 // T5-R2 restore: native dlopen face (real _ctypes surface the torch chain
 // needs) — regressed out by the 755863d0 WIP-parking commit, restored here.
 pub mod ctypes_mod;
@@ -47,6 +77,8 @@ pub mod iter;
 /// resolution, HostCallbacks impl, compile cache, jit_call_body).
 pub mod jit_hook;
 pub mod lxml;
+pub mod locale_data;
+pub mod locale_face;
 pub mod mbc;
 pub mod methods;
 pub mod rss_guard;
@@ -54,6 +86,7 @@ pub mod runtime_state;
 pub mod scheduler;
 pub mod send_value;
 pub mod simd_encode;
+pub mod simd_split;
 pub mod sortcmp;
 pub mod sre;
 pub mod sre_tables;

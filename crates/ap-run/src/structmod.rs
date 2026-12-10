@@ -29,7 +29,14 @@ pub(crate) fn build_struct(_i: &crate::frame::Interpreter) -> Value {
     }
     let _ = ns.set(
         s("error"),
-        crate::builtins_modules::interned_type_pub("struct.error"),
+        // gh #204 sibling: bind the EAGER-registered real exception class
+        // payload (install_exception_classes mints it ⊂ Exception with
+        // __module__ == "struct"). The old interned name-Type carried no
+        // payload — calling struct.error(...) raised NameError 'error' and
+        // except struct.error fell to dotted-name matching.
+        crate::builtins_modules::current_interp()
+            .and_then(|interp| crate::classes::exc_class_value(&interp, "struct.error"))
+            .unwrap_or_else(|| crate::builtins_modules::interned_type_pub("struct.error")),
     );
     finish(m, ns)
 }
@@ -338,6 +345,38 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         for _ in 0..count {
             match c {
                 'x' => out.push(0),
+                // 'd'/'f' pack FLOATS as their IEEE-754 bit patterns (gh
+                // #257 item 11 companion: the old arm treated them as
+                // integers, so pack('>d', 1.0) raised struct.error).
+                'd' | 'f' => {
+                    let fv: f64 = match vals.get(vi) {
+                        Some(Value::Float(x)) => *x,
+                        Some(Value::Int(x)) => ap_obj::ops::int_to_f64_exact(x).unwrap_or(0.0),
+                        Some(Value::Bool(b)) => f64::from(*b),
+                        other => {
+                            let tn = other
+                                .map(|v| v.type_name().to_string())
+                                .unwrap_or_else(|| "NoneType".to_string());
+                            return Err(raise(
+                                "TypeError",
+                                format!("required argument is not a float: {tn}"),
+                            ));
+                        }
+                    };
+                    vi += 1;
+                    let bytes: Vec<u8> = if c == 'd' {
+                        fv.to_be_bytes().to_vec()
+                    } else {
+                        (fv as f32).to_be_bytes().to_vec()
+                    };
+                    if little {
+                        let mut rev = bytes;
+                        rev.reverse();
+                        out.extend_from_slice(&rev);
+                    } else {
+                        out.extend_from_slice(&bytes);
+                    }
+                }
                 _ => {
                     let width = match scalar_width(c) {
                         Some(w) => w,
@@ -485,6 +524,19 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
                 8 if matches!(c, 'q' | 'n') => v as i64 as i128,
                 _ => v,
             };
+            // 'd'/'f' unpack to FLOATS, not the bit pattern reinterpreted as
+            // an integer (gh #257 item 11: unpack('>d') gave the i128 bit
+            // pattern as an int, repr 4607182418800017408 not 1.0).
+            if matches!(c, 'd' | 'f') {
+                let bits = v as u64;
+                let fv = if c == 'd' {
+                    f64::from_bits(bits)
+                } else {
+                    f32::from_bits(bits as u32) as f64
+                };
+                out.push(Value::Float(fv));
+                continue;
+            }
             out.push(int_from_i128(v));
         }
     }

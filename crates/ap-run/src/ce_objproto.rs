@@ -94,6 +94,49 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
     let Some(interp) = crate::builtins_modules::current_interp() else {
         return op_err("RuntimeError", "no interpreter on this thread");
     };
+    // t5-detach (gh #188): a foreign-static-type class token (the
+    // value_conv mint: one UserClass per foreign type-image address,
+    // name = the dotted tp_name) answers its METHOD-REGISTRY face first:
+    // CPython dispatches `<type>.<methodname>` through tp_dict, and the
+    // same module's PyMethodDef rows ARE that face on our bridge. The
+    // pre-fix miss AttributeError'd (torch/_tensor.py:799
+    // `TensorBase.detach` inside update_wrapper) — the 12-deep wall.
+    // Registered rows mint the module-dotted BuiltinFn marker (call
+    // time: the ce_bridge dotted-marker dispatch routes (module, name)
+    // through find_method — identical to the module-ns markers C
+    // already sees). The marker name is `torch._C.<name>` — the same
+    // payload shape the BuiltinFn dotted arm dispatches.
+    if let Value::Obj(o) = obj {
+        // Dunder names are excluded: pybind's overload-chain sibling fetch
+        // (getattr(class, "__init__"/"__int__")) MUST NOT resolve to a
+        // module-dotted marker here — the marker round-trips into a NULL-
+        // m_self PyCFunction block and pybind's GET_SELF read nulls
+        // (initialize_generic pybind11_fail). CPython answers class-scope
+        // dunder fetches through the type's own ns/slots, not this
+        // fallback. Non-dunder names (the detach wall, torch/_tensor.py:
+        // 799 `TensorBase.detach`) keep the face.
+        if o.kind == ap_obj::ObjKind::UserClass
+            && o.name.contains('.')
+            && !(name.starts_with("__") && name.ends_with("__"))
+        {
+            // Token-identity gate: ONLY the foreign-static-type class
+            // tokens (the value_conv mint) carry the method face. Plain
+            // UserClass receivers must MISS (CPython's class-scope
+            // getattr misses too — pybind's sibling fetch relies on it).
+            if ap_ce::state::is_foreign_type_class_value(o) {
+                let full = o.name.clone();
+                if let Some((module, _bare)) = full.rsplit_once('.') {
+                    if ap_ce::api::find_method(module, name).is_some() {
+                        let marker = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            format!("{}.{}", module, name),
+                        );
+                        return ap_ce::exports_objproto::OpRes::val(Value::Obj(marker));
+                    }
+                }
+            }
+        }
+    }
     // G1 (bughunt fixwave): route through the INTERPRETER'S attr walk
     // (interp::attr_get — the exact surface `s.upper()` resolves through)
     // FIRST. The pre-G1 path went straight to classes::attr_get_opt, which
@@ -137,7 +180,7 @@ fn objproto_attr_get(obj: &Value, name: &str) -> ap_ce::exports_objproto::OpRes 
                 if let Value::Obj(to) = obj {
                     eprintln!(
                         "[t5on] C-FACE-ATTR-MISS kind={:?} obj_name={} attr={}",
-                        to.kind, to.name, name
+                        to.kind, to.name, name,
                     );
                 } else {
                     eprintln!(

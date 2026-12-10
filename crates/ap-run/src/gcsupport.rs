@@ -316,7 +316,20 @@ pub fn weakref_call(token: &Gc<PyObject>) -> Value {
         .unwrap_or_else(|p| p.into_inner())
         .get_str("<target_seq>")
         .is_some();
-    let seq_dead = if has_seq {
+    // gh #248 (Decimal mixed-add): pinned-immortal targets (interned Type
+    // objects — `int`, `Decimal`'s class surface, ...) deliberately get NO
+    // ap-gc entry (weakref_add is skipped for them), so the seq lookup below
+    // finds NOTHING and the `unwrap_or(true)` treats "entry pruned" — a
+    // verdict that only means DEAD for tracked targets — as the answer. The
+    // token latched dead on first call and `_weakrefset.WeakSet` iteration
+    // silently emptied, killing ABC registration (numbers ABCs lost
+    // `Integral.register(int)`), `_pydecimal._convert_for_comparison`'s
+    // `isinstance(other, Rational)` probes, and every Decimal<int
+    // comparison/add. A pinned target is immortal by construction: skip the
+    // seq verdict entirely and answer from the pin table.
+    let seq_dead = if pinned {
+        false
+    } else if has_seq {
         token
             .attrs
             .lock()
@@ -709,6 +722,10 @@ fn build_gc_module_inner() -> Value {
     let _ = ns.set(s("__name__"), s("gc"));
     let _ = ns.set(s("__file__"), Value::None);
     let _ = ns.set(s("__doc__"), Value::None);
+    // gh #243/#244: the builtin-module dunder quartet (CPython gc face).
+    let _ = ns.set(s("__package__"), s(""));
+    let _ = ns.set(s("__spec__"), Value::None);
+    let _ = ns.set(s("__loader__"), Value::None);
     for n in [
         "collect",
         "get_count",
@@ -726,6 +743,11 @@ fn build_gc_module_inner() -> Value {
         "get_referents",
         "get_debug",
         "set_debug",
+        // gh #243/#244: the remaining CPython 3.14 gc functions
+        // (is_finalized: no finalizer model — always False; get_freeze_count
+        // counts freeze() batches — 0 until freeze is used).
+        "is_finalized",
+        "get_freeze_count",
     ] {
         let _ = ns.set(s(n), marker(&format!("gc.{n}")));
     }
@@ -821,6 +843,14 @@ pub fn call_gc(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 ap_gc::unfreeze();
                 Ok(Value::None)
             }
+            // gh #243/#244: CPython-exact no-finalizer semantics.
+            "is_finalized" => {
+                let _ = args.first().ok_or_else(|| {
+                    raise("TypeError", "is_finalized() missing required argument")
+                })?;
+                Ok(Value::Bool(false))
+            }
+            "get_freeze_count" => Ok(i(0)),
             "is_tracked" => {
                 let v = args
                     .first()
@@ -2076,7 +2106,19 @@ pub fn install_worker_thread() {
 /// 02.09b P7: worker exit — retire the census entry + this thread's channel
 /// handle (the receiver stays in the table until the next drain finds it
 /// empty; the table never grows per-run beyond the thread count).
+///
+/// Issue #173 (companion): flush this thread's gc_register ledger into the
+/// process-global registry FIRST. A worker-run collect drains peer
+/// registrations through the bridge-drain seam via gc_register, which
+/// LEDGERS rows on the COLLECTING thread (thread_local PENDING); if that
+/// thread exits, its PENDING drop frees those objects without the registry
+/// ever seeing them — the finalizer/weakref surfaces are silently lost
+/// forever (same class as the bridge-less sweep this issue covers). The
+/// flush hands the rows to the shared registry, where the no-bridge
+/// deferral gate keeps `__del__`-bearing / callback-weakref rows registered
+/// for the bridge-owner thread's next pass.
 pub fn uninstall_worker_thread() {
+    ap_gc::flush_thread_ledger();
     ap_gc::unregister();
     MY_REG.with(|m| *m.borrow_mut() = None);
 }

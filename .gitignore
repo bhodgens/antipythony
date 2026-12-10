@@ -8,3 +8,6 @@ __pycache__/
 tests/t08_tier1/bench_report.json
 tests/bench/primitive/pfz_data.bin
 ppcrc_data.bin
+
+# per-worktree cargo target dir (CARGO_TARGET_DIR=tg convention; guards git add -A sweeps)
+tg/

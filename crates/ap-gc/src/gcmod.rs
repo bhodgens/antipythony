@@ -33,6 +33,20 @@ use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::Value;
 
+// Issue #88 measurement: the P10 json.loads profile showed the collector
+// ladder's address-keyed maps (registry/seq_of/young/mid/counts/visited/
+// scope) spending SipHash (std DefaultHasher) on every probe/insert —
+// ~30% of mutator samples landed inside ap_gc::gcmod under a
+// fresh-object-dense burst. These maps are keyed by PROCESS-PRIVATE Arc
+// payload addresses: they never cross a process boundary, never appear in
+// Python-visible output, and their iteration order was already random per
+// process (RandomState re-seeds every run; only seq_of VALUES, never key
+// order, are observable — the sweep sorts by seq explicitly). Swapping to
+// the rustc-Fx multiply/rotate hasher (ap_obj::namehash, the issue #66
+// precedent) is semantics-neutral and ~10x cheaper per hash op.
+type FxAddrMap<V> = HashMap<usize, V, ap_obj::namehash::FxBuildHasher>;
+type FxAddrSet = HashSet<usize, ap_obj::namehash::FxBuildHasher>;
+
 pub(crate) use crate::weakbridge;
 
 /// One tracked allocation. The registry holds a `Value` clone — one strong
@@ -66,20 +80,20 @@ struct RegState {
     /// Arc payload pointers, stable for the object's life (the registry
     /// clone keeps the count >= 1, so addresses are never recycled while
     /// tracked — C-21's no-slot-reuse-re-fire requirement).
-    registry: HashMap<usize, Tracked>,
+    registry: FxAddrMap<Tracked>,
     /// Registration sequence (creation order for finalizer ordering, gc002).
     seq: u64,
-    seq_of: HashMap<usize, u64>,
+    seq_of: FxAddrMap<u64>,
     /// Objects registered since the last gen-0 (automatic) pass. Gen-0
     /// collections scan ONLY these; full passes scan the whole registry.
     /// Maintained by gc_register (insert) and collect_gen (drain on gen-0,
     /// refill from the registry on full passes).
-    young: HashSet<usize>,
+    young: FxAddrSet,
     /// Mid-age objects: promoted by gen-0 passes, NOT yet scanned by a
     /// gen-1 pass. A gen-1 pass scans YOUNG ∪ MID and clears MID (its
     /// survivors are old until the next full pass). Maintained by
     /// collect_gen only.
-    mid: HashSet<usize>,
+    mid: FxAddrSet,
 }
 
 fn reg_state() -> &'static Mutex<RegState> {
@@ -108,6 +122,106 @@ fn thresholds() -> &'static Mutex<(usize, usize, usize)> {
     THRESHOLDS.get_or_init(|| Mutex::new((7000, 10, 10)))
 }
 
+// ---------------------------------------------------------------------------
+// #88: workload-adaptive young-gen trigger.
+//
+// Measurement (this issue, release build @ 76be1096, P10 1MiB loads loop,
+// sample profile): after the collector's address maps moved to the Fx
+// hasher, ~35-40% of the loads row still sat in flush_pending ->
+// collect_gen; the static ablation APX_GC_THRESHOLD=30000 (+) recovered
+// ~40% of wall clock, while t0=2M (no young passes at all) only added a
+// few more percent — i.e. the PER-PASS fixed cost of the young ladder
+// (flush drain + COLLECT/REG lock round trips + root-seed replay +
+// young/mid bookkeeping + scratch rehash) dominates at the 7000 cadence
+// for fresh-object-dense bursts, not the O(scope) edge scan itself.
+//
+// The adaptive rule keeps the SAFE cadence for live-accumulating heaps
+// (import-heavy probes, the OOM campaign fences) and stretches ONLY when
+// successive passes prove the young set is mostly garbage (dying-young
+// workloads): after each automatic young pass, if the pass swept ZERO
+// registry rows, a streak forms; after ADAPTIVE_STREAK (3) consecutive
+// zero-sweep passes the effective target doubles, and further streaked
+// passes keep doubling up to the cap (4x base, ADAPTIVE_T0_CAP_MUL, so
+// uncollected garbage is bounded); any pass that DOES sweep snaps back to
+// base. Explicit
+// gc.collect()/gc.set_threshold() semantics are untouched: get_threshold
+// reports the USER values, the env ablation still overrides the base, and
+// the growth-triggered major GC (reg_len > 100k && > 2x last full) is
+// unchanged. t0==0 still disables auto-collection entirely.
+// Escape hatch (default ON): APX_GC_ADAPTIVE=0 freezes the target at base.
+// ---------------------------------------------------------------------------
+
+/// Current adaptive target (0 = never adjusted; the ladder reads max(base, x)).
+static ADAPTIVE_T0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Consecutive automatic young passes that reclaimed ZERO registry rows.
+static ZERO_SWEEP_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Whether the young pass that just ran swept anything (updated by
+/// collect_gen_inner's stats step; set on aborted passes so a
+/// SCAN_CONTENDED no-op can never count toward the streak).
+static LAST_SWEEP_NONZERO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Multiplicative cap on the base threshold. Memory stays bounded
+/// independently: the gen-1 cascade sweeps the accumulated young/mid set
+/// every 10 ladder fires (stretched cadence included), and the
+/// growth-triggered major (reg_len > 100k && > 2x last full) still fires;
+/// the cap is a second belt — at most cap*t0 rows register between young
+/// passes.
+const ADAPTIVE_T0_CAP_MUL: usize = 4;
+/// Stretch after this many consecutive zero-sweep young passes.
+const ADAPTIVE_STREAK: u32 = 3;
+
+fn adaptive_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("APX_GC_ADAPTIVE") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    })
+}
+
+/// Lineage audit: APX_GC_DIAG is a process-lifetime switch — read once and
+/// cache like adaptive_enabled(), so the per-pass env lookup drops off the
+/// hot path.
+fn gc_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("APX_GC_DIAG").is_some())
+}
+
+/// Fold one finished automatic young pass into the target (called from the
+/// ladder right after collect_gen(0/1) returns).
+///
+/// Signal (measured, not assumed): a young pass whose scope consists of
+/// objects all externally-held at pass time sweeps NOTHING — subtract-refs
+/// seeds them all reachable, so the pass is pure overhead at that moment
+/// (their acyclic death rides the Arc cascade the instant the expression
+/// ends; their cycle death is caught by the gen-1 cascade / growth major).
+/// Only fresh-object-dense bursts inside long expressions (json.loads, big
+/// dict/list builds) sustain a zero-sweep streak; heaps accumulating real
+/// cycle garbage sweep > 0 at every pass and the streak never forms. A
+/// pass that DOES sweep resets the target to base.
+fn adjust_adaptive_target(t0: usize) {
+    if !adaptive_enabled() || t0 == 0 {
+        return;
+    }
+    let swept = LAST_SWEEP_NONZERO.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let streak = if swept {
+        ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        0
+    } else {
+        ZERO_SWEEP_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    };
+    let next = if streak >= ADAPTIVE_STREAK {
+        let cur = ADAPTIVE_T0
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(t0);
+        (cur.saturating_mul(2)).min(t0.saturating_mul(ADAPTIVE_T0_CAP_MUL))
+    } else {
+        0
+    };
+    ADAPTIVE_T0.store(next, std::sync::atomic::Ordering::Relaxed);
+    if gc_diag_enabled() {
+        eprintln!("[GC-DIAG] swept={swept} streak={streak} target={next} base={t0}");
+    }
+}
+
 /// Allocations since the last collection (gc.get_count()[0]).
 static ALLOC_SINCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -120,17 +234,17 @@ fn callbacks() -> &'static Mutex<Vec<Value>> {
 }
 
 /// gc.freeze/gc.unfreeze: addresses excluded from sweeping.
-fn frozen() -> &'static Mutex<HashSet<usize>> {
-    static FROZEN: std::sync::OnceLock<Mutex<HashSet<usize>>> = std::sync::OnceLock::new();
-    FROZEN.get_or_init(|| Mutex::new(HashSet::new()))
+fn frozen() -> &'static Mutex<FxAddrSet> {
+    static FROZEN: std::sync::OnceLock<Mutex<FxAddrSet>> = std::sync::OnceLock::new();
+    FROZEN.get_or_init(|| Mutex::new(FxAddrSet::default()))
 }
 
 /// Addresses whose finalizer already ran: never fire again (C-21).
 /// (Non-resurrected ones die at the sweep that ran them; resurrected
 /// ones stay tracked and die silently at a later sweep.)
-fn finalized_addrs() -> &'static Mutex<HashSet<usize>> {
-    static FINALIZED_ADDRS: std::sync::OnceLock<Mutex<HashSet<usize>>> = std::sync::OnceLock::new();
-    FINALIZED_ADDRS.get_or_init(|| Mutex::new(HashSet::new()))
+fn finalized_addrs() -> &'static Mutex<FxAddrSet> {
+    static FINALIZED_ADDRS: std::sync::OnceLock<Mutex<FxAddrSet>> = std::sync::OnceLock::new();
+    FINALIZED_ADDRS.get_or_init(|| Mutex::new(FxAddrSet::default()))
 }
 
 /// Addresses judged unreachable in the CURRENT collection (swept at the
@@ -139,9 +253,9 @@ fn finalized_addrs() -> &'static Mutex<HashSet<usize>> {
 /// C5 (memperf audit 2026-11-06): HashSet, not Vec — the sweep probes
 /// every weakref entry against it (the Vec made it O(WEAKREFS × deaths)
 /// per collect and was fully cloned per pass).
-fn garbage_now() -> &'static Mutex<HashSet<usize>> {
-    static GARBAGE_NOW: std::sync::OnceLock<Mutex<HashSet<usize>>> = std::sync::OnceLock::new();
-    GARBAGE_NOW.get_or_init(|| Mutex::new(HashSet::new()))
+fn garbage_now() -> &'static Mutex<FxAddrSet> {
+    static GARBAGE_NOW: std::sync::OnceLock<Mutex<FxAddrSet>> = std::sync::OnceLock::new();
+    GARBAGE_NOW.get_or_init(|| Mutex::new(FxAddrSet::default()))
 }
 
 /// Instrumentation totals (GCSTATS env / stress report).
@@ -224,14 +338,14 @@ impl GcStats {
 #[derive(Default)]
 struct Scratch {
     /// Edge counts for the scoped objects (rebuilt per pass, buckets kept).
-    counts: HashMap<usize, usize>,
+    counts: FxAddrMap<usize>,
     /// The reachable-set DFS: visited + worklist.
-    visited: HashSet<usize>,
+    visited: FxAddrSet,
     queue: Vec<usize>,
     /// Edge buffer handed to `edges_of` per scanned object.
     kids: Vec<usize>,
     /// The generation scope set (gen-0: YOUNG; gen-1: MID ∪ YOUNG).
-    scope: HashSet<usize>,
+    scope: FxAddrSet,
     /// Addresses swept as garbage this pass (registry lookup staging).
     garbage: Vec<(usize, u64, Value)>,
     garbage_addrs: Vec<(usize, u64)>,
@@ -332,6 +446,34 @@ thread_local! {
     /// flush_all_pending must not re-take the ledger the outer flush is
     /// mid-way through. The outer call owns it; the inner is a no-op.
     static FLUSHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+}
+
+/// OBJ-M3 (bughunt 2026-12-01): RAII guard for the FLUSHING re-entrancy gate.
+/// The old code set the flag at flush_pending's head and cleared it at three
+/// separate return sites; a panic in the flush ladder (a `__del__`/capsule
+/// destructor / gc.callback that unwinds) skipped the clear, so FLUSHING
+/// stayed true forever and every later `flush_pending` on that thread
+/// silently returned - a permanent registration disable. Drop clears on EVERY
+/// exit, panic included. `new()` returns `None` when already flushing (the
+/// re-entrant inner call), matching the old `if FLUSHING.get() { return; }`.
+struct FlushingGuard;
+impl FlushingGuard {
+    fn new() -> Option<Self> {
+        FLUSHING.with(|f| {
+            if f.get() {
+                None
+            } else {
+                f.set(true);
+                Some(FlushingGuard)
+            }
+        })
+    }
+}
+impl Drop for FlushingGuard {
+    fn drop(&mut self) {
+        FLUSHING.with(|f| f.set(false));
+    }
 }
 
 /// Flush batch size: rows batched between ladders. 2048 keeps the amortized
@@ -411,6 +553,22 @@ pub fn flush_test() {
     flush_all_pending();
 }
 
+/// Issue #173 (companion): flush THIS thread's ledger into the process-global
+/// registry before the thread exits. A collect drains peer registrations
+/// through the bridge-drain seam via `gc_register`, which LEDGERS the rows
+/// on the COLLECTING thread (thread_local PENDING). Pre-flip that thread was
+/// always the interpreter main thread (rows survived until its next flush);
+/// post-02.09b a WORKER collect can leave drained rows sitting in the
+/// exiting worker's ledger, where the thread_local drop frees the objects
+/// with the registry never having seen them — the same permanent-silent-
+/// loss class as the bridge-less sweep. ap-run calls this from
+/// `uninstall_worker_thread` so a departing worker's rows reach the shared
+/// registry (where the finalizer/weakref deferral above keeps `__del__`
+/// bearing ones alive for the bridge owner's pass).
+pub fn flush_thread_ledger() {
+    flush_all_pending();
+}
+
 /// The batch-ladder counters: the OLD ALLOC_SINCE ladder fired the collect
 /// check per REGISTRATION; the ledger fires it per FLUSH with the same
 /// allocation-count cadence (PENDING_BATCH rows ≈ PENDING_BATCH allocs), so
@@ -427,10 +585,10 @@ fn flush_pending(batch: &[PendingRow]) {
     // are seen by the NEXT pass — the pre-existing suppress_registration
     // rule. Plain get() (never replace(false): the owner below holds the
     // flag for the whole flush).
-    if FLUSHING.with(|f| f.get()) {
-        return;
-    }
-    FLUSHING.with(|f| f.set(true));
+    let _flushing = match FlushingGuard::new() {
+        Some(g) => g,
+        None => return,
+    };
     let run_start = PENDING_SEQ.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut young_new: Vec<usize> = Vec::new();
     let mut inserted: usize = 0;
@@ -519,7 +677,6 @@ fn flush_pending(batch: &[PendingRow]) {
     // -> collect_gen -> COLLECT.lock wait). The rows ledger on; the next
     // collect after the pass sees them.
     if suppress {
-        FLUSHING.with(|f| f.set(false));
         return;
     }
     let (t0, t1, t2) = *thresholds().lock().unwrap_or_else(|p| p.into_inner());
@@ -529,8 +686,18 @@ fn flush_pending(batch: &[PendingRow]) {
             ENABLED.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
-    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) || t0 == 0 || n < t0 {
-        FLUSHING.with(|f| f.set(false));
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) || t0 == 0 {
+        return;
+    }
+    // #88: the effective young trigger is max(base, adaptive). The adaptive
+    // term only ever STRETCHES the cadence (see adjust_adaptive_target),
+    // never shortens it, so gc016-style t0=1/3 unit expectations still fire
+    // at the base cadence whenever passes sweep rows (a sweeping pass
+    // resets the target to base) or the stretch streak has not formed.
+    let target = ADAPTIVE_T0
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(t0);
+    if n < target {
         return;
     }
     ALLOC_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -547,16 +714,20 @@ fn flush_pending(batch: &[PendingRow]) {
         GEN1_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         GEN0_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         LAST_FULL_LEN.store(reg_len, std::sync::atomic::Ordering::Relaxed);
+        // #88: a full pass resolves everything the young sets held — the
+        // stretch signal is stale, reset to base.
+        ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
         collect_gen(2);
     } else if g0 >= t1.max(1) {
         GEN1_COUNT.store(g1 + 1, std::sync::atomic::Ordering::Relaxed);
         GEN0_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         collect_gen(1);
+        adjust_adaptive_target(t0);
     } else {
         GEN0_COUNT.store(g0 + 1, std::sync::atomic::Ordering::Relaxed);
         collect_gen(0);
+        adjust_adaptive_target(t0);
     }
-    FLUSHING.with(|f| f.set(false));
 }
 
 pub fn gc_tracked_len() -> usize {
@@ -598,7 +769,18 @@ pub fn reset_for_test() {
     }
     clear_roots();
     ALLOC_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    // Issue #173: the cascade counters went process-global in 02.09b (they
+    // used to die with each libtest thread); a ladder test must not inherit
+    // a sibling test's GEN0/GEN1 counter state (a stale g0 >= t1 escalates
+    // the first flush's pass from gen-0 to gen-1 unpredictably).
+    GEN0_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    GEN1_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_FULL_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
     SCAN_CONTENDED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // #88: the adaptive trigger's per-process state dies with the heap.
+    ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
+    ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn value_addr(v: &Value) -> usize {
@@ -694,8 +876,8 @@ thread_local! {
     /// registry + scope on every pass, so a stale entry costs a rebuild,
     /// never a wrong verdict); the cache lives on the collecting thread.
 #[allow(clippy::type_complexity)] // interpreter plumbing type; factoring out would obscure the signature
-    static ROOT_SEEDS: RefCell<HashMap<usize, (u64, u64, Vec<usize>)>> =
-        RefCell::new(HashMap::new());
+    static ROOT_SEEDS: RefCell<FxAddrMap<(u64, u64, Vec<usize>)>> =
+        RefCell::new(FxAddrMap::default());
 }
 
 /// C3: seed one root dict's tracked children into the DFS queue.
@@ -719,8 +901,8 @@ fn seed_root_dict(
     key: usize,
     d: &PyDict,
     root_gen: u64,
-    registry: &HashMap<usize, Tracked>,
-    scope: Option<&HashSet<usize>>,
+    registry: &FxAddrMap<Tracked>,
+    scope: Option<&FxAddrSet>,
     queue: &mut Vec<usize>,
     root_hits: &mut usize,
 ) {
@@ -747,7 +929,7 @@ fn seed_root_dict(
     if replayed {
         return;
     }
-    let mut seen: HashSet<usize> = HashSet::new();
+    let mut seen: FxAddrSet = FxAddrSet::default();
     let mut addrs: Vec<usize> = Vec::new();
     d.foreach(|k, v| {
         for val in [k, v] {
@@ -786,9 +968,9 @@ fn seed_root_dict(
 /// registry probe + Vec push), so the held borrow cannot re-enter the
 /// collector; contention where a field is borrowed ELSEWHERE still aborts
 /// the pass via SCAN_CONTENDED exactly as before.
-fn edges_of(v: &Value, registry: &HashMap<usize, Tracked>, out: &mut Vec<usize>) {
+fn edges_of(v: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
     #[inline]
-    fn push_tracked(val: &Value, registry: &HashMap<usize, Tracked>, out: &mut Vec<usize>) {
+    fn push_tracked(val: &Value, registry: &FxAddrMap<Tracked>, out: &mut Vec<usize>) {
         let a = value_addr(val);
         if a == 0 {
             return;
@@ -911,9 +1093,9 @@ fn edges_of(v: &Value, registry: &HashMap<usize, Tracked>, out: &mut Vec<usize>)
 /// seeds it reachable: a young object an old object still holds must not
 /// be swept by the gen-0 pass (CPython's identical deferred rule).
 fn count_internal_refs_scoped(
-    registry: &HashMap<usize, Tracked>,
-    counts: &mut HashMap<usize, usize>,
-    scope: Option<&HashSet<usize>>,
+    registry: &FxAddrMap<Tracked>,
+    counts: &mut FxAddrMap<usize>,
+    scope: Option<&FxAddrSet>,
     kids: &mut Vec<usize>,
 ) {
     counts.clear();
@@ -957,8 +1139,8 @@ fn count_internal_refs_scoped(
 /// buffer rides the per-pass scratch (no fresh Vec allocation per object).
 fn scan_edges(
     v: &Value,
-    registry: &HashMap<usize, Tracked>,
-    counts: &mut HashMap<usize, usize>,
+    registry: &FxAddrMap<Tracked>,
+    counts: &mut FxAddrMap<usize>,
     kids: &mut Vec<usize>,
 ) {
     kids.clear();
@@ -978,17 +1160,14 @@ fn value_addr_of_tracked(t: &Tracked) -> usize {
 
 /// Unscoped wrappers (full-heap scan): unit tests and any legacy callers.
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
-fn count_internal_refs(registry: &HashMap<usize, Tracked>, counts: &mut HashMap<usize, usize>) {
+fn count_internal_refs(registry: &FxAddrMap<Tracked>, counts: &mut FxAddrMap<usize>) {
     let mut kids = Vec::new();
     count_internal_refs_scoped(registry, counts, None, &mut kids)
 }
 
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
-fn mark_reachable(
-    registry: &HashMap<usize, Tracked>,
-    counts: &HashMap<usize, usize>,
-) -> HashSet<usize> {
-    let mut visited = HashSet::new();
+fn mark_reachable(registry: &FxAddrMap<Tracked>, counts: &FxAddrMap<usize>) -> FxAddrSet {
+    let mut visited = FxAddrSet::default();
     let mut queue = Vec::new();
     let mut kids = Vec::new();
     mark_reachable_scoped(registry, counts, None, &mut visited, &mut queue, &mut kids);
@@ -1005,10 +1184,10 @@ fn mark_reachable(
 /// object's strong count exceeds its (lower) internal count and it seeds —
 /// the CPython deferred-reclamation rule without scanning old objects.
 fn mark_reachable_scoped(
-    registry: &HashMap<usize, Tracked>,
-    counts: &HashMap<usize, usize>,
-    scope: Option<&HashSet<usize>>,
-    visited: &mut HashSet<usize>,
+    registry: &FxAddrMap<Tracked>,
+    counts: &FxAddrMap<usize>,
+    scope: Option<&FxAddrSet>,
+    visited: &mut FxAddrSet,
     queue: &mut Vec<usize>,
     kids: &mut Vec<usize>,
 ) {
@@ -1337,6 +1516,15 @@ pub fn collect_gen(generation: usize) -> usize {
         return 0;
     }
     COLLECTING.with(|c| c.set(true));
+    // #88: a full pass (explicit gc.collect() or the ladder's major)
+    // resolves everything the young sets held — the stretch signal is
+    // stale after it; rebuild from base. Lineage audit: clear the whole
+    // signal (streak + sweep flag), not just the target.
+    if generation >= 2 {
+        ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
+        ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let result = collect_gen_guarded(generation);
     COLLECTING.with(|c| c.set(false));
     result
@@ -1393,7 +1581,7 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
         garbage_addrs,
     } = scratch;
     scope.clear();
-    let scope_opt: Option<&HashSet<usize>> = match generation {
+    let scope_opt: Option<&FxAddrSet> = match generation {
         0 => {
             let st = reg_state().lock().unwrap_or_else(|p| p.into_inner());
             scope.extend(st.young.iter().copied());
@@ -1418,6 +1606,9 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     let reachable = std::mem::take(visited);
     if SCAN_CONTENDED.load(std::sync::atomic::Ordering::Relaxed) {
         SCAN_CONTENDED.store(false, std::sync::atomic::Ordering::Relaxed);
+        // #88: the aborted pass never reached its stats update — report a
+        // sweep so the zero-sweep streak breaks on a no-op pass.
+        LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
         return 0; // heap mid-mutation; retry at next threshold
     }
 
@@ -1482,6 +1673,69 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
         }
     }
     garbage.sort_by_key(|(_, seq, _)| *seq);
+    // Issue #173: the finalizer/weakref bridge is thread_local and ONLY the
+    // ap-run interpreter thread installs it (gcsupport::install); a worker
+    // thread's collect would fire `__del__`/callbacks through the empty
+    // bridge (silent no-op) while STILL dropping the registry row and
+    // marking FINALIZED_ADDRS -> the finalizer is permanently lost (the
+    // object is never revisited). Post-02.09b any worker can win the pass.
+    // Fix (b) precise gate: on a thread with no bridge, rows that still
+    // OWN an unfired Python surface — a `__del__`/capsule destructor not
+    // yet finalized, or a target with a live callback-bearing weakref —
+    // are DEFERRED: they stay registered (row + seq kept below, excluded
+    // from GARBAGE_NOW so the weakref does not flip dead yet) and the
+    // bridge-owner thread's next pass fires them exactly like CPython's
+    // "finalizer always runs". Plain garbage (no __del__, no callback
+    // weakref) sweeps normally on any thread: workers still reclaim the
+    // bulk, and the subtract-refs invariant is thread-independent.
+    // Cost when the bridge IS installed (every real interpreter thread):
+    // gc.callbacks start/stop no-op on a bridge-less pass (timing is
+    // D1-divergent; the owner pass reports its own counts).
+    // The `any_bridge_installed()` precondition keeps the gate inert in
+    // pure ap-gc processes (probe/eval bins register WITHOUT a bridge —
+    // nothing would ever fire there, pre- or post-fix, and deferring
+    // would only leak rows): the gate protects the real interpreter,
+    // where the main thread has installed the bridge and owns firing.
+    let mut deferred: FxAddrSet = FxAddrSet::default();
+    if weakbridge::any_bridge_installed() && !weakbridge::bridge_installed() && !garbage.is_empty()
+    {
+        // O(garbage) probes through the weak side index (never a full
+        // weak-table scan — that would rebuild the F2 quadratic on the
+        // scoped young passes). A callback-bearing target swept here would
+        // flip dead via the registry_row_only arm without the fire seam
+        // running (it is thread_local to the bridge owner), breaking the
+        // same-pass flip+fire contract (GARBAGE_NOW) and exposing the
+        // dead-but-unfired entries to address-recycling confusion (C1
+        // latch class).
+        let cb_hits: FxAddrSet = {
+            let mut hits = FxAddrSet::default();
+            let st = weak_state().lock().unwrap_or_else(|p| p.into_inner());
+            for (addr, _, _) in garbage.iter() {
+                if let Some(positions) = st.index.get(addr) {
+                    if positions
+                        .iter()
+                        .filter_map(|&i| st.entries.get(i))
+                        .any(|e| !e.dead && e.callback.is_some())
+                    {
+                        hits.insert(*addr);
+                    }
+                }
+            }
+            hits
+        };
+        // One finalized_addrs borrow for the whole retain (has_del takes no
+        // gc lock — only a type_ref read — so holding it across the retain
+        // cannot deadlock; no user code runs inside the borrow).
+        let fin = finalized_addrs().lock().unwrap_or_else(|p| p.into_inner());
+        garbage.retain(|(addr, _, v)| {
+            let defer = (has_del(v) && !fin.contains(addr)) || cb_hits.contains(addr);
+            if defer {
+                deferred.insert(*addr);
+            }
+            !defer
+        });
+        drop(fin);
+    }
     {
         let mut g = garbage_now().lock().unwrap_or_else(|p| p.into_inner());
         g.clear();
@@ -1518,7 +1772,7 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     //    it; a nested collect inserting a mark is seen by the fresh probe
     //    — strictly safer against double-fire than the stale snapshot).
     run_callbacks_gen("start", garbage.len(), generation);
-    let mut truly_resurrected: HashSet<usize> = HashSet::new();
+    let mut truly_resurrected: FxAddrSet = FxAddrSet::default();
     for (addr, _, v) in garbage.iter() {
         if has_del(v)
             && !finalized_addrs()
@@ -1551,7 +1805,7 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     run_callbacks_gen("stop", garbage.len(), generation);
 
     // 4. Weakrefs: flip dead targets, notify ap-run (callbacks fire there).
-    sweep_weakrefs_post_pass(&truly_resurrected);
+    sweep_weakrefs_post_pass(&truly_resurrected, &deferred);
 
     // 5. Stats.
     let reclaimed = garbage.len() as u64;
@@ -1559,6 +1813,19 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
     {
         let mut st = STATS.lock().unwrap_or_else(|p| p.into_inner());
         st.record(reclaimed, cycles);
+    }
+    // #88: the adaptive young trigger's input — did this young pass sweep
+    // ANY registry rows? Full passes (gen>=2) are not sampled: their scope
+    // is the whole heap and explicit gc.collect() readings are noise for
+    // the cadence signal. Issue #173: a bridge-less pass that DEFERRED
+    // teardown rows is not the "all-external-held pure overhead" case the
+    // stretch signal targets — counting deferrals as work keeps the
+    // cadence tight while finalizer/callback inventory is pending.
+    if generation < 2 {
+        LAST_SWEEP_NONZERO.store(
+            !garbage.is_empty() || !deferred.is_empty(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     // 6. Drop the registry clones: this releases acyclic garbage via the Rc
@@ -1605,9 +1872,14 @@ fn collect_gen_inner(generation: usize, scratch: &mut Scratch) -> usize {
                         .unwrap_or_else(|p| p.into_inner())
                         .contains(addr)
                     || truly_resurrected.contains(addr)
+                    // Issue #173: a full pass on a bridge-less thread must
+                    // not drop the deferred rows' handles either — they are
+                    // the bridge owner's finalizer/callback inventory.
+                    || deferred.contains(addr)
             });
-            st.seq_of
-                .retain(|a, _| reachable.contains(a) || truly_resurrected.contains(a));
+            st.seq_of.retain(|a, _| {
+                reachable.contains(a) || truly_resurrected.contains(a) || deferred.contains(a)
+            });
             // C-21 once-only is per-OBJECT, not per-address: swept addresses
             // return to the allocator and get reused by new objects (Arc allocs
             // recycle slots). Leaving a dead addr in FINALIZED_ADDRS poisons the
@@ -1748,12 +2020,19 @@ fn registry_row_only(reg: &RegState, addr: usize) -> bool {
 /// C5 (memperf audit 2026-11-06): GARBAGE_NOW is a HashSet — the old
 /// path cloned the whole Vec per pass and did a LINEAR `contains` per
 /// weakref entry: O(WEAKREFS × deaths). Borrowed, not cloned.
-fn sweep_weakrefs_post_pass(truly_resurrected: &HashSet<usize>) {
+fn sweep_weakrefs_post_pass(truly_resurrected: &FxAddrSet, deferred: &FxAddrSet) {
     let died = garbage_now().lock().unwrap_or_else(|p| p.into_inner());
     let reg = reg_state().lock().unwrap_or_else(|p| p.into_inner());
     let mut w = weak_state().lock().unwrap_or_else(|p| p.into_inner());
     for e in w.entries.iter_mut() {
         if !e.dead
+            // Issue #173: a row DEFERRED on a bridge-less pass is still
+            // registered ONLY as the dying clone (row-only count == 1), so
+            // the refcount arm below would flip its refs dead without the
+            // callback ever firing (the fire seam is thread_local to the
+            // bridge owner). Stay live until the owner's pass flips +
+            // fires in the same pass (GARBAGE_NOW contract).
+            && !deferred.contains(&e.target)
             && (died.contains(&e.target)
                 || !reg.registry.contains_key(&e.target)
                 // C1: released by refcount — the registry row is the only
@@ -1795,6 +2074,15 @@ pub fn get_threshold() -> (usize, usize, usize) {
 
 pub fn set_threshold(t0: usize, t1: usize, t2: usize) {
     *thresholds().lock().unwrap_or_else(|p| p.into_inner()) = (t0.max(0), t1, t2);
+    // #88: an explicit threshold change resets the adaptive stretch — the
+    // caller is expressing a cadence intent; the signal rebuilds from base.
+    // Lineage audit: rebuild means the WHOLE signal state, not just the
+    // target — a stale streak carried across a threshold change would make
+    // the very first zero-sweep pass at the new base jump straight to a
+    // stretched cadence.
+    ADAPTIVE_T0.store(0, std::sync::atomic::Ordering::Relaxed);
+    ZERO_SWEEP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_SWEEP_NONZERO.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn get_count() -> (usize, usize, usize) {
@@ -1820,7 +2108,7 @@ pub fn freeze() {
         .registry
         .keys()
         .copied()
-        .collect::<HashSet<usize>>();
+        .collect::<FxAddrSet>();
     *frozen().lock().unwrap_or_else(|p| p.into_inner()) = live;
 }
 
@@ -1946,7 +2234,7 @@ pub fn weakref_alive(target_addr: usize) -> bool {
 // workers registering concurrently would otherwise corrupt positions).
 struct WeakState {
     entries: Vec<WeakEntry>,
-    index: HashMap<usize, Vec<usize>>,
+    index: FxAddrMap<Vec<usize>>,
 }
 
 fn weak_state() -> &'static Mutex<WeakState> {
@@ -1954,7 +2242,7 @@ fn weak_state() -> &'static Mutex<WeakState> {
     WEAK_STATE.get_or_init(|| {
         Mutex::new(WeakState {
             entries: Vec::new(),
-            index: HashMap::new(),
+            index: FxAddrMap::default(),
         })
     })
 }
@@ -2065,9 +2353,8 @@ pub fn weakref_take_dead() -> Vec<(usize, Option<Value>)> {
 /// no other refs — approximated by clearing on every collect sweep
 /// (stale rows only ever SKIP a seed, which the root-seeded floors
 /// catch; the soundness direction is skip-safe, never false-keep).
-static TRANSIENT_CE_PAYLOADS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<usize>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static TRANSIENT_CE_PAYLOADS: std::sync::LazyLock<std::sync::Mutex<FxAddrSet>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(FxAddrSet::default()));
 
 /// Note a handle payload clone fronting `target_addr` (the bridge call).
 pub fn transient_ce_note(_handle_addr: usize, target_addr: usize) {
@@ -2289,8 +2576,8 @@ mod unit_tests {
         assert_eq!(strong_count_of(&Value::Int(ap_obj::Int::from_i64(1))), 1);
     }
 
-    fn local_registry(vals: &[Value]) -> HashMap<usize, Tracked> {
-        let mut m = HashMap::new();
+    fn local_registry(vals: &[Value]) -> FxAddrMap<Tracked> {
+        let mut m = FxAddrMap::default();
         for v in vals {
             m.insert(value_addr(v), Tracked { value: v.clone() });
         }
@@ -2353,7 +2640,7 @@ mod unit_tests {
         // internal = 0 => seeded reachable (false-collection guard).
         let holder = list_val();
         let registry = local_registry(std::slice::from_ref(&holder));
-        let mut counts = HashMap::new();
+        let mut counts = FxAddrMap::default();
         count_internal_refs(&registry, &mut counts);
         let reach = mark_reachable(&registry, &counts);
         assert!(reach.contains(&value_addr(&holder)));
@@ -2373,7 +2660,7 @@ mod unit_tests {
         let addr_b = value_addr(&vb);
         let reg_b = local_registry(&[va.clone(), vb.clone()]);
         drop((a, b, va, vb));
-        let mut counts2 = HashMap::new();
+        let mut counts2 = FxAddrMap::default();
         count_internal_refs(&reg_b, &mut counts2);
         assert_eq!(*counts2.get(&addr_a).expect("gcmod.rs:1550"), 1);
         assert_eq!(*counts2.get(&addr_b).expect("gcmod.rs:1551"), 1);
@@ -2559,6 +2846,178 @@ mod unit_tests {
             base_collections + 2,
             "re-enabled => auto-collect resumes"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // #88 adaptive young trigger — ladder pin (lineage audit).
+    //
+    // The ladder's env switches (APX_GC_ADAPTIVE, APX_GC_DIAG) are cached
+    // in process-lifetime OnceLocks, so the enabled/frozen scenarios run in
+    // SELF-SPAWNED child processes with the env set before the latch fires
+    // (same fenced-subprocess discipline the ap-run differential suites
+    // use). Each child asserts its scenario and prints PROBE-OK; the
+    // parent spawns both and requires the marker + a clean exit.
+    // ---------------------------------------------------------------------
+
+    /// Drive `k` batches of `t0` held-alive registrations through the
+    /// flush ladder. Every pass sweeps ZERO rows (nothing is garbage), so
+    /// the zero-sweep streak grows k times. Returns the collections delta.
+    fn run_zero_batches(t0: usize, k: usize) -> u64 {
+        let before = stats().collections;
+        for _ in 0..k {
+            for _ in 0..t0 {
+                let v = list_val();
+                gc_register(&v);
+                std::mem::forget(v);
+            }
+            flush_test();
+        }
+        stats().collections - before
+    }
+
+    /// Make the NEXT young pass sweep: register a dead 2-cycle (mutual
+    /// strong counts keep it off the flush-time dying-young shortcut;
+    /// only the cycle collection frees it) then flush batches of filler
+    /// rows until a pass actually fires — independent of the current
+    /// (possibly stretched) target.
+    fn run_until_sweep(t0: usize) {
+        let before = stats().collections;
+        let a = PyList::new();
+        let b = PyList::new();
+        a.append(Value::List(b.clone()));
+        b.append(Value::List(a.clone()));
+        let va = Value::List(a.clone());
+        let vb = Value::List(b.clone());
+        gc_register(&va);
+        gc_register(&vb);
+        drop(va);
+        drop(vb);
+        drop(a);
+        drop(b);
+        let mut guard = 0usize;
+        while stats().collections == before {
+            for _ in 0..t0 {
+                let v = list_val();
+                gc_register(&v);
+                std::mem::forget(v);
+            }
+            flush_test();
+            guard += 1;
+            assert!(guard < 64, "sweeping young pass never fired");
+        }
+    }
+
+    fn probe_stretch() {
+        // Ladder expectations (t0 = 100, cap 4x, streak threshold 3):
+        // passes 1-3 zero-sweep  -> target 100, 200 after the 3rd,
+        // 4th pass at n=200      -> target 400,
+        // 5th pass at n=400      -> target still 400 (cap),
+        // a sweeping pass        -> reset to base 100.
+        let _ser = test_lock();
+        fresh_heap();
+        set_threshold(100, 1000, 1000);
+        enable();
+        // Passes 1-3 at the base cadence.
+        assert_eq!(
+            run_zero_batches(100, 3),
+            3,
+            "passes 1-3 fire at base cadence"
+        );
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            200,
+            "after 3 zero-sweep passes the target doubles (2x)"
+        );
+        // Stretched: 1 batch of 100 must NOT fire, the 2nd (n=200) does —
+        // pass 4 lands the target on the 4x cap.
+        assert_eq!(
+            run_zero_batches(100, 1),
+            0,
+            "stretched: no pass below 2x target"
+        );
+        assert_eq!(run_zero_batches(100, 1), 1, "pass 4 fires at 2x target");
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            400,
+            "4th zero-sweep pass hits the 4x cap"
+        );
+        // Cap holds: pass 5 fires exactly at 4x, not beyond.
+        assert_eq!(
+            run_zero_batches(100, 3),
+            0,
+            "capped: no pass below 4x target"
+        );
+        assert_eq!(run_zero_batches(100, 1), 1, "pass 5 fires at the 4x cap");
+        // A sweeping pass resets the stretch to base.
+        run_until_sweep(100);
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a sweeping pass snaps the target back to base"
+        );
+        assert_eq!(
+            ZERO_SWEEP_STREAK.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a sweeping pass clears the zero-sweep streak"
+        );
+        // And the cadence is genuinely back at base right after the reset.
+        assert_eq!(
+            run_zero_batches(100, 1),
+            1,
+            "post-reset cadence is base again"
+        );
+        println!("PROBE-OK");
+    }
+
+    fn probe_frozen() {
+        // APX_GC_ADAPTIVE=0 (set by the parent before this process starts,
+        // latched by adaptive_enabled on first read): the target never
+        // stretches — every pass fires at base forever.
+        let _ser = test_lock();
+        fresh_heap();
+        set_threshold(100, 1000, 1000);
+        enable();
+        assert_eq!(
+            run_zero_batches(100, 6),
+            6,
+            "frozen: every batch fires at base cadence"
+        );
+        assert_eq!(
+            ADAPTIVE_T0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "APX_GC_ADAPTIVE=0 freezes the target at base"
+        );
+        println!("PROBE-OK");
+    }
+
+    #[test]
+    fn adaptive_ladder_stretches_caps_and_resets() {
+        // Child-mode dispatch: the probes run in self-spawned processes so
+        // the OnceLock-latched APX_GC_ADAPTIVE env is fresh per scenario.
+        match std::env::var("APX_LINEAGE_PROBE").as_deref() {
+            Ok("stretch") => return probe_stretch(),
+            Ok("frozen") => return probe_frozen(),
+            _ => {}
+        }
+        let _ser = test_lock();
+        let exe = std::env::current_exe().expect("current test exe");
+        for (adaptive, probe) in [("1", "stretch"), ("0", "frozen")] {
+            let out = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("--nocapture")
+                .arg("gcmod::unit_tests::adaptive_ladder_stretches_caps_and_resets")
+                .env("APX_LINEAGE_PROBE", probe)
+                .env("APX_GC_ADAPTIVE", adaptive)
+                .output()
+                .expect("spawn probe child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("PROBE-OK"),
+                "adaptive probe child {probe} failed: status={:?}\nstdout={stdout}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
     }
 
     #[test]
@@ -2821,12 +3280,12 @@ mod unit_tests {
         let child = list_val();
         boxed_holder.append(child.clone());
         let registry = local_registry(&[child.clone()]);
-        let mut counts = HashMap::new();
+        let mut counts = FxAddrMap::default();
         count_internal_refs(&registry, &mut counts);
         // boxed holder would count 1 toward `child`; the unboxed list is
         // not even in this registry scan — count its edges directly.
         let unboxed_v = Value::List(unboxed.clone());
-        let mut ub_counts = HashMap::new();
+        let mut ub_counts = FxAddrMap::default();
         let ub_reg = local_registry(std::slice::from_ref(&unboxed_v));
         count_internal_refs(&ub_reg, &mut ub_counts);
         assert_eq!(

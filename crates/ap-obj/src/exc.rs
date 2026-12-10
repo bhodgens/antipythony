@@ -17,6 +17,14 @@ pub struct PyException {
     /// Message exactly as CPython renders it in `str(exc)`. Empty string when
     /// CPython shows none (e.g. bare `MemoryError`).
     pub message: String,
+    /// gh #250 part A: traceback frames accumulated BELOW the boundary that
+    /// flattened the exception into this payload (JIT host-call seam). The
+    /// flattened `Flow::Raise -> PyException` hop (jit_hook::flow_to_py)
+    /// would otherwise drop the callee frames a nested interpreter call
+    /// already recorded; jit_call_body's boundary rebuild
+    /// (ExceptionValue::from_py) re-attaches them so raised-from-JIT
+    /// tracebacks stay tree-tier-identical. Empty = no carried frames.
+    pub tb_frames: Vec<(String, usize, String)>,
 }
 
 impl PyException {
@@ -24,6 +32,7 @@ impl PyException {
         PyException {
             class,
             message: message.into(),
+            tb_frames: Vec::new(),
         }
     }
 

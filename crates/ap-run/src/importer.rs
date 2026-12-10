@@ -52,6 +52,22 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
     let m = msg.into();
     // T5-modattr (gh #94 round 2): record ImportError-family messages so
     // exception_attr can serve exc.msg (numpy reads `.msg` in handlers).
+    //
+    // gh #128 (STDLIB-6) WARNING: this cell is THREAD-GLOBAL, not
+    // exception-owned. Every ImportError/ModuleNotFoundError `.msg` read
+    // resolves through builtins_modules::exception_attr (called by the
+    // attr_get Exception arm in interp.rs), which sees only (class, name)
+    // — not the receiver — and answers from THIS cell. Two simultaneously
+    // live exceptions therefore cross-talk: catching e1, failing a second
+    // import, then reading e1.msg returns the NEWER text; ImportError('x')
+    // constructed directly returns the last importer message. The message
+    // IS already carried exception-owned on the raise value
+    // (ExceptionValue::msg puts it at args[0], which materializes onto the
+    // instance's args) — the permanent fix is reader-side (interp.rs,
+    // outside this lane; exact patch in the fix-wave report): serve
+    // msg/name/path from the instance's OWN args BEFORE falling back to
+    // this TLS cell. The cell stays as the legacy fallback for raises that
+    // predate that patch.
     if class == "ImportError" || class == "ModuleNotFoundError" {
         LAST_IMPORT_MSG.with(|c| *c.borrow_mut() = Some(m.clone()));
     }
@@ -260,6 +276,29 @@ pub(crate) fn sys_path_entries() -> Vec<String> {
         use crate::runtime_state as rs;
         rs::with_active(rs::SYS_PATH_VIEW_T_acc(), |v| v.clone())
     };
+    // gh #222: a user `sys.path = <new list>` REBINDS the module attribute
+    // (CPython: sys.path is a plain attr — any rebind is live for imports).
+    // The cached view still references the OLD list object, so prefer the
+    // live sys-module attribute when one is installed.
+    if let Some(m) = sys_modules_get("sys") {
+        if let Value::Obj(mo) = &m {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(Value::List(l)) = ns.get(&s("path")) {
+                    let entries: Vec<String> = l
+                        .items()
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Str(sp) => Some(sp.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        return entries;
+                    }
+                }
+            }
+        }
+    }
     if let Some(l) = view {
         return l
             .items()
@@ -649,6 +688,9 @@ fn embedded_store_source_for_label(path: &str) -> Option<String> {
 struct Compiled {
     module: ap_ir::Module,
     scopes: ap_parse::ScopeInfoModule,
+    /// gh #263: compile-time `is`-over-literal fold records (lowering-time
+    /// capture; flushed through the warnings chain right before body exec).
+    literal_is_warnings: Vec<ap_parse::LiteralIsWarn>,
     is_package: bool,
     dir: String,
 }
@@ -679,11 +721,13 @@ fn compile_file(path: &str, is_package: bool, dir: String) -> Result<Compiled, F
             format!("{} (line {}): {}", path, e.line, e.message),
         )
     })?;
-    let (module, scopes) =
-        ap_parse::lower(&parsed).map_err(|e| raise("SyntaxError", format!("{e}")))?;
+    let (module, scopes, literal_is_warnings) =
+        ap_parse::lower_with_literal_is_warnings(&parsed)
+            .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
+        literal_is_warnings,
         is_package,
         dir,
     })
@@ -705,11 +749,13 @@ fn compile_embedded(
             format!("{} (line {}): {}", file_label, e.line, e.message),
         )
     })?;
-    let (module, scopes) =
-        ap_parse::lower(&parsed).map_err(|e| raise("SyntaxError", format!("{e}")))?;
+    let (module, scopes, literal_is_warnings) =
+        ap_parse::lower_with_literal_is_warnings(&parsed)
+            .map_err(|e| raise("SyntaxError", format!("{e}")))?;
     Ok(Compiled {
         module,
         scopes,
+        literal_is_warnings,
         is_package,
         dir,
     })
@@ -752,18 +798,59 @@ fn load_into(
     file: &str,
     package: &str,
 ) -> Result<Loaded, Flow> {
-    let ns = PyDict::new();
-    let _ = ns.set(s("__name__"), s(name));
-    let _ = ns.set(s("__file__"), s(file));
-    let _ = ns.set(s("__package__"), s(package));
-    let _ = ns.set(s("__doc__"), Value::None);
+    load_into_target(interp, compiled, name, file, package, None)
+}
+
+/// gh #126 (STDLIB-4): `target` = Some(dict) executes INTO that existing
+/// module namespace — CPython's `SourceLoader.exec_module(module)` runs the
+/// code with `module.__dict__` as globals, so preseeded globals, existing
+/// `__dict__` aliases, and function globals captured by earlier defs all
+/// keep pointing at the live dict. The old behavior minted a fresh dict and
+/// swapped it into `m.module_ns`, silently discarding everything the caller
+/// had put there. `None` mints a fresh namespace (the import path's
+/// behavior, byte-for-byte unchanged). Dunder seeding on a reused dict uses
+/// setdefault semantics — CPython never clobbers module attrs the caller
+/// already set — and an existing `__spec__` is preserved, never replaced.
+fn load_into_target(
+    interp: &Arc<Interpreter>,
+    compiled: &Compiled,
+    name: &str,
+    file: &str,
+    package: &str,
+    target: Option<Gc<PyDict>>,
+) -> Result<Loaded, Flow> {
+    let fresh = target.is_none();
+    let ns = target.unwrap_or_else(PyDict::new);
+    if fresh {
+        let _ = ns.set(s("__name__"), s(name));
+        let _ = ns.set(s("__file__"), s(file));
+        let _ = ns.set(s("__package__"), s(package));
+        let _ = ns.set(s("__doc__"), Value::None);
+    } else {
+        // gh #126: setdefault semantics on a reused dict (never overwrite
+        // what the caller's module object already carries).
+        if !ns.contains_str("__name__") {
+            let _ = ns.set(s("__name__"), s(name));
+        }
+        if !ns.contains_str("__file__") {
+            let _ = ns.set(s("__file__"), s(file));
+        }
+        if !ns.contains_str("__package__") {
+            let _ = ns.set(s("__package__"), s(package));
+        }
+        if !ns.contains_str("__doc__") {
+            let _ = ns.set(s("__doc__"), Value::None);
+        }
+    }
     // T3 (pydantic __init__ module-level `_dynamic_imports` dict literal
     // reads __spec__.parent at BODY-execution time): CPython's module
     // loader sets module.__spec__ BEFORE the body runs, so the name is a
     // plain global read inside the body. Seed a minimal spec namespace
     // (name/parent/origin) into the module globals — attach_module_spec
-    // (post-exec) fills richer surfaces for importlib.resources.
-    {
+    // (post-exec) enriches the SAME spec object for importlib.resources.
+    // gh #126: a caller-supplied module that already carries __spec__ keeps
+    // it (exec_module must not replace the caller's spec).
+    if ns.get_str("__spec__").is_none() {
         let spec = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
         {
             let a = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -782,25 +869,33 @@ fn load_into(
             };
             let _ = a.set(s("parent"), s(parent));
             let _ = a.set(s("origin"), s(file));
-            // six.py:987 (PEP 451): `__spec__.submodule_search_locations =
-            // []` unconditionally on EVERY module — the spec namespace must
-            // carry the name or the setattr AttributeErrors (six 1.17
-            // add_six_import_use_byte_exact regression, 2026-11-24). Packages
-            // get None here (real locations ride __path__); plain modules get
-            // an empty list so the write lands.
+            // gh #127 (STDLIB-5): PEP 451 polarity — a PACKAGE's spec
+            // carries submodule_search_locations = the package dir list
+            // (CPython: `email.__spec__.submodule_search_locations` is
+            // non-None and mirrors __path__); a plain MODULE's is None
+            // (CPython: `colorsys.__spec__.submodule_search_locations is
+            // None`). The pre-seed previously had this REVERSED, which
+            // made spec-driven submodule/resource lookups treat packages
+            // as non-packages. six.py's `spec.submodule_search_locations
+            // = []` compat write still lands: Namespace attrs are plain
+            // settable, and attach_module_spec keeps the attribute
+            // present on packages either way.
             let _ = a.set(
                 s("submodule_search_locations"),
                 if compiled.is_package {
-                    Value::None
+                    Value::List(ap_obj::value::PyList::from_vec(vec![s(compiled
+                        .dir
+                        .clone())]))
                 } else {
-                    Value::List(ap_obj::value::PyList::from_vec(vec![]))
+                    Value::None
                 },
             );
         }
         let _ = ns.set(s("__spec__"), Value::Obj(spec));
     }
-    if compiled.is_package {
-        // __path__ = [pkg_dir] (CPython: a list of str).
+    if compiled.is_package && !ns.contains_str("__path__") {
+        // __path__ = [pkg_dir] (CPython: a list of str). gh #126: an
+        // existing __path__ on a reused namespace is left alone.
         let _ = ns.set(
             s("__path__"),
             Value::List(ap_obj::value::PyList::from_vec(vec![s(compiled
@@ -1036,10 +1131,44 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // _SpecialForm with __or__/__getitem__, get_origin/get_args probing
         // isinstance(tp, Union)); the native stub's fn-markers diverge.
         | "typing"
+        // gh #236: codeop — the native stub's compile_command always returns
+        // None and the Compile/CommandCompiler classes are absent. The
+        // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
+        // carries the full tri-state surface; augment wholesale.
+        | "codeop"
+        // gh #243/#244: weakref/textwrap/heapq/random — same posture; the
+        // vendored CPython Lib/ copies carry the full dir() face the native
+        // stubs under-fill. queue excluded (pre-existing Condition bug — see
+        // the get_or_make_module comment). weakref is name-gated (NOT
+        // wholesale): its vendored exec re-exports _weakref marker fns that
+        // don't dispatch, so the native callables must win.
+        | "weakref" | "textwrap" | "heapq" | "random"
+        // gh #232: tempfile — the vendored CPython Lib/tempfile.py carries
+        // the full face (gettempprefix/b, gettempdirb, mktemp, TMP_MAX=20,
+        // tempdir/template lazy globals) the native stub under-fills.
+        | "tempfile"
+        // gh #230: shutil — vendored CPython shutil.py IS the face
+        // (25 public names; native v1 stub answered "out of the v1 surface").
+        | "shutil"
+        // gh #228: platform — vendored pristine CPython Lib/platform.py
+        // name-gated over the native stub; every name it defines IS the
+        // oracle face on this host.
+        | "platform"
+        // gh #222: importlib.metadata — wholesale vendored
+        // metadata/__init__.py (pristine sha 5476c7c2) carries the full
+        // class face (Distribution/EntryPoint/EntryPoints/FastPath/
+        // PathDistribution/...); the native six-marker stub must not
+        // shadow any of it.
+        | "importlib.metadata"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
-            augment_with_vendored(interp, name, &m);
+            // gh #222: insert BEFORE augmenting — the vendored metadata body
+            // imports `from importlib import import_module` etc. and a
+            // recursive import of the half-built module must find it in
+            // sys.modules (CPython's partial-module contract), or the
+            // import arm re-enters the builder and loops to stack overflow.
             sys_modules_insert(name, &m);
+            augment_with_vendored(interp, name, &m);
             return Ok(m);
         }
     }
@@ -1567,24 +1696,47 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
 /// vendored resources chain suppress()es the AttributeError and falls back
 /// to CompatibilityFiles.files() (a path-backed Traversable), matching the
 /// CPython behavior our probe pins (files(...) is a PosixPath, not callable).
+/// gh #127 (STDLIB-5): the pre-exec seed in load_into already created a
+/// minimal spec BEFORE the body ran; the old `__spec__.is_some()` early
+/// return meant that stub was NEVER enriched (no loader, wrong search
+/// locations). The function now ENRICHES the existing spec object in place
+/// — identity-preserving for code that grabbed module.__spec__ during the
+/// body — and only mints a fresh spec when the namespace lacks one (or
+/// holds something that isn't a ModuleSpec).
 fn attach_module_spec(name: &str) {
     if let Some(Value::Obj(m)) = sys_modules_get(name) {
-        if let Some(ns) = &*m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-            if ns.get_str("__spec__").is_some() {
-                return;
+        let existing_spec = {
+            let b = m.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+            b.as_ref()
+                .and_then(|ns| ns.get_str("__spec__"))
+                .filter(|v| {
+                    matches!(v, Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "ModuleSpec")
+                })
+        };
+        let spec = match existing_spec {
+            Some(Value::Obj(sp)) => sp,
+            _ => {
+                let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
+                {
+                    let attrs = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = attrs.set(s("name"), s(name));
+                    let _ = attrs.set(s("origin"), Value::None);
+                } // guard dropped before spec moves
+                spec
             }
-        }
-        let spec = PyObject::new(ap_obj::ObjKind::Namespace, "ModuleSpec");
-        {
-            let attrs = spec.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = attrs.set(s("name"), s(name));
-            let _ = attrs.set(s("origin"), Value::None);
-        }
+        };
         // T1: CPython's SourceFileLoader implements get_resource_reader, so
         // importlib.resources.files() returns a pathlib.Path for on-disk
         // packages. Model the loader + reader as native namespaces; the
         // reader's files() marker dispatches to pathlib.Path(pkg_dir).
-        {
+        // gh #127: idempotent — skip the loader mint when the spec already
+        // carries one (this function may now run on an enriched spec).
+        let has_loader = spec
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_str("loader");
+        if !has_loader {
             let loader = PyObject::new(ap_obj::ObjKind::Namespace, "SourceFileLoader");
             let reader = PyObject::new(ap_obj::ObjKind::Namespace, "ResourceReader");
             if let Some(Value::List(pl)) = {
@@ -1837,6 +1989,11 @@ fn exec_compiled(
     }
     // BEFORE body execution (design: CPython circular-import semantics).
     sys_modules_insert(name, &v);
+    // gh #263: compile-time `is`-over-literal folds warn through the
+    // warnings chain BEFORE the imported body runs (CPython compile-time
+    // warning); an "error" filter escalates ahead of any body statement.
+    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
+        .map_err(Flow::Raise)?;
     let stmts = module_stmts(interp, compiled, &loaded.reg, &loaded.frame);
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::StmtDbg)
         && name.contains("http")
@@ -1889,12 +2046,16 @@ fn exec_compiled(
 /// T5 wall-2 F2 (SourceFileLoader.exec_module end-to-end): compile a real
 /// .py from disk and run its body INTO the caller's module object (CPython:
 /// exec_module(module) — the module already exists, the loader executes the
-/// source into its namespace). The namespace is REBUILT through load_into and
-/// re-shared onto the module (same sharing contract as exec_compiled: body
-/// writes must be visible through the module object). sys.modules keeps the
-/// module's OWN entry when one exists (exec_module of an already-imported
-/// name re-runs the body in place); fresh names are NOT auto-registered —
-/// CPython leaves sys.modules untouched for direct exec_module calls.
+/// source into its namespace). gh #126 (STDLIB-4): when the module already
+/// has a namespace, load_into_target executes INTO that dict — existing
+/// globals, __dict__ aliases, function globals, and the caller's __spec__
+/// are preserved (CPython runs the code with module.__dict__ as globals;
+/// it never rebuilds the dict). A module with no namespace yet (the spec
+/// was created but never executed) gets a fresh dict that is shared onto
+/// it, same contract as exec_compiled. sys.modules keeps the module's OWN
+/// entry when one exists (exec_module of an already-imported name re-runs
+/// the body in place); fresh names are NOT auto-registered — CPython
+/// leaves sys.modules untouched for direct exec_module calls.
 pub fn exec_module_file(
     interp: &Arc<Interpreter>,
     module: &Value,
@@ -1918,21 +2079,33 @@ pub fn exec_module_file(
             .unwrap_or("")
             .to_string()
     };
-    let loaded = load_into(interp, &compiled, name, path, &package)?;
-    if let Value::Obj(m) = module {
-        if m.kind == ap_obj::ObjKind::Module {
-            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
+    // gh #126: reuse the module's EXISTING dict as the exec target.
+    let existing_ns = match module {
+        Value::Obj(m) if m.kind == ap_obj::ObjKind::Module => m
+            .module_ns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone(),
+        _ => None,
+    };
+    let loaded = load_into_target(interp, &compiled, name, path, &package, existing_ns.clone())?;
+    if existing_ns.is_none() {
+        // No dict to reuse: share the fresh one onto the module (same
+        // contract as exec_compiled — body writes must be visible through
+        // the module object). With a reused dict the live binding already
+        // IS loaded.ns; swapping would detach the caller's aliases.
+        if let Value::Obj(m) = module {
+            if m.kind == ap_obj::ObjKind::Module {
+                *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
+            }
         }
     }
     let stmts = module_stmts(interp, &compiled, &loaded.reg, &loaded.frame);
-    let r = run_loaded(interp, &loaded, &stmts);
-    // Re-share post-exec (identical to exec_compiled's post-body arm).
-    if let Value::Obj(m) = module {
-        if m.kind == ap_obj::ObjKind::Module {
-            *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) = Some(loaded.ns.clone());
-        }
-    }
-    r
+    // gh #263: flush compile-time folds before the body (same seam as the
+    // importer's exec_compiled path above).
+    crate::interp::flush_literal_is_warnings(interp, &compiled.literal_is_warnings)
+        .map_err(Flow::Raise)?;
+    run_loaded(interp, &loaded, &stmts)
 }
 
 fn module_stmts(
@@ -2298,7 +2471,16 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
         s("get_ident"),
         crate::builtins_modules::marker("threading.get_ident"),
     );
-    let _ = ns.set(s("allocate_lock"), Value::None);
+    // gh #232: vendored tempfile needs WORKING locks (_once_lock.acquire(),
+    // _allocate_lock() in _RandomNameSequence). The stub's allocate_lock was
+    // None / an inert class value whose instances lacked acquire — route
+    // through the REAL threading prim ctors (marker("threading.Lock") /
+    // marker("threading.RLock") dispatch via interp's threading ctor arm,
+    // the same path threading.Lock()/threading.RLock() uses).
+    let _ = ns.set(
+        s("allocate_lock"),
+        crate::builtins_modules::marker("threading.Lock"),
+    );
     // 02.04a fix pass (BUG-C): RLock — _py_warnings does `with _lock:`.
     // v0: a no-op context manager (single-threaded runtime; real locking is
     // a Plan-04 surface).
@@ -2316,8 +2498,13 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     let _ = lock_type.dict.set(s("__enter__"), Value::Obj(enter_fn));
     let _ = lock_type.dict.set(s("__exit__"), Value::Obj(exit_fn));
     let lock_class_value = ap_obj::classes::make_class_value(lock_type);
-    let _ = ns.set(s("RLock"), lock_class_value.clone());
-    let _ = ns.set(s("allocate_lock"), lock_class_value);
+    // gh #232: the class VALUE stays for `isinstance` / repr fidelity, but
+    // the module attr RLock routes CONSTRUCTION through the real prim ctor
+    // (a marker, like threading.RLock's own module face).
+    let _ = ns.set(
+        s("RLock"),
+        crate::builtins_modules::marker("threading.RLock"),
+    );
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2489,12 +2676,35 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
     // Locate the vendored file.
     let entries = sys_path_entries();
     for base in entries {
-        let file = std::path::Path::new(&base).join(format!("{name}.py"));
-        if !file.is_file() {
-            continue;
-        }
+        // gh #222: vendored PACKAGE faces (importlib.metadata =
+        // importlib/metadata/__init__.py) — the package __init__ answers
+        // before the flat <name>.py probe (CPython FileFinder order).
+        let pkg_init = std::path::Path::new(&base)
+            .join(name.replace('.', "/"))
+            .join("__init__.py");
+        let is_pkg_face = pkg_init.is_file();
+        let file = if is_pkg_face {
+            pkg_init
+        } else {
+            let f = std::path::Path::new(&base).join(format!("{name}.py"));
+            if !f.is_file() {
+                continue;
+            }
+            f
+        };
         let path = file.to_string_lossy().into_owned();
-        let Ok(compiled) = compile_file(&path, false, String::new()) else {
+        // gh #222: a package face needs its real DIR as the seed __path__
+        // (the empty label made `from . import _adapters` at call time
+        // search '' and miss the vendored private submodules).
+        let seed_dir = if is_pkg_face {
+            std::path::Path::new(&base)
+                .join(name.replace('.', "/"))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let Ok(compiled) = compile_file(&path, is_pkg_face, seed_dir) else {
             return;
         };
         let loaded = match load_into(interp, &compiled, name, &path, name) {
@@ -2518,6 +2728,11 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // the native interned Type stub constructs plain dicts and breaks
         // typing._overload_registry. Vendored definitions WIN for names on
         // this override list (native identity for everything else).
+        //
+        // gh #236: codeop is wholesale (like functools) — the native stub's
+        // fn-markers (compile_command/_maybe_compile) must ALL be replaced
+        // by the vendored real implementations; a name-gated copy would
+        // keep the always-None stubs.
         const VENDORED_WINS: &[&str] = &[
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
@@ -2564,17 +2779,91 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // W110 (T2): functools augmentation must be wholesale — the native
         // WRAPPER_ASSIGNMENTS stub lacks '__wrapped__' so a name-gated copy
         // would keep the broken stub. Vendored names overwrite all.
-        let wholesale = name == "functools";
+        // gh #236 (codeop) and gh #243/#244 (textwrap/heapq/random) same
+        // rationale: the native stub faces under-fill dir(); the wholesale
+        // vendored copy IS the CPython face. (queue: vendored copy reverted
+        // — pre-existing Condition bug, see builtins_modules.rs. weakref:
+        // name-gated, NOT wholesale — see below.)
+        let wholesale = name == "functools"
+            || name == "codeop"
+            // weakref is NOT wholesale: the vendored exec's `from _weakref
+            // import ...` re-binds the native marker fn NAMES to _weakref
+            // spellings that don't dispatch. Name-gated copy: the native
+            // callables keep their slots; vendored-only names (sys,
+            // itertools, _remove_dead_weakref, __all__, WeakMethod...) fill
+            // in.
+            || name == "textwrap"
+            || name == "heapq"
+            // gh #232: tempfile IS wholesale — the vendored copy's
+            // mkstemp/mkdtemp/gettempdir route through os.open/os.mkdir and
+            // dispatch fine; the native stub faces (incl. gettempdir's
+            // trailing-slash temp_dir()) would otherwise shadow the real
+            // CPython semantics (TMPDIR env, abspath, TMP_MAX=20 retries).
+            || name == "tempfile"
+            // gh #230: shutil — vendored CPython shutil.py IS the face
+            // (25 public names incl. SameFileError + archive registry).
+            || name == "shutil"
+            // gh #243: random wholesale — vendored random.py exec needs
+            // the _random face; native random stub under-fills dir().
+            || name == "random"
+            // gh #228: platform — vendored pristine CPython Lib/platform.py;
+            // every name it defines IS the oracle face on this host.
+            || name == "platform"
+            // gh #222: importlib.metadata — the vendored metadata/__init__.py
+            // (pristine sha 5476c7c2) IS the class face; the native
+            // six-marker stub must not shadow any of it.
+            || name == "importlib.metadata";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
                     let wins = wholesale
                         || matches!(&k, Value::Str(kv) if VENDORED_WINS.contains(&kv.as_str()));
                     if wins || cns.get(&k).is_none() {
-                        let _ = cns.set(k, v);
+                        let _ = cns.set(k, v.clone());
                     }
                 }
                 let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+                // gh #243: for WHOLESALE modules the view below is REPLACED
+                // by loaded.ns — the marker must live on the SHARED ns or it
+                // is wiped the moment the share lands (shutil/random showed
+                // _ap_vendored_augmented False post-import).
+                if wholesale {
+                    let _ = loaded
+                        .ns
+                        .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
+            }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
+                }
+            }
+            // gh #232: wholesale augment MUST share the namespace — the
+            // vendored functions' globals are loaded.ns, and CPython
+            // semantics keep module.__dict__ IS that same dict (module-level
+            // `global` writes like tempfile.tempdir = X mutate it and every
+            // function read must see the write). The old copy loop left the
+            // module view a snapshot: `tempfile.tempdir = "/tmp"` was
+            // invisible to gettempdir() (global read hit loaded.ns).
+            // Wholesale modules share wholesale; name-gated modules keep the
+            // copy (their native callables must stay slotted in the VIEW
+            // while the vendored bodies keep their own captured globals).
+            if wholesale {
+                if let Value::Obj(mo2) = m {
+                    *mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(loaded.ns.clone());
+                }
             }
         }
         return;

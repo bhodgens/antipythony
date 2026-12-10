@@ -1,0 +1,53 @@
+{
+  "shape": "dict_values_dedicated (for v in d.values(): n += 1, smi VALUES, 32768 keys, adaptive tier, function-local \u2014 the /private/tmp/d5_hot.py harness pattern)",
+  "date": "2026-12-06",
+  "leaf": "P09 gh #196 raw-pull extension to values()",
+  "branch": "perf/196-rawpull-ext @ (see git log)",
+  "load": "quiet window (1-min load avg 2.75-3.06 across all runs; documented per-run in /private/tmp/d196-bench)",
+  "method": "3-run medians of best-of-5 per process; identical binary for ON/OFF (APX_NO_RAW_ITER=1 is the only delta); CPython /opt/homebrew/bin/python3.14 (3.14)",
+  "runs_ms": {
+    "cpython_314": [
+      0.44258,
+      0.44063,
+      0.44875
+    ],
+    "ap_raw_on": [
+      0.85454,
+      0.76454,
+      0.75775
+    ],
+    "ap_boxed_no_raw": [
+      1.23471,
+      1.2295,
+      1.21217
+    ]
+  },
+  "medians_ms": {
+    "cpython_314": 0.44258,
+    "ap_raw_on": 0.76454,
+    "ap_boxed_no_raw": 1.21217
+  },
+  "ratio_vs_cpython": {
+    "ap_raw_on": 0.579,
+    "ap_boxed_no_raw": 0.365
+  },
+  "raw_win_vs_boxed": 1.586,
+  "bar": {
+    "target": ">= 0.4x vs CPython (from the boxed baseline ~0.365x)",
+    "verdict": "PASS (0.579x)"
+  },
+  "counter_proof": {
+    "APX_TIER_STATS lines on the same runs": {
+      "raw_wired": [
+        "[TIER1-ELEM-STEPS] steps=294912",
+        "[TIER1-RAWVAL-STEPS] steps=294912"
+      ],
+      "raw_disabled": [
+        "[TIER1-ELEM-STEPS] steps=294912",
+        "(no [TIER1-RAWVAL-STEPS] line \u2014 flat at 0)"
+      ]
+    },
+    "reading": "identical ELEM counts on/off prove identical loop execution; the RAWVAL counter advancing to the same total with the seam wired proves every typed element was claimed by the raw values path (zero boxed Values minted per element). The d196_values_claim_no_box_alloc pin proves the same at helper level with an explicit boxed-pull counter at exactly 0."
+  },
+  "items_note": "items() measured NOT wired raw: the per-pull 2-tuple mint dominates (boxed live-cursor experiment 14.8ms >= snapshot 14.2ms vs CPython 1.09ms; the unpack shape never reaches a typed region \u2014 0 JIT dispatches measured). Honest no-win; snapshot route kept. Re-examine with a JIT-reachable unpack shape."
+}

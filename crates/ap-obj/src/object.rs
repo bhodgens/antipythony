@@ -283,6 +283,34 @@ impl PyObject {
             out.push(')');
             return out;
         }
+        // gh #223: select.kevent renders from LIVE attrs at repr time (the
+        // ctor keeps repr_text in sync too; a Python-level `ev.ident = 2`
+        // lands in attrs, so the lazy read here stays correct after any
+        // mutation). Matches CPython kevent_repr byte-exactly: ident/filter
+        // decimal, flags/fflags/data/udata unsigned hex.
+        if self.kind == ObjKind::Opaque && self.name == "select.kevent" {
+            let get = |k: &str| -> i64 {
+                self.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&crate::value::Value::Str(crate::PyString::new(k)))
+                    .and_then(|v| match v {
+                        crate::value::Value::Int(n) => n.to_i64(),
+                        crate::value::Value::Bool(b) => Some(b as i64),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
+            let ident = get("ident");
+            let filter = get("filter");
+            let flags = get("flags") as u16 as u64;
+            let fflags = get("fflags") as u32 as u64;
+            let data = get("data") as u64;
+            let udata = get("udata") as u64;
+            return format!(
+                "<select.kevent ident={ident} filter={filter} flags=0x{flags:x} fflags=0x{fflags:x} data=0x{data:x} udata=0x{udata:x}>"
+            );
+        }
         // L05 (memperf wave M2): dict views (dict_keys/dict_values/
         // dict_items) render LAZILY at repr time from their live state —
         // the factory no longer eagerly reprs every element at construction.

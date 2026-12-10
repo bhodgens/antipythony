@@ -451,6 +451,36 @@ int apx_foreign_cpython_type(const void *obj) {
     return 0;
 }
 
+/* t5-scalar R18: fault-free single-byte read for the foreign_type_name
+ * tp_name byte walk (exports_pyfunc.rs). The walk used a raw deref after
+ * only a >=0x1000 range gate; the fix-t5-r17 A/B matrix caught a
+ * plausible-but-UNMAPPED tp_name word (0x73fa06e90) faulting 3/3 during
+ * PyErr_Format %S in PyArray_InitializeCasts. vm_read_overwrite answers
+ * KERN_INVALID_ADDRESS instead of faulting: *ok = 1 on a readable byte,
+ * 0 otherwise, and the byte rides back through the pointer out-param
+ * (a struct return would cross a Rust-extern ABI shape; the pointer
+ * form is plain and unambiguous). Byte value unspecified when *ok = 0. */
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out);
+
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
+    *ok = 0;
+    if (addr < 4096) {
+        return;
+    }
+    unsigned char buf[1];
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)addr, (vm_size_t)1,
+        (vm_address_t)(uintptr_t)buf, &got);
+    if (kr != KERN_SUCCESS || got < 1) {
+        return;
+    }
+    if (out) {
+        *out = buf[0];
+    }
+    *ok = 1;
+}
+
 int apx_cstr_plausible(const void *addr) {
     if ((uintptr_t)addr < 4096) {
         return 0;
@@ -500,6 +530,14 @@ int apx_foreign_cpython_type(const void *obj) {
 int apx_cstr_plausible(const void *addr) {
     (void)addr;
     return 0;
+}
+
+void apx_read_byte(unsigned long addr, int *ok, unsigned char *out) {
+    (void)addr;
+    (void)out;
+    if (ok) {
+        *ok = 0;
+    }
 }
 
 #endif /* __APPLE__ */
@@ -658,10 +696,22 @@ PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
         }
         case 's':
         case 'U': {
-            /* CPython's CallFunction "s" takes a UTF-8 char*. */
+            /* CPython's CallFunction "s" takes a UTF-8 char*. NULL maps to
+               None (the va 's' contract: a NULL C string converts to the
+               None singleton — numpy's dtypemeta_wrap passes alias=NULL for
+               every dtype without an alias and _add_dtype_helper(alias=None)
+               is a legal call; probed CPython 3.14.7 with a built extension:
+               CallFunction(fn, "Os", obj, NULL) hands None to the callee
+               and returns the fn's result). The pre-fix face returned NULL
+               SILENTLY here (no error state set) — the dtypemeta stop. */
             const char *s = va_arg(ap, const char *);
-            v = s ? PyUnicode_FromString(s) : NULL;
-            if (!v) { va_end(ap); return NULL; }
+            if (s) {
+                v = PyUnicode_FromString(s);
+                if (!v) { va_end(ap); return NULL; }
+            } else {
+                v = Py_None;
+                Py_INCREF(v);
+            }
             break;
         }
         case 'i':
@@ -970,4 +1020,183 @@ PyObject *Py_BuildValue(const char *fmt, ...) {
     }
     va_end(ap);
     return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* gh #189 — the numpy band's varargs faces. Same posture as           */
+/* PyErr_Format/PyUnicode_FromFormat: Rust cannot declare C-variadic   */
+/* fns, so the symbol lives here and walks va_args with the existing   */
+/* renderer family.                                                    */
+/* ------------------------------------------------------------------ */
+
+/* _PyErr_FormatV(tstate, exception, format, va_list): the va_list form */
+/* of PyErr_Format (numpy/ucnhash calls it through PyErr_Format; the    */
+/* tstate is accepted for ABI fidelity and ignored — our runtime keeps  */
+/* one error state per thread). Renders with the PyErr_Format walk.     */
+PyObject *PyErr_FormatV(PyThreadState *tstate, PyObject *exc,
+                         const char *fmt, va_list vargs) {
+    (void)tstate;
+    char buf[1024];
+    size_t n = 0;
+    for (const char *p = fmt; *p && n < sizeof(buf) - 1; p++) {
+        if (*p != '%') { buf[n++] = *p; continue; }
+        p++;
+        switch (*p) {
+        case 'S':
+        case 'R':
+        case 'A':
+        case 'U': {
+            PyObject *o = va_arg(vargs, PyObject *);
+            apx_render_obj(buf, sizeof(buf), &n, o, *p == 'S' || *p == 'R');
+            break;
+        }
+        case 's': {
+            const char *s = va_arg(vargs, const char *);
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s",
+                                  s ? s : "NULL");
+            break;
+        }
+        case 'd':
+        case 'i':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%d",
+                                  va_arg(vargs, int));
+            break;
+        case 'l':
+            p++;
+            if (*p == 'd' || *p == 'i')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%ld",
+                                      va_arg(vargs, long));
+            break;
+        case 'z':
+            p++;
+            if (*p == 'd')
+                n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%lld",
+                                      (long long)va_arg(vargs, Py_ssize_t));
+            break;
+        case 'f':
+        case 'g':
+            n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%f",
+                                  va_arg(vargs, double));
+            break;
+        case 'c':
+            buf[n++] = (char)va_arg(vargs, int);
+            break;
+        case '%':
+            buf[n++] = '%';
+            break;
+        default:
+            buf[n++] = '%';
+            if (*p) buf[n++] = *p;
+            break;
+        }
+    }
+    buf[n] = 0;
+    apx_PyErr_Format_s(exc, buf);
+    return NULL;
+}
+
+/* _PyErr_WarnFormat(category, stack_level, format, ...): the formatted */
+/* warning emit. S1 posture: honored-and-suppressed (the PyErr_WarnEx   */
+/* contract — 0, args consumed for ABI fidelity).                       */
+int PyErr_WarnFormat(PyObject *category, Py_ssize_t stack_level,
+                      const char *fmt, ...) {
+    (void)category;
+    (void)stack_level;
+    (void)fmt;
+    return 0;
+}
+
+/* _PyOS_snprintf(str, size, format, ...): the bounded vsnprintf with   */
+/* glibc return semantics (the WOULD-BE length; always NUL-terminated). */
+int PyOS_snprintf(char *str, size_t size, const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    int rc = vsnprintf(str, size, format, ap);
+    va_end(ap);
+    return rc;
+}
+
+/* _PyArg_UnpackTuple(args, name, min, max, ...): the VARARG writer —   */
+/* pointers after `max` are PyObject** slots filled positionally.       */
+/* CPython error texts pinned (requires_at_least / too_many).           */
+int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min,
+                       Py_ssize_t max, ...) {
+    extern int apx_PyTuple_Check(PyObject *o);
+    if (!apx_PyTuple_Check(args)) {
+        PyErr_Format(PyExc_TypeError, "%s() expected a tuple", name ? name : "function");
+        return 0;
+    }
+    Py_ssize_t n = PyTuple_Size(args);
+    if (n < min || n > max) {
+        char msg[200];
+        if (min == max) {
+            snprintf(msg, sizeof(msg),
+                     "%s() takes exactly %lld argument%s (%lld given)",
+                     name ? name : "function", (long long)min,
+                     min == 1 ? "" : "s", (long long)n);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "%s() expected %lld to %lld arguments, got %lld",
+                     name ? name : "function", (long long)min,
+                     (long long)max, (long long)n);
+        }
+        PyErr_SetString(PyExc_TypeError, msg);
+        return 0;
+    }
+    va_list ap;
+    va_start(ap, max);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject **slot = va_arg(ap, PyObject **);
+        if (!slot) break;
+        *slot = PyTuple_GetItem(args, i); /* borrowed, like CPython */
+    }
+    va_end(ap);
+    return 1;
+}
+
+/* _PyArg_VaParseTupleAndKeywords(args, kw, fmt, keywords, va_list):    */
+/* the va_list form of ParseTupleAndKeywords — route the positional     */
+/* walk through the shared fmt walker (the ParseTupleAndKeywords face). */
+int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kw,
+                                   const char *fmt, char **keywords,
+                                   va_list va) {
+    return apx_parse_fmt(args, fmt, va);
+}
+
+/* ------------------------------------------------------------------ */
+/* t5-scalar R13 face (b) — the dladdr image-base face + the EARLY     */
+/* __common cache anchor.                                              */
+/*                                                                     */
+/* The cache word (numpy's `_global_pytype_to_type_dict`, so+0x32c9c8, */
+/* a zero-fill __common word) reads NON-NULL junk on our image by the  */
+/* FIRST _PyArray_MapPyTypeToDType — all of which runs INSIDE the      */
+/* PyInit exec (R12 ground truth: watchpoint, old 0 -> junk inside     */
+/* the first registration; numpy's own lazy PyDict_New at d45e4 never  */
+/* fires because the `cbz x0` gate sees the junk). The R12 anchor      */
+/* face (leaked mint_layout_dict block into the word) is verified      */
+/* working but only fired at the identity-pack band — every pre-anchor */
+/* reader saw junk first. THE FIX: anchor between dlopen and PyInit,   */
+/* i.e. at exec ENTRY — before the first registration can read it.     */
+/*                                                                     */
+/* Base derivation: dladdr(&PyObject_SetItem...) against the dlopen'd  */
+/* handle is unreliable for data symbols; instead we dladdr the        */
+/* PyInit address ITSELF (the `init` fn pointer the caller already     */
+/* holds — a code address INSIDE the target image). dli_fbase is the   */
+/* slide base the data section offsets (0x32c9c8) are relative to.     */
+/* Requires <dlfcn.h> + _GNU_SOURCE dladdr — available on Apple and    */
+/* glibc (both define dladdr; Apple in libSystem, glibc behind         */
+/* _GNU_SOURCE which build.rs already sets).                           */
+/* ------------------------------------------------------------------ */
+#include <dlfcn.h>
+
+int apx_image_base_of(const void *addr, unsigned long *base_out) {
+    Dl_info info;
+    if (!addr || !base_out) {
+        return 0;
+    }
+    if (dladdr(addr, &info) == 0 || info.dli_fbase == 0) {
+        return 0;
+    }
+    *base_out = (unsigned long)(uintptr_t)info.dli_fbase;
+    return 1;
 }

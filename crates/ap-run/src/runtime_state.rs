@@ -339,6 +339,9 @@ pub fn retire_runtime_state(interp: &Arc<Interpreter>) {
     let _ = INTERNED_T_acc().lock().unwrap().remove(&key);
     let _ = SD_REGISTRY_T_acc().lock().unwrap().remove(&key);
     let _ = LRU_PENDING_T_acc().lock().unwrap().remove(&key);
+    // Issue #97: the _abc accelerator rows (registry caches keyed by the
+    // same recyclable interp address).
+    crate::abc_mod::retire_abc_state(interp);
     let _ = LRU_STATE_T_acc().lock().unwrap().remove(&key);
     let _ = DOCS_T_acc().lock().unwrap().remove(&key);
     let _ = XPATH_OBJECTS_T_acc().lock().unwrap().remove(&key);

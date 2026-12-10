@@ -103,11 +103,18 @@ fn decode_err_msg(canon: &str, b: &[u8], start: usize, end: usize, reason: &str)
 /// CPython reports) plus the (start, end) span and reason that CPython's
 /// five-field tuple carries.
 fn decode_err(t: &CodecTables, b: &[u8], start: usize, end: usize, reason: &str) -> crate::Flow {
-    let msg = decode_err_msg(t.canon, b, start, end, reason);
+    decode_err_raw(t.canon, b, start, end, reason)
+}
+
+/// Codec-name-driven form of [`decode_err`] for engines without a
+/// `CodecTables` (utf-7 keeps its own canon `'utf7'`, the C-level name
+/// CPython reports). Same tuple shape: full input as `.object`.
+fn decode_err_raw(canon: &str, b: &[u8], start: usize, end: usize, reason: &str) -> crate::Flow {
+    let msg = decode_err_msg(canon, b, start, end, reason);
     crate::exc_hier::unicode_error_flow(
         "UnicodeDecodeError",
         msg,
-        t.canon,
+        canon,
         Value::Bytes(Gc::new(b.to_vec())),
         start as i64,
         end as i64,
@@ -584,6 +591,7 @@ enum DecHandler {
     Strict,
     Replace,
     Ignore,
+    BackslashReplace,
     Other,
 }
 
@@ -592,8 +600,50 @@ fn dec_handler_of(errors: &str) -> DecHandler {
         "strict" => DecHandler::Strict,
         "replace" => DecHandler::Replace,
         "ignore" => DecHandler::Ignore,
+        "backslashreplace" => DecHandler::BackslashReplace,
         _ => DecHandler::Other,
     }
+}
+
+/// CPython multibytecodec_decerror resume semantics (Modules/cjkcodecs/
+/// multibytecodec.c, probed byte-exact vs 3.14.7): a custom decode handler
+/// (`backslashreplace`) receives the codec's error span [i, end) and must
+/// escape EACH of its bytes as \xNN, resuming at `end` — CPython does not
+/// raise for backslashreplace, it escapes the reported span (including
+/// incomplete-sequence tails) and continues. `replace`/`ignore` are handled
+/// inline at each error site (one U+FFFD per / skip the whole span).
+/// i70: the pre-fix code had no BackslashReplace variant, so 'backslashreplace'
+/// fell into DecHandler::Other and RAISED UnicodeDecodeError like strict.
+fn dec_apply_handler(
+    handler: DecHandler,
+    out: &mut Vec<u8>,
+    b: &[u8],
+    i: usize,
+    end: usize,
+) -> usize {
+    match handler {
+        DecHandler::BackslashReplace => {
+            for byte in &b[i..end] {
+                let s = format!("\\x{:02x}", byte);
+                out.extend_from_slice(s.as_bytes());
+            }
+            end
+        }
+        DecHandler::Strict | DecHandler::Replace | DecHandler::Ignore | DecHandler::Other => {
+            i // caller raises / inline-handled; unused
+        }
+    }
+}
+
+/// gh #186: CPython validates the handler NAME lazily — an unknown decode
+/// handler raises LookupError "unknown error handler name '<name>'" at the
+/// FIRST decode error, not at call time (probed: b'ab'.decode('gbk','xyz')
+/// -> 'ab'; b'\x81'.decode('gbk','xyz') -> LookupError).
+fn dec_unknown_handler_err(errors: &str) -> crate::Flow {
+    raise(
+        "LookupError",
+        format!("unknown error handler name '{errors}'"),
+    )
 }
 
 #[allow(dead_code)] // kept: part of an unfinished surface (robustness-ci 02.x burn-down leaf)
@@ -610,7 +660,16 @@ fn hex_decode(hex: &str) -> Vec<u8> {
     out
 }
 
-/// HZ decode: ~{ ... ~} switches between ASCII and GB2312 modes; ~~ -> ~.
+/// HZ decode: `~{ ... ~}` switches between ASCII and GB2312 modes; `~~` -> `~`,
+/// `~\n` is a line continuation. Mirrors CPython's `DECODER(hz)` in
+/// Modules/cjkcodecs/_codecs_cn.c one-for-one:
+///
+/// * `~` is special in ASCII mode for `~{`, `~~` and `~\n` only; in GB mode
+///   only `~}` is (a `~` anywhere else is an ordinary GB lead byte).
+/// * a high byte is rejected before the mode dispatch (7-bit payload).
+/// * every error is reported over ONE byte (`start..start+1`), so
+///   `errors='replace'`/`'ignore'` consume one byte per replacement — the
+///   handler sees the same span CPython's UnicodeDecodeError carries.
 fn hz_decode(
     t: &CodecTables,
     b: &[u8],
@@ -622,140 +681,125 @@ fn hz_decode(
     let mut i = 0usize;
     let n = b.len();
     while i < n {
-        if b[i] == 0x7E {
+        let c = b[i];
+        if c == 0x7E {
+            // REQUIRE_INBUF(2) — a lone `~` at EOF is incomplete.
             if i + 1 >= n {
-                // trailing lone tilde: CPython errors "incomplete multibyte sequence"
                 match handler {
-                    DecHandler::Strict => {
+                    DecHandler::Strict | DecHandler::Other => {
                         return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
                     }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
+                    DecHandler::Replace => wtf8::push_cp(&mut out, ('\u{fffd}') as u32),
+                    DecHandler::Ignore => {}
+                    DecHandler::BackslashReplace => {
+                        dec_apply_handler(handler, &mut out, b, i, i + 1);
                     }
                 }
+                i += 1;
                 continue;
             }
-            match b[i + 1] {
-                0x7B => {
-                    gb = true;
-                    i += 2;
-                }
-                0x7D => {
-                    gb = false;
-                    i += 2;
-                }
-                0x7E => {
-                    wtf8::push_cp(&mut out, ('~') as u32);
-                    i += 2;
-                }
-                0x7C => {
-                    // newline escape: consume (emits nothing)
-                    i += 2;
-                }
-                _ => {
-                    // ~ followed by other char in GB mode: CPython raises
-                    match handler {
-                        DecHandler::Strict => {
-                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                        }
-                        DecHandler::Replace => {
-                            wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                            i += 2;
-                        }
-                        DecHandler::Ignore => i += 2,
-                        DecHandler::Other => {
-                            return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                        }
+            let c2 = b[i + 1];
+            let accepted = if c2 == 0x7E && !gb {
+                wtf8::push_cp(&mut out, ('~') as u32);
+                true
+            } else if c2 == 0x7B && !gb {
+                gb = true;
+                true
+            } else if c2 == 0x0A && !gb {
+                // line continuation
+                true
+            } else if c2 == 0x7D && gb {
+                gb = false;
+                true
+            } else {
+                false
+            };
+            if !accepted {
+                match handler {
+                    DecHandler::Strict | DecHandler::Other => {
+                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                    }
+                    DecHandler::Replace => wtf8::push_cp(&mut out, ('\u{fffd}') as u32),
+                    DecHandler::Ignore => {}
+                    DecHandler::BackslashReplace => {
+                        dec_apply_handler(handler, &mut out, b, i, i + 1);
                     }
                 }
+                i += 1;
+                continue;
             }
+            i += 2;
             continue;
         }
-        if gb {
-            if i + 1 >= n {
-                match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
-                    }
+        // HZ payload is 7-bit: a high byte errors at its own position, and
+        // CPython checks it BEFORE requiring the mode's second byte.
+        if c >= 0x80 {
+            match handler {
+                DecHandler::Strict | DecHandler::Other => {
+                    return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
                 }
-                continue;
-            }
-            // gh #70 probe: HZ payload is 7-bit only — a high byte anywhere in
-            // the pair is an error reported at the PAIR START (CPython:
-            // b"~{}\xa1\xa1~}" -> illegal 2-3 at byte 0xa1).
-            if b[i] >= 0x80 || b[i + 1] >= 0x80 {
-                match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
+                DecHandler::Replace => wtf8::push_cp(&mut out, ('\u{fffd}') as u32),
+                DecHandler::Ignore => {}
+                DecHandler::BackslashReplace => {
+                    dec_apply_handler(handler, &mut out, b, i, i + 1);
                 }
-                continue;
             }
-            // Issue #13: HZ payload rows are 7-bit (high-bit STRIPPED) gb2312
-            // pairs — re-add the 0x80 bit before the table lookup (encode
-            // strips it; decode must mirror: 56 50 -> D6 D0 -> 中).
-            let key = format!("{:02x}{:02x}", b[i] | 0x80, b[i + 1] | 0x80);
-            match t.dec.get(key.as_str()) {
-                Some(&cp) => {
-                    wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
-                    i += 2;
-                }
-                None => match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 2;
-                    }
-                    DecHandler::Ignore => i += 2,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                },
-            }
-        } else {
-            // ASCII mode: HZ is 7-bit, so a high byte is illegal (probed:
-            // b"\x80" / b"a\x80b" -> illegal at the byte's own position).
-            if b[i] >= 0x80 {
-                match handler {
-                    DecHandler::Strict => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                    DecHandler::Replace => {
-                        wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
-                    }
-                    DecHandler::Ignore => i += 1,
-                    DecHandler::Other => {
-                        return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
-                    }
-                }
-                continue;
-            }
-            wtf8::push_cp(&mut out, (b[i] as char) as u32);
             i += 1;
+            continue;
+        }
+        if !gb {
+            wtf8::push_cp(&mut out, (c as char) as u32);
+            i += 1;
+            continue;
+        }
+        // GB mode: REQUIRE_INBUF(2), then the pair must map.
+        if i + 1 >= n {
+            match handler {
+                DecHandler::Strict | DecHandler::Other => {
+                    return Err(decode_err(t, b, i, i + 1, "incomplete multibyte sequence"))
+                }
+                DecHandler::Replace => wtf8::push_cp(&mut out, ('\u{fffd}') as u32),
+                DecHandler::Ignore => {}
+                DecHandler::BackslashReplace => {
+                    dec_apply_handler(handler, &mut out, b, i, i + 1);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Issue #13: HZ payload rows are 7-bit (high-bit STRIPPED) gb2312
+        // pairs — re-add the 0x80 bit before the table lookup (encode
+        // strips it; decode must mirror: 56 50 -> D6 D0 -> 中). A high TRAIL
+        // byte cannot map (the C table is 7-bit keyed) — see gh #86.
+        let mapped = if b[i + 1] >= 0x80 {
+            None
+        } else {
+            let key = format!("{:02x}{:02x}", c | 0x80, b[i + 1] | 0x80);
+            t.dec.get(key.as_str()).copied()
+        };
+        match mapped {
+            Some(cp) => {
+                wtf8::push_cp(&mut out, (char::from_u32(cp).unwrap_or('\u{fffd}')) as u32);
+                i += 2;
+            }
+            None => match handler {
+                DecHandler::Strict | DecHandler::Other => {
+                    return Err(decode_err(t, b, i, i + 1, "illegal multibyte sequence"))
+                }
+                // gh #86: CPython replaces the ONE byte its error span
+                // covers; the legacy arm consumed the whole pair, so
+                // `b"~{\"!~}".decode("hz", "replace")` lost a byte per
+                // replacement ('\ufffd' instead of '\ufffd\u3013\ufffd').
+                DecHandler::Replace => {
+                    wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
+                    i += 1;
+                }
+                DecHandler::Ignore => i += 1,
+                DecHandler::BackslashReplace => {
+                    dec_apply_handler(handler, &mut out, b, i, i + 1);
+                    i += 1;
+                }
+            },
         }
     }
     Ok(ap_obj::wtf8::Wtf8Bytes::from(out))
@@ -818,23 +862,61 @@ fn iso_decode(
     let spec = t.iso.expect("iso tables");
     let handler = dec_handler_of(errors);
     let mut out: Vec<u8> = Vec::new();
-    let mut cs: Cs = Cs::Ascii;
+    // G0/G1 model (CPython _codecs_iso2022.c STATE_G0/STATE_G1 + F_SHIFTED):
+    // an escape that carries ')' (ESC ) X / ESC $ ) X) designates G1 only; the
+    // active payload charset is G1 while SO-shifted, else G0. Under NO_SHIFT
+    // codecs SO/SI are plain C0 bytes and G1 is never selected.
+    let mut g0: Cs = Cs::Ascii;
+    let mut g1: Cs = Cs::Ascii;
+    let mut shifted = false;
+    // F_ESCTHROUGHOUT: after a literal ESC (one not followed by an ISO-2022
+    // escape introducer) CPython emits the bytes as ISO-8859-1 until the next
+    // designator FINAL byte.
+    let mut esc_through = false;
     let mut i = 0usize;
     let n = b.len();
     let mut err_at: Option<(usize, usize, String)> = None; // (start, end, kind)
-                                                           // True after an ESC$)C-style G1-only designation (0x29 = ')'), which does
-                                                           // NOT switch the active payload charset.
-    let mut active_is_g0_ksc = false;
     while i < n {
+        // F_ESCTHROUGHOUT: a literal ESC started an ISO-8859-1 passthrough run.
+        if esc_through {
+            let c = b[i];
+            wtf8::push_cp(&mut out, c as u32);
+            if (0x41..=0x5A).contains(&c) || c == 0x40 {
+                esc_through = false;
+            }
+            i += 1;
+            continue;
+        }
         // escape matching
         if b[i] == 0x1B {
+            // REQUIRE_INBUF(2): a trailing ESC is incomplete.
+            if i + 1 >= n {
+                match handler {
+                    DecHandler::Strict | DecHandler::Other => {
+                        err_at = Some((i, n, "incomplete".to_string()));
+                        break;
+                    }
+                    DecHandler::Replace => wtf8::push_cp(&mut out, ('\u{fffd}') as u32),
+                    DecHandler::Ignore => {}
+                    DecHandler::BackslashReplace => {
+                        dec_apply_handler(handler, &mut out, b, i, n);
+                    }
+                }
+                i = n;
+                continue;
+            }
             let mut matched = false;
             'desig: for d in spec.designations {
                 let db = d.bytes;
                 if i + db.len() <= n && &b[i..i + db.len()] == db {
-                    cs = d.cs;
-                    // 0x24=('$') 0x29=(')') = the G1-only form ESC$)C
-                    active_is_g0_ksc = db.contains(&0x29);
+                    // 0x29 = ')' — the G1 designation forms (ESC ) X,
+                    // ESC $ ) X) set G1 only, leaving the G0 payload charset
+                    // alone (CPython STATE_SETG(designation, charset)).
+                    if db.contains(&0x29) {
+                        g1 = d.cs;
+                    } else {
+                        g0 = d.cs;
+                    }
                     i += db.len();
                     matched = true;
                     break 'desig;
@@ -842,11 +924,21 @@ fn iso_decode(
             }
             // ASCII-return designations ESC ( B / ESC ( J accepted everywhere
             if !matched && i + 3 <= n && (&b[i..i + 3] == b"\x1b(B" || &b[i..i + 3] == b"\x1b(J") {
-                cs = Cs::Ascii;
+                g0 = Cs::Ascii;
                 i += 3;
                 matched = true;
             }
             if !matched {
+                // CPython only enters the ISO-2022 escape machinery when the
+                // byte after ESC is one of ( ) $ . & ; anything else emits a
+                // literal ESC and passes bytes through until a FINAL byte.
+                let iso_esc = matches!(b[i + 1], b'(' | b')' | b'$' | b'.' | b'&');
+                if !iso_esc {
+                    wtf8::push_cp(&mut out, 0x1B);
+                    esc_through = true;
+                    i += 1;
+                    continue;
+                }
                 // gh #70: CPython's ISO-2022 decoder swallows bytes after an
                 // ESC until it meets a designator FINAL byte (0x40..=0x5A) —
                 // running out is "incomplete" (ESC, ESC(, ESC$, ESC$(), a
@@ -867,11 +959,18 @@ fn iso_decode(
                         err_at = Some((i, end, kind.to_string()));
                         break;
                     }
+                    // gh #86: CPython's error handler replaces/ignores the
+                    // WHOLE span the tuple reports (probed: b"\x1b(X" with
+                    // 'replace' yields one U+FFFD, not U+FFFD + "(X").
                     DecHandler::Replace => {
                         wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                        i += 1;
+                        i = end;
                     }
-                    DecHandler::Ignore => i += 1,
+                    DecHandler::Ignore => i = end,
+                    DecHandler::BackslashReplace => {
+                        dec_apply_handler(handler, &mut out, b, i, end);
+                        i = end;
+                    }
                     DecHandler::Other => {
                         err_at = Some((i, end, kind.to_string()));
                         break;
@@ -880,19 +979,48 @@ fn iso_decode(
             }
             continue;
         }
-        // SO/SI shifts (iso2022_kr)
+        // SO/SI shifts (iso2022_kr only). NO_SHIFT codecs fall through to the
+        // C0 passthrough below — CPython's `NO_SHIFT` sends them to bypass.
         if spec.shifts && (b[i] == 0x0E || b[i] == 0x0F) {
-            if b[i] == 0x0E {
-                cs = Cs::Ksc5601;
-            } else {
-                cs = Cs::Ascii;
-            }
+            shifted = b[i] == 0x0E;
             i += 1;
             continue;
         }
-        match cs {
+        // C0 controls pass through as themselves (CPython: `if (c < 0x20)
+        // goto bypass`); LF additionally clears the shifted state.
+        if b[i] < 0x20 {
+            if b[i] == 0x0A {
+                shifted = false;
+            }
+            wtf8::push_cp(&mut out, b[i] as u32);
+            i += 1;
+            continue;
+        }
+        // gh #86: the ISO-2022 payload is 7-bit. A high LEAD byte is rejected
+        // over ONE byte (CPython `else if (c >= 0x80) return 1`), before the
+        // designated charset's width is even required.
+        if b[i] >= 0x80 {
+            match handler {
+                DecHandler::Strict | DecHandler::Other => {
+                    err_at = Some((i, i + 1, "illegal".to_string()));
+                    break;
+                }
+                DecHandler::Replace => {
+                    wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
+                    i += 1;
+                }
+                DecHandler::Ignore => i += 1,
+                DecHandler::BackslashReplace => {
+                    dec_apply_handler(handler, &mut out, b, i, i + 1);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let payload_cs = if shifted { g1 } else { g0 };
+        match payload_cs {
             Cs::Ascii => {
-                wtf8::push_cp(&mut out, (b[i] as char) as u32);
+                wtf8::push_cp(&mut out, b[i] as u32);
                 i += 1;
             }
             Cs::JisX0201Kana => {
@@ -915,6 +1043,10 @@ fn iso_decode(
                             i += 1;
                         }
                         DecHandler::Ignore => i += 1,
+                        DecHandler::BackslashReplace => {
+                            dec_apply_handler(handler, &mut out, b, i, i + 1);
+                            i += 1;
+                        }
                         DecHandler::Other => {
                             err_at = Some((i, i + 1, "illegal".to_string()));
                             break;
@@ -934,6 +1066,10 @@ fn iso_decode(
                             i += 1;
                         }
                         DecHandler::Ignore => i += 1,
+                        DecHandler::BackslashReplace => {
+                            dec_apply_handler(handler, &mut out, b, i, n);
+                            i = n;
+                        }
                         DecHandler::Other => {
                             err_at = Some((i, n, "incomplete".to_string()));
                             break;
@@ -941,52 +1077,43 @@ fn iso_decode(
                     }
                     continue;
                 }
-                // Some designations DON'T actually switch the payload charset
-                // (probed: iso2022_jp's ESC$)C / iso2022_kr's ESC$)C only
-                // designate G1 — payload stays ASCII until SO).
-                let payload_cs = match cs {
-                    // Only the ESC$)C G1 designation leaves the payload on
-                    // ASCII in the jp family (KSC reachable via SO only,
-                    // which the jp codecs don't honor). A REAL ESC$(C G0
-                    // switch (iso2022_jp_2) DOES carry KSC payload bytes.
-                    Cs::Ksc5601 if !spec.shifts && active_is_g0_ksc => Cs::Ascii,
-                    other => other,
-                };
-                if payload_cs == Cs::Ascii {
-                    wtf8::push_cp(&mut out, (b[i] as char) as u32);
-                    wtf8::push_cp(&mut out, (b[i + 1] as char) as u32);
-                    i += 2;
-                    continue;
-                }
                 // Issue #13 (root fix, decode side): each payload charset
                 // resolves through ITS OWN EUC table, never the codec base
                 // table. JIS X 0212 lives in euc_jp's 0x8F 3-byte rows (its
                 // 2-byte ISO payload pairs rehydrate to 8F-prefixed keys);
                 // KSC/GB/X0213 use their own tables' 2-byte rows.
-                let cs_dec: &CodecTables = match payload_cs {
-                    Cs::JisX0213P1 | Cs::JisX0213P2 => euc_jis_2004(),
-                    Cs::Ksc5601 => euc_kr(),
-                    Cs::Gb2312 => gb2312(),
-                    _ => euc_jp(),
-                };
-                let hi = b[i] | 0x80;
-                let lo = b[i + 1] | 0x80;
-                // JIS X 0212 payload pairs sit in the 0x8F-prefixed 3-byte
-                // euc_jp rows (0xA1.. lead); 2-byte rows never contain them.
-                let keys: [String; 2] = if payload_cs == Cs::JisX0212 {
-                    [
-                        format!("8f{:02x}{:02x}", hi, lo),
-                        format!("{:02x}{:02x}", hi, lo),
-                    ]
+                // gh #86: a high TRAIL byte cannot map (CPython feeds the raw
+                // 7-bit pair to the table), so it is unmappable over the full
+                // width — b"\x1b$B!\xa1" -> illegal (3, 5).
+                let hit = if b[i + 1] >= 0x80 {
+                    None
                 } else {
-                    [
-                        format!("{:02x}{:02x}", hi, lo),
-                        format!("8f{:02x}{:02x}", hi, lo),
-                    ]
+                    let cs_dec: &CodecTables = match payload_cs {
+                        Cs::JisX0213P1 | Cs::JisX0213P2 => euc_jis_2004(),
+                        Cs::Ksc5601 => euc_kr(),
+                        Cs::Gb2312 => gb2312(),
+                        _ => euc_jp(),
+                    };
+                    let hi = b[i] | 0x80;
+                    let lo = b[i + 1] | 0x80;
+                    // JIS X 0212 payload pairs sit in the 0x8F-prefixed 3-byte
+                    // euc_jp rows (0xA1.. lead); 2-byte rows never contain them,
+                    // so there is NO 2-byte fallback — CPython's jisx0212
+                    // decoder rejects a plain JIS 0208 row, e.g.
+                    // b"\x1b$(D!!" -> illegal (4, 6) (gh #86).
+                    if payload_cs == Cs::JisX0212 {
+                        let key = format!("8f{:02x}{:02x}", hi, lo);
+                        cs_dec.dec.get(key.as_str()).copied()
+                    } else {
+                        let k1 = format!("{:02x}{:02x}", hi, lo);
+                        let k2 = format!("8f{:02x}{:02x}", hi, lo);
+                        cs_dec
+                            .dec
+                            .get(k1.as_str())
+                            .or_else(|| cs_dec.dec.get(k2.as_str()))
+                            .copied()
+                    }
                 };
-                let hit = keys
-                    .iter()
-                    .find_map(|k| cs_dec.dec.get(k.as_str()).copied());
                 let _ = t;
                 match hit {
                     Some(cp) => {
@@ -1003,6 +1130,10 @@ fn iso_decode(
                             i += 2;
                         }
                         DecHandler::Ignore => i += 2,
+                        DecHandler::BackslashReplace => {
+                            dec_apply_handler(handler, &mut out, b, i, i + 2);
+                            i += 2;
+                        }
                         DecHandler::Other => {
                             err_at = Some((i, i + 2, "illegal".to_string()));
                             break;
@@ -1099,6 +1230,10 @@ fn plain_decode(
                                 i += 1;
                             }
                             DecHandler::Ignore => i += 1,
+                            DecHandler::BackslashReplace => {
+                                dec_apply_handler(handler, &mut out, b, i, i + 4);
+                                i += 4;
+                            }
                             DecHandler::Other => {
                                 err = Some((i, i + 1, "illegal multibyte sequence"));
                                 break;
@@ -1146,11 +1281,21 @@ fn plain_decode(
                     err = Some((i, end, reason));
                     break;
                 }
+                // gh #86: CPython's error handler resumes at the reported
+                // span END — one U+FFFD (or nothing, for 'ignore') per
+                // span, whatever its width. The old `i += 1` re-fed the
+                // tail bytes of an INCOMPLETE multi-byte span as fresh
+                // leads (b"\x81\x30".decode("gb18030","replace") gave
+                // '\ufffd0' instead of CPython's '\ufffd').
                 DecHandler::Replace => {
                     wtf8::push_cp(&mut out, ('\u{fffd}') as u32);
-                    i += 1;
+                    i = end;
                 }
-                DecHandler::Ignore => i += 1,
+                DecHandler::Ignore => i = end,
+                DecHandler::BackslashReplace => {
+                    dec_apply_handler(handler, &mut out, b, i, end);
+                    i = end;
+                }
                 DecHandler::Other => {
                     err = Some((i, end, reason));
                     break;
@@ -1486,13 +1631,23 @@ pub fn encode(name: &str, text: &[u8], errors: &str) -> Result<Vec<u8>, crate::F
 pub fn decode(name: &str, b: &[u8], errors: &str) -> Result<ap_obj::wtf8::Wtf8Bytes, crate::Flow> {
     let t = tables_for(name)
         .ok_or_else(|| raise("LookupError", format!("unknown encoding: {}", name)))?;
-    if t.hz {
-        return hz_decode(t, b, errors);
+    let known = matches!(
+        errors,
+        "strict" | "replace" | "ignore" | "backslashreplace"
+    );
+    let r = if t.hz {
+        hz_decode(t, b, errors)
+    } else if t.iso.is_some() {
+        iso_decode(t, b, errors)
+    } else {
+        plain_decode(t, b, errors)
+    };
+    // gh #186: an unknown handler name raises LookupError at the FIRST
+    // error (probed 3.14.7), never the strict UnicodeDecodeError text.
+    if r.is_err() && !known {
+        return Err(dec_unknown_handler_err(errors));
     }
-    if t.iso.is_some() {
-        return iso_decode(t, b, errors);
-    }
-    plain_decode(t, b, errors)
+    r
 }
 
 /// Public table lookup (methods.rs encode/decode fallbacks).

@@ -323,11 +323,44 @@ fn raise(class: &str, msg: impl Into<String>) -> Flow {
 /// The TypeObject payload behind a class Value (None for non-classes).
 pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
     match v {
-        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => o
-            .class_ref
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone(),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            let cached = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if cached.is_some() {
+                return cached;
+            }
+            // t5-addloop: a class-less FOREIGN-TYPE class token (the to_value
+            // foreign arm's UserClass mint keyed by the foreign type-image
+            // address — e.g. numpy's np.int64 descr singleton crossing back
+            // through from_value) that gets CALLED (np.int64(5)) or
+            // isinstance/attr-walked. Synthesize an object-derived TypeRef
+            // and cache it ON the token — the t5-detach base_type_ref
+            // posture — so instantiation/super/isinstance resolve (CPython:
+            // the descr's metaclass tp_new; the object-derived instance is
+            // the pattern-side approximation).
+            if ap_ce::state::is_foreign_type_class_value(o) {
+                let flags = TypeFlags {
+                    slots: None,
+                    is_exception: false,
+                    builtin_exc: false,
+                };
+                if let Ok(t) = TypeObject::create(
+                    o.name.clone(),
+                    o.name.clone(),
+                    vec![object_class(_interp)],
+                    PyDict::new(),
+                    flags,
+                    None,
+                ) {
+                    *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                    return Some(t);
+                }
+            }
+            cached
+        }
         // T2 (wave-39): stream-derived instances are Opaque carrying the
         // user class ref; super()/isinstance must see the user class.
         Value::Obj(o)
@@ -342,16 +375,39 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
         }
+        // gh #228: NamedTuple-kind instances carry type_ref (namedtuple
+        // subclasses — platform.uname_result and user derivations). Without
+        // this arm type_of(x) is None and `type(x)` degenerates to the
+        // type_class fallback (<class 'type'>) while x.__class__ answers the
+        // real class — the identity split that dropped subclass bodies.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|rc| rc as Arc<TypeRef>),
         _ => None,
     }
 }
-
 /// The class of a VALUE: instances via their Weak back-pointer, exception
 /// instances via the interned exception classes, builtin values via the
 /// interned builtin pseudo-classes (only where a class exists).
 pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance => o
+            .type_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|rc| rc as Arc<TypeRef>),
+        // gh #228: NamedTuple-kind instances carry type_ref too (a
+        // namedtuple-subclass instance inside zero-arg super() — platform.
+        // uname_result.__iter__'s super().__iter__() chain). Without this
+        // arm super() saw subject class None and the chained lookup died
+        // "'object' object has no attribute '__iter__'".
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::NamedTuple => o
             .type_ref
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -405,7 +461,108 @@ pub fn exc_class_value(interp: &Interpreter, name: &str) -> Option<Value> {
         .unwrap_or_else(|p| p.into_inner())
         .get(name)
         .cloned()
+        .or_else(|| {
+            // gh #230: VENDORED exception classes (SameFileError/Error/
+            // ReadError/... defined by vendored module execs) are runtime
+            // user classes, not exc-table payloads. The instance the raise
+            // path mints must carry the real class payload so the OSError
+            // native attrs (errno/strerror/filename/filename2) resolve
+            // through the MRO walk.
+            interp
+                .user_class_values
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .cloned()
+        })
 }
+
+/// gh #204: the module-qualified display name of an exception class for
+/// repr/traceback faces. CPython renders module exceptions qualified
+/// (`binascii.Incomplete: msg` in a traceback, `<class 'binascii.Error'>`)
+/// while builtins stay bare (`ValueError: msg`) — qualification comes from
+/// the class payload's __module__ ("builtins" suppresses, anything else
+/// prefixes `module.`). Resolving through the SAME exc_classes table the
+/// raise path uses (bare + dotted keys) keeps this generic — no per-module
+/// name list. Bare legacy raises ("Incomplete", "Error") hit their dotted
+/// sibling payloads via the __module__ dict, so both spellings qualify.
+pub fn exc_qualified_name(interp: &Interpreter, class_name: &str) -> String {
+    // "mod.Name" raised names already carry the qualifier — trust them only
+    // when the module part isn't "builtins".
+    if let Some((module, bare)) = class_name.rsplit_once('.') {
+        if module != "builtins" {
+            let _ = bare;
+            return class_name.to_string();
+        }
+    }
+    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+    // Direct hit (bare or dotted key), then the dotted sibling of a bare
+    // raise name (any "X.<name>" entry in the table).
+    let class_v = table.get(class_name).cloned().or_else(|| {
+        table
+            .keys()
+            .find(|k| k.rsplit('.').next() == Some(class_name))
+            .and_then(|k| table.get(k).cloned())
+    });
+    drop(table);
+    if let Some(cv) = class_v {
+        // make_class_value stores the payload under class_ref (not
+        // type_ref — that field is the Type-kind intern backing).
+        let t = match &cv {
+            Value::Obj(cvo) => cvo
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        };
+        if let Some(t) = t {
+            if let Some(Value::Str(m)) = t.dict.get_str("__module__") {
+                let m = m.as_str().to_string();
+                if m != "builtins" {
+                    return format!("{}.{}", m, class_name);
+                }
+            }
+        }
+    }
+    class_name.to_string()
+}
+
+/// gh #204: qualifier for a CLASS OBJECT (not a raised name) already known
+/// to be an exc_classes payload — the bare/dotted keys may not equal the
+/// class's own bare name (e.g. binascii.Error registers under "Error" +
+/// "binascii.Error", both map to the same payload whose bare name is
+/// "Error"). Resolves __module__ off the payload directly.
+pub fn exc_qualified_name_for_class(interp: &Interpreter, class_name: &str) -> String {
+    let table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+    let class_v = table.get(class_name).cloned().or_else(|| {
+        table
+            .values()
+            .find(|cv| matches!(cv, Value::Obj(cvo) if cvo.name == class_name))
+            .cloned()
+    });
+    drop(table);
+    if let Some(cv) = class_v {
+        let t = match &cv {
+            Value::Obj(cvo) => cvo
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            _ => None,
+        };
+        if let Some(t) = t {
+            if let Some(Value::Str(m)) = t.dict.get_str("__module__") {
+                let m = m.as_str().to_string();
+                if m != "builtins" {
+                    return format!("{}.{}", m, class_name);
+                }
+            }
+        }
+    }
+    class_name.to_string()
+}
+
 
 /// Class Value for an exception INSTANCE's class (for type(e) etc.).
 pub fn class_value_of_exc(interp: &Interpreter, name: &str) -> Option<Value> {
@@ -463,11 +620,18 @@ pub const EXC_TREE: &[(&str, Option<&str>)] = &[
     // T1-d (inspect stdlib chain): the SyntaxError subtree.
     ("IndentationError", Some("SyntaxError")),
     ("TabError", Some("IndentationError")),
+    // gh #236: CPython 3.12+ incomplete-input — _IncompleteInputError ⊂
+    // SyntaxError (codeop._maybe_compile's `except SyntaxError` on the first
+    // probe call MUST catch it for the tri-state to resolve to None).
+    ("_IncompleteInputError", Some("SyntaxError")),
     ("SystemError", Some("Exception")),
     ("TypeError", Some("Exception")),
     ("ValueError", Some("Exception")),
     // 02.08-lite stdlib exception type (json).
     ("JSONDecodeError", Some("ValueError")),
+    // gh #208: _hashlib.UnsupportedDigestmodError ⊂ ValueError (raised by
+    // pbkdf2_hmac on an unknown hash name; CPython 3.14 probed).
+    ("UnsupportedDigestmodError", Some("ValueError")),
     ("Warning", Some("Exception")),
     ("UnboundLocalError", Some("NameError")),
     ("IndexError", Some("LookupError")),
@@ -546,6 +710,106 @@ pub fn install_exception_classes(interp: &Arc<Interpreter>) {
             .builtins
             .set(Value::Str(PyString::new(name.to_string())), v);
         ap_obj::versioning::bump_builtins_version();
+    }
+    // gh #203: stdlib module exceptions that a native face can raise BEFORE
+    // the defining module is imported must be registered EAGERLY — the same
+    // posture as PatternError/JSONDecodeError above (CPython loads those
+    // modules at startup; ours don't run their build faces until import).
+    // The base64 native face raises class "binascii.Error" with no binascii
+    // import in the process, and struct's call arms never register a payload
+    // at all (even post-import): the raised name missed exc_classes, the
+    // `except Exception` MRO walk found nothing, and the handler was
+    // skipped. Registering the raised NAMES (dotted) is what the catch path
+    // reads — the module namespace attrs stay untouched (build_binascii /
+    // build_struct reuse or keep their existing surfaces, byte-exact).
+    {
+        let flags = TypeFlags {
+            slots: None,
+            is_exception: true,
+            builtin_exc: true,
+        };
+        // binascii.Error ⊂ ValueError (CPython); the class NAME is the bare
+        // "Error" (type(e).__name__ == 'Error', matching CPython's qualname
+        // and the post-import build_binascii payload this reuses).
+        if !table.contains_key("binascii.Error") {
+            let value_base = table
+                .get("ValueError")
+                .and_then(|v| type_of(interp, v))
+                .expect("ValueError registered first");
+            let binerr = TypeObject::create(
+                "Error".to_string(),
+                "Error".to_string(),
+                vec![value_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("binascii.Error MRO");
+            let _ = binerr.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("binascii")),
+            );
+            let bv = ap_obj::classes::make_class_value(binerr);
+            // Both spellings: the raised name ("binascii.Error") is what
+            // exc_matches resolves; bare "Error" mirrors build_binascii's
+            // post-import table state.
+            table.insert("Error".to_string(), bv.clone());
+            table.insert("binascii.Error".to_string(), bv);
+        }
+        // struct.error ⊂ Exception (CPython). Only the raised name is
+        // registered — struct.error's module attr stays the interned
+        // name-Type (repr/issubclass surfaces byte-unchanged).
+        if !table.contains_key("struct.error") {
+            let exception_base = table
+                .get("Exception")
+                .and_then(|v| type_of(interp, v))
+                .expect("Exception registered first");
+            let structerr = TypeObject::create(
+                "error".to_string(),
+                "error".to_string(),
+                vec![exception_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("struct.error MRO");
+            let _ = structerr.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("struct")),
+            );
+            let sv = ap_obj::classes::make_class_value(structerr);
+            table.insert("struct.error".to_string(), sv);
+        }
+        // gh #220: _signal.ItimerError ⊂ OSError (CPython 3.14 darwin; the
+        // oracle pins the MRO ['ItimerError', 'OSError', 'Exception',
+        // 'BaseException'] and __module__ == 'signal' — signal.py re-exports
+        // the C module's class under its own module name). Registered
+        // EAGERLY: the setitimer error path raises it before any signal
+        // import, and `except OSError`/`except Exception` must catch.
+        if !table.contains_key("signal.ItimerError") {
+            let oserr_base = table
+                .get("OSError")
+                .and_then(|v| type_of(interp, v))
+                .expect("OSError registered first");
+            let itimer_err = TypeObject::create(
+                "ItimerError".to_string(),
+                "ItimerError".to_string(),
+                vec![oserr_base],
+                PyDict::new(),
+                flags.clone(),
+                None,
+            )
+            .expect("ItimerError MRO");
+            let _ = itimer_err.dict.set(
+                Value::Str(PyString::new("__module__")),
+                Value::Str(PyString::new("signal")),
+            );
+            let iv = ap_obj::classes::make_class_value(itimer_err);
+            // Both spellings: the raise path uses the bare "ItimerError"
+            // (type(e).__name__ shape), the module face binds the dotted key.
+            table.insert("ItimerError".to_string(), iv.clone());
+            table.insert("signal.ItimerError".to_string(), iv);
+        }
     }
     // `object`/`type` as REAL class values (identity: type(A) is type,
     // c001/c014). Overrides the name-Type interned entries.
@@ -1737,6 +2001,40 @@ fn string_items(l: &Gc<PyList>) -> Result<Vec<String>, Flow> {
 pub fn base_type_ref(interp: &Interpreter, v: &Value) -> Result<Option<Arc<TypeRef>>, Flow> {
     match v {
         Value::Obj(o) if o.kind == ap_obj::ObjKind::UserClass => {
+            // t5-detach follow-on (gh #188 next stop): a FOREIGN-STATIC-TYPE
+            // class token (torch._C.TensorBase — the value_conv mint keyed
+            // by the foreign type-image address) has NO class_ref. CPython
+            // subclasses it freely (`class Tensor(TensorBase)`). Synthesize
+            // an object-derived TypeRef and cache it in class_ref (the
+            // builtin-base posture at the Type arm below) so subclassing,
+            // isinstance and super all resolve. The token identity is
+            // preserved (the cache lives ON the token).
+            let cached = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if cached.is_none()
+                && ap_ce::state::is_foreign_type_class_value(o)
+                && exc_class(interp, &o.name).is_none()
+            {
+                let flags = TypeFlags {
+                    slots: None,
+                    is_exception: false,
+                    builtin_exc: false,
+                };
+                let t = TypeObject::create(
+                    o.name.clone(),
+                    o.name.clone(),
+                    vec![object_class(interp)],
+                    PyDict::new(),
+                    flags,
+                    None,
+                )
+                .map_err(|_| raise("TypeError", "cannot synthesize foreign base class"))?;
+                *(o.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+                return Ok(Some(t));
+            }
             let t = o
                 .class_ref
                 .read()
@@ -2729,6 +3027,43 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                         }
                     }
                 }
+                // Issue #97: a PRIMITIVE subject (3, "x", 1.0, ...) against
+                // a UserClass ABC target (numbers.Integral etc): CPython
+                // resolves isinstance(x, C) as type(C).__instancecheck__ —
+                // the ABCMeta C hook consults the _abc registry (numbers.py
+                // registers complex/float/int at import). Consult the
+                // class's own __instancecheck__ when its metaclass is the
+                // vendored ABCMeta (registered-integral instances).
+                if let Value::Obj(to) = t {
+                    if to.kind == ap_obj::ObjKind::UserClass {
+                        let meta_is_abc = base_type_ref(interp, t)?.and_then(|tct| {
+                            tct.metaclass
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .map(|m| m.name == "ABCMeta")
+                        });
+                        if meta_is_abc == Some(true) {
+                            let rc2 = crate::interp::current_interp_handle();
+                            if let Ok(Some(hook)) =
+                                crate::interp::attr_get_public(&rc2, t, "__instancecheck__")
+                            {
+                                // The vendored hook is a plain function on
+                                // ABCMeta resolved through the class VALUE:
+                                // attr_get returns it unbound or bound —
+                                // mirror the W112 unwrapping.
+                                let (fn_v, args2): (Value, Vec<Value>) = match &hook {
+                                    Value::Obj(f) if f.kind == ap_obj::ObjKind::BoundMethod => {
+                                        (hook.clone(), vec![x.clone()])
+                                    }
+                                    _ => (hook.clone(), vec![t.clone(), x.clone()]),
+                                };
+                                let r = crate::interp::call_value_pub(&rc2, &fn_v, &args2, &[])?;
+                                return Ok(r.is_truthy());
+                            }
+                        }
+                    }
+                }
                 return Ok(builtins::type_matches(x, type_name_of_check(t)));
             };
             let Some(tc) = base_type_ref(interp, t)? else {
@@ -3427,12 +3762,14 @@ pub fn attr_get_opt(
                 // slot/attr reads survive class-weakref drops in
                 // long pytest flows (unraisable collector family).
                 None => {
-                    if let Some(v) = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new(name)))
-                    {
+                    // Issue #172: never hold the attrs guard across a
+                    // generic dict probe — the replayed values_eq can
+                    // re-lock this instance's attrs (self-keyed dict).
+                    let attrs = {
+                        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.clone()
+                    }; // attrs guard released here
+                    if let Some(v) = attrs.get(&Value::Str(PyString::new(name))) {
                         return Ok(Some(v));
                     }
                     return Ok(None);
@@ -3581,6 +3918,26 @@ pub fn attr_get_opt(
                 .get(&Value::Str(PyString::new("__ap_dict__")))
             {
                 if let Some(v) = d.get(&Value::Str(PyString::new(name.to_string()))) {
+                    return Ok(Some(v));
+                }
+            }
+            // gh #249 (S2 restore): the memoryview Opaque surface — released
+            // views raise the CPython ValueError; live views bind from
+            // buffers.rs. (The generic fallthrough returned Ok(None) ->
+            // AttributeError 'object' object, the alias regression's attr face.)
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+                if crate::buffers::is_released(obj)
+                    && !matches!(
+                        name,
+                        "release" | "__exit__" | "__enter__" | "__release_buffer__"
+                    )
+                {
+                    return Err(raise(
+                        "ValueError",
+                        "operation forbidden on released memoryview object",
+                    ));
+                }
+                if let Some(v) = crate::buffers::memoryview_attr(obj, o, name) {
                     return Ok(Some(v));
                 }
             }
@@ -3869,8 +4226,12 @@ fn instance_attr(
             );
         }
     }
-    // 02.04a (interp bug #4b): object's virtual methods answer on plain
-    // instances too (types.py: MethodWrapperType = type(object().__str__)).
+    // gh #260: __format__ answers on plain instances ONLY as a strict face —
+    // CPython Plain().__format__(spec) resolves object.__format__: the
+    // EMPTY spec returns str(self); any non-empty spec raises
+    // TypeError 'unsupported format string passed to Plain.__format__'
+    // (type name = the RECEIVER's class, not object). The marker call arm
+    // enforces both halves via format_value's strict gate.
     if t.name == "object"
         && matches!(
             name,
@@ -3878,6 +4239,9 @@ fn instance_attr(
                 // T1-d (twisted _deprecateAttribute): object.__setattr__ /
                 // object.__getattribute__ read off the object class.
                 | "__setattr__" | "__getattribute__"
+                // gh #260: strict object.__format__ face (empty spec ok,
+                // non-empty spec raises the receiver-named TypeError).
+                | "__format__"
         )
     {
         // 02.08 gap (s028): stable marker (see object_virtual_marker_cached).
@@ -3891,6 +4255,27 @@ fn instance_attr(
     if matches!(name, "__init_subclass__" | "__subclasshook__") {
         let f = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, format!("object.{name}"));
         return Ok(Value::Obj(f));
+    }
+    // gh #260: a PLAIN instance's __format__ (object.__format__ inherited,
+    // no class-dict entry anywhere in the MRO) is the STRICT face: the
+    // empty spec returns str(self); any non-empty spec raises
+    // TypeError 'unsupported format string passed to T.__format__'
+    // (T = the RECEIVER's class name). The marker call arm enforces both
+    // halves through format_value's strict gate.
+    if name == "__format__"
+        && !t
+            .mro
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.name != "object" && m.dict.get_str("__format__").is_some())
+    {
+        // gh #260: PARK the receiver (NOT the shared no-recv cached marker —
+        // a bare cached marker here leaves slice_parts empty and the call
+        // arm answers the SPEC as its subject).
+        let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "__object_virtual___format____");
+        *m.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![obj.clone()];
+        return Ok(Value::Obj(m));
     }
     // T2 (contextlib _BaseExitStack.__exit__): exception-chain dunders
     // must answer on every exception-typed value, defaulting to None.
@@ -3923,6 +4308,50 @@ fn instance_attr(
             name,
             interesting.join("\n")
         );
+    }
+    // gh #230: OSError-subclass instances (vendored SameFileError/Error
+    // chains defined at runtime) answer CPython's errno/strerror/filename/
+    // filename2 off the constructor args — CPython's OSError.__new__
+    // contract. The class-dict has no such members (they live on the C
+    // type), so this is the last-chance face before the AttributeError.
+    if matches!(name, "errno" | "strerror" | "filename" | "filename2") {
+        let mut cur = Some(t.clone());
+        let mut hops = 0;
+        let mut is_os_err = false;
+        while let Some(tt) = cur {
+            if tt.name == "OSError" {
+                is_os_err = true;
+                break;
+            }
+            hops += 1;
+            if hops > 12 {
+                break;
+            }
+            cur = tt.bases.first().cloned();
+        }
+        if is_os_err {
+            // ONE guard scope — the or_else closure re-locking while the
+            // first guard is alive deadlocks (std Mutex is non-reentrant).
+            let args_v = {
+                let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                a.get(&Value::Str(PyString::new("__args__")))
+                    .or_else(|| a.get(&Value::Str(PyString::new("args"))))
+            };
+            if let Some(args_v) = args_v {
+                let items: Vec<Value> = match args_v {
+                    Value::Tuple(t2) => t2.0.clone(),
+                    Value::List(l) => l.items().iter().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                let idx = match name {
+                    "errno" => 0,
+                    "strerror" => 1,
+                    "filename" => 2,
+                    _ => 3,
+                };
+                return Ok(items.get(idx).cloned().unwrap_or(Value::None));
+            }
+        }
     }
     Err(raise(
         "AttributeError",
@@ -4130,6 +4559,25 @@ fn class_attr_get(
                 items.push(class_value_for(&object_class(interp)));
             }
             return Ok(Value::Tuple(Gc::new(Tuple(items))));
+        }
+        "__base__" => {
+            // t5-exec leaf (gh #189 successor chain): numpy's
+            // _exceptions.py `_display_as_base` reads cls.__base__.__name__
+            // at module-exec time, and the numpy exec slot's npy_import
+            // ("numpy._core._exceptions") crossed this during the exec-slot
+            // walk. CPython semantics (typeobject.c): the FIRST base in
+            // __bases__; a direct base-less class (object itself) answers
+            // None. Serve the same fallback as __bases__ (an empty bases
+            // list means the direct base is object).
+            if t.name == "object" {
+                return Ok(Value::None);
+            }
+            let base = t
+                .bases
+                .first()
+                .map(class_value_for)
+                .unwrap_or_else(|| class_value_for(&object_class(interp)));
+            return Ok(base);
         }
         "__mro__" => {
             let items: Vec<Value> = t.mro.lock().unwrap().iter().map(class_value_for).collect();
@@ -4470,11 +4918,44 @@ pub fn attr_set_protocol(
     // creation: `member._value_ = value` where member is a str from
     // str.__new__) — v0 value model has no per-value storage; the write is
     // a documented no-op.
+    // gh #216 exception: the numbers-ABC members (real/imag/numerator/
+    // denominator/conjugate) are read-only descriptors on int/float/bool —
+    // CPython raises AttributeError "<type> object attribute '<name>' is
+    // read-only" ("attribute 'real' of 'float' objects is not writable" for
+    // float members per the 3.14.7 oracle). The enum-member escape
+    // (`_value_`, dunder names) stays a no-op.
     if matches!(
         obj,
         Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::Bytes(_)
     ) {
+        if matches!(
+            name,
+            "real" | "imag" | "numerator" | "denominator" | "conjugate"
+        ) && !name.starts_with("__")
+        {
+            return Err(raise(
+                "AttributeError",
+                format!(
+                    "'{}' object attribute '{}' is read-only",
+                    obj.type_name(),
+                    name
+                ),
+            ));
+        }
         return Ok(());
+    }
+    // gh #216: float members likewise read-only (different message shape).
+    if let Value::Float(_) = obj {
+        if matches!(
+            name,
+            "real" | "imag" | "numerator" | "denominator" | "conjugate"
+        ) && !name.starts_with("__")
+        {
+            return Err(raise(
+                "AttributeError",
+                format!("attribute '{name}' of 'float' objects is not writable"),
+            ));
+        }
     }
     // T1-d (attrs closure rewrite): cell objects with cell_contents writes
     // update the LIVE closure cell via the CELL_BACKING registry.
@@ -4783,10 +5264,18 @@ pub fn attr_set_protocol(
         // __suppress_context__/__traceback__) — stored in attrs so the
         // matching read arms (interp 9992 family) see them.
         Value::Obj(o) if o.kind == ap_obj::ObjKind::Exception => {
-            if matches!(
-                name,
-                "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
-            ) || name.starts_with("__ap_")
+            // gh #212 (copytree regression): CPython exceptions carry a
+            // __dict__ and accept ANY attribute write (shutil's
+            // _rmtree_safe_fd_step does `err.filename = path` before
+            // re-raising through onexc). Accept the OSError family's
+            // public face names into the instance dict alongside the
+            // chain dunders.
+            if matches!(name, "errno" | "strerror" | "filename" | "filename2")
+                || matches!(
+                    name,
+                    "__context__" | "__cause__" | "__suppress_context__" | "__traceback__"
+                )
+                || name.starts_with("__ap_")
             {
                 // W112: allow runtime bookkeeping dunders (__ap_tb__ and
                 // friends) on legacy Exception-kind instances. CPython
@@ -5362,6 +5851,30 @@ pub fn instantiate(
     // the interned module-type payload. Same allocation as the subclass path.
     let is_module_type =
         t.name == "module" || t.mro.lock().unwrap().iter().any(|b| b.name == "module");
+    // t5-addloop: a FOREIGN-TYPE class token (the to_value foreign arm's
+    // UserClass mint — numpy's np.int64 descr singletons et al) called with
+    // args. CPython constructs the scalar through the descr's metaclass
+    // tp_new; the pattern-side face stores the arg as the instance's
+    // __value__ (the same backing the GenericAlloc ce-instance arm parks)
+    // so the import chain's scalar constructions don't error out.
+    let is_foreign_class_token = new_f.is_none()
+        && init_f.is_none()
+        && !args.is_empty()
+        && matches!(cls, Value::Obj(vo) if ap_ce::state::is_foreign_type_class_value(vo));
+    if is_foreign_class_token {
+        let io = ap_obj::PyObject::new(ap_obj::ObjKind::UserInstance, t.name.clone());
+        *(io.type_ref.write().unwrap_or_else(|p| p.into_inner())) =
+            Some(std::sync::Arc::downgrade(t));
+        *(io.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t.clone());
+        if let Some(first) = args.first() {
+            let _ = io
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(PyString::new("__value__")), first.clone());
+        }
+        return Ok(Value::Obj(io));
+    }
     if is_module_type && new_f.is_none() && init_f.is_none() {
         // Allocate a REAL module object (six.moves must pass ObjKind::Module
         // checks in the importer's submodule adoption + attr protocol);
@@ -5393,7 +5906,16 @@ pub fn instantiate(
     // _DeprecatedProperty): tuple/list/set/str/dict/property subclasses
     // with NO user __new__/__init__ construct their backing builtin from
     // the args instead of erroring "takes no arguments".
-    if new_f.is_none() && init_f.is_none() && (!args.is_empty() || !kwargs.is_empty()) {
+    if new_f.is_none()
+        && init_f.is_none()
+        && (!args.is_empty()
+            || !kwargs.is_empty()
+            // gh #249: B() with NO args still builds the empty bytes
+            // payload (CPython: bytes() == b'').
+            || (args.is_empty()
+                && kwargs.is_empty()
+                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")))
+    {
         let builtin: Option<String> = t
             .dict
             .get(&Value::Str(PyString::new("__ap_builtin_base__")))
@@ -5447,6 +5969,9 @@ pub fn instantiate(
             // old [one]/[a,b,c,d,e] payload shapes left D(kwargs) with
             // payload None -> TypeError "takes no arguments".
             let payload = match args_eff.as_slice() {
+                // gh #249: bytes() with NO args is the empty buffer
+                // (CPython: B() == b'').
+                [] if builtin == "bytes" => Some(Value::Bytes(Gc::new(Vec::new()))),
                 [one] => Some(one.clone()),
                 [a, b, c, d, e] if !kwargs.iter().any(|_| true) => {
                     Some(Value::Tuple(Gc::new(Tuple(vec![
@@ -5462,11 +5987,21 @@ pub fn instantiate(
             };
             if let Some(p) = payload {
                 let built = match builtin.as_str() {
-                    "tuple" => match &p {
-                        Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
-                        Value::List(l) => Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec())))),
-                        _ => None,
-                    },
+                    // gh #222: tuple subclass ctor from ANY single iterable
+                    // (EntryPoints(tuple-genexpr) in importlib.metadata) —
+                    // route through builtin_tuple (drains generators/other
+                    // iterables like CPython tuple(x)).
+                    "tuple" => {
+                        crate::builtins::call_builtin(interp, "tuple", std::slice::from_ref(&p), &[])
+                            .ok()
+                            .or_else(|| match &p {
+                                Value::Tuple(tup) => Some(Value::Tuple(tup.clone())),
+                                Value::List(l) => {
+                                    Some(Value::Tuple(Gc::new(Tuple(l.items().to_vec()))))
+                                }
+                                _ => None,
+                            })
+                    }
                     "list" => crate::builtins::builtin_list(std::slice::from_ref(&p)).ok(),
                     "set" => {
                         crate::builtins::call_builtin(interp, "set", std::slice::from_ref(&p), &[])
@@ -5492,6 +6027,19 @@ pub fn instantiate(
                     "int" => {
                         crate::builtins::call_builtin(interp, "int", std::slice::from_ref(&p), &[])
                             .ok()
+                    }
+                    // gh #249: bytes subclasses construct like CPython
+                    // bytes(...) — B() empty, B(3) zero-fill, B([104,105])
+                    // ints, B('abc') TypeError, B(-1) ValueError. The error
+                    // cases must PROPAGATE (the .ok() swallow would leave
+                    // them silently succeeding with no payload).
+                    "bytes" => {
+                        Some(crate::builtins::call_builtin(
+                            interp,
+                            "bytes",
+                            std::slice::from_ref(&p),
+                            &[],
+                        )?)
                     }
                     // property(fget): the fget rides the descriptor.
                     "property" => {
@@ -5564,6 +6112,16 @@ pub fn instantiate(
                             .unwrap_or_else(|p| p.into_inner())
                             .set(Value::Str(PyString::new("__ap_int__")), v.clone());
                     }
+                    // gh #249: bytes-derived instances park the buffer under
+                    // __ap_bytes__ — isinstance(x, bytes) True, repr/eq/str
+                    // render the bytes payload (b'ab'), hash == bytes hash.
+                    if builtin == "bytes" {
+                        let _ = io
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(Value::Str(PyString::new("__ap_bytes__")), v.clone());
+                    }
                     let _ = io
                         .attrs
                         .lock()
@@ -5631,6 +6189,37 @@ pub fn instantiate(
             }
         }
         // isinstance(obj, cls) decides whether __init__ runs (S-03-06).
+        // gh #249: the BYTES mirror of the str shim above — a bytes-derived
+        // class whose __new__ built the instance via bytes.__new__(cls, v)
+        // must carry the payload (CPython: bytes.__new__ stores it). The
+        // B2/F1 str shim parks __ap_str__; park __ap_bytes__ here when the
+        // super().__new__ re-entry left the payload unparked.
+        if let Value::Obj(io) = &obj {
+            if io.kind == ap_obj::ObjKind::UserInstance
+                && t.mro.lock().unwrap().iter().any(|m| m.name == "bytes")
+                && io
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("__ap_bytes__")))
+                    .is_none()
+            {
+                let data = match args.first() {
+                    Some(Value::Bytes(b)) => Some(Value::Bytes(b.clone())),
+                    Some(Value::Str(s)) => Some(Value::Bytes(Gc::new(
+                        s.as_str().as_bytes().to_vec(),
+                    ))),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    let _ = io
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(Value::Str(PyString::new("__ap_bytes__")), data);
+                }
+            }
+        }
         if value_isinstance(interp, &obj, cls)? {
             if let Some(inf) = &init_f {
                 let mut init_args: Vec<Value> = vec![obj.clone()];

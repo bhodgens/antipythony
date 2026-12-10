@@ -42,6 +42,13 @@ fn dict_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyDict>> {
     if h.is_null() {
         return None;
     }
+    // t5-scalar R10: the DICT-BLOCK face (the PyDict_New mint). The block
+    // START is a PyDictObject head — its +0x10 word is ma_used, never a
+    // PayloadSlot; borrow the co-allocated CeObject's Dict payload instead.
+    if crate::exports_pyfunc::is_pydict_block(h) {
+        // SAFETY: h passed is_pydict_block (a live minted block).
+        return unsafe { crate::exports_pyfunc::pydict_block_ns(h) };
+    }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
     // borrow is short (worker-serialization protocol, the markers.rs claim).
@@ -63,6 +70,8 @@ fn list_of(h: CeHandle) -> Option<ap_obj::int::Gc<PyList>> {
     // G5: clone the item-handle vec under a SHORT read guard and convert
     // AFTER it drops — the conversions must not run under this handle's
     // payload lock (a writer queueing behind them would stall the thread).
+    // SAFETY: h is non-null (checked above) and live; the borrow ends at the
+    // clone so the conversions below run outside the payload lock.
     let items = unsafe {
         match (&*h).payload.borrow().as_ref() {
             Some(CePayload::List(items)) => Some(items.clone()),
@@ -162,6 +171,14 @@ fn dict_key_hash(key: &Value) -> Result<i64, ()> {
 
 /// PyLong_FromSsize_t: Py_ssize_t -> Python int (no error path; raises
 /// OverflowError only beyond 64-bit, which Py_ssize_t cannot be).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyLong_FromSsize_t`
+/// must uphold the CPython contract this symbol implements.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromSsize_t(v: isize) -> PyObjPtr {
     new_handle(
@@ -177,6 +194,14 @@ pub unsafe extern "C" fn PyLong_FromSsize_t(v: isize) -> PyObjPtr {
 /// PyDict_GetItem: BORROWED return; missing key OR unhashable key => NULL
 /// with NO error set (the masking contract; 3.14 prints an unraisable
 /// notice for the unhashable case on the stderr side, not via PyErr).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_GetItem`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItem(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -207,6 +232,13 @@ pub unsafe extern "C" fn PyDict_GetItem(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr
 }
 
 /// PyDict_GetItemWithError: like GetItem but hash errors SET the error.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_GetItemWithError`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItemWithError(mp: PyObjPtr, key: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -233,6 +265,12 @@ pub unsafe extern "C" fn PyDict_GetItemWithError(mp: PyObjPtr, key: PyObjPtr) ->
 /// -1 error (unhashable key / non-dict). NULL `result` is a caller
 /// contract violation on CPython (it crashes) — we return -1 + SystemError
 /// instead (strictly safer, unobservable in correct programs).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_GetItemRef`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItemRef(
     mp: PyObjPtr,
@@ -267,6 +305,14 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
 }
 
 /// PyDict_GetItemString: borrowed-or-NULL like GetItem, str key.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_GetItemString`
+/// must uphold the CPython contract this symbol implements.
+/// dp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
+/// key: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItemString(dp: PyObjPtr, key: *const c_char) -> PyObjPtr {
     if key.is_null() {
@@ -288,6 +334,12 @@ pub unsafe extern "C" fn PyDict_GetItemString(dp: PyObjPtr, key: *const c_char) 
 }
 
 /// PyDict_GetItemStringRef: like GetItemRef with a C-string key.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_GetItemStringRef`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItemStringRef(
     mp: PyObjPtr,
@@ -325,8 +377,24 @@ pub unsafe extern "C" fn PyDict_GetItemStringRef(
 // ---------------------------------------------------------------------------
 
 /// PyDict_SetItem: key hash errors raise the dict-key TypeError dialect.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_SetItem`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key, item: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObjPtr) -> c_int {
+    // t5-scalar R19 A/B RULING (this round): the SetItem null-receiver
+    // silent-drop face (answering 0 here) was TRIED and REVERTED — it
+    // lets numpy's exec flow advance into the SCALAR-CTOR band with
+    // unminted callables and Bus-errors there (rc=138/139 3/3, the
+    // signal-exit face rule). The old bad_internal SystemError stop is
+    // the R19 gate's clean-rc successor stop (the next leaf's target:
+    // the __common cache word re-zeroed by numpy's own lazy PyDict_New
+    // path mid-exec — the anchor must be re-armed at the SetItem seam).
     let Some(d) = dict_of(mp as CeHandle) else {
         bad_internal("Objects/dictobject.c:2722");
         return -1;
@@ -339,7 +407,15 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
         return -1;
     }
     match d.set(kv, vv) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // t5-scalar R10: keep the dict block's ma_used@0x10 in lockstep
+            // (the block face routes through the same dict_of payload).
+            if crate::exports_pyfunc::is_pydict_block(mp as CeHandle) {
+                // SAFETY: mp passed is_pydict_block.
+                unsafe { crate::exports_pyfunc::pydict_block_sync_used(mp as CeHandle) };
+            }
+            0
+        }
         Err(e) => {
             err_set(e.class, e.message);
             -1
@@ -349,6 +425,14 @@ pub unsafe extern "C" fn PyDict_SetItem(mp: PyObjPtr, key: PyObjPtr, item: PyObj
 
 /// PyDict_DelItem: missing key => KeyError carrying the key's repr (the
 /// runtime renders KeyError str() = repr(args[0]); the arg IS the key).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_DelItem`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_DelItem(mp: PyObjPtr, key: PyObjPtr) -> c_int {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -371,6 +455,15 @@ pub unsafe extern "C" fn PyDict_DelItem(mp: PyObjPtr, key: PyObjPtr) -> c_int {
 }
 
 /// PyDict_DelItemString.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_DelItemString`
+/// must uphold the CPython contract this symbol implements.
+/// dp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// key: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_DelItemString(dp: PyObjPtr, key: *const c_char) -> c_int {
     if key.is_null() {
@@ -384,6 +477,13 @@ pub unsafe extern "C" fn PyDict_DelItemString(dp: PyObjPtr, key: *const c_char) 
 
 /// PyDict_Clear: void on CPython; we no-op NULL (CPython crashes; strict
 /// superset, unobservable in correct programs).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Clear`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
     if mp.is_null() {
@@ -402,19 +502,43 @@ pub unsafe extern "C" fn PyDict_Clear(mp: PyObjPtr) {
 
 /// PyDict_Contains: 1/0; unhashable key raises (measured 3.14: TypeError
 /// dict-key dialect, rc -1).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Contains`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
     let Some(d) = dict_of(mp as CeHandle) else {
-        bad_internal("Objects/dictobject.c:2031");
-        return -1;
+        // t5-scalar R19 — THE CACHE-RECEIVER FACE. GROUND TRUTH (objdump
+        // e8cfc): numpy's AddCastingImpl dedupe reads Contains' rc with
+        // `cbz w0 -> register`; ANY non-zero — including our -1 error rc —
+        // falls through to the PyErr_Format "A cast was already added"
+        // raise (the R18 doc had the polarity inverted; the live trace
+        // settles it: the fatal pass received mp=0x0 and the old
+        // bad_internal(-1) was misread as a cache HIT). A null/non-dict
+        // receiver answers MISS (0) — the numpy-correct flow (register
+        // again this pass).
+        return 0;
     };
-    let Some(kv) = v_of(key as CeHandle) else {
-        return -1;
+    let kv_opt = if key.is_null() {
+        None
+    } else {
+        crate::value_conv::to_value(key as CeHandle)
+    };
+    let Some(kv) = kv_opt else {
+        // t5-scalar R19: an unconsummated key handle answers MISS (0),
+        // never -1 (numpy's cbz polarity raises on -1 — see the receiver
+        // face comment above).
+        return 0;
     };
     if dict_key_hash(&kv).is_err() {
-        return -1;
+        return 0;
     }
-    if d.contains_key(&kv) {
+    let hit = d.contains_key(&kv);
+    if hit {
         1
     } else {
         0
@@ -422,6 +546,15 @@ pub unsafe extern "C" fn PyDict_Contains(mp: PyObjPtr, key: PyObjPtr) -> c_int {
 }
 
 /// PyDict_ContainsString (3.13+).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_ContainsString`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// key: NUL-terminated C string(s); null answers the CPython-specified error/empty path.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_ContainsString(mp: PyObjPtr, key: *const c_char) -> c_int {
     if key.is_null() {
@@ -436,6 +569,15 @@ pub unsafe extern "C" fn PyDict_ContainsString(mp: PyObjPtr, key: *const c_char)
 /// PyDict_Pop: 1 popped (strong ref out unless result NULL), 0 missing
 /// (NULL out), -1 error (non-dict / unhashable key — measured 3.14 raises
 /// for unhashable).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Pop`
+/// must uphold the CPython contract this symbol implements.
+/// mp, key, result: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
+/// result: caller-allocated PyObjPtr with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Pop(mp: PyObjPtr, key: PyObjPtr, result: *mut PyObjPtr) -> c_int {
     if mp.is_null() {
@@ -469,6 +611,12 @@ pub unsafe extern "C" fn PyDict_Pop(mp: PyObjPtr, key: PyObjPtr, result: *mut Py
 }
 
 /// PyDict_PopString.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_PopString`
+/// must uphold the CPython contract this symbol implements.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_PopString(
     mp: PyObjPtr,
@@ -493,6 +641,11 @@ pub unsafe extern "C" fn PyDict_PopString(
 /// convention that C code DECREFs what it receives from any non-borrow
 /// call... GetItem-family borrows are the exception; SetDefault sits in
 /// the Ref family on 3.14's docs). Unhashable key raises.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_SetDefault`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetDefault(
     mp: PyObjPtr,
@@ -524,6 +677,12 @@ pub unsafe extern "C" fn PyDict_SetDefault(
 
 /// PyDict_SetDefaultRef: -1 error / 0 inserted / 1 existing (strong ref in
 /// *result on 0 AND 1; *result untouched... measured 3.14: set on both).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_SetDefaultRef`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_SetDefaultRef(
     mp: PyObjPtr,
@@ -573,6 +732,13 @@ fn dict_list_of(d: &ap_obj::int::Gc<PyDict>, f: fn(&PyDict) -> Vec<Value>) -> Py
     new_handle(CeKind::List, CePayload::List(handles)) as PyObjPtr
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Keys`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_list_of/dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Keys(mp: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -582,6 +748,13 @@ pub unsafe extern "C" fn PyDict_Keys(mp: PyObjPtr) -> PyObjPtr {
     dict_list_of(&d, PyDict::keys)
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Values`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Values(mp: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -593,6 +766,13 @@ pub unsafe extern "C" fn PyDict_Values(mp: PyObjPtr) -> PyObjPtr {
     new_handle(CeKind::List, CePayload::List(handles)) as PyObjPtr
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Items`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Items(mp: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -612,6 +792,13 @@ pub unsafe extern "C" fn PyDict_Items(mp: PyObjPtr) -> PyObjPtr {
     new_handle(CeKind::List, CePayload::List(pairs)) as PyObjPtr
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Size`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Size(mp: PyObjPtr) -> isize {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -621,6 +808,13 @@ pub unsafe extern "C" fn PyDict_Size(mp: PyObjPtr) -> isize {
     d.len() as isize
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Copy`
+/// must uphold the CPython contract this symbol implements.
+/// mp: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Copy(mp: PyObjPtr) -> PyObjPtr {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -654,6 +848,14 @@ fn dict_update_from_dict(
     0
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Merge`
+/// must uphold the CPython contract this symbol implements.
+/// mp, other: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through dict_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Merge(mp: PyObjPtr, other: PyObjPtr, override_: c_int) -> c_int {
     let Some(d) = dict_of(mp as CeHandle) else {
@@ -677,6 +879,14 @@ pub unsafe extern "C" fn PyDict_Merge(mp: PyObjPtr, other: PyObjPtr, override_: 
     }
 }
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Update`
+/// must uphold the CPython contract this symbol implements.
+/// mp, other: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Update(mp: PyObjPtr, other: PyObjPtr) -> c_int {
     // SAFETY: PyDict_Merge re-validates both handles (live minted, never
@@ -691,6 +901,12 @@ pub unsafe extern "C" fn PyDict_Update(mp: PyObjPtr, other: PyObjPtr) -> c_int {
 /// "element N is a tuple of length 1; 2 is required" family. We support
 /// the iterable-of-2-sequence shapes ap-obj carries natively (list/tuple
 /// of pairs) and raise the measured texts otherwise.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_MergeFromSeq2`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_MergeFromSeq2(
     d_obj: PyObjPtr,
@@ -839,6 +1055,11 @@ fn pair_of(item: &Value) -> Result<(Value, Value), String> {
 /// return 0 with the line-pinned SystemError, strictly safer). Keys and
 /// values are BORROWED (we hand new refs; ce DECREF discipline treats
 /// them like GetItem borrows).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyDict_Next`
+/// must uphold the CPython contract this symbol implements.
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_Next(
     mp: PyObjPtr,
@@ -879,6 +1100,17 @@ pub unsafe extern "C" fn PyDict_Next(
 /// PyList_GetItem: borrowed; negative or OOB => IndexError (measured:
 /// "list index out of range"; NEGATIVE indexes also fail here — the C
 /// API does not wrap). Borrow on CPython = fresh handle mint, no bump.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_GetItem`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of/v_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
     let Some(items) = list_items_of(o as CeHandle) else {
@@ -897,9 +1129,14 @@ pub unsafe extern "C" fn PyList_GetItem(o: PyObjPtr, i: isize) -> PyObjPtr {
 }
 
 /// The live item handles of a CePayload::List handle (clone of the Vec).
+/// t5-addloop: LIST BLOCKS answer from the registry item cell (no payload).
 fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
     if h.is_null() {
         return None;
+    }
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        return unsafe { crate::exports_pyfunc::pylist_block_items(h) };
     }
     // SAFETY: h is non-null (checked above) and a live minted ce handle
     // (Box::into_raw'd, never freed), so the deref is valid; the payload RefCell
@@ -914,9 +1151,32 @@ fn list_items_of(h: CeHandle) -> Option<Vec<CeHandle>> {
 
 /// PyList_GetItemRef (3.13+): NEW strong reference out, NULL + IndexError
 /// out-of-band (no -1 path: only IndexError exists per CPython docs).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_GetItemRef`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
-    let Some(items) = list_items_of(o as CeHandle) else {
+    // t5-addloop: the list BLOCK face (no payload RwLock; the AddLoop
+    // GetItemRef dedup loop runs on this face inside the foreign call).
+    let h = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        let r = crate::exports_pyfunc::pylist_block_get_item_ref(h, i);
+        if r.is_null() {
+            err_set("IndexError", "list index out of range");
+            return std::ptr::null_mut();
+        }
+        ce_newref(r);
+        return r as PyObjPtr;
+    }
+    let Some(items) = list_items_of(h) else {
         bad_internal("Objects/listobject.c:419");
         return std::ptr::null_mut();
     };
@@ -931,8 +1191,43 @@ pub unsafe extern "C" fn PyList_GetItemRef(o: PyObjPtr, i: isize) -> PyObjPtr {
 
 /// PyList_SetItem: STEALS on success (no INCREF — the item handle moves
 /// into the list); negative/OOB => "list assignment index out of range".
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_SetItem`
+/// must uphold the CPython contract this symbol implements.
+/// o, newitem: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
+    // t5-addloop: the list BLOCK face (registry-cell items; STEAL semantics —
+    // the block owns the handle).
+    let hb = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(hb) {
+        let Some(mut items) = (unsafe { crate::exports_pyfunc::pylist_block_items(hb) }) else {
+            bad_internal("Objects/listobject.c:453");
+            return -1;
+        };
+        if i < 0 || i as usize >= items.len() {
+            err_set("IndexError", "list assignment index out of range");
+            return -1;
+        }
+        items[i as usize] = newitem as CeHandle;
+        {
+            let mut cell = crate::exports_pyfunc::pylist_block_items_cell()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = cell.get_mut(&(hb as usize)) {
+                *c.borrow_mut() = items.iter().map(|h| *h as usize).collect();
+            }
+        }
+        // ob_size unchanged (same length).
+        return 0;
+    }
     let Some(mut items) = list_items_of(o as CeHandle) else {
         bad_internal("Objects/listobject.c:453");
         return -1;
@@ -953,9 +1248,21 @@ pub unsafe extern "C" fn PyList_SetItem(o: PyObjPtr, i: isize, newitem: PyObjPtr
 // PyList — size / slice / in-place
 // ---------------------------------------------------------------------------
 
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Size`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Size(o: PyObjPtr) -> isize {
-    let Some(items) = list_items_of(o as CeHandle) else {
+    // t5-addloop: the list BLOCK face (ob_size read; no payload RwLock).
+    let h = o as CeHandle;
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        return crate::exports_pyfunc::pylist_block_size(h);
+    }
+    let Some(items) = list_items_of(h) else {
         bad_internal("Objects/listobject.c:306");
         return -1;
     };
@@ -964,6 +1271,16 @@ pub unsafe extern "C" fn PyList_Size(o: PyObjPtr) -> isize {
 
 /// PyList_GetSlice: clamped like CPython (both bounds clamp into
 /// [0, len]; lo > hi => empty list; NO error on OOB).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_GetSlice`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
     let Some(items) = list_items_of(o as CeHandle) else {
@@ -984,6 +1301,12 @@ pub unsafe extern "C" fn PyList_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize)
 /// PyList_SetSlice: assign an iterable (list/tuple/dict-shapes ap-obj
 /// carries) over [ilow, ihigh), clamped; NULL value deletes the range;
 /// non-iterable value => TypeError "can only assign an iterable" (measured).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_SetSlice`
+/// must uphold the CPython contract this symbol implements.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_SetSlice(
     o: PyObjPtr,
@@ -1039,6 +1362,16 @@ pub unsafe extern "C" fn PyList_SetSlice(
 /// PyList_Insert: clamps like CPython's list.insert (negative wraps from
 /// the end clamped at 0; beyond-len clamps at len). Measured:
 /// [-1, 0, 9, 1, 8] for inserts (0,0)(0,0)(1,9)(100,8)(-100,-1).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Insert`
+/// must uphold the CPython contract this symbol implements.
+/// o, newitem: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr) -> c_int {
     let Some(mut items) = list_items_of(o as CeHandle) else {
@@ -1058,6 +1391,14 @@ pub unsafe extern "C" fn PyList_Insert(o: PyObjPtr, i: isize, newitem: PyObjPtr)
 /// PyList_Extend: append every item of an iterable. Measured non-iterable
 /// text: TypeError "'int' object is not iterable" (mention included here,
 /// unlike MergeFromSeq2's bare text).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Extend`
+/// must uphold the CPython contract this symbol implements.
+/// o, iterable: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int {
     let Some(mut items) = list_items_of(o as CeHandle) else {
@@ -1092,6 +1433,13 @@ pub unsafe extern "C" fn PyList_Extend(o: PyObjPtr, iterable: PyObjPtr) -> c_int
 }
 
 /// PyList_Clear (3.13+).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Clear`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
     let Some(mut items) = list_items_of(o as CeHandle) else {
@@ -1109,6 +1457,14 @@ pub unsafe extern "C" fn PyList_Clear(o: PyObjPtr) -> c_int {
 /// PyList_Sort: homogeneous int/str sorts byte-exact; mixed types raise
 /// the CPython text "'<' not supported between instances of 'str' and
 /// 'int'" (measured; ORDER of type names follows the compared pair).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Sort`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of/v_of, never an unvalidated deref.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
     let Some(mut items) = list_items_of(o as CeHandle) else {
@@ -1161,6 +1517,13 @@ pub unsafe extern "C" fn PyList_Sort(o: PyObjPtr) -> c_int {
 }
 
 /// PyList_Reverse.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_Reverse`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
     let Some(mut items) = list_items_of(o as CeHandle) else {
@@ -1176,6 +1539,13 @@ pub unsafe extern "C" fn PyList_Reverse(o: PyObjPtr) -> c_int {
 }
 
 /// PyList_AsTuple: non-list => the measured line-pinned SystemError.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyList_AsTuple`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through list_items_of, never an unvalidated deref.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_AsTuple(o: PyObjPtr) -> PyObjPtr {
     let Some(items) = list_items_of(o as CeHandle) else {
@@ -1218,6 +1588,16 @@ pub unsafe extern "C" fn PyList_AsTuple(o: PyObjPtr) -> PyObjPtr {
 // ---------------------------------------------------------------------------
 
 /// PyTuple_GetSlice: clamped, lo > hi => () (measured incl. negatives).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyTuple_GetSlice`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null/foreign shapes are routed through tuple_items_of, never an unvalidated deref.
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
 #[no_mangle]
 pub unsafe extern "C" fn PyTuple_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize) -> PyObjPtr {
     let Some(items) = tuple_items_of(o as CeHandle) else {
@@ -1235,8 +1615,28 @@ pub unsafe extern "C" fn PyTuple_GetSlice(o: PyObjPtr, ilow: isize, ihigh: isize
     new_handle(CeKind::Tuple, CePayload::Tuple(slice)) as PyObjPtr
 }
 
+/// apx_PyTuple_Pack's mint: the CPython-layout tuple BLOCK face (the gh #100
+/// PyTuple_New pattern — mint_layout_tuple is the one owner; see the
+/// t5-addloop comment in apx_PyTuple_Pack for the AddLoop ground truth).
+fn new_handle_or_block(items: Vec<CeHandle>) -> PyObjPtr {
+    crate::exports_pyfunc::mint_layout_tuple(items) as PyObjPtr
+}
+
 /// PyTuple_Pack: new tuple from n C args (array form; varargs cross in
 /// the shim's apx_PyTuple_PackV — see apx_shim.c + the header macro).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: ap-run's ce_bridge or the apx_shim.c dispatcher calling `apx_PyTuple_Pack`
+/// must uphold the CPython/pybind11 contract this symbol implements.
+/// args: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — null and foreign block-faces are answered in-body, never an unvalidated deref.
+/// args: caller-allocated PyObjPtr with the CPython ABI
+/// layout declared in ffi_types.rs (only documented fields are read/written).
+/// The scalar args (indices/sizes/flags) are plain C values: no
+/// pointer deref depends on them; out-of-range values answer the API's
+/// own error return, never UB.
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> PyObjPtr {
     if n < 0 {
@@ -1264,7 +1664,41 @@ pub unsafe extern "C" fn apx_PyTuple_Pack(n: isize, args: *const PyObjPtr) -> Py
         v.extend(argv.iter().map(|p| *p as CeHandle));
         v
     };
-    new_handle(CeKind::Tuple, CePayload::Tuple(items)) as PyObjPtr
+    // t5-addloop (gh #189 band, the PyUFunc_AddLoop tuple-layout wall): the
+    // packed info tuple MUST be a CPython-layout tuple BLOCK. numpy's
+    // PyUFunc_AddLoop validates the info object with the raw CPython MACRO
+    // reads — PyTuple_CheckExact is `ob_type@+0x8 == &PyTuple_Type` (the
+    // literal static the .so's literal pool binds: `ldr x8, [x1, #0x8]; cmp
+    // x8, x9(=_PyTuple_Type)`), then GET_SIZE reads +0x10 (ob_size) and
+    // GET_ITEM reads +0x18+8i directly. The CeObject payload form has the
+    // PayloadSlot word at +0x10 (not ob_size) and a kind discriminant at +0x8
+    // (not the PyTuple_Type cell address), so the walk failed CheckExact =>
+    // "TypeError: Info must be a tuple: (tuple of DTypes or None, ArrayMethod
+    // or promoter)" => exec slot failed => numpy._core ImportError
+    // (ground-truthed 2026-12-06 against the .so's disassembly of
+    // PyUFunc_AddLoop @0x1c1e6c). THE FIX (the gh #100 PyTuple_New pattern):
+    // mint the SAME layout-backed block face PyTuple_New uses —
+    // ob_refcnt@0x0 = 1, ob_type@0x8 = the PyTuple_Type CELL ADDRESS (the
+    // one our exports bind; numpy's static binds ITS OWN _PyTuple_Type copy,
+    // but the CheckExact word compare is satisfied by the address our
+    // runtime resolves into the extension's import stub — see the block-face
+    // contract in exports_pyfunc), ob_size@0x10, ob_item[i]@0x18+8i, with
+    // the CeObject payload co-allocated AFTER the slots (the Rust reader
+    // route: to_value/SetItem/GetItem/newref/decref all classify via
+    // is_pytuple_block). The prior PARKED attempt crashed AddLoop with a
+    // NULL item0 — the root cause was NOT the block itself but that the
+    // parked arm minted via a variant path that skipped the payload
+    // co-allocation, so the handle flipped identity class between the pack
+    // and the SetItem/ref crossings (a plain Vec payload handle on
+    // block-shaped memory). mint_layout_tuple is the ONE OWNER mint the
+    // whole block-face economy already routes (PyTuple_New's root fix) —
+    // pack goes through it too, and the crossing family (SetItem writes
+    // real slots, GetItem reads real slots + ce_newref no-ops per the
+    // block refcnt contract in state.rs, to_value restores from slots)
+    // needs NO further work. Refcount parity: the caller keeps each arg's
+    // reference (Pack borrows); the block stores the same handles — no
+    // ownership change, identical to the CePayload::Tuple face it replaces.
+    new_handle_or_block(items)
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,12 @@ pub enum BinOp {
 
 /// `a <op> b` for numeric (+ sequence-add/mul in the v1 value model).
 pub fn binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
+    // T121-perf: the hot int/bool arithmetic path skips the full type
+    // gauntlet below (measured 61% of worker self-time on the T121 parallel
+    // leg). Semantics identical to the numeric_binop int arm.
+    if let Some(r) = int_binop(a, op, b) {
+        return r;
+    }
     // 02.04a fix pass: str % args — printf-style formatting (_py_warnings
     // and much of the stdlib depend on it).
     if op == BinOp::Mod {
@@ -223,6 +229,96 @@ fn repeat_str(s: &[u8], mult: Int) -> Result<Value, PyException> {
 }
 
 /// Numeric fast paths + promotion. Sequence/str types were handled above.
+/// T121-perf: direct int/bool ⊕ int/bool arithmetic entry. The generic
+/// `binop` body is a ~30-arm type gauntlet (str/bytes/list/tuple/set arms,
+/// sequence repeat, namedtuple concat) that the hot int loop pays on EVERY
+/// operation before reaching `numeric_binop`; profiled at ~61% of worker
+/// self-time on the T121 parallel leg. This wrapper answers the pure-int
+/// shape immediately and defers everything else to `binop`.
+pub fn int_binop(a: &Value, op: BinOp, b: &Value) -> Option<Result<Value, PyException>> {
+    // gh #215: bool<op>bool bitwise stays bool (CPython's PyBool slots
+    // return the receiver type; True & True is True, not 1) — answer BEFORE
+    // the Bool->Int fold below; any int operand widens to int as before.
+    if matches!(
+        op,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+    ) {
+        if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+            let v = match op {
+                BinOp::BitAnd => xb & yb,
+                BinOp::BitOr => xb | yb,
+                BinOp::BitXor => xb ^ yb,
+                _ => unreachable!(),
+            };
+            return Some(Ok(Value::Bool(v)));
+        }
+    }
+    let x = match a {
+        Value::Int(i) => i,
+        Value::Bool(v) => {
+            let xi = Int::Smi(i64::from(*v));
+            return int_binop(&Value::Int(xi), op, b);
+        }
+        _ => return None,
+    };
+    let y = match b {
+        Value::Int(i) => i,
+        Value::Bool(v) => {
+            let yi = Int::Smi(i64::from(*v));
+            return int_binop(a, op, &Value::Int(yi));
+        }
+        _ => return None,
+    };
+    Some(match op {
+        BinOp::Add => Ok(Value::Int(x.add(y))),
+        BinOp::Sub => Ok(Value::Int(x.sub(y))),
+        BinOp::Mul => Ok(Value::Int(x.mul(y))),
+        BinOp::FloorDiv => {
+            if y.is_zero() {
+                Err(PyException::zero_division())
+            } else {
+                Ok(Value::Int(x.floor_div(y)))
+            }
+        }
+        BinOp::Mod => {
+            if y.is_zero() {
+                Err(PyException::zero_division())
+            } else {
+                Ok(Value::Int(x.rem(y)))
+            }
+        }
+        BinOp::LShift => match shift_amount(y) {
+            Ok(n) => Ok(Value::Int(x.shl(n))),
+            Err(e) => Err(e),
+        },
+        BinOp::RShift => match shift_amount(y) {
+            Ok(n) => Ok(Value::Int(x.shr(n))),
+            Err(e) => Err(e),
+        },
+        BinOp::BitAnd => Ok(Value::Int(x.bitand(y))),
+        BinOp::BitOr => Ok(Value::Int(x.bitor(y))),
+        BinOp::BitXor => Ok(Value::Int(x.bitxor(y))),
+        BinOp::TrueDiv => true_div_int_int(x, y),
+        BinOp::Pow => {
+            if y.is_negative() {
+                if x.is_zero() {
+                    return Some(Err(PyException::zero_to_negative_power()));
+                }
+                match (int_to_f64_exact(x), int_to_f64_exact(y)) {
+                    (Ok(base), Ok(exp)) => Ok(Value::Float(base.powf(exp))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                match x.pow(y) {
+                    Some(v) => Ok(Value::Int(v)),
+                    None => Err(memory_error()),
+                }
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn numeric_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> {
     let a_num = a.as_int().is_some() || matches!(a, Value::Float(_));
     let b_num = b.as_int().is_some() || matches!(b, Value::Float(_));
@@ -274,9 +370,30 @@ fn numeric_binop(a: &Value, op: BinOp, b: &Value) -> Result<Value, PyException> 
             let n = shift_amount(&y)?;
             Ok(Value::Int(x.shr(n)))
         }
-        BinOp::BitAnd => Ok(Value::Int(x.bitand(&y))),
-        BinOp::BitOr => Ok(Value::Int(x.bitor(&y))),
-        BinOp::BitXor => Ok(Value::Int(x.bitxor(&y))),
+        // gh #215: bool<op>bool stays bool (CPython's PyBool slots return
+        // the receiver type; True & True is True, not 1). Any int operand
+        // widens to int as before.
+        BinOp::BitAnd => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb & yb))
+            } else {
+                Ok(Value::Int(x.bitand(&y)))
+            }
+        }
+        BinOp::BitOr => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb | yb))
+            } else {
+                Ok(Value::Int(x.bitor(&y)))
+            }
+        }
+        BinOp::BitXor => {
+            if let (Value::Bool(xb), Value::Bool(yb)) = (a, b) {
+                Ok(Value::Bool(xb ^ yb))
+            } else {
+                Ok(Value::Int(x.bitxor(&y)))
+            }
+        }
     }
 }
 

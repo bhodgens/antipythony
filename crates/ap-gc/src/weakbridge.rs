@@ -8,6 +8,27 @@
 //!
 //! All calls are collector-context only: the bridge implementations run on
 //! the interpreter thread (single-threaded v0) and never re-enter collect().
+//!
+//! Issue #173: since the 02.09b flip ANY worker thread can run a collect.
+//! The bridge stays thread_local — worker threads never install it — and
+//! `collect_gen_inner` refuses to sweep rows through a MISSING bridge
+//! (`bridge_installed()` false): the sweep would drop registry rows + mark
+//! FINALIZED_ADDRS while `call_del_finalizer` / `fire_dead_weakrefs`
+//! silently no-op, permanently losing the finalizer/callback (the object
+//! is never revisited). Bridge-less passes DEFER the Python-observable
+//! teardown rows (unfired `__del__`/capsule targets + targets of live
+//! callback-bearing weakrefs): they stay registered, excluded from
+//! GARBAGE_NOW, and the bridge-owner thread's next pass fires them
+//! exactly once, same-pass, preserving the gc001-gc008 ordering contract.
+//! Plain garbage (no `__del__`, no callback weakref) still sweeps on any
+//! thread, so workers keep reclaiming the bulk. (Why not a process-global
+//! bridge, the issue's option (a): ap-run's fire seam reads THREAD-LOCAL
+//! `WEAK_TOKENS` / `FINALIZERS` tables (gcsupport.rs:53-57) — a worker
+//! firing a global bridge would still miss every callback whose token
+//! lives on another thread, so (a) cannot fix the weakref half without
+//! additionally globalizing those tables; and (a) relocates arbitrary user
+//! Python (`__del__`, sys.unraisablehook, gc.callbacks) onto whatever
+//! thread won the pass, breaking this module's stated bridge contract.)
 
 use ap_obj::value::Value;
 use std::cell::RefCell;
@@ -81,6 +102,21 @@ thread_local! {
     static BRIDGE: RefCell<Bridge> = RefCell::new(Bridge::default());
 }
 
+/// Issue #173: has ANY thread installed a bridge in this process? The
+/// no-bridge deferral gate (gcmod step 2) only protects a real
+/// interpreter: in a pure ap-gc process (probe/eval bins install the
+/// registration hook WITHOUT a bridge — gcsupport::install_hook_public)
+/// nothing would ever fire a finalizer pre- OR post-flip, and deferring
+/// would only leak the rows. When this reads false the gate stays inert
+/// (legacy sweep-anywhere behavior); once an interpreter installs its
+/// bridge, bridge-less threads defer teardown-bearing rows to it.
+static ANY_BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Issue #173: has any thread installed a finalizer/callback bridge?
+pub(crate) fn any_bridge_installed() -> bool {
+    ANY_BRIDGE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Install the bridge (ap-run::run_module, once per run).
 pub fn set_bridge(
     sys_modules: SysModulesFn,
@@ -97,6 +133,7 @@ pub fn set_bridge(
         b.call_callback = Some(call_callback);
         b.fire_weakrefs = Some(fire_weakrefs);
     });
+    ANY_BRIDGE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Plan 10 S2 slice 2: install the capsule-destructor seam (separate
@@ -161,6 +198,19 @@ pub(crate) fn fire_dead_weakrefs() {
     if let Some(f) = BRIDGE.with(|b| b.borrow().fire_weakrefs) {
         f();
     }
+}
+
+/// Issue #173: does THIS thread own ANY finalizer/callback seam? The
+/// collector defers Python-observable teardown surfaces (unfired `__del__`
+/// rows, live callback-bearing weakref targets) to a thread that answers
+/// true — see gcmod's collect_gen_inner step-2 gate. Worker threads
+/// (ap-run's install_worker_thread never calls set_bridge) answer false;
+/// the ap-run interpreter thread (gcsupport::install) answers true.
+pub fn bridge_installed() -> bool {
+    BRIDGE.with(|b| {
+        let g = b.borrow();
+        g.call_del.is_some() || g.fire_weakrefs.is_some() || g.capsule_fire.is_some()
+    })
 }
 
 #[cfg(test)]

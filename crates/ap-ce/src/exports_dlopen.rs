@@ -134,6 +134,8 @@ fn is_cpython_layout_def(def: usize) -> bool {
         return false;
     }
     let name_ptr =
+        // SAFETY: def is a PyModuleDef pointer from a successfully dlopen'd image
+        // (RTLD_NOW — the whole image is mapped); m_name word read at its ABI offset.
         unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_NAME) as *const u64) } as usize;
     if name_ptr < 4096 {
         return false;
@@ -155,6 +157,8 @@ fn is_cpython_layout_def(def: usize) -> bool {
 // SAFETY: def passed is_cpython_layout_def; m_methods is NULL or a
 // NULL-terminated PyMethodDef array (the PyModuleDef contract).
 unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
+    // SAFETY: def passed is_cpython_layout_def — m_methods lies inside the
+    // mapped image; NULL handled immediately below.
     let methods = unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_METHODS) as *const u64) }
         as *const crate::api::ApxCMethodDef;
     if methods.is_null() {
@@ -184,6 +188,8 @@ unsafe fn install_methods_cpython_layout(h: CeHandle, def: usize) {
 // {slot, pfunc} array terminated by slot==0 (the PyModuleDef contract).
 unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String> {
     let slots =
+        // SAFETY: def passed is_cpython_layout_def — m_slots lies inside the mapped
+        // image; 0 (absent) handled below.
         unsafe { std::ptr::read_unaligned((def + CPYTHON_OFF_M_SLOTS) as *const u64) } as usize;
     if slots == 0 {
         return Ok(());
@@ -191,10 +197,13 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
     // PyModuleDef_Slot = { int slot; void *pfunc; } — 16-byte stride.
     let mut row = slots;
     for _ in 0..64 {
+        // SAFETY: row walks the mapped, NULL-terminated PyModuleDef_Slot array
+        // (16-byte stride) with a 64-row bound; the c_int slot word is in bounds.
         let slot_id = unsafe { *((row) as *const c_int) };
         if slot_id == 0 {
             break;
         }
+        // SAFETY: same bounded walk; +8 is the pfunc word of the current slot row.
         let pfunc = unsafe { std::ptr::read_unaligned((row + 8) as *const u64) } as usize;
         match slot_id {
             CPY_MOD_CREATE => {
@@ -217,6 +226,24 @@ unsafe fn run_slots_cpython_layout(h: CeHandle, def: usize) -> Result<(), String
                         std::mem::transmute(pfunc);
                     let rc = f(h as PyObjPtr, 0);
                     if rc != 0 {
+                        // gh #189 debug face (t5-exec round 2): surface the
+                        // error state the exec slot set (trace-gated). READ
+                        // BOTH machines: the rich ERRTB AND the S0 machine
+                        // (state::ERR — what PyErr_SetString writes). The
+                        // round-1 face read only errtb_peek, so the numpy
+                        // PyCapsule_Import ImportError (a plain SetString
+                        // raise into S0) displayed as `<no error state>` —
+                        // an instrumentation false-negative, NOT a silent
+                        // exec. Root cause of that stop: PyCapsule_Import
+                        // NULL'd without honoring its caller's contract;
+                        // fixed in exports_capsule.rs this leaf.
+                        let peek = crate::exports_errtb::errtb_peek()
+                            .or_else(crate::state::err_peek)
+                            .map(|(c, m)| format!("{c}: {m}"))
+                            .unwrap_or_else(|| "<no error state>".to_string());
+                        if std::env::var_os("APX_CE_TRACE").is_some() {
+                            eprintln!("[gh189] exec slot rc!=0: {peek}");
+                        }
                         return Err("exec slot failed".to_string());
                     }
                 }
@@ -282,6 +309,8 @@ pub fn module_from_cpython_def(def: usize) -> Result<CeHandle, (String, String)>
     unsafe {
         install_methods_cpython_layout(h, def);
     }
+    // SAFETY: def passed is_cpython_layout_def above — the callee's precondition
+    // (mapped def, NULL-terminated slots) holds.
     if let Err(e) = unsafe { run_slots_cpython_layout(h, def) } {
         return Err((
             "ImportError".to_string(),
@@ -321,6 +350,10 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
     // dlerror() is read immediately per the C API; the handle is leaked
     // for process lifetime (CPython never dlcloses extension modules —
     // their statics stay referenced).
+    // SAFETY: cpath is a live CString; dlopen/dlsym/dlerror are libc C APIs with
+    // documented contracts — dlerror is read immediately after the failing call,
+    // the returned handle is deliberately leaked for process lifetime (CPython
+    // never dlcloses extensions), and each pointer is null-checked in-block.
     unsafe {
         let h = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if h.is_null() {
@@ -347,10 +380,83 @@ pub fn dlopen_and_run_pyinit(path: &str, module_name: &str) -> Result<(), (Strin
                 format!("'{path}' does not export {sym}"),
             ));
         }
+        // t5-scalar R13 face (b) — the EARLY __common cache anchor, at
+        // EXEC ENTRY (between dlopen and the PyInit call). Ground truth
+        // (R12 watchpoint): the `_global_pytype_to_type_dict` cache word
+        // (so+0x32c9c8, zero-fill __common) reads junk by the FIRST
+        // MapPyTypeToDType INSIDE exec — every later anchor leaves
+        // pre-anchor readers on the junk receiver. dladdr(init) answers
+        // the just-dlopen'd image's slide base (the C shim face), the
+        // base the so+0x32c9c8 offset is relative to. Only numpy's
+        // core image (the only consumer of this word) is anchored.
+        if module_name.contains("multiarray_umath") {
+            unsafe extern "C" {
+                fn apx_image_base_of(addr: *const std::ffi::c_void, base_out: *mut usize) -> i32;
+            }
+            // SAFETY: init is the dlsym-resolved PyInit code address inside
+            // the target image; base_out is a live local; the shim's dladdr
+            // is fault-free (returns 0 on any failure).
+            let mut base: usize = 0;
+            let ok = unsafe { apx_image_base_of(init, &mut base) };
+            let trace = std::env::var_os("APX_CE_TRACE").is_some();
+            if ok == 1 && base > 0x10000 {
+                // t5-scalar R15 — THE WALK-BAND TAIL WIRE, FIRST (it must
+                // run BEFORE the LONG-descr wire below: the LONG +0x3c8
+                // store of the R14 face lands INSIDE CFLOAT_Descr+0x8 —
+                // the 0x78-stride overlap — and CFLOAT's +0x8 is one of
+                // the words this walk-band face re-asserts).
+                crate::state::set_numpy_image_base(base);
+                crate::state::wire_numpy_walk_band_tails();
+                crate::state::wire_numpy_static_descr_tails();
+                crate::state::anchor_numpy_common_cache_early(base, trace);
+            } else if trace {
+                eprintln!("[descr-wire] EARLY anchor skipped: dladdr base unresolved (ok={ok})");
+            }
+        }
         // SAFETY: init resolved by name — the PyInit_<name> C signature
         // (fn() -> PyObject*) is the loader contract (PEP 489 / dynload).
         let f: unsafe extern "C" fn() -> usize = std::mem::transmute(init);
         let ret = f();
+        // t5-scalar R13 face (a) — THE POST-EXEC STATIC-DESCR TAIL WIRE.
+        // History: eager record-time wiring (R11) Bus-errored INSIDE
+        // set_typeinfo; deferred-at-identity-pack wiring (R12) Bus-errored
+        // in InitOperators' remaining ufunc registrations — both phases
+        // still had .so-internal readers of the static descr band AFTER
+        // the wire. THE SEAM: right here, the _multiarray_umath exec slot
+        // has FULLY completed (PyInit returned) — no further .so-internal
+        // walk reads the static descr band; the module dict is fully
+        // built; the consumer walks (value_conv) happen later, from Rust.
+        // Wire every REGISTERED DTypeMeta's static descr tail exactly as
+        // real CPython's dtypemeta_wrap does: [static+0x3a8] = self
+        // singleton, [static+0x3c8] = the meta's live dt_slots,
+        // [static+0x8] = the meta (Py_SET_TYPE). Idempotent; the
+        // plausibility gates in wire_dtypemeta_static_tail skip junk.
+        // Also R13 face (b): anchor the __common
+        // `_global_pytype_to_type_dict` cache word (so+0x32c9c8) with the
+        // identity-stable dict BLOCK at the EARLIEST post-exec point —
+        // before any consumer walk can read the pre-anchor junk.
+        if ret != 0 && module_name.contains("multiarray_umath") {
+            crate::state::wire_numpy_static_descr_tails();
+            if std::env::var_os("APX_CE_TRACE").is_some() {
+                unsafe extern "C" {
+                    fn apx_image_base_of(
+                        addr: *const std::ffi::c_void,
+                        base_out: *mut usize,
+                    ) -> i32;
+                }
+                let mut base: usize = 0;
+                if unsafe { apx_image_base_of(init, &mut base) } == 1 && base > 0x10000 {
+                    let ld = base + 0x2f5218;
+                    let a8 = unsafe { std::ptr::read_unaligned((ld + 0x3a8) as *const usize) };
+                    let c8 = unsafe { std::ptr::read_unaligned((ld + 0x3c8) as *const usize) };
+                    let o8 = unsafe { std::ptr::read_unaligned((ld + 0x8) as *const usize) };
+                    eprintln!(
+                        "[descr-wire] POST-EXEC LONG_Descr tail: +0x3a8={a8:#x} +0x3c8={c8:#x} +0x8={o8:#x}"
+                    );
+                }
+            }
+        }
+
         if ret == 0 {
             // Error state may or may not be set; surface what we have.
             return match crate::state::err_take() {

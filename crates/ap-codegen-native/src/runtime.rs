@@ -90,6 +90,18 @@ pub struct ExecCtx {
     /// (region-exit continuation). 0 = from the top. Set by the fast path
     /// before a hand-off; cleared by the host after each call.
     pub twin_start: u32,
+    /// gh #250 part A: the source line of the block the compiled body is
+    /// currently executing (gh-#250 traceback linenos). The baseline /
+    /// twin / prefix emitters bake one `h_line_note(ctx, line)` call at
+    /// each block start (cfg `Block::line` — the ap-ir `Stmt::Line`
+    /// marker); the host boundary (jit_call_body / aot_runtime) syncs it
+    /// into `frame.last_line` after the call, so a raise leaving the
+    /// compiled body attributes its traceback entry to the RAISE line —
+    /// identical with the tree-walker and CPython — instead of falling
+    /// back to the def line. AOT bodies write it too (harmless: the AOT
+    /// boundary currently ignores it). Plain u32: written and read on the
+    /// calling thread within one jit_call_body activation.
+    pub jit_line: u32,
 }
 
 impl ExecCtx {
@@ -108,6 +120,7 @@ impl ExecCtx {
             ic_base: std::ptr::null_mut(),
             ic_len: 0,
             twin_start: 0,
+            jit_line: 0,
         }
     }
 
@@ -222,6 +235,16 @@ fn ic_record_tag(ctx: &ExecCtx, slot: u32, a: &Value, b: Option<&Value>) {
         let ta = TypeTag::of(a);
         let tb = b.map(TypeTag::of);
         cell.record(ta, tb);
+    }
+}
+
+/// D5: record an explicit tag PAIR where the second tag is a MARKER
+/// (IterVal) not derivable from a Value. Same cell state machine.
+#[inline]
+fn ic_record_tag2(ctx: &ExecCtx, slot: u32, a: &Value, b: TypeTag) {
+    if let Some(cell) = ctx.ic_cell(slot) {
+        let ta = TypeTag::of(a);
+        cell.record(ta, Some(b));
     }
 }
 
@@ -427,8 +450,21 @@ fn a_ptr_eq(a: &Value, b: &Value) -> bool {
         {
             true
         }
-        // Gc-backed arms (Gc<T> = Rc<T>): same allocation ⇒ same object.
+        // Gc-backed arms (Gc<T> = Arc<T>): same allocation ⇒ same object.
         (Value::Str(x), Value::Str(y)) => std::sync::Arc::ptr_eq(x, y),
+        // gh#184 pin finding: the CONTAINER arms were missing here, so any
+        // `x is y` over list/tuple/dict/set/bytes inside a JIT'd body was
+        // unconditionally false (the tree-walker's value_is keeps all of
+        // them). The list-`+=`-aliasing probe (`l1 += [2]; l2 is l1`) is
+        // the observable face: the aug mutates in place, the identity test
+        // must answer True exactly as tier-0 does. Same rule as interp.rs
+        // value_is — every Gc-backed variant is Arc-ptr-equality.
+        (Value::List(x), Value::List(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Set(x), Value::Set(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Frozen(x), Value::Frozen(y)) => std::sync::Arc::ptr_eq(x, y),
+        (Value::Bytes(x), Value::Bytes(y)) => std::sync::Arc::ptr_eq(x, y),
         // 02.05c gate fix (latent 02.05a bug exposed when the h_call
         // arity fix first let class bodies reach the baseline JIT): the
         // Obj arm (classes, instances, functions, modules) — `cls is A`
@@ -1003,6 +1039,21 @@ static TIER1_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static TIER1_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TIER1_SIDE_EXITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// P09 tier-1 Stage A: subscript helper-dispatch counters (probe surface
+// for the before/after report; Relaxed — never read in the hot path).
+static SUBSCRIPT_DICT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBSCRIPT_GENERIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of the subscript dispatch counters `(dict_hits, generic)` for
+/// probes/tests (APX_TIER1_STATS reads these via [`tier1_stats_line`]).
+pub fn subscript_dispatch_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        SUBSCRIPT_DICT_HITS.load(Ordering::Relaxed),
+        SUBSCRIPT_GENERIC.load(Ordering::Relaxed),
+    )
+}
+
 /// Snapshot of the tier-1 counters `(installs, regions, side_exits)` for
 /// tests and probes. Installs/regions are compile-time counts (one install
 /// per Tier1Func with a non-empty typed region); side_exits is the runtime
@@ -1042,7 +1093,7 @@ pub fn tier1_stats_enabled() -> bool {
 /// Flattened host subscript-reader signature: `Err` carries the rendered
 /// "Class: message" text (the Flow::Raise rendering flattened — the
 /// codegen seam reconstructs the Python exception from it).
-type HostSubscriptGet =
+pub type HostSubscriptGet =
     fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
 
 /// Subscript read (S-01-15) — routed through the host seam via the ctx
@@ -1100,14 +1151,26 @@ pub fn set_subscript_set_fn(f: Option<HostSubscriptSet>) {
 
 /// `obj[key] = v` — boxed protocol store (dict.build loop shape).
 #[export_name = "apjit_h_set_subscript"]
-pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32) -> HelperStatus {
+pub extern "C" fn h_set_subscript(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    v: u32,
+) -> HelperStatus {
     let o = ctx.slots[obj as usize].clone();
     let k = ctx.slots[idx as usize].clone();
     let val = ctx.slots[v as usize].clone();
     let f = SUBSCRIPT_SET_FN.read().ok().and_then(|g| *g);
     match f {
         Some(f) => match f(&o, &k, &val) {
-            Ok(()) => 0,
+            Ok(()) => {
+                // P09 tier-1 Stage B: record the (obj_tag, key_tag) pair
+                // on success — the same feedback the read site feeds
+                // (Stage C consumes store-site cells).
+                ic_record_tag(ctx, slot, &o, Some(&k));
+                0
+            }
             Err(class_msg) => {
                 // class_msg is "Class: message" (the Flow::Raise rendering
                 // convention — same as h_subscript's reader). Class-name
@@ -1143,32 +1206,176 @@ pub extern "C" fn h_set_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, v: u32)
     }
 }
 
+// ---------------------------------------------------------------------------
+// P09 tier-1 Stage A — dict-specialized subscript read.
+//
+// The Subscript site now owns a feedback slot (SiteKind::Subscript) that
+// records the (obj_tag, key_tag) pair on the SUCCESS path of the generic
+// helper. Dispatch is snapshot-keyed, same shape as the BinOp site: the
+// recorded pair is (TypeTag, u8) packed into the fn-pointer key —
+// (Dict, IntI64) | (Dict, Str) → the specialized helper; anything else →
+// the generic host seam. The specialized helper reads the Gc<PyDict>
+// DIRECTLY (no fn-pointer RwLock per call, no Key enum mint, no
+// unhashable scan), reusing the dict.rs get_hashed probe and the exact
+// Flow::Raise KeyError rendering so error text stays byte-identical with
+// methods::subscript_get.
+// ---------------------------------------------------------------------------
+
+/// Specialized-helper fn-pointer key: obj tag (8 bits) | key tag (8 bits).
+/// (TypeTag::Dict, TypeTag::IntI64) = 6 | (2<<8); (Dict, Str) = 6 | (5<<8).
+const SUBSCRIPT_DICT_INT_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::IntI64 as u64) << 8);
+const SUBSCRIPT_DICT_STR_KEY: u64 = TypeTag::Dict as u64 | ((TypeTag::Str as u64) << 8);
+
+/// Specialized dict subscript read: `Err` carries "Class: message".
+type HostSubscriptDict =
+    fn(&ap_obj::value::Value, &ap_obj::value::Value) -> Result<ap_obj::value::Value, String>;
+
+static SUBSCRIPT_DICT_FN: std::sync::RwLock<Option<HostSubscriptDict>> =
+    std::sync::RwLock::new(None);
+
+/// Lock-free mirror of SUBSCRIPT_DICT_FN for the hot path: the fn pointer
+/// is written ONCE at JIT init (before any JIT'd body runs), so a relaxed
+/// AtomicPtr load replaces the RwLock read the dispatch would otherwise
+/// pay per call (Stage A spec: no fn-pointer RwLock in the helper path).
+/// 0 = unwired (dispatch falls back to the generic seam).
+static SUBSCRIPT_DICT_PTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the dict-specialized subscript reader (ap-run calls once at
+/// JIT init; None = unwired → the generic seam handles every site).
+pub fn set_host_subscript_dict(f: Option<HostSubscriptDict>) {
+    if let Ok(mut g) = SUBSCRIPT_DICT_FN.write() {
+        *g = f;
+        let raw = match f {
+            // Keep the Option value alive forever once installed (the
+            // RwLock owns it; the AtomicU64 only mirrors the address).
+            Some(func) => func as usize as u64,
+            None => 0,
+        };
+        SUBSCRIPT_DICT_PTR.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The wired specialized reader, read lock-free (None while unwired or
+/// before init — both route to the generic seam).
+#[inline]
+fn subscript_dict_fn() -> Option<HostSubscriptDict> {
+    let raw = SUBSCRIPT_DICT_PTR.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was minted from a `fn` pointer stored by
+    // set_host_subscript_dict and never uninstalled (fn pointers are
+    // plain addresses; transmuting the same usize back is identity).
+    Some(unsafe { std::mem::transmute::<u64, HostSubscriptDict>(raw) })
+}
+
+/// Snapshot-keyed dispatch probe: does the recorded (obj_tag, key_tag)
+/// pair at this site admit the dict-specialized helper? (Wiring is
+/// checked by the caller against the SAME lock-free pointer load —
+/// one Acquire load per dispatch, no locks.)
+#[inline]
+fn subscript_dict_key_hot(cell: Option<&FeedbackCell>) -> bool {
+    let Some(cell) = cell else {
+        return false;
+    };
+    let Some((state, a, Some(b))) = cell.read() else {
+        return false;
+    };
+    if state != crate::feedback::FeedbackState::Mono {
+        return false;
+    }
+    let key = a as u64 | ((b as u64) << 8);
+    key == SUBSCRIPT_DICT_INT_KEY || key == SUBSCRIPT_DICT_STR_KEY
+}
+
+/// The dict-specialized read itself lives in ap-run (methods.rs dict arm);
+/// ap-run installs it via [`set_host_subscript_dict`]. This helper is the
+/// boxed entry the dispatch target points at; it exists as a symbol so the
+/// helper table stays complete (nothing emits a direct call to it).
+#[export_name = "apjit_h_subscript_dict"]
+pub extern "C" fn h_subscript_dict(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
+    let Some(f) = subscript_dict_fn() else {
+        // Unwired (unit tests): fail over to the generic seam rather than
+        // parking — the generic path IS the correct semantics.
+        return h_subscript(ctx, slot, obj, idx, dst);
+    };
+    let o = ctx.slots[obj as usize].clone();
+    let k = ctx.slots[idx as usize].clone();
+    match f(&o, &k) {
+        Ok(v) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            SUBSCRIPT_DICT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Same (class, msg) split as the generic seam: class_msg is
+            // the Flow::Raise rendering "Class: message" flattened.
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("KeyError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Class-name interning for the subscript helpers (the same leak-intern
+/// pattern jit_hook::intern_class uses — the error class vocabulary is
+/// small and closed). Lifted from inside h_subscript so BOTH arms share
+/// one table.
+fn intern_class_name(class: &str) -> &'static str {
+    thread_local! {
+        static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    INTERNED.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(s) = m.get(class) {
+            return *s;
+        }
+        let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
+        m.insert(class.to_string(), leaked);
+        leaked
+    })
+}
+
 #[export_name = "apjit_h_subscript"]
-pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -> HelperStatus {
+pub extern "C" fn h_subscript(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    obj: u32,
+    idx: u32,
+    dst: u32,
+) -> HelperStatus {
     // Class-name interning: PyException::new takes a &'static str (the
     // same leak-intern pattern jit_hook::intern_class uses — the error
     // class vocabulary is small and closed).
-    fn intern_class(class: &str) -> &'static str {
-        thread_local! {
-            static INTERNED: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
-                std::cell::RefCell::new(std::collections::HashMap::new());
-        }
-        INTERNED.with(|m| {
-            let mut m = m.borrow_mut();
-            if let Some(s) = m.get(class) {
-                return *s;
-            }
-            let leaked: &'static str = Box::leak(class.to_string().into_boxed_str());
-            m.insert(class.to_string(), leaked);
-            leaked
-        })
-    }
     let o = ctx.slots[obj as usize].clone();
     let k = ctx.slots[idx as usize].clone();
+    // P09 tier-1 Stage A: snapshot-keyed dispatch — a MONO (Dict, Int|Str)
+    // cell routes to the specialized helper (which also records); any
+    // other state runs the generic host seam (which records too). First
+    // execution of a site is always generic (cell EMPTY → not hot). The
+    // wiring check is the SAME lock-free pointer load the helper body
+    // uses (one Acquire load per dispatch, no locks).
+    if subscript_dict_key_hot(ctx.ic_cell(slot)) && subscript_dict_fn().is_some() {
+        return h_subscript_dict(ctx, slot, obj, idx, dst);
+    }
     let f = SUBSCRIPT_GET_FN.read().ok().and_then(|g| *g);
+    SUBSCRIPT_GENERIC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     match f {
         Some(f) => match f(&o, &k) {
             Ok(v) => {
+                // Stage-A feedback: record (obj_tag, key_tag) on success —
+                // the pair the dispatch probe keys on.
+                ic_record_tag(ctx, slot, &o, Some(&k));
                 ctx.slots[dst as usize] = v;
                 0
             }
@@ -1179,7 +1386,7 @@ pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -
                     Some((c, m)) => (c.to_string(), m.to_string()),
                     None => ("KeyError".to_string(), class_msg),
                 };
-                park_exc(ctx, PyException::new(intern_class(&class), msg))
+                park_exc(ctx, PyException::new(intern_class_name(&class), msg))
             }
         },
         None => park_exc(
@@ -1192,6 +1399,521 @@ pub extern "C" fn h_subscript(ctx: &mut ExecCtx, obj: u32, idx: u32, dst: u32) -
                 ),
             ),
         ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P09 tier-1 Stage B — AugOp (augmented-assignment value op) + the guarded
+// dict-subscript family for region-eligible Subscript sites.
+//
+// AUGOP: the boxed helper routes through the SAME shared aug body the
+// tree-walker's AugAssign arm calls (ap-run's `aug_binop_value` — the
+// S-03-26 in-place protocol, __iX__ first), installed via the inverted
+// host seam (`set_host_augop`). Unwired (unit tests) → the plain binop
+// surface is used, which is the exact value for every operand pair whose
+// aug semantics do not differ (the typed fast path's guard admits only
+// those pairs; a list target's aliasing behavior lives only on the twin,
+// which takes the wired seam).
+//
+// GUARDED DICT FAMILY (region-member Subscript): four ctx-less or
+// slot-scoped helpers with the GUARD_FAIL_SENTINEL convention so the
+// typed emitter folds them into the guard_or_tail edges:
+//   - h_slot_dict_v: entry guard — a ctx slot must HOLD a dict.
+//   - h_global_dict_guard: entry guard for a global-name dict operand.
+//   - h_subscript_dict_t: the guarded get — obj slot must be a Dict AND
+//     the key is the unboxed i64 register (Stage B': the FULL i64 domain,
+//     not just the smi range — the hash-identity fast case lives in the
+//     host body); on a hit the boxed value is cloned into the dst slot
+//     (write-through, the GC floor is preserved);
+//     miss/unhashable/tag-flip → sentinel → twin (exact KeyError there).
+//   - h_set_subscript_dict_t: the guarded set over the same gate (gh
+//     #268 wall 1: the key domain is the FULL i64 register — the smi
+//     range gate is gone, mirroring h_subscript_dict_t's Stage B'
+//     widening; the boxed value is stored verbatim, no classification).
+//   - h_dict_get_bit_t (gh #196 Stage B-prime sibling): the FUSED
+//     `d.get(k[, dv]) is not None` seam over the RAW i64 key register —
+//     the widening that removes the boxed-key slot round-trip from the
+//     older h_dict_get_isnone_t seam. A get MISS is not a deopt (get
+//     semantics serve the default in-path); only a non-dict receiver /
+//     unwired seam sentinels to the twin. h_dict_get_isnone_t itself is
+//     UNCHANGED (the twin's own fused fast path; cf6ccef6 shape).
+// #172 discipline: the seam bodies take NO dict lock across a lockable-eq
+// pair — probe_safe's abstention replay (dict.rs) owns the lock story.
+// ---------------------------------------------------------------------------
+
+/// Host augmented-binop VALUE body (ap-run's shared `aug_binop_value`).
+type HostAugOp = fn(
+    op: i64,
+    cur: &ap_obj::value::Value,
+    rhs: &ap_obj::value::Value,
+) -> Result<ap_obj::value::Value, String>;
+
+static AUGOP_FN: std::sync::RwLock<Option<HostAugOp>> = std::sync::RwLock::new(None);
+
+/// Install the host aug body (ap-run calls once at JIT init).
+pub fn set_host_augop(f: Option<HostAugOp>) {
+    if let Ok(mut g) = AUGOP_FN.write() {
+        *g = f;
+    }
+}
+
+/// The augmented assignment VALUE op (`x op= e` lowering, P09 Stage B).
+/// `op` is a BinOp encoding ([`OP_ADD`] family). Success stores the result
+/// in `dst`; failure parks the exact tree-walker exception.
+#[export_name = "apjit_h_augop"]
+pub extern "C" fn h_augop(ctx: &mut ExecCtx, op: i64, a: u32, b: u32, dst: u32) -> HelperStatus {
+    let cur = ctx.slots[a as usize].clone();
+    let rhs = ctx.slots[b as usize].clone();
+    let f = AUGOP_FN.read().ok().and_then(|g| *g);
+    let result = match f {
+        Some(f) => f(op, &cur, &rhs),
+        // Unwired (unit tests / AOT pre-init): the plain binop surface.
+        // Value-exact for every pair whose aug == plain (the only pairs
+        // the typed path admits); the twin owns the wired seam.
+        None => ap_obj::ops::binop(&cur, decode_binop(op), &rhs)
+            .map_err(|e| format!("{}: {}", e.class, e.message)),
+    };
+    match result {
+        Ok(v) => {
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("TypeError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Guard: ctx slot `idx` must HOLD a boxed dict (region-entry check for
+/// a subscript site whose obj operand is a local OR a global pre-loaded
+/// into the slot by the ordinary boxed `h_load_global` — the emitter
+/// emits that load first; a failed/absent global leaves `None` here, so
+/// the guard fails and the twin raises the exact NameError/TypeError).
+#[export_name = "apjit_h_slot_dict_v"]
+pub extern "C" fn h_slot_dict_v(ctx: &mut ExecCtx, idx: u32) -> i64 {
+    match &ctx.slots[idx as usize] {
+        Value::Dict(_) => 1,
+        _ => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// Host GUARDED dict get: obj (already re-checked Dict by the caller's tag
+/// load — the seam re-checks defensively), an UNBOXED smi key, boxed value
+/// out. `Err(msg)` → sentinel path. #172-safe: the dict reader body is
+/// probe_safe + replay (dict.rs owns the lock discipline).
+type HostDictGetI64 = fn(&ap_obj::value::Value, i64) -> Result<ap_obj::value::Value, String>;
+
+static DICT_GET_I64_FN: std::sync::RwLock<Option<HostDictGetI64>> = std::sync::RwLock::new(None);
+
+/// Install the guarded smi-key dict reader (ap-run at JIT init).
+pub fn set_host_dict_get_i64(f: Option<HostDictGetI64>) {
+    if let Ok(mut g) = DICT_GET_I64_FN.write() {
+        *g = f;
+    }
+}
+
+/// The GUARDED dict read (typed-region member): obj slot must be a Dict
+/// (re-checked HERE — the value-level guard convention: nothing is cached
+/// across executions), key is the FULL i64 domain (Stage B': the smi-only
+/// range check is gone — the p09 getitem row feeds keys up to 2^62, which
+/// the old `SMI_MIN..=SMI_MAX` gate sentinel-led into a per-access deopt
+/// thrash and a Disabled pin). HIT + i64-magnitude int value: returns the
+/// RAW i64 (the caller's SSA register — `total += d[i]` reads it directly)
+/// AND writes the boxed value into `dst` (write-through — the GC floor and
+/// the twin's recompute both see the same slot state); the write-through
+/// box is `Int::from_i64(v)`, which reproduces the STORED variant for every
+/// canonical dict value (the int.rs normalization invariant: a Big never
+/// holds an smi-range magnitude — see the variant-match note below).
+/// MISS / non-i64-magnitude value (incl. None — the IsNone sentinel-fold
+/// still relies on None never serving) / unhashable / non-dict →
+/// GUARD_FAIL_SENTINEL → the twin re-executes the block with exact
+/// semantics (exact KeyError text there).
+///
+/// Stage B' key-domain note: `|key| < 2^61-1` is the int-hash identity band
+/// (the host body implements it inline); beyond it the host falls back to
+/// the exact `hash_i64` modular reduction — any i64 key hashes exactly.
+/// gh #172 discipline UNCHANGED: the probe runs through the same
+/// `probe_cache_get_hashed` body (dict.rs owns the lock story); Obj/tuple
+/// keys CANNOT reach this seam (they are boxed Values — the unboxed i64
+/// register never carries them; a non-int-key site fails the Mono(Dict,
+/// IntI64) probe at plan time) and any unexpected host answer deopts.
+///
+/// Value classification is VARIANT-MATCH + magnitude, not a re-box of a
+/// value the seam never saw as a variant: `Int::Smi(v)` → raw `v`;
+/// `Int::Big(b)` → `b.to_i64()` (the IntI64 tag domain — dict values hold
+/// i64-magnitude Bigs for the priced shapes). A non-canonical smi-range
+/// Big cannot exist (int.rs normalizes every mint through `from_i64` /
+/// `from_big`), but even if one did, matching the variant FIRST and taking
+/// the payload verbatim would keep the returned raw i64 exact — the
+/// write-through box below is the only place a variant could change, and
+/// it reproduces the canonical form the rest of the runtime would mint.
+#[export_name = "apjit_h_subscript_dict_t"]
+pub extern "C" fn h_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // Stage B': the key domain is the FULL i64 register — no range gate.
+    // (The register physically cannot hold a non-i64 key: producers are
+    // the typed loads; Obj/tuple/str keys never occupy it by construction.)
+    let f = DICT_GET_I64_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key) {
+        // Int values whose magnitude fits i64 stay on the fast path: the
+        // Smi arm (payload verbatim) and the IntI64-domain Big arm
+        // (`to_i64`). Anything else (None — the IsNone sentinel-fold's
+        // invariant still requires it, Str, Float, Obj, IntBig-beyond-i64)
+        // → twin (exact).
+        Ok(v @ (Value::Int(ap_obj::Int::Smi(_)) | Value::Int(ap_obj::Int::Big(_)))) => {
+            // Variant-match classification: take the payload of whichever
+            // variant the dict holds, magnitude-checked against i64 (an
+            // IntBig-beyond-i64 value answers None → sentinel → twin).
+            let int = match v {
+                Value::Int(i) => i,
+                _ => unreachable!("arm matched Int only"),
+            };
+            let Some(iv) = int.to_i64() else {
+                return GUARD_FAIL_SENTINEL;
+            };
+            // Write-through box: `from_i64` canonicalizes (Smi in smi
+            // range, Big otherwise) — the SAME variant the stored value's
+            // canonical mint produced. A non-canonical smi-range Big
+            // stored in the dict would re-box as Smi; such a value cannot
+            // exist under the int.rs normalization invariant (every mint
+            // routes through from_i64/from_big), and no is-identity pin
+            // exists on dict values (value_is: int identity is the
+            // -256..=256 value-cache arm, variant-blind).
+            ctx.slots[dst as usize] = Value::Int(ap_obj::Int::from_i64(iv));
+            TIER1_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            iv
+        }
+        _ => {
+            if std::env::var("APX_SEAMDBG").is_ok() {
+                eprintln!("[SEAMDBG] subscript sentinel");
+            }
+            GUARD_FAIL_SENTINEL
+        }
+    }
+}
+
+/// Tier-1 loop-body leaf: the FUSED `d.get(k) is not None` typed seam.
+/// ONE probe: miss → bit 0; hit whose value is the None singleton → bit 0
+/// (`is not None` is False — exact); hit with any other value → bit 1.
+/// Non-dict receiver / unhashable key / seam unwired → GUARD_FAIL_SENTINEL
+/// (the cold twin recomputes the block with exact semantics). The result
+/// NEVER boxes: the bit feeds the region's Branch directly (the typed fast
+/// path's DictGet+IsNone pair folds to this call; see region.rs admission).
+#[export_name = "apjit_h_dict_get_isnone_t"]
+pub extern "C" fn h_dict_get_isnone_t(ctx: &mut ExecCtx, obj: u32, k: u32, dst: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let key = ctx.slots[k as usize].clone();
+    let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    // The composed route's exact terminal with default=None:
+    // d.get(&k).unwrap_or(None). The enter/exit_call recursion accounting
+    // pair rides the seam body (the tree fused arm runs the same pair).
+    match f(&Value::Dict(d.clone()), &key, &Value::None) {
+        Ok(v) => {
+            // Identity against the None singleton — a stored None IS the
+            // singleton (Value::None is a unit repr), so a discriminant
+            // check is the exact a_ptr_eq this shape needs.
+            let bit = if matches!(v, Value::None) { 0 } else { 1 };
+            // Write-through: the twin's recompute and the GC floor see the
+            // same slot state (the boxed d.get result the block produced).
+            ctx.slots[dst as usize] = v;
+            bit
+        }
+        Err(_) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// gh #196 Stage B-prime sibling: the WIDENED fused `d.get(k[, dv]) is
+/// not None` typed seam over the RAW i64 key register (the exact shape
+/// h_subscript_dict_t takes — the boxed-key slot round-trip the older
+/// h_dict_get_isnone_t pays is what this seam removes). Returns the
+/// fused BIT (0/1) on the fast path; GUARD_FAIL_SENTINEL on a non-dict
+/// receiver / seam unwired (the twin recomputes the block — its non-dict
+/// route runs the composed fallback, exact for os.environ-style
+/// receivers). A get MISS is NOT a deopt: get semantics serve the
+/// default in-path. #172-safe by construction: an int key can never be a
+/// lockable-eq pair, and the probe runs the SAME probe_cache_get_hashed
+/// reader the subscript seam uses (lock story owned by dict.rs).
+///
+/// Result classification (the fast path advances TIER1_GET_STEPS — one
+/// increment per fast-path-served get; the sentinel does NOT advance):
+///   hit, None value       → bit 0, write-through the value
+///   hit, any other value  → bit 1, write-through
+///   miss, no default      → bit 0, write-through None
+///   miss, default present → bit = (default is not None) via the same
+///                           a_ptr_eq surface h_is_none uses;
+///                           write-through the default VERBATIM from its
+///                           slot (a handle clone — object defaults keep
+///                           `is`-identity, the exact unwrap_or(dv) clone
+///                           semantics methods.rs:2917 documents)
+///
+/// No enter_call/exit_call pair: an int key cannot dispatch a user
+/// `__hash__`, so no user code can run inside the probe — the recursion
+/// accounting the boxed seam keeps exists only because that seam shares
+/// its closure with arbitrary keys (spec §1.3).
+#[export_name = "apjit_h_dict_get_bit_t"]
+pub extern "C" fn h_dict_get_bit_t(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    key: i64,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let f = DICT_GET_BIT_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, dv, has_dv, dst, ctx) {
+        Ok(bit) => {
+            TIER1_GET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bit
+        }
+        Err(()) => GUARD_FAIL_SENTINEL,
+    }
+}
+
+/// `x is None` / `x is not None` (tier-1 loop-body leaf): the boxed
+/// baseline arm. The SAME identity surface h_compare's CMP_IS/CMP_ISNOT
+/// arm uses (`a_ptr_eq`), negated for `is not` — byte-identical with the
+/// pre-existing Compare route for this exact shape (which compared against
+/// the boxed None singleton through the same function). The typed fast
+/// path never reaches here (its IsNone arm is a register compare; see
+/// clif.rs emit_fastpath_body).
+#[export_name = "apjit_h_is_none"]
+pub extern "C" fn h_is_none(ctx: &mut ExecCtx, a: u32, dst: u32, neg: i64) -> HelperStatus {
+    let v = ctx.slots[a as usize].clone();
+    let same = a_ptr_eq(&v, &Value::None);
+    ctx.slots[dst as usize] = Value::Bool(if neg != 0 { !same } else { same });
+    0
+}
+
+/// Host fused d.get body (ap-run's methods::call_method (Dict, "get")
+/// arm — `d.get(&k).unwrap_or(dv)`, the composed route's exact terminal).
+type HostDictGetMethod = fn(
+    &ap_obj::value::Value,
+    &ap_obj::value::Value,
+    &ap_obj::value::Value,
+) -> Result<ap_obj::value::Value, String>;
+
+static DICT_GET_METHOD_FN: std::sync::RwLock<Option<HostDictGetMethod>> =
+    std::sync::RwLock::new(None);
+
+/// Host fused d.get FALLBACK: a receiver whose runtime value is NOT a
+/// dict (os.environ etc. carry real .get methods) runs the composed
+/// route (attr mint + call) with the EXECUTING frame — byte-identical
+/// with the tree generic path. ctx rides in so the fallback reads the
+/// executing body's frame/interp from the HostState.
+pub type HostDictGetFallback = fn(
+    ctx: &mut ExecCtx,
+    obj: &ap_obj::value::Value,
+    k: &ap_obj::value::Value,
+    dv: &ap_obj::value::Value,
+    dst_slot: u32,
+) -> Result<(), PyException>;
+
+static DICT_GET_FALLBACK_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the non-dict fallback (ap-run calls once at JIT init; None =
+/// unwired → non-dict receivers park a fail-closed SystemError).
+pub fn set_host_dict_get_fallback(f: Option<HostDictGetFallback>) {
+    let raw = match f {
+        Some(func) => func as usize as u64,
+        None => 0,
+    };
+    DICT_GET_FALLBACK_FN.store(raw, std::sync::atomic::Ordering::Release);
+}
+
+/// The wired fallback, read lock-free (same minted-once discipline as
+/// SUBSCRIPT_DICT_PTR — never uninstalled).
+#[inline]
+fn dict_get_fallback_fn() -> Option<HostDictGetFallback> {
+    let raw = DICT_GET_FALLBACK_FN.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: raw was minted from a `fn` pointer by
+    // set_host_dict_get_fallback and never uninstalled (transmuting the
+    // same usize back is identity).
+    Some(unsafe { std::mem::transmute::<u64, HostDictGetFallback>(raw) })
+}
+
+/// Install the fused d.get body (ap-run calls once at JIT init).
+pub fn set_host_dict_get_method(f: Option<HostDictGetMethod>) {
+    if let Ok(mut g) = DICT_GET_METHOD_FN.write() {
+        *g = f;
+    }
+}
+
+/// gh #196 Stage B-prime sibling: the WIDENED fused d.get host body for
+/// the raw-key typed seam (`h_dict_get_bit_t`'s callee). Takes the
+/// receiver (already re-checked Dict by the caller — the value-level
+/// guard convention re-checks here too), the UNBOXED i64 key, the
+/// default's ctx slot + presence flag, the write-through dst slot, and
+/// ctx (the body writes the boxed result itself). `Err(())` → the
+/// caller's GUARD_FAIL_SENTINEL path (non-dict receiver / unhashable —
+/// the latter unreachable for int keys, kept for totality).
+/// The #172-safe probe discipline is inherited from dict.rs's
+/// probe_cache_get_hashed, NOT reimplemented here.
+pub type HostDictGetBit = fn(
+    o: &ap_obj::value::Value,
+    key: i64,
+    dv_slot: u32,
+    has_dv: i64,
+    dst_slot: u32,
+    ctx: &mut ExecCtx,
+) -> Result<i64, ()>;
+
+static DICT_GET_BIT_FN: std::sync::RwLock<Option<HostDictGetBit>> = std::sync::RwLock::new(None);
+
+/// Install the raw-key fused d.get bit body (ap-run at JIT init; gated
+/// by APX_NO_RAW_GET — the kill-switch gates ONLY this install, never
+/// set_host_dict_get_method: the boxed twin must keep serving so the
+/// switch leaves a guaranteed-boxed-but-otherwise-identical binary).
+pub fn set_host_dict_get_bit(f: Option<HostDictGetBit>) {
+    if let Ok(mut g) = DICT_GET_BIT_FN.write() {
+        *g = f;
+    }
+}
+
+/// The FUSED `d.get(k[, dv])` (cfg `Inst::DictGet` lowering, P09 Stage B).
+/// (obj, key, dv, dst). Unwired (unit tests) → `d.get(k)` via the PyDict
+/// surface with the None default — the value-exact fast case; the wired
+/// seam (ap-run) replicates the tree fused arm's recursion accounting.
+#[export_name = "apjit_h_dict_get"]
+pub extern "C" fn h_dict_get(
+    ctx: &mut ExecCtx,
+    obj: u32,
+    k: u32,
+    dv: u32,
+    has_dv: i64,
+    dst: u32,
+) -> HelperStatus {
+    let o = ctx.slots[obj as usize].clone();
+    let key = ctx.slots[k as usize].clone();
+    // Tier-1 loop-body leaf: the 1-arg shape carries no default slot — the
+    // None default is materialized HERE (the CFG used to mint Const(None)
+    // into the loop body, which poisoned the typed-region finder).
+    let default = if has_dv != 0 {
+        ctx.slots[dv as usize].clone()
+    } else {
+        Value::None
+    };
+    let f = DICT_GET_METHOD_FN.read().ok().and_then(|g| *g);
+    let result = match f {
+        Some(f) => f(&o, &key, &default),
+        // Unwired: the direct PyDict::get probe. Byte-exact for the
+        // (Dict, hashable-key) shapes; an unhashable key must raise the
+        // dict TypeError — route those through the seam-only path by
+        // probing hashability first (mirrors hash_of's error text via
+        // the same PyException the tree raises).
+        None => match &o {
+            Value::Dict(d) => match ap_obj::ops::hash(&key) {
+                Ok(_) => Ok(d.get(&key).unwrap_or_else(|| default.clone())),
+                Err(e) => Err(format!("{}: {}", e.class, e.message)),
+            },
+            // Non-dict receiver at the fused inst (a Name receiver whose
+            // runtime value is a list/str/… — the bind-list shapes): the
+            // composed route's surface; unwired unit tests fail-closed.
+            _ => Err("SystemError: dict_get seam unwired for non-dict".to_string()),
+        },
+    };
+    // P09 Stage B: the "\0FALLBACK" marker — the wired seam found a
+    // non-dict receiver (os.environ etc.): run the composed route
+    // (attr mint + call) through the host fallback with the executing
+    // frame. Byte-identical with the tree generic path.
+    if matches!(&result, Err(m) if m == "\u{0}FALLBACK") {
+        return match dict_get_fallback_fn() {
+            Some(fb) => match fb(ctx, &o, &key, &default, dst) {
+                Ok(()) => 0,
+                Err(e) => park_exc(ctx, e),
+            },
+            None => park_exc(
+                ctx,
+                PyException::new(
+                    "SystemError",
+                    "dict_get fallback unwired for non-dict receiver",
+                ),
+            ),
+        };
+    }
+    match result {
+        Ok(v) => {
+            ctx.slots[dst as usize] = v;
+            0
+        }
+        Err(class_msg) => {
+            let (class, msg) = match class_msg.split_once(": ") {
+                Some((c, m)) => (c.to_string(), m.to_string()),
+                None => ("TypeError".to_string(), class_msg),
+            };
+            park_exc(ctx, PyException::new(intern_class_name(&class), msg))
+        }
+    }
+}
+
+/// Host GUARDED dict set: same gate shape as the get.
+type HostDictSetI64 = fn(&ap_obj::value::Value, i64, &ap_obj::value::Value) -> Result<(), String>;
+
+static DICT_SET_I64_FN: std::sync::RwLock<Option<HostDictSetI64>> = std::sync::RwLock::new(None);
+
+/// Install the guarded smi-key dict writer (ap-run at JIT init).
+pub fn set_host_dict_set_i64(f: Option<HostDictSetI64>) {
+    if let Ok(mut g) = DICT_SET_I64_FN.write() {
+        *g = f;
+    }
+}
+
+/// The GUARDED dict store (typed-region member): identical gate; the
+/// boxed value comes from `v` slot. Watcher events fire on the twin ONLY —
+/// the fast path stores through the seam that fires them (parity with
+/// subscript_set's dict arm), so behavior is identical.
+/// gh #268 wall 1: the key domain is the FULL i64 register (Stage B'
+/// symmetry — the smi-only `SMI_MIN..=SMI_MAX` range gate is GONE). The
+/// p09 dict.build row feeds keys `i * 2654435761 % 2^62`, ~7/8 outside
+/// the smi domain: the old range gate sentinel-led every such store into
+/// a per-store side exit, the deopt backoff drove the region to a
+/// Disabled pin, and the row stayed stuck at 0.21x. The host body
+/// (`set_host_dict_set_i64`, jit_hook.rs) already hashes ANY i64 key
+/// exactly (identity band |x| < 2^61-1 with −1→−2, ops::hash fallback)
+/// and stores through `PyDict::set_hashed` — the VALUE is the boxed
+/// `ctx.slots[v]` stored VERBATIM via set_hashed (no classification, no
+/// re-box — unlike the get seam, nothing here inspects the value's
+/// variant or magnitude). Every failure class still funnels to
+/// GUARD_FAIL_SENTINEL → twin (non-dict receiver, unwired seam, host
+/// Err incl. unhashable keys — the twin owns the exact TypeError);
+/// the fast path never raises.
+#[export_name = "apjit_h_set_subscript_dict_t"]
+pub extern "C" fn h_set_subscript_dict_t(ctx: &mut ExecCtx, obj: u32, key: i64, v: u32) -> i64 {
+    let Value::Dict(d) = &ctx.slots[obj as usize] else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    let f = DICT_SET_I64_FN.read().ok().and_then(|g| *g);
+    let Some(f) = f else {
+        return GUARD_FAIL_SENTINEL;
+    };
+    match f(&Value::Dict(d.clone()), key, &ctx.slots[v as usize]) {
+        Ok(()) => {
+            TIER1_SET_SUBSCRIPT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            1
+        }
+        Err(_) => GUARD_FAIL_SENTINEL,
     }
 }
 
@@ -1224,10 +1946,147 @@ type HostIterNext = fn(&ap_obj::value::Value) -> Result<Option<ap_obj::value::Va
 
 static ITER_NEXT_FN: std::sync::RwLock<Option<HostIterNext>> = std::sync::RwLock::new(None);
 
+/// D5: atomic CACHE of the installed [`ITER_NEXT_FN`] pointer — the typed
+/// loop hot path reads this (one relaxed load) instead of taking the
+/// RwLock read guard per ELEMENT. Written under the RwLock write guard at
+/// install/retire; a stale-cache race is impossible in practice (the seam
+/// installs once at JIT init, before any typed region can execute) and
+/// benign regardless: the cached pointer is a process-lifetime item fn.
+static ITER_NEXT_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Install the host iterator stepper (ap-run calls once at JIT init).
 pub fn set_iter_next_fn(f: Option<HostIterNext>) {
     if let Ok(mut g) = ITER_NEXT_FN.write() {
         *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+// --- D7 (raw-smi dict-cursor pull): the RAW first-try seam ---------------
+//
+// The boxed stepper's per-element cost is ONE boxed Value mint (Gc
+// allocation + write-through) that h_iter_next_t immediately unboxes.
+// The raw seam answers the same classification WITHOUT the box: ap-run's
+// closure claims the shape (a live dict-cursor iterator) and pulls the
+// key as a raw i64 through dict.next_key_raw. The encoding is the SAME
+// one h_iter_next_t already consumes (raw smi in bits 0..60, ITER_EXH on
+// exhaustion, GUARD_FAIL_SENTINEL on a non-smi, ITER_EXC + parked exc on
+// a real exception) — the emitter is untouched (clif.rs stays byte-stable).
+// gh #268 wall 2: a NonSmiKey answer (an i64-Big-keyed dict's cursor goes
+// boxed here BY DESIGN — the raw seam's smi claim is unchanged) hands the
+// pull to the boxed stepper. The wall-2 widening of that boxed arm's
+// classification to the i64 domain was investigated and BLOCKED: the raw
+// return channel cannot carry i64-domain values (bits 61/62 are the EXC/
+// EXH status bits; >= 2^60 yields collide — a 1<<62 key returned raw read
+// as ITER_EXH → phantom exhaustion), and even in-band values violate the
+// smi-residency contracts the region machinery relies on (see the long
+// comment at the boxed arm below). The encoding is unchanged.
+//
+// gh #268 wall 4 (OQ-1 RESOLVED HERE — the i64::MIN encoding collision):
+// GUARD_FAIL_SENTINEL == i64::MIN (the guard-load failure sentinel) and
+// the emitter's slow-classification treats EVERY negative raw return as
+// slow (sign bit → sentinel branch), so i64::MIN — and indeed any
+// negative value — can never ride the raw return as a VALUE without the
+// fast path misreading it. The resolution is OPTION (a-lazy), the plan-
+// recommended shape: an iterator whose yield domain can contain
+// i64::MIN must never claim raw —
+//   * range: the claim is REFUSED AT CAPTURE TIME if the range window
+//     can produce a non-encodable yield (any bound outside the smi band,
+//     which subsumes i64::MIN AND the >= 2^60 status-bit collision —
+//     both are the same "yield must survive the emitter's return-channel
+//     classification" invariant);
+//   * list/tuple/set: a LAZY PER-PULL check — an element == i64::MIN
+//     refuses the claim (invalidate cache + Boxed), the exact
+//     RawPull::NonSmiKey precedent at jit_hook.rs (keys arm).
+// The return protocol (i64 return + out-of-band status bits) is
+// UNCHANGED — option (b), a (value, status) pair return, is priced out.
+// NEGATIVE smis in general: the pre-D7 dict keys/values claims and these
+// new families share one deliberate refinement — the raw claim answers
+// only values in (0, SMI_MAX] (strictly positive smis). A negative smi
+// (or zero) IS legal in the yield domain but its two's-complement
+// pattern collides with the emitter's sign-bit slow-classification
+// channel, so per-pull refusal hands those elements to the boxed stepper
+// (byte-exact; the i64::MIN rule above is the |v| == 2^63 extreme of the
+// same rule). The boxed pull re-delivers the element exactly; after a
+// refusal the loop continues boxed (the NonSmiKey thrash precedent).
+
+/// D7: ap-run's raw-pull classification (the closure's answer type).
+pub enum RawSmiStep {
+    /// A raw smi was pulled (the loop body's unboxed value).
+    Smi(i64),
+    /// gh #196: a raw smi VALUE was pulled — the claimed DictValuesCursor
+    /// shape (`for v in d.values()`). The consumer's encoding is identical
+    /// to `Smi` (the loop body's unboxed value), but the VALUES-path
+    /// selection counter advances instead of the keys counter — the A/B
+    /// proof distinguishes the columns.
+    SmiVal(i64),
+    /// gh #268 wall 4: a raw smi pulled from a LIST iteration (the claimed
+    /// SharedList shape). Encoding identical to `Smi`; the LIST-family
+    /// selection counter advances (the RAW/RAWVAL split generalized to
+    /// one counter per claimed family — pick pinned: four per-family
+    /// counters, not one combined, so the bench can attribute wins per
+    /// shape and a refusal in one family can't mask another's traffic).
+    SmiList(i64),
+    /// gh #268 wall 4: the claimed SharedTuple shape (TUPLE counter).
+    SmiTuple(i64),
+    /// gh #268 wall 4: the claimed IterState::Range shape (RANGE counter).
+    SmiRange(i64),
+    /// gh #268 wall 4: the claimed SetCursor shape (SET counter; the
+    /// snapshot is taken at first pull exactly like the boxed arm).
+    SmiSet(i64),
+    /// Exhausted (the loop's exit edge; st==True semantics).
+    Exhausted,
+    /// A real exception, already flattened "Class: msg" (parked by the
+    /// consumer exactly like the boxed Err arm).
+    Exc(String),
+    /// NOT the raw-claimed shape — the consumer must fall back to the
+    /// boxed stepper for this pull (which owns all bookkeeping).
+    Boxed,
+}
+
+/// D7: the raw pull closure type (same handle borrow contract as
+/// HostIterNext — `&Value` iterator handle, no clone).
+type HostIterNextSmi = fn(&ap_obj::value::Value) -> RawSmiStep;
+
+static ITER_NEXT_SMI_FN: std::sync::RwLock<Option<HostIterNextSmi>> = std::sync::RwLock::new(None);
+
+/// D7: atomic CACHE of the installed raw-seam pointer (same discipline
+/// as ITER_NEXT_FAST — one relaxed load per element, no RwLock guard).
+static ITER_NEXT_SMI_FAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Install the raw iterator stepper (ap-run calls once at JIT init).
+pub fn set_iter_next_smi_fn(f: Option<HostIterNextSmi>) {
+    if let Ok(mut g) = ITER_NEXT_SMI_FN.write() {
+        *g = f;
+        let raw = f.map(|f| f as *const () as usize).unwrap_or(0);
+        ITER_NEXT_SMI_FAST.store(raw, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// D7: the cached raw-seam pointer (None when unwired).
+#[inline]
+fn iter_next_smi_fast() -> Option<HostIterNextSmi> {
+    let raw = ITER_NEXT_SMI_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNextSmi` fn pointer
+        // by set_iter_next_smi_fn; fn pointers are Copy, process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNextSmi>(raw) })
+    }
+}
+
+/// D5: the cached seam pointer (None when unwired).
+#[inline]
+fn iter_next_fast() -> Option<HostIterNext> {
+    let raw = ITER_NEXT_FAST.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: raw was written from a live `HostIterNext` fn pointer by
+        // set_iter_next_fn; fn pointers are Copy and process-lifetime.
+        Some(unsafe { std::mem::transmute::<usize, HostIterNext>(raw) })
     }
 }
 
@@ -1284,12 +2143,25 @@ pub extern "C" fn h_iter_new(ctx: &mut ExecCtx, obj: u32, dst: u32) -> HelperSta
 /// here (CPython bytecode: FOR_ITER jumps on the stack-empty condition).
 /// Returns 0 on both produced and exhausted; 1 = real exception parked.
 #[export_name = "apjit_h_iter_next"]
-pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> HelperStatus {
+pub extern "C" fn h_iter_next(
+    ctx: &mut ExecCtx,
+    slot: u32,
+    it: u32,
+    dst: u32,
+    st: u32,
+) -> HelperStatus {
     let h = ctx.slots[it as usize].clone();
     let f = ITER_NEXT_FN.read().ok().and_then(|g| *g);
     match f {
         Some(f) => match f(&h) {
             Ok(Some(v)) => {
+                // D5: the loop-step hotness record (val_tag, IterVal) —
+                // the ONLY writer of the IterVal marker tag, so the
+                // (IntI64, IterVal) Mono pair unambiguously means "a
+                // loop yielding smi values ran here" (see
+                // has_int_hotness). Recording only on PRODUCED steps
+                // (not exhaustion) keeps the Mono state value-shape.
+                ic_record_tag2(ctx, slot, &v, TypeTag::IterVal);
                 ctx.slots[dst as usize] = v;
                 ctx.slots[st as usize] = Value::Bool(false);
                 0
@@ -1310,6 +2182,367 @@ pub extern "C" fn h_iter_next(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> 
     }
 }
 
+// --- Boxed-prefix lever: the TYPED IterNext seam ---------------------------
+//
+// One protocol step for a region's For-head. The helper runs the SAME host
+// stepper body h_iter_next runs (byte-exact protocol behavior) and ALWAYS
+// writes the boxed value into `dst` and the boxed exhausted bool into `st`
+// (write-through — the twin continuation and the GC floor see the same
+// slot state). The RETURN VALUE classifies the step for the typed emitter:
+//
+//   bits 61/62/63 all clear  -> a RAW smi was produced (value in bits 0..60;
+//                               smis live in [-2^59, 2^59) so bits 61+ are
+//                               structurally free)
+//   bit 62 (ITER_EXH)        -> exhausted (no value; st == True written)
+//   bit 63 (the i64::MIN
+//   GUARD_FAIL_SENTINEL)     -> a NON-smi value was produced (str-key
+//                               loops etc. — slots written; the emitter
+//                               branches boxed on truthy(st) and hands the
+//                               BODY to the twin at the next block, never
+//                               re-iterating)
+//   bit 61 (ITER_EXC)        -> a REAL exception is parked in
+//                               ctx.pending_exc (the emitter returns
+//                               status 1 — exact propagation, no twin
+//                               re-run: the iterator is already advanced)
+//
+pub const ITER_EXC_BIT: i64 = 1 << 61;
+pub const ITER_EXH_BIT: i64 = 1 << 62;
+
+/// D5 (unboxed-slot region body): the PER-ELEMENT execution counter.
+/// TIER1_FAST_EXECS counts fast-path INVOCATIONS (a single dict-loop call
+/// is one exec covering 32k elements — useless for a per-element proof);
+/// this counter advances once per IterNext step that returned a raw smi
+/// (i.e. per loop element actually executed on the typed fast path).
+/// The D5 pin: ELEM_STEPS advances by exactly nkeys while the
+/// helper-call count drops (see the D5 report).
+pub static TIER1_ELEM_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// D7: the RAW-path selection counter — advances once per element the
+/// raw seam CLAIMED (RawSmiStep::Smi returned to h_iter_next_t). The
+/// A/B proof pin: with the raw seam wired, TIER1_RAW_STEPS advances
+/// by exactly nkeys per dict.iter loop (the elements went through
+/// next_key_raw, zero boxed Values); with APX_NO_RAW_ITER=1 it stays
+/// flat while TIER1_ELEM_STEPS still advances (the boxed fast path
+/// served them). Read by the [TIER1-RAW-STEPS] stats line.
+pub static TIER1_RAW_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #196: the RAW VALUES-path selection counter — advances once per
+/// element the raw seam claimed on the DictValuesCursor shape
+/// (`for v in d.values()`). The A/B proof pin pairs with
+/// TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS does for keys
+/// ([TIER1-RAWVAL-STEPS] stats line; APX_NO_RAW_ITER=1 keeps it flat
+/// while ELEM-STEPS advances — pure path-selection delta).
+pub static TIER1_RAW_VAL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// D7: `(raw_steps,)` — read by the stats line + the bench pins.
+pub fn tier1_raw_steps() -> u64 {
+    TIER1_RAW_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196: `(raw_val_steps,)` — the [TIER1-RAWVAL-STEPS] stats line.
+pub fn tier1_raw_val_steps() -> u64 {
+    TIER1_RAW_VAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// --- gh #268 wall 4: per-family raw-pull selection counters ---------------
+// The RAW vs RAWVAL split convention generalized: ONE counter per claimed
+// non-dict family (list / tuple / range / set). Same A/B contract as
+// TIER1_RAW_STEPS: advances once per element the raw seam CLAIMED on that
+// family's shape; flat under APX_NO_RAW_ITER=1 while TIER1_ELEM_STEPS
+// still advances (pure path-selection delta). Stats lines are nonzero-only
+// ([TIER1-RAWLIST-STEPS] etc.) so the line set stays stable for existing
+// parsers. PICK PINNED: four per-family counters (not one combined
+// NONDICT counter) — per-shape bench attribution + refusal isolation.
+
+/// The claimed SharedList shape (`for x in some_list`).
+pub static TIER1_RAW_LIST_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed SharedTuple shape (`for x in some_tuple`).
+pub static TIER1_RAW_TUPLE_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed IterState::Range shape (`for i in range(...)`).
+pub static TIER1_RAW_RANGE_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// The claimed SetCursor shape (`for x in some_set`; snapshot-at-first-pull).
+pub static TIER1_RAW_SET_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #268 wall 4: `(list_steps,)` — the [TIER1-RAWLIST-STEPS] stats line.
+pub fn tier1_raw_list_steps() -> u64 {
+    TIER1_RAW_LIST_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(tuple_steps,)` — the [TIER1-RAWTUPLE-STEPS] stats line.
+pub fn tier1_raw_tuple_steps() -> u64 {
+    TIER1_RAW_TUPLE_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(range_steps,)` — the [TIER1-RAWRANGE-STEPS] stats line.
+pub fn tier1_raw_range_steps() -> u64 {
+    TIER1_RAW_RANGE_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 4: `(set_steps,)` — the [TIER1-RAWSET-STEPS] stats line.
+pub fn tier1_raw_set_steps() -> u64 {
+    TIER1_RAW_SET_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage B' (gh #196): the RAW GETITEM path-selection counter — advances
+/// once per subscript the typed dict seam CLAIMED (h_subscript_dict_t's
+/// fast-path return: an i64-domain hit with an i64-magnitude value). The
+/// A/B proof pairs with TIER1_ELEM_STEPS exactly like TIER1_RAW_STEPS:
+/// with the i64 seam wired, SUBSCRIPT-STEPS advances by exactly nkeys per
+/// getitem loop (the accesses went through the widened seam, zero deopts);
+/// with APX_NO_RAW_GETITEM=1 it stays flat while the boxed twin serves the
+/// elements ([TIER1-SUBSCRIPT-STEPS] stats line, nonzero-only).
+pub static TIER1_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Stage B': `(subscript_steps,)` — the [TIER1-SUBSCRIPT-STEPS] stats line.
+pub fn tier1_subscript_steps() -> u64 {
+    TIER1_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #268 wall 1: the WIDENED guarded dict STORE seam selection counter —
+/// advances once per store `h_set_subscript_dict_t` CLAIMED (full i64 key
+/// domain after the smi range gate came off). The A/B contract is
+/// TIER1_SUBSCRIPT_STEPS' exact shape: nkeys per build loop under adaptive
+/// (the stores went through the widened seam, zero deopts), flat under
+/// APX_NO_RAW_SETITEM=1 while the boxed twin serves
+/// ([TIER1-SET-SUBSCRIPT-STEPS] stats line, nonzero-only).
+pub static TIER1_SET_SUBSCRIPT_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// gh #268 wall 1: `(set_subscript_steps,)` — the
+/// [TIER1-SET-SUBSCRIPT-STEPS] stats line.
+pub fn tier1_set_subscript_steps() -> u64 {
+    TIER1_SET_SUBSCRIPT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// gh #196 Stage B-prime sibling: the fused d.get TYPED-seam selection
+/// counter — advances once per get the raw-key seam (`h_dict_get_bit_t`)
+/// served. The A/B contract is the RAWVAL pair's: nkeys per loop under
+/// adaptive; flat under APX_NO_RAW_GET=1 while the boxed twin keeps
+/// serving ([TIER1-STATS] / [SUBSCRIPT-DISPATCH] prove the routing).
+pub static TIER1_GET_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// gh #196 Stage B-prime sibling: `(get_steps,)` — the
+/// [TIER1-GET-STEPS] stats line + the bench pins.
+pub fn tier1_get_steps() -> u64 {
+    TIER1_GET_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[export_name = "apjit_h_iter_next_t"]
+pub extern "C" fn h_iter_next_t(ctx: &mut ExecCtx, it: u32, dst: u32, st: u32) -> i64 {
+    // D5: the cached pointer read (one atomic load) — no RwLock guard
+    // per element.
+    // D7: the RAW first-try. When the raw seam is wired AND claims this
+    // pull (a live dict-cursor iterator over a smi run of keys), the
+    // answer comes back as a classification with NO boxed Value mint —
+    // the boxed pull below (whose Gc allocation per element is the cost
+    // this lever kills) never runs on the claimed shape. The exhausted
+    // arm here writes st and returns ITER_EXH_BIT exactly like the boxed
+    // Ok(None) arm below (st semantics byte-identical); the Exc arm
+    // parks the identical interned-class exception and returns
+    // ITER_EXC_BIT exactly like the boxed Err arm; the Boxed answer
+    // falls through to the unchanged boxed body (fall-back contract).
+    if let Some(raw_f) = iter_next_smi_fast() {
+        match raw_f(&ctx.slots[it as usize]) {
+            RawSmiStep::Smi(k) => {
+                // One step = one element on the raw path. No boxed Value
+                // is minted at all: the raw smi goes straight to the SSA
+                // home (bits 0..60, the emitter's fast-edge contract) and
+                // the st slot write stays dropped on the produced path
+                // (the same D5 contract the boxed fast arm keeps).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiVal(k) => {
+                // gh #196: the claimed VALUES shape — identical encoding,
+                // the values-path counter advances (keys counter stays).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_VAL_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            // gh #268 wall 4: the non-dict family claims — encoding
+            // identical to Smi (the value rides bits 0..60; the claim
+            // gates guarantee the value is a positive smi, so it can
+            // never collide with the status bits / the sign-bit
+            // sentinel classification), but the FAMILY counter advances.
+            // The four raw semantics (advance+ELEM_STEPS / Exhausted /
+            // Exc / Boxed) are byte-identical to the dict arms.
+            RawSmiStep::SmiList(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_LIST_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiTuple(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_TUPLE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiRange(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_RANGE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::SmiSet(k) => {
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TIER1_RAW_SET_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return k;
+            }
+            RawSmiStep::Exhausted => {
+                ctx.slots[st as usize] = Value::Bool(true);
+                return ITER_EXH_BIT;
+            }
+            RawSmiStep::Exc(class_msg) => {
+                ctx.slots[st as usize] = Value::Bool(false);
+                park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+                return ITER_EXC_BIT;
+            }
+            RawSmiStep::Boxed => {
+                // Not the raw-claimed shape: fall through to the boxed
+                // stepper (which owns every protocol behavior and all
+                // bookkeeping — the fall-back contract).
+            }
+        }
+    }
+    let Some(f) = iter_next_fast() else {
+        // Unwired seam (unit tests): behave exactly like the boxed helper's
+        // failure — park and signal the exception bit.
+        park_exc(
+            ctx,
+            PyException::new("SystemError", "iter-next: host fn not installed"),
+        );
+        return ITER_EXC_BIT;
+    };
+    // D5 hot-path form: BORROW the iterator handle (no Rc clone) and pull
+    // through it; the borrow ends before the slot writes (the pulled value
+    // is owned by the match arms below, so the aliasing is gone).
+    let step = f(&ctx.slots[it as usize]);
+    match step {
+        Ok(Some(v)) => {
+            // D5: MOVE the pulled value into the slot (the old `v.clone()`
+            // double-counted an Rc bump per element); classify on the
+            // borrowed tag first.
+            // gh #268 wall 2: the classification widening TO THE I64 DOMAIN
+            // was spec'd here (C3: `Value::Int(Big(b)) to_i64()=Some(v)` →
+            // raw v, the Stage B' get-seam precedent). IMPLEMENTATION
+            // FALSIFIED THE PREMISE — the widening is UNSOUND against the
+            // current emitter and stays sentinel-gated until the finder/
+            // emitter gain i64-band residency support. The two live
+            // failures (both reproduced differentially vs BASE @ b04bce0c,
+            // deterministic from the first tier1 execution):
+            //
+            // 1. ENCODING COLLISION: the typed emitter's return channel has
+            //    ONLY bits 61/62 free ("raw smi in bits 0..60" — the block
+            //    comment above). A Big yield >= 2^60 returned raw collides
+            //    with ITER_EXC_BIT/ITER_EXH_BIT: a 1<<62 key returned raw
+            //    was read by the emitter as ITER_EXH_BIT → phantom
+            //    exhaustion → the twin re-materialized the loop var →
+            //    KeyError with a stringified key. (master.md Open Question
+            //    1's i64::MIN == GUARD_FAIL_SENTINEL collision is the same
+            //    wall-4 encoding fork.)
+            //
+            // 2. SMI-RESIDENCY CONTRACT: even INSIDE the encodable band
+            //    (2^59 <= |v| < 2^60), a Big yield returned raw makes the
+            //    region hold an out-of-smi i64 in a resident register —
+            //    violating "every flushable register value is in the smi
+            //    domain by construction" (guard_or_cont's flush comment,
+            //    clif.rs) and h_slot_smi_v's smi entry guards. Repro: a
+            //    function with TWO typed loops over 2^59-band keys (build
+            //    `d[k] = k-1` then read `v = d[k]`) corrupts from the first
+            //    tier1 execution — work() returns None from the 3rd call,
+            //    deterministic, byte-different vs CPython (iter_i64
+            //    differential's compose shapes). Single-region shapes stay
+            //    byte-exact, but the composed proof shape the wall exists
+            //    for is exactly the multi-region one.
+            //
+            // The sound widening therefore lands as THIS sentinel arm plus
+            // the pins/differential documenting both contracts (tier1_iter_
+            // i64.rs): Big yields — i64-domain, gate-band, beyond-i64, and
+            // i64::MIN alike — keep the exact existing sentinel continuation
+            // (twin serves the element boxed; the slot write-through below
+            // already delivered the value). The IsNone-fold's soundness
+            // carries unchanged (Stage B' §2.2 precedent note). When wall 4
+            // lands the out-of-band return register (master.md OQ-1) and
+            // the finder widens residency admission to i64-band registers,
+            // this arm's match is the exact place the raw return goes.
+            let raw_iv = match &v {
+                Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                // gh #268 wall 2 (blocked): the i64-domain Big arm per C3 —
+                // see the soundness analysis above. `Int::to_i64` remains
+                // the classification primitive for when the emitter
+                // contracts are widened (the same call h_subscript_dict_t's
+                // widened arm makes at runtime.rs:1602-1617).
+                Value::Int(i @ ap_obj::Int::Big(_)) => {
+                    let _ = i.to_i64();
+                    None
+                }
+                _ => None,
+            };
+            ctx.slots[dst as usize] = v;
+            // The st slot write on the PRODUCED path is dropped (D5 hot
+            // path): every st reader either (a) runs after a LATER helper
+            // call that writes st itself (the slow-class truthy(st) read
+            // follows the sentinel/exhaustion write in the SAME call), or
+            // (b) is the fast-path emitter's register store (no slot
+            // read), or (c) is the twin — whose temps are block-local
+            // and recompute st at its own head. The exhaustion and
+            // exception paths below still write st (their contract).
+            if let Some(iv) = raw_iv {
+                // D5: one step = one element proven on the typed path
+                // (advances for BOTH classification arms — smi and the
+                // widened i64 domain; the counter contract is unchanged).
+                TIER1_ELEM_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                iv
+            } else {
+                GUARD_FAIL_SENTINEL // boxed value; branch on truthy(st)
+            }
+        }
+        Ok(None) => {
+            ctx.slots[st as usize] = Value::Bool(true);
+            ITER_EXH_BIT
+        }
+        Err(class_msg) => {
+            ctx.slots[st as usize] = Value::Bool(false);
+            park_exc(ctx, intern_class_exc(&class_msg, "StopIteration"));
+            ITER_EXC_BIT
+        }
+    }
+}
+
+/// Fast-path EXEC counter (the boxed-prefix lever's attribution pin): one
+/// increment per fast-path function invocation that EXECUTED at least the
+/// prefix/guard chain (the emitter's entry calls it; the host's stats line
+/// prints it under APX_TIER_STATS). execs == 0 on a bench row means the
+/// row measured noise, not a fast-path win.
+pub static TIER1_FAST_EXECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[export_name = "apjit_h_fastpath_exec_note"]
+pub extern "C" fn h_fastpath_exec_note(_ctx: &mut ExecCtx) -> HelperStatus {
+    TIER1_FAST_EXECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// `(installs, regions, side_exits, fast_execs)` snapshot for tests and
+/// the bench attribution pins.
+pub fn tier1_stats_with_execs() -> (u64, u64, u64, u64) {
+    let (i, r, s) = tier1_stats();
+    (
+        i,
+        r,
+        s,
+        TIER1_FAST_EXECS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// D5: `(elem_steps,)` — the per-element typed-loop execution counter
+/// (see [`TIER1_ELEM_STEPS`]). Read directly by the D5 pin.
+pub fn tier1_elem_steps() -> u64 {
+    TIER1_ELEM_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Stage one call argument into ctx.args[k] (clif.rs Call lowering).
 #[export_name = "apjit_h_stage_arg"]
 pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStatus {
@@ -1325,6 +2558,18 @@ pub extern "C" fn h_stage_arg(ctx: &mut ExecCtx, k: u32, src: u32) -> HelperStat
 #[export_name = "apjit_h_truthy_bit"]
 pub extern "C" fn h_truthy_bit(ctx: &mut ExecCtx, a: u32) -> i32 {
     ctx.slots[a as usize].is_truthy() as i32
+}
+
+/// gh #250 part A: per-block source-line note. The baseline / twin /
+/// prefix emitters bake one call at each block start carrying the block's
+/// `Block::line` (the ap-ir `Stmt::Line` marker's line); the host boundary
+/// syncs `ctx.jit_line` into `frame.last_line` after the call so tracebacks
+/// of raises leaving the compiled body carry the raise line (tree-tier /
+/// CPython-exact). Infallible, no side effects beyond the field write.
+#[export_name = "apjit_h_line_note"]
+pub extern "C" fn h_line_note(ctx: &mut ExecCtx, line: i64) -> HelperStatus {
+    ctx.jit_line = line.max(0) as u32;
+    0
 }
 
 /// Return terminator: park the value and complete.

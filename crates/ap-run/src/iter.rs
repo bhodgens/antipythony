@@ -46,6 +46,14 @@ pub enum IterState {
     /// G1: tuple variant (immutable; the Arc shares the backing Vec).
     SharedTuple(Gc<Tuple>, usize),
     /// range: integer cursor with start/stop/step.
+    ///
+    /// #176: `big` is the DORMANT bigint-cursor escape hatch (zero writers
+    /// today — `builtin_range` clamps bigint bounds to the i64 extremes, the
+    /// documented v0 divergence). The i64 cursor is CPython-exact WITHOUT it:
+    /// every reachable stop is an i64 (clamped), and the pull arm terminates
+    /// the iteration the moment `cur + step` would overflow i64 (see the
+    /// domain argument there). Wiring `big` would only matter if bigint
+    /// stop values became representable — residual, tracked in #176.
     Range {
         cur: i64,
         stop: i64,
@@ -53,7 +61,37 @@ pub enum IterState {
         big: Option<(Int, Int, Int)>,
     },
     /// Dict key iteration (insertion order).
-    DictKeys(std::vec::IntoIter<Value>),
+    ///
+    /// D1 (P09): LIVE epoch-validated cursor — replaced the old
+    /// `DictKeys(std::vec::IntoIter<Value>)` full-Vec snapshot (one lock
+    /// + N Value clones at iter() time, amortized per pull; the P09 iter
+    /// row's 144 ns/elem). The cursor walks `PyDict::next_key`'s pull
+    /// API in place: one lock + one Value clone PER PULL, validated
+    /// against the Stage C mutation epoch + live count.
+    ///
+    /// Error channel: `next_key` can reject (CPython's
+    /// `RuntimeError: dictionary changed size during iteration` at the
+    /// pull boundary). `PyIterator::next` returns `Option<Value>`, so
+    /// the rejection parks in `DictCursorError` on the iterator (see
+    /// `PyIterator::take_dict_error`) and the PULL SITES convert it:
+    /// interp.rs pull_iter_inner / bytecode_interp.rs ForNext fast path
+    /// / builtins.rs next_registered map it to Flow::Raise — the
+    /// state is STICKY, so every later pull of this iterator errs
+    /// again (probed CPython 3.14.7 behavior). Exhaustion disarms the
+    /// cursor (done flag inside DictCursor) and re-pulls answer None
+    /// — no error, mutation-after-exhaustion included.
+    DictCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
+    /// gh #196 (raw-pull extension): dict VALUES iteration — the
+    /// `for v in d.values()` shape. The old route (builtins_modules
+    /// native_iter's dict-view arm) snapshotted the full values Vec at
+    /// iter() time (one lock + N Value clones BEFORE pull 0 — the
+    /// exact pre-D1 cost dict.iter paid). This arm keeps the LIVE
+    /// epoch-validated cursor over the entry VALUE column instead:
+    /// same D1 protocol (sticky RuntimeError boundary, disarm at
+    /// exhaustion), one lock + one Value clone PER PULL. The cursor
+    /// is column-agnostic (CPython shares di_used across the three
+    /// view types), so the SAME dict_cursor() stamp serves.
+    DictValuesCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
     /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
     /// eagerly minted one PyString per code point at iter() time (a 10MB
     /// string cost 10M GC allocations before the for-loop's first step).
@@ -88,13 +126,36 @@ pub enum IterState {
         sentinel: Value,
         done: bool,
     },
+    /// gh #222: a USER ITERATOR OBJECT — __iter__() returned an object (often
+    /// `self`) whose __next__ answers pulls (email.feedparser.BufferedSubFile,
+    /// csv.reader-style classes). The old path re-entered iterable_of on the
+    /// result, which re-called __iter__ on the same object -> infinite
+    /// recursion (stack overflow on any `for x in obj` whose __iter__ returns
+    /// self). Pulls route through pull_iter's interp special-case (calls
+    /// obj.__next__ per step; StopIteration = exhaustion).
+    UserNext { obj: Value },
 }
 
 /// A materialized iterator.
+// T121-perf: 64-byte alignment — four workers' range-iterator `state`
+// Mutexes were landing on shared cache lines (adjacent Gc allocations),
+// so every `next()` pull on the hot for-loop trafficked a line owned by a
+// peer CPU. Alignment puts each iterator's lock on its own line; the
+// Mutex itself stays (iterators legally cross threads, 02.09b P7 d2).
+#[repr(align(64))]
 pub struct PyIterator {
     /// 02.09b P7 (decision 2): Mutex — iterators legally cross threads
     /// (queue/T103); next() state is interior-mutable shared state.
     pub state: Mutex<IterState>,
+    /// T121-perf: lock-free mirror of the Range cursor (live when
+    /// `range_active`). `next()` for a Range answers from this atomic with
+    /// Relaxed ordering and never takes the state Mutex: a per-pull RMW is
+    /// linearizable, which is exactly the Mutex's interleaving guarantee
+    /// for an independent per-step cursor (stop/step are immutable after
+    /// construction). Non-Range iterators keep the Mutex path.
+    pub range_cursor: std::sync::atomic::AtomicI64,
+    /// T121-perf: true when `range_cursor` is a live Range cursor.
+    pub range_active: std::sync::atomic::AtomicBool,
     /// G1/F5 (oom-bughunt 2026-11-06): the registered table id this
     /// iterator was inserted under (None for unregistered/anon handles).
     /// On Drop, the id lands in DEAD_ITER_IDS for the next registry prune —
@@ -103,6 +164,12 @@ pub struct PyIterator {
     /// values its state pins (the old full-container Seq snapshot) instead
     /// of pinning them for process life.
     pub table_id: std::cell::Cell<Option<u64>>,
+    /// D1: parked dict-cursor rejection (see IterState::DictCursor).
+    /// Some = the LAST pull was rejected (CPython's RuntimeError
+    /// boundary). The pull sites take() it and raise; it is NOT
+    /// refreshed by later pulls (the cursor is sticky-poisoned inside
+    /// DictCursor, so the pull answer itself carries the state).
+    pub dict_error: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -121,6 +188,162 @@ pub fn dead_iter_ids_pending() -> bool {
     DEAD_ITER_IDS
         .try_with(|d| !d.borrow().is_empty())
         .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// gh #268 wall 4: the non-dict raw pull fns. Protocol (the next_key_raw
+// template): the cursor lives in the SHARED iterator state and every pull
+// runs IN PLACE under the caller's state guard — parked-on-refusal (no
+// advance), clean exhaustion answers Exhausted. There is NO Mutated path
+// for list/tuple/range: they are STABLE VIEWS (list/tuple share the live
+// container — mutation is visible through the same reads the boxed arm
+// makes, never an error; range bounds are immutable after construction).
+// The set snapshot rides the SHARED Option<Vec<Value>> slot — taken at the
+// FIRST raw pull exactly like the boxed arm's first pull (same
+// elements_snapshot source, same order/content; issue #169's
+// lazy-snapshot window is shared by construction).
+//
+// OQ-1 per-pull refusal (the encoding rule): an element that cannot ride
+// the raw return channel — non-Smi, an i64::MIN Smi (== GUARD_FAIL_
+// SENTINEL), or any negative/non-positive smi (the emitter's sign-bit
+// slow-classification channel) — answers NonSmiElement with the cursor
+// parked ON that element; the caller clears the cache and boxes; the
+// boxed pull takes exactly that element and the loop continues.
+// ---------------------------------------------------------------------------
+
+/// The one pull answer for all four non-dict families.
+pub enum RawNondictPull {
+    /// The family's positive-smi payload (matches the RawSmiStep variant
+    /// the jit_hook hit path maps it to).
+    Yield(RawYield),
+    /// Clean exhaustion (the loop's exit edge).
+    Exhausted,
+    /// Per-pull refusal: the cursor is parked ON the element; the boxed
+    /// pull must take exactly it (NonSmiKey precedent).
+    NonSmiElement,
+}
+
+/// The per-family yield payload (family = which RawSmiStep variant +
+/// selection counter the consumer advances).
+pub enum RawYield {
+    List(i64),
+    Tuple(i64),
+    Range(i64),
+    Set(i64),
+}
+
+/// Classify one element for the raw channel: Some(v) iff the element is
+/// a positive smi (the wall-4 claim gate — see the module comment).
+fn raw_encodable(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(Int::Smi(s)) if *s > 0 => Some(*s),
+        _ => None,
+    }
+}
+
+/// The list raw pull (Fix-C semantics: reads the CURRENT contents via
+/// `PyList::get` — append extends, shrink truncates, exactly like the
+/// boxed SharedList arm; `get` is O(1) on both storage arms).
+pub fn next_list_raw(l: &Gc<PyList>, cur: &mut usize) -> RawNondictPull {
+    let v = l.get(*cur);
+    match v {
+        None => RawNondictPull::Exhausted,
+        Some(elem) => match raw_encodable(&elem) {
+            Some(n) => {
+                *cur += 1;
+                RawNondictPull::Yield(RawYield::List(n))
+            }
+            None => RawNondictPull::NonSmiElement, // parked ON *cur
+        },
+    }
+}
+
+/// The tuple raw pull (immutable container).
+pub fn next_tuple_raw(t: &Gc<Tuple>, cur: &mut usize) -> RawNondictPull {
+    if *cur >= t.0.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&t.0[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Tuple(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+/// The set raw pull: snapshot at the first pull through the SHARED slot
+/// (the boxed arm's exact snapshot source + order), then classify.
+pub fn next_set_raw(
+    s: &Gc<ap_obj::dict::PySet>,
+    elems: &mut Option<Vec<Value>>,
+    cur: &mut usize,
+) -> RawNondictPull {
+    if elems.is_none() {
+        *elems = Some(s.iter().collect());
+    }
+    // Just-populated (or pre-existing) snapshot: the is_none() arm above
+    // guarantees Some here (clippy::unwrap_used is crate-allowed; the
+    // let-else form keeps the invariant local).
+    let Some(items) = elems.as_ref() else {
+        return RawNondictPull::Exhausted;
+    };
+    if *cur >= items.len() {
+        return RawNondictPull::Exhausted;
+    }
+    match raw_encodable(&items[*cur]) {
+        Some(n) => {
+            *cur += 1;
+            RawNondictPull::Yield(RawYield::Set(n))
+        }
+        None => RawNondictPull::NonSmiElement, // parked ON *cur
+    }
+}
+
+impl PyIterator {
+    /// The range raw pull — the T121 LOCK-FREE cursor is the live range
+    /// cursor (boxed next() answers from this atomic), so the raw pull
+    /// rides the same RMW: interleaved boxed/raw pulls share one cursor
+    /// and the advance semantics (cont-check, checked-add overflow
+    /// termination) are byte-identical to the boxed fast path. The claim
+    /// gate guarantees the in-band window, so the value never collides
+    /// with the return-channel status bits.
+    pub fn next_range_raw(&self) -> RawNondictPull {
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return RawNondictPull::Exhausted;
+        }
+        let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let (stop, step) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*st {
+                IterState::Range { stop, step, .. } => (*stop, *step),
+                _ => {
+                    drop(st);
+                    return RawNondictPull::Exhausted;
+                }
+            }
+        };
+        let cont = if step >= 0 { cur < stop } else { cur > stop };
+        if !cont {
+            return RawNondictPull::Exhausted;
+        }
+        // Same checked-advance contract as the boxed pull (iter.rs
+        // next_range / next_slow Range arm): on overflow the final
+        // element is delivered and the cursor parks at the extreme.
+        let next = match cur.checked_add(step) {
+            Some(next) => next,
+            None => {
+                if step >= 0 {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }
+            }
+        };
+        self.range_cursor
+            .store(next, std::sync::atomic::Ordering::Relaxed);
+        RawNondictPull::Yield(RawYield::Range(cur))
+    }
 }
 
 impl Drop for PyIterator {
@@ -157,10 +380,30 @@ pub fn queue_dead_iter_id(id: u64) {
 
 impl PyIterator {
     pub fn new(state: IterState) -> Gc<PyIterator> {
+        // T121-perf: seed the lock-free Range mirror (i64::MIN = not-a-range).
+        let cur = match &state {
+            IterState::Range { cur, .. } => *cur,
+            _ => 0,
+        };
+        let active = matches!(&state, IterState::Range { .. });
         Gc::new(PyIterator {
             state: Mutex::new(state),
+            range_cursor: std::sync::atomic::AtomicI64::new(cur),
+            range_active: std::sync::atomic::AtomicBool::new(active),
             table_id: std::cell::Cell::new(None),
+            dict_error: std::cell::Cell::new(false),
         })
+    }
+
+    /// D1: take the parked dict-cursor rejection, if any. The PULL
+    /// SITES call this when a pull answered None: Some means the pull
+    /// was CPython's `dictionary changed size during iteration`
+    /// boundary (raise instead of exhaustion). Cell take keeps the
+    /// sticky behavior inside DictCursor (its poisoned flag makes every
+    /// later pull park again), so re-reading this is only needed once
+    /// per rejected pull.
+    pub fn take_dict_error(&self) -> bool {
+        self.dict_error.replace(false)
     }
 
     /// Build an iterator over any iterable Value. Returns Err for
@@ -174,8 +417,16 @@ impl PyIterator {
             Value::Str(s) => Ok(PyIterator::new(IterState::StrChars(s.clone(), 0))),
             Value::Bytes(b) => Ok(PyIterator::new(IterState::BytesCursor(b.clone(), 0))),
             Value::Dict(d) => {
-                let keys = d.keys();
-                Ok(PyIterator::new(IterState::DictKeys(keys.into_iter())))
+                // D1 (P09): LIVE cursor — the old arm snapshotted
+                // d.keys() (full Vec of Value clones) here. The cursor
+                // stamps (epoch, used) under the state guard and pulls
+                // entries in place; a size change mid-iteration parks
+                // the sticky rejection the pull sites convert to
+                // CPython's exact RuntimeError.
+                Ok(PyIterator::new(IterState::DictCursor(
+                    d.clone(),
+                    d.dict_cursor(),
+                )))
             }
             Value::Set(s) | Value::Frozen(s) => {
                 Ok(PyIterator::new(IterState::SetCursor(s.clone(), None, 0)))
@@ -201,6 +452,14 @@ impl PyIterator {
                     // iter(it) is `it` (CPython identity).
                     let id_opt = *o.gen_id.lock().unwrap_or_else(|p| p.into_inner());
                     match id_opt {
+                        Some(id) if id % 2 != 0 => {
+                            // gh #222: an ODD id is a def-generator. The table
+                            // may hold the LAZY EMPTY ANCHOR iterable_of
+                            // installed at iter() time — cloning it here made
+                            // list(iter(gen)) drain an empty Seq. Route pulls
+                            // through gen_pull instead.
+                            Ok(PyIterator::new(IterState::Generator(id)))
+                        }
                         Some(id) => {
                             let interp = crate::interp::current_interp_for_bindings_pub();
                             let its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
@@ -258,6 +517,53 @@ impl PyIterator {
 
     /// Pull the next value: None = exhausted.
     pub fn next(&self) -> Option<Value> {
+        // T121-perf: Range fast path — one Relaxed RMW, no Mutex.
+        if !self.range_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.next_slow();
+        }
+        let cur = self.range_cursor.load(std::sync::atomic::Ordering::Relaxed);
+        let (stop, step) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*st {
+                IterState::Range { stop, step, .. } => (*stop, *step),
+                // State was swapped away from Range (nobody does this
+                // today); revert to the Mutex path.
+                _ => {
+                    drop(st);
+                    return self.next_slow();
+                }
+            }
+        };
+        let cont = if step >= 0 { cur < stop } else { cur > stop };
+        if !cont {
+            return None;
+        }
+        // gh #261 (issue176 regression, fix-189 lineage): the T121 lock-free
+        // pull restored the UNCHECKED `wrapping_add` advance that the #176
+        // fix had already removed from the Mutex path and both bytecode
+        // arms — `range(0, 2**63-1, 2**62)` wrapped past i64::MAX, the
+        // cont-check re-passed on the negative cursor, and the loop cycled
+        // {0, 2**62, -2**63, -2**62} forever (probe: unbounded RSS growth,
+        // killed by the 6GB fence). Same checked-advance contract as
+        // next_slow's Range arm (CPython-exact per the domain argument
+        // there): on overflow the final element is delivered and the cursor
+        // parks at the extreme so every later pull fails the cont-check.
+        let next = match cur.checked_add(step) {
+            Some(next) => next,
+            None => {
+                if step >= 0 {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                }
+            }
+        };
+        self.range_cursor
+            .store(next, std::sync::atomic::Ordering::Relaxed);
+        Some(Value::Int(Int::Smi(cur)))
+    }
+
+    fn next_slow(&self) -> Option<Value> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let out = match &mut *st {
             IterState::Seq(items, cur) => {
@@ -310,13 +616,73 @@ impl PyIterator {
                 };
                 if cont {
                     let v = *cur;
-                    *cur += *step;
-                    Some(Value::Int(Int::Smi(v)))
+                    // #176: the advance was unchecked (`*cur += *step`) — in
+                    // release i64 wrapping made a past-stop cursor negative,
+                    // the next cont-check passed, and the loop cycled through
+                    // wrong values forever (`range(0, 2**63-1, 2**62)` yielded
+                    // 0, 2**62, -2**62, 0, ...). Terminate on overflow instead,
+                    // which is CPython-EXACT for this cursor design:
+                    //   * step > 0 (forward cont-check `cur < stop` passed):
+                    //     cur + step > i64::MAX, and every reachable stop is
+                    //     an i64 (builtin_range clamps bigint bounds), so the
+                    //     true next value > i64::MAX >= stop — CPython's
+                    //     bigint-indexed range would fail its own `v < stop`
+                    //     check on the very next element. Stop = correct.
+                    //   * step < 0 is symmetric: cur + step < i64::MIN <= stop
+                    //     (i64-domain stop), CPython also terminates.
+                    //   * step == 0 is impossible here (range() rejects it).
+                    // The overflow only fires on the FINAL advance (the value
+                    // already yielded as `v` passed the cont-check, and the
+                    // proof above shows no in-bounds value follows), so no
+                    // legitimate element is ever dropped.
+                    match cur.checked_add(*step) {
+                        Some(next) => {
+                            *cur = next;
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                        None => {
+                            // Final element delivered: park the cursor at the
+                            // extreme so every future pull fails the
+                            // cont-check (stop is an i64, so `i64::MAX < stop`
+                            // / `i64::MIN > stop` are both false) and the
+                            // iterator reports exhaustion from here on.
+                            *cur = if *step >= 0 { i64::MAX } else { i64::MIN };
+                            Some(Value::Int(Int::Smi(v)))
+                        }
+                    }
                 } else {
                     None
                 }
             }
-            IterState::DictKeys(it) => it.next(),
+            IterState::DictCursor(d, cur) => {
+                // D1: epoch-validated in-place pull. A size-change
+                // rejection parks the sticky marker on the iterator
+                // (Cell — the state Mutex guard must not be held across
+                // the caller's error handling) and answers None HERE so
+                // the plain Option pull sites see exhaustion-shaped
+                // silence; the pull sites (pull_iter_inner / ForNext /
+                // next_registered) consult take_dict_error() and raise.
+                match d.next_key(cur) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
+            IterState::DictValuesCursor(d, cur) => {
+                // gh #196: same protocol as the DictCursor arm, over the
+                // entry VALUE column (next_value — the byte-identical
+                // validation block twin). Sticky rejection parks through
+                // the same dict_error Cell; exhaustion disarms.
+                match d.next_value(cur) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
             // M05: lazy str char iteration — decode exactly one char per pull
             // (byte-offset cursor; the WTF-8/surrogate domain is the raw str,
             // and Rust's char_indices-style decode matches the old
@@ -418,8 +784,13 @@ impl PyIterator {
             // 02.08f (s020): CallFn needs interp access — pull_iter's
             // special-case handles it before this method is consulted.
             IterState::CallFn { .. } => None,
+            // gh #222: same interp-access rule as CallFn — the pull goes
+            // through pull_iter's UserNext special-case (obj.__next__ per
+            // step). Answering None here would read as premature exhaustion
+            // if any list()/drain path skips pull_iter.
+            IterState::UserNext { .. } => None,
         };
-        if out.is_none() {
+        if out.is_none() && !self.dict_error.get() {
             // Fence-perf fix 2026-11-06: exhausted iterator — detach own
             // table entry NOW. The table holds a STRONG handle, so the F5
             // Drop hook can never fire for table-inserted iterators; a
@@ -429,10 +800,23 @@ impl PyIterator {
             // iterations). Removing at exhaustion is safe: a later pull on
             // an exhausted iterator is None either way; pulls for def-gens
             // route through gen_pull (generator registry), not this table.
+            //
+            // D1: NOT on a dict-cursor rejection — the poisoned iterator
+            // is still live in CPython (di_used = -1; later next()s keep
+            // raising), so its table entry must survive.
+            //
+            // gh #255: ALSO record the id in interp's EXHAUSTED set so the
+            // missing-id guard in pull_iter_inner can tell this
+            // exhausted-and-pruned id (later pull = CPython StopIteration,
+            // delivered via a fresh empty Seq) from an alias-class
+            // pruned-while-live id (loud SystemError). Same exhaustion
+            // fence as interp.rs's 02.04 arm — one marker per id, ids
+            // monotonic.
             if let Some(id) = self.table_id.get() {
                 // Defer via DEAD_ITER_IDS (inline removal here can race the
                 // caller's interp.iterators borrow). The next iterable_of /
                 // pull_iter prune removes the entry.
+                crate::interp::note_exhausted_iter_id(id);
                 crate::iter::queue_dead_iter_id(id);
             }
         }

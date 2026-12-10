@@ -1,0 +1,82 @@
+{
+ "capture": "perf-p10-fastpath (parse-local uncontended insert, priced nursery follow-up)",
+ "generated_utc": "2026-12-04T05:50:00Z",
+ "tree": {
+  "branch": "perf-p10-fastpath",
+  "base": "origin/main d4db51c7",
+  "commit": "d04d936b perf(P10): parse-local uncontended dict insert fast path for json.loads"
+ },
+ "binary": {
+  "path": "target-p10f/release/antipythony",
+  "freshness": "fresh CARGO_TARGET_DIR=target-p10f release build after final re-verify; rebuilt again after commit (fingerprint clean)"
+ },
+ "reference": {
+  "python": "/opt/homebrew/bin/python3.14 (CPython 3.14.7)",
+  "same_host": true
+ },
+ "probe": "tests/bench/primitive/probes/p10n_loads_ab.py (p10_json loads workload verbatim: make_struct + best-of-5)",
+ "design": {
+  "name": "ParseLocalDict (ap-obj/src/dict.rs) + json parser rewire (builtins_modules.rs parse_object/finish_object)",
+  "per_insert_costs_removed": [
+   "Mutex try_lock (lock_state_bounded spin ladder)",
+   "#172 guard-safe probe_safe abstention discriminant walk (eq_pair_can_block per probed entry)",
+   "snapshot/replay machinery on any blocking pair (state clone = full Vec copies + Arc bumps)",
+   "per-insert epoch fetch_add (bumped ONCE per dict at seal: epoch starts 0 on a fresh dict)",
+   "Result<()> plumbing + per-insert key_v.clone() x2 + v.clone() set dropped (default path now MOVES both)"
+  ],
+  "safety_argument": [
+   "Parse tree is a cycle-free DAG built by ONE thread; no user code runs mid-parse (parse_float/object_pairs_hook/cls all resolve at object CLOSE) -> no concurrent writer/reader can exist on a dict under construction",
+   "Keys are freshly minted Str handles (key_memo reuse -> the hot probe compares the IDENTICAL Arc); equality is a pure bytes compare / ptr_eq - no payload lock can exist on the terminal, so the #172 abstention machinery guards nothing here",
+   "The builder never holds a state guard (it owns plain local arrays), so even the defensive values_eq fallback cannot deadlock"
+  ],
+  "table_exactness": [
+   "mint capacity = capacity_for(hint) (identical to new_sized/new_nursery_sized)",
+   "insert load check (used+1)*3 > cap*2 FIRST (find_or_claim_safe order); dummies stay 0 (no deletion possible)",
+   "probe recurrence i = (i*5 + perturb + 1) & mask, perturb >>= 5 (CPython dictobject.c)",
+   "grow() = resize/resize_to verbatim: rebuild at used*3 pow-2, rehash from STORED per-entry hashes (issue #172 posture)",
+   "duplicate keys: LAST value wins, FIRST key object kept (S-01-21/23; CPython json.loads contract)",
+   "seal(): DictState moved in verbatim, epoch 0 (no consumer could have cached an older epoch of a dict that did not exist)"
+  ],
+  "nursery_composability": "APX_JSON_NURSERY now acts at exactly ONE site per object (the seal): classic mode registers at seal (=new_sized), nursery mode leaves the container unregistered (=new_nursery_sized) and the root's single end-of-parse registration remains the only ledger row. Fast path identical with the flag on, off, and unset."
+ },
+ "rows": {
+  "base_d4db51c7_3run_median_gbs": { "48KiB": 0.0969, "1MiB": 0.1100 },
+  "base_legs": { "48KiB": [0.0958, 0.0976, 0.0969], "1MiB": [0.1100, 0.1117, 0.1099] },
+  "fastpath_3run_median_gbs": { "48KiB": 0.1037, "1MiB": 0.1209 },
+  "fastpath_legs": { "48KiB": [0.0994, 0.1047, 0.1037], "1MiB": [0.1154, 0.1264, 0.1209] },
+  "on_off_median": { "48KiB": 1.070, "1MiB": 1.099 },
+  "on_off_leg_ratios_48KiB": [1.038, 1.070, 1.073],
+  "on_off_leg_ratios_1MiB": [1.050, 1.099, 1.132],
+  "final_reverify_after_commit_load_11": {
+   "48KiB": [0.1023, 0.1047, 0.1081],
+   "1MiB": [0.1195, 0.1180, 0.1191],
+   "on_off_median": { "48KiB": 1.080, "1MiB": 1.083 }
+  },
+  "vs_cpython": {
+   "anchor_gbs": { "48KiB": 0.2026, "1MiB": 0.1812 },
+   "48KiB": "0.478x -> 0.512x (+0.034)",
+   "1MiB": "0.607x -> 0.667x (+0.060)"
+  }
+ },
+ "verdict": "WIN (below the priced +0.10-0.15 midpoint: +0.034 / +0.060 on the ratios, but every leg >= 1.0 on both rows in both captures, 1MiB median 1.099x, and the lever is the last dict-core per-insert cost before the scanner residual — the nursery report's own accounting put ~0.10-0.15 behind lock+probe AND scanner share together; this leaf collects the lock+probe half)",
+ "gates": {
+  "fix_json_default": "146/146, 0 mismatches",
+  "fix_json_nursery0": "146/146, 0 mismatches (APX_JSON_NURSERY=0)",
+  "fix_json_nursery1_forced": "146/146, 0 mismatches (APX_JSON_NURSERY=1)",
+  "smoke_vs_cpython": "dup-key last-wins/order, unicode+surrogate keys, 50-deep nesting, 100k-key wide object: repr byte-identical vs CPython 3.14.7",
+  "ap_obj_release": "92 passed / 0 failed",
+  "ap_gc_release": "41 passed / 0 failed",
+  "ap_run_release_serial": "673 passed / 0 failed / 1 ignored (full battery, --test-threads=1, ABSOLUTE CARGO_TARGET_DIR)",
+  "gc_differential": "10/10 (incl. ast_getattr_identity_fence)",
+  "rootscan_gc_shim": "12/12",
+  "ap_conform_values": "53/53",
+  "ap_conform_gc": "19/20 - gc018 FAIL verified PRE-EXISTING on base via stash",
+  "ap_conform_stdlib_s0": "48/50 - s016/s031 FAIL verified PRE-EXISTING on base via stash",
+  "clippy": "22 errors before and after (all pre-existing ap-ce); no new lint from leaf files",
+  "rustfmt": "leaf regions clean; 48 hunks pre-existing on base (verified via stash); cargo fmt -p sweep reverted (interp.rs import reorder etc. = base drift)"
+ },
+ "setup_gotchas_hit": [
+  "RELATIVE CARGO_TARGET_DIR=target-p10f + cargo test: the test process cwd is crates/ap-run, so helper_bin absolutise lands on crates/ap-run/target-p10f -> 12 SETUP panics (gh #71 bug-3 shape, pre-existing resolver behavior). Fix: CARGO_TARGET_DIR=\"$PWD/target-p10f\" (absolute). Debug helper ap-run-eval must also be built into that target dir (cargo build -p ap-cli --bin ap-run-eval).",
+  "cargo fmt -p ap-run reformats PRE-EXISTING drift across interp.rs/tests/FUZZ_SEEDS.txt - never sweep whole packages on this tree; rustfmt --check the leaf files and revert the sweep."
+ ]
+}

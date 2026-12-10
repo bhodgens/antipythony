@@ -27,13 +27,181 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     if !is_plausible_handle(h) {
         return None;
     }
+    // t5-scalar: the CPython-layout PyLong BLOCK (the identity-packing
+    // scalar-construction mint — ob_refcnt/ob_type/lv_tag/digit at the
+    // CPython offsets; the Int payload CeObject co-allocated at +0x20).
+    // MUST run before the unminted-synthesis arms below: the block start
+    // is deliberately NOT minted (its +0x10 is the lv_tag word, never a
+    // PayloadSlot — borrowing it as a RefCell produces garbage Values).
+    // Restore the Int from the mapped payload CeObject instead.
+    if crate::exports_pyfunc::is_pylong_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pylong_block_payload(h) {
+            return to_value(ce);
+        }
+        return Some(Value::Int(ap_obj::int::Int::from_i64(0)));
+    }
+    // t5-scalar R10: the DICT BLOCK face (the PyDict_New mint — numpy's
+    // `_global_pytype_to_type_dict` `__common` cache). The block START is
+    // a PyDictObject head (ma_used/ma_keys words), never a PayloadSlot;
+    // restore the Dict from the mapped payload CeObject instead.
+    if crate::exports_pyfunc::is_pydict_block(h) {
+        if let Some(ce) = crate::exports_pyfunc::pydict_block_payload(h) {
+            return to_value(ce);
+        }
+        return Some(Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // T5 reprdef leaf: the membership gate. Foreign PyObject pointers (real
     // libtorch objects arriving through pybind's repr/str walk) are NOT
     // CeObjects; borrowing their words produced the garbage-payload SIGBUS
     // family. Answer a repr-plausible token for them instead of borrowing.
+    // t5-detach (gh #188): EXCEPT when the foreign image IS a TYPE —
+    // torch's PyInit adds THPVariableClass (torch._C.TensorBase) through
+    // PyModule_AddObject and the ns must hold a type-object Value, not a
+    // repr str (the str ns entry made the torch/_tensor.py:799 class body's
+    // `_C.TensorBase.detach` read raise AttributeError 'str' object has no
+    // attribute 'detach'). Face: the same identity-stable class Value the
+    // foreign-type arm below mints (ob_type = our PyType_Type cell OR the
+    // apx_foreign_cpython_type TYPE-shaped probe fires: a static type with
+    // a plausible tp_name, including the metaclass'd TensorBase posture
+    // whose ob_type is another foreign static image).
+    if !crate::state::is_minted(h) && crate::exports_pyfunc::apx_foreign_type_probe(h) {
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
+        let name =
+            crate::exports_pyfunc::foreign_type_name(h).unwrap_or_else(|| "<???>".to_string());
+        // t5-scalar round 2 (live-lldb grounded 2026-12-06): the numpy
+        // DType CLASSES (numpy.dtypes.Int64DType etc.) reach this face as
+        // UNMINTED foreign blocks directly — their tp_name IS the class
+        // name. Register (class name -> block) HERE (not only on the
+        // scalar-named wrap posture below): numpy's default_descr path
+        // later CALLS the round-tripped Type token by this name, and the
+        // answering face needs the (name -> singleton descr) map.
+        if name.ends_with("DType") || name.ends_with("DTypeMeta") {
+            crate::state::note_dtypemeta_class(&name, h as usize);
+            crate::state::set_last_dtypemeta_block(h as usize);
+        }
+        // t5-scalar: a numpy DTypeMeta block round-trips to a UserClass
+        // Value whose from_value mints a Type TOKEN (block identity does
+        // not survive). numpy's default_descr path CALLS that token — the
+        // answer must be the block's singleton descr (the real, wired
+        // descr CPython's tp_new returns). Record (class name -> block)
+        // here; ap-run's runtime_pycall reads the block's singleton.
+        // The dtypemeta's tp_name is the SCALAR type's name (numpy.wrap
+        // posture: "numpy.int64"); the round-tripped token carries the
+        // class name ("numpy.dtypes.Int64DType"). Register the DType-
+        // suffixed variant of the scalar name so the token lookup matches.
+        crate::state::set_last_dtypemeta_block(h as usize);
+        if name.ends_with("DType") || name.ends_with("DTypeMeta") {
+            crate::state::note_dtypemeta_class(&name, h as usize);
+        } else if name.starts_with("numpy.") && !name.ends_with("type") {
+            let scalar = name.rsplit('.').next().unwrap_or(&name);
+            // The wrap's class names are CamelCase: int64 -> Int64DType.
+            let mut cc = scalar.to_string();
+            if let Some(first) = cc.chars().next() {
+                let up = first.to_uppercase().to_string();
+                cc = format!("{}{}", up, cc[1..].to_string());
+            }
+            crate::state::note_dtypemeta_class(&format!("numpy.dtypes.{}DType", cc), h as usize);
+            crate::state::note_dtypemeta_class(&format!("numpy.{}DType", cc), h as usize);
+            crate::state::note_dtypemeta_class(&format!("numpy.{}", cc), h as usize);
+        }
+        let v = Value::Obj(ap_obj::PyObject::new(ap_obj::ObjKind::UserClass, name));
+        crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(h as usize, v.clone());
+        return Some(v);
+    }
     if !crate::state::is_minted(h) {
+        // t5-scalar R18: the numpy walk shells (state::numpy_walk_shells)
+        // carry an identity-cached token (block_class_values) — answer it
+        // BEFORE the synthetic-token arm. Ground truth: AddCastingImpl's
+        // __common dedupe (PyDict_Contains) needs the SAME Value every
+        // call; a per-call synthetic never hits and numpy raises
+        // "A cast was already added" (the R17-B successor stop).
+        // SECOND FACE (the descr-key face): numpy's dedupe KEY is
+        // dtypes[0] — a descr-band STATIC whose ob_type was redirected
+        // to the walk_meta shell (+0x8 face). That descr is unminted and
+        // not in the cache — the synthetic arm answers a fresh
+        // '<foreign object at X>' Str per call, so the dedupe misses on
+        // the SECOND registration of the same cast pair. Cache ONE
+        // identity-stable token per descr address (keyed by ob_type ==
+        // walk_meta so only shell-typed descrs take this face).
+        if let Some(v) = crate::state::block_class_values()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(h as usize))
+            .cloned()
+        {
+            return Some(v);
+        }
+        {
+            let shell = crate::state::numpy_walk_shells().0 as usize;
+            if shell > 0x10000 {
+                // SAFETY: h passed is_plausible_handle — +0x8 is a mapped word.
+                let ob_type =
+                    unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+                if ob_type == shell {
+                    let v = Some(ap_obj::Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::Opaque,
+                        format!("numpy.walk_descr_{:#x}", h as usize),
+                    )));
+                    crate::state::block_class_values()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(h as usize, v.clone().unwrap());
+                    return v;
+                }
+            }
+        }
         if std::env::var_os("APX_CE_TRACE").is_some() {
             eprintln!("[t5repr] UNMINTED h={:#x} -> synthetic", h as usize);
+            // T5 docstr (gh #185): identify the receiver — ob_type word, its
+            // layout-cell name (when it IS one of our cells), and the
+            // foreign PyTypeObject tp_name when the ob_type is a foreign
+            // type block. Plus the mint-origin tag when the address WAS
+            // tagged (a stale registry = an un-register bug, not unminted).
+            let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+            let cell_name = crate::exports_typelayout::LAYOUT_NAMES
+                .iter()
+                .find(|n| {
+                    crate::exports_alias::cell_address(n)
+                        .map(|a| a == ob_type)
+                        .unwrap_or(false)
+                })
+                .copied();
+            let tp_name = if ob_type >= 0x1000
+                && ob_type != crate::exports_alias::cell_address("PyType_Type").unwrap_or(0)
+            {
+                crate::exports_pyfunc::foreign_type_name(ob_type as crate::state::CeHandle)
+            } else if ob_type == crate::exports_alias::cell_address("PyType_Type").unwrap_or(0) {
+                crate::exports_pyfunc::foreign_type_name(h)
+            } else {
+                None
+            };
+            let words: Vec<String> = (0..8)
+                .map(|i| unsafe {
+                    format!(
+                        "{:#x}",
+                        std::ptr::read_unaligned((h as usize + i * 8) as *const u64)
+                    )
+                })
+                .collect();
+            eprintln!(
+                "[t5docstr] UNMINTED-ID h={:#x} ob_type={:#x} cell={:?} tp_name={:?} origin={:?} words={:?}",
+                h as usize,
+                ob_type,
+                cell_name,
+                tp_name,
+                crate::state::mint_origin_of(h as usize),
+                words
+            );
             // T5 descfunc: name the caller of the unminted conversion.
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = bt
@@ -69,6 +237,9 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
     // opaque instance token (CPython semantics: an opaque object of its
     // class; identity rides the address).
     if crate::state::is_heaptype_instance(h) {
+        // SAFETY: h passed state::is_heaptype_instance — a block our layout allocator
+        // minted (registered address set), so +0x8 is a mapped ob_type word; read
+        // only for the pointer-compare arms below.
         let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
         // T5-modattr (gh #94 round 3 REVIEW): the hung leaf's draft converted
         // pybind11_type-typed instances (pybind CLASS objects) into a fresh
@@ -112,6 +283,14 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         let vals: Vec<Value> = items.iter().filter_map(|it| to_value(*it)).collect();
         return Some(Value::Tuple(Gc::new(Tuple(vals))));
     }
+    // t5-addloop: the layout-backed LIST BLOCK face — restore the List Value
+    // from the registry item Vec (the C Append/GetItemRef faces write it).
+    if crate::exports_pyfunc::is_pylist_block(h) {
+        // SAFETY: h passed is_pylist_block (the mint gate).
+        let items = unsafe { crate::exports_pyfunc::pylist_block_items(h) }.unwrap_or_default();
+        let vals: Vec<Value> = items.iter().filter_map(|it| to_value(*it)).collect();
+        return Some(Value::List(PyList::from_vec(vals)));
+    }
     // T5 descfunc (gh #75): a PyInstanceMethodObject BLOCK restores the
     // wrapped fn's callable marker (CPython instancemethod delegates
     // everything to im_func; the runtime dispatches the dotted __pycmethod__
@@ -120,18 +299,27 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
         let f = crate::exports_pyfunc::instancemethod_func(h);
         return to_value(f);
     }
-    // Plan 10 S2 slice 3 (weakref tier): a CE handle keeps its payload
-    // Value alive for the process lifetime (handles are never freed), and
-    // for Opaque payloads that Value is a strong Gc clone. Holding one
-    // across a C call must NOT pin the runtime object against the
-    // collector: CPython's PyObject* borrowing convention treats a
-    // borrowed handle as a weak observation. The runtime bridge therefore
-    // pins handle payloads in ap-gc's HANDLE_PINS at from_value time and
-    // releases them when the handle's emulated refcount hits 0 — the
-    // weakref machinery never sees a phantom strong edge from a dead
-    // handle. (Handles C keeps for real keep ob_refcnt >= 1 and stay
-    // pinned — the correct semantics.)
-    crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
+    // gh #105 (CE-06): the transient-payload bookkeeping deref'd the
+    // handle as a CeObject BEFORE the str / module / heaptype-instance
+    // layout-block arms below it. opaque_payload_addr self-gates, but the
+    // ordering was still fragile (any new layout face added below would
+    // silently borrow its C words first). Every remaining non-CeObject
+    // face in the dispatch chain is now classified HERE, before the note:
+    // pystr blocks, pymodule blocks, tuple/list blocks (gh #100 /
+    // t5-addloop), and foreign static type objects (unminted ones were
+    // rejected by the membership gate above).
+    if crate::exports_pyfunc::is_pystr_block(h)
+        || crate::exports_pyfunc::is_pymodule_block(h)
+        || crate::exports_pyfunc::is_pytuple_block(h)
+        || crate::exports_pyfunc::is_pylist_block(h)
+        || (crate::exports_pyfunc::is_foreign_type_object(h) && !crate::state::is_type_token(h))
+    {
+        // Fall through to the layout-face arms below (they answer before
+        // any payload borrow); the note is meaningless for block faces.
+        crate::state::note_transient_payload(h as usize, 0);
+    } else {
+        crate::state::note_transient_payload(h as usize, opaque_payload_addr(h));
+    }
     // SAFETY: h is non-null and a live minted ce handle (Box::into_raw'd,
     // never freed), so the deref is valid; the payload RefCell borrow is
     // short (worker-serialization protocol, the markers.rs claim).
@@ -264,13 +452,22 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                 h as usize, pl
             );
         }
-        return crate::exports_pyfunc::block_payload(h)
-            .map(|(module, name, _idx)| crate::state::marker_for(&module, &name));
+        // gh #106 (CE-07): same index-carrying marker shape as the
+        // payload arm — the block's meth_index IS its identity.
+        return crate::exports_pyfunc::block_payload(h).map(|(module, name, idx)| {
+            if module == "__pycmethod__" && idx != usize::MAX {
+                crate::state::marker_for(&module, &format!("{name}#{idx}"))
+            } else {
+                crate::state::marker_for(&module, &name)
+            }
+        });
     }
     // T5 pyfunc round-2: layout-backed str blocks restore the text Value.
     if crate::exports_pyfunc::is_pystr_block(h) {
         return crate::exports_pyfunc::str_block_value(h).map(|s| Value::Str(PyString::new(s)));
     }
+    // (t5-scalar pylong blocks answered at the top of this fn — before the
+    // unminted-synthesis arms; the block start is deliberately not minted.)
     // T5 pyfunc round-2b: layout-backed module blocks restore the Module.
     if crate::exports_pyfunc::is_pymodule_block(h) {
         return crate::exports_pyfunc::module_block_ns(h).map(|(name, ns)| {
@@ -279,6 +476,10 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
             Value::Obj(m)
         });
     }
+    // SAFETY: the faces above (heaptype blocks/instances, str/module/pyfunc
+    // blocks) returned early — reaching here means h is a live minted CeObject
+    // (non-null: to_value checked); the payload borrow is short (serialization
+    // protocol, the markers.rs claim).
     unsafe {
         let o = &*h;
         let p = o.payload.borrow();
@@ -323,7 +524,11 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                     Some(std::sync::Arc::new((**ns).clone()));
                 Some(Value::Obj(m))
             }
-            CePayload::CFunction { module, name, .. } => {
+            CePayload::CFunction {
+                module,
+                name,
+                meth_index,
+            } => {
                 // Round-trips as the dotted marker the runtime dispatches
                 // (spike.add_two etc.) — equality by marker name.
                 // T5-POISON diagnosis (gh #100): a clobbered payload produced
@@ -371,6 +576,20 @@ fn to_value_impl(h: crate::state::CeHandle) -> Option<Value> {
                             }
                         }
                     }
+                }
+                // gh #106 (CE-07): a `__pycmethod__` row carries its
+                // method-registry INDEX in the marker name
+                // (`__pycmethod__.<name>#<idx>`). PyCMethod_New can mint
+                // many same-named methods with different callbacks/self
+                // objects; the name-only marker made every call dispatch
+                // to the FIRST registry row (with a fabricated module
+                // self — m_self lost). Non-pycmethod markers keep the
+                // exact pre-fix name shape.
+                if module == "__pycmethod__" && *meth_index != usize::MAX {
+                    return Some(crate::state::marker_for(
+                        module,
+                        &format!("{name}#{meth_index}"),
+                    ));
                 }
                 Some(crate::state::marker_for(module, name))
             }

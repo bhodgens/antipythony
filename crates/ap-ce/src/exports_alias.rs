@@ -235,6 +235,8 @@ pub fn resolve_all() {
         crate::exports_typelayout::populate_all(&mut cells);
     }
     for (i, a) in addrs.iter_mut().enumerate() {
+        // SAFETY: populate_all takes &mut of the whole 28-cell array and writes only
+        // through it (its own contract).
         unsafe {
             let src = &cells[i] as *const crate::exports_typelayout::TypeLayoutCell;
             std::ptr::copy_nonoverlapping(
@@ -249,6 +251,9 @@ pub fn resolve_all() {
             // SAFETY: the one-time install write; consumers cannot read
             // before ce-bridge install completes (the dlopen contract).
             let p: usize = $value;
+            // SAFETY: the pointer is &static-AtomicUsize cast to mutable for the one-time
+            // install write inside resolve_all — no concurrent reader exists before the
+            // ce-bridge install completes (the dlopen contract noted above).
             unsafe {
                 let cell = &$sym as *const AtomicUsize as *mut AtomicUsize;
                 (*cell).store(p, Ordering::SeqCst);
@@ -366,6 +371,13 @@ pub fn resolve_all() {
 // ---------------------------------------------------------------------------
 
 /// int PyIter_Check(PyObject *o)
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyIter_Check`
+/// must uphold the CPython contract this symbol implements.
+/// o: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
 #[no_mangle]
 pub unsafe extern "C" fn PyIter_Check(o: PyObjPtr) -> c_int {
     crate::exports_objproto::apx_PyIter_Check(o)
@@ -373,6 +385,14 @@ pub unsafe extern "C" fn PyIter_Check(o: PyObjPtr) -> c_int {
 
 /// int PyModule_AddFunctions(PyObject *m, PyMethodDef *table) — forwards
 /// to the C shim's walker (the ONE OWNER; compiled into this binary).
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyModule_AddFunctions`
+/// must uphold the CPython contract this symbol implements.
+/// m: live ce handle(s) this layer minted (Box::into_raw'd,
+/// never freed) or null — routed by value here; no pointer arg is deref'd.
+/// table: opaque CPython void* payloads per the paired API contract.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) -> c_int {
     extern "C" {
@@ -408,6 +428,14 @@ pub unsafe extern "C" fn PyModule_AddFunctions(m: PyObjPtr, table: *mut c_void) 
 /// pybind's get_function_record_PyTypeObject saw FromSpec "fail" with no
 /// pending error and its error_already_set ctor fired the
 /// "error indicator not set" RuntimeError inside initTorchFunctions.
+///
+/// # Safety
+///
+/// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `PyType_FromSpec`
+/// must uphold the CPython contract this symbol implements.
+/// spec: opaque CPython void* payloads per the paired API contract.
+/// Inner forwards re-enter sibling exports whose handles are re-validated
+/// Error paths write the thread-local indicator, never panic across the FFI.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void) -> PyObjPtr {
     extern "C" {
@@ -430,6 +458,8 @@ pub unsafe extern "C" fn PyType_FromSpec(spec: *mut c_void) -> PyObjPtr {
         // SAFETY: spec->name is a live NUL-terminated C string per the
         // PyType_Spec ABI (bounded walk; type spec names are short).
         let mut bytes = Vec::new();
+        // SAFETY: name_raw >= 0x1000 gate passed; the PyType_Spec ABI says spec->name
+        // is a live NUL-terminated C string — the walk is bounded at 256 bytes.
         unsafe {
             let mut p = name_raw as *const u8;
             for _ in 0..256 {

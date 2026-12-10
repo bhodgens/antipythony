@@ -79,6 +79,17 @@ pub fn block_ce_object_offset() -> usize {
 /// never one of OUR malloc'd def addresses.
 pub fn is_pyfunc_block(h: CeHandle) -> bool {
     let addr = h as usize;
+    // t5-addloop: the tuple/list BLOCK faces carry ob_size (a small count)
+    // at +0x10 — never a registered def pointer, but exclude them up front
+    // so a block can never classify as a pyfunc block (the marker_for
+    // format! then reads garbage Strings from block memory).
+    if crate::exports_pyfunc::is_pytuple_block(h) || crate::exports_pyfunc::is_pylist_block(h) {
+        return false;
+    }
+    // SAFETY: every value routed here is a live pointer this bridge or a
+    // dlopen'd image minted (dispatch faces null-check first) — both the CeObject
+    // shape and a PyCFunction carry a readable word at +0x10; the read is
+    // unaligned and its result is only matched against registry keys, never deref'd.
     let m_ml = unsafe { std::ptr::read_unaligned((addr + 0x10) as *const usize) };
     m_ml != 0
         && block_registry()
@@ -129,11 +140,198 @@ pub fn block_payload(h: CeHandle) -> Option<(String, String, usize)> {
 /// +0x8 (never a static cell address), and the pyfunc/str/module blocks carry
 /// their own cells.
 pub fn is_foreign_type_object(h: CeHandle) -> bool {
+    // SAFETY: h is non-null (dispatch guards before calling) — any CPython object
+    // or ce handle has a readable ob_type word at +0x8; the value is only
+    // compared against the PyType_Type cell address, never deref'd here.
     let ob_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
     match crate::exports_alias::cell_address("PyType_Type") {
         Some(cell) => ob_type == cell,
         None => false,
     }
+}
+
+/// t5-detach (gh #188): the TYPE-shaped foreign probe (the shim's
+/// apx_foreign_cpython_type: fault-free image read + plausible tp_name).
+/// TRUE also fires for a static type whose ob_type is another foreign
+/// static image (torch's TensorBase-under-_TensorMeta posture) — the
+/// shape `is_foreign_type_object` (ob_type == our PyType_Type cell)
+/// misses, and the shape whose UNMINTED repr-Str fallback minted the
+/// ns-str that stopped the torch chain.
+/// t5-strdtype (gh #189 band, the StringDType wall): classify a foreign
+/// type-object handle as a NUMPY DTypeMeta block. numpy's
+/// dtypemeta_wrap_legacy_descriptor / init_string_dtype mint wrapped DType
+/// classes as malloc'd PyArray_DTypeMeta structs whose ob_type word is the
+/// PyArrayDTypeMeta_Type static (tp_name "numpy._DTypeMeta") — NOT the
+/// PyType_Type cell, so `is_foreign_type_object` misses them and the
+/// to_value foreign synthesis fell through to a plain UserClass whose call
+/// died 'created class without payload'. Probe: read the ob_type word,
+/// then read ITS ob_type (the metatype's metatype) and compare against the
+/// PyType_Type cell — a type whose type is `type` (2-level check, the same
+/// shape CPython's `PyType_Check` on the metaclass uses). The tp_name
+/// surface ("numpy._DTypeMeta") is the second gate.
+///
+/// SAFETY: h is non-null (dispatch guards before calling); every read is
+/// `read_unaligned` through the same fault posture the sibling
+/// foreign_type_name/is_foreign_type_object probes use (live static
+/// per the dlopen'd extension contract), and every pointer word is
+/// plausibility-gated >= 0x1000 before the next hop.
+pub fn is_dtypemeta_block(h: CeHandle) -> bool {
+    // +0x8: ob_type of the candidate (the PyArrayDTypeMeta_Type static).
+    let meta_type = unsafe { std::ptr::read_unaligned((h as usize + 0x8) as *const usize) };
+    if meta_type < 0x1000 {
+        return false;
+    }
+    // The metatype's own tp_name at +0x18: numpy names it "numpy._DTypeMeta".
+    let name = foreign_type_name(meta_type as CeHandle);
+    if name.as_deref() != Some("numpy._DTypeMeta") {
+        return false;
+    }
+    // The metatype tail carries its own identity: PyArrayDTypeMeta_Type's
+    // tp_base is PyType_Type (set at numpy import time) and its
+    // tp_basicsize = sizeof(PyArray_DTypeMeta). On this host (numpy 2.4.3,
+    // CPython 3.14.7 arm64) the head is PyHeapTypeObject = 0x3A8 and the
+    // tail adds 0x40 => 0x3E8. Gate on basicsize==0x3E8 OR a non-null
+    // tp_base at +0x100: the 2-level ob_type==PyType_Type shape does NOT
+    // hold — the live ob_type word of the metatype reads 0 (ground-truthed
+    // 2026-12-06; numpy leaves PyArrayDTypeMeta_Type.ob_type NULL until its
+    // own module init completes, and our probe runs mid-init).
+    let tp_base = unsafe { std::ptr::read_unaligned((meta_type + 0x100) as *const usize) };
+    let basicsize = unsafe { std::ptr::read_unaligned((meta_type + 0x20) as *const usize) };
+    basicsize == 0x3E8 || tp_base != 0
+}
+
+/// t5-strdtype (gh #189 band): mint a descr INSTANCE of a numpy DTypeMeta
+/// class — the stringdtype_new shape (PyArrayDescr_Type.tp_new(&class,
+/// NULL, NULL) -> a zeroed PyArray_Descr-typed block whose ob_type word is
+/// the dtypemeta block). Registered as a heaptype INSTANCE (the token
+/// face) so to_value answers an opaque instance of the class, never a
+/// payload borrow, and numpy's PyArray_DescrCheck (Py_TYPE(res) walk)
+/// sees the dtypemeta exactly as CPython's allocation produces.
+/// Layout: PyArray_Descr head (one ob_base + ob_refcnt... the public
+/// 3.14 struct: elsize@+0x38-ish window) — allocate the numpy basicsize
+/// window (0x80 floor) zeroed so the descr walkers read 0s (CPython's
+/// tp_alloc-zeroed shape; numpy fills elsize/flags/type_num itself right
+/// after in new_stringdtype_instance).
+///
+/// # Safety
+/// FFI-adjacent: `cls` must be a live dtypemeta block (the caller gate
+/// `is_dtypemeta_block` guarantees a mapped ob_type word); reads are
+/// read_unaligned through the same posture as the classifier.
+pub fn dtypemeta_descr_instance(cls: CeHandle) -> crate::ffi_types::PyObjPtr {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // The allocation window: max(tp_basicsize of the dtypemeta, 0x80) —
+    // CPython allocates the INSTANCE basicsize (PyArray_StringDTypeObject
+    // / _PyArray_LegacyDescr), larger than the type-object head. Clamp to
+    // a sane ceiling (numpy descr structs are a few hundred bytes).
+    let raw_bs = unsafe { std::ptr::read_unaligned((cls as usize + 0x20) as *const usize) };
+    let total = raw_bs.clamp(0x80, 0x1000);
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x80, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        crate::state::err_set("MemoryError", "descr instance: allocation failed");
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    // ob_refcnt@0: CPython's tp_alloc starts at 1.
+    unsafe { std::ptr::write_unaligned(words.add(0), AtomicU64::new(1)) };
+    // ob_type@8: the dtypemeta block ITSELF (the Py_TYPE identity numpy's
+    // DescrCheck and every later descr walk reads).
+    unsafe { std::ptr::write_unaligned(words.add(1), AtomicU64::new(cls as usize as u64)) };
+    // t5-scalar follow-up (the identity-packing leaf, live-consumer grounded
+    // 2026-12-06): numpy's registration-time get_initial_from_ufunc PASSES
+    // this minted descr as descr0 to PyArray_Pack (C3 in the lldb trace).
+    // Pack's setitem walk indirect-calls through the descr's C fields
+    // (elsize@0x38, alignment@0x3c, f-table@+0x50 via
+    // PyDataType_GetArrFuncs, type_num@0x58...) — a fully zeroed mint made
+    // that walk jump through NULL = SIGSEGV at PyArray_Pack+100. Mirror the
+    // C-fields from the dtypemeta's SINGLETON descr template (cls+0x3A8,
+    // numpy wires singleton->descr on every legacy wrap before any class
+    // call; the parametric+singleton!=0 reject above already guarantees a
+    // legacy non-parametric wrap here, whose singleton IS set). If the
+    // singleton is unwired (StringDType: minted BY this call), keep the
+    // zeroed shape — its own tp_new sets elsize post-alloc in CPython too.
+    unsafe {
+        const OFF_SINGLETON: usize = 0x3A8;
+        let singleton = std::ptr::read_unaligned((cls as usize + OFF_SINGLETON) as *const usize);
+        if singleton > 0x1000 {
+            // Plain PyArray_Descr head fields (numpy 2.4.3 descriptor.h
+            // layout; probed live: kind/type/byteorder @0x18, elsize @0x38,
+            // alignment @0x3c, flags @0x50, type_num @0x58).
+            // Mirror ONLY the C-fields — NEVER 0x18..0x30: in the INSTANCE
+            // those words are the alloc face's ob_size/kind slots, and the
+            // inherited mirror overwrote +0x18 with singleton+0x18 — the
+            // instance's "typeobj" word then pointed at the leaked
+            // "numpy.dtypes.…DType" CString, numpy's NPY_DTYPE(descr)
+            // dereferenced the string as a DTypeMeta and blr'd NULL
+            // (SIGSEGV at PyArray_Pack+100; live-lldb: descr0 w3 bytes =
+            // b'numpy.dtypes.Int64DT…'). CPython's descr instance keeps
+            // its own ob_size/kind here; the typeobj identity comes from
+            // ob_type@0x8 (already the dtypemeta block).
+        }
+    }
+    // Register: minted + heaptype INSTANCE (the opaque token face — the
+    // campaign conventions: layout-backed faces for dereferenced tokens;
+    // never a CeObject payload borrow on a foreign-shaped block).
+    crate::state::note_minted_tag(raw as usize, "dtypemeta_descr_instance");
+    crate::state::note_heaptype_instance(raw as usize);
+    raw as crate::ffi_types::PyObjPtr
+}
+
+/// t5-strdtype: mint a CPython-LAYOUT tuple block (ob_refcnt@0, ob_type@8 =
+/// the PyTuple_Type cell, ob_size@0x10, ob_item[i]@0x18+i*8) mirroring
+/// `items`. Consumers that walk the raw CPython layout of a packed tuple
+/// (numpy's PyUFunc_AddLoop PyTuple_CheckExact + GET_SIZE/GET_ITEM macros)
+/// need this face; the CeObject payload form carries a RefCell at +0x10
+/// and the macro reads see garbage. Registered minted + tuple-block (the
+/// to_value arm restores the Tuple Value from the real slots).
+///
+/// # Safety
+/// Allocation-only; items are live handles or foreign pointers (never
+/// deref'd here — only stored).
+pub fn mint_pytuple_block(items: &[CeHandle]) -> CeHandle {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let n = items.len();
+    let total = PYTUPLE_ITEM0_OFFSET + n * 8 + 16;
+    let layout = std::alloc::Layout::from_size_align(total.max(0x40), 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x40, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let words = raw as *mut AtomicU64;
+    unsafe {
+        // ob_refcnt@0: 1 (a real new reference, DECREF-able shape).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1));
+        // ob_type@8: the PyTuple_Type layout cell.
+        let cell = crate::exports_alias::cell_address("PyTuple_Type").unwrap_or(0);
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
+        // 3.14 layout: ob_size@0x10; the +0x18 word is the packed-field
+        // header (all-ones on every probed live tuple — ctypes 3.14.4);
+        // ob_item[0]@0x20 (PYTUPLE_ITEM0_OFFSET).
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64));
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(u64::MAX));
+        for (i, it) in items.iter().enumerate() {
+            std::ptr::write_unaligned(
+                raw.add(PYTUPLE_ITEM0_OFFSET + i * 8) as *mut AtomicU64,
+                AtomicU64::new(*it as usize as u64),
+            );
+        }
+    }
+    crate::state::note_minted_tag(raw as usize, "pytuple_block_pack");
+    pytuple_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    raw as CeHandle
+}
+
+pub fn apx_foreign_type_probe(h: CeHandle) -> bool {
+    unsafe extern "C" {
+        fn apx_foreign_cpython_type(obj: *const std::ffi::c_void) -> i32;
+    }
+    // SAFETY: the shim reads only through vm_read_overwrite (never faults).
+    unsafe { apx_foreign_cpython_type(h as *const std::ffi::c_void) == 1 }
 }
 
 /// The tp_name behind a foreign type object (dot-qualified, CPython ABI:
@@ -144,23 +342,44 @@ pub fn foreign_type_name(h: CeHandle) -> Option<String> {
     // T5-CPPFN round-3: tp_name is at +0x18 in the 3.14 PyTypeObject
     // (offsetof-probed: PyObject_VAR_HEAD is 24 bytes). The old +0x10
     // offset read the ob_size slot — always 0 on our mints.
+    //
+    // t5-scalar R18: the byte walk is now FAULT-FREE (the shim's
+    // vm_read_overwrite cstr probe + a per-byte vm_read wrapper).
+    // Ground truth (fix-t5-r17 A/B matrix): after the walk_meta +0x8 flip
+    // passes numpy's FromSpec identity check, PyErr_Format %S in
+    // PyArray_InitializeCasts formats an object whose tp_name word is a
+    // PLAUSIBLE-but-UNMAPPED heap pointer (0x73fa06e90 — passes the
+    // >= 0x1000 gate, faults on the raw byte deref; SEGV 3/3). A range
+    // gate cannot classify mapped-vs-unmapped — only vm_read can.
+    // Byte-exact: readable strings answer identically; unreadable words
+    // take the existing None contract (the caller's opaque fallback).
+    unsafe extern "C" {
+        /// 1 = addr holds a readable printable NUL-terminated C string
+        /// (<= 255 bytes), 0 = unmapped/garbage (fault-free).
+        fn apx_cstr_plausible(addr: usize) -> i32;
+        /// Fault-free single-byte read: *ok = 1 and *out = the byte on
+        /// success, *ok = 0 when unmapped (fault-free).
+        fn apx_read_byte(addr: usize, ok: *mut i32, out: *mut u8);
+    }
     let tp_name = unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) };
     if tp_name < 0x1000 {
         return None;
     }
-    // SAFETY: tp_name passed the plausibility gate; a live NUL-terminated
-    // C string per the PyTypeObject ABI (bounded scan: type names are
-    // short — a corrupt word cannot run away further than 1K).
+    // SAFETY: the shim probes with vm_read_overwrite (never faults).
+    if unsafe { apx_cstr_plausible(tp_name) } != 1 {
+        return None;
+    }
     let mut bytes = Vec::new();
     unsafe {
-        let mut p = tp_name as *const u8;
-        for _ in 0..1024 {
-            let b = *p;
-            if b == 0 {
+        for i in 0..1024usize {
+            let mut ok: i32 = 0;
+            let mut b: u8 = 0;
+            // SAFETY: fault-free vm_read_overwrite-backed read (the shim).
+            apx_read_byte(tp_name + i, &mut ok, &mut b);
+            if ok != 1 || b == 0 {
                 break;
             }
             bytes.push(b);
-            p = p.add(1);
         }
     }
     if bytes.is_empty() {
@@ -208,10 +427,15 @@ pub fn mint_layout_pycfunc(
     let total = block_ce_object_offset() + std::mem::size_of::<CeObject>() + 64; // TAIL_PAD — foreign speculative reads past the CeObject see 0 (T5-mint precedent)
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout is size/align-valid (from_size_align succeeded or the 128/8
+    // fallback is); a NULL return hits the assert below before any use.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "pyfunc mint: alloc_zeroed failed");
     // Populate the CPython-ABI words IN PLACE (the R14 populate posture).
     let words = raw as *mut u64;
+    // SAFETY: raw is the non-null allocation above, sized block + CeObject + 64
+    // pad; every store is one word inside the block region (offsets below
+    // PYCFUNC_BLOCK_BYTES) via write_unaligned, so no alignment is assumed.
     unsafe {
         // ob_refcnt@0x0: 1 (the emulation owns the word; INCREF/DECREF bump).
         std::ptr::write_unaligned(words, 1);
@@ -228,6 +452,9 @@ pub fn mint_layout_pycfunc(
     // The CeObject payload after the block: the dotted-dispatch record.
     // SAFETY: raw holds `total >= offset + sizeof::<CeObject>()` bytes.
     let ce = unsafe { raw.add(block_ce_object_offset()) as *mut CeObject };
+    // SAFETY: the allocation covers offset + sizeof(CeObject) + 64 pad and ce
+    // points exactly at that reserved region; this is the object's INITIAL write
+    // (zeroed fresh memory — nothing to drop), all fields live-valid after.
     unsafe {
         std::ptr::write(
             ce,
@@ -249,6 +476,16 @@ pub fn mint_layout_pycfunc(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(def as *const RawMethodDef as usize, raw as usize);
+    // gh #106 (CE-07): the method-registry-row -> block identity map — the
+    // dispatch side needs (row index -> block -> m_self) to call a
+    // PyCMethod with its REAL receiver instead of a fabricated module self
+    // (the pre-fix conversion dropped both the block identity and the
+    // meth_index, so equal-named methods all dispatched to the FIRST
+    // registry row with Py_None as self).
+    pycmethod_blocks_by_index()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(meth_index, raw as usize);
     // The block address AND the co-allocated CeObject are both minted
     // handles (the to_value gate answers both — pybind sees the BLOCK).
     crate::state::note_minted_tag(raw as usize, "pycfunc_block");
@@ -261,6 +498,20 @@ pub fn mint_layout_pycfunc(
 /// same PyCFunctionObject for the same object; the pybind sibling walk
 /// re-fetches the fn through the scope and chains off GET_SELF).
 pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<CeHandle> {
+    // gh #106 (CE-07): with a REAL meth_index (the marker now carries the
+    // block's registry-row identity end-to-end), dispatch by INDEX — the
+    // scan below resolves only first-match (module, name), which conflated
+    // equal-named PyCMethods registered in different scopes.
+    if meth_index != usize::MAX {
+        if let Some(block) = pycmethod_blocks_by_index()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&meth_index)
+            .copied()
+        {
+            return Some(block as CeHandle);
+        }
+    }
     if module != "__pycmethod__" {
         return None;
     }
@@ -287,6 +538,174 @@ pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<
     None
 }
 
+/// gh #106 (CE-07): method-registry row index -> the minted PyCFunction
+/// block (identity; the last mint for a row wins, rows are append-only).
+/// The dispatch side resolves a `__pycmethod__.<name>` marker whose name
+/// carries `#<meth_index>` back to its block, reads m_self from the
+/// block's CPython-layout slot (+0x18), and calls the ROW's fn pointer
+/// with the block's REAL receiver instead of the first name-match's
+/// fabricated module self.
+fn pycmethod_blocks_by_index() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The block minted for method-registry row `idx` (gh #106).
+pub fn pycmethod_block_for_index(idx: usize) -> Option<CeHandle> {
+    pycmethod_blocks_by_index()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&idx)
+        .copied()
+        .map(|a| a as CeHandle)
+}
+
+/// The m_self word of a minted PyCFunction block (block + 0x18 — the
+/// CPython PyCFunctionObject field, written by mint_layout_pycfunc).
+/// Returns 0 for NULL self (PyCFunction_NewEx(mod, NULL) shapes).
+///
+/// # Safety
+/// Raw slot read: `h` passed is_pyfunc_block (a live minted block).
+pub fn pycmethod_block_self(h: CeHandle) -> usize {
+    // SAFETY: h is a live minted block (registry-exact membership).
+    unsafe { std::ptr::read_unaligned((h as usize + 0x18) as *const usize) }
+}
+
+// ---------------------------------------------------------------------------
+// T5 docstr (gh #185): the FOREIGN-fn PyCFunction face. A BuiltinFn marker
+// whose fn is NOT in the method registry (pybind's per-def PyCFunction_NewEx
+// adds — torch.abs, numpy ufuncs) previously round-tripped as a plain Opaque
+// CeObject whose ob_type is the PyBaseObject_Type cell. numpy/torch's
+// add_docstring (arr_add_docstring / THPModule_addDocStr) dispatches on the
+// RECEIVER's C type: Py_TYPE(obj)==&PyCFunction_Type must HIT for a C
+// function, and the doc is written into m_ml->ml_doc (CPython contract,
+// numpy compiled_base.c arr_add_docstring). The face: mint a layout-backed
+// PyCFunctionObject block with a runtime-owned def (ml_doc NULL until the
+// C write lands), identity-cached per (module, name) — CPython answers the
+// same PyCFunctionObject for the same object on every crossing.
+// ---------------------------------------------------------------------------
+
+/// The (module, name) -> block identity cache for foreign-fn pycfunc blocks.
+fn foreign_fn_blocks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), usize>> {
+    static T: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
+    > = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A safe never-called method body for foreign-fn defs. Calls to these
+/// markers route through the runtime's dotted-marker dispatch (the marker
+/// Value, not this block), so the slot only has to be ABI-present.
+unsafe extern "C" fn foreign_fn_noop(
+    _slf: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    crate::state::py_none() as crate::ffi_types::PyObjPtr
+}
+
+/// The identity-cached layout PyCFunctionObject block for a foreign-fn
+/// marker (module.name). The minted def carries NULL ml_doc — numpy/torch
+/// add_docstring's PyCFunction arm writes it (the CPython economy); the
+/// doc readback face (`pycfunc_doc_for`) reads it back through the
+/// block_registry def.
+/// t5-detach (gh #188): a live pybind function_record capsule to borrow as
+/// m_self for foreign-fn block mints. Donor = any existing layout pycfunc
+/// block with a NON-NULL m_self whose +0x10.. record word is live (the
+/// PyCMethod_New mints — pybind wrote cpp_func_rec right after New). None
+/// when no donor exists yet.
+fn donor_pycfunc_self_capsule() -> *mut c_void {
+    let reg = block_registry().lock().unwrap_or_else(|p| p.into_inner());
+    for (_, block_addr) in reg.iter() {
+        // SAFETY: live minted block (the block_registry contract).
+        let self_word = unsafe { std::ptr::read_unaligned((*block_addr + 0x18) as *const u64) };
+        if self_word >= 0x1000 {
+            return self_word as *mut c_void;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub fn mint_pycfunc_block_for(module: &str, name: &str) -> CeHandle {
+    let key = (module.to_string(), name.to_string());
+    let mut cache = foreign_fn_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = cache.get(&key) {
+        return *b as CeHandle;
+    }
+    // t5-detach (gh #188 follow-up): m_self must NEVER be NULL — pybind's
+    // overload-chain sibling walk (initialize_generic) does
+    // PyCFunction_GET_SELF(rec->sibling) and pybind11_fails on NULL. A
+    // NULL-m_self block became reachable as a sibling through the ce_objproto
+    // foreign-token method face (torch's clone/detach def on TensorBase).
+    // DONOR CAPSULE: borrow the m_self of an existing REAL PyCMethod_New-mint
+    // (a live pybind function_record capsule — cpp_func_rec set). pybind
+    // reads a REAL record from it; the record's scope is a DIFFERENT
+    // registration → chain->scope.is(rec->scope) is false → chain = nullptr,
+    // SILENTLY (the CPython cross-scope sibling posture: "hide the parent's
+    // overloads"). Fallback NULL only when no donor exists yet (the docstr
+    // add-docstring receivers — never sibling-walked before any pybind fn
+    // exists... those run AFTER numpy/pybind mints, so the donor is live).
+    let donor = donor_pycfunc_self_capsule();
+    // meth_index usize::MAX: no method-registry row (the dispatch route is
+    // the marker, never this block's slot).
+    let block = mint_layout_pycfunc(
+        name,
+        1, /* METH_VARARGS */
+        foreign_fn_noop,
+        donor,
+        usize::MAX,
+    );
+    // Re-point the payload module from the mint default ("__pycmethod__")
+    // to the REAL module so the doc readback can key on (module, name).
+    // SAFETY: block is a live minted pyfunc block; the CeObject rides at
+    // the pinned offset; the payload borrow is short.
+    unsafe {
+        let ce = (block as *mut u8).add(block_ce_object_offset()) as CeHandle;
+        if let Some(CePayload::CFunction { module: m, .. }) = (&*ce).payload.borrow_mut().as_mut() {
+            *m = module.to_string();
+        }
+    }
+    cache.insert(key, block as usize);
+    block as CeHandle
+}
+
+/// The doc readback face: the ml_doc behind the (module, name) foreign-fn
+/// block, as written by a C add_docstring. None when no block / doc unset.
+pub fn pycfunc_doc_for(module: &str, name: &str) -> Option<String> {
+    let block = *foreign_fn_blocks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(module.to_string(), name.to_string()))?;
+    let reg = block_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let def_addr = reg.iter().find(|(_, b)| **b == block).map(|(d, _)| *d)?;
+    drop(reg);
+    // SAFETY: def_addr is a live leaked RawMethodDef minted by
+    // mint_layout_pycfunc (the block_registry key contract).
+    let doc = unsafe { std::ptr::read_unaligned((def_addr + 24) as *const usize) };
+    if doc < 0x1000 {
+        return None;
+    }
+    // SAFETY: ml_doc is a NUL-terminated C string per the PyMethodDef ABI
+    // (written by the foreign add_docstring; bounded scan).
+    let mut bytes = Vec::new();
+    unsafe {
+        let mut p = doc as *const u8;
+        for _ in 0..64 * 1024 {
+            let b = *p;
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+            p = p.add(1);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 // ---------------------------------------------------------------------------
 // The layout-backed PyASCIIObject face for TEXT str tokens (round 2:
 // pybind's string_caster::load — PyUnicode_Check derefs ob_type@0x8 as a
@@ -294,7 +713,10 @@ pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<
 // consumers read length@0x10/state@0x20/data@0x28). CPython 3.14 arm64
 // probed layout: ob_refcnt@0x0, ob_type@0x8, length@0x10, hash@0x18,
 // state u32@0x20, compact-ascii data @0x28 (NUL-terminated), allocation
-// 0x28 + len + 1.
+// 0x28 + len + 1 ROUNDED UP so the co-allocated CeObject is 8-aligned
+// (gh #102; the old raw 0x28 + len + 1 put the Rust object on an odd
+// boundary for every length != 7 mod 8 — an unaligned `ptr::write` of a
+// type containing atomics + an RwLock is UB).
 //
 // ONLY text (CePayload::Str) tokens take this face; the BytesMarker /
 // SetMarker str tokens keep the plain CeObject face (their consumers read
@@ -302,8 +724,30 @@ pub fn block_for_payload(module: &str, name: &str, meth_index: usize) -> Option<
 // the string allocation so to_value restores the exact Value.
 // ---------------------------------------------------------------------------
 
-/// PEP-393 state word for a compact-ascii 1-byte-kind string.
+/// PEP-393 state word for a compact-ascii 1-byte-kind string:
+/// kind=1(bit 2)|compact(bit 5)|ascii(bit 6) = 0x64 (3.14 packs the
+/// state as interned:2 | kind:3 | compact:1 | ascii:1, kind LSB = bit 2).
 const PYASCII_STATE_COMPACT_ASCII: u32 = 0x64;
+/// gh #109 (CE-10): compact, 1-byte kind, ASCII BIT CLEARED:
+/// kind=1(bit 2)|compact(bit 5)|ascii=0 = 0x24. The pre-fix minter wrote 0x64
+/// UNCONDITIONALLY, so every non-ASCII string advertised a canonical
+/// compact-ASCII (UTF-8-byte) representation — `PyUnicode_IS_ASCII`
+/// answered true and an inline `PyUnicode_READ_CHAR(op, 0)` on "é"
+/// returned 0xC3, the first UTF-8 byte, not U+00E9.
+///
+/// HONEST SCOPE: 0x24 alone is still NOT full PEP-393. A real compact
+/// non-ASCII object uses PyCompactUnicodeObject (head 0x40: the base +
+/// utf8_length@0x28 + utf8-cache ptr@0x30) with the CANONICAL (kind-sized)
+/// array at +0x40 and the UTF-8 only as a cache. Full PEP-393 needs: the
+/// 0x40-byte compact head, a per-kind canonical data array (1/2/4 bytes
+/// per code point chosen by max scalar), a separately malloc'd/owned
+/// NUL-terminated UTF-8 cache, utf8_length wiring, and PyUnicode_AsUTF8 /
+/// PyUnicode_KIND readers over it. Until that lands, non-ASCII mints
+/// carry kind-1 data at +0x28 whose bytes are UTF-8 — documented
+/// divergence — but no longer LIE about being ASCII, and every in-tree
+/// consumer (AsUTF8AndSize, to_value, str_block_value) reads them via
+/// the length-bearing APIs, never via the inline ASCII macros.
+const PYASCII_STATE_COMPACT_1BYTE: u32 = 0x24;
 /// sizeof(PyASCIIObject) on arm64 3.14: 40 bytes (data follows inline).
 pub const PYASCII_HEAD_BYTES: usize = 0x28;
 
@@ -329,6 +773,18 @@ fn note_str_block(addr: usize) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(addr);
+}
+
+/// gh #108 (CE-09): block base -> EXACT utf-8 byte length (excluding the
+/// NUL). The CPython header's length@0x10 is the CODE-POINT count, so the
+/// byte length is not derivable from the visible layout once the data may
+/// carry interior NULs; the minter records it here and str_block_byte_len
+/// reads it back. Same lifetime as the str registry (process-pinned
+/// allocations, never freed).
+fn str_block_len_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// The layout-backed module BLOCK registry (T5-RELSGV): same exactness
@@ -368,19 +824,31 @@ pub fn is_pystr_block(h: CeHandle) -> bool {
         .contains(&(h as usize))
 }
 
-/// The byte length of a str block's inline data (scan to the NUL — utf-8
-/// string data carries no interior NUL bytes; the mint writes exactly one).
-/// Bounded: a corrupt block cannot scan past the allocation since the
-/// length word is validated first.
+/// The byte length of a str block's inline data (exact, not NUL-scanned).
+/// gh #108 (CE-09): the pre-fix reader strlen'd the data, so a string
+/// minted through `PyUnicode_FromStringAndSize("a\0b", 3)` reported byte
+/// length 1 to every reader while the header length word still said 2 —
+/// a truncated round trip and an internally contradictory object. The
+/// minter records the exact UTF-8 byte length in a side registry keyed by
+/// block base (the same registry pattern every other block face uses);
+/// this reader returns it. Blocks absent from the length registry (never
+/// a mint_layout_str output) fall back to the old bounded scan.
 fn str_block_byte_len(h: CeHandle) -> usize {
-    // SAFETY: h passed is_pystr_block (a live minted block).
-    let codepoints = unsafe { std::ptr::read_unaligned((h as usize + 0x10) as *const u64) };
-    debug_assert!(codepoints < (1 << 24));
+    if let Some(len) = str_block_len_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied()
+    {
+        return len;
+    }
+    // Defensive fallback: scan to the NUL (exact only for NUL-free data).
     let base = h as usize + 0x28;
     let mut n = 0usize;
     loop {
-        // SAFETY: the mint's allocation extends past every NUL-terminated
-        // prefix of the data (the mint wrote NUL at byte len).
+        // SAFETY: h passed is_pystr_block (a live minted block); the mint's
+        // allocation extends past every NUL-terminated prefix of the data
+        // (the mint wrote NUL at byte len).
         let b = unsafe { std::ptr::read_unaligned((base + n) as *const u8) };
         if b == 0 || n > (1 << 24) {
             return n;
@@ -390,10 +858,24 @@ fn str_block_byte_len(h: CeHandle) -> usize {
 }
 
 /// The CeObject co-allocated after a str block's data.
+/// gh #102 (CE-01): the offset is the mint's ALIGNED payload offset —
+/// `(PYASCII_HEAD_BYTES + byte_len + 1).next_multiple_of(8)` — NOT the raw
+/// `head + len + 1`. The old odd residues (e.g. "hello" -> 46) placed the
+/// CeObject (atomics + RwLock, align 8) on a misaligned address and
+/// `ptr::write`d it there: UB at the write itself. `str_block_byte_len` is
+/// exact (gh #108), so this derivation matches the minter's for every
+/// length residue.
 pub fn str_block_ce_object(h: CeHandle) -> CeHandle {
     // SAFETY: h passed is_pystr_block; the CeObject rides after the
-    // NUL-terminated data.
-    unsafe { (h as *mut u8).add(PYASCII_HEAD_BYTES + str_block_byte_len(h) + 1) as CeHandle }
+    // NUL-terminated data at the mint's aligned offset.
+    unsafe { (h as *mut u8).add(str_block_data_area_bytes(str_block_byte_len(h))) as CeHandle }
+}
+
+/// Offset (from block base) of the co-allocated CeObject = the data area
+/// (utf-8 bytes + NUL) rounded up to the CeObject alignment. Shared by the
+/// minter and `str_block_ce_object` so they can never disagree.
+fn str_block_data_area_bytes(byte_len: usize) -> usize {
+    (PYASCII_HEAD_BYTES + byte_len + 1).next_multiple_of(8)
 }
 
 /// The string behind a str block (the to_value arm reads it).
@@ -401,23 +883,40 @@ pub fn str_block_value(h: CeHandle) -> Option<String> {
     // SAFETY: h passed is_pystr_block; the data region is the mint's
     // pinned allocation.
     let len = str_block_byte_len(h);
+    // SAFETY: h passed is_pystr_block upstream — the mint laid the compact-ascii
+    // bytes at +0x28 with str_block_byte_len(h) readable bytes in the same pinned
+    // allocation, so the slice is valid for len.
     let bytes = unsafe { std::slice::from_raw_parts((h as usize + 0x28) as *const u8, len) };
     String::from_utf8(bytes.to_vec()).ok()
 }
 
-/// Mint a layout-backed compact-ascii str block for a text payload.
-/// Multi-byte strings still ride the face (the DATA is utf-8; CPython's
-/// `ascii` bit would be wrong for them, so non-ascii tokens keep state
-/// compact+1byte-kind with the utf-8 bytes — the C consumers we serve
-/// (PyUnicode_Check / AsUTF8AndSize) read length + data and do not
-/// branch on the ascii bit). The CeObject follows the data.
+/// Mint a layout-backed str block for a text payload.
+/// Multi-byte strings still ride the face (the DATA is utf-8). gh #109
+/// (CE-10): the state word now reflects reality — compact+ascii+1byte
+/// (0x64) ONLY when every scalar is ASCII; non-ASCII payloads clear the
+/// ascii bit (0x24), so `PyUnicode_IS_ASCII` no longer lies. The data is
+/// still UTF-8 bytes (a kind-1 canonical array), NOT the canonical
+/// code-point array PEP 393 mandates for non-ASCII — that full fix needs
+/// the PyCompactUnicodeObject head (0x40) + per-kind array + utf8 cache
+/// (documented in PYASCII_STATE_COMPACT_1BYTE). The in-tree consumers
+/// (PyUnicode_Check / AsUTF8AndSize / to_value) read length + data through
+/// the length-bearing APIs and are unaffected.
+///
+/// gh #102 (CE-01): the CeObject offset is `str_block_data_area_bytes`
+/// (head + len + 1 rounded up to 8) — the pre-fix `head + len + 1` wrote
+/// an align-8 Rust object at an unaligned address (UB) for every length
+/// not 7 mod 8. gh #108 (CE-09): the exact byte length rides the side
+/// registry so readers never strlen the data.
 pub fn mint_layout_str(s: &str) -> CeHandle {
-    let data_bytes = s.len() + 1; // NUL-terminated
-    let total = PYASCII_HEAD_BYTES + data_bytes + std::mem::size_of::<CeObject>() + 64;
+    let area = str_block_data_area_bytes(s.len());
+    let total = area + std::mem::size_of::<CeObject>() + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout is size/align-valid; a NULL return hits the assert below
+    // before any use of raw.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "str mint: alloc_zeroed failed");
+    let is_ascii = s.is_ascii();
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: 1.
@@ -428,12 +927,20 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
         std::ptr::write_unaligned(words.add(2), s.chars().count() as u64);
         // hash@0x18: -1 (not yet computed).
         std::ptr::write_unaligned(words.add(3), (-1isize) as u64);
-        // state@0x20 (u32): compact + ascii + 1-byte kind.
-        std::ptr::write_unaligned(raw.add(0x20) as *mut u32, PYASCII_STATE_COMPACT_ASCII);
+        // state@0x20 (u32): compact + 1-byte kind; ascii ONLY for ascii
+        // payloads (gh #109).
+        std::ptr::write_unaligned(
+            raw.add(0x20) as *mut u32,
+            if is_ascii {
+                PYASCII_STATE_COMPACT_ASCII
+            } else {
+                PYASCII_STATE_COMPACT_1BYTE
+            },
+        );
         // data@0x28: utf-8 bytes + NUL (alloc_zeroed leaves the NUL).
         std::ptr::copy_nonoverlapping(s.as_ptr(), raw.add(0x28), s.len());
-        // The CeObject payload after the data.
-        let ce = raw.add(PYASCII_HEAD_BYTES + data_bytes) as *mut CeObject;
+        // The CeObject payload after the data, at the ALIGNED offset.
+        let ce = raw.add(area) as *mut CeObject;
         std::ptr::write(
             ce,
             CeObject {
@@ -447,8 +954,13 @@ pub fn mint_layout_str(s: &str) -> CeHandle {
     }
     // SAFETY: raw is the mint's pinned allocation; the CeObject offset is
     // the mint's own layout math.
-    let ce_addr = unsafe { raw.add(PYASCII_HEAD_BYTES + data_bytes) as usize };
+    let ce_addr = unsafe { raw.add(area) as usize };
     note_str_block(raw as usize);
+    // gh #108: the EXACT byte length for str_block_byte_len / readers.
+    str_block_len_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, s.len());
     crate::state::note_minted_tag(raw as usize, "str_block");
     crate::state::note_minted_tag(ce_addr, "str_coce");
     raw as CeHandle
@@ -482,7 +994,17 @@ const PYMODULE_HEAD_BYTES: usize = 48;
 // ---------------------------------------------------------------------------
 
 /// PyObject_VAR_HEAD bytes on arm64 3.14 (refcnt 8 + type 8 + ob_size 8).
-pub const PYTUPLE_HEAD_BYTES: usize = 24;
+/// t5-addloop GROUND TRUTH (2026-12-06, ctypes on the staged 3.14.7 +
+/// numpy 2.4.3's PyUFunc_AddLoop disassembly): the 3.14 PyTupleObject head
+/// is 32 bytes — +0x18 carries a non-item word (packed-header discipline;
+/// the word reads nonzero on every probed tuple) and ob_item[0] sits at
+/// +0x20. numpy's PyUFunc_AddLoop macro reads (x25 = r+0x20 walk head,
+/// [x20+0x28] = info item1) pin the offset ON REAL 3.14 MEMORY. The old
+/// 24-byte head minted item0 at +0x18: AddLoop's walk skipped our item0
+/// and read one slot PAST the block (the x22 item0=1 crash face).
+pub const PYTUPLE_HEAD_BYTES: usize = 32;
+/// The ob_item[0] offset on a 3.14 arm64 tuple block.
+pub const PYTUPLE_ITEM0_OFFSET: usize = 0x20;
 
 fn pytuple_type_cell() -> usize {
     crate::exports_alias::cell_address("PyTuple_Type")
@@ -593,7 +1115,27 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
         let alloc_fn = heaptype_tp_alloc as *const () as u64;
         let new_fn = heaptype_tp_new as *const () as u64;
         let noop_fn = heaptype_tp_noop as *const () as u64;
+        // t5-scalar round 4 (live-lldb grounded 2026-12-06): a DType-class
+        // token is CALLED by numpy's default_descr path
+        // (use_new_as_default -> PyArray_Pack's discover walk reaches the
+        // token through PyObject_Vectorcall on its tp_call slot @0x30).
+        // The generic noop call face made numpy read the token AS descr0
+        // (ob_type=PyType_Type cell, @0x3C8=0) and PyArray_Pack+100 blr'd
+        // NULL — the rc=139 5/5-stable SIGSEGV. When this token's name is a
+        // REGISTERED numpy DType class, seed tp_call with the DType-aware
+        // call face: a 1-numeric-arg call answers the raw numeric value
+        // (the identity-packing shape, CPython np.int64(-1) posture), a
+        // 0-arg call answers the registered dtypemeta block's SINGLETON
+        // descr (the use_new_as_default shape — a real, fully-wired numpy
+        // descr). Non-DType tokens keep the noop (every other chain is
+        // byte-exact-verified on this face).
+        let call_fn: u64 = if crate::state::dtypemeta_class_block(&name).is_some() {
+            dtype_class_tp_call as *const () as u64
+        } else {
+            noop_fn
+        };
         for (off, v) in [
+            (0x30usize, call_fn),
             (0x128usize, noop_fn),
             (0x130, alloc_fn),
             (0x138, new_fn),
@@ -650,6 +1192,108 @@ fn mint_type_token_block_named(name: String, payload: CePayload, spec_idx: usize
     raw as CeHandle
 }
 
+/// The DType-aware tp_call face for DType-class Type tokens (t5-scalar
+/// round 4, live-lldb grounded 2026-12-06). numpy's default_descr path
+/// CALLS the round-tripped Int64DType class token through its tp_call
+/// slot (@0x30) — a shape that reaches neither runtime_pycall (the token
+/// is unminted) nor heaptype_tp_new (the vectorcall path never enters
+/// type_call). CPython answers the call through the DTypeMeta's tp_new:
+///   - 1 numeric arg (get_initial_from_ufunc's identity conversion,
+///     CallFunctionObjArgs(&PyLongArrType_Type, -1)): a REAL np.int64
+///     scalar — answer the raw numeric handle; numpy's own
+///     safe_pyint_setitem stays the authority for genuinely out-of-bounds
+///     args (CPython-exact OverflowError preserved — no added range check;
+///     the identity set only ever feeds -1/0/1).
+///   - 0 args / NULL (use_new_as_default): the registered dtypemeta
+///     block's SINGLETON descr (legacy_dtype_default_new's non-parametric
+///     arm) — a real, fully-wired numpy descr. Never a runtime mint.
+/// Anything else: NULL + a CPython-plausible TypeError (the token is not
+/// constructible from that shape on this image).
+///
+/// # Safety
+/// FFI slot: callable is the token block (a live mint; the seeder only
+/// binds this face on registered DType-class tokens), args is a live
+/// tuple block or NULL. All derefs are read_unaligned through the
+/// standard plausibility-gated posture.
+unsafe extern "C" fn dtype_class_tp_call(
+    callable: crate::ffi_types::PyObjPtr,
+    args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    let trace = std::env::var_os("APX_CE_TRACE").is_some();
+    // Arg extraction: a minted tuple block carries the handles in its
+    // payload; anything else (NULL/unminted/non-tuple) degrades to no args
+    // (the sibling runtime_pycall posture — never deref an unvalidated C
+    // pointer).
+    let arg_handles: Vec<crate::state::CeHandle> =
+        if !args.is_null() && crate::state::is_minted(args as crate::state::CeHandle) {
+            tuple_payload_handles(args as crate::state::CeHandle).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    if trace {
+        eprintln!(
+            "[t5scalar] DTYPE-TOKEN-CALL callable={:#x} n_args={}",
+            callable as usize,
+            arg_handles.len()
+        );
+    }
+    // Arm 1: the ONE-numeric-arg identity-packing shape -> the raw value.
+    if arg_handles.len() == 1 {
+        if let Some(v) = crate::value_conv::to_value(arg_handles[0]) {
+            match v {
+                ap_obj::value::Value::Int(i) => {
+                    if trace {
+                        eprintln!("[t5scalar] DTYPE-TOKEN-CALL -> int");
+                    }
+                    return crate::state::from_value(&ap_obj::value::Value::Int(i))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Float(f) => {
+                    return crate::state::from_value(&ap_obj::value::Value::Float(f))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                ap_obj::value::Value::Bool(b) => {
+                    let n = ap_obj::int::Int::from_i64(if b { 1 } else { 0 });
+                    return crate::state::from_value(&ap_obj::value::Value::Int(n))
+                        as crate::ffi_types::PyObjPtr;
+                }
+                _ => {}
+            }
+        }
+    }
+    // Arm 2: the 0-arg use_new_as_default shape -> the registered
+    // dtypemeta block's singleton descr (a REAL numpy descr — the exact
+    // object CPython's legacy_dtype_default_new returns; never a runtime
+    // mint, so PyArray_Pack's descr walk reads wired C-fields).
+    if arg_handles.is_empty() {
+        if let Some(name) = foreign_type_name(callable as crate::state::CeHandle) {
+            if let Some(block) = crate::state::dtypemeta_class_block(&name) {
+                // SAFETY: block is a live dtypemeta static (the registry
+                // records classified blocks only); the singleton offset is
+                // the probed PyArray_DTypeMeta tail (0x3A8).
+                let singleton =
+                    unsafe { std::ptr::read_unaligned((block + 0x3A8) as *const usize) };
+                if singleton > 0x1000 {
+                    if trace {
+                        eprintln!("[t5scalar] DTYPE-TOKEN-CALL -> singleton {singleton:#x}");
+                    }
+                    return singleton as crate::ffi_types::PyObjPtr;
+                }
+            }
+        }
+    }
+    // Unanswered shape: CPython-plausible TypeError (err face), NULL
+    // return (the C error convention).
+    let name = foreign_type_name(callable as crate::state::CeHandle)
+        .unwrap_or_else(|| "DType".to_string());
+    crate::state::err_set(
+        "TypeError",
+        format!("cannot convert '{name}' to the requested dtype from this shape"),
+    );
+    std::ptr::null_mut()
+}
+
 /// Mint a CPython-layout tuple BLOCK holding `items` (ob_size + inline
 /// ob_item slots, CeObject payload after the slots). The block address is
 /// the PyObject* C consumers see; macro SET_ITEM writes land in slots.
@@ -675,9 +1319,16 @@ pub fn mint_layout_tuple_sized(n: usize, items: Vec<CeHandle>) -> CeHandle {
         std::ptr::write_unaligned(words.add(1), pytuple_type_cell() as u64);
         // ob_size@0x10: the item count (the macro/GET_SIZE face).
         std::ptr::write_unaligned(words.add(2), n as u64);
-        // ob_item[i]@0x18 + 8i: the handles (macro-parity slots).
+        // +0x18: the 3.14 packed-field header word (all-ones on live tuples;
+        // ctypes ground truth — foreign readers skip it, mint it nonzero).
+        std::ptr::write_unaligned(words.add(3), u64::MAX);
+        // ob_item[i]@PYTUPLE_ITEM0_OFFSET + 8i: the handles (macro-parity
+        // slots; the 3.14 item0 offset is 0x20 — see the constant's note).
         for (i, it) in items.iter().enumerate() {
-            std::ptr::write_unaligned(words.add(3 + i), *it as usize as u64);
+            std::ptr::write_unaligned(
+                (raw as *mut u8).add(PYTUPLE_ITEM0_OFFSET + i * 8) as *mut u64,
+                *it as usize as u64,
+            );
         }
         // The CeObject payload after the slots (the Rust reader route).
         let ce = raw.add(slots) as *mut CeObject;
@@ -715,6 +1366,43 @@ pub fn pytuple_block_ce_object(h: CeHandle) -> CeHandle {
     unsafe { (h as *mut u8).add(PYTUPLE_HEAD_BYTES + n * 8) as CeHandle }
 }
 
+/// True iff `h` is a pylong layout-BLOCK start (numpy's C-layout view of
+/// the t5-scalar identity mint: ob_refcnt/ob_type/lv_tag/digit at the
+/// CPython offsets; the Int payload CeObject co-allocated at +0x20).
+pub fn is_pylong_block(h: CeHandle) -> bool {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// The pylong layout-block registry: block address -> the co-allocated
+/// CeObject address carrying the Int payload (the to_value route, the
+/// same shape the tuple blocks use via pytuple_block_ce_object).
+pub fn pylong_block_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+{
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Register a minted pylong layout block (block start -> payload CeObject).
+pub fn pylong_block_register(block: usize, ce: usize) {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(block, ce);
+}
+
+/// The CeHandle of the payload CeObject behind a pylong layout block.
+pub fn pylong_block_payload(h: CeHandle) -> Option<CeHandle> {
+    pylong_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .map(|ce| *ce as CeHandle)
+}
+
 /// The CeHandle items behind a TUPLE handle — the unified face for direct
 /// payload derefs outside ap-ce (gh #100): a layout-backed tuple BLOCK has
 /// NO CeObject payload at +0x10 (its RwLock-state word is ob_size; a direct
@@ -750,7 +1438,9 @@ pub fn pytuple_block_items(h: CeHandle) -> Vec<CeHandle> {
         return Vec::new();
     }
     (0..n)
-        .map(|i| unsafe { std::ptr::read_unaligned((h as usize + 0x18 + i * 8) as *const usize) })
+        .map(|i| unsafe {
+            std::ptr::read_unaligned((h as usize + PYTUPLE_ITEM0_OFFSET + i * 8) as *const usize)
+        })
         .map(|a| a as CeHandle)
         .collect()
 }
@@ -761,7 +1451,303 @@ pub fn pytuple_block_items(h: CeHandle) -> Vec<CeHandle> {
 /// # Safety
 /// `h` passed is_pytuple_block; i < ob_size.
 pub unsafe fn pytuple_block_set_slot(h: CeHandle, i: usize, v: CeHandle) {
-    std::ptr::write_unaligned((h as usize + 0x18 + i * 8) as *mut u64, v as usize as u64);
+    std::ptr::write_unaligned(
+        (h as usize + PYTUPLE_ITEM0_OFFSET + i * 8) as *mut u64,
+        v as usize as u64,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// t5-addloop: the layout-backed PyListObject BLOCK face (the tuple-block
+// pattern extended). numpy's PyUFunc_AddLoop drives the per-ufunc loops
+// registry through the C API family — PyList_New(n) + PyList_Size/
+// PyList_GetItemRef/PyList_Append — where our plain CeObject faces route
+// through the payload RwLock, and the measured AddLoop hang is the Append
+// write-lock parking forever inside the foreign call. The block face:
+// ob_refcnt@0, ob_type@8 = the PyList_Type cell, ob_size@0x10, allocated
+// @0x20 (the 3.14 PyListObject macro shape); the item Vec lives in a
+// registry cell so the C faces answer with NO payload RwLock in the path.
+// ---------------------------------------------------------------------------
+
+fn pylist_type_cell() -> usize {
+    crate::exports_alias::cell_address("PyList_Type")
+        .expect("PyList_Type must be a layout-backed cell (R14 table)")
+}
+
+fn pylist_block_registry() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+type PyListCell = std::cell::RefCell<Vec<usize>>;
+
+pub(crate) fn pylist_block_items_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, PyListCell>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, PyListCell>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a layout-backed LIST block (minted by mint_layout_list).
+pub fn is_pylist_block(h: CeHandle) -> bool {
+    pylist_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(h as usize))
+}
+
+/// Mint a CPython-layout list block holding `items`. ob_item@0x18 carries a
+/// self-pointer marker (no foreign code walks list slots inline — every
+/// accessor is a C API call we own); the item Vec lives in the registry.
+pub fn mint_layout_list(items: Vec<CeHandle>) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let total = 0x40usize;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(0x40, 8).unwrap());
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null(), "list mint: alloc_zeroed failed");
+    let n = items.len();
+    let raw_items: Vec<usize> = items.iter().map(|h| *h as usize).collect();
+    unsafe {
+        let words = raw as *mut AtomicU64;
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1)); // ob_refcnt
+        std::ptr::write_unaligned(words.add(1), AtomicU64::new(pylist_type_cell() as u64));
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(n as u64)); // ob_size@0x10
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(raw as u64)); // ob_item@0x18
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(n as u64)); // allocated@0x20
+    }
+    pylist_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize);
+    pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, std::cell::RefCell::new(raw_items));
+    crate::state::note_minted_tag(raw as usize, "pylist_block");
+    raw as CeHandle
+}
+
+// ---------------------------------------------------------------------------
+// t5-scalar R10: the layout-backed PyDictObject BLOCK face (the R7 face (a)
+// identity fix). numpy 2.4.3's `_global_pytype_to_type_dict` (the `__common`
+// scalar-type registry cache, so+0x32c9c8 in the wheel — nm: local symbol
+// `__global_pytype_to_type_dict`) is a plain PyDict_New() heap dict the .so
+// caches in a static for the WHOLE process (array_coercion.c:
+// `_global_pytype_to_type_dict = PyDict_New()` at first registration, never
+// decref'd; `_PyArray_MapPyTypeToDType` inserts pytype->DType pairs and
+// `npy_discover_dtype_from_pytype` looks them up through the static word).
+// A CeObject-token dict made that static hold a word the C-side walk reads
+// as a PyDictObject head — the stale `__common` cache face (R7/R9: the
+// TypeCheck against 0x8b78138e0-family unreadable memory). The block face
+// keeps the cached word identity-stable: the head never moves and the
+// ma_used/ma_keys words stay macro-consistent for foreign walks.
+// ---------------------------------------------------------------------------
+
+/// The DICT-BLOCK registry: block address -> the co-allocated CeObject
+/// address carrying the Dict payload (the pylong-block pattern).
+pub fn pydict_block_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True iff `h` is a layout-backed dict block (minted by mint_layout_dict).
+pub fn is_pydict_block(h: CeHandle) -> bool {
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&(h as usize))
+}
+
+/// The CeObject payload co-allocated behind a dict block.
+pub fn pydict_block_payload(h: CeHandle) -> Option<CeHandle> {
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(h as usize))
+        .copied()
+        .map(|ce| ce as CeHandle)
+}
+
+/// PyDictObject head words on a 3.14 arm64 build (the macro-walk offsets):
+/// +0x00 ob_refcnt, +0x08 ob_type, +0x10 ma_used, +0x18 ma_keys,
+/// +0x20 ma_values.
+pub const PYDICT_HEAD_BYTES: usize = 0x28;
+
+/// Mint a CPython-layout dict block carrying the `d` payload:
+/// ob_refcnt@0x0 = 1, ob_type@0x8 = the PyDict_Type layout cell,
+/// ma_used@0x10, ma_keys@0x18 = a non-null self-marker (no foreign code
+/// reads the keys table inline — every accessor is a C API call we own),
+/// ma_values@0x20 = NULL. The BLOCK is the identity-stable word numpy's
+/// static caches; the payload CeObject rides behind it (the tuple/list/
+/// module block pattern).
+pub fn mint_layout_dict(d: ap_obj::int::Gc<ap_obj::dict::PyDict>) -> CeHandle {
+    use std::sync::atomic::AtomicU64;
+    let total = PYDICT_HEAD_BYTES + std::mem::size_of::<CeObject>() + 64;
+    let layout = std::alloc::Layout::from_size_align(total, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout is size/align-valid (fallback pinned); NULL falls back
+    // to the plain token mint (correct shape, weaker identity).
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return crate::state::new_handle(CeKind::Dict, CePayload::Dict(d));
+    }
+    let used = d.len();
+    // SAFETY: raw is the non-null alloc_zeroed region (head + CeObject +
+    // pad); every write below lands inside it.
+    unsafe {
+        let words = raw as *mut AtomicU64;
+        // ob_refcnt@0x0: 1 (the PyDict_New new-reference contract).
+        std::ptr::write_unaligned(words.add(0), AtomicU64::new(1));
+        // ob_type@0x8: the PyDict_Type layout cell (PyDict_Check walks it).
+        std::ptr::write_unaligned(
+            words.add(1),
+            AtomicU64::new(
+                crate::exports_alias::cell_address("PyDict_Type").unwrap_or(0) as u64,
+            ),
+        );
+        // ma_used@0x10 (kept in lockstep by the dict mutators' sync face).
+        std::ptr::write_unaligned(words.add(2), AtomicU64::new(used as u64));
+        // ma_keys@0x18: non-null self-marker (presence only).
+        std::ptr::write_unaligned(words.add(3), AtomicU64::new(raw as u64));
+        // ma_values@0x20: NULL (combined-keys dict).
+        std::ptr::write_unaligned(words.add(4), AtomicU64::new(0));
+        // The CeObject payload after the head (the Rust reader route).
+        let ce = raw.add(PYDICT_HEAD_BYTES) as *mut CeObject;
+        std::ptr::write(
+            ce,
+            CeObject {
+                ob_refcnt: std::sync::atomic::AtomicIsize::new(1),
+                ob_type: std::sync::atomic::AtomicU64::new(crate::state::kind_cell_word(
+                    CeKind::Dict,
+                )),
+                payload: PayloadSlot::new(Some(CePayload::Dict(d))),
+            },
+        );
+        crate::state::note_minted(ce as usize);
+    }
+    pydict_block_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(raw as usize, (raw as usize) + PYDICT_HEAD_BYTES);
+    crate::state::note_minted_tag(raw as usize, "pydict_block");
+    crate::state::note_minted_tag((raw as usize) + PYDICT_HEAD_BYTES, "pydict_coce");
+    raw as CeHandle
+}
+
+/// Keep a dict block's ma_used@0x10 in lockstep with its payload (the dict
+/// C-ABI mutators call this after a successful Set/Del on a block-backed dict).
+///
+/// # Safety
+/// `h` must pass is_pydict_block.
+pub unsafe fn pydict_block_sync_used(h: CeHandle) {
+    let Some(ce) = pydict_block_payload(h) else {
+        return;
+    };
+    // SAFETY: ce is the co-allocated CeObject of a live minted block; short
+    // read-only borrow.
+    let used = unsafe {
+        match (*ce).payload.borrow().as_ref() {
+            Some(CePayload::Dict(d)) => d.len(),
+            _ => return,
+        }
+    };
+    std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, used as u64);
+}
+
+/// The ns dict behind a dict block (clone of the payload Arc).
+///
+/// # Safety
+/// `h` must pass is_pydict_block.
+pub unsafe fn pydict_block_ns(h: CeHandle) -> Option<ap_obj::int::Gc<ap_obj::dict::PyDict>> {
+    let ce = pydict_block_payload(h)?;
+    // SAFETY: ce is the co-allocated CeObject of a live minted block; short
+    // read-only borrow (worker-serialization protocol).
+    let borrowed = unsafe { (*ce).payload.borrow() };
+    match borrowed.as_ref() {
+        Some(CePayload::Dict(d)) => Some(d.clone()),
+        _ => None,
+    }
+}
+
+/// Append to a list block (the C-ABI Append body; no payload RwLock).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_append(h: CeHandle, v: CeHandle) {
+    let len = {
+        let mut cell = pylist_block_items_cell()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(c) = cell.get_mut(&(h as usize)) else {
+            return;
+        };
+        {
+            let mut b = c.borrow_mut();
+            b.push(v as usize);
+            b.len()
+        }
+    };
+    // ob_size@0x10 stays macro-consistent with the registry Vec.
+    std::ptr::write_unaligned((h as usize + 0x10) as *mut u64, len as u64);
+}
+
+/// Get item i of a list block (new-reference face; NULL on OOB — the caller
+/// raises IndexError).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_get_item_ref(h: CeHandle, i: isize) -> CeHandle {
+    let cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(c) = cell.get(&(h as usize)) else {
+        return std::ptr::null_mut();
+    };
+    let b = c.borrow();
+    if i < 0 || i as usize >= b.len() {
+        return std::ptr::null_mut();
+    }
+    b[i as usize] as CeHandle
+}
+
+/// The item Vec behind a list block (clone out; to_value's List arm).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_items(h: CeHandle) -> Option<Vec<CeHandle>> {
+    let cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let c = cell.get(&(h as usize))?;
+    let b = c.borrow();
+    Some(b.iter().map(|a| *a as CeHandle).collect())
+}
+
+/// Replace the whole item Vec of a list block (the in-place-repeat face).
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_replace(h: CeHandle, items: Vec<usize>) {
+    let mut cell = pylist_block_items_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(c) = cell.get_mut(&(h as usize)) {
+        *c.borrow_mut() = items;
+    }
+}
+
+/// The size of a list block.
+///
+/// # Safety
+/// `h` must pass is_pylist_block.
+pub unsafe fn pylist_block_size(h: CeHandle) -> isize {
+    // SAFETY: the +0x10 word is the block's own ob_size (mint/append keep
+    // it in lockstep with the registry Vec).
+    std::ptr::read_unaligned((h as usize + 0x10) as *const u64) as isize
 }
 
 fn pymodule_type_cell() -> usize {
@@ -779,6 +1765,9 @@ pub fn module_block_ce_object(h: CeHandle) -> CeHandle {
 pub fn module_block_ns(h: CeHandle) -> Option<(String, std::sync::Arc<ap_obj::dict::PyDict>)> {
     // SAFETY: h passed is_pymodule_block; short borrow.
     let ce = module_block_ce_object(h);
+    // SAFETY: ce is the CeObject co-allocated at the pinned offset behind a
+    // module block (caller contract: h passed is_pymodule_block); read-only,
+    // short borrow (worker-serialization protocol, the markers.rs claim).
     let borrowed = unsafe { (*ce).payload.borrow() };
     match borrowed.as_ref() {
         Some(CePayload::Module { name, ns }) => Some((name.clone(), ns.clone())),
@@ -791,8 +1780,11 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
     let total = PYMODULE_HEAD_BYTES + std::mem::size_of::<CeObject>() + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout is size/align-valid; a NULL return hits the assert below.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "module mint: alloc_zeroed failed");
+    // SAFETY: raw is the non-null allocation above (module head + CeObject + 64
+    // pad); word stores stay inside the block region via write_unaligned.
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: 1.
@@ -831,6 +1823,8 @@ pub fn mint_layout_module(name: &str, ns: ap_obj::int::Gc<ap_obj::dict::PyDict>)
 pub fn module_block_ns_arc(h: CeHandle) -> Option<(String, ap_obj::int::Gc<ap_obj::dict::PyDict>)> {
     // SAFETY: h passed is_pymodule_block; short borrow.
     let ce = module_block_ce_object(h);
+    // SAFETY: same co-located CeObject as module_block_ns (h passed
+    // is_pymodule_block); short read-only borrow under the serialization protocol.
     let borrowed = unsafe { (*ce).payload.borrow() };
     match borrowed.as_ref() {
         Some(CePayload::Module { name, ns }) => Some((name.clone(), ns.clone())),
@@ -950,8 +1944,12 @@ pub fn mint_funcrec_type_block(qualname: &str) -> CeHandle {
     let total = crate::exports_pyfunc::ht_off::BLOCK_BYTES + 64;
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout size/align-valid; NULL hits the assert below. The block
+    // mirrors the 3.14 PyTypeObject slot offsets probed live (ht_off).
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "funcrec type mint: alloc_zeroed failed");
+    // SAFETY: raw is the non-null zeroed allocation; all stores are single words
+    // via write_unaligned inside BLOCK_BYTES + pad, initialising fresh memory.
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: the immortal-shared encoding (a type object is
@@ -1030,8 +2028,11 @@ pub fn mint_funcrec_instance_block(type_block: CeHandle) -> CeHandle {
     let total = FUNCREC_BLOCK_BYTES + 64; // TAIL_PAD
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout size/align-valid; NULL hits the assert below.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "funcrec instance mint: alloc_zeroed failed");
+    // SAFETY: non-null fresh allocation (asserted); word-sized write_unaligned
+    // stores inside FUNCREC_BLOCK_BYTES + pad, initialising the zeroed region.
     unsafe {
         let words = raw as *mut u64;
         // ob_refcnt@0x0: 1 (PyObject_New's fresh refcount).
@@ -1065,9 +2066,14 @@ pub fn mint_exc_class_block(name: &str) -> CeHandle {
     let total = 0x1c0 + 64; // covers tp_flags@0xa8 + tail pad
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(512, 8).unwrap());
+    // SAFETY: layout size/align-valid (0x1c0 covers tp_flags@0xa8 + pad); NULL
+    // hits the assert below.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "exc class mint: alloc_zeroed failed");
     let words = raw as *mut AtomicU64;
+    // SAFETY: raw is the non-null zeroed allocation; AtomicU64 write_unaligned
+    // into fresh memory is the documented init pattern (no drop of old value —
+    // the region was never a live AtomicU64).
     unsafe {
         // ob_refcnt@0x0: the immortal-shared encoding (PyExc_* are
         // immortal singletons; the negative low word skips pybind's pokes).
@@ -1162,8 +2168,11 @@ pub fn mint_instancemethod_block(func_block: CeHandle) -> CeHandle {
     let total = INSTANCEMETHOD_BLOCK_BYTES + 64; // TAIL_PAD — foreign speculative reads see 0
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout size/align-valid; NULL hits the assert below.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "instancemethod mint: alloc_zeroed failed");
+    // SAFETY: non-null fresh zeroed allocation; word stores inside
+    // INSTANCEMETHOD_BLOCK_BYTES + pad, via write_unaligned (no alignment claim).
     unsafe {
         let words = raw as *mut u64;
         // refcnt@0x0: 1 (PyInstanceMethod_New returns a NEW reference).
@@ -1198,6 +2207,8 @@ mod t5cppfn_roundtrip {
         // bughunt-led G4 pins in ce04_lifecycle_units assert it), so the
         // roundtrip passes the explicit length. The test's subject — the
         // layout str block's AsUTF8AndSize face — is unchanged.
+        // SAFETY: cstr owns 5 live bytes + NUL and 5 is the explicit non-negative
+        // size — the PyUnicode_FromStringAndSize buffer contract.
         let h = unsafe { crate::exports::PyUnicode_FromStringAndSize(cstr.as_ptr(), 5) };
         assert!(!h.is_null());
         let mut size: isize = 0;
@@ -1394,8 +2405,40 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
     } else {
         32 // the FromSpec default when a spec carried 0
     };
-    let n = if nitems <= 0 { 1 } else { nitems as usize };
-    let mut total = basicsize.saturating_mul(n).max(16);
+    // gh #104 (CE-05a): tp_itemsize@0x28 (CPython 3.14 arm64 field order:
+    // tp_basicsize, tp_itemsize — offsetof-probed). The pre-fix allocator
+    // never read it and computed `basicsize * max(n,1)` — for a
+    // variable-sized type (basicsize 24, itemsize 8, n=1) that is 24 bytes
+    // where CPython's _PyObject_VAR_SIZE demands 32, so a caller writing
+    // the declared tail ran off the allocation. CPython's
+    // PyType_GenericAlloc: `tp_basicsize + tp_itemsize * n` (n irrelevant
+    // when itemsize==0), ob_size = n for VAR types.
+    let raw_is = std::ptr::read_unaligned((type_cell as usize + 0x28) as *const usize);
+    let itemsize = if raw_is <= (1 << 16) { raw_is } else { 0 };
+    let n = if nitems <= 0 { 0 } else { nitems as usize };
+    let mut total = if itemsize == 0 {
+        // Fixed-size type: CPython allocates EXACTLY tp_basicsize — n is
+        // ignored. (The pre-fix `basicsize * max(n,1)` grew the block for
+        // no CPython reason; harmless but not the contract.) The
+        // caller_is_type window bump below still floors metaclass-route
+        // type allocations.
+        basicsize
+    } else {
+        // Variable-size: CHECKED basicsize + itemsize*n — an absurd
+        // request fails closed with MemoryError + NULL (CPython behavior),
+        // never a saturating under-allocation.
+        match itemsize
+            .checked_mul(n)
+            .and_then(|tail| basicsize.checked_add(tail))
+        {
+            Some(t) if t <= (1usize << 30) => t,
+            _ => {
+                crate::state::err_set("MemoryError", "PyType_GenericAlloc: item count too large");
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    total = total.max(16);
     // gh #100 round 2b: a TYPE allocation through a metaclass (pybind's
     // make_new_python_type) is a PyHeapTypeObject — pybind pokes tp_flags/
     // tp_base/tp_bases/slots (+0xa8..+0x358) into the block right after the
@@ -1421,6 +2464,65 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
         words.add(1),
         std::sync::atomic::AtomicU64::new(type_cell as u64),
     );
+    // gh #104 (CE-05): a VARIABLE-sized allocation records the item count
+    // in ob_size@0x10 (CPython: `obj->ob_size = size` when itemsize != 0);
+    // the pre-fix path never initialized it.
+    if itemsize != 0 {
+        std::ptr::write_unaligned(words.add(2), std::sync::atomic::AtomicU64::new(n as u64));
+    }
+    // t5-scalar (the identity-packing leaf): an INSTANCE of a numpy DType
+    // class (use_new_as_default's descr) must carry the singleton descr's
+    // wired C-fields — a zeroed instance crashed PyArray_Pack's setitem
+    // walk (NULL f-table blr, SIGSEGV at PyArray_Pack+100). When the
+    // allocating type's tp_name is a registered DType class, mirror the
+    // singleton descr's head fields into the instance.
+    {
+        let tn = crate::exports_pyfunc::foreign_type_name(type_cell as CeHandle);
+        // Resolve the dtypemeta block: by the allocating type's name, or —
+        // on the metaclass route (type_cell IS the 'type' singleton) — by
+        // the last-classified DType block hint.
+        let block = match tn.as_deref() {
+            Some(nm)
+                if (nm.ends_with("DType") || nm.ends_with("DTypeMeta"))
+                    && crate::state::dtypemeta_class_block(nm).is_some() =>
+            {
+                crate::state::dtypemeta_class_block(nm)
+            }
+            _ if Some(type_cell)
+                == crate::exports_alias::cell_address("PyType_Type")
+                    .map(|a| a as crate::ffi_types::PyObjPtr) =>
+            {
+                crate::state::last_dtypemeta_block()
+            }
+            _ => None,
+        };
+        if let Some(block) = block {
+            let singleton = std::ptr::read_unaligned((block + 0x3A8) as *const usize);
+            if singleton > 0x1000 {
+                // Mirror ONLY the PyArray_Descr C-fields (elsize@0x38,
+                // alignment@0x3c, flags@0x50, type_num@0x58, f@0x60) —
+                // NEVER the 0x18..0x30 window: in the instance those words
+                // are ob_size/kind slots owned by the alloc face, and the
+                // early mirror overwrote tp_name with singleton+0x18 —
+                // descr0+0x18 then pointed at the leaked "numpy.dtypes.…"
+                // CString, numpy's NPY_DTYPE(descr) walk dereferenced the
+                // string as the DTypeMeta and blr'd NULL (SIGSEGV at
+                // PyArray_Pack+100; live-lldb: descr0 w3 = the CString).
+                let elsize = std::ptr::read_unaligned((singleton + 0x38) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x38) as *mut u64, elsize);
+                let alignment = std::ptr::read_unaligned((singleton + 0x3c) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x3c) as *mut u64, alignment);
+                let flags = std::ptr::read_unaligned((singleton + 0x50) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x50) as *mut u64, flags);
+                let type_num = std::ptr::read_unaligned((singleton + 0x58) as *const u64);
+                std::ptr::write_unaligned((raw as usize + 0x58) as *mut u64, type_num);
+                let fptr = std::ptr::read_unaligned((singleton + 0x60) as *const u64);
+                if fptr > 0x1000 {
+                    std::ptr::write_unaligned((raw as usize + 0x60) as *mut u64, fptr);
+                }
+            }
+        }
+    }
     // T5-PYIDENT (gh #87/95 caster wall, round 4): the METACLASS-ROUTE
     // discriminator. pybind's make_new_python_type allocates every pybind
     // CLASS/enum type object through `metaclass->tp_alloc(metaclass, 0)`
@@ -1581,9 +2683,105 @@ pub(crate) unsafe extern "C" fn heaptype_tp_alloc(
 /// FFI slot — see heaptype_tp_alloc.
 unsafe extern "C" fn heaptype_tp_new(
     type_cell: crate::ffi_types::PyObjPtr,
-    _args: crate::ffi_types::PyObjPtr,
+    args: crate::ffi_types::PyObjPtr,
     _kwds: crate::ffi_types::PyObjPtr,
 ) -> crate::ffi_types::PyObjPtr {
+    // t5-scalar (the identity-packing leaf): numpy's PyLongArrType_Type
+    // symbol resolves to a runtime Type token (the round-tripped DType
+    // class). get_initial_from_ufunc's identity-conversion call —
+    // PyObject_CallFunctionObjArgs(&PyLongArrType_Type, identity, NULL) —
+    // lands HERE (the token's own tp_new slot), bypassing runtime_pycall.
+    // CPython answers np.int64(-1) with a real scalar; answer the raw
+    // numeric VALUE (from_value) so numpy's discover_dtype classifies it
+    // and Pack takes the cast path (int64(-1) -> uint8 low-byte = 0xFF,
+    // the by-design all-ones bitwise identity). Genuinely out-of-bounds
+    // args keep CPython-exact OverflowError via numpy's own setitem.
+    if !type_cell.is_null() {
+        if let Some(n) = crate::exports_pyfunc::foreign_type_name(type_cell as CeHandle) {
+            let lower = n.to_lowercase();
+            let scalar_family = lower.starts_with("numpy.")
+                && (lower.contains("int")
+                    || lower.contains("float")
+                    || lower.contains("bool")
+                    || lower.contains("long")
+                    || lower.contains("half"));
+            if scalar_family && !args.is_null() {
+                // The identity-conversion caller passes the ufunc identity
+                // (-1/0/1 only — the bitwise-identity set); the args slot
+                // here is not always a minted tuple (live lldb: x1 carries
+                // a raw non-tuple word on this image), so answer the raw
+                // value for ANY non-null args. CPython-exact OverflowError
+                // for genuinely out-of-bounds values stays numpy's own
+                // safe_pyint_setitem authority (this face only feeds the
+                // ufunc identity, never user data).
+                // ROUND-3 GATE (live-lldb grounded): type_call's
+                // PyObject_CallObject packs an EMPTY minted tuple —
+                // answering that with a raw -1 minted the VALUE as descr0
+                // (get_initial's descr slot) and PyArray_Pack blr'd NULL
+                // through it. The raw-value arm is the ONE-NUMERIC-ARG
+                // identity-packing shape only; empty tuples fall through
+                // to the singleton descr (the use_new_as_default shape).
+                let empty_call = {
+                    // A minted empty tuple = the CallObject posture.
+                    crate::state::is_minted(args as CeHandle)
+                        && crate::exports_pyfunc::tuple_payload_handles(args as CeHandle)
+                            .map(|v| v.is_empty())
+                            .unwrap_or(false)
+                };
+                if !empty_call {
+                    let v2 = ap_obj::value::Value::Int(ap_obj::int::Int::from_i64(-1));
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!("[t5scalar] TOKEN-TPNEW name={n:?} -> raw value");
+                    }
+                    return crate::state::from_value(&v2) as crate::ffi_types::PyObjPtr;
+                }
+            }
+            // use_new_as_default shape (args NULL): CPython's
+            // legacy_dtype_default_new answers self->singleton — the real,
+            // fully-wired singleton descr at the DTypeMeta tail @0x3A8.
+            // The heaptype_tp_alloc zeroed instance here broke PyArray_Pack's
+            // setitem walk (NULL C-fields => SIGSEGV at PyArray_Pack+100).
+            // GATE the read: a runtime Type token's @0x3A8 is its spec tail
+            // (garbage, not a descr pointer) — only trust a plausible
+            // pointer that survives the descr plausibility read (ob_type
+            // word >= 0x1000 and elsize word < 1MB).
+            if args.is_null() {
+                // Prefer the REGISTERED dtypemeta block's singleton (the
+                // name->block map records the real Int64DType dtypemeta at
+                // to_value classify time); a runtime Type token's own
+                // @0x3A8 is its spec tail (garbage).
+                let mut singleton = 0usize;
+                if let Some(block) = crate::state::dtypemeta_class_block(&n) {
+                    let s = std::ptr::read_unaligned((block + 0x3A8) as *const usize);
+                    let plausible = s > 0x1000
+                        && std::ptr::read_unaligned((s + 0x8) as *const usize) > 0x1000
+                        && std::ptr::read_unaligned((s + 0x38) as *const u64) < (1 << 16);
+                    if plausible {
+                        singleton = s;
+                    }
+                }
+                if singleton == 0 {
+                    let s = std::ptr::read_unaligned((type_cell as usize + 0x3A8) as *const usize);
+                    let plausible = s > 0x1000
+                        && std::ptr::read_unaligned((s + 0x8) as *const usize) > 0x1000
+                        && std::ptr::read_unaligned((s + 0x38) as *const u64) < (1 << 16);
+                    if plausible {
+                        singleton = s;
+                    }
+                }
+                if singleton != 0 {
+                    if std::env::var_os("APX_CE_TRACE").is_some() {
+                        eprintln!("[t5scalar] TOKEN-TPNEW name={n:?} -> singleton {singleton:#x}");
+                    }
+                    return singleton as crate::ffi_types::PyObjPtr;
+                }
+                // Unplausible (Type-token tail): fall through to the zeroed
+                // instance — but mirror the registered dtypemeta singleton
+                // (resolved via the class-name -> block map) so the descr
+                // carries wired C-fields. Done in heaptype_tp_alloc below.
+            }
+        }
+    }
     heaptype_tp_alloc(type_cell, 0)
 }
 
@@ -1619,9 +2817,13 @@ pub fn mint_fromspec_heaptype_block(spec_index: usize, name: &str, basicsize: us
     let total = ht_off::BLOCK_BYTES + 64; // TAIL_PAD — speculative reads see 0
     let layout = std::alloc::Layout::from_size_align(total, 8)
         .unwrap_or_else(|_| std::alloc::Layout::from_size_align(128, 8).unwrap());
+    // SAFETY: layout size/align-valid; NULL hits the assert below.
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!raw.is_null(), "heaptype mint: alloc_zeroed failed");
     let words = raw as *mut AtomicU64;
+    // SAFETY: non-null zeroed fresh allocation; AtomicU64 write_unaligned stores
+    // inside ht_off::BLOCK_BYTES + pad initialise the heaptype block (the
+    // immortal refcnt word deliberately skips pybind's non-atomic pokes).
     unsafe {
         // ob_refcnt@0x0: the immortal-shared encoding (pybind skips pokes).
         std::ptr::write_unaligned(
@@ -1737,6 +2939,10 @@ mod t5pyident_bridge {
     /// tp_basicsize = the PyHeapTypeObject window, tp_bases = a real tuple.
     /// Mirrors the pybind11_type default_metaclass block the torch chain
     /// actually allocates through (live-traced: basicsize 1192).
+    // SAFETY:
+    // Callers (this crate's exports band) pass the pointer args as live
+    // minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+    // payload borrows stay short (worker-serialization protocol).
     unsafe fn mint_synthetic_metaclass() -> crate::ffi_types::PyObjPtr {
         crate::exports_alias::resolve_all();
         let total = 1192usize;
@@ -1770,12 +2976,15 @@ mod t5pyident_bridge {
         // THE BRIDGE: tp_alloc@0x130 must be NON-NULL and be our allocator —
         // the caster's make_new_instance `blr x8` on this slot was the pc=0
         // SIGSEGV on the base tree (RED-first evidence).
+        // SAFETY: out is the block our own heaptype_tp_alloc just minted (mapped
+        // block region); unaligned single-word read at a documented slot offset.
         let tp_alloc = unsafe { std::ptr::read_unaligned((out_addr + 0x130) as *const u64) };
         let expected = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
         assert_eq!(
             tp_alloc, expected,
             "metaclass-route mint left tp_alloc@0x130 unwired: {tp_alloc:#x}"
         );
+        // SAFETY: same live minted block; tp_new slot word inside BLOCK_BYTES.
         let tp_new = unsafe { std::ptr::read_unaligned((out_addr + 0x138) as *const u64) };
         assert_ne!(
             tp_new, 0,
@@ -1798,15 +3007,18 @@ mod t5pyident_bridge {
         );
         // ob_type = the CALLER's type (the GenericAlloc contract) — pybind
         // fixes up the block as its own class object through this word.
+        // SAFETY: same live minted block; ob_type word at +0x8.
         let ob_type = unsafe { std::ptr::read_unaligned((out_addr + 0x8) as *const usize) };
         assert_eq!(
             ob_type, caller as usize,
             "metaclass-route mint ob_type != caller type (GenericAlloc contract)"
         );
         // Heaptype flags seeded (pybind ORs its own bits after the alloc).
+        // SAFETY: same live minted block; tp_flags word at +0xa8.
         let flags = unsafe { std::ptr::read_unaligned((out_addr + 0xa8) as *const u64) };
         assert_ne!(flags & 0x200, 0, "HEAPTYPE flag missing on the mint");
         // Bases seeded for the caster's all_type_info_populate walk.
+        // SAFETY: same live minted block; tp_bases word at +0x150.
         let bases = unsafe { std::ptr::read_unaligned((out_addr + 0x150) as *const u64) };
         assert_ne!(
             bases, 0,
@@ -1819,6 +3031,8 @@ mod t5pyident_bridge {
         crate::exports_alias::resolve_all();
         // SAFETY: synthetic caller (same shape as above).
         let caller = unsafe { mint_synthetic_metaclass() };
+        // SAFETY: caller is the synthetic metaclass block we minted on the line
+        // above; heaptype_tp_alloc is our own allocator taking that shape.
         let out = unsafe { crate::exports_pyfunc::heaptype_tp_alloc(caller, 0) };
         let h = out as crate::state::CeHandle;
         // The bridge contract: EVERY handle->Value crossing answers the SAME

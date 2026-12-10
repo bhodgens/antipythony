@@ -194,6 +194,54 @@ d = {"k": 1}
 operator.setitem(d, "z", 2)
 print(operator.getitem(d, "k"), d["z"])
 print(operator.caller_check if False else "ok")
+# gh #234: the five faces + itemgetter str keys (byte-exact vs CPython 3.14).
+print(operator.call(len, ("ab",)), operator.call(max, 1, 2, 3))
+print(operator.ifloordiv(7, 2), operator.ifloordiv(-7, 2))
+print(operator.indexOf([5, 6, 7], 6), operator.indexOf("abc", "c"))
+print(operator.is_none(None), operator.is_none(0),
+      operator.is_not_none(None), operator.is_not_none(0))
+print(operator.itemgetter("a")({"a": 5}))
+print(operator.itemgetter("b", "a")({"a": 1, "b": 2}))
+rows = [{"n": 3, "s": "c"}, {"n": 1, "s": "a"}, {"n": 2, "s": "b"}]
+print(sorted(rows, key=operator.itemgetter("n")))
+print(repr(operator.itemgetter("a")), repr(operator.itemgetter(1)),
+      repr(operator.itemgetter(slice(1, None))))
+try:
+    operator.call()
+except TypeError as e:
+    print("E1", e)
+try:
+    operator.indexOf([1], 2)
+except ValueError as e:
+    print("E2", e)
+try:
+    operator.itemgetter("a")([1, 2])
+except TypeError as e:
+    print("E3", e)
+try:
+    operator.itemgetter("z")({"a": 1})
+except KeyError as e:
+    print("E4", e)
+try:
+    operator.itemgetter(3)([1])
+except IndexError as e:
+    print("E5", e)
+try:
+    operator.ifloordiv(7)
+except TypeError as e:
+    print("E6", e)
+try:
+    operator.is_none(1, 2)
+except TypeError as e:
+    print("E7", e)
+try:
+    operator.is_not_none()
+except TypeError as e:
+    print("E8", e)
+try:
+    operator.itemgetter()
+except TypeError as e:
+    print("E9", e)
 "#,
     );
 }

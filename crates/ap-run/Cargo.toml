@@ -47,6 +47,13 @@ libm = "0.2"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = { version = "0.10", features = ["asm-aarch64"] }
+# perf-p05-sha (ruling #191 item 2): system-crypto backend for the sha256/md5
+# rows behind the opt-in `crypto-ffi` feature. macOS uses CommonCrypto via
+# extern "C" (libSystem, zero new deps); other native targets take the
+# openssl crate (system OpenSSL) through this OPTIONAL dep, activated only by
+# the feature. Default builds (and wasm) keep pure-Rust sha2/md-5 — the
+# Wasm constraint (master.md) makes system-lib backends native-only.
+openssl = { version = "0.10", optional = true }
 # A-2 (RustPython adaptation wave 2): sha3/shake (RustCrypto sha3) +
 # blake2b/blake2s (RustCrypto blake2) for the hashlib algorithm layer;
 # flate2 for the zlib one-shot surface (adler32/crc32/compress/decompress).
@@ -58,6 +65,11 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 # (flate2 -> crc32fast; miniz_oxide -> simd-adler32): no new graph nodes.
 crc32fast = "1.5"
 simd-adler32 = "0.3"
+# issue #67 (perf): json.loads span scanner — string-content scan
+# (quote/backslash stop-set) with a SWAR control-byte check. License
+# Unlicense OR MIT (see THIRD_PARTY_NOTICES), safe Rust, already in
+# Cargo.lock transitively (no new graph nodes).
+memchr = "2"
 
 # T1 (w3lib.url): native unicodedata.normalize (NFC/NFD/NFKC/NFD) for the
 # vendored URL-cleanup path. Crate is in the offline registry cache.
@@ -73,13 +85,35 @@ corosensei = "0.3.4"
 # (c2rust-translated, audited) implementation of the same C code CPython
 # links — so output/decode are libbz2-exact with NO C dependency.
 bzip2 = "0.6"
+# gh #208: pbkdf2_hmac (RustCrypto pbkdf2; byte-exact per RFC 2898 — CPython's
+# _hashlib/OpenSSL computes the same construction) + scrypt (RustCrypto scrypt,
+# RFC 7914 — CPython-compatible output; scrypt also pulls pbkdf2/hmac into its
+# dep graph). Both PURE Rust => Wasm-reachable (no system-lib backend).
+pbkdf2 = "0.12"
+scrypt = { version = "0.11", default-features = false }
 # pp2-bz2: lzma one-shot surface (FORMAT_XZ/ALONE/RAW). Pure-Rust LZMA/LZMA2/xz
 # codecs (MIT/Apache). Encoder output may differ byte-wise from liblzma;
 # DECODE of CPython-produced bytes is exact (the hard-exact contract).
 lzma-rs = { version = "0.3", features = ["raw_decoder"] }
 
+# perf-p05-sha: the opt-in system-crypto backend flag (CommonCrypto/OpenSSL
+# for sha256+md5; see the openssl dep note above + src/crypto_backend.rs).
+# macOS resolves CommonCrypto through the already-linked libSystem (zero new
+# graph nodes); non-macOS native pulls the optional openssl crate. Default +
+# wasm32 builds never activate it (pure-Rust sha2/md-5 stay the base).
+[features]
+crypto-ffi = ["dep:openssl"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# gh #197 (HW policy): FEAT_SHA1 assembly for hashlib.sha1 on aarch64
+# (RustCrypto asm-hashes, MIT — see THIRD_PARTY_NOTICES). Target-gated:
+# sha1-asm compile_error!s on any arch other than x86/x86_64/aarch64 (and on
+# Windows), and wasm32 is neither — the default/wasm32 build never references
+# it (only the macOS crypto-ffi sha1 arm does).
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+sha1-asm = "0.5.3"
 
 [lints]
 workspace = true  # robustness-ci 02.01 - see root Cargo.toml [workspace.lints]

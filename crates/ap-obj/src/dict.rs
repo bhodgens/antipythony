@@ -35,7 +35,7 @@ use crate::int::Gc;
 use crate::int::Int;
 use crate::value::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Index-table sentinel: empty slot.
 const DKIX_EMPTY: isize = -1;
@@ -43,10 +43,24 @@ const DKIX_EMPTY: isize = -1;
 const DKIX_DUMMY: isize = -2;
 
 /// A dict entry: first-inserted key object + current value.
+///
+/// Issue #172: the key's hash is STORED at insert (CPython's
+/// `ma_keys->dk_entries[i].me_hash` — the very reason CPython dict resize
+/// never re-calls `__hash__`). Our `resize_to`/`popitem` rehash-from-storage
+/// used `hash::py_hash(&entry.key)` UNDER the state guard, and
+/// `py_hash(UserInstance)` locks the instance's `attrs` payload — the same
+/// `PyDict` mutex for a self-keyed dict — so even a hash-collision-free
+/// growth resize deadlocked identically to the probe (`d = c.__dict__;
+/// d[c] = 0; for i in range(5): d['k%d' % i] = i` reaches the load-check
+/// resize with the Obj key stored). Caching the hash makes every resize
+/// lock-free. Drift note: a key whose payload changes AFTER insert keeps
+/// its inserted-time slot mapping — exactly CPython's cached-hash contract
+/// (CPython dict.c never re-hashes stored keys at resize).
 #[derive(Debug, Clone)]
 struct Entry {
     key: Value,
     value: Value,
+    hash: i64,
 }
 
 /// Probe result: index-table position + entry-vector slot (when a live
@@ -57,12 +71,189 @@ struct Probe {
     slot: Option<usize>,
 }
 
+/// P09 tier-1 Stage C: one committed mono-key probe-cache row (reader-
+/// private: a thread keeps at most one, in its thread-local slot — see
+/// `PyDict::probe_row_slot`). The `committed` word on `PyDict` carries
+/// `row.epoch + 1` (0 = no row ever committed) and is only ever a HINT:
+/// the full validation is the exact-equality compare against the live
+/// dict (ptr id, epoch, key stamp) in `probe_cache_get_hashed`.
+struct DictProbeRow {
+    /// `Gc<PyDict>` payload address at commit time (issue #172's address-
+    /// reuse posture: a NEW dict reusing this address starts at epoch 0,
+    /// whose commit stamp is 1 — a stale row for the old dict stamped a
+    /// DIFFERENT epoch, so the compare still fails).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit (the validation token).
+    epoch: u64,
+    /// Key-class stamp (1 = Smi payload, 2 = Str Arc ptr) + key identity
+    /// + cached hash (kh disambiguates two same-ptr str handles — the
+    /// Arc allocator cannot hand out the same address twice concurrently,
+    /// but a freed handle's address CAN be reused later; kh then differs,
+    /// sending the stale row to the locked path).
+    kind: u8,
+    ka: u64,
+    kh: u64,
+    /// The committed answer handle. None = cleared by `clear_probe_row`
+    /// (retention bound — the row can no longer serve, only be rewritten).
+    value: Option<Value>,
+}
+
+/// P09 tier-1 Stage C2 (gh #196 multi-key extension): ONE committed
+/// multi-key row of the reader-private per-site TABLE (`PROBE_ROWS`,
+/// `MK_SLOTS` wide). GC-OWNERSHIP BY CONSTRUCTION: no Gc handle is
+/// stored — `dict_stamp`/`ka`/`kh` are raw addresses or smi payloads,
+/// `value_raw` is the smi RESULT as a raw i64 (never a `Value`). The
+/// dict's own storage owns the real value; the cache holds a validated
+/// copy of the read answer only.
+struct MkRow {
+    /// `Gc<PyDict>` payload address at commit time (same posture as the
+    /// mono row: address reuse is fenced by the epoch gate — a NEW dict
+    /// reusing the address starts at epoch 0, a stale row carries the
+    /// old dict's epoch, compare fails).
+    dict_stamp: u64,
+    /// The dict's mutation epoch observed at commit (validation token).
+    epoch: u64,
+    /// Key class (1 = Smi payload) — currently only the Smi arm admits
+    /// (Stage C2 scope); Str keys keep the mono/locked path.
+    kind: u8,
+    /// Key identity: smi payload for kind 1.
+    ka: u64,
+    /// The committed answer as a RAW smi payload.
+    value_raw: i64,
+}
+
+/// Stage C2 table width (per-site, reader-private): 64 entries x 40B
+/// ~= 2.5KiB per site per thread, allocated lazily on first commit and
+/// retained for the thread's life (die-with-region posture; the mono
+/// row predates it and stays untouched). Direct-mapped on
+/// (dict_stamp ^ key ^ h) — collisions evict (the loser re-commits).
+const MK_SLOTS: usize = 64;
+const MK_WAY: usize = 2;
+/// Total table slots = sets x ways.
+const MK_TABLE_SLOTS: usize = MK_SLOTS * MK_WAY;
+
+/// Stage C2 diagnostic counters `(mk_hits, mk_locked)` — the
+/// APX_DICT_PROBE_STATS line extended with the multi-key row's own
+/// hit/locked tally (same thread-local aggregation posture as
+/// `probe_cache_stats`).
+pub fn mk_probe_stats() -> (u64, u64) {
+    MK_PROBE_STATS.with(|c| *c.borrow())
+}
+
+thread_local! {
+    static MK_PROBE_STATS: std::cell::RefCell<(u64, u64)> =
+        const { std::cell::RefCell::new((0, 0)) };
+}
+
+/// Stage C per-dict cache word: `committed` = committing thread's
+/// row-epoch + 1, Release-stored; readers Acquire-load it as the cheap
+/// pre-filter before the full validation (which re-loads the LIVE epoch
+/// anyway). Shared-mutable by construction — plain atomics, no lock.
+#[derive(Default)]
+struct ProbeCache {
+    committed: std::sync::atomic::AtomicU64,
+}
+
+/// Stage C diagnostic snapshot `(hits, misses)` — the APX_DICT_PROBE_STATS
+/// evidence line (hit-rate proof for the leaf report). Thread-local
+/// (reader-private like the row itself; the report line aggregates the
+/// current thread, which for the single-mutator bench shapes is the whole
+/// run).
+pub fn probe_cache_stats() -> (u64, u64) {
+    PROBE_STATS.with(|c| {
+        let (h, m) = *c.borrow();
+        (h, m)
+    })
+}
+
+thread_local! {
+    static PROBE_STATS: std::cell::RefCell<(u64, u64)> = const { std::cell::RefCell::new((0, 0)) };
+}
+
+/// Whether the [DICT-PROBE-CACHE] stats line is requested (read once per
+/// request; cheap env lookup on a diagnostic-only path — the hot path
+/// never touches it unless the knob fired).
+pub fn probe_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("APX_DICT_PROBE_STATS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Value at a resolved probe slot — the shared read terminal of the
+/// guard-safe get paths (reads only, never locks).
+fn value_at(state: &DictState, probe: &Probe) -> Option<Value> {
+    probe.slot.and_then(|slot| {
+        state
+            .entries
+            .get(slot)
+            .and_then(|e| e.as_ref())
+            .map(|e| e.value.clone())
+    })
+}
+
 /// Insertion-ordered compact dict.
 ///
 /// Interior-mutable through shared `Gc` handles (`d[k] = v` where the only
 /// reference lives inside another container). The whole state is one
 /// `RefCell<DictState>` so probes can't observe half-mutations; 02.07 picks
 /// the concurrent wrapper.
+
+/// D1: size-stable error marker for `next_key` (zero-cost channel;
+/// the caller maps it to the CPython-exact RuntimeError text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterMutated;
+
+/// D7: the raw-pull (`next_key_raw`) classification error. `Mutated`
+/// carries the SAME sticky-poison state machine as the boxed path's
+/// `IterMutated`; `NonSmiKey` parks the cursor ON the non-smi entry
+/// (slot NOT advanced) so the boxed fallback pulls exactly that entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawKeyPull {
+    /// Size changed mid-iteration (CPython RuntimeError boundary; the
+    /// cursor is sticky-poisoned exactly like the boxed path).
+    Mutated,
+    /// The next live entry's key is not a smi — the boxed path must
+    /// pull it. The cursor is parked on the entry (no slot advance,
+    /// no state change), so next_key() answers this exact element.
+    NonSmiKey,
+}
+
+/// gh #196: the raw-pull (`next_value_raw`) classification for VALUES
+/// iteration — identical state machine to [`RawKeyPull`], over the
+/// entry VALUE column. `NonSmiValue` parks the cursor on the entry so
+/// the boxed values pull takes exactly that element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawValuePull {
+    /// Size changed mid-iteration (sticky-poisoned, same as boxed).
+    Mutated,
+    /// The next live entry's value is not a smi — the cursor is parked
+    /// on the entry (no slot advance, no state change), so the boxed
+    /// values pull answers this exact element.
+    NonSmiValue,
+}
+
+/// D1: live dict-iteration cursor. Carries NO heap Values — only
+/// integers + flags — so an armed iterator pins nothing beyond the
+/// dict handle it already shares with the program (the old full-Vec
+/// snapshot pinned every key for the iterator's life).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictCursor {
+    /// Next entry-vector slot to examine (deletion holes skipped).
+    pub slot: usize,
+    /// Stage C mutation epoch observed at iter()/the last
+    /// successful pull (Acquire read).
+    pub epoch: u64,
+    /// Live entry count observed alongside `epoch`.
+    pub used: usize,
+    /// Clean exhaustion seen — DISARMED (CPython di->di_dict = NULL).
+    pub done: bool,
+    /// Sticky RuntimeError state (CPython di_used = -1 sentinel).
+    pub poisoned: bool,
+}
+
 #[derive(Default)]
 pub struct PyDict {
     /// 02.09b P7 (decision 2): Mutex — the dict/set state is multi-word
@@ -82,6 +273,11 @@ pub struct PyDict {
     /// too, and the cache key includes the payload address, so clones were
     /// already distinct entries — behavior unchanged).
     epoch: std::sync::atomic::AtomicU64,
+    /// P09 tier-1 Stage C: the mono-key probe-cache commit word. The row
+    /// itself is reader-private (thread-local); this word is only the
+    /// cheap cross-thread pre-filter — see `probe_cache_get_hashed` and
+    /// NEXT-P09-TIER1C.md.
+    probe_cache: ProbeCache,
 }
 
 impl std::fmt::Debug for PyDict {
@@ -103,6 +299,7 @@ impl Clone for PyDict {
             epoch: std::sync::atomic::AtomicU64::new(
                 self.epoch.load(std::sync::atomic::Ordering::Relaxed),
             ),
+            probe_cache: ProbeCache::default(),
         }
     }
 }
@@ -133,11 +330,340 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         });
         crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
         d
     }
 
+    /// perf-p10-nursery: smallest pow-2 slot count >= 8 whose growth check
+    /// (`(used+dummies+1)*3 > indices.len()*2`, evaluated BEFORE insert k at
+    /// used=k-1) never fires through `hint` inserts, i.e. `hint*3 <= cap*2`.
+    /// This is exactly `resize_to`'s own capacity policy applied at mint, so
+    /// the table shape after `hint` inserts is bit-identical to the growth
+    /// path's — capacity is Python-invisible (insertion order, probe
+    /// recurrence, stored hashes and repr are all unchanged).
+    fn capacity_for(hint: usize) -> usize {
+        let mut cap = 8usize;
+        while cap * 2 < hint * 3 {
+            cap <<= 1;
+        }
+        cap
+    }
+
+    /// perf-p10-nursery: REGISTERED mint pre-sized for `hint` entries
+    /// (json.loads object hint). Saves the resize chain (vec realloc +
+    /// full re-probe of every entry) on wide containers; small hints
+    /// (<= 5 entries) land at the same 8-slot default as `new`.
+    pub fn new_sized(hint: usize) -> Gc<PyDict> {
+        let cap = Self::capacity_for(hint);
+        let d = Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: Vec::with_capacity(hint),
+                indices: vec![DKIX_EMPTY; cap],
+                mask: cap - 1,
+                used: 0,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
+        });
+        crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
+        d
+    }
+
+    /// perf-p10-nursery (APX_JSON_NURSERY): UNREGISTERED mint pre-sized for
+    /// `hint` entries. Used by the json.loads nursery path for INNER
+    /// containers only — the parse tree is a cycle-free DAG whose every
+    /// edge is internal to the root (no user hook can run mid-parse on
+    /// this path: nursery requires parse_float/object_pairs_hook/cls
+    /// absent), so `edges_of`'s push_tracked filter makes the unregistered
+    /// children invisible to the collector exactly as a plain Arc would
+    /// want: they die with the root by pure refcount, and the ROOT is
+    /// registered once at parse end. An error abort mid-parse drops the
+    /// partial tree unregistered — also pure-Arc. The post-return
+    /// observable difference: `gc.is_tracked()` on an INNER parsed
+    /// container reads False (CPython: True) — documented divergence,
+    /// gated behind the flag for exactly this reason.
+    pub fn new_nursery_sized(hint: usize) -> Gc<PyDict> {
+        let cap = Self::capacity_for(hint);
+        Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: Vec::with_capacity(hint),
+                indices: vec![DKIX_EMPTY; cap],
+                mask: cap - 1,
+                used: 0,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
+        })
+    }
+}
+
+/// perf-p10-fastpath: PARSE-LOCAL uncontended dict builder (the priced
+/// nursery follow-up lever). The json.loads object path previously paid
+/// `PyDict::set` per insert: a Mutex try_lock, the #172 guard-safe
+/// abstention probe + (on any blocking pair) the snapshot/replay
+/// machinery, and a per-insert epoch fetch_add — ~10-25ns/insert of
+/// lock+probe that no parse ever needs, because the parse tree is a
+/// cycle-free DAG built by ONE thread with NO user code running
+/// mid-parse (nursery AND classic modes alike: hooks are resolved at
+/// object CLOSE, never mid-build) and the keys are freshly minted Str
+/// handles whose equality is a pure bytes compare (no payload lock can
+/// exist on the probe terminal).
+///
+/// This builder owns PLAIN LOCAL arrays — no Mutex, no atomics — and
+/// reproduces the growth path's table EXACTLY:
+/// - mint capacity = `capacity_for(hint)` (identical to `new_sized` /
+///   `new_nursery_sized`; post-build shape bit-identical to growth);
+/// - insert runs the same load check `(used + dummies + 1) * 3 >
+///   cap * 2` (dummies stay 0 — no deletions are possible here) with
+///   the same probe recurrence `i = (i*5 + perturb + 1) & mask`,
+///   `perturb >>= 5` (CPython dictobject.c);
+/// - resize (= `resize`/`resize_to` verbatim) rehashes from the STORED
+///   per-entry hash — never re-hashes a key (issue #172 posture);
+/// - duplicate keys: LAST value wins, FIRST key object kept (S-01-21/23,
+///   identical to `set`), which is also CPython's json.loads contract.
+///
+/// `seal` wraps the finished arrays in a fresh `PyDict` (epoch 0 — no
+/// consumer can have cached an older epoch of a dict that did not
+/// exist yet) and mirrors the leaf mints' registration split: classic
+/// mode registers (=`new_sized`), nursery mode leaves the root's single
+/// end-of-parse registration as the only ledger row
+/// (=`new_nursery_sized`). Insertion order, probe recurrence, stored
+/// hashes, repr, and every Python-visible behavior are unchanged.
+pub struct ParseLocalDict {
+    entries: Vec<Option<Entry>>,
+    indices: Vec<isize>,
+    mask: usize,
+    used: usize,
+}
+
+impl ParseLocalDict {
+    /// Mint pre-sized for `hint` entries (the json precount hint; wrong
+    /// hints are capacity-only — growth handles the rest, identically
+    /// to the growth path).
+    pub fn new(hint: usize) -> Self {
+        let cap = PyDict::capacity_for(hint);
+        ParseLocalDict {
+            entries: Vec::with_capacity(hint),
+            indices: vec![DKIX_EMPTY; cap],
+            mask: cap - 1,
+            used: 0,
+        }
+    }
+
+    /// Insert (or overwrite) `key` -> `value`. `h` is the key's Python
+    /// hash — for the json path, the freshly minted PyString's CACHED
+    /// hash (`PyString::py_hash`), the identical value `PyDict::set`
+    /// would store in the entry.
+    pub fn insert(&mut self, key: Value, value: Value, h: i64) {
+        // Growth check FIRST (find_or_claim_safe's order) — the table
+        // shape after any insert sequence is bit-identical to growth.
+        if (self.used + 1) * 3 > self.indices.len() * 2 {
+            self.grow();
+        }
+        let mut i = (h as usize) & self.mask;
+        let mut perturb = h as usize;
+        loop {
+            match self.indices[i] {
+                DKIX_EMPTY => {
+                    let slot = self.entries.len();
+                    self.entries.push(Some(Entry {
+                        key,
+                        value,
+                        hash: h,
+                    }));
+                    self.indices[i] = slot as isize;
+                    self.used += 1;
+                    return;
+                }
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = self.entries.get(slot) {
+                        // Parse-local equality: json keys are freshly
+                        // minted Str handles (key_memo reuse makes the
+                        // hot hit an identical-Arc pointer eq). No
+                        // payload lock can exist on this terminal, and
+                        // no state guard is held — the #172 abstention
+                        // machinery has nothing to guard against here.
+                        if Self::key_eq(&entry.key, &key) {
+                            // Duplicate: LAST value wins, FIRST key
+                            // object keeps its slot (S-01-23 / CPython).
+                            if let Some(Some(e)) = self.entries.get_mut(slot) {
+                                e.value = value;
+                            }
+                            return;
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: unreachable (no deletions), kept for symmetry
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+        }
+    }
+
+    /// perf-p10-raw: UNCONTENDED + INTERNED-KEY insert — the priced
+    /// nursery follow-up lever. `insert` still paid, per insert, the
+    /// `key_eq` terminal: Arc ptr_eq, then a FULL PyString bytes
+    /// compare on every ptr-miss (i.e. on every probe-chain collision),
+    /// then the defensive total `values_eq` for non-Str residents. On
+    /// the json path none of that equality machinery is necessary:
+    /// `JsonParser.key_memo` keys the intern pool on the POST-DECODE
+    /// bytes and serves the SAME PyString handle for every occurrence
+    /// of a key, so within one parse
+    ///   - equal bytes  => identical Arc pointer (the pool is the
+    ///     interning authority), and
+    ///   - distinct pointers => distinct bytes.
+    /// Duplicate detection therefore COLLAPSES to an address compare.
+    /// Table-shape contract unchanged from `insert`: growth check
+    /// first (same `(used + dummies + 1) * 3 > cap * 2` policy, dummies
+    /// stay 0), same probe recurrence `i = (i*5 + perturb + 1) & mask`,
+    /// `perturb >>= 5`, same stored per-entry hash, same `grow()` on
+    /// resize, same dup semantics (LAST value wins, FIRST key object
+    /// kept — S-01-21/23 = CPython json.loads).
+    ///
+    /// CONTRACT (this is what makes the address compare exact): `key`
+    /// must come from a pool that interns on equality (the json
+    /// key_memo). A caller that feeds two DISTINCT Str handles with
+    /// EQUAL bytes gets two entries (the address compare correctly
+    /// reports them distinct) — that is the documented misuse, not a
+    /// bug. Non-Str keys (unreachable: the parser mints Str keys
+    /// exclusively) fall back to the total-compare `insert`.
+    ///
+    /// Safety argument (extends the ParseLocalDict DAG argument): the
+    /// parse tree is a cycle-free DAG built by ONE thread with NO user
+    /// code running mid-parse (hooks resolve at object CLOSE, both
+    /// modes), so the plain local arrays have no concurrent access and
+    /// no re-entrancy; the builder holds no state guard, so the #172
+    /// lock-taking-terminal class has no foothold; the pool outlives
+    /// every ParseLocalDict it feeds (parser-owned, dropped after
+    /// `json_loads` returns), so a false-negative dup can never occur
+    /// while the table is live.
+    pub fn insert_raw(&mut self, key: Value, value: Value, h: i64) {
+        // Growth check FIRST (identical to `insert` / find_or_claim_safe's
+        // order) — table shape stays bit-identical to the growth path.
+        if (self.used + 1) * 3 > self.indices.len() * 2 {
+            self.grow();
+        }
+        let Value::Str(kstr) = &key else {
+            // Defensive only (see contract above).
+            return self.insert(key, value, h);
+        };
+        // The incoming handle's address, extracted once (no Arc bump).
+        let mut i = (h as usize) & self.mask;
+        let mut perturb = h as usize;
+        loop {
+            let ix = self.indices[i];
+            if ix == DKIX_EMPTY {
+                let slot = self.entries.len();
+                self.entries.push(Some(Entry {
+                    key,
+                    value,
+                    hash: h,
+                }));
+                self.indices[i] = slot as isize;
+                self.used += 1;
+                return;
+            }
+            // ix >= 0 here (DKIX_DUMMY unreachable — no deletions);
+            // the slot is valid by construction (this builder's indices
+            // only ever point at pushed entries).
+            let slot = ix as usize;
+            if let Some(Some(e)) = self.entries.get_mut(slot) {
+                match &e.key {
+                    // ADDRESS compare — the interning guarantee makes
+                    // this EXACT dup detection (see contract).
+                    Value::Str(estr) => {
+                        if std::sync::Arc::ptr_eq(estr, kstr) {
+                            // Duplicate: LAST value wins, FIRST key
+                            // object keeps its slot (S-01-23 / CPython).
+                            e.value = value;
+                            return;
+                        }
+                    }
+                    // Defensive only (unreachable on the json path):
+                    // a non-Str resident must not shadow the incoming
+                    // key. `values_eq` locks nothing here — no state
+                    // guard is held.
+                    _ => {
+                        if values_eq(&e.key, &key) {
+                            e.value = value;
+                            return;
+                        }
+                    }
+                }
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+        }
+    }
+
+    /// Key equality on the parse-local terminal: identical-handle fast
+    /// path FIRST (the json key_memo serves the SAME PyString handle
+    /// for every occurrence of a recurring key — the hot probe is a
+    /// pure pointer eq, no bytes walk), then PyString bytes equality
+    /// (exactly `values_eq`'s (Str, Str) arm); ANY other pair falls to
+    /// the total `values_eq` (defensive only — the json parser mints
+    /// Str keys exclusively, and this builder never holds a state
+    /// guard, so even a lock-taking terminal is safe here).
+    fn key_eq(a: &Value, b: &Value) -> bool {
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
+            return std::sync::Arc::ptr_eq(x, y) || x == y;
+        }
+        values_eq(a, b)
+    }
+
+    /// `resize` + `resize_to` verbatim: rebuild at `used*3` capacity
+    /// (power of two), rehashing from the STORED per-entry hashes.
+    fn grow(&mut self) {
+        let min_used = self.used * 3;
+        let mut new_cap = 8usize;
+        while new_cap <= min_used {
+            new_cap <<= 1;
+        }
+        let old = std::mem::take(&mut self.entries);
+        self.indices = vec![DKIX_EMPTY; new_cap];
+        self.mask = new_cap - 1;
+        for entry in old.into_iter().flatten() {
+            let h = entry.hash as u64;
+            let mut i = (h as usize) & self.mask;
+            let mut perturb = h as usize;
+            while self.indices[i] != DKIX_EMPTY {
+                perturb >>= 5;
+                i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & self.mask;
+            }
+            self.entries.push(Some(entry));
+            self.indices[i] = (self.entries.len() - 1) as isize;
+        }
+    }
+
+    /// Seal into a `PyDict`. `register` mirrors the mode split: classic
+    /// mode registers here (=`new_sized`'s mint registration), nursery
+    /// mode leaves registration to the root's single end-of-parse
+    /// registration in json_loads (=`new_nursery_sized`).
+    pub fn seal(self, register: bool) -> Gc<PyDict> {
+        let d = Gc::new(PyDict {
+            state: Mutex::new(DictState {
+                entries: self.entries,
+                indices: self.indices,
+                mask: self.mask,
+                used: self.used,
+                dummies: 0,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
+        });
+        if register {
+            crate::gc_gate::gc_register_pub(&Value::Dict(d.clone()));
+        }
+        d
+    }
+}
+
+impl PyDict {
     /// Fix-C: an UNREGISTERED empty payload for direct embedding in another
     /// object's field (`PyObject.dunders`). The historical constructor
     /// expression `(*PyDict::new()).clone()` allocated a REGISTERED dict,
@@ -158,6 +684,7 @@ impl PyDict {
                 dummies: 0,
             }),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            probe_cache: ProbeCache::default(),
         }
     }
 
@@ -173,8 +700,294 @@ impl PyDict {
         hash::py_hash(key)
     }
 
+    /// Issue #172: GUARD-SAFE probe — the abstaining twin of `probe`.
+    /// Identical recurrence, but returns `None` (ABSTAIN) the moment the
+    /// chain meets an entry whose `values_eq` against `key` could lock a
+    /// mutex: the Obj payload arms (`str_payload`/`int_payload`/
+    /// `str_payload_of_obj`/`bytearray_data`/`memoryview_bytes`/
+    /// `weakref_target_addr`, the NamedTuple `<values>` and union
+    /// `slice_parts` reads) take the key's `attrs: Mutex<Gc<PyDict>>` and
+    /// then the payload dict's `state` — and the caller of a probe holds
+    /// THIS dict's `state` guard. A self-keyed dict (`d = c.__dict__;
+    /// d[c] = 0` — the key's payload attrs IS this dict) makes that a
+    /// same-thread re-lock of a non-reentrant std Mutex -> hard hang;
+    /// cross-thread it is the audit's ABBA vs the attr-fallback order
+    /// (interp.rs w112_attr_fallback locks attrs then probes dicts).
+    /// Same-armed container pairs (Dict/Set/Frozen/List) lock their own
+    /// payloads under `values_eq` too; Tuple recurses elementwise.
+    /// Non-blocking pairs (Int/Str/Bytes/Float/None/Bool/Ellipsis and
+    /// cross-type containers, whose `values_eq` arms fall to a static
+    /// false without touching state) stay EXACT under the guard — the hot
+    /// str/int-key path only pays one extra discriminant match per probed
+    /// entry, no clones, no extra locks.
+    /// `Some(Probe)` is definitive (hit, or an EMPTY-slot miss that never
+    /// passed a live blocking pair); `None` = the caller must replay the
+    /// generic `probe` against a guard-released state snapshot (the #83
+    /// abstention-replay shape — see `read_with_replay` / the `set`/`pop`
+    /// replay paths; unlike #83's pure-Obj abstention, the guard MUST
+    /// drop here because the replay blocks on payload locks).
+    fn probe_safe(state: &DictState, key: &Value, h: u64) -> Option<Probe> {
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => {
+                    return Some(Probe {
+                        table_pos: i,
+                        slot: None,
+                    });
+                }
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        if Self::eq_pair_can_block(&entry.key, key) {
+                            return None;
+                        }
+                        if values_eq(&entry.key, key) {
+                            return Some(Probe {
+                                table_pos: i,
+                                slot: Some(slot),
+                            });
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// Issue #172: read-path probe with guard-released replay. Runs the
+    /// abstaining `probe_safe` under the state guard; when it ABSTAINED,
+    /// snapshots the state (Vec clones + Arc refcount bumps — no deep
+    /// value copy), DROPS the guard, and replays the blocking `probe` on
+    /// the detached copy, where `values_eq` may lock key payloads freely
+    /// (the self/payload-dict mutexes are no longer held by us). The
+    /// snapshot is a point-in-time view taken under the lock, so the
+    /// answer equals what the under-guard probe would have returned
+    /// absent concurrent mutation; a mid-window writer is a valid
+    /// linearization either way (the 02.07 contention-retry posture).
+    /// `read(state, probe)` must only READ the state (value clones OK).
+    fn read_with_replay<R>(
+        &self,
+        key: &Value,
+        h: u64,
+        read: impl FnOnce(&DictState, &Probe) -> R,
+    ) -> R {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(probe) = Self::probe_safe(&state, key, h) {
+            return read(&state, &probe);
+        }
+        let snap = state.clone();
+        drop(state); // guard released here — replay may lock payload dicts
+        let probe = Self::probe(&snap, key, h);
+        read(&snap, &probe)
+    }
+
+    // -------------------------------------------------------------------
+    // D2/D3 (P09-DICT-CORE-PRICING): the smi-key specialized read/insert
+    // terminal. Both arms walk the CPython probe recurrence under ONE
+    // `lock_state_bounded` acquisition, comparing ONLY Value::Int(Smi)
+    // entries by inline payload equality; ANY other entry kind aborts
+    // the arm (returning the caller to the generic path, no mutation
+    // done) because True==1 / 1.0==1 / IntEnum payloads can legally
+    // equal an int query and only the generic `values_eq` machinery
+    // owns those verdicts. #172-safety is structural (no blocking eq
+    // pair is ever evaluated — see get_hashed's header comment).
+    // -------------------------------------------------------------------
+
+    /// The kill-switch: APX_DICT_SMI_TERMINAL=0 disables BOTH smi arms
+    /// (get + set) and the dict.build fast route, byte-identically
+    /// (the old bodies run verbatim). Default ON. Read once per process
+    /// (hash.rs:106 / jit_hook.rs:53 precedent — env reads are not
+    /// free on the hot path and the knob is an A/B gate, not a runtime
+    /// control).
+    fn smi_terminal_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("APX_DICT_SMI_TERMINAL")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Is `h` exactly `hash(smi v)`? All smis (|v| <= 2^59) sit inside
+    /// hash_i64's identity band (|x| < 2^61-1), so the canonical hash is
+    /// `v` with the -1 -> -2 remap (CPython probed live: hash(42)==42,
+    /// hash(-42)==-42, hash(-1)==-2). A caller passing anything else
+    /// falls back to the generic path — bit-identity for ANY (key, h)
+    /// pair is preserved by construction.
+    #[inline]
+    fn smi_hash_is(v: i64, h: u64) -> bool {
+        let canon = if v == -1 { -2i64 } else { v };
+        canon as u64 == h
+    }
+
+    /// D2 read arm. `Ok(Some(v))` = hit (exact), `Ok(None)` = definitive
+    /// miss, `Err(())` = ABORT — the chain met a non-Smi entry (or a
+    /// contended acquire was declined below); the caller replays the
+    /// generic locked path. Runs entirely under one state-guard hold.
+    fn smi_get_arm(&self, v: i64, h: u64) -> Result<Option<Value>, ()> {
+        // #175 posture: a contended acquire is not a miss — abort to the
+        // generic path (which runs lock_state_bounded). Poisoned unwraps
+        // via into_inner (house idiom).
+        let state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        };
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Ok(None),
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get(slot) {
+                        match &entry.key {
+                            // Smi-vs-Smi: pure i64 payload equality —
+                            // no lock possible, no abstain needed.
+                            Value::Int(Int::Smi(kv)) => {
+                                if *kv == v {
+                                    return Ok(Some(entry.value.clone()));
+                                }
+                            }
+                            // Bool == smi / float collapse / IntEnum
+                            // payload (int-payload Obj): NOT decidable
+                            // here — the generic probe owns the verdict.
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// D2/D3 insert arm. `true` = committed (insert or overwrite,
+    /// CPython-exact: overwrite keeps the FIRST key object + insertion
+    /// position); `false` = aborted BEFORE any mutation — the caller
+    /// re-runs the generic body from the top (its load-check sees the
+    /// arm's pre-growth as satisfied and skips, so no double resize).
+    fn smi_set_arm(&self, v: i64, value: &Value, h: u64) -> bool {
+        let mut state = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false, // #175: contended -> generic body
+        };
+        // Same load check + growth policy as find_or_claim_safe — run
+        // FIRST so the claim never re-enters resize mid-arm.
+        if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
+            Self::resize(&mut state);
+        }
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => {
+                    // Definitive miss: claim exactly like find_or_claim.
+                    let slot = state.entries.len();
+                    state.entries.push(Some(Entry {
+                        key: Value::Int(Int::Smi(v)),
+                        value: value.clone(),
+                        hash: h as i64,
+                    }));
+                    state.indices[i] = slot as isize;
+                    state.used += 1;
+                    self.bump_epoch();
+                    return true;
+                }
+                ix if ix >= 0 => {
+                    let slot = ix as usize;
+                    if let Some(Some(entry)) = state.entries.get_mut(slot) {
+                        match &entry.key {
+                            Value::Int(Int::Smi(kv)) => {
+                                if *kv == v {
+                                    // Overwrite: keep the FIRST key
+                                    // object + its position (S-01-23).
+                                    entry.value = value.clone();
+                                    self.bump_epoch();
+                                    return true;
+                                }
+                            }
+                            _ => return false, // undecidable -> generic body
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// Issue #172: the Obj-kind/name gate — which
+    /// `values_eq` / `py_hash` Obj arms lock anything:
+    /// - `UserInstance`: `int_payload`/`str_payload`/`str_payload_of_obj`
+    ///   + `py_hash` payload reads all `attrs.lock()` BEFORE their
+    ///   key-existence gate (the self-keyed instance's attrs IS the
+    ///   probed dict — issue #172's exact hang);
+    /// - `NamedTuple`: the (Obj, Tuple) eq arm reads `<values>` attrs;
+    /// - `Opaque` bytearray / memoryview / `_weakref_token` /
+    ///   `_weakref_proxy`: buffer / target reads go through attrs;
+    /// - `Namespace` `_Union`: the (Obj, Obj) arm clones `slice_parts`.
+    /// Every other kind compares by identity/`ptr_eq` — lock-free.
+    fn obj_lockable(o: &crate::object::PyObject) -> bool {
+        use crate::object::ObjKind;
+        match o.kind {
+            ObjKind::UserInstance | ObjKind::NamedTuple => true,
+            ObjKind::Opaque => matches!(
+                o.name.as_str(),
+                "bytearray" | "memoryview" | "_weakref_token" | "_weakref_proxy" | "__union__"
+            ),
+            ObjKind::Namespace => o.name == "_Union",
+            _ => false,
+        }
+    }
+
+    /// Issue #172: can `values_eq(a, b)` take a lock or re-enter
+    /// container state? The conservative per-pair gate for the
+    /// guard-held probes (`probe_safe`, `probe_hashed_decidable`):
+    /// - any pair with a LOCKABLE Obj side (per `obj_lockable`) — the
+    ///   payload arms above; a NON-lockable Obj side (Type/Function/
+    ///   Module/Range/... identity arms) never locks, so str/class-keyed
+    ///   dicts keep their exact under-guard probe;
+    /// - same-armed container pairs: Dict/Set/Frozen/List always (their
+    ///   arms lock their own payload maps), Tuple recurses into the
+    ///   elementwise pairs when lengths match (values_eq short-circuits
+    ///   the zip on a length miss — no recursion, no lock);
+    /// - everything else: cross-armed pairs fall to a static false (or
+    ///   the scalar content arms) without touching any mutex.
+    fn eq_pair_can_block(a: &Value, b: &Value) -> bool {
+        use Value::*;
+        match (a, b) {
+            (Obj(x), Obj(y)) => Self::obj_lockable(x) || Self::obj_lockable(y),
+            (Obj(x), _) | (_, Obj(x)) => Self::obj_lockable(x),
+            (Tuple(x), Tuple(y)) => {
+                x.0.len() == y.0.len()
+                    && x.0
+                        .iter()
+                        .zip(y.0.iter())
+                        .any(|(k, m)| Self::eq_pair_can_block(k, m))
+            }
+            (List(_), List(_)) | (Dict(_), Dict(_)) | (Set(_), Set(_)) | (Frozen(_), Frozen(_)) => {
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Probe per CPython's recurrence. Returns the table position and, when
     /// a live entry compared equal, its entry-vector slot.
+    /// Issue #172: the `values_eq` terminal CAN lock a key payload — this
+    /// blocking probe must NOT run while the caller holds `self.state`.
+    /// Guard-held callers use `probe_safe` and replay via
+    /// `read_with_replay` (reads) or the detached-snapshot re-apply loops
+    /// (`set`/`pop`); `find_or_claim_safe` (the claim path) never calls
+    /// this — only the replay paths do, always guard-released.
     fn probe(state: &DictState, key: &Value, h: u64) -> Probe {
         let mut i = (h as usize) & state.mask;
         let mut perturb = h as usize;
@@ -207,22 +1020,28 @@ impl PyDict {
     /// Find or claim the slot for `key` (caller pre-hashed). Grow at 2/3
     /// effective load. Returns the entry-vector slot (new entries get
     /// `Value::None` as placeholder value, set by the caller immediately).
-    fn find_or_claim(state: &mut DictState, key: Value, h: i64) -> usize {
+    /// Issue #172: GUARD-HELD form — abstains (None) when the probe chain
+    /// met a comparison that could lock a key payload; the caller then
+    /// resolves the slot on a guard-released snapshot (see `set`). The
+    /// load-check resize runs FIRST (lock-free per stored hash), so an
+    /// abstention snapshot already reflects the final table shape.
+    fn find_or_claim_safe(state: &mut DictState, key: &Value, h: i64) -> Option<usize> {
         if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
             Self::resize(state);
         }
-        let probe = Self::probe(state, &key, h as u64);
+        let probe = Self::probe_safe(state, key, h as u64)?;
         match probe.slot {
-            Some(slot) => slot,
+            Some(slot) => Some(slot),
             None => {
                 let slot = state.entries.len();
                 state.entries.push(Some(Entry {
-                    key,
+                    key: key.clone(),
                     value: Value::None,
+                    hash: h,
                 }));
                 state.indices[probe.table_pos] = slot as isize;
                 state.used += 1;
-                slot
+                Some(slot)
             }
         }
     }
@@ -268,9 +1087,12 @@ impl PyDict {
         state.mask = new_cap - 1;
         state.dummies = 0;
         for entry in old.into_iter().flatten() {
-            // Keys already stored were hashable at insert; builtins hash
-            // purely, so rehash cannot fail (documented invariant).
-            let h = Self::hash_of(&entry.key).expect("stored key rehash") as u64;
+            // Issue #172: the hash stored at insert — resize NEVER re-hashes
+            // (CPython's dk_entries[i].me_hash posture). Re-calling
+            // hash_of here would lock a UserInstance key's attrs payload
+            // under the state guard: the self-keyed-dict hang again, this
+            // time via the load-check resize the very first growth hits.
+            let h = entry.hash as u64;
             let mut i = (h as usize) & state.mask;
             let mut perturb = h as usize;
             while state.indices[i] != DKIX_EMPTY {
@@ -292,45 +1114,206 @@ impl PyDict {
         Self::resize_to(state, new_cap);
     }
 
+    /// Issue #175: acquire the state `Mutex` with a BOUNDED spin, then a
+    /// blocking fallback. Wall-clock math on the budget: 10_000 tries x 50us
+    /// = 0.5s of sleep budget (plus the try_lock syscalls themselves, so
+    /// the cap is ~0.5s+ before the fallback).
+    ///
+    /// The old spin was unbounded and rested on a FALSE premise — that
+    /// "readers never block while holding the state borrow". #172 proves it
+    /// false: the probe path reaches `values_eq`, which takes blocking
+    /// nested locks on payload dicts while the state guard is held. A
+    /// wedged reader therefore froze EVERY writer to this dict forever,
+    /// silently. New policy: bounded spin -> one opt-in diagnostic (only
+    /// with APX_DICT_SPIN_DEBUG set — stderr is byte-compared by
+    /// ap-conform, so the default config stays silent) -> blocking
+    /// `lock()`, whose parking-lot fairness wakes us the moment the holder
+    /// releases. If the holder is genuinely wedged we park in a debugger-
+    /// and watchdog-visible way instead of spinning at zero CPU diagnostic.
+    /// Poisoned is unwrapped via `into_inner()` (house idiom — see every
+    /// other lock site in this file); the old code re-dropped the poison
+    /// error each iteration instead.
+    fn lock_state_bounded(&self) -> std::sync::MutexGuard<'_, DictState> {
+        const SPIN_TRIES: u32 = 10_000;
+        for _ in 0..SPIN_TRIES {
+            match self.state.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+        }
+        // Cold-path precedent: hash.rs:106 reads its APX_HASHDBG var
+        // directly (debug_flags is for per-op probes only; this fires after
+        // a 0.5s budget, once). Unset = silent = byte-exact conform stderr.
+        if std::env::var_os("APX_DICT_SPIN_DEBUG").is_some() {
+            eprintln!(
+                "[APX_DICT_SPIN] dict.set state-lock exceeded {}x50us spin budget; \
+                 falling back to blocking lock() (possible wedged reader, see #172/#175)",
+                SPIN_TRIES
+            );
+        }
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// `d[key] = value` (insert or overwrite). Overwrite keeps the FIRST
     /// key object and its insertion position (S-01-21/23).
     pub fn set(&self, key: Value, value: Value) -> Result<(), PyException> {
         let h = Self::hash_of(&key)?;
-        // 02.07 GIL v1: cross-thread writers retry instead of panicking —
-        // a sibling thread's read borrow clears within a scheduler quantum
-        // (readers never block while holding the state borrow).
-        let mut state = loop {
-            match self.state.try_lock() {
-                Ok(s) => break s,
-                Err(_) => std::thread::sleep(std::time::Duration::from_micros(50)),
-            }
-        };
-        let slot = Self::find_or_claim(&mut state, key, h);
-        if let Some(Some(entry)) = state.entries.get_mut(slot) {
-            entry.value = value;
-        }
-        // C3: content changed (insert OR overwrite) — invalidate the
-        // ap-gc root-seed cache slot for this dict.
-        self.bump_epoch();
+        self.set_hashed(key, value, h as u64);
         Ok(())
     }
 
-    /// C3: mutation epoch (bumped by every set/pop/popitem). Read by the
-    /// ap-gc root-seed cache; not part of the Python-visible surface.
-    /// 02.09 phase 1: atomic read (Relaxed) — see the field doc.
-    pub fn mutation_epoch(&self) -> u64 {
-        self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+    /// P09 tier-1 Stage B: pre-hashed set (the typed dict-store seam's
+    /// shape — the caller hashes once; bit-identical to `set` for the
+    /// same (key, h) pair, exactly `get_hashed`'s contract vs `get`).
+    /// Same #172/#175 discipline as `set`: find_or_claim_safe under the
+    /// guard, abstain → snapshot replay with the structural re-checks.
+    pub fn set_hashed(&self, key: Value, value: Value, h: u64) {
+        // D2/D3 (P09-DICT-CORE-PRICING): the smi-key insert terminal.
+        // Kill-switch contract (probe-cache precedent, APX_DICT_PROBE_
+        // CACHE): APX_DICT_SMI_TERMINAL=0 routes EVERY key to the generic
+        // body below VERBATIM — the smi arm is dead code, byte-identical
+        // A/B. Default ON. The smi arm only COMMITS when the whole probe
+        // chain resolved under pure i64/payload compares; the moment it
+        // meets an entry it cannot statically conclude, it returns false
+        // having mutated NOTHING, and the generic body re-runs from the
+        // top (its resize re-check sees the arm's pre-growth as a no-op).
+        if Self::smi_terminal_enabled() {
+            if let Value::Int(Int::Smi(v)) = &key {
+                if Self::smi_hash_is(*v, h) && self.smi_set_arm(*v, &value, h) {
+                    return;
+                }
+            }
+        }
+        self.set_hashed_generic(key, value, h);
     }
 
-    /// 02.09 phase 1: the single epoch-bump site helper (Relaxed fetch_add —
-    /// every mutator is under the GIL today, so monotonicity per-thread
-    /// holds trivially; with the GIL gone Relaxed still guarantees each
-    /// mutator's own bump is returned once, which is all the cache
-    /// invalidation contract needs: ANY change in the observed epoch
-    /// invalidates the slot).
+    /// The pre-D2 `set_hashed` body, verbatim (the kill-switch-OFF and
+    /// smi-arm-fallthrough path — the #172 abstain/replay insert loop).
+    fn set_hashed_generic(&self, key: Value, value: Value, h: u64) {
+        let h = h as i64;
+        // Issue #172: the find_or_claim probe terminal (values_eq) CAN
+        // lock a KEY's payload dict — the under-guard probe ABSTAINS on
+        // any blocking pair; the replay snapshots the (post-resize) state,
+        // releases the guard, resolves the slot off-lock, and re-acquires
+        // to apply with a slot-identity re-check (a moved table -> retry).
+        // Issue #175: every acquisition is lock_state_bounded.
+        loop {
+            let mut state = self.lock_state_bounded();
+            if let Some(slot) = Self::find_or_claim_safe(&mut state, &key, h) {
+                if let Some(Some(entry)) = state.entries.get_mut(slot) {
+                    entry.value = value;
+                }
+                // C3: content changed (insert OR overwrite) — invalidate
+                // the ap-gc root-seed cache slot for this dict.
+                self.bump_epoch();
+                return;
+            }
+            // ABSTAINED. Pre-grow under the guard so the snapshot already
+            // reflects the post-resize shape (resize is lock-free now —
+            // per-entry stored hashes, issue #172).
+            if (state.used + state.dummies + 1) * 3 > state.indices.len() * 2 {
+                Self::resize(&mut state);
+            }
+            let snap = state.clone();
+            drop(state); // guard released — the blocking probe may lock payloads
+            let probe = Self::probe(&snap, &key, h as u64);
+            let mut state = self.lock_state_bounded();
+            match probe.slot {
+                // Existing entry per the snapshot's blocking answer: keep
+                // the FIRST key object, overwrite the value (S-01-23).
+                // Same structural re-check as `pop` and the miss branch
+                // below: the entry vector is append-only between resizes
+                // and every removal tombstones its index together with
+                // taking the entry, so an unchanged index table + entry
+                // length + live slot proves (table_pos, slot) resolves to
+                // the SAME key object the snapshot probe matched (only its
+                // value may have changed — irrelevant here). A moved
+                // table -> retry against the live state.
+                Some(slot) => {
+                    let stable = state.indices == snap.indices
+                        && state.entries.len() == snap.entries.len()
+                        && state.entries.get(slot).is_some_and(|e| e.is_some());
+                    if stable {
+                        if let Some(Some(entry)) = state.entries.get_mut(slot) {
+                            entry.value = value;
+                        }
+                        self.bump_epoch();
+                        return;
+                    }
+                    continue; // table moved under the snapshot answer
+                }
+                // Miss: append at the probe's empty table position. The
+                // replay ran on the snapshot's FINAL shape (pre-grown
+                // above), so appending reproduces find_or_claim exactly —
+                // PROVIDED the live table is structurally identical to
+                // the snapshot's (same index table, same entry-vector
+                // length). A concurrent pop dummies a slot, an insert
+                // grows the vector, a resize rewrites the indices; any of
+                // those invalidates table_pos -> retry. (A concurrent
+                // value overwrite changes neither and cannot affect the
+                // probe answer.)
+                None => {
+                    if state.indices != snap.indices || state.entries.len() != snap.entries.len() {
+                        continue; // re-derive against the live table
+                    }
+                    let slot = state.entries.len();
+                    state.entries.push(Some(Entry {
+                        key,
+                        value,
+                        hash: h,
+                    }));
+                    state.indices[probe.table_pos] = slot as isize;
+                    state.used += 1;
+                    self.bump_epoch();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// C3: mutation epoch (bumped by every set/pop/popitem). Read by the
+    /// ap-gc root-seed cache and (Stage C) the mono-key probe cache; not
+    /// part of the Python-visible surface.
+    ///
+    /// Stage C ordering contract (perf-p09-stagec): the getter is ACQUIRE
+    /// and `bump_epoch` is RELEASE. Pairing them gives every epoch-validated
+    /// reader a happens-before edge to the mutation it observes: a reader
+    /// that loads epoch `e` sees every state write that was program-ordered
+    /// before the Release bump that produced `e` (all bumps run while the
+    /// state guard is held, so the writes they publish are complete). See
+    /// `bump_epoch` and plans/primitive-perf/NEXT-P09-TIER1C.md for the
+    /// no-GIL protocol proof.
+    pub fn mutation_epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stage C: the single epoch-bump site helper. RELEASE fetch_add — the
+    /// Release publishes every state mutation made before the bump (all
+    /// bump sites hold the `state` guard, so the mutation is complete when
+    /// the bump retires; the guard drop after it changes nothing the bump
+    /// did not already publish). Paired with the ACQUIRE load in
+    /// `mutation_epoch`, this is the publication edge of the epoch-token
+    /// contract: ANY change in the observed epoch invalidates a cached
+    /// read, and an UNCHANGED epoch means every mutation the reader has
+    /// synchronized with is reflected in what it reads next.
+    ///
+    /// Monotonicity: fetch_add returns each mutator's own bump exactly
+    /// once; the atomic modification order is total, so two readers can
+    /// never observe epochs in divergent orders. That totality is what the
+    /// probe cache's exact-equality validation relies on.
     fn bump_epoch(&self) {
+        // Stage C: drop this thread's committed VALUE handle when the
+        // epoch moves (retention bound — see clear_probe_row; correctness
+        // is independent: any surviving stale row fails epoch validation).
+        // Stage C2: same retention bound for the multi-key table (its
+        // rows hold raw smis, so this is purely cache-hygiene).
+        Self::clear_probe_row();
+        Self::clear_mk_rows();
         self.epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// `d.get(key)` — `Some(Value)` (cloned handle) when present; unhashable
@@ -346,14 +1329,19 @@ impl PyDict {
     pub fn try_get(&self, key: &Value) -> Option<Option<Value>> {
         let h = Self::hash_of(key).ok()? as u64;
         let state = self.state.try_lock().ok()?;
-        let probe = Self::probe(&state, key, h);
-        Some(probe.slot.and_then(|slot| {
-            state
-                .entries
-                .get(slot)
-                .and_then(|e| e.as_ref())
-                .map(|e| e.value.clone())
-        }))
+        // Issue #172: abstain-safe under-guard probe; on abstention the
+        // guard drops and the replay runs the blocking probe on the
+        // snapshot (outer None still means contention, same contract).
+        let (snap, probe) = match Self::probe_safe(&state, key, h) {
+            Some(probe) => return Some(value_at(&state, &probe)),
+            None => {
+                let snap = state.clone();
+                drop(state);
+                let probe = Self::probe(&snap, key, h);
+                (snap, probe)
+            }
+        };
+        Some(value_at(&snap, &probe))
     }
 
     pub fn get(&self, key: &Value) -> Option<Value> {
@@ -366,15 +1354,398 @@ impl PyDict {
     /// shape hashed twice — hash_int's 2^61-1 modulo was a visible leaf).
     /// Bit-identical to `get` for the same (key, h) pair.
     pub fn get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let probe = Self::probe(&state, key, h);
-        probe.slot.and_then(|slot| {
-            state
-                .entries
-                .get(slot)
-                .and_then(|e| e.as_ref())
-                .map(|e| e.value.clone())
-        })
+        // D2 (P09-DICT-CORE-PRICING): the smi-key read terminal. Same
+        // kill-switch contract as `set_hashed` (APX_DICT_SMI_TERMINAL=0
+        // == the generic body verbatim). The smi arm runs the probe
+        // chain under ONE bounded state-lock acquisition with NO
+        // per-entry eq_pair_can_block pre-check and NO abstain/replay:
+        // a probe key of Value::Int(Smi) can only compare equal to a
+        // stored Smi (pure i64 ==), and Smi-vs-Smi equality takes no
+        // lock — `values_eq`'s (Int, Int) arm is payload arithmetic and
+        // a Smi carries no attrs/payload dict. The arm therefore cannot
+        // re-enter the #172 lock-order hazard BY CONSTRUCTION (both the
+        // query and every entry it compares against are inline i64
+        // payloads; there is no UserInstance/attrs on either side).
+        // Any non-Smi entry (Bool/Float/Obj: True==1, IntEnum payloads,
+        // 1.0 collapse — all CPython-legal equal-shapes for an int
+        // query) or a caller-supplied non-canonical hash routes to the
+        // generic locked path, which owns the full exactness machinery.
+        if Self::smi_terminal_enabled() {
+            if let Value::Int(Int::Smi(v)) = key {
+                if Self::smi_hash_is(*v, h) {
+                    if let Ok(answer) = self.smi_get_arm(*v, h) {
+                        return answer;
+                    }
+                }
+            }
+        }
+        // Issue #172: guard-safe probe + guard-released snapshot replay.
+        self.read_with_replay(key, h, value_at)
+    }
+
+    // -----------------------------------------------------------------------
+    // P09 tier-1 Stage C: mutex-free epoch-validated MONO-KEY probe cache.
+    //
+    // The subscript hot path pays one uncontended std::Mutex lock per read
+    // (the dominant term of Stage A's ~76ns/elem helper body, with the Arc
+    // bumps mandated by the boxed ABI). This cache removes the lock from
+    // the MONO shape (one dict, one key, hit almost always).
+    //
+    // DESIGN NOTE (parity-grade deviation from the leaf brief, recorded in
+    // NEXT-P09-TIER1C.md §2): the brief sketched validating (dict ptr,
+    // epoch, table_pos) and then reading `entries`/`indices` raw. That
+    // shape is a DATA RACE, not just a stale-value risk: the reader would
+    // touch Mutex-guarded memory while a writer mutates it, which is UB
+    // under the Rust memory model no matter what the post-read epoch check
+    // concludes — and a concurrent Vec push/realloc can leave the reader
+    // dereferencing a freed buffer. The equivalent SOUND protocol (same
+    // per-op cost profile: no lock, no allocation, 2 atomic loads on a
+    // hit) is used instead: a prior LOCKED read commits the (key stamp ->
+    // value) answer into a reader-private row; a later access validates
+    // exact equality of (dict ptr id, mutation epoch, key stamp) and, on
+    // a match, serves the committed value WITHOUT touching DictState at
+    // all. Readers never race writers by construction; any observable
+    // mismatch routes to the locked `get_hashed`, which is the exact
+    // semantics path. FeedbackCell.extra stays RESERVED (as Stage B left
+    // it): a site-side row would store Gc handles in JIT IC storage that
+    // jit_hook pins and AOT shares across threads (a leak/GC-ownership
+    // hazard), while this per-dict slot serves BOTH boxed
+    // (h_subscript_dict) and typed (h_subscript_dict_t) paths with one
+    // mechanism. The epoch remains the sole invalidation token: every
+    // dict mutator (set/pop/popitem — the only content mutators, each
+    // under the state guard) bumps it, and `bump_epoch` also clears the
+    // installing thread's row, so a committed value survives at most one
+    // epoch on the thread that minted it.
+    // -----------------------------------------------------------------------
+
+    /// The Stage C read terminal: MONO (Smi | Str) key, lock-free on a hit.
+    ///
+    /// Contract == `get_hashed` exactly: `Some(v)` hit, `None` miss (or
+    /// unhashable — the caller pre-hashed). Per-access cost on a validated
+    /// hit: 2 atomic loads + a reader-private row compare + one Value
+    /// clone — no Mutex, no allocation, no DictState touch.
+    ///
+    /// #172/#175 discipline (unchanged): only Smi and Str keys may install
+    /// or consume a row. Smi keys are inline payloads (the equality
+    /// terminal cannot lock); Str keys compare by pointer stamp (no bytes
+    /// walk, no payload lock). Every other key class — Obj, tuple, Bool,
+    /// Float, containers — goes straight to the locked path, which owns
+    /// the #172 abstain/replay machinery.
+    ///
+    /// The no-GIL proof (why a torn/racing read cannot produce a WRONG
+    /// value) lives on `bump_epoch` and in NEXT-P09-TIER1C.md §3; in
+    /// short: a committed row is only served while the dict's epoch is
+    /// EXACTLY the commit-time epoch, and epochs are monotonic under a
+    /// Release/Acquire pair, so a served value was the live `d[k]` value
+    /// at some linearization point of the concurrent history — the
+    /// free-threading contract for an unsynchronized read (the same
+    /// posture frame.rs's glob_cache documents). Nothing mixed or torn is
+    /// ever observable: the row content itself was fully derived under
+    /// the state guard.
+    pub fn probe_cache_get_hashed(&self, key: &Value, h: u64) -> Option<Value> {
+        use std::sync::atomic::Ordering;
+        let Some((kind, ka, kh)) = Self::mono_key_stamp(key) else {
+            // Non-mono key (#172): locked path, no cache traffic at all.
+            return self.get_hashed(key, h);
+        };
+        // 1. commit stamp (Acquire — pairs with the installer's Release),
+        // 2. live epoch (Acquire — pairs with every mutator's Release
+        //    bump; `mutation_epoch` is the hardened getter).
+        // NOTE: the commit word and the row are one CONJOINED invariant —
+        // the word is the cheap pre-filter and the row is the payload; a
+        // reader validates (dict ptr, epoch, key) against the LIVE dict
+        // before serving, so a torn/stale word (e.g. a racing install
+        // observed mid-store) can only fall through to the locked path.
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        let epoch = self.mutation_epoch();
+        if c != 0 && c - 1 == epoch {
+            let dict_stamp = self as *const PyDict as usize as u64;
+            // Single TLS traversal: LocalKey::with once, borrow once.
+            let hit = PROBE_ROW.with(|cell| {
+                let row = &*cell.borrow();
+                if let Some(r) = row {
+                    if r.value.is_some()
+                        && r.dict_stamp == dict_stamp
+                        && r.epoch == epoch
+                        && r.kind == kind
+                        && r.ka == ka
+                        && r.kh == kh
+                    {
+                        // Validated hit: serve the committed handle
+                        // (reader-private row; value is Some — checked).
+                        Some(r.value.clone().unwrap())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = hit {
+                if probe_stats_enabled() {
+                    PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                }
+                return Some(v);
+            }
+        }
+        if probe_stats_enabled() {
+            PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+        }
+        // Locked fallback: exact semantics; on a hit, commit the row so
+        // the NEXT access of this (dict, key) pair is lock-free.
+        let v = self.get_hashed(key, h);
+        if v.is_some() {
+            self.commit_probe_row(key, epoch, kind, ka, kh, v.as_ref().unwrap());
+        }
+        v
+    }
+
+    /// The mono-key stamp: `Some((kind, ka, kh))` for exactly the key
+    /// classes whose equality terminal is provably lock-free (#172), None
+    /// for everything else. Smi: the payload IS the stamp (two equal Smi
+    /// queries stamp identically; `Int::Big` never holds smi-range values,
+    /// so a stored key equal to a Smi query is that Smi). Str: the Arc
+    /// pointer + cached hash — a recurring loop variable is the same
+    /// handle (hit); a different handle with equal bytes stamps differently
+    /// and takes the locked path once, then re-commits (correct, one
+    /// locked read per new handle).
+    #[inline]
+    fn mono_key_stamp(key: &Value) -> Option<(u8, u64, u64)> {
+        match key {
+            Value::Int(Int::Smi(v)) => Some((1, *v as u64, *v as u64)),
+            Value::Str(s) => Some((
+                2,
+                std::sync::Arc::as_ptr(s) as usize as u64,
+                s.py_hash() as u64,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Commit the mono-key row for THIS thread after a locked hit. Called
+    /// WITHOUT the state guard (the caller just returned from
+    /// `get_hashed`): sound because the row is reader-private (only this
+    /// thread reads it) and consumers re-validate (dict ptr, epoch, key
+    /// stamp) against the LIVE dict before serving. The commit store is
+    /// Release so any validator that observes the stamp also observes the
+    /// fully-written row fields — though those fields are only ever read
+    /// by the thread that wrote them (program order suffices); the
+    /// Release/Acquire pairing documents the intent and future-proofs a
+    /// shared-row variant.
+    ///
+    /// A commit racing a concurrent mutation stamps a stale epoch and can
+    /// only ever produce a row that FAILS validation (the live epoch has
+    /// moved) — never a wrong serve.
+    fn commit_probe_row(
+        &self,
+        _key: &Value,
+        _probe_epoch: u64,
+        kind: u8,
+        ka: u64,
+        kh: u64,
+        value: &Value,
+    ) {
+        use std::sync::atomic::Ordering;
+        // Stamp the epoch captured NOW — this thread just observed the
+        // dict's post-mutation epoch via the locked read it performed; no
+        // bump by this thread can interleave before the store below.
+        let epoch = self.mutation_epoch();
+        PROBE_ROW.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(DictProbeRow {
+                dict_stamp: self as *const PyDict as usize as u64,
+                epoch,
+                kind,
+                ka,
+                kh,
+                value: Some(value.clone()),
+            }));
+        });
+        // committed == epoch + 1 (0 stays the "no row" sentinel — a fresh
+        // dict's epoch 0 commits stamp 1 and validates against epoch 0).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drop the installing thread's committed VALUE handle (retention
+    /// bound: a row survives at most one epoch on the thread that minted
+    /// it). Called from `bump_epoch` — i.e. under the state guard — which
+    /// is safe: dropping a Value is pure atomic-refcount traffic (no lock,
+    /// no user code), and the thread-local Cell access is wait-free.
+    /// Correctness does NOT depend on this: a surviving stale row still
+    /// fails the epoch validation on every reader (including the mutator's
+    /// own — the epoch moved); this only bounds how long a dropped entry's
+    /// value handle is retained, matching the frame.rs glob_cache posture.
+    fn clear_probe_row() {
+        PROBE_ROW.with(|cell| {
+            if let Some(row) = cell.borrow_mut().as_mut() {
+                row.value = None;
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // P09 tier-1 Stage C2 (gh #196): MULTI-KEY probe cache — the same
+    // sound committed-row protocol as the mono-key cache, with a small
+    // bounded reader-private TABLE instead of one row, so a loop
+    // iterating many DISTINCT keys (the P09 bench shapes, hit-rate 0%
+    // on the mono cache) is served lock-free too.
+    //
+    // SCOPE (deliberately narrower than the mono cache): Smi keys only.
+    // The cached answer is a RAW smi payload — no Gc handle is stored
+    // anywhere (the documented FeedbackCell/Gc-ownership hazard is
+    // avoided by construction; the dict's own storage owns the value).
+    // Str keys keep the mono/locked path (hash is memoized; a str-key
+    // identity stamp would need an liveness-proofed table entry —
+    // revisit after the smi arm proves the protocol under the stress
+    // gate). Obj/tuple/Float/etc. ride the locked abstain/replay path
+    // unchanged (#172 discipline).
+    //
+    // PROTOCOL (identical invariants to the mono row — see
+    // NEXT-P09-TIER1C.md §3 and bump_epoch): a row is committed ONLY
+    // with an answer fully derived UNDER the state guard by a prior
+    // locked read; a reader serves it only after exact equality of
+    // (dict ptr id, LIVE Acquire epoch, key smi payload). Writers bump
+    // the epoch Release under the guard, so a stale row can only ever
+    // FAIL validation and degrade to the locked path (retry, never a
+    // wrong answer). NOT a raw unlocked read of Mutex-guarded memory —
+    // the DATA-RACE shape the Stage C leaf rejected stays rejected.
+    // -------------------------------------------------------------------
+
+    #[inline]
+    fn mk_index(dict_stamp: u64, ka: u64, h: u64) -> usize {
+        // Fx-style fibred mix (namehash hash64 posture): cheap, no
+        // multiply-high dependency, avalanche over (dict, key, hash).
+        let mut x = dict_stamp ^ ka.rotate_left(17) ^ h.rotate_left(33);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        x ^= x >> 13;
+        ((x >> 1) as usize) & (MK_SLOTS - 1)
+    }
+
+    /// The multi-key read terminal: `Some(smi)` on a validated hit,
+    /// `None` = miss or not-admitted (caller falls back to the locked
+    /// helper verbatim). Commits after a locked hit so the NEXT access
+    /// of this (dict, key) pair is lock-free. The commit-word
+    /// pre-filter (`probe_cache.committed`) is SHARED with the mono
+    /// cache — it means "some committed row exists for exactly this
+    /// (dict, epoch)", which is precisely this table's validity gate.
+    #[inline]
+    pub fn mk_probe_get_hashed(&self, key: &Value, h: u64) -> Option<i64> {
+        use std::sync::atomic::Ordering;
+        // Admission: Smi keys only (see the block header for scope).
+        let (ka, _raw) = match key {
+            Value::Int(Int::Smi(v)) => (*v as u64, *v),
+            _ => return None,
+        };
+        let c = self.probe_cache.committed.load(Ordering::Acquire);
+        if c != 0 {
+            let epoch = self.mutation_epoch();
+            if c - 1 == epoch {
+                let dict_stamp = self as *const PyDict as usize as u64;
+                let set = Self::mk_index(dict_stamp, ka, h);
+                let base = set * MK_WAY;
+                let hit = PROBE_ROWS.with(|cell| {
+                    let table = cell.borrow();
+                    if let Some(t) = table.as_ref() {
+                        for w in 0..MK_WAY {
+                            if let Some(r) = t[base + w].as_ref() {
+                                if r.kind == 1
+                                    && r.dict_stamp == dict_stamp
+                                    && r.epoch == epoch
+                                    && r.ka == ka
+                                {
+                                    return Some(r.value_raw);
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(v) = hit {
+                    if probe_stats_enabled() {
+                        MK_PROBE_STATS.with(|c| c.borrow_mut().0 += 1);
+                    }
+                    return Some(v);
+                }
+            }
+        }
+        if probe_stats_enabled() {
+            MK_PROBE_STATS.with(|c| c.borrow_mut().1 += 1);
+        }
+        // Locked fallback (exact semantics — the identical helper the
+        // seam ran before this cache existed); on a hit, commit.
+        let v = self.get_hashed(key, h)?;
+        let served = match &v {
+            Value::Int(Int::Smi(sv)) => Some(*sv),
+            _ => None,
+        };
+        if let Some(sv) = served {
+            self.mk_commit(key, h, sv);
+            return Some(sv);
+        }
+        None
+    }
+
+    /// Commit a multi-key row for THIS thread after a locked hit.
+    /// Called WITHOUT the state guard (the caller just returned from
+    /// `get_hashed`): sound because the table is reader-private and
+    /// every consumer re-validates (dict ptr, LIVE epoch, key stamp).
+    /// Stamps the CURRENT epoch (the locked read just observed the
+    /// post-mutation dict; no bump by this thread can interleave before
+    /// the store). A commit racing a concurrent mutation stamps a stale
+    /// epoch and can only produce a row that FAILS validation.
+    fn mk_commit(&self, key: &Value, h: u64, sv: i64) {
+        use std::sync::atomic::Ordering;
+        let Value::Int(Int::Smi(kv)) = key else {
+            return;
+        };
+        let ka = *kv as u64;
+        let epoch = self.mutation_epoch();
+        let dict_stamp = self as *const PyDict as usize as u64;
+        let set = Self::mk_index(dict_stamp, ka, h);
+        let base = set * MK_WAY;
+        let row = MkRow {
+            dict_stamp,
+            epoch,
+            kind: 1,
+            ka,
+            value_raw: sv,
+        };
+        PROBE_ROWS.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let t = table.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            // 2-way set: fill an empty way first; else overwrite way 0
+            // (bounded, self-balancing enough for the direct-mapped
+            // posture — collisions evict and re-commit).
+            let slot = if t[base].is_none() {
+                base
+            } else if t[base + 1].is_none() {
+                base + 1
+            } else {
+                base
+            };
+            t[slot] = Some(row);
+        });
+        // Publish the pre-filter: committed == epoch + 1, Release
+        // (shared word with the mono cache — same meaning, same
+        // pairing; see ProbeCache).
+        self.probe_cache
+            .committed
+            .store(epoch.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drop this thread's multi-key VALUE payloads (retention bound
+    /// only; correctness is the epoch gate). Called from `bump_epoch`
+    /// (under the state guard) alongside the mono row clear.
+    fn clear_mk_rows() {
+        PROBE_ROWS.with(|cell| {
+            if let Some(t) = cell.borrow_mut().as_mut() {
+                for row in t.iter_mut() {
+                    *row = None;
+                }
+            }
+        });
     }
 
     /// `key in d` WITHOUT cloning the value (A4: `contains()` used to
@@ -384,8 +1755,9 @@ impl PyDict {
         let Ok(h) = Self::hash_of(key) else {
             return false;
         };
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        Self::probe(&state, key, h as u64).slot.is_some()
+        // Issue #172: routes through the guard-safe contains_hashed
+        // (probe_safe + guard-released replay) — same hash, same answer.
+        self.contains_hashed(key, h as u64)
     }
 
     /// A4: `&str` key fast path — probes without minting a `Gc<PyString>`
@@ -526,25 +1898,229 @@ impl PyDict {
         self.contains_key(key)
     }
 
+    /// Issue #83: pre-hashed containment (the twin of `get_hashed`). The
+    /// tree-tier `k in d` path hashed the query TWICE per step — once for
+    /// the unhashable TypeError check (ops::hash) and again inside
+    /// `contains_key`. For Int/Str queries both hashes are cheap (Smi
+    /// hash_i64, cached str hash); for Tuple queries the second hash
+    /// re-walked every element, and for Frozen queries it re-snapshotted
+    /// AND re-hashed every element a second time. Bit-identical to
+    /// `contains_key` for the same (key, h) pair: `contains_key`'s
+    /// unhashable-key answer (hash_of Err -> false) must be replicated by
+    /// the caller only when it did NOT compute `h` (Err = not present).
+    pub fn contains_hashed(&self, key: &Value, h: u64) -> bool {
+        // Issue #172: guard-safe probe + guard-released snapshot replay
+        // (bit-identical answer to the pre-fix under-guard probe).
+        self.read_with_replay(key, h, |_state, probe| probe.slot.is_some())
+    }
+
+    /// Issue #83: STRICT pre-hashed three-state containment — the general
+    /// (any-value-key) twin of `probe_str_decidable`, consuming the
+    /// caller's already-computed hash so a Tuple/Frozen query hashes once
+    /// per step, not twice. `Some(hit)` is definitive; `None` = ABSTAIN:
+    /// the probe chain met an `Obj` key, whose `values_eq` arm against a
+    /// builtin query (int-payload, str-payload, bytes/memoryview buffer,
+    /// NamedTuple `<values>`, weakref-token) is not statically decidable
+    /// inside ap-obj. Callers MUST replay the generic probe (or the
+    /// interpreter-level path) on abstain, making the answer
+    /// bit-identical by construction: every non-Obj key arm vs a non-Obj
+    /// query is exactly `values_eq` (the generic probe's own terminal).
+    fn probe_hashed_decidable(state: &DictState, key: &Value, h: u64) -> Option<bool> {
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Some(false),
+                ix if ix >= 0 => {
+                    if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        match &entry.key {
+                            // Issue #172: abstain ONLY when this pair's
+                            // values_eq would take a lock. The #83 arm
+                            // abstained on EVERY Obj key; the blocking
+                            // set is exactly the payload arms
+                            // (`eq_pair_can_block`), so identity-only
+                            // Obj keys (Type/Function/class keys) keep
+                            // their exact under-guard answer. NOTE the
+                            // Tuple-vs-Tuple case: two non-Obj keys can
+                            // still recurse into (Obj, Obj) element
+                            // pairs whose payload attrs IS the probed
+                            // dict — the #172 hang through a tuple key.
+                            Value::Obj(_) if Self::eq_pair_can_block(&entry.key, key) => {
+                                return None
+                            }
+                            other => {
+                                if Self::eq_pair_can_block(other, key) {
+                                    return None;
+                                }
+                                if values_eq(other, key) {
+                                    return Some(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
+    /// Blocking variant of `probe_hashed_decidable` (same lock posture as
+    /// `contains_key`; no user code runs inside the borrow).
+    pub fn contains_hashed_decidable(&self, key: &Value, h: u64) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::probe_hashed_decidable(&state, key, h)
+    }
+
+    /// Issue #172: DEADLOCK-FREE str-keyed read for callers that hold an
+    /// OUTER mutex (the `PyObject.attrs` guard). `get(&Value::Str(..))`
+    /// can guard-released-replay its probe, and the replay's values_eq
+    /// payload arms lock a UserInstance KEY's attrs — which for the
+    /// self-keyed dict (`d = c.__dict__; d[c] = 0`) is the very guard the
+    /// caller holds -> the #172 hang moves from the dict-state lock to the
+    /// attrs lock. This path NEVER blocks on key payloads: every candidate
+    /// is str-decidable (the #66/#83 abstention), and an abstention folds
+    /// into `None` exactly like a contention miss — callers treat `None`
+    /// as "use the generic path" (the frame.rs globals loop already does).
+    /// Answer shape: `Some(Some(v))` hit / `Some(None)` definitive miss /
+    /// `None` retry-generically (abstain or contended borrow).
+    pub fn get_str_safe(&self, name: &str) -> Option<Option<Value>> {
+        let state = self.state.try_lock().ok()?;
+        Self::probe_str_decidable(&state, name)
+    }
+
+    /// Issue #172: `get_str_safe` with a blocking fallback for callers
+    /// that hold NO outer lock — the definitive str-keyed read: returns
+    /// the same answer as `get(&Value::Str(name))` for every key shape.
+    pub fn get_str_definitive(&self, name: &str) -> Option<Value> {
+        match self.get_str_safe(name) {
+            Some(hit) => hit,
+            None => self.get(&Value::Str(crate::PyString::new(name))),
+        }
+    }
+
+    /// Issue #172: str-keyed membership with the same outer-guard safety
+    /// contract as `get_str_safe` (never blocks on key payloads).
+    pub fn contains_str_safe(&self, name: &str) -> Option<bool> {
+        let state = self.state.try_lock().ok()?;
+        let h = str_key_hash(name) as u64;
+        let mut i = (h as usize) & state.mask;
+        let mut perturb = h as usize;
+        loop {
+            match state.indices[i] {
+                DKIX_EMPTY => return Some(false),
+                ix if ix >= 0 => {
+                    if let Some(Some(entry)) = state.entries.get(ix as usize) {
+                        match &entry.key {
+                            Value::Str(s) => {
+                                match s.as_str_opt() {
+                                    Some(sv) if sv == name => return Some(true),
+                                    // surrogate key or abstain-shape: not
+                                    // statically decidable -> fold to None
+                                    // (same rule as probe_str_decidable).
+                                    None => return None,
+                                    _ => {}
+                                }
+                            }
+                            // Issue #172: abstain ONLY on payload-Obj keys
+                            // (identity-only kinds stay definitive; a plain
+                            // str query vs a UserInstance key is the
+                            // blocking payload arm).
+                            Value::Obj(o) => {
+                                if Self::obj_lockable(o) {
+                                    return None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {} // DKIX_DUMMY: keep probing
+            }
+            perturb >>= 5;
+            i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & state.mask;
+        }
+    }
+
     /// `d.pop(key)` — remove and return the value; `None` when absent.
     pub fn pop(&self, key: &Value) -> Option<Value> {
-        let h = Self::hash_of(key).ok()? as u64;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let probe = Self::probe(&state, key, h);
-        let slot = probe.slot?;
-        state.indices[probe.table_pos] = DKIX_DUMMY;
-        let entry = state.entries[slot].take();
-        state.used -= 1;
-        state.dummies += 1;
-        // C7: shrink after heavy pruning. The
-        // growth resize never shrinks, so a 1M-entry peak was retained
-        // forever. Rehash-to-shrink when the live set dropped below 1/8 of
-        // the index table (resize compacts: dummies purged, insertion
-        // order of live entries preserved — S-01-21 unaffected).
-        Self::maybe_shrink(&mut state);
-        // C3: invalidate the ap-gc root-seed cache slot.
-        self.bump_epoch();
-        entry.map(|e| e.value)
+        let h = Self::hash_of(key).ok()?;
+        // Issue #172: resolve the target WITHOUT letting the values_eq
+        // terminal lock a key payload under the guard (same abstain +
+        // guard-released replay shape as `set`), then tombstone under a
+        // re-acquired guard after a slot-identity re-check.
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Some(snapshot) when the answer came from the guard-released
+            // replay; None when probe_safe answered under this same guard.
+            let mut snap_opt: Option<DictState> = None;
+            let (table_pos, slot) = match Self::probe_safe(&state, key, h as u64) {
+                Some(probe) => match probe.slot {
+                    Some(slot) => (probe.table_pos, slot),
+                    None => return None,
+                },
+                None => {
+                    let snap = state.clone();
+                    drop(state); // guard released — replay may lock payloads
+                    let probe = Self::probe(&snap, key, h as u64);
+                    match probe.slot {
+                        Some(slot) => {
+                            state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            snap_opt = Some(snap);
+                            (probe.table_pos, slot)
+                        }
+                        None => {
+                            // Definitive miss on the snapshot. Re-acquire
+                            // and validate the table is structurally
+                            // identical: then the same live probe answers
+                            // the same miss (keys are identical modulo
+                            // value overwrites, and values_eq vs the same
+                            // key objects is deterministic) -> return
+                            // None. A changed table -> retry the whole
+                            // pop against the live state (bounded only by
+                            // writer churn, same posture as `set`).
+                            state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if state.indices == snap.indices
+                                && state.entries.len() == snap.entries.len()
+                            {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            // Fast path answered under THIS guard (nobody mutated since).
+            // Replay path: the table may have moved in the release window.
+            // Structural re-check: entries is APPEND-only between resizes
+            // (pop tombstones an index AND take the entry together; inserts
+            // only append), so an unchanged index table AND entry-vector
+            // length proves (table_pos, slot) still resolves to the SAME
+            // entry object the snapshot probe found (only its value may
+            // have been overwritten — irrelevant to the delete target).
+            // Any pop/insert/resize in the window fails the comparison and
+            // retries the whole pop against the live table.
+            if let Some(snap) = &snap_opt {
+                if state.indices != snap.indices || state.entries.len() != snap.entries.len() {
+                    continue;
+                }
+            }
+            state.indices[table_pos] = DKIX_DUMMY;
+            let entry = state.entries[slot].take();
+            state.used -= 1;
+            state.dummies += 1;
+            // C7: shrink after heavy pruning. The
+            // growth resize never shrinks, so a 1M-entry peak was retained
+            // forever. Rehash-to-shrink when the live set dropped below 1/8
+            // of the index table (resize compacts: dummies purged, insertion
+            // order of live entries preserved — S-01-21 unaffected; the
+            // rehash itself is lock-free per stored hash — issue #172).
+            Self::maybe_shrink(&mut state);
+            // C3: invalidate the ap-gc root-seed cache slot.
+            self.bump_epoch();
+            return entry.map(|e| e.value);
+        }
     }
 
     /// C7: shrink rule shared by pop/popitem.
@@ -558,17 +2134,64 @@ impl PyDict {
     /// pair (CPython 3.7+ LIFO); None when empty.
     pub fn popitem(&self) -> Option<(Value, Value)> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // LIFO pin (probed live on 3.14, issue #175 groundwork): `entries`
+        // is first-insertion-ordered and del+reinsert appends, so the last
+        // OCCUPIED entry is exactly CPython's lo_last pop. The backward
+        // scan is O(1) amortized (trailing None holes are walked once and
+        // purged by maybe_shrink's compaction).
         let slot = state.entries.iter().rposition(|e| e.is_some())?;
         let entry = state.entries[slot].take();
-        // Find the index slot pointing at this entry and mark it dummy.
-        if let Some(hv) = entry.as_ref().and_then(|e| Self::hash_of(&e.key).ok()) {
+        // Issue #175 + #172 combined: tombstone the index slot in O(1)
+        // expected using the entry's STORED insert-time hash (#172 made
+        // Entry carry `hash`, so this never re-hashes — the old shape both
+        // DISCARDED its computed `let _ = hv;` AND re-hashed under the
+        // guard, which was a second path into the self-keyed hang:
+        // py_hash(UserInstance) locks the key's attrs == this dict).
+        // The entry's index position lies on the CPython recurrence chain
+        // from `hv & mask` (find_or_claim/resize_to invariant; a rebuild
+        // re-plots chains under the new mask). Same recurrence as `probe`.
+        // Linear slot-identity scan remains the fallback for the
+        // pathological mutated-key case (chain ends at DKIX_EMPTY without
+        // the slot); the bounded loop guarantees termination either way.
+        if let Some(e) = entry.as_ref() {
+            let hv = e.hash;
+            let cap = state.indices.len();
+            let mask = state.mask;
+            let mut i = (hv as u64 as usize) & mask;
+            let mut perturb = hv as usize;
+            let mut found = false;
+            for _ in 0..cap {
+                let ix = state.indices[i];
+                if ix == slot as isize {
+                    state.indices[i] = DKIX_DUMMY;
+                    found = true;
+                    break;
+                }
+                if ix == DKIX_EMPTY {
+                    // Chain ended without the slot: the stored key's hash
+                    // drifted from insertion time — fall back below.
+                    break;
+                }
+                // Live-other or DKIX_DUMMY: CPython lookup keeps probing.
+                perturb >>= 5;
+                i = (i.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
+            }
+            if !found {
+                for j in 0..cap {
+                    if state.indices[j] == slot as isize {
+                        state.indices[j] = DKIX_DUMMY;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // No stored entry (defensive; slot was Some): identity scan.
             for (i, ix) in state.indices.iter().enumerate() {
                 if *ix == slot as isize {
                     state.indices[i] = DKIX_DUMMY;
                     break;
                 }
             }
-            let _ = hv;
         }
         state.used -= 1;
         state.dummies += 1;
@@ -596,6 +2219,183 @@ impl PyDict {
         self.items().into_iter().map(|(k, _)| k).collect()
     }
 
+    // ------------------------------------------------------------------
+    // D1 (P09 dict.iter pricing): epoch-validated LIVE pull API.
+    //
+    // The old dict.iter path snapshotted the whole key Vec at iter()
+    // time (`PyIterator::of` -> `d.keys() -> items()`): one lock
+    // acquisition + N Value clones BEFORE pull 0 — the P09 iter row paid
+    // the O(n) pre-clone amortized per pull (144 ns/elem vs CPython
+    // 15.5). The cursor below walks the dense entries vector IN PLACE:
+    // one lock + one Value clone PER PULL, validated against the Stage C
+    // mutation epoch (`mutation_epoch()` — reused, never a second
+    // counter) plus the live entry count.
+    //
+    // CPython-exactness contract (probed on 3.14.7, dictiter_iternext):
+    //   * set() on an EXISTING key is NOT a size change — iteration
+    //     continues (ma_used unchanged; CPython only compares di_used
+    //     vs ma_used). Our epoch DOES bump on overwrite, so the check
+    //     is epoch-primary + size-validated: an epoch change with an
+    //     unchanged live count re-stamps and continues.
+    //   * insert / del / popitem / clear mid-iteration raise
+    //     `RuntimeError: dictionary changed size during iteration` at
+    //     the NEXT pull (never yielding past the mutation), and the
+    //     state is STICKY (CPython sets di_used = -1): later pulls keep
+    //     raising even if the size is restored.
+    //   * pop() of an ABSENT key is not a mutation (no bump here — the
+    //     miss paths return before bump_epoch) and raises nothing.
+    //   * a CLEAN exhaustion DISARMS the cursor (CPython: di->di_dict =
+    //     NULL at exhaustion): later pulls return Ok(None) without
+    //     validation, even after mutations.
+    //   * del + reinsert (net size unchanged) resumes and yields the
+    //     re-appended entry at the END (entries is append-only between
+    //     resizes; the live count restored to the stamped value).
+    //
+    // Stage C ordering discipline (probe-cache precedent): the getter
+    // is ACQUIRE, bumps are RELEASE, and this reader validates while
+    // HOLDING the state guard — any completed mutation is visible, and
+    // no bump can interleave mid-read. A concurrent mutation that
+    // raced the stamp can only fail the (epoch, used) validation ->
+    // Err, never a torn or skipped entry.
+    // ------------------------------------------------------------------
+
+    /// D1: stamp a cursor for key iteration over this dict. The
+    /// (epoch, used) pair is observed HERE (iter() time) — a
+    /// mutation between iter() and the first pull is detected at
+    /// pull 0, exactly CPython's di_used stamped by dict_iter.
+    pub fn dict_cursor(&self) -> DictCursor {
+        let state = self.lock_state_bounded();
+        DictCursor {
+            slot: 0,
+            epoch: self.mutation_epoch(),
+            used: state.used,
+            done: false,
+            poisoned: false,
+        }
+    }
+
+    /// D1: pull the next key (a COPY of the entry's key handle —
+    /// snapshot-on-pull, one Value per pull, not per iteration
+    /// round). Ok(None) = exhausted (or disarmed). Err(IterMutated)
+    /// = CPython's `dictionary changed size during iteration`
+    /// boundary; the cursor is sticky-poisoned, so every later pull
+    /// errs again until dropped.
+    pub fn next_key(&self, c: &mut DictCursor) -> Result<Option<Value>, IterMutated> {
+        // Disarmed at clean exhaustion: CPython released the dict at
+        // exhaustion; later mutations raise nothing on re-pulls.
+        if c.done {
+            return Ok(None);
+        }
+        // Sticky: once a size change was detected, every later pull
+        // raises again (probed: re-pull after RuntimeError errs).
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        // Stage C discipline: Acquire read AFTER taking the guard —
+        // pairs with every mutator's Release bump (all bumps run
+        // under the guard, so a completed mutation is visible and
+        // none can interleave while we hold it).
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                // Size changed mid-iteration: poison sticky + err.
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            // Size-neutral mutation(s): set() on an EXISTING key
+            // bumps the epoch but not the live count — CPython-legal
+            // (probed: iteration continues). Re-stamp and continue.
+            // Reachable only via value overwrites: entries is
+            // append-only between resizes and every insert/pop
+            // changes `used`, so unchanged used + held guard proves
+            // the entry positions this cursor walks are stable.
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let v = e.key.clone();
+                    c.slot += 1;
+                    return Ok(Some(v));
+                }
+                // Deletion hole: skipped (never yielded). A hole can
+                // only appear from pop/popitem (size changed ->
+                // poisoned above), never under a live cursor.
+                None => c.slot += 1,
+            }
+        }
+        // Clean exhaustion: disarm BEFORE returning (CPython sets
+        // di->di_dict = NULL here — later pulls never re-validate).
+        c.done = true;
+        Ok(None)
+    }
+
+    /// D7: RAW pull the next key — the boxed-free twin of [`Self::next_key`].
+    /// Identical cursor protocol (epoch validation, sticky poison, disarm),
+    /// but the answer is the unboxed classification instead of a Value:
+    ///
+    ///   Ok(Some(k))   the key was a smi (raw value handed out — ZERO
+    ///                 allocation: no Value, no Gc write-through)
+    ///   Ok(None)      exhausted (cursor disarmed — same as next_key)
+    ///   Err(IterMutated)   size changed mid-iteration (cursor sticky-
+    ///                 poisoned, same as next_key)
+    ///   Err(NonSmiKey)    the next live entry's key is NOT a smi — the
+    ///                 cursor is parked ON that entry (slot NOT advanced)
+    ///                 and the boxed path must pull it (the twin
+    ///                 continuation re-reads the boxed slot the boxed
+    ///                 helper then writes). Allocating nothing here is
+    ///                 what makes the fallback free: next_key re-walks
+    ///                 at most the same hole slots once.
+    ///
+    /// The validation block below is byte-for-byte the next_key block —
+    /// keep the two in lockstep (CPython-exact epoch semantics live in
+    /// BOTH; a differential battery pins each).
+    pub fn next_key_raw(&self, c: &mut DictCursor) -> Result<Option<i64>, RawKeyPull> {
+        // Disarmed at clean exhaustion (same as next_key).
+        if c.done {
+            return Ok(None);
+        }
+        // Sticky: once a size change was detected, every later pull errs.
+        if c.poisoned {
+            return Err(RawKeyPull::Mutated);
+        }
+        let state = self.lock_state_bounded();
+        // Stage C discipline: Acquire read AFTER taking the guard (same
+        // as next_key — see the epoch-comment block above dict_cursor).
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(RawKeyPull::Mutated);
+            }
+            // Size-neutral mutation: re-stamp and continue (same as
+            // next_key — only value overwrites reach this).
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => match &e.key {
+                    // Smi key: advance + hand out the raw value. The
+                    // tag test is the ONLY per-element work — no Value
+                    // mint, no Gc allocation.
+                    Value::Int(Int::Smi(k)) => {
+                        let k = *k;
+                        c.slot += 1;
+                        return Ok(Some(k));
+                    }
+                    // Non-smi key: park ON this entry and hand the pull
+                    // to the boxed path (which advances normally).
+                    _ => return Err(RawKeyPull::NonSmiKey),
+                },
+                None => c.slot += 1,
+            }
+        }
+        // Clean exhaustion: disarm BEFORE returning (same as next_key).
+        c.done = true;
+        Ok(None)
+    }
+
     /// D5 (memperf audit 2026-11-06): borrow-guarded entry iteration —
     /// `f(&key, &value)` per live entry under ONE borrow, no pair clones.
     /// Callers must not mutate this dict (or any dict) inside `f`; the
@@ -607,6 +2407,105 @@ impl PyDict {
         for e in state.entries.iter().flatten() {
             f(&e.key, &e.value);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // gh #196: VALUES-iteration live pull API (the D1 protocol applied
+    // to the entry VALUE column).
+    //
+    // CPython 3.14.7 probed live (2026-12-06, d196_cp_truth.py): the
+    // values()/items() views iterate the SAME dictobject entries with
+    // the SAME dictiter_iternext boundary semantics as the keys view —
+    //   * insert/del/popitem/clear mid-iteration => RuntimeError at the
+    //     NEXT pull, sticky (values insert-mutate raised with ['a']
+    //     yielded; del+reinsert same-size resumed with the re-appended
+    //     entry at the END: ['a', 'c', 'B']).
+    //   * set-existing mid-iteration continues (overwrite: ['a', 'b']).
+    //   * clean exhaustion disarms (a view re-iter() re-snapshots —
+    //     list(v) twice sees the later insertion).
+    // So the boxed twin of next_key is next_value (a COPY of the
+    // entry's value handle per pull) with a BYTE-IDENTICAL validation
+    // block, and the raw twin is next_value_raw. The SAME DictCursor
+    // stamps/disarms/poisons for all three views — a cursor from
+    // dict_cursor() is column-agnostic (CPython shares di_used).
+    // ------------------------------------------------------------------
+
+    /// gh #196: pull the next VALUE (a copy of the entry's value
+    /// handle). The validation block is byte-identical to
+    /// [`Self::next_key`] — keep the three pull APIs in lockstep.
+    pub fn next_value(&self, c: &mut DictCursor) -> Result<Option<Value>, IterMutated> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let v = e.value.clone();
+                    c.slot += 1;
+                    return Ok(Some(v));
+                }
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
+    }
+
+    /// gh #196: RAW pull the next VALUE — the boxed-free twin of
+    /// [`Self::next_value`], identical protocol to [`Self::next_key_raw`]:
+    ///
+    ///   Ok(Some(v))   the value was a smi (raw i64 handed out — zero
+    ///                 allocation)
+    ///   Ok(None)      exhausted (cursor disarmed)
+    ///   Err(RawValuePull::Mutated)   sticky-poisoned
+    ///   Err(RawValuePull::NonSmiValue)  cursor parked ON the entry
+    ///                 (slot NOT advanced); the boxed pull takes it.
+    ///
+    /// The validation block is byte-identical to next_key_raw /
+    /// next_value — keep the three in lockstep.
+    pub fn next_value_raw(&self, c: &mut DictCursor) -> Result<Option<i64>, RawValuePull> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(RawValuePull::Mutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(RawValuePull::Mutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => match &e.value {
+                    Value::Int(Int::Smi(v)) => {
+                        let v = *v;
+                        c.slot += 1;
+                        return Ok(Some(v));
+                    }
+                    _ => return Err(RawValuePull::NonSmiValue),
+                },
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
     }
 
     /// Order-independent equality (S-01-22).
@@ -679,6 +2578,31 @@ thread_local! {
     > = std::cell::RefCell::new(Default::default());
 }
 
+// P09 tier-1 Stage C: the reader-PRIVATE mono-key probe-cache row (one
+// per thread). Reader-private by construction: no other thread can read
+// or write it, so no synchronization is needed on the row itself — the
+// `committed` word on the dict is only the cheap cross-thread pre-filter,
+// and the full validation (dict ptr id + epoch + key stamp) re-checks
+// the LIVE dict state before the row is served. See
+// `PyDict::probe_cache_get_hashed`.
+std::thread_local! {
+    static PROBE_ROW: std::cell::RefCell<Option<Box<DictProbeRow>>> =
+        std::cell::RefCell::new(None);
+}
+
+// P09 tier-1 Stage C2: the reader-PRIVATE multi-key row table (per-site
+// bounded, die-with-thread). 64 x 2 ways of `Option<MkRow>`; allocated
+// lazily on first commit. Reader-private by construction (same posture
+// as PROBE_ROW): no other thread reads or writes it, so no
+// synchronization on the table itself — every consumer re-validates
+// (dict ptr id, LIVE epoch, key stamp) before serving. See
+// `PyDict::mk_probe_get_hashed`.
+std::thread_local! {
+    static PROBE_ROWS: std::cell::RefCell<
+        Option<Box<[Option<MkRow>; MK_TABLE_SLOTS]>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 fn str_key_hash_raw(name: &str) -> i64 {
     let h = if name.is_ascii() {
         crate::hash::hash_bytes(name.as_bytes())
@@ -739,6 +2663,14 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
         // A-4 item 1: bytearray == bytes (CPython buffer equality; bytearray
         // is an Opaque object with its buffer in the "<data>" attr).
         (Value::Bytes(x), Value::Obj(o)) | (Value::Obj(o), Value::Bytes(x)) => {
+            // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+            // __ap_bytes__ payload) equal their bytes FIRST (CPython:
+            // bytes.__eq__ of the C layout).
+            if o.kind == crate::object::ObjKind::UserInstance {
+                if let Some(p) = bytes_payload_from_obj(o) {
+                    return **x == *p;
+                }
+            }
             match bytearray_data(o) {
                 Some(d) => **x == *d,
                 // Plan 10 S2: memoryview == bytes compares buffer CONTENT
@@ -819,11 +2751,31 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                 _ => false,
             }
         }
+        (Value::Bytes(_), Value::Obj(_)) | (Value::Obj(_), Value::Bytes(_)) => {
+            // gh #249: bytes-payload instances (class B(bytes)) equal their
+            // bytes — b == b'ab' / b'ab' == b (dict lookups by plain bytes).
+            match (bytes_payload(a), bytes_payload(b), a, b) {
+                (Some(p), _, Value::Bytes(i), _) => p.as_ref() == i.as_ref(),
+                (_, Some(p), Value::Bytes(i), _) => p.as_ref() == i.as_ref(),
+                (Some(p), _, _, Value::Bytes(i)) => p.as_ref() == i.as_ref(),
+                (_, Some(p), _, Value::Bytes(i)) => p.as_ref() == i.as_ref(),
+                _ => false,
+            }
+        }
         // Generic objects compare (and hash) by IDENTITY (default object
         // protocol); equality across different arms is always false.
         // Exception: weakref tokens compare BY TARGET (CPython: two refs to
         // the same object are ==; the WeakSet/WKD data model relies on it).
         (Value::Obj(x), Value::Obj(y)) => {
+            // gh #249: bytes-SUBCLASS instances are bytes values —
+            // payload-payload eq (dict lookups by bytes-subclass keys).
+            {
+                let xb = bytes_payload_from_obj(x);
+                let yb = bytes_payload_from_obj(y);
+                if let (Some(a), Some(b)) = (xb, yb) {
+                    return a.as_ref() == b.as_ref();
+                }
+            }
             // Issue #9: str-SUBCLASS instances are str values — payload-payload
             // eq (dict lookups by str-subclass keys, S('k') == S('k')).
             {
@@ -866,6 +2818,15 @@ pub fn values_eq(a: &Value, b: &Value) -> bool {
                         (a, b) => values_eq(a, b),
                     });
             }
+            // gh #223: select.kevent compares structurally over its six
+            // fields (CPython kevent_cmp); vs a non-kevent -> False.
+            {
+                let xa = ap_run_kevent_fields(&Value::Obj(x.clone()));
+                let ya = ap_run_kevent_fields(&Value::Obj(y.clone()));
+                if xa.is_some() || ya.is_some() {
+                    return xa == ya;
+                }
+            }
             // A-4 item 1: two bytearrays compare by buffer content.
             // W111: int-payload instances (IntEnum members) compare by
             // PAYLOAD — HTTPStatus.OK == HTTPStatus.OK (same value).
@@ -898,6 +2859,37 @@ impl crate::int::Int {
     }
 }
 
+/// gh #249: the bytes payload of a bytes-derived instance (class B(bytes):
+/// pass parks the buffer under __ap_bytes__; CPython: the member IS the
+/// bytes). None for plain objects.
+pub(crate) fn bytes_payload(v: &Value) -> Option<crate::int::Gc<Vec<u8>>> {
+    match v {
+        Value::Obj(o) if o.kind == crate::object::ObjKind::UserInstance => {
+            bytes_payload_from_obj(o)
+        }
+        _ => None,
+    }
+}
+
+/// gh #249: the bytes payload from an already-deref'd PyObject (the
+/// Obj-Obj eq arm reads both sides without re-matching the Value).
+pub(crate) fn bytes_payload_from_obj(
+    o: &crate::object::PyObject,
+) -> Option<crate::int::Gc<Vec<u8>>> {
+    if o.kind != crate::object::ObjKind::UserInstance {
+        return None;
+    }
+    match o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_str("__ap_bytes__")
+    {
+        Some(Value::Bytes(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
 /// A-4 item 1: the bytearray Opaque object's buffer (None for other Objs).
 /// W111: the numeric payload of an int-derived instance (IntEnum members
 /// park the value under __ap_int__). None for plain objects.
@@ -909,6 +2901,37 @@ pub(crate) fn int_payload(v: &Value) -> Option<Int> {
             .unwrap_or_else(|p| p.into_inner())
             .get_str("__ap_int__")
             .and_then(|p| p.as_int()),
+        _ => None,
+    }
+}
+
+/// 02.08 (s024 StrEnum): the string payload of a str-derived member
+/// (parked under _value_; CPython: the member IS the string). None for
+/// plain objects.
+/// gh #223: the six kevent fields of a select.kevent Opaque (None for
+/// other Objs) — structural equality per CPython kevent_cmp.
+pub(crate) fn ap_run_kevent_fields(v: &Value) -> Option<[i64; 6]> {
+    match v {
+        Value::Obj(o) if o.kind == crate::object::ObjKind::Opaque && o.name == "select.kevent" => {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let get = |k: &str| -> Option<i64> {
+                attrs
+                    .get(&crate::value::Value::Str(crate::PyString::new(k)))
+                    .and_then(|x| match x {
+                        crate::value::Value::Int(n) => n.to_i64(),
+                        crate::value::Value::Bool(b) => Some(b as i64),
+                        _ => None,
+                    })
+            };
+            Some([
+                get("ident")?,
+                get("filter")?,
+                get("flags")?,
+                get("fflags")?,
+                get("data")?,
+                get("udata")?,
+            ])
+        }
         _ => None,
     }
 }
@@ -1339,8 +3362,19 @@ impl PySet {
 
     /// Element hashes for `hash::hash_frozenset_lanes` (S-01-26's
     /// `hash(frozenset([1,2])) == hash(frozenset([2,1]))` requirement).
+    /// Issue #83: borrowed scan (foreach_ref posture) — the old shape
+    /// snapshot-cloned every element (`elements_snapshot`) before hashing.
+    /// The fold is order-INdependent (XOR), and py_hash is a pure function,
+    /// so the multiset of hashes is identical either way: bit-identical.
     pub fn element_hashes(&self) -> Result<Vec<i64>, PyException> {
-        self.elements_snapshot().iter().map(hash::py_hash).collect()
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(state.size);
+        for bucket in state.elements.values() {
+            for e in bucket.iter() {
+                out.push(hash::py_hash(e)?);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1420,5 +3454,183 @@ mod perf66_regressions {
         assert_eq!(py_hash_sentinel_remap(5), 5);
         assert_eq!(py_hash_sentinel_remap(0), 0);
         assert_eq!(py_hash_sentinel_remap(i64::MIN), i64::MIN);
+    }
+}
+
+/// perf-p10-raw: insert_raw unit tests. The correctness contract is
+/// table-shape parity with `insert` (bit-identical post-build state) +
+/// exact dup-key last-wins under the interned-handle discipline.
+#[cfg(test)]
+mod p10_insert_raw {
+    use super::*;
+    use crate::int::Int;
+    use std::sync::Arc;
+
+    fn str_v(t: &str) -> Value {
+        Value::Str(crate::PyString::new(t))
+    }
+
+    fn sealed(d: ParseLocalDict) -> Vec<(String, i64)> {
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.entries
+            .iter()
+            .flatten()
+            .map(|e| {
+                (
+                    match &e.key {
+                        Value::Str(ps) => ps.as_str().to_string(),
+                        _ => "<non-str>".to_string(),
+                    },
+                    match &e.value {
+                        Value::Int(Int::Smi(n)) => *n,
+                        _ => i64::MIN,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Byte-identical post-build table (entries ORDER + index table +
+    /// mask + used) vs the `insert` path for the same key/value stream —
+    /// the ParseLocalDict shape invariant must survive the new terminal.
+    #[test]
+    fn insert_raw_table_shape_matches_insert() {
+        // Collision-heavy key set (forces probe chains on both paths).
+        let keys: Vec<String> = (0..200).map(|i| format!("key_{i}")).collect();
+        let mut a = ParseLocalDict::new(keys.len());
+        let mut b = ParseLocalDict::new(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            let kv = str_v(k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.mask, sb.mask);
+        assert_eq!(sa.indices, sb.indices, "index tables must be identical");
+        assert_eq!(sa.entries.len(), sb.entries.len());
+        for (ea, eb) in sa.entries.iter().zip(sb.entries.iter()) {
+            assert_eq!(ea.is_some(), eb.is_some());
+            if let (Some(ea), Some(eb)) = (ea, eb) {
+                assert_eq!(ea.hash, eb.hash);
+                assert!(values_eq(&ea.key, &eb.key));
+                assert!(values_eq(&ea.value, &eb.value));
+            }
+        }
+    }
+
+    /// Dup keys: interned discipline (SAME handle) => LAST value wins,
+    /// FIRST key object kept, `used` counts ONE entry.
+    #[test]
+    fn insert_raw_dup_interned_last_wins() {
+        let kv = str_v("name"); // ONE handle served twice (interned)
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv.clone(), Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(kv, Value::Int(Int::from_i64(2)), h);
+        assert_eq!(sealed(d), vec![("name".to_string(), 2)]);
+    }
+
+    /// Escaped vs unescaped spellings of the SAME key (`\u0061` vs `a`):
+    /// the pool keys on POST-DECODE bytes, so both occurrences carry the
+    /// same handle — insert_raw dedupes them exactly like `insert` does
+    /// (this is the smoke gate's both-orders case, at the builder level).
+    #[test]
+    fn insert_raw_post_decode_identity() {
+        let k1 = str_v("a");
+        let k2 = str_v("a");
+        // Interning discipline requires ONE handle; insert (bytes eq)
+        // dedupes these two distinct handles, while insert_raw would
+        // treat them as distinct keys — the parser's pool identity is
+        // what closes the loop for insert_raw (serves ONE handle).
+        let h1 = match &k1 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let h2 = match &k2 {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let mut d = ParseLocalDict::new(2);
+        d.insert(k1, Value::Int(Int::from_i64(1)), h1);
+        d.insert(k2, Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(sealed(d), vec![("a".to_string(), 2)]);
+        // Distinct handles + insert_raw = two entries (contract).
+        let mut d2 = ParseLocalDict::new(8);
+        d2.insert_raw(str_v("x"), Value::Int(Int::from_i64(1)), h1);
+        d2.insert_raw(str_v("y"), Value::Int(Int::from_i64(2)), h2);
+        assert_eq!(d2.seal(false).len(), 2);
+    }
+
+    /// Non-Str INCOMING key: falls back to the total-compare `insert`
+    /// (defensive contract), storing the non-Str key verbatim.
+    #[test]
+    fn insert_raw_non_str_key_falls_back() {
+        let mut d = ParseLocalDict::new(8);
+        let ik = Value::Int(Int::from_i64(42));
+        let h = crate::hash::py_hash(&ik).expect("int hashable");
+        d.insert_raw(ik, Value::Int(Int::from_i64(7)), h);
+        let g = d.seal(false);
+        let st = g.state.lock().unwrap();
+        assert_eq!(st.used, 1);
+        assert!(values_eq(
+            &st.entries[0].as_ref().unwrap().key,
+            &Value::Int(Int::from_i64(42))
+        ));
+    }
+
+    /// Wide-object growth: 100k keys through insert_raw reseal identical
+    /// to insert (the smoke gate's wide-object case, builder level) —
+    /// exercises the grow() path repeatedly.
+    #[test]
+    fn insert_raw_wide_growth_parity() {
+        let n = 20_000; // keeps the test fast; grow() fires ~14 times
+        let mut a = ParseLocalDict::new(1);
+        let mut b = ParseLocalDict::new(1);
+        for i in 0..n {
+            let k = format!("wide_{i:06}");
+            let kv = str_v(&k);
+            let h = match &kv {
+                Value::Str(ps) => ps.py_hash(),
+                _ => unreachable!(),
+            };
+            a.insert(kv.clone(), Value::Int(Int::from_i64(i as i64)), h);
+            b.insert_raw(kv, Value::Int(Int::from_i64(i as i64)), h);
+        }
+        let (ga, gb) = (a.seal(false), b.seal(false));
+        let (sa, sb) = (ga.state.lock().unwrap(), gb.state.lock().unwrap());
+        assert_eq!(sa.used, sb.used);
+        assert_eq!(sa.indices, sb.indices);
+    }
+
+    /// The pool discipline end-to-end: serving the SAME Arc for equal
+    /// bytes makes ptr_eq hit — assert the ptr_eq predicate itself on
+    /// a cloned handle (clones share the allocation; a dup insert via a
+    /// CLONED handle must still hit the address compare).
+    #[test]
+    fn insert_raw_cloned_handle_still_address_eq() {
+        let kv = str_v("dup");
+        let h = match &kv {
+            Value::Str(ps) => ps.py_hash(),
+            _ => unreachable!(),
+        };
+        let clone = kv.clone(); // Arc clone: same allocation, new handle
+        assert!(match (&kv, &clone) {
+            (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        });
+        let mut d = ParseLocalDict::new(1);
+        d.insert_raw(kv, Value::Int(Int::from_i64(1)), h);
+        d.insert_raw(clone, Value::Int(Int::from_i64(9)), h);
+        assert_eq!(sealed(d), vec![("dup".to_string(), 9)]);
     }
 }

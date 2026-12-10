@@ -115,8 +115,8 @@ path = "_contextvars.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "5bf309436295ef72551e0b48ecf2258605c37455435f5c8b3513b8086be4d405"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (Token/Context/copy_context surface); diff reviewed, shim-only."
+deviated_sha256 = "d9216b7b9725a83a61eecbc9f77c7ec5817001c707bbdf2d6b99e625c4d4eb40"
+note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (Token/Context/copy_context surface); diff reviewed, shim-only. Re-declared 2026-12-06 (gh #248): ContextVar.get() now raises LookupError when unset with no default (CPython semantics) — the None return made _pydecimal.getcontext() hand back None and Decimal(1)+1 crash on 'NoneType'.object has no attribute 'rounding'."
 
 [[file]]
 path = "_markupbase.py"
@@ -156,7 +156,7 @@ upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "0882514c6a51eaa2c4bab13c45be730cfcd959cc3e8f67114e89158a59b0d328"
-note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain. Re-declared 2026-12-02: 539128f3 added the REAL _posixsubprocess.fork_exec face for macOS arm64 (gh #62) — subprocess.run end-to-end byte-exact vs CPython 3.14.7, torch chain past fork_exec 3/3."
+note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain. Re-declared 2026-12-01 (issue #90): 539128f3 (#62) replaced the stub with a REAL fork_exec implementation for macOS arm64; subprocess.run byte-exact vs CPython 3.14.7 verified in that commit. The stale hash predates the rewrite."
 
 [[file]]
 path = "_py_abc.py"
@@ -909,6 +909,14 @@ status = "deviated"
 upstream_sha256 = "718f39b3ea68fe934214d789c5bce3005fa828040b03a72d2f715fc5e2647b7e"
 deviated_sha256 = "eab8c0d19653286b199c4e4e19be44a1419d3a73235d874b5406dc87f32ef315"
 note = "T1 chain: encode/decode helper unwrap; extended by issue #13 (a8841dc): codecs.encode/decode tuple unwrap + incremental writer wrapper glue for the native multibyte CJK engine."
+
+[[file]]
+path = "codeop.py"
+upstream_path = "codeop.py"
+status = "pristine"
+upstream_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911a3a"
+deviated_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911a3a"
+note = ""
 
 [[file]]
 path = "collections.py"
@@ -2751,6 +2759,14 @@ deviated_sha256 = "fb33f2550adb5d9a6ef7d61c8c06d8a4172bcfb776363ba7d6660dc7bcca8
 note = "antipythony shim replacing CPython's gzip (57 lines vs 719): GZS1-framed storage pseudo-compression built on the zlib shim (real DEFLATE is a documented v0 gap) (4b228b8)."
 
 [[file]]
+path = "heapq.py"
+upstream_path = "heapq.py"
+status = "pristine"
+upstream_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
+deviated_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
+note = ""
+
+[[file]]
 path = "hmac.py"
 upstream_path = "hmac.py"
 status = "deviated"
@@ -3295,6 +3311,14 @@ deviated_sha256 = "744ae69027b180e7155b8be70ea2bb264c2358f7ea4e3af986a215d4c7433
 note = ""
 
 [[file]]
+path = "random.py"
+upstream_path = "random.py"
+status = "pristine"
+upstream_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
+deviated_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
+note = ""
+
+[[file]]
 path = "re/__init__.py"
 upstream_path = "re/__init__.py"
 status = "deviated"
@@ -3364,7 +3388,7 @@ upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "38134b9fbbb42f697fb2dff3bbe0eb223a844594b522d7932e3bd528a266cd73"
-note = "runtime-side select surface stub (upstream is a C module); T1 chain Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the select surface stub (additional poll/epoll constants for the twisted reactor import chain). Re-declared 2026-12-02: hash refresh after the rename(crates+tests+vendored) commit touched the file (content unchanged per 6c2c5126 lineage; sha drift only)."
+note = "runtime-side select surface stub (upstream is a C module); T1 chain Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the select surface stub (additional poll/epoll constants for the twisted reactor import chain). Re-declared again 2026-12-01 (issue #90): 539128f3 (#62) extended the surface with the fd-set/poll call shapes subprocess/asyncio need."
 
 [[file]]
 path = "selectors.py"
@@ -3420,6 +3444,14 @@ upstream_path = "shlex.py"
 status = "pristine"
 upstream_sha256 = "aeda1c54188363d907654a19d338e5961416ebec2e2f506afab19be61ada8120"
 deviated_sha256 = "aeda1c54188363d907654a19d338e5961416ebec2e2f506afab19be61ada8120"
+note = ""
+
+[[file]]
+path = "shutil.py"
+upstream_path = "shutil.py"
+status = "pristine"
+upstream_sha256 = "28a5df6415bf1a7ab36cbd544d6d35ae0f056a198e3872a786dc4e156d5fcd7d"
+deviated_sha256 = "28a5df6415bf1a7ab36cbd544d6d35ae0f056a198e3872a786dc4e156d5fcd7d"
 note = ""
 
 [[file]]
@@ -3500,6 +3532,14 @@ upstream_path = "sysconfig/__main__.py"
 status = "pristine"
 upstream_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
 deviated_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
+note = ""
+
+[[file]]
+path = "textwrap.py"
+upstream_path = "textwrap.py"
+status = "pristine"
+upstream_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84544"
+deviated_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84544"
 note = ""
 
 [[file]]

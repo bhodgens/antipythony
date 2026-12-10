@@ -14,12 +14,11 @@ Design choices that define the project:
 
 - **Tracing GC, not refcounting.** Object destruction timing is a documented
   divergence from CPython (`__del__` runs; when is not guaranteed).
-- **No GIL.** Python threads map to real OS threads. LANDED 2026-11-11:
-  the GIL is deleted. Scaling (2026-11-20 re-baseline, release profile,
-  sized workload): 1.05x today; the per-statement line-bookkeeping
-  serializer is measured (75% of the parallel leg), and lock-free
-  per-frame line tracking is the filed path to ~3.9x. The historical
-  3.3x figure was a debug-profile measurement.
+- **No GIL.** Python threads map to real OS threads; the GIL is deleted
+  (landed 2026-11-11). Scaling today is modest (the per-statement
+  line-bookkeeping serializer dominates); lock-free per-frame line tracking
+  is the filed path forward. Numbers and the perf ladder live in
+  `docs/primitive-perf-report.md` and gh #196 — not duplicated here.
 - **Byte-exact differential conformance is the exit gate for every phase.**
   Every observable behavior is tested by running the same script under
   CPython 3.14 and under antipythony, then diffing stdout bytes, stderr
@@ -29,9 +28,9 @@ Design choices that define the project:
 - **C extensions are a staged stretch tier (Plan 10).** v1 refuses an import
   that resolves to a C extension with a compile-time error naming the
   module. Plan 10 band S1 (the CPython C-API wrapper: containers, object
-  protocol, error/traceback, hard members — ~250 surfaces) has landed, and
-  pydantic-core imports GREEN; the S2 buffer-protocol tier and the T5
-  structural C-API delta remain.
+  protocol, error/traceback, hard members) has landed and pydantic-core
+  imports GREEN; the S2 buffer-protocol tier and the T5 structural C-API
+  delta remain.
 
 License: Apache-2.0 WITH LLVM-exception. See `LICENSE`,
 `THIRD_PARTY_NOTICES`, and `docs/attribution.md`.
@@ -46,13 +45,12 @@ freely with attribution) by email on 2026-10-16 — the primary evidence is
 archived at `LICENSES/pon-license-grant-email.txt`, license texts in
 `LICENSES/`. Current status: **designs and implementation strategies have
 been studied from pon** (see `docs/pon-study-lowering.md` and
-`docs/pon-study-tier1.md` — lowering shape, inline-cache/OSR/deopt
-architecture); **no pon source code has been vendored into `crates/`
-yet.** When adaptation lands, each derived file carries an attribution
-header ("adapted from pon, Copyright Can Bölük, MIT/Apache-2.0") per
-`plans/antipythony/master.md`, and pon stays cited in `docs/attribution.md`.
-pon is not forked: antipythony diverges by design (WasmGC backend, MMTk
-tracing GC, uv-integrated packaging, dual-backend IR contract).
+`docs/pon-study-tier1.md`); **no pon source code has been vendored into
+`crates/` yet.** When adaptation lands, each derived file carries an
+attribution header per `plans/antipythony/master.md`, and pon stays cited
+in `docs/attribution.md`. pon is not forked: antipythony diverges by design
+(WasmGC backend, MMTk tracing GC, uv-integrated packaging, dual-backend IR
+contract).
 
 Other cited sources (full detail in `docs/attribution.md` and
 `LICENSES/`): monty (MIT) — ap-obj adaptation donor; ruff (MIT) — parser;
@@ -61,184 +59,99 @@ Cranelift/wasmtime; MMTk; CPython stdlib vendored files (PSF-2.0,
 specs (design reference only). Nuitka (AGPL) is a subprocess tool only —
 never vendored or linked.
 
-## Status (as of 2026-11-29, trunk `50aaf65b`)
+## Status (as of 2026-12-08, trunk `cf56b792`)
 
 The project is mid-build, executing a hierarchical plan tree
-(`plans/antipythony/`). The top-level plan is functionally complete: Plans
-00-04 and Plan 10 staged band S1 have landed, terminated by the T3
-pydantic/pydantic_core import GREEN. Remaining work is depth (Plan 02.08
-surface gaps, Plan 05 T4/T5 walls, Plan 10 S2 buffer protocol) and the
-2026-11-27..29 hardening waves described below. Current state:
+(`plans/antipythony/`). The top-level plan is functionally complete
+(Plans 00-04 + Plan 10 band S1, terminated by the T3
+pydantic/pydantic_core import GREEN). Since then the work has been
+hardening waves, a stdlib surface campaign, and the Plan 05 T5 C-extension
+chain. Current state:
 
 | Plan | Scope | Status |
 | --- | --- | --- |
 | 00 Foundation | workspace scaffold, license gates, compat contract, spec pack, conformance harness | COMPLETE |
 | 01 Frontend/IR | parser (ruff wrapper), IR, lowering, verifier | COMPLETE |
-| 02 Native backend | object model, executor, classes, GC, stdlib modules, threading, tier-1 JIT, no-GIL, AoT binary, scheduler | **COMPLETE through 02.09** — tier-1 JIT bench gate PASS (2.07x conservative geomean, floor 1.5x); AoT native binary verified (macOS aarch64); the GIL is deleted (no-GIL swap landed); 02.08 stdlib slice green; 02.10 scheduler stages 2b/2c landed. REMAINING (depth): 02.08-full per the coverage-audit gap list (iter(<genexpr>) wedge, OUT-face spec amendment, ~16 named surface gaps), T121 release re-verify in a quiet window |
-| 03 WASM backend | ap-ir to WasmGC, wasmtime host | **COMPLETE** - 51/51 corpus cases byte-exact (stdout/stderr/rc) through the ap-host CLI in both build profiles; generators/comprehensions/match/try-raise-inside-generators all land via a br_table segment-machine emitter; resumable genexpr fibers; A-3/D6 byte-exactness tolerance WITHDRAWN for the wasm-lowered surface (docs/03-wasm-backend/03.07-report.md) |
-| 04 Packaging | uv integration, CLI, release/install | **COMPLETE** - 04.01/02 (uv fetch + purity + cache), 04.03 (release CI matrix + checksums + install script + fresh-machine smoke), 04.04 (`build --wasm` + `host` verb + docs/run-wasm-anywhere.md), 04.05 (hybrid artifact: native binary with embedded wasm payload, `--emit-wasm` extraction, embedded-host execution) |
-| 05 Ecosystem T2 | pytest gate, tier-2 fixtures | T1 (scrapy) GREEN, T2 (pytest) GREEN; **T3 (hermes-agent) REACH — pydantic + pydantic_core import GREEN**; T4 (fastapi) walls mapped; T5 (comfyui) blocked on full Plan 10 (priced) |
-| 10 C extensions (stretch) | CPython C-API subset | **staged band S1 LANDED** (~250 container/object-protocol/error-tb/hard-member surfaces; pydantic-core probe GREEN, 110-symbol residual landed). REMAINING: S2 buffer-protocol tier (first structural wall), the 47 S2/S4 structural C-API delta for T5, 15 recorded CPython-arm differential divergences |
+| 02 Native backend | object model, executor, classes, GC, stdlib, threading, tier-1 JIT, no-GIL, AoT binary | **COMPLETE through 02.09** (tier-1 bench gate PASS; AoT verified; GIL deleted; 02.10 scheduler 2b/2c landed). Remaining depth: 02.08-full coverage-audit gaps, T121 release re-verify |
+| 03 WASM backend | ap-ir to WasmGC, wasmtime host | **COMPLETE** — corpus byte-exact (stdout/stderr/rc) through the ap-host CLI in both build profiles; byte-exactness tolerance WITHDRAWN for the wasm-lowered surface |
+| 04 Packaging | uv integration, CLI, release/install | **COMPLETE** — uv fetch + purity + cache, release CI matrix, `build --wasm` + `host` verb, hybrid artifact (native binary with embedded wasm payload) |
+| 05 Ecosystem | T1 scrapy, T2 pytest, T3 hermes-agent, T4 fastapi, T5 comfyui/torch | T1 GREEN, T2 GREEN (full gate), T3 REACH (pydantic GREEN), T4 walls mapped, **T5 chain in progress — the numpy import chain** (below) |
+| 10 C extensions (stretch) | CPython C-API subset | **band S1 LANDED** (pydantic-core GREEN). Remaining: S2 buffer-protocol tier, the structural C-API delta for T5, recorded CPython-arm divergences |
 
-### Recent hardening (2026-11-27 .. 2026-11-29)
+### The stdlib surface wave (landed on main, all byte-exact vs CPython 3.14.7)
 
-- **Unsafe-Rust soundness audit** (`.hermes/audits/unsafe-soundness/`):
-  per-site review of all 796 unsafe sites. All 7 UNSOUND findings fixed
-  (select negative-fd stack write, PyMutex_Lock self-deadlock, three
-  exports.rs null/negative guards, capture-point unwind leak); 23 staged
-  `unsafe impl Send/Sync` markers retired to compiler-proven auto traits
-  (the 02.09b flip had already converted the interiors to Mutex/RwLock/
-  atomics); the AoT manifest walk is now alignment-proof.
-- **Bughunt fix waves** (`.hermes/audits/2026-11-29-bughunt-fixall.md`):
-  every open finding from the 2026-11-26/27 bughunt dispositioned — A2/A11
-  (rjust MemoryError, negative-step slice.indices), B2/F1 (lone-surrogate
-  WTF-8 walkers — no more UB abort), C1 (weakref dead-flip on
-  refcount-death), I5 (dotted native-module imports), G1/G3/G8/G10/G12
-  (C-API correctness; G8 removed unsafe), and the wasm residuals (D9
-  dynamic-float repr, D10/D2 bigint limb arithmetic + 3+-limb print, all
-  byte-exact). These land on the integration branch
-  `fixwave-unsafe-soundness`; see that branch's `NEXT-UNSAFE-FIXWAVE.md`.
+A systematic sweep of 62 module faces + 12 core types vs 3.14.7 filed
+gh #206-#246; the fixes have landed: shutil and platform as vendored
+pristine CPython module faces, tempfile, locale (localeconv/nl_langinfo/LC_
+constants), platform, codeop (vendored + tri-state compile seam), random
+(full distributions + SystemRandom + the `_random` C-base surface),
+hashlib (pbkdf2_hmac/scrypt/file_digest via RustCrypto, RFC vectors
+byte-exact), time (process_time/thread_time, tzset, CLOCK_* constants),
+zlib/bz2/lzma version + flush-mode constants, base64 (b32/a85/b85/z85
+families + the legacy CLI band), the operator faces (call/ifloordiv/
+indexOf/is_none/is_not_none + itemgetter), range.count/index, the
+bytes-subclass constructor + memoryview de-alias (gh #249), the real
+memoryview surface, dir() fidelity for builtin types/instances
+(gh #245), format-spec strictness (gh #256/#257), threading module
+completion, and the wholesale-augment importer posture (functools and
+friends served wholesale from the vendored tree).
 
-### What works today
+### The numpy import chain (Plan 05 / T5, in progress)
 
-Parse to IR to verify to execution on FOUR backends: the tier-0 tree
-walker, the tier-1 JIT (typed i64-smi regions, guards, cold twin, background
-tier-up driver, boxed OSR), the AoT object-file pipeline
-(`antipythony build app.py -o app` — a native Mach-O binary that needs no
-interpreter at runtime), and the WasmGC compiler (`antipythony build
---wasm app.py` — a portable sandboxed module runnable via the shipped
-ap-host runner, the `antipythony host` verb, system wasmtime, or a
-browser; `build --hybrid` embeds the wasm payload inside the native
-binary with --emit-wasm extraction). No GIL: threads are real OS
-threads with per-object locking. Generators and genexprs (PEP-342 lazy,
-resumable fiber frames, concurrency-safe), closures, exceptions with
-CPython-format per-instrument tracebacks, classes with MRO and
-metaclasses, match statements, comprehensions, f-strings, dict/list/str
-method surfaces, weakrefs, a tracing collector with safepoint semantics,
-and the full 53-module spec-05 stdlib surface (31 native + 22 vendored,
-stdlib conformance slice 48/48) run differentially against CPython 3.14.
-Unboxed integer lists halve per-element memory (16B -> 8B).
+`import numpy` exec now reaches the ufunc identity-pack band inside
+InitOperators (scalar round 20) — a ~20-round C-API shim campaign
+(`plans/antipythony/05-ecosystem-t2/`, NEXT-T5-SCALAR-R\* records). One
+classified crash remains: numpy's own dtypemeta-wrap memcpy stamps the
+immortal tag byte into a pointer the Pack-discover path calls through;
+the priced fix is the in-memory one-byte patch face at the wire seam
+(round 22, see the R21 session record).
 
-### Measured benefits vs CPython 3.14
+### Known honest gaps (tracked, not papered over)
 
-Full synthesis with sources and measurement conditions:
-`docs/benefits-vs-cpython.md`. Headlines (all byte-exact-gated):
+- `format(spec)` on plain objects is lenient where CPython TypeErrors
+  (blocks enum mixin dispatch) — gh #260.
+- Token-repr divergences vs CPython — `NEXT-PYDIFF.md`.
+- JIT-frame lineno imprecision (tracked).
+- Closure-cell RSS residual (the <512KB/1k fence) pending the
+  PyObject-layout leaf.
+- Pre-Wasm pass bar (Amendment A-3): semantics exact; byte-exactness
+  divergences tracked as GitHub issues, not blocking.
 
-#### Primitive builtin throughput (closing re-run: bytecode mode, 2026-11-28)
+## Measured benefits vs CPython 3.14
 
-Native builtin speed vs CPython 3.14.7, same machine (Mac M2 Ultra, release
-binary freshly built at `e00fcb4`, best-of-5 min, 48 KiB + 1 MiB workloads,
-GB/s throughput). The stored JSON was regenerated in **candidate bytecode
-mode** (`APX_TIER=bytecode`) — 64 rows, **28 PASS / 36 FAIL / 0 ERROR**.
-Source of truth: `tests/bench/primitive/bench_report.json`; the stale
-tree-walker-era narrative is in `docs/primitive-perf-report.md`. Charts:
-`docs/primitive-perf-chart.svg` and
-`docs/fast-path-speedup-vs-cpython.svg` (both regenerated from the JSON by
-the committed generators). Full method, gate status and honest gaps:
-`docs/fast-path-report.md`. Every surface is gated byte-exact vs CPython
-(stdout AND exception text) in both tree0 and bytecode modes.
+Methodology and full data: `docs/benefits-vs-cpython.md`,
+`docs/primitive-perf-report.md`, `docs/fast-path-report.md`,
+`docs/tier1-bench.md`. The perf ladder is tracked in gh #196. A fresh
+consolidated comparative benchmark run (all surfaces, one tree, one
+methodology) is tracked in gh **#267** — do not cite numbers from earlier
+partial campaigns until it lands.
 
-**Fast-path exit gate: PARITY NOT MET (reported, not papered over).** The
-simple mean ratio vs CPython is **3.292x** (>= 1.5x floor PASS; geomean
-1.180x), but all 18 walk-bound rows remain below 1.0x: dict.getitem
-0.205-0.268x, dict.build 0.181-0.192x, `list.sort` 0.112-0.168x,
-`sorted()` 0.811-0.849x, `str.join` 0.193-0.230x, `str.split` 0.451-0.509x,
-`json.loads` 0.289-0.509x. Caveat: most probe hot loops are module-level and
-never dispatch through bytecode (function-shaped helpers do — `[BC-STATS]
-execs=79` on P09); the default tier flip stays a USER GATE.
+Verified structural posture, without stale digits: SIMD base64/binascii
+paths are an order of magnitude faster than CPython-as-shipped; the
+O(n²) iterator-pull and GC-registry bugs behind the old list/dict
+slowdowns are fixed and re-gated; the tier-1 JIT bench gate passed its
+geomean floor; every fast-path surface is gated byte-exact vs CPython
+(stdout AND exception text) in both tree-walker and bytecode modes; and
+the honest-gaps tables in `docs/fast-path-report.md` name the surfaces
+still slower than CPython with their filed levers.
 
-**Antipythony faster than CPython:**
+## Real-software targets
 
-| primitive | antipythony vs CPython |
-|---|---|
-| binascii.a2b_base64 | **13-20x faster** |
-| base64.b64encode | **13-24x faster** |
-| base64.b64decode | **17-24x faster** |
-| binascii.b2a_base64 | **10-12x faster** |
-| zlib.compress | **1.5-7.3x faster** |
-| str.find | **3.3-4.4x faster** |
-| str.upper | **2.9-4.1x faster** |
-| int.from_bytes | **1.8-2.5x faster** |
-| int(str), short decimal strings | **2.3x faster** |
-| zlib.decompress | **1.05-1.4x faster** |
-| binascii.unhexlify | **2.6-3.7x faster** |
-| binascii.hexlify | **1.05-1.2x faster** |
-| json.dumps | **1.06-1.09x faster** |
-| str.replace (1 MiB) | **1.9x faster** |
+The end goal is measured against real software, in tiers: scrapy (T1),
+pytest (T2), hermes-agent (T3), fastapi (T4), comfyui (T5). These targets
+are internal test data only, never published. See `docs/path-to-targets.md`.
 
-Structural wins from the same campaign: building a 100k-element int
-list dropped from 17.6s to 8.2ms (2100x — an O(n²) iterator pull and a
-GC-registry bug); dict build/lookup on 32k int keys dropped from
-~2000-3100x slower to 11-74x slower.
-
-**Still slower than CPython (honest, with filed levers):**
-
-| primitive | vs CPython (bytecode re-run) | known lever |
-|---|---|---|
-| dict.get (bound method) | 0.24-0.28x (was 0.01x tier0) | BoundMethod mint ~1.5µs; function-shaped helpers now bytecode-dispatched |
-| dict.build / getitem / iter (int keys) | 0.18-0.28x (was 0.06-0.14x) | tier-0 walk floor on module-level loops; module-level bytecode entry filed |
-| list.sort | 0.11-0.17x | homogeneous int-compare fast-path arm (filed) |
-| sorted(list[int]) | 0.81-0.85x | improved from 0.36-0.42x; still under 1.0x |
-| str.join | 0.19-0.23x | homogeneous list-of-str bulk join (filed) |
-| json.loads | 0.29-0.51x | registry insert ~985ns/container — batching/nursery filed |
-| str.split | 0.45-0.51x | per-piece allocation |
-| hex()/oct()/bin() | 0.78-0.79x | result-string/Value lifecycle after W7 GC changes |
-| hashlib.sha256 | 0.65-0.85x | OpenSSL crypto-extension backend class |
-| hashlib.md5 | 0.86-0.91x | no aarch64 hw path exists in any Rust crate |
-| str.replace (48 KiB) | 0.99x | small-size dispatch overhead |
-| zlib.decompress(level=6, 48 KiB) | 0.98x | run-to-run noise (1MiB arm 1.36x PASS) |
-
-(int.to_bytes now PASSES at 2.65-3.90x and int(str) @1MiB at 4.33x in the
-bytecode re-run — both were FAIL in the stale tree0 table.)
-
-(b64 encode/decode FAIL rows in the JSON are vs the upstream NEON PR
-#162443 line of 24/14 GB/s — measured on M5 Max hardware; on this M2
-Ultra antipythony is 14-25x faster than CPython-as-shipped.)
-
-
-- Tier-1 JIT: 2.07x conservative geomean over tier-0 (floor 1.5x);
-  int-sum loop 3.20x, int-mul 2.65x (release builds, best-of methodology).
-- No-GIL threading: profile-pinned re-baseline (2026-11-20): release
-  1.05x on a sized 1.4s serial leg, at parity with the 02.09 gate band;
-  the original 3.31x was a debug-profile measurement (debug still shows
-  3.05x); measured 75% bookkeeping overhead means lock-free per-frame
-  line tracking yields ~3.9x release (filed, T121-REBASELINE.md).
-- Unboxed int lists: ~32-36% less memory on 2M-element lists.
-- AoT binary: starts in 0.69x the time of the JIT run path; 17.7 MB,
-  links only libSystem. Hybrid artifact: the same native binary with the
-  wasm module embedded (33 MB release); extraction byte-identical to a
-  fresh build --wasm.
-- WasmGC: 51/51 corpus cases byte-exact (stdout/stderr/rc) vs CPython
-  3.14 pins through the ap-host CLI in both build profiles; startup
-  (time to first output byte) ~39 ms median release; browser smoke
-  verified in Chrome 157 headless (native WasmGC + exception handling).
-- Ecosystem: scrapy 2.19.0 crawls byte-identical to CPython (T1 GREEN);
-  pytest 9.1.1 runs suites verdict-identical (T2 GREEN); 24 CJK codecs at
-  1056/1056 differential parity.
-
-Conformance corpus: pass-rate source of truth is `plans/**/PROGRESS.md`.
-Pre-Wasm pass bar (Amendment A-3): semantics must be exact; byte-exactness
-divergences are tracked as GitHub issues, not blocking.
-
-Real-software targets, current state:
-
-- T1 scrapy 2.19.0: GREEN (2026-10-25). Harness spider + full
-  CrawlerProcess crawl both byte-identical to CPython; native multibyte
-  CJK codecs landed (24 codecs, 1056/1056) unblocking response.text
+- T1 scrapy: GREEN — harness spider + full CrawlerProcess crawl
+  byte-identical to CPython; native multibyte CJK codecs landed
   (docs/t1-gate.md).
-- T2 pytest 9.1.1: GREEN (2026-10-28). pytest.main runs suites
-  verdict-identical with CPython under default config; tier-2 fixtures
-  (tmp_path, monkeypatch, generator fixtures, parametrize) pass.
-- T3 hermes-agent / T4 fastapi: blocked on pydantic-core (Rust extension)
-  — Plan 10.01 survey in flight (wheel symbol scans measured; pydantic-core
-  ships a single .so with zero undefined Py symbols — a pyo3 abi3-style
-  build; report pending).
-- T5 comfyui: blocked on full Plan 10 (torch and friends).
-
-The end goal is measured against real software, in tiers: run scrapy
-(T1), pytest (T2), hermes-agent (T3), fastapi (T4), comfyui (T5).
-These targets are internal test data only, never published. See
-`docs/path-to-targets.md`.
+- T2 pytest: GREEN — pytest.main runs suites verdict-identical under
+  default config; tier-2 fixtures pass; the full gate is green.
+- T3 hermes-agent: REACH — pydantic + pydantic_core import GREEN (the
+  Plan 10 S1 termination gate).
+- T4 fastapi: walls mapped (typing_extensions imports; pydantic-band
+  faces landed with T3).
+- T5 comfyui/torch: in progress — the pure-Py walls are fixed and the
+  chain now runs through the numpy import campaign above.
 
 ## Architecture
 
@@ -253,36 +166,25 @@ crates/
   ap-obj/            Python object model: values, types, dispatch, exceptions
   ap-gc/             GC: heap trait, collector, safepoints (MMTk swap design in docs/)
   ap-run/            tier-0 executor over ap-ir using ap-obj (the correctness baseline)
-  ap-codegen-native/ ap-ir -> Cranelift CLIF -> tier-1 JIT / AoT object files (LANDED)
-  ap-codegen-wasm/   ap-ir -> WasmGC module emitter (COMPLETE: segment-machine generator lowering, 51/51 byte-exact)
-  ap-host/           wasmtime host runner + `ap-host run` CLI + WASI imports + versioned aprt ABI (COMPLETE)
+  ap-codegen-native/ ap-ir -> Cranelift CLIF -> tier-1 JIT / AoT object files
+  ap-codegen-wasm/   ap-ir -> WasmGC module emitter
+  ap-host/           wasmtime host runner + CLI + WASI imports + versioned aprt ABI
   ap-cli/            the `antipythony` binary: run/build/new/add/cache verbs
-  ap-pack/           uv pure-wheel fetch + content-addressed site-packages (Plan 04.01/04.02 landed)
-  ap-conform/        differential conformance runner (spawns CPython, diffs bytes; --impl-binary for AoT)
+  ap-pack/           uv pure-wheel fetch + content-addressed site-packages
+  ap-conform/        differential conformance runner (spawns CPython, diffs bytes)
   xtask/             build tasks: notices generation + drift check
 ```
 
 Pipeline: `Python source -> ap-parse (AST) -> ap-ir (IR) -> verify ->
 ap-run (tier-0) or ap-codegen-native (tier-1 JIT / AoT) or
-ap-codegen-wasm (WasmGC, executed by ap-host or any WasmGC engine)`. Tier-1 must be invisible: any observable difference
-between tier-0 and tier-1 output is a bug.
+ap-codegen-wasm (WasmGC)`. Tier-1 must be invisible: any observable
+difference between tier-0 and tier-1 output is a bug.
 
-Key documents:
-
-- `plans/antipythony/master.md` - the contract. Locked decisions, crate
-  layout, license table, ecosystem tiers.
-- `docs/compat-contract.md` - the CPython 3.14.0 compatibility contract:
-  supported v1 subset, documented divergences, fail-loud rules.
-- `docs/spec/` - the spec pack (S-NN-NN clause ids). The single source of
-  truth for semantics. Test suites are written from it, never from
-  implementation code.
-- `docs/benefits-vs-cpython.md` - measured benefits over CPython 3.14,
-  with sources and measurement conditions.
-- `docs/tier1-bench.md` - the tier-1 bench gate (2.07x geomean, methodology).
-- `docs/aot-binary-gate.md` - the AoT binary gate (sizes, startup, targets).
-- `tests/README.md` - corpus layout and the rules that keep goldens honest.
-- `AGENTS.md` - operational state and durable conventions for
-  agent-driven development on this repo.
+Key documents: `plans/antipythony/master.md` (the contract),
+`docs/compat-contract.md` (v1 subset + divergences), `docs/spec/` (the
+spec pack; single source of truth for semantics), `docs/benefits-vs-cpython.md`,
+`docs/tier1-bench.md`, `docs/aot-binary-gate.md`, `tests/README.md`,
+`AGENTS.md` (operational state).
 
 ## Development quick start
 
@@ -356,9 +258,9 @@ Testability CLIs (each suite drives one; see `tests/README.md`):
 ```
 AGENTS.md                operational state + agent conventions (cross-session memory)
 plans/antipythony/       the plan tree: master.md, per-plan orchestrators + PROGRESS.md
-crates/                  the Rust workspace (13 crates, above)
-docs/                    compat contract, spec pack, design notes, benefits summary, path-to-targets
-tests/                   pytest suites (t01..t16) + differential corpus + lints
+crates/                  the Rust workspace (above)
+docs/                    compat contract, spec pack, design notes, benefits summary
+tests/                   pytest suites + differential corpus + lints
 vendored_stdlib/         pure-Python stdlib files from CPython (PSF-2.0; NOTICE.md)
 LICENSES/                license texts incl. vendored-stdlib notes
 THIRD_PARTY_NOTICES      generated by `cargo run -p xtask -- notices`

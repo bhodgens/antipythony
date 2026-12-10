@@ -45,10 +45,10 @@ allow = [
 # MPL-2.0 is file-level copyleft and normally compatible, but it is denied
 confidence-threshold = 0.93
 
-[[licenses.exceptions]]
-# Documented dev-only exceptions go here. Empty for now.
-allow = []
-crate = ""
+# NOTE: cargo-deny 0.22 REJECTS an exceptions block with an empty crate
+# (deny.toml:51 'expected a valid package specifier', CI 46714226634) —
+# dev-only exceptions would go here as [[licenses.exceptions]] with a real
+# crate = "<name>" line; there are none right now, so the block is omitted.
 
 # FINISHER-SWEEP (2026-11-24): the advisory DB grew 46 RustSec entries
 # against our pinned stack the week this sweep ran. wasmtime 47 is

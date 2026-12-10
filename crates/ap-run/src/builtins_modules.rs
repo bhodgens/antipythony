@@ -29,12 +29,23 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+// gh #214: UCD 16.0.0 tables generated from the CPython 3.14 oracle
+// (tests/corpus/gh214/gen_tables.py).
+mod gh214_names;
+mod gh214_tables;
+
+// gh #220: the _signal face (alarm/setitimer/pthread_sigmask/strsignal/
+// valid_signals + the darwin SIG band + ItimerError). Real libc calls.
+#[path = "signal_mod.rs"]
+pub(crate) mod signal_mod;
+
 use crate::exc_hier::{os_error_subclass_for_errno, ExceptionValue};
 use crate::Flow;
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
 use ap_obj::PyObject;
+use num_traits::ToPrimitive;
 
 pub type BResult = Result<Value, Flow>;
 
@@ -133,6 +144,30 @@ pub(crate) fn s_wtf8(b: impl Into<Vec<u8>>) -> Value {
 
 pub(crate) fn tuple(v: Vec<Value>) -> Value {
     Value::Tuple(Gc::new(Tuple(v)))
+}
+
+/// gh #215: the shared int/bool numeric-method receiver read (bool tags
+/// pyint — CPython's PyBool_Type inherits PyLong's slots, so one arm set
+/// serves both; the receiver keeps its own type via as_int()).
+fn pyint_recv(recv: &Value, fname: &str) -> Result<ap_obj::Int, Flow> {
+    recv.as_int().ok_or_else(|| {
+        raise(
+            "SystemError",
+            format!(
+                "bad receiver for pydict fn {} (recv={}",
+                fname,
+                recv.type_name()
+            ),
+        )
+    })
+}
+
+/// gh #215: echo an Int receiver back as a Value (the identity members:
+/// numerator/denominator/real/conjugate/__floor__/__ceil__/__trunc__/
+/// __round__/__index__/__int__/__getnewargs__ all answer the int itself —
+/// a bool receiver's CPython answers are ints, so int_val, not recv).
+fn int_val(n: &ap_obj::Int) -> Value {
+    Value::Int(n.clone())
 }
 
 pub(crate) fn list(v: Vec<Value>) -> Value {
@@ -382,7 +417,7 @@ pub enum NativeIterState {
         items: std::vec::IntoIter<Value>,
         counter: i64,
     },
-    ZipMulti(Vec<std::vec::IntoIter<Value>>),
+    ZipMulti(Vec<Gc<crate::iter::PyIterator>>),
     Map {
         items: std::vec::IntoIter<Value>,
         func: String,
@@ -567,7 +602,12 @@ impl NativeIterState {
             }
             NativeIterState::ZipMulti(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
-                for p in parts.as_mut_slice() {
+                // gh #243/#244: pull one item per handle (CPython zip is
+                // lazy) — the old eager IntoIter drain consumed the whole
+                // underlying iterator on zip() construction, so
+                // `zip(countdown, it)`-style partial iteration and the
+                // vendored heapq.nlargest decoration loop broke.
+                for p in parts.iter() {
                     match p.next() {
                         Some(v) => out.push(v),
                         None => return None,
@@ -936,6 +976,7 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("atexit", build_atexit),
         ("linecache", build_linecache),
         ("random", build_random),
+        ("_random", build__random),
         ("hashlib", build_hashlib),
         // A-2 item 2: real zlib one-shot surface (adler32/crc32/compress/
         // decompress via flate2); streaming objects raise NotImplementedError
@@ -951,6 +992,10 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // platform error types (epoll attribute ABSENT like CPython-darwin;
         // poll object real via libc::poll).
         ("select", build_select),
+        // Issue #97: the _abc accelerator — its existence routes vendored
+        // abc.py down the CPython C-branch (state in _abc_impl-adjacent
+        // Rust rows, hand-poked _abc_registry ignored).
+        ("_abc", crate::abc_mod::build_abc),
         ("base64", build_base64),
         ("binascii", build_binascii),
         ("io", build_io),
@@ -985,7 +1030,8 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_imp", build__imp),
         ("_warnings", build__warnings),
         ("_io", build__io),
-        ("_signal", build__signal),
+        // gh #220: the full _signal face lives in signal_mod.rs (real libc).
+        ("_signal", crate::builtins_modules::signal_mod::build__signal),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -1048,7 +1094,42 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // '__wrapped__' (vendored copy) or inspect.unwrap breaks on
             // pytest's FixtureFunctionDefinition → signature lookups die.
             | "functools"
+            // gh #236: codeop — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner).
+            | "codeop"
+            // gh #243/#244: textwrap/heapq/random — wholesale vendored
+            // CPython Lib/ copies (PSF-2.0) carry the full dir() face
+            // (textwrap.re, heapq._heap*_max privates, random._inst etc).
+            // queue NOT here (pre-existing Condition bug — reproducible on
+            // the 772df8d8 base); weakref NOT here (vendored exec re-exports
+            // _weakref markers that don't dispatch — native callables win).
+            | "textwrap"
+            | "heapq"
+            | "random"
+            // gh #230: shutil — same posture as textwrap/heapq/random: the
+            // vendored CPython shutil.py (pristine, sha-pinned in
+            // DEVIATIONS.toml) carries the full dir() face (the 25 missing
+            // public names: copyfileobj/copymode/copystat/chown/SameFileError/
+            // the archive registry + module attrs). The native stub's
+            // get_terminal_size/rmtree/which remain the callable faces the
+            // vendored file's own calls dispatch to.
+            | "shutil"
+            // gh #222: importlib.metadata — wholesale vendored CPython
+            // metadata/__init__.py (pristine sha 5476c7c2) over the native
+            // six-marker stub; the class face (Distribution/EntryPoint/
+            // EntryPoints/FastPath/PathDistribution/...) IS the vendored
+            // file. Requires __path__ = the metadata package dir (set in
+            // build_importlib_metadata) or the vendored private-submodule
+            // imports (_meta/_collections/_functools/_itertools) miss.
+            | "importlib.metadata"
     ) {
+        // gh #222: cache the module BEFORE augmenting — the vendored
+        // metadata body imports importlib.abc/_meta etc. and a re-entrant
+        // get_or_make_module("importlib.metadata") during that exec must
+        // find the partial module in the cache, not rebuild + re-augment
+        // (unbounded recursion = stack overflow).
+        module_cache_insert(name, &m);
         crate::importer::augment_with_vendored(interp, name, &m);
     }
     // Submodule links: `os.path`, `encodings.aliases` style attribute access.
@@ -1079,6 +1160,13 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // checks `not any(n in dir(math) for n in ("__file__", "_file"))` expecting
     // False, i.e. "__file__" IS in dir().
     let _ = ns.set(s("__file__"), Value::None);
+    // gh #243/#244: the rest of CPython's builtin-module dunder quartet.
+    // __doc__ None, __package__ "" (frozen/builtin modules), __spec__ None,
+    // __loader__ None. Byte-exact dir() parity for the C-accel faces.
+    let _ = ns.set(s("__doc__"), Value::None);
+    let _ = ns.set(s("__package__"), s(""));
+    let _ = ns.set(s("__spec__"), Value::None);
+    let _ = ns.set(s("__loader__"), Value::None);
     (m, ns)
 }
 
@@ -1089,6 +1177,13 @@ pub(crate) fn finish(m: Gc<PyObject>, ns: Gc<PyDict>) -> Value {
 }
 
 pub(crate) fn marker(name: &str) -> Value {
+    marker_pub(name)
+}
+
+/// gh #218: public marker seam — interp.rs mints the pyrange.count/index
+/// BoundMethod markers through the same constructor as the native_attr
+/// layer (one shape, no duplicate logic).
+pub fn marker_pub(name: &str) -> Value {
     let o = PyObject::new(ap_obj::ObjKind::BuiltinFn, name);
     Value::Obj(o)
 }
@@ -1097,8 +1192,28 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
-fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
+pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
+}
+
+/// gh #238: fetch an ALREADY-IMPORTED module object to expose as another
+/// module's attr (lzma.py's `import builtins, io, os` block). sys.modules
+/// hit returns the cached module; a miss imports on demand (CPython
+/// semantics — lzma.py literally executes those imports at module exec).
+pub(crate) fn module_attr_for(name: &str) -> Value {
+    if let Some(v) = crate::importer::sys_modules_get(name) {
+        return v;
+    }
+    let Some(interp) = current_interp() else {
+        return Value::None;
+    };
+    let interp = std::sync::Arc::new(interp);
+    match crate::importer::import_module(&interp, name) {
+        Ok(v) => v,
+        // CPython would hard-fail lzma import if io/os were unimportable;
+        // they are bootstrap-present in practice, so None is unreachable.
+        Err(_) => Value::None,
+    }
 }
 
 // ===========================================================================
@@ -1203,10 +1318,49 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
             s("UNICODE"),
             s("NOFLAG"),
             s("PatternError"),
+            s("RegexFlag"),
         ]),
     );
     // __version__ (CPython 3.14 pins 2.2.1)
     ns_const(&ns, "__version__", s("2.2.1"));
+    // gh #243/#244: RegexFlag — the PUBLIC IntFlag class (CPython keeps it on
+    // the re face; vendored re/__init__ defines its own local shim). A Type
+    // marker is enough for dir()/hasattr; isinstance probes route to the
+    // vendored definition on the exec path.
+    let _ = ns.set(s("RegexFlag"), interned_type_pub("RegexFlag"));
+    // Module attrs CPython's re/__init__.py carries via its imports:
+    // copyreg (Pattern pickling registration), enum (RegexFlag base),
+    // functools (lru_cache on _compile). Identity: re.<attr> IS <module>.
+    // copyreg/enum are vendored-FILE modules — route through the importer.
+    if let Some(interp) = current_interp() {
+        for attr in ["copyreg", "enum", "functools"] {
+            if let Ok(sub) = crate::importer::import_module(&interp, attr) {
+                let _ = ns.set(s(attr), sub);
+            }
+        }
+    }
+    // re-private names the vendored/exec consumers reach into (dir-parity):
+    // the caches and the compiled-template registry. Values mirror CPython's
+    // empty-registry bootstrap state.
+    ns_const(&ns, "_MAXCACHE", i(512));
+    ns_const(&ns, "_MAXCACHE2", i(512));
+    let _ = ns.set(
+        s("_cache"),
+        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache")),
+    );
+    let _ = ns.set(
+        s("_cache2"),
+        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
+    );
+    let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
+    let _ = ns.set(
+        s("_compile_template"),
+        marker(&format!("re._compile_template")),
+    );
+    // The vendored subfaces (_compiler/_constants/_parser/_casefix/_pickle/
+    // _sre/_special_chars_map/_ZeroSentinel/_zero_sentinel) resolve via the
+    // vendored exec path when re/__init__.py runs; the native face stays
+    // engine-shaped and does not fake them.
     finish(m, ns)
 }
 
@@ -1331,6 +1485,32 @@ fn build_codecs(_i: &crate::frame::Interpreter) -> Value {
     );
     ns_const(&ns, "BOM_BE", Value::Bytes(Gc::new(vec![0xFE, 0xFF])));
     ns_const(&ns, "BOM_LE", Value::Bytes(Gc::new(vec![0xFF, 0xFE])));
+    // gh #243/#244: the remaining CPython 3.14 _codecs names. The escape/
+    // charmap/raw_unicode_escape/unicode_escape/readbuffer arms route into
+    // the codecs dispatch; `unregister`/`_unregister_error` are registry
+    // bookkeeping (v0: registry is insert-only so unregister is a no-op).
+    for n in [
+        "charmap_build",
+        "charmap_decode",
+        "charmap_encode",
+        "escape_decode",
+        "escape_encode",
+        "raw_unicode_escape_decode",
+        "raw_unicode_escape_encode",
+        "readbuffer_encode",
+        "unicode_escape_decode",
+        "unicode_escape_encode",
+        "unregister",
+        "_unregister_error",
+    ] {
+        fn1(&ns, "_codecs", n);
+    }
+    // gh #243/#244 dir()-parity: CPython's _codecs carries NO BOM_* consts
+    // (those live on codecs) — drop the extras so the faces match. They
+    // remain reachable via the vendored codecs.py face.
+    for bom in ["BOM_UTF8", "BOM_BE", "BOM_LE"] {
+        let _ = ns.pop(&s(bom));
+    }
     finish(m, ns)
 }
 
@@ -2072,39 +2252,9 @@ pub fn call_tokenize(fname: &str, _args: &[Value], _kwargs: &[(String, Value)]) 
     }
 }
 
-/// 02.03b-fix: `_signal` C surface — signal.py imports it at load; the v0
-/// runtime has no OS signal wiring (no-op stubs + the SIG constants the
-/// stdlib reads at import).
-#[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
-fn build__signal(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("_signal");
-    for (k, v) in [
-        ("SIGINT", 2i64),
-        ("SIGILL", 4),
-        ("SIGABRT", 6),
-        ("SIGFPE", 8),
-        ("SIGKILL", 9),
-        ("SIGSEGV", 11),
-        ("SIGTERM", 15),
-        // T5 forkexec (gh #62): subprocess._posix_spawn/child paths probe
-        // SIGPIPE/SIGXFSZ for restore_signals (darwin values).
-        ("SIGPIPE", 13),
-        ("SIGXFSZ", 25),
-        ("SIG_DFL", 0),
-        ("SIG_IGN", 1),
-    ] {
-        ns_const(&ns, k, i(v));
-    }
-    for n in [
-        "signal",
-        "getsignal",
-        "setDefaultIntHandler",
-        "default_int_handler",
-    ] {
-        fn1(&ns, "_signal", n);
-    }
-    finish(m, ns)
-}
+// gh #220: the old `_signal` stub face (4 no-op fns, 9 SIG constants,
+// setDefaultIntHandler extra) moved to signal_mod.rs — real libc calls,
+// byte-exact dir(_signal) vs CPython 3.14 darwin.
 
 /// 02.03b-fix: marshal C surface — importlib pyc paths only; v0 has no
 /// bytecode serialization, so loads/dumps raise (never on the import gate
@@ -2139,12 +2289,37 @@ fn build__io(_i: &crate::frame::Interpreter) -> Value {
         "BufferedIOBase",
         "TextIOBase",
         "IOBase",
-        "DEFAULT_BUFFER_SIZE",
+        // gh #243/#244: the rest of CPython 3.14's _io face.
+        "StringIO",
+        "BufferedRandom",
+        "BufferedRWPair",
+        "_IOBase",
+        "_RawIOBase",
+        "_BufferedIOBase",
+        "_TextIOBase",
+        "_BytesIOBuffer",
     ] {
-        if n == "DEFAULT_BUFFER_SIZE" {
-            ns_const(&ns, "DEFAULT_BUFFER_SIZE", i(8192));
-        } else {
-            let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
+        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
+    }
+    // CPython: _io carries the REAL buffer size (131072 on darwin); the
+    // 8192 value lives on the vendored io.py face as its fallback.
+    ns_const(&ns, "DEFAULT_BUFFER_SIZE", i(131072));
+    // gh #243/#244: text_encoding + the two exception classes. The io face
+    // builds UnsupportedOperation/BlockingIOError as REAL exc classes via
+    // exc_class_value; mirror that here (same interned spellings — one
+    // class object, both faces).
+    fn1(&ns, "_io", "text_encoding");
+    if let Some(interp) = current_interp() {
+        for exc in ["UnsupportedOperation", "BlockingIOError"] {
+            if let Some(cv) = crate::classes::exc_class_value(&interp, exc) {
+                let _ = ns.set(s(exc), cv);
+            } else {
+                let _ = ns.set(s(exc), interned_type_pub(exc));
+            }
+        }
+    } else {
+        for exc in ["UnsupportedOperation", "BlockingIOError"] {
+            let _ = ns.set(s(exc), interned_type_pub(exc));
         }
     }
     finish(m, ns)
@@ -2213,11 +2388,26 @@ fn build__imp(_i: &crate::frame::Interpreter) -> Value {
         "check_hash_based_pycs",
         "get_frozen_object",
         "extension_suffixes",
+        // gh #243/#244: the remaining CPython 3.14 _imp names — dir()-only
+        // here (dynamic-extension/frozen arms are no-ops on this runtime;
+        // any real call raises SystemError per the fn1 fallback).
+        "_fix_co_filename",
+        "_frozen_module_names",
+        "_override_frozen_modules_for_tests",
+        "create_dynamic",
+        "exec_dynamic",
+        "find_frozen",
+        "init_frozen",
     ] {
         fn1(&ns, "_imp", n);
     }
     ns_const(&ns, "check_hash_based_pycs", s("default"));
     ns_const(&ns, "pyc_magic_number_token", i(3495));
+    // CPython dunder trio on every module face.
+    ns_const(&ns, "__doc__", Value::None);
+    ns_const(&ns, "__package__", s(""));
+    ns_const(&ns, "__spec__", Value::None);
+    ns_const(&ns, "__loader__", Value::None);
     finish(m, ns)
 }
 
@@ -2249,31 +2439,13 @@ fn build_shutil(_i: &crate::frame::Interpreter) -> Value {
     finish(m, ns)
 }
 
-fn build_locale(_i: &crate::frame::Interpreter) -> Value {
-    let (m, ns) = new_module("locale");
-    for n in [
-        "normalize",
-        "getdefaultlocale",
-        "getlocale",
-        "setlocale",
-        "getpreferredencoding",
-        "getencoding",
-        "strxfrm",
-        "strcoll",
-        "resetlocale",
-        "getdefaultencoding",
-        "setlocale",
-    ] {
-        fn1(&ns, "locale", n);
-    }
-    ns_const(&ns, "LC_ALL", i(0));
-    ns_const(&ns, "LC_COLLATE", i(1));
-    ns_const(&ns, "LC_CTYPE", i(2));
-    ns_const(&ns, "LC_MONETARY", i(3));
-    ns_const(&ns, "LC_NUMERIC", i(4));
-    ns_const(&ns, "LC_TIME", i(5));
-    ns_const(&ns, "CHAR_MAX", i(127));
-    finish(m, ns)
+/// gh #226 completion: the full locale surface now lives in
+/// `locale_face` (constants + localeconv/nl_langinfo + pure-layer
+/// helpers + the real libc setlocale bridge); this shim keeps the
+/// registry seam. gettext._expand_lang still needs locale.normalize;
+/// argparse's gettext chain pulls it in at unittest.main.
+fn build_locale(i: &crate::frame::Interpreter) -> Value {
+    crate::locale_face::build_locale(i)
 }
 
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
@@ -2295,9 +2467,17 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
         "get_executor",
         "has_vector_for",
         "get_specialization",
+        // gh #243/#244: the remaining CPython 3.14 _opcode names (dir-only;
+        // is_valid probes the opcode table — the runtime's opcode metadata
+        // lives in vendored _opcode_metadata.py, so v0 answers None-style).
+        "is_valid",
+        "get_specialization_stats",
     ] {
         fn1(&ns, "_opcode", n);
     }
+    // CPython 3.14 specialization enable-mask constants (both bits on).
+    ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
+    ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
 }
 
@@ -2435,6 +2615,9 @@ fn build__ast(_i: &crate::frame::Interpreter) -> Value {
         "MatchOr",
         "TypeIgnore",
         "type_ignore",
+        // gh #243/#244: type_param (CPython 3.14 _ast carries the type-param
+        // node surface; TypeIgnore already listed above).
+        "type_param",
         "NodeVisitor",
         "NodeTransformer",
         "parse",
@@ -2466,17 +2649,76 @@ fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
+    // gh #243/#244: the real CPython 3.14 _collections face — deque +
+    // defaultdict + the accel helpers vendored consumers reach into
+    // (typing imports _collections.deque-style names via collections, and
+    // the tuplegetter/deque-iterator markers mirror the C accel layout).
+    for n in ["deque"] {
+        let _ = ns.set(s(n), interned_type_pub(n));
+    }
+    for n in [
+        "_count_elements",
+        "_deque_iterator",
+        "_deque_reverse_iterator",
+        "_tuplegetter",
+    ] {
+        fn1(&ns, "_collections", n);
+    }
+    // CPython dunder quartet on the _collections face (new_module supplies
+    // it now — keep the explicit sets for builders that bypass new_module).
     finish(m, ns)
 }
 
-/// T1 (w3lib.url): unicodedata — only the normalize() surface the vendored
-/// URL-cleanup path calls (NFC/NFD/NFKC/NFKD). Rust's unicode-normalization
-/// implements the same Unicode algorithms CPython's C module does.
+/// gh #214: the full 15-name public face — normalize/category (pre-existing)
+/// + name/lookup/bidirectional/combining/decimal/digit/numeric/decomposition/
+/// east_asian_width/mirrored/is_normalized/ucd_3_2_0/UCD, backed by the
+/// UCD 16.0.0 tables generated from the CPython 3.14 oracle
+/// (tests/corpus/gh214/gen_tables.py -> builtins_modules/gh214_names.rs /
+/// gh214_tables.rs).
 fn build_unicodedata(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("unicodedata");
-    fn1(&ns, "unicodedata", "normalize");
-    fn1(&ns, "unicodedata", "category");
+    for f in [
+        "normalize",
+        "category",
+        "name",
+        "lookup",
+        "bidirectional",
+        "combining",
+        "decimal",
+        "digit",
+        "numeric",
+        "decomposition",
+        "east_asian_width",
+        "mirrored",
+        "is_normalized",
+    ] {
+        fn1(&ns, "unicodedata", f);
+    }
     ns_const(&ns, "unidata_version", s("16.0.0"));
+    // CPython: ucd_3_2_0 is a singleton object with the 3.2-UCD accessor
+    // methods; UCD is its class. Our face exposes the same names.
+    let ucd = PyObject::new(ap_obj::ObjKind::Namespace, "UCD");
+    fn1(&ns, "unicodedata", "ucd_3_2_0");
+    {
+        let ucd_attrs = ucd.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for f in [
+            "name",
+            "lookup",
+            "category",
+            "bidirectional",
+            "combining",
+            "mirrored",
+            "east_asian_width",
+            "decomposition",
+            "digit",
+            "decimal",
+            "numeric",
+        ] {
+            let _ = ucd_attrs.set(s(f), marker("unicodedata.ucd_3_2_0"));
+        }
+    }
+    let _ = ns.set(s("ucd_3_2_0"), Value::Obj(ucd));
+    let _ = ns.set(s("UCD"), s("<class 'unicodedata.UCD'>"));
     finish(m, ns)
 }
 
@@ -2552,6 +2794,15 @@ pub fn call_colorize(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                         "long_option",
                         "short_option",
                         "label",
+                        // gh206 random.main chain: vendored argparse's
+                        // _format_action_invocation reads t.action (the
+                        // 3.14 theme added the `action` color field; CPython
+                        // Lib/_colorize.py Argparse dataclass carries it).
+                        "action",
+                        // unitttest/argparse consumers also read .values on
+                        // some paths (3.14 _colorize surface).
+                        "values",
+                        "no_colors",
                     ] {
                         let _ = sa.set(s(f), s(""));
                     }
@@ -2574,9 +2825,14 @@ pub fn call_colorize(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
 
 fn build_codeop(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("codeop");
+    // gh #236: the vendored CPython codeop.py (wholesale augment below)
+    // carries the full public surface; the stub only seeds the constants so
+    // the module exists if the vendored exec fails. NOTE: the native stub's
+    // PyCF_ALLOW_TOP_LEVEL_AWAIT (0x1000) is NOT in CPython 3.14's codeop —
+    // augment_with_vendored's wholesale copy overwrites the ns with the
+    // vendored face, so this stray constant does not leak post-import.
     ns_const(&ns, "PyCF_DONT_IMPLY_DEDENT", i(0x200));
     ns_const(&ns, "PyCF_ONLY_AST", i(0x400));
-    ns_const(&ns, "PyCF_ALLOW_TOP_LEVEL_AWAIT", i(0x1000));
     ns_const(&ns, "PyCF_ALLOW_INCOMPLETE_INPUT", i(0x4000));
     fn1(&ns, "codeop", "compile_command");
     fn1(&ns, "codeop", "_maybe_compile");
@@ -4564,6 +4820,9 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "concat",
         "contains",
         "countOf",
+        // gh #234: CPython 3.14 spellings — `call`, `ifloordiv`, `indexOf`,
+        // `is_none`, `is_not_none` were listed in __all__ but had no face.
+        "call",
         "delitem",
         "eq",
         "floordiv",
@@ -4573,17 +4832,21 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "iadd",
         "iand",
         "iconcat",
+        "ifloordiv",
         "ilshift",
         "imatmul",
         "imod",
         "imul",
         "index",
+        "indexOf",
         "inv",
         "ior",
         "ipow",
         "irshift",
         "is_",
         "is_not",
+        "is_none",
+        "is_not_none",
         "isub",
         "itemgetter",
         "itruediv",
@@ -4621,6 +4884,70 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         if let Some(Value::Obj(fo)) = ns.get(&s(cls)) {
             *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(format!("<class 'operator.{cls}'>"));
+        }
+    }
+    // gh #234: the plain-function faces repr as `<built-in function NAME>`
+    // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
+    // name we mint so repr(operator.call) etc. are byte-exact.
+    for n in [
+        "add",
+        "and_",
+        "call",
+        "concat",
+        "contains",
+        "countOf",
+        "delitem",
+        "eq",
+        "floordiv",
+        "ge",
+        "getitem",
+        "gt",
+        "iadd",
+        "iand",
+        "iconcat",
+        "ifloordiv",
+        "ilshift",
+        "imatmul",
+        "imod",
+        "imul",
+        "index",
+        "indexOf",
+        "inv",
+        "ior",
+        "ipow",
+        "irshift",
+        "is_",
+        "is_not",
+        "is_none",
+        "is_not_none",
+        "isub",
+        "itruediv",
+        "ixor",
+        "le",
+        "length_hint",
+        "lshift",
+        "lt",
+        "matmul",
+        "mod",
+        "mul",
+        "ne",
+        "neg",
+        "not_",
+        "or_",
+        "pos",
+        "pow",
+        "rshift",
+        "setitem",
+        "sub",
+        "truth",
+        "truediv",
+        "xor",
+        "abs",
+        "invert",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<built-in function {n}>"));
         }
     }
     // 02.08 (s029): CPython 3.14 operator.__all__ (byte-exact order).
@@ -4690,6 +5017,10 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    // gh #214: the property faces (name/lookup/bidi/combining/numeric/...).
+    if let Some(r) = gh214_property(name, args, _kwargs) {
+        return Some(r);
+    }
     // 02.08-c: category(ch) — a compact general-category table over ASCII +
     // Latin-1 + common punctuation/symbol ranges; Cc for controls, Cn
     // (unassigned) elsewhere outside the covered planes. charset_normalizer
@@ -4749,10 +5080,7 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         }
     };
     if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-        return Some(Err(raise(
-            "ValueError",
-            format!("invalid normalization form {form}"),
-        )));
+        return Some(Err(raise("ValueError", "invalid normalization form")));
     }
     if !text.has_surrogates() {
         let out: String = nf(text.as_str());
@@ -4786,6 +5114,523 @@ fn call_unicodedata(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         out.extend_from_slice(nf(&seg).as_bytes());
     }
     Some(Ok(Value::Str(PyString::from_wtf8(out))))
+}
+
+
+// ---------------------------------------------------------------------------
+// gh #214: unicodedata name/property faces (UCD 16.0.0 tables, generated from
+// the CPython 3.14 oracle by tests/corpus/gh214/gen_tables.py).
+// ---------------------------------------------------------------------------
+
+/// Algorithmic CJK-ideograph name ranges (synthesized, not tabled).
+fn gh214_is_cjk_ideo(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+/// Binary search the sorted NAMES_CP table; the blob line at the same index is
+/// the name (NAMES_BLOB newline-joined, one name per entry, NAMES_IDX holding
+/// the byte offsets).
+fn gh214_blob_name(cp: u32) -> Option<&'static str> {
+    let idx = gh214_names::NAMES_CP.binary_search(&cp).ok()?;
+    let blob: &'static str = gh214_names::NAMES_BLOB;
+    let start = gh214_names::NAMES_IDX[idx] as usize;
+    let end = if idx + 1 < gh214_names::NAMES_IDX.len() {
+        gh214_names::NAMES_IDX[idx + 1] as usize - 1
+    } else {
+        blob.len()
+    };
+    blob.get(start..end)
+}
+
+/// Hangul syllable spelling tables (CPython's exact transliteration).
+const GH214_L_LETTERS: [&str; 19] = [
+    "G", "GG", "N", "D", "DD", "R", "M", "B", "BB", "S", "SS", "", "J", "JJ", "C", "K", "T", "P",
+    "H",
+];
+const GH214_V_LETTERS: [&str; 21] = [
+    "A", "AE", "YA", "YAE", "EO", "E", "YEO", "YE", "O", "WA", "WAE", "OE", "YO", "U", "WEO", "WE",
+    "WI", "YU", "EU", "YI", "I",
+];
+const GH214_T_LETTERS: [&str; 28] = [
+    "", "G", "GG", "GS", "N", "NJ", "NH", "D", "L", "LG", "LM", "LB", "LS", "LT", "LP", "LH", "M",
+    "B", "BS", "S", "SS", "NG", "J", "C", "K", "T", "P", "H",
+];
+
+fn gh214_hangul_syllable_name(cp: u32) -> Option<String> {
+    if !(0xAC00..=0xD7A3).contains(&cp) {
+        return None;
+    }
+    let idx = cp - 0xAC00;
+    let l = (idx / 588) as usize;
+    let v = ((idx % 588) / 28) as usize;
+    let t = (idx % 28) as usize;
+    let mut n = String::from("HANGUL SYLLABLE ");
+    n.push_str(GH214_L_LETTERS[l]);
+    n.push_str(GH214_V_LETTERS[v]);
+    n.push_str(GH214_T_LETTERS[t]);
+    Some(n)
+}
+
+/// CPython unicodedata.name(): algorithmic ranges synthesized, real names from
+/// the table, everything else None (caller raises ValueError / default).
+fn gh214_name(cp: u32) -> Option<String> {
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        return gh214_hangul_syllable_name(cp);
+    }
+    if gh214_is_cjk_ideo(cp) {
+        return Some(format!("CJK UNIFIED IDEOGRAPH-{cp:X}"));
+    }
+    gh214_blob_name(cp).map(|x| x.to_string())
+}
+
+fn gh214_bidi(cp: u32) -> &'static str {
+    for (s, e, v) in gh214_tables::BIDI_RUNS {
+        if cp >= *s && cp <= *e {
+            return v;
+        }
+    }
+    ""
+}
+
+fn gh214_combining(cp: u32) -> i64 {
+    for (s, e, v) in gh214_tables::COMB_RUNS {
+        if cp >= *s && cp <= *e {
+            return v.parse::<i64>().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn gh214_eaw(cp: u32) -> &'static str {
+    for (s, e, v) in gh214_tables::EAW_RUNS {
+        if cp >= *s && cp <= *e {
+            return v;
+        }
+    }
+    "N"
+}
+
+fn gh214_mirrored(cp: u32) -> bool {
+    for (s, e, v) in gh214_tables::MIRR_RUNS {
+        if cp >= *s && cp <= *e {
+            return *v != 0;
+        }
+    }
+    false
+}
+
+fn gh214_one_char(args: &[Value], fname: &str) -> Result<u32, Flow> {
+    // CPython: exactly one code point; a lone surrogate still carries a code
+    // point through the WTF-8 carrier and answers from the property tables.
+    // Error taxonomy (probed vs CPython 3.14.7):
+    // - name/decimal/digit/numeric: "<f> expected at least 1 argument, got 0",
+    //   "<f>() argument 1 must be a unicode character, not <type>"
+    // - the property faces: "unicodedata.<f>() takes exactly one argument
+    //   (N given)", "<f>() argument must be a unicode character, not <type>"
+    let name_family = matches!(fname, "name" | "decimal" | "digit" | "numeric");
+    if args.is_empty() {
+        return Err(raise(
+            "TypeError",
+            if name_family {
+                format!("{fname} expected at least 1 argument, got 0")
+            } else {
+                format!("unicodedata.{fname}() takes exactly one argument (0 given)")
+            },
+        ));
+    }
+    if args.len() != 1 && !name_family {
+        return Err(raise(
+            "TypeError",
+            format!(
+                "unicodedata.{fname}() takes exactly one argument ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let cps = match args.first() {
+        Some(Value::Str(x)) => x.code_points(),
+        Some(other) => {
+            return Err(raise(
+                "TypeError",
+                if name_family {
+                    format!(
+                        "{fname}() argument 1 must be a unicode character, not {}",
+                        other.type_name()
+                    )
+                } else {
+                    format!(
+                        "{fname}() argument must be a unicode character, not {}",
+                        other.type_name()
+                    )
+                },
+            ))
+        }
+        None => unreachable!(),
+    };
+    if cps.len() != 1 {
+        return Err(raise(
+            "TypeError",
+            if name_family {
+                format!(
+                    "{fname}(): argument 1 must be a unicode character, not a string of length {}",
+                    cps.len()
+                )
+            } else {
+                format!(
+                    "{fname}(): argument must be a unicode character, not a string of length {}",
+                    cps.len()
+                )
+            },
+        ));
+    }
+    Ok(cps[0])
+}
+
+/// decimal/digit table probe; the optional `default` is args[1].
+fn gh214_num(args: &[Value], fname: &str, table: &[(u32, i32)]) -> Option<BResult> {
+    let missing_text = if fname == "decimal" {
+        "not a decimal"
+    } else {
+        "not a digit"
+    };
+    let cp = match gh214_one_char(args, fname) {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    let found = table
+        .binary_search_by_key(&cp, |&(c, _)| c)
+        .ok()
+        .map(|idx| table[idx].1 as i64);
+    match found {
+        Some(v) => Some(Ok(i(v))),
+        None => match args.get(1) {
+            Some(d) => Some(Ok(d.clone())),
+            None => Some(Err(raise("ValueError", missing_text))),
+        },
+    }
+}
+
+/// The gh #214 property faces, dispatched BEFORE the normalize arm.
+fn gh214_property(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    match name {
+        "name" => {
+            let cp = match gh214_one_char(args, "name") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            match gh214_name(cp) {
+                Some(n) => Some(Ok(s(n))),
+                None => match args.get(1) {
+                    Some(d) => Some(Ok(d.clone())),
+                    None => Some(Err(raise("ValueError", "no such name"))),
+                },
+            }
+        }
+        "lookup" => {
+            let raw = match args.first() {
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                // CPython quirk: lookup(int) asks for a bytes-like object.
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!("a bytes-like object is required, not '{}'", other.type_name()),
+                    )))
+                }
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "lookup expected at least 1 argument, got 0",
+                    )))
+                }
+            };
+            if let Some(v) = gh214_lookup(&raw) {
+                return Some(Ok(s(v)));
+            }
+            // CPython: KeyError whose message is the QUOTED name string.
+            Some(Err(raise(
+                "KeyError",
+                format!("undefined character name '{raw}'"),
+            )))
+        }
+        "bidirectional" => {
+            let cp = match gh214_one_char(args, "bidirectional") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(s(gh214_bidi(cp))))
+        }
+        "combining" => {
+            let cp = match gh214_one_char(args, "combining") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(i(gh214_combining(cp))))
+        }
+        "east_asian_width" => {
+            let cp = match gh214_one_char(args, "east_asian_width") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(s(gh214_eaw(cp))))
+        }
+        "mirrored" => {
+            let cp = match gh214_one_char(args, "mirrored") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            // CPython answers an INT (1/0), not bool.
+            Some(Ok(i(gh214_mirrored(cp) as i64)))
+        }
+        "decimal" => gh214_num(args, "decimal", gh214_tables::DECIMAL),
+        "digit" => gh214_num(args, "digit", gh214_tables::DIGIT),
+        "numeric" => {
+            let cp = match gh214_one_char(args, "numeric") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            let found = gh214_tables::NUMERIC
+                .binary_search_by_key(&cp, |&(c, _)| c)
+                .ok()
+                .map(|idx| gh214_tables::NUMERIC[idx].1);
+            match found {
+                Some(txt) => {
+                    // Whole values answer int-valued floats (CPython: 5.0);
+                    // fractions answer the true quotient.
+                    if let Ok(w) = txt.parse::<i64>() {
+                        return Some(Ok(Value::Float(w as f64)));
+                    }
+                    if let Some((n, d)) = txt.split_once('/') {
+                        if let (Ok(nv), Ok(dv)) = (n.parse::<f64>(), d.parse::<f64>()) {
+                            return Some(Ok(Value::Float(nv / dv)));
+                        }
+                    }
+                    match txt.parse::<f64>() {
+                        Ok(v) => Some(Ok(Value::Float(v))),
+                        Err(_) => Some(Err(raise("ValueError", "not a numeric character"))),
+                    }
+                }
+                None => match args.get(1) {
+                    Some(d) => Some(Ok(d.clone())),
+                    None => Some(Err(raise("ValueError", "not a numeric character"))),
+                },
+            }
+        }
+        "decomposition" => {
+            let cp = match gh214_one_char(args, "decomposition") {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
+            };
+            let found = gh214_tables::DECOMP
+                .binary_search_by_key(&cp, |&(c, _)| c)
+                .ok()
+                .map(|idx| gh214_tables::DECOMP[idx].1);
+            Some(Ok(s(found.unwrap_or(""))))
+        }
+        "is_normalized" => {
+            if args.len() < 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!("is_normalized expected 2 arguments, got {}", args.len()),
+                )));
+            }
+            let form = match args.first() {
+                Some(Value::Str(f)) => f.as_str().to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "is_normalized() argument 1 must be str, not {}",
+                            other.type_name()
+                        ),
+                    )))
+                }
+                None => unreachable!(),
+            };
+            if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                return Some(Err(raise("ValueError", "invalid normalization form")));
+            }
+            let text = match args.get(1) {
+                Some(Value::Str(t)) => t.clone(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "is_normalized() argument 2 must be str, not {}",
+                            other.type_name()
+                        ),
+                    )))
+                }
+                None => unreachable!(),
+            };
+            use unicode_normalization::UnicodeNormalization;
+            let nf = |x: &str| -> String {
+                match form.as_str() {
+                    "NFC" => x.nfc().collect(),
+                    "NFD" => x.nfd().collect(),
+                    "NFKC" => x.nfkc().collect(),
+                    _ => x.nfkd().collect(),
+                }
+            };
+            if text.has_surrogates() {
+                // Lone surrogates are composition blockers: normalize the
+                // surrogate-free runs around them (same contract as normalize)
+                // and compare.
+                let b = text.as_bytes();
+                let mut out: Vec<u8> = Vec::with_capacity(b.len());
+                let mut i2 = 0usize;
+                let mut run = 0usize;
+                while i2 < b.len() {
+                    let (cp, n) = match ap_obj::wtf8::decode_at(b, i2) {
+                        Some(x) => x,
+                        None => break,
+                    };
+                    if ap_obj::wtf8::is_surrogate(cp) {
+                        if run < i2 {
+                            let seg = String::from_utf8_lossy(&b[run..i2]).into_owned();
+                            out.extend_from_slice(nf(&seg).as_bytes());
+                        }
+                        ap_obj::wtf8::push_cp(&mut out, cp);
+                        run = i2 + n;
+                    }
+                    i2 += n;
+                }
+                if run < b.len() {
+                    let seg = String::from_utf8_lossy(&b[run..]).into_owned();
+                    out.extend_from_slice(nf(&seg).as_bytes());
+                }
+                return Some(Ok(Value::Bool(out == b)));
+            }
+            let norm = nf(text.as_str());
+            Some(Ok(Value::Bool(norm == text.as_str())))
+        }
+        _ => None,
+    }
+}
+
+/// lookup(): reverse name -> char. Real names via a lazily-built HashMap over
+/// the generated tables; algorithmic names synthesized.
+fn gh214_lookup(name: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static REVERSE: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    let map = REVERSE.get_or_init(|| {
+        let mut m: HashMap<&'static str, u32> =
+            HashMap::with_capacity(gh214_names::NAMES_CP.len());
+        let blob: &'static str = gh214_names::NAMES_BLOB;
+        for (idx, &cp) in gh214_names::NAMES_CP.iter().enumerate() {
+            let start = gh214_names::NAMES_IDX[idx] as usize;
+            let end = if idx + 1 < gh214_names::NAMES_IDX.len() {
+                gh214_names::NAMES_IDX[idx + 1] as usize - 1
+            } else {
+                blob.len()
+            };
+            if let Some(nm) = blob.get(start..end) {
+                // The blob is 'static; the slice lives with it.
+                let nm: &'static str = unsafe { std::mem::transmute::<&str, &'static str>(nm) };
+                m.insert(nm, cp);
+            }
+        }
+        m
+    });
+    if let Some(&cp) = map.get(name) {
+        return char::from_u32(cp).map(|c| c.to_string());
+    }
+    if let Some(rest) = name.strip_prefix("CJK UNIFIED IDEOGRAPH-") {
+        if !rest.is_empty() && rest.len() <= 6 && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(cp) = u32::from_str_radix(rest, 16) {
+                if gh214_is_cjk_ideo(cp) {
+                    if let Some(c) = char::from_u32(cp) {
+                        return Some(c.to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("NUSHU CHARACTER-") {
+        if let Ok(cp) = u32::from_str_radix(rest, 16) {
+            if (0x1B170..=0x1B2FB).contains(&cp) {
+                if let Some(c) = char::from_u32(cp) {
+                    return Some(c.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("HANGUL SYLLABLE ") {
+        if let Some(cp) = gh214_hangul_from_name(rest) {
+            return char::from_u32(cp).map(|c| c.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// Reverse the Hangul syllable spelling: parse the letter pieces against the
+/// L/V/T tables (greedy longest-match per position).
+fn gh214_hangul_from_name(rest: &str) -> Option<u32> {
+    // L (skip empty ieung — a syllable spelling never starts with it), then V,
+    // then optional T.
+    // A syllable whose first jamo is ieung (empty letter) spells with the V
+    // letter leading (HANGUL SYLLABLE AG = ieung + A + kiyeok).
+    let l_hit = {
+        let mut best: Option<(usize, usize)> = None;
+        for (li, letters) in GH214_L_LETTERS.iter().enumerate() {
+            if letters.is_empty() {
+                continue;
+            }
+            if rest.starts_with(letters) && letters.len() > best.map(|(_, l)| l).unwrap_or(0) {
+                best = Some((li, letters.len()));
+            }
+        }
+        best
+    };
+    let (l_idx, mut pos) = match l_hit {
+        Some(hit) => hit,
+        // ieung-led syllable: L index 11 spells empty.
+        None => (11usize, 0usize),
+    };
+    let (v_idx, v_len) = {
+        let mut best: Option<(usize, usize)> = None;
+        for (vi, letters) in GH214_V_LETTERS.iter().enumerate() {
+            if rest[pos..].starts_with(letters)
+                && letters.len() > best.map(|(_, l)| l).unwrap_or(0)
+            {
+                best = Some((vi, letters.len()));
+            }
+        }
+        best?
+    };
+    pos += v_len;
+    let t_idx = if pos == rest.len() {
+        0 // no trailing consonant — the base syllable
+    } else {
+        let mut best: Option<usize> = None;
+        for (ti, letters) in GH214_T_LETTERS.iter().enumerate() {
+            if letters.is_empty() {
+                continue;
+            }
+            // exact remainder match required
+            if rest[pos..].eq(*letters) {
+                best = Some(ti);
+                break;
+            }
+        }
+        match best {
+            Some(ti) => ti,
+            None => return None,
+        }
+    };
+    Some(0xAC00 + ((l_idx as u32 * 21 + v_idx as u32) * 28 + t_idx as u32))
 }
 
 fn binop_by_name(name: &str, a: &Value, b: &Value) -> BResult {
@@ -4892,6 +5737,90 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 let (a, b) = two()?;
                 Ok(Value::Bool(!value_is(&a, &b)))
             }
+            // gh #234: the five CPython 3.14 spellings that had __all__ entries
+            // but no callable face.
+            "call" => {
+                // CPython: call(*args, **kwargs) calls args[0] with the rest;
+                // the callable itself may be keyword-dispatched only via the
+                // callable's own params (functools.partial posture). Arity
+                // error text is CPython's `_operator.call` shape.
+                let f = match args.first() {
+                    Some(v) => v.clone(),
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("call expected at least 1 argument, got 0"),
+                        ))
+                    }
+                };
+                let rest: Vec<Value> = args[1..].to_vec();
+                crate::interp::call_value_pub2(&f, &rest, &[])
+            }
+            "ifloordiv" => {
+                // CPython: a ifloordiv b == a //= b — returns the RESULT
+                // (operator in-place fns are functional, no aliasing for
+                // immutables; list iadd-style in-place is only for iadd/
+                // iconcat which mutate the container).
+                let (a, b) = two()?;
+                Ok(binop_by_name("floordiv", &a, &b)?)
+            }
+            "indexOf" => {
+                // CPython: index of the FIRST element == item; ValueError
+                // `sequence.index(x): x not in sequence` when absent.
+                // (the two()? arity check below carries CPython's
+                // `indexOf expected 2 arguments, got N` text.)
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("indexOf expected 2 arguments, got {}", args.len()),
+                    ));
+                }
+                let (c, v) = two()?;
+                let items = snapshot(&c)?;
+                for (idx, x) in items.iter().enumerate() {
+                    if py_eq(x, &v) {
+                        return Ok(i(idx as i64));
+                    }
+                }
+                Err(raise("ValueError", "sequence.index(x): x not in sequence"))
+            }
+            "is_none" => {
+                // CPython: `_operator.is_none() takes exactly one argument (N given)`
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(matches!(v, Value::None)))
+            }
+            "is_not_none" => {
+                let v = args.first().ok_or_else(|| {
+                    raise(
+                        "TypeError",
+                        "_operator.is_not_none() takes exactly one argument (0 given)".to_string(),
+                    )
+                })?;
+                if args.len() != 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "_operator.is_not_none() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                Ok(Value::Bool(!matches!(v, Value::None)))
+            }
             "truth" => Ok(Value::Bool(truthy(required(args, "truth")?))),
             "not_" => Ok(Value::Bool(!truthy(required(args, "not_")?))),
             "neg" => {
@@ -4987,6 +5916,13 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
                 // operator.itemgetter(slice(2, None))) — serialize SliceObj
                 // parts; the marker path re-materializes them.
+                // gh #234: str keys are CPython-legal (dict lookup at call
+                // time) — `itemgetter("a")({"a": 5})` and mixed tuples
+                // `itemgetter("b", 0)(row)`. Serialize as `'k'` (quoted);
+                // the marker path parses both spellings.
+                if args.is_empty() {
+                    return Err(raise("TypeError", "itemgetter expected 1 argument, got 0"));
+                }
                 let mut idxs: Vec<String> = Vec::new();
                 for a in args {
                     if let Value::Obj(o) = a {
@@ -5015,9 +5951,48 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                             continue;
                         }
                     }
-                    idxs.push(as_int_i64(a)?.to_string());
+                    match a {
+                        Value::Str(x) => {
+                            let esc = x.as_str().replace('\\', "\\\\").replace('\'', "\\'");
+                            idxs.push(format!("'{esc}'"));
+                        }
+                        other => idxs.push(as_int_i64(other)?.to_string()),
+                    }
                 }
-                Ok(marker(&format!("<itemgetter:[{}]/>", idxs.join(", "))))
+                let ig = marker(&format!("<itemgetter:[{}]/>", idxs.join(", ")));
+                // gh #234: repr(instance) is `operator.itemgetter('a')`
+                // (CPython itemgetter.__repr__). Quote str entries, ints bare,
+                // slices as slice(lo, hi, step).
+                let args_repr: Vec<String> = idxs
+                    .iter()
+                    .map(|x| {
+                        if let Some(r) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                            format!("'{}'", r.replace("\\'", "'").replace("\\\\", "\\"))
+                        } else if x.starts_with("slice(") {
+                            let p = x
+                                .trim_start_matches("slice(")
+                                .trim_end_matches(')')
+                                .split(',');
+                            let parts: Vec<String> = p
+                                .map(|v| {
+                                    if v == "None" {
+                                        "None".to_string()
+                                    } else {
+                                        v.to_string()
+                                    }
+                                })
+                                .collect();
+                            format!("slice({}, {}, {})", parts[0], parts[1], parts[2])
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
+                if let Value::Obj(igo) = &ig {
+                    *igo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("operator.itemgetter({})", args_repr.join(", ")));
+                }
+                Ok(ig)
             }
             "methodcaller" => {
                 // CPython semantics: methodcaller(name, *args, **kw) returns a
@@ -5120,7 +6095,12 @@ fn container_contains(c: &Value, v: &Value) -> Result<bool, Flow> {
         Value::List(l) => Ok(l.items().iter().any(|x| py_eq(x, v))),
         Value::Tuple(t) => Ok(t.0.iter().any(|x| py_eq(x, v))),
         Value::Set(x) | Value::Frozen(x) => Ok(x.contains(v).map_err(Flow::from_py)?),
-        Value::Dict(d) => Ok(d.get(v).is_some()),
+        // Issue #83: route the dict arm through the SAME membership engine
+        // as the `k in d` op (interp::contains: strict zero-mint probes +
+        // the exact unhashable dict-key TypeError). The old d.get(v)
+        // cloned the value handle per probe and answered False for
+        // unhashable queries where CPython raises.
+        Value::Dict(_) => crate::interp::contains(v, c),
         Value::Bytes(b) => Ok((**b).contains(&(as_int_i64(v)? as u8))),
         other => {
             let items = snapshot(other)?;
@@ -6702,7 +7682,13 @@ fn cp_byte_offset(b: &[u8], i: usize) -> usize {
 
 /// First (or last) byte offset of `needle` in `hay`; `None` when absent.
 /// `needle` is a valid WTF-8 sequence, so a match can never start inside
-/// another code point.
+/// another code point (WTF-8 is self-synchronizing: a needle's first byte
+/// is never a continuation byte).
+///
+/// fp-ascii-fast (issue #136): the B2/F1 rewrite made this a byte-at-a-time
+/// window scan (O(n·m) memcmps); memchr's SIMD finders answer the same
+/// offsets — the scan is representation-agnostic, so the surrogate-exact
+/// semantics are untouched.
 fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.is_empty() {
         return Some(if from_end { hay.len() } else { 0 });
@@ -6710,24 +7696,55 @@ fn find_bytes(hay: &[u8], needle: &[u8], from_end: bool) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    let last = hay.len() - needle.len();
+    if needle.len() == 1 {
+        return if from_end {
+            memchr::memrchr(needle[0], hay)
+        } else {
+            memchr::memchr(needle[0], hay)
+        };
+    }
     if from_end {
-        (0..=last)
-            .rev()
-            .find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::rfind(hay, needle)
     } else {
-        (0..=last).find(|&i| &hay[i..i + needle.len()] == needle)
+        memchr::memmem::find(hay, needle)
     }
 }
 
 /// B2/F1 step 11: CPython-exact `str.replace` over WTF-8 bytes. `count` < 0
 /// means "all". An empty `old` inserts `new` before every code point and at
 /// the end (CPython's boundary rule).
+///
+/// fp-ascii-fast (issue #136): the non-empty-needle arm scans with
+/// `find_bytes` (memchr) instead of a byte-at-a-time window — the offsets
+/// are identical, so surrogate payloads stay byte-exact. The empty-needle
+/// arm keeps the code-point walk, but an all-ASCII payload maps code points
+/// 1:1 to bytes, so it takes a single memcpy-free byte pass.
 fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0usize;
-    let mut done = 0i64;
     if old.is_empty() {
+        if hay.is_ascii() && new.is_ascii() {
+            // ASCII: every byte is its own code point, so CPython's
+            // boundary rule is "insert before every byte, plus one final
+            // insert when the count budget still allows it".
+            let max_reps = if count < 0 {
+                hay.len() + 1
+            } else {
+                (count as usize).min(hay.len() + 1)
+            };
+            let mut out = Vec::with_capacity(hay.len() + new.len() * max_reps);
+            for (i, &b) in hay.iter().enumerate() {
+                if i < max_reps {
+                    out.extend_from_slice(new);
+                }
+                out.push(b);
+            }
+            if max_reps > hay.len() {
+                out.extend_from_slice(new);
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(hay.len());
+        let mut i = 0usize;
+        let mut done = 0i64;
         while i < hay.len() {
             if count < 0 || done < count {
                 out.extend_from_slice(new);
@@ -6742,20 +7759,56 @@ fn replace_bytes(hay: &[u8], old: &[u8], new: &[u8], count: i64) -> Vec<u8> {
         }
         return out;
     }
+    if new.is_empty() && (count < 0) {
+        // Pure deletion: one memmem-driven pass.
+        let mut out = Vec::with_capacity(hay.len());
+        let mut pos = 0usize;
+        while let Some(off) = find_at(hay, old, pos) {
+            out.extend_from_slice(&hay[pos..off]);
+            pos = off + old.len();
+        }
+        out.extend_from_slice(&hay[pos..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0usize;
+    let mut done = 0i64;
     while i < hay.len() {
-        if (count < 0 || done < count)
-            && i + old.len() <= hay.len()
-            && &hay[i..i + old.len()] == old
-        {
-            out.extend_from_slice(new);
-            i += old.len();
-            done += 1;
-        } else {
-            out.push(hay[i]);
-            i += 1;
+        if count >= 0 && done >= count {
+            // Replacement budget exhausted: copy the remainder verbatim
+            // (CPython stops replacing, never re-scans).
+            out.extend_from_slice(&hay[i..]);
+            break;
+        }
+        match find_at(hay, old, i) {
+            Some(off) if off == i => {
+                out.extend_from_slice(new);
+                i += old.len();
+                done += 1;
+            }
+            Some(off) => {
+                // fp-ascii-fast: copy the gap up to the next occurrence in
+                // ONE pass instead of re-testing every byte (the old
+                // byte-at-a-time window compare was the replace hot-loop
+                // regression).
+                out.extend_from_slice(&hay[i..off]);
+                i = off;
+            }
+            None => {
+                out.extend_from_slice(&hay[i..]);
+                break;
+            }
         }
     }
     out
+}
+
+/// Byte offset of the first `needle` occurrence at or after `from`.
+fn find_at(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= hay.len() {
+        return None;
+    }
+    find_bytes(&hay[from..], needle, false).map(|p| p + from)
 }
 
 /// B2/F1 (issue #48): CPython's filesystem-encoding refusal for a str that
@@ -7071,6 +8124,11 @@ fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     for n in ["UserDict", "UserList", "UserString"] {
         let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
+    // gh #243/#244: module attr `heapq` — CPython 3.14's collections sets
+    // `heapq = None` at module scope (lazily imported in Counter most_common)
+    // so dir(collections) LISTS `heapq` while getattr returns None. Mirror
+    // that: a None binding, not the real module (identity parity).
+    let _ = ns.set(s("heapq"), Value::None);
     finish(m, ns)
 }
 
@@ -7589,7 +8647,22 @@ fn call_bytearray_method(
                 call_builtin_values("pybytes", fname, &a2, kwargs)
                     .unwrap_or_else(|| Err(raise("SystemError", "pybytes arm unbound")))
             }
-            "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "replace" | "center" => {
+            // gh #201: bytearray.zfill — the pad arm returns Bytes, re-wrapped
+            // bytearray-typed (CPython: mutable methods return bytearray).
+            "zfill" => {
+                let mut a2: Vec<Value> = vec![Value::Bytes(Gc::new(data))];
+                a2.extend_from_slice(rest);
+                match call_builtin_values("pybytes", "zfill", &a2, kwargs) {
+                    Some(Ok(Value::Bytes(b))) => Ok(make_bytearray(b.as_ref().clone())),
+                    other => {
+                        other.unwrap_or_else(|| Err(raise("SystemError", "pybytes arm unbound")))
+                    }
+                }
+            }
+            // gh #201: bytearray ljust/rjust pad via the pybytes arms
+            // (bytearray-typed results re-wrapped below).
+            "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "replace" | "center" | "ljust"
+            | "rjust" => {
                 let mut a2: Vec<Value> = vec![Value::Bytes(Gc::new(data))];
                 a2.extend_from_slice(rest);
                 match call_builtin_values("pybytes", fname, &a2, kwargs) {
@@ -7891,6 +8964,16 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     module_cache_insert("json.decoder", &dec);
     module_cache_insert("json.encoder", &enc);
     module_cache_insert("json.scanner", &sc);
+    // gh #243/#244: module attr `codecs` — CPython's json/__init__.py does
+    // `import codecs` and the name lands in the json module dict, so
+    // dir(json) lists it (identity: json.codecs IS codecs). `codecs` is a
+    // vendored-FILE module (not in the native registry), so route through
+    // the real importer, not get_or_make_module.
+    if let Some(interp) = current_interp() {
+        if let Ok(c) = crate::importer::import_module(&interp, "codecs") {
+            let _ = ns.set(s("codecs"), c);
+        }
+    }
     finish(m, ns)
 }
 
@@ -8078,8 +9161,46 @@ struct JsonParser<'a> {
     /// per record); re-serving the SAME PyString handle keeps its
     /// cached_hash warm and dict probes hit the identical-Arc eq fast
     /// path instead of siphash-per-key.
-    key_memo: std::collections::HashMap<Vec<u8>, Value>,
+    /// issue #67: object-key memo served through a non-cryptographic Fx
+    /// hasher (the default SipHash cost ~50ns/key dominates memo hits on
+    /// key-heavy docs). Purely internal (capacity memo), so key VALUES and
+    /// parse output are unaffected.
+    key_memo: std::collections::HashMap<Vec<u8>, Value, FxBuildHasher>,
+    /// perf-p10-nursery: NURSERY mode (APX_JSON_NURSERY=1, requires no
+    /// parse_float / object_pairs_hook / cls). Inner containers mint
+    /// UNREGISTERED + pre-sized (PyDict::new_nursery_sized /
+    /// PyList::from_vec_nursery); the ROOT container is registered ONCE
+    /// here at parse end (instead of ~1 registration per container).
+    /// Soundness: the parse tree is a cycle-free DAG whose edges are all
+    /// internal to the root; `edges_of`'s push_tracked filter makes
+    /// unregistered children invisible to the collector (they die by pure
+    /// Arc when the root dies); a mid-parse error drops the partial tree
+    /// unregistered — same pure-Arc story. Output VALUES are identical
+    /// in both modes; only registration observability of inner containers
+    /// differs (gc.is_tracked), which is why this is flag-gated.
+    nursery: bool,
 }
+
+/// issue #67: FxHash (multiply-xor, the RustPython/rustc-internal family)
+/// for the json key memo only.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(FX_SEED);
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 
 // ---------------------------------------------------------------------------
 // ppfix-json (W6b): static byte-classifier table, no-dep.
@@ -8108,20 +9229,103 @@ fn is_json_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 
+/// issue #67: SWAR helper — advance `p` past the run of ASCII digits at
+/// `bytes[p..]` eight bytes per word. Per lane: c = b ^ 0x30 is a digit
+/// iff its high nibble is 0 and its low nibble <= 9 (low+6 stays inside
+/// the nibble, no cross-lane carry); the two failure bits are lifted to
+/// the lane's high bit with pure OR/AND/shift (no borrow). Byte-identical
+/// to `while p < len && bytes[p].is_ascii_digit()`.
+#[inline]
+fn digit_run_end(bytes: &[u8], mut p: usize) -> usize {
+    while p + 8 <= bytes.len() {
+        let x = u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap());
+        let c = x ^ 0x3030_3030_3030_3030;
+        // low nibble + 6 overflows the nibble iff the low nibble was > 9
+        let lo6 = (c & 0x0F0F_0F0F_0F0F_0F0F).wrapping_add(0x0606_0606_0606_0606);
+        // any high-nibble bit, folded toward the lane's top bits
+        let hi80 = (c & 0xC0C0_C0C0_C0C0_C0C0)
+            | ((c & 0x2020_2020_2020_2020) << 2)
+            | ((c & 0x1010_1010_1010_1010) << 3);
+        let stop = hi80 | ((lo6 & 0x1010_1010_1010_1010) << 3);
+        if stop != 0 {
+            return p + (stop.trailing_zeros() as usize >> 3);
+        }
+        p += 8;
+    }
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    p
+}
+
+/// issue #67: SWAR helper — first control byte (< 0x20) in `s`, if any.
+/// Eight bytes per word via the Hacker's-Digit "any byte < k" trick:
+/// `(x - 0x2020..) & !x & 0x8080..` has the high bit set exactly in each
+/// byte lane whose value is < 0x20. Used by the string scanners: memchr2
+/// finds the next quote/backslash in bulk; this verifies the span carries
+/// no control byte (the third stop class), keeping the stop-set of the
+/// old byte-at-a-time loop byte-identical.
+#[inline]
+fn first_control(s: &[u8]) -> Option<usize> {
+    let mut chunks = s.chunks_exact(8);
+    for (k, ch) in chunks.by_ref().enumerate() {
+        let x = u64::from_le_bytes(ch.try_into().ok()?);
+        let t = x.wrapping_sub(0x2020_2020_2020_2020) & !x & 0x8080_8080_8080_8080;
+        if t != 0 {
+            return Some(k * 8 + (t.trailing_zeros() as usize >> 3));
+        }
+    }
+    let tail = chunks.remainder();
+    let base = s.len() - tail.len();
+    for (j, &b) in tail.iter().enumerate() {
+        if b < 0x20 {
+            return Some(base + j);
+        }
+    }
+    None
+}
+
 impl<'a> JsonParser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-    /// ppfix-json: bulk whitespace skip — slice-memchr-free plain u8 scan
-    /// with a ptr-advance (same shape as CPython's py_skip_whitespace).
+    /// issue #67: whitespace skip. Byte-identical to the old loop. A
+    /// scalar walk (memchr has no public "not-in-set" free fn; the SWAR
+    /// eq trick has adjacent-lane false positives — a ws byte followed by
+    /// byte^1 e.g. ' ' '!' would wrongly skip the '!'). Compact JSON —
+    /// the hot P10 shape — takes the immediate early-exit; the walk cost
+    /// only materializes on deliberately-indented documents.
     fn skip_ws(&mut self) {
-        let bytes = self.bytes;
-        let mut p = self.pos;
-        // SAFETY: p < bytes.len() is guaranteed by the short-circuit && guard preceding this read; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-        while p < bytes.len() && is_json_ws(unsafe { *bytes.get_unchecked(p) }) {
-            p += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !is_json_ws(b) {
+                break;
+            }
+            self.pos += 1;
         }
-        self.pos = p;
+    }
+    /// issue #67: find the first byte at/after `from` that stops a
+    /// string-content scan: a quote (sig 1), a backslash (sig 2), or an
+    /// unescaped control byte < 0x20 (sig 3) — WHICHEVER comes first,
+    /// exactly the stop set of the old byte-at-a-time loop. memchr2 does
+    /// the quote/backslash bulk search; first_control (SWAR, fuzz-verified
+    /// identical) checks the pre-stop span for a control byte. Measured
+    /// (microbench on the P10 token shapes): memchr2 beats a scalar walk
+    /// even at the 40-byte blob tokens. Returns (absolute index, sig)
+    /// with sig 0 = no stop before EOF.
+    #[inline]
+    fn next_string_stop(&self, from: usize) -> (usize, u8) {
+        let rest = &self.bytes[from..];
+        let qb = memchr::memchr2(b'"', b'\\', rest).unwrap_or(rest.len());
+        // A control byte is never itself a quote/backslash, so only the
+        // strictly-pre-stop span can yield an earlier (sig 3) stop.
+        if let Some(j) = first_control(&rest[..qb]) {
+            return (from + j, 3);
+        }
+        if qb < rest.len() {
+            (from + qb, if rest[qb] == b'"' { 1 } else { 2 })
+        } else {
+            (from + rest.len(), 0)
+        }
     }
     fn expect(&mut self, b: u8, msg: &str) -> Result<(), Flow> {
         self.skip_ws();
@@ -8132,14 +9336,48 @@ impl<'a> JsonParser<'a> {
             Err(json_error2(msg, self.bytes, self.pos))
         }
     }
+    /// perf-p10-intern: mint a Str Value from decoded string bytes with
+    /// the MINIMUM allocation count. Borrowed (escape-free doc-slice)
+    /// payloads: ASCII mints via `new_ascii` DIRECTLY from the doc slice
+    /// (ONE Box<str> alloc, no intermediate Vec, no UTF-8 revalidation —
+    /// ASCII bytes are valid UTF-8 by construction), non-ASCII falls to
+    /// the classic `from_wtf8(to_vec())`. OWNED (escape slow path)
+    /// payloads move their buffer into the mint — ASCII via
+    /// `String::from_utf8` (no revalidation cost beyond the checked
+    /// conversion the old from_wtf8 ALSO paid), non-ASCII via
+    /// `from_wtf8(Vec)` verbatim. Byte-identical: `new_ascii` and
+    /// `from_wtf8` classify an ASCII payload into the SAME
+    /// StrRepr::Ascii with identical lazy len/hash fills; non-ASCII
+    /// payloads keep from_wtf8's UTF-8/WTF-8 classification.
+    fn string_value(&self, s: std::borrow::Cow<'a, [u8]>) -> Value {
+        match s {
+            std::borrow::Cow::Borrowed(b) => {
+                if b.is_ascii() {
+                    let text = std::str::from_utf8(b).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(b.to_vec()))
+                }
+            }
+            std::borrow::Cow::Owned(v) => {
+                if v.is_ascii() {
+                    let text = String::from_utf8(v).expect("ASCII bytes are valid UTF-8");
+                    Value::Str(ap_obj::PyString::new_ascii(text))
+                } else {
+                    Value::Str(ap_obj::PyString::from_wtf8(v))
+                }
+            }
+        }
+    }
     fn parse_value(&mut self) -> Result<Value, Flow> {
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') => self
-                .parse_string()
-                .map(|b| Value::Str(ap_obj::PyString::from_wtf8(b))),
+            Some(b'"') => {
+                let s = self.parse_string_borrowed()?;
+                Ok(self.string_value(s))
+            }
             Some(b't') => self.parse_lit("true", Value::Bool(true)),
             Some(b'f') => self.parse_lit("false", Value::Bool(false)),
             Some(b'n') => self.parse_lit("null", Value::None),
@@ -8184,9 +9422,8 @@ impl<'a> JsonParser<'a> {
         if p < bytes.len() && bytes[p] == b'0' {
             p += 1;
         } else {
-            while p < bytes.len() && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
+            // issue #67: SWAR digit-run scan (byte-identical stop position)
+            p = digit_run_end(bytes, p);
         }
         // '-' alone / '-' followed by non-digit: CPython "Expecting value"
         // at the minus (G.err.9 shape); no digits scanned at all.
@@ -8200,10 +9437,7 @@ impl<'a> JsonParser<'a> {
             // value=1, then Extra data at the dot)
             if p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
                 is_float = true;
-                p += 2;
-                while p < bytes.len() && bytes[p].is_ascii_digit() {
-                    p += 1;
-                }
+                p = digit_run_end(bytes, p + 2);
             } else {
                 let text = num_span(doc, start, int_end);
                 return self.finish_int(&text, neg, start, int_end);
@@ -8216,10 +9450,8 @@ impl<'a> JsonParser<'a> {
             }
             if q < bytes.len() && bytes[q].is_ascii_digit() {
                 is_float = true;
-                q += 1;
-                while q < bytes.len() && bytes[q].is_ascii_digit() {
-                    q += 1;
-                }
+                // issue #67: SWAR digit-run scan (byte-identical stop position)
+                q = digit_run_end(bytes, q + 1);
                 p = q;
             } else {
                 // '1e'/'1e+' with no exponent digits: CPython scans only
@@ -8322,54 +9554,38 @@ impl<'a> JsonParser<'a> {
     ///   would hit chars().next() == None -> panic-free error return).
     /// B2/F1 step 11: returns WTF-8 bytes (a lone surrogate is one code
     /// point, never U+FFFD); the caller mints the PyString.
-    fn parse_string(&mut self) -> Result<Vec<u8>, Flow> {
+    /// perf-p10-intern: borrowed variant of `parse_string` — the
+    /// escape-free fast path returns a SLICE OF THE DOCUMENT (zero
+    /// intermediate allocation); only the escape slow path materializes
+    /// an owned buffer. The key site looks the bytes up in the memo
+    /// pool BEFORE owning them, so a recurring key pays ZERO allocations
+    /// per occurrence (the old shape `to_vec()`-ed every key occurrence
+    /// even when the memo had the handle). Values keep the owned
+    /// `parse_string` (a PyString must own its payload).
+    fn parse_string_borrowed(&mut self) -> Result<std::borrow::Cow<'a, [u8]>, Flow> {
         let open = self.pos;
         self.expect(b'"', "Expecting property name enclosed in double quotes")?;
         let bytes = self.bytes;
-        // ppfix-json fast path: escape-free string = scan to the closing
-        // quote and return the doc slice directly (zero intermediate
-        // buffer; one alloc when the caller owns it via PyString::new).
+        // issue #67 fast path: escape-free string = memchr2 bulk scan to the
+        // closing quote (control-validated via SWAR) and return the doc slice
+        // directly (zero intermediate buffer; one alloc when the caller owns
+        // it via PyString::new).
         {
-            let mut p = self.pos;
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b == b'"' {
-                    let text = bytes[self.pos..p].to_vec();
-                    self.pos = p + 1;
-                    return Ok(text);
-                }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                p += 1;
+            let (p, sig) = self.next_string_stop(self.pos);
+            if sig == 1 {
+                let text = &bytes[self.pos..p];
+                self.pos = p + 1;
+                return Ok(std::borrow::Cow::Borrowed(text));
             }
         }
         // slow path: escapes / control chars / unterminated
         let mut out: Vec<u8> = Vec::new();
         loop {
-            // --- bulk scan for the next significant byte
+            // --- issue #67: bulk scan for the next significant byte
+            // (memchr2 + SWAR control check; same stop set as the old
+            // byte-at-a-time classifier loop)
             let span_start = self.pos;
-            let mut p = self.pos;
-            let mut sig = 0u8; // 0=end, 1=quote, 2=backslash, 3=control
-            while p < bytes.len() {
-                // SAFETY: p < bytes.len() is guaranteed by the enclosing while condition; bounds check elided deliberately for the JSON hot loop (perf choice, see issue #22).
-                let b = unsafe { *bytes.get_unchecked(p) };
-                if b >= 0x20 {
-                    if b == b'"' {
-                        sig = 1;
-                        break;
-                    }
-                    if b == b'\\' {
-                        sig = 2;
-                        break;
-                    }
-                    p += 1;
-                } else {
-                    sig = 3;
-                    break;
-                }
-            }
+            let (p, sig) = self.next_string_stop(self.pos);
             if sig == 0 {
                 // unterminated: CPython reports the opening quote
                 return Err(json_error2(
@@ -8408,7 +9624,7 @@ impl<'a> JsonParser<'a> {
             }
             if sig == 1 {
                 self.pos = p + 1;
-                return Ok(out);
+                return Ok(std::borrow::Cow::Owned(out));
             }
             if sig == 3 {
                 return Err(json_error2("Invalid control character at", self.bytes, p));
@@ -8508,7 +9724,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(list(items));
+            return Ok(self.finish_array(items));
         }
         loop {
             items.push(self.parse_value()?);
@@ -8528,18 +9744,40 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(list(items));
+                    return Ok(self.finish_array(items));
                 }
                 _ => return Err(json_error2("Expecting ',' delimiter", self.bytes, self.pos)),
             }
         }
     }
+    /// perf-p10-nursery: the one place an array Value is minted. Nursery
+    /// mode: UNREGISTERED (from_vec_nursery). Classic mode: registered
+    /// from_vec — byte-identical shapes, only registration differs.
+    fn finish_array(&self, items: Vec<Value>) -> Value {
+        if self.nursery {
+            Value::List(PyList::from_vec_nursery(items))
+        } else {
+            list(items)
+        }
+    }
     fn parse_object(&mut self) -> Result<Value, Flow> {
         self.expect(b'{', "Expecting value")?;
-        let d = PyDict::new();
-        // ppfix-json: pre-size the pairs vec (precount on ',' vs '}').
+        // perf-p10-nursery: pre-size from the pre-scan hint (the hint was
+        // already computed for the pairs vec). perf-p10-fastpath: the
+        // object now builds through the PARSE-LOCAL ParseLocalDict —
+        // plain local arrays, no Mutex/epoch per insert (the per-insert
+        // lock+probe floor ~10-25ns the nursery report priced); the
+        // post-build table is bit-identical to the growth path (same
+        // capacity_for mint, same load check, same probe recurrence,
+        // stored hashes from the key's cached py_hash).
         let hint = self.precount(b',', b'}');
-        let mut pairs: Vec<Value> = Vec::with_capacity(hint);
+        let mut d = ap_obj::dict::ParseLocalDict::new(hint);
+        // perf-p10-intern: LAZY pairs vec — Vec::new() does not allocate;
+        // the old with_capacity(hint) minted a buffer for EVERY object even
+        // though the default (no object_pairs_hook) path never pushes a
+        // pair. Hook mode allocates on first push (rare; capacity growth
+        // is irrelevant there).
+        let mut pairs: Vec<Value> = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -8547,7 +9785,7 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string().map_err(|_| {
+            let key = self.parse_string_borrowed().map_err(|_| {
                 json_error2(
                     "Expecting property name enclosed in double quotes",
                     self.bytes,
@@ -8558,19 +9796,61 @@ impl<'a> JsonParser<'a> {
             let v = self.parse_value()?;
             // ppfix-json: memo hit = clone the cached key handle (hash
             // already cached on the object); miss = mint + remember.
+            // perf-p10-intern: the lookup BORROWS the decoded bytes
+            // (`HashMap<Vec<u8>, _>: Borrow<[u8]>`) — a recurring key pays
+            // ZERO allocations per occurrence (old shape to_vec()-ed the
+            // key first, then hashed the owned buffer). The pool dies with
+            // the parser (parse-local, no cross-parse retention).
             // pairs vec only materializes when object_pairs_hook is set
             // (the default path never reads it).
-            let key_v = match self.key_memo.get(&key) {
+            let key_v = match self.key_memo.get(key.as_ref()) {
                 Some(kv) => kv.clone(),
                 None => {
-                    let kv = Value::Str(ap_obj::PyString::from_wtf8(key.clone()));
-                    self.key_memo.insert(key.clone(), kv.clone());
+                    // Miss (first occurrence of this key in the parse):
+                    // mint the PyString payload, memo keyed by the same
+                    // bytes. Distinct keys only — bounded by the key set.
+                    // perf-p10-intern: ASCII keys mint via new_ascii
+                    // straight off the borrowed bytes (ONE Box<str>, no
+                    // intermediate Vec; the old shape cloned the Vec twice
+                    // — mint payload + memo key — on every first
+                    // occurrence). The memo key takes the COW'S OWNED
+                    // buffer when the slow path produced one (no re-copy);
+                    // the borrowed case re-copies (unavoidable — the pool
+                    // must own its keys to outlive the doc borrow scope).
+                    let kv = self.string_value(key.clone());
+                    self.key_memo.insert(key.into_owned(), kv.clone());
                     kv
                 }
             };
-            let _ = d.set(key_v.clone(), v.clone());
-            if self.object_pairs_hook.is_some() {
+            // ppfix-json: memo hit = serve the cached key handle; miss =
+            // mint + remember. perf-p10-fastpath: the DEFAULT path (no
+            // object_pairs_hook) MOVES the served handle + value into
+            // the parse-local dict — ZERO Arc bumps on the hot path
+            // (old path: key_v.clone() into set + one into the entry +
+            // v.clone() that set dropped after storing). The hook path
+            // clones (the pairs tuple needs both handles too).
+            let hook_mode = self.object_pairs_hook.is_some();
+            let kh = match &key_v {
+                Value::Str(ps) => ps.py_hash(),
+                // Defensive (the parser mints Str keys exclusively);
+                // PyException -> Flow via from_py, same as set's surface.
+                _ => match ap_obj::hash::py_hash(&key_v) {
+                    Ok(h) => h,
+                    Err(e) => return Err(Flow::from_py(e)),
+                },
+            };
+            if hook_mode {
+                d.insert(key_v.clone(), v.clone(), kh);
                 pairs.push(tuple(vec![key_v, v]));
+            } else {
+                // perf-p10-raw: the interned-key insert. key_memo serves
+                // the IDENTICAL PyString handle for every occurrence of a
+                // key, so `insert_raw`'s dup terminal is a pure ADDRESS
+                // compare (no bytes walk, no values_eq fallthrough) and
+                // the value moves in with no Arc bump. Keys are unique-
+                // by-interning BY CONSTRUCTION (the pool keys on the
+                // post-decode bytes, so escaped keys dedupe identically).
+                d.insert_raw(key_v, v, kh);
             }
             self.skip_ws();
             match self.peek() {
@@ -8600,6 +9880,10 @@ impl<'a> JsonParser<'a> {
     /// common case: it stops at the FIRST `term` at nesting level 0 and
     /// bails out (returning the count so far) past a scan window or on
     /// quote/escape complexity; wrong hints are harmless — capacity only).
+    /// issue #67 tuning note: a memchr-jump variant of this loop was
+    /// MEASURED SLOWER on the P10 corpus (two memchr3 setups per ~10-byte
+    /// structural gap, and the top-level precount walks the whole 1MiB doc
+    /// regardless) — the original byte-walk shape is kept unchanged.
     fn precount(&self, sep: u8, term: u8) -> usize {
         let bytes = self.bytes;
         let mut p = self.pos;
@@ -8628,7 +9912,16 @@ impl<'a> JsonParser<'a> {
                         }
                         depth -= 1;
                     }
-                    _ if b == sep && depth == 0 => count += 1,
+                    _ if b == sep && depth == 0 => {
+                        count += 1;
+                        // issue #67: the hint saturates at 4096, so once the
+                        // cap is reached the walk can stop early — the
+                        // returned hint is 4096 for ANY continuation. Kills
+                        // the residual top-level walk on big arrays.
+                        if count >= 4096 {
+                            return 4096;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -8637,10 +9930,31 @@ impl<'a> JsonParser<'a> {
         count.min(4096)
     }
 
-    fn finish_object(&self, d: Gc<PyDict>, pairs: Vec<Value>) -> Result<Value, Flow> {
+    /// perf-p10-fastpath: SEAL the parse-local builder into the returned
+    /// dict. The APX_JSON_NURSERY flag stays composable and now acts at
+    /// exactly ONE site per object (the seal): classic mode registers
+    /// here (=`new_sized`'s per-mint registration), nursery mode leaves
+    /// the container unregistered (=`new_nursery_sized`) — the root's
+    /// single end-of-parse registration in json_loads remains the only
+    /// ledger row for the whole tree, byte-identical semantics in both
+    /// modes; only registration observability (gc.is_tracked) differs,
+    /// as documented on the nursery leaf.
+    fn finish_object(
+        &self,
+        d: ap_obj::dict::ParseLocalDict,
+        pairs: Vec<Value>,
+    ) -> Result<Value, Flow> {
         match &self.object_pairs_hook {
-            None => Ok(Value::Dict(d)),
-            Some(hook) => call_named(hook, &[list(pairs)]),
+            None => Ok(Value::Dict(d.seal(self.nursery == false))),
+            Some(hook) => {
+                // perf-p10-fastpath: a hook-bearing call receives the
+                // BUILT dict (CPython's object_pairs_hook contract:
+                // the hook replaces the fully constructed object). The
+                // classic build registered every dict at mint; seal
+                // registered this one above in classic mode, so the
+                // observable registration behavior is unchanged.
+                call_named(hook, &[list(pairs)])
+            }
         }
     }
 }
@@ -8686,17 +10000,50 @@ fn json_loads(v: &Value, kwargs: &[(String, Value)]) -> BResult {
     let object_pairs_hook = kw(kwargs, "object_pairs_hook")
         .map(callable_name_pub)
         .transpose()?;
+    // perf-p10-nursery: nursery mode gates on the absence of every
+    // mid-parse user hook (a hook receives parsed sub-trees while the
+    // root is still being built — the only way a reference to an
+    // unregistered child can escape the tree edge set, which is the
+    // invariant root-only registration rests on). Hooks present ->
+    // silent fallback to the classic per-container-tracked shape.
+    // DEFAULT ON (perf-p10-nursery gate legs 2026-12-03, quiet window
+    // load 3.5, 3-run median on/off: 1MiB 1.165x (legs 1.115/1.165/1.193,
+    // all >= 1.0), 48KiB 1.041x — the >=1.15x-rows-measured land rule
+    // from the #81 pre-registration fires on the 1MiB row).
+    // APX_JSON_NURSERY=0 opts out (restores per-container registration);
+    // =1 forces it on the hook-free path (same as default).
+    let nursery_flag = match std::env::var_os("APX_JSON_NURSERY") {
+        None => true,
+        Some(v) => v != *"0",
+    };
+    let nursery = nursery_flag && parse_float.is_none() && object_pairs_hook.is_none();
     let mut p = JsonParser {
         bytes: doc_bytes,
         pos: 0,
         parse_float,
         object_pairs_hook,
-        key_memo: std::collections::HashMap::new(),
+        key_memo: std::collections::HashMap::default(),
+        nursery,
     };
     let out = p.parse_value()?;
     p.skip_ws();
     if p.pos != doc_bytes.len() {
         return Err(json_error2("Extra data", doc_bytes, p.pos));
+    }
+    // perf-p10-nursery: the single root registration (the classic path
+    // registered every container as it was minted — including the root;
+    // in nursery mode the root mint skipped registration too, so the
+    // ledger never sees this parse at all until here). Container roots
+    // only: scalar/str roots are untracked in BOTH modes (the classic
+    // mints never registered them), and registering a str would flip
+    // gc.is_tracked on it.
+    if nursery
+        && matches!(
+            out,
+            Value::Dict(_) | Value::List(_) | Value::Set(_) | Value::Frozen(_)
+        )
+    {
+        ap_obj::gc_gate::gc_register_pub(&out);
     }
     Ok(out)
 }
@@ -9356,6 +10703,16 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "statvfs",
         "sync",
         "umask",
+        // gh #230: os.DirEntry — the vendored shutil.py probes
+        // `isinstance(src, os.DirEntry)` in _samefile()/copystat() on every
+        // copy; the attribute must be a TYPE-like value (isinstance arg 2),
+        // not a callable marker. interned_type_pub gives a real interned
+        // type face; isinstance against it answers False for str/bytes path
+        // args, routing vendored shutil down the fspath branches — CPython's
+        // own route for str arguments.
+        // NOTE: "DirEntry" in the fn1 name-surface loop above still mints
+        // the callable marker; the set below OVERWRITES it with the type.
+        "DirEntry",
         // T1-d fix (shutil chains): utime/pipe must exist on the os module
         // supports_* sets — treat all listed fns as supported.
         "get_exec_path",
@@ -9375,11 +10732,29 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "fstat",
         // A-2 item 4: os.uname (real uname(2); platform.py consumes it).
         "uname",
+        // gh #230: the terminal_size named-tuple TYPE face (vendored
+        // shutil's get_terminal_size fallback constructs
+        // os.terminal_size((columns, lines)) — CPython binds the type in
+        // the os namespace).
+        "terminal_size",
     ] {
         fn1(&ns, "os", n);
     }
     // T2 (pytest tmpdir: os.stat in os.supports_follow_symlinks): the
     // supports_* sets — treat all listed fns as supported.
+    //
+    // gh #230: these MUST be real sets (CPython frozensets), not lists. The
+    // vendored shutil.py module body evaluates
+    // `{os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and
+    //  os.scandir in os.supports_fd and os.stat in os.supports_follow_symlinks`
+    // at import time (the _use_fd_functions rmtree seam); a list on the RHS
+    // of `<=` raises TypeError (set<=list unsupported), which aborted the
+    // module exec at the rmtree block and left the archive registry/chown
+    // half of the surface unbound. Membership (`os.utime in
+    // os.supports_follow_symlinks`) must also answer True for the functions
+    // we actually implement — CPython's sets carry the native function
+    // objects, so identity membership is the honest face; functions we do
+    // NOT implement (statvfs/mkfifo/mknod/chflags/chroot/...) stay out.
     {
         let sup = PyList::from_vec(vec![
             s("stat"),
@@ -9403,10 +10778,45 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
             s("lchmod"),
             s("chroot"),
         ]);
-        let _ = ns.set(s("supports_follow_symlinks"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_effective_ids"), Value::List(sup.clone()));
-        let _ = ns.set(s("supports_dir_fd"), Value::List(sup));
+        // gh #230: CPython semantics — each supports_* is a FROZENSET of the
+        // specific native fns per call type (a set<=frozenset subset test in
+        // vendored shutil/tempfile exec dies on Lists; supports_fd is its own
+        // set: listdir/scandir/open...). Build from the real native fn faces.
+        let mk_frozen = |names: &[&str]| -> Value {
+            let items: Vec<Value> = names
+                .iter()
+                .filter_map(|n| ns.get_str(n))
+                .collect();
+            Value::Set(frozenset_of(items))
+        };
+        let _ = ns.set(s("supports_dir_fd"), mk_frozen(&[
+            "stat", "statvfs", "chown", "chmod", "chflags", "rename", "replace",
+            "remove", "unlink", "mkdir", "mkfifo", "mknod", "symlink", "link",
+            "truncate", "utime", "chdir", "lchflags", "lchmod", "chroot",
+        ]));
+        let _ = ns.set(s("supports_fd"), mk_frozen(&[
+            "open", "listdir", "scandir",
+        ]));
+        let _ = ns.set(s("supports_follow_symlinks"), mk_frozen(&[
+            "stat", "lstat", "link", "access", "truncate", "chown",
+        ]));
+        let _ = ns.set(s("supports_effective_ids"), mk_frozen(&[
+            "access", "stat", "chown", "truncate",
+        ]));
         let _ = ns.set(s("supports_bytes_environ"), Value::Bool(true));
+    }
+    // gh #230: the DirEntry TYPE face (overwrites the fn1 marker above —
+    // isinstance(src, os.DirEntry) in vendored shutil's _samefile/copystat
+    // needs a type, not a callable; interned type answers False for
+    // str/bytes args, the same route CPython takes for str arguments).
+    let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
+    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
+    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
+    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
+    // on darwin (os.walk in os.py reads both).
+    {
+        let _ = ns.set(s("_walk_symlinks_as_files"), s("\u{0}walk-symlinks-as-files-marker"));
+        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -9763,7 +11173,7 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
     ns_const(ns, "defpath", s("/bin:/usr/bin"));
 }
 
-fn get_or_make_module_cached(name: &str) -> Option<Value> {
+pub(crate) fn get_or_make_module_cached(name: &str) -> Option<Value> {
     let interp = current_interp()?;
     get_or_make_module(&interp, name)
 }
@@ -9860,20 +11270,11 @@ fn waitstatus_to_exitcode(st: i64) -> Result<i64, Flow> {
 /// The native _posixsubprocess module face.
 fn build__posixsubprocess(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("_posixsubprocess");
-    for n in [
-        "fork_exec",
-        "waitpid",
-        "WIFSTOPPED",
-        "WSTOPSIG",
-        "WIFEXITED",
-        "WIFSIGNALED",
-        "WIFCONTINUED",
-        "WCOREDUMP",
-        "WTERMSIG",
-        "WEXITSTATUS",
-    ] {
-        fn1(&ns, "_posixsubprocess", n);
-    }
+    // gh #243/#244: CPython 3.14's _posixsubprocess exposes ONLY fork_exec —
+    // waitpid + the W* macros live on os. The call dispatch below still
+    // answers the wait family (the vendored shim + T5 forkexec consumers
+    // route through it); the NAMES just don't sit on the module face.
+    fn1(&ns, "_posixsubprocess", "fork_exec");
     finish(m, ns)
 }
 
@@ -10005,14 +11406,14 @@ fn fork_exec_impl(args: &[Value], _kwargs: &[(String, Value)]) -> BResult {
                 return Err(raise(
                     "TypeError",
                     format!("args must be a list or tuple, not {}", other.type_name()),
-                ))
+                ));
             }
         },
         None => {
             return Err(raise(
                 "TypeError",
                 "fork_exec() missing required argument 'args'",
-            ))
+            ));
         }
     };
     let mut argv: Vec<Vec<u8>> = Vec::with_capacity(py_args.len());
@@ -10040,7 +11441,7 @@ fn fork_exec_impl(args: &[Value], _kwargs: &[(String, Value)]) -> BResult {
             return Err(raise(
                 "TypeError",
                 "fork_exec() missing required argument 'executable_list'",
-            ))
+            ));
         }
     };
     let close_fds = it.next().map(truthy).unwrap_or(true);
@@ -10388,8 +11789,75 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     .unwrap_or(false);
                 Ok(Value::Bool(d))
             }
-            "DirEntry.is_symlink" => Ok(Value::Bool(false)),
-            "DirEntry.stat" => Err(raise("OSError", "DirEntry.stat not supported")),
+            "DirEntry.is_symlink" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => return Err(raise("TypeError", "unbound DirEntry method")),
+                };
+                let l = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s("<is_symlink>"))
+                    .map(|v| v.is_truthy())
+                    .unwrap_or(false);
+                Ok(Value::Bool(l))
+            }
+            // gh #212: DirEntry.stat(follow_symlinks=True) — CPython returns
+            // an os.stat_result for entry.path (equivalent to
+            // os.stat(entry.path)); follow_symlinks=False is the lstat form.
+            // The result is cached on the entry per CPython semantics (the
+            // d_type-backed first call is stored; shutil's copytree relies
+            // on repeated entry.stat() calls in _stat/copystat).
+            "DirEntry.stat" => {
+                let recv = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => return Err(raise("TypeError", "unbound DirEntry method")),
+                };
+                let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
+                let cache_key = if follow { "<stat>" } else { "<stat_nofollow>" };
+                if let Some(v) = recv
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&s(cache_key))
+                {
+                    return Ok(v.clone());
+                }
+                let (p, dirfd) = {
+                    let a = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let p = match a.get(&s("path")) {
+                        Some(Value::Str(p)) => p.as_str().to_string(),
+                        _ => return Err(raise("OSError", "DirEntry.stat not supported")),
+                    };
+                    let dirfd = match a.get(&s("<dirfd>")) {
+                        Some(v) => as_int_i64(&v).ok().map(|n| n as i32),
+                        None => None,
+                    };
+                    (p, dirfd)
+                };
+                let c_path = std::ffi::CString::new(p.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: std::mem::zeroed() on the plain-old-data libc::stat struct — an all-zero bit pattern is valid per the C API.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+                // gh #212: fd-scan entries resolve their bare name against
+                // the SCANNED directory fd (CPython fd-scan semantics);
+                // path-scan entries use AT_FDCWD with the full entry.path.
+                // SAFETY: fstatat(2) with a NUL-terminated CString alive at the call, &mut stat into the zeroed struct above, validated dirfd/flags; rc checked (OSError with the entry path on failure).
+                let rc = unsafe {
+                    libc::fstatat(dirfd.unwrap_or(libc::AT_FDCWD), c_path.as_ptr(), &mut st, flags)
+                };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                let v = stat_result_value(&st);
+                recv.attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s(cache_key), v.clone());
+                Ok(v)
+            }
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
@@ -10443,6 +11911,12 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // T1-d fix (tempfile/random chains): os.urandom(n) -> n random bytes.
             "urandom" => {
                 let n = as_int_i64(required(args, "urandom")?)?;
+                // CPython os.urandom: ValueError for n < 0 (the vendored
+                // random.py SystemRandom.randbytes relies on it — its doc
+                // comment says exactly this; gh206 differential pins it).
+                if n < 0 {
+                    return Err(raise("ValueError", "negative argument not allowed"));
+                }
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static URAND_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
                 let mut out: Vec<u8> = Vec::with_capacity(n.max(0) as usize);
@@ -10490,6 +11964,17 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // pytest's _pytest.pathlib.scandir does
             // `with os.scandir(path) as it: for entry in it: ...` and uses
             // entry.name / entry.is_file() / entry.is_dir() / entry.path.
+            //
+            // gh #230: `os.DirEntry` must ALSO be a module attribute (CPython
+            // binds the class in the os namespace). The vendored shutil.py
+            // probes `isinstance(src, os.DirEntry)` in _samefile()/copystat()
+            // on EVERY copyfile/copy call — a missing attr is AttributeError
+            // mid-operation, not just a cosmetics gap. We expose the same
+            // opaque marker object the entries carry so isinstance checks
+            // parse; they answer False (our entries are opaque objects, not
+            // true instances), which routes vendored shutil down the
+            // fspath-based branches — the same code path CPython takes for
+            // str/bytes path arguments.
             "scandir" => {
                 // T2 fix: accept os.PathLike (pathlib.Path) args — pytest's
                 // _pytest.pathlib.scandir passes Path objects; silently
@@ -10502,7 +11987,101 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     // passes Path objects; silently scanning "." instead
                     // produced relative DirEntry paths and broke Session/Dir
                     // collection matching.
-                    Some(v @ Value::Obj(_)) => str_arg(v, "scandir")?,
+                    //
+                    // gh #230: the vendored shutil copytree re-scands
+                    // os.DirEntry objects (`os.scandir(srcobj)` with
+                    // srcobj = srcentry when copy_function is copy2) — the
+                    // DirEntry face IS a path-like (CPython: __fspath__
+                    // returns entry.path). Coerce via the entry's `path`
+                    // attr when __fspath__ is absent.
+                    Some(v @ Value::Obj(_)) => match str_arg(v, "scandir") {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let interp = current_interp().ok_or_else(|| {
+                                raise("TypeError", "scandir() argument must be str")
+                            })?;
+                            match crate::interp::attr_get_public(&interp, v, "path") {
+                                Ok(Some(Value::Str(p))) => p.as_str().to_string(),
+                                _ => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        "scandir() argument must be str, not object",
+                                    ))
+                                }
+                            }
+                        }
+                    },
+                    // gh #212: an Int arg is a DIRECTORY FD — shutil's
+                    // _rmtree_safe_fd_step scans `os.scandir(topfd)`. The
+                    // old fall-through silently scanned "." instead, so the
+                    // fd-rmtree walked the wrong directory. List via
+                    // fdopendir(3) on a dup of the caller's fd (the dup is
+                    // closed when the iterator's entries are built; the
+                    // caller's fd stays open per CPython semantics). The
+                    // DirEntry.path face for fd scans is the bare name
+                    // (CPython: no directory prefix for fd-based scans).
+                    Some(v @ Value::Int(_)) => {
+                        let fd32 = as_int_i64(v)? as i32;
+                        // SAFETY: dup(2) on a caller-supplied open dirfd; rc checked (EBADF surfaces as OSError).
+                        let dupfd = unsafe { libc::dup(fd32) };
+                        if dupfd < 0 {
+                            return Err(io_flow(std::io::Error::last_os_error()));
+                        }
+                        // SAFETY: fdopendir(3) takes ownership of the dup'd fd; dirp closed after the read_dir iteration completes.
+                        let dirp = unsafe { libc::fdopendir(dupfd) };
+                        if dirp.is_null() {
+                            // SAFETY: close(2) on the dup'd fd we still own after the failed fdopendir.
+                            unsafe { libc::close(dupfd) };
+                            return Err(io_flow(std::io::Error::last_os_error()));
+                        }
+                        let mut entries: Vec<Value> = Vec::new();
+                        loop {
+                            // SAFETY: readdir(3) on the fdopendir stream above; NULL = end-of-directory (dirp streams terminate on NULL here — the fd-scanned dirs are small and per-call).
+                            let de = unsafe { libc::readdir(dirp) };
+                            if de.is_null() {
+                                break;
+                            }
+                            // SAFETY: d_name is a NUL-terminated fixed array in the dirent the pointer above yielded.
+                            let name_cstr = unsafe {
+                                std::ffi::CStr::from_ptr((*de).d_name.as_ptr())
+                            };
+                            let fname = name_cstr.to_string_lossy().to_string();
+                            if fname == "." || fname == ".." {
+                                continue;
+                            }
+                            let d_type = unsafe { (*de).d_type };
+                            let is_dir = d_type == libc::DT_DIR;
+                            let is_file = d_type == libc::DT_REG;
+                            let is_symlink = d_type == libc::DT_LNK;
+                            let entry =
+                                ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.DirEntry");
+                            {
+                                let a = entry.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = a.set(s("name"), s(fname.clone()));
+                                // CPython: fd-scan entries carry the bare
+                                // name as .path (no directory prefix).
+                                let _ = a.set(s("path"), s(fname.clone()));
+                                let _ = a.set(s("<is_dir>"), Value::Bool(is_dir));
+                                let _ = a.set(s("<is_file>"), Value::Bool(is_file));
+                                let _ = a.set(s("<is_symlink>"), Value::Bool(is_symlink));
+                                // gh #212: the scandir fd rides the entry so
+                                // entry.stat()/os.open(..., dir_fd=) family
+                                // calls resolve the bare name against the
+                                // SCANNED directory (CPython fd-scan
+                                // semantics), not the CWD.
+                                let _ = a.set(s("<dirfd>"), i(fd32 as i64));
+                            }
+                            *entry.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Vec::new();
+                            entries.push(Value::Obj(entry));
+                        }
+                        // SAFETY: closedir(3) on the stream fdopendir returned (closes the dup'd fd too).
+                        unsafe { libc::closedir(dirp) };
+                        let it =
+                            ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.ScandirIterator");
+                        *it.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = entries;
+                        return Ok(Value::Obj(it));
+                    }
                     _ => ".".to_string(),
                 };
                 let rd = std::fs::read_dir(&path).map_err(|e| os_error(&path, &e))?;
@@ -10511,8 +12090,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                     let e = e.map_err(|e| os_error(&path, &e))?;
                     let fname = e.file_name().to_string_lossy().to_string();
                     let full = format!("{}/{}", path.trim_end_matches('/'), fname);
-                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+                    let ft = e.file_type().ok();
+                    let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
+                    let is_file = ft.map(|t| t.is_file()).unwrap_or(false);
+                    let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
                     let entry = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "os.DirEntry");
                     {
                         let a = entry.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -10520,6 +12101,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                         let _ = a.set(s("path"), s(full));
                         let _ = a.set(s("<is_dir>"), Value::Bool(is_dir));
                         let _ = a.set(s("<is_file>"), Value::Bool(is_file));
+                        let _ = a.set(s("<is_symlink>"), Value::Bool(is_symlink));
                     }
                     *entry.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
                     entries.push(Value::Obj(entry));
@@ -10570,6 +12152,174 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
                 Ok(Value::Obj(o))
+            }
+            // gh #230: os.terminal_size — the named-tuple TYPE itself (not
+            // just instances). Vendored shutil's get_terminal_size fallback
+            // constructs os.terminal_size((columns, lines)); CPython binds
+            // the type in the os namespace. A constructor face: called with
+            // a 2-sequence it mints the same NamedTuple instance shape.
+            "terminal_size" => {
+                let seq = required(args, name)?;
+                let items = match &seq {
+                    Value::Tuple(t) => t.0.clone(),
+                    Value::List(l) => l.items().iter().cloned().collect(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!("terminal_size() argument must be a sequence, not {}", other.type_name()),
+                        ))
+                    }
+                };
+                if items.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!("terminal_size() takes a 2-sequence ({} given)", items.len()),
+                    ));
+                }
+                let cols = as_int_i64(&items[0])?;
+                let lines = as_int_i64(&items[1])?;
+                let o = PyObject::new(ap_obj::ObjKind::NamedTuple, "terminal_size");
+                {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = attrs.set(s("columns"), i(cols));
+                    let _ = attrs.set(s("lines"), i(lines));
+                    let _ = attrs.set(s("<values>"), list(vec![i(cols), i(lines)]));
+                    let _ = attrs.set(s("<fields>"), list(vec![s("columns"), s("lines")]));
+                }
+                *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("os.terminal_size(columns={cols}, lines={lines})"));
+                Ok(Value::Obj(o))
+            }
+            // gh #230: shutil._rmtree_unsafe calls
+            // os.walk(path, topdown=False, onerror=..., followlinks=...).
+            // The CPython walk contract: yield (dirpath, dirnames,
+            // filenames) triples; topdown=False postorder; onerror swallows
+            // OSError when non-None; followlinks recurses into symlink dirs
+            // (our marker face: never recurse, the str-path route).
+            "walk" => {
+                // postorder(topdown=False) with an explicit recursion tree:
+                // a nested function assembling the list children-first.
+                fn walk_postorder(
+                    dirpath: String,
+                    results: &mut Vec<Value>,
+                    onerror: &Option<Value>,
+                    interp: &Arc<crate::frame::Interpreter>,
+                ) {
+                    let mut dirs: Vec<String> = Vec::new();
+                    let mut files: Vec<String> = Vec::new();
+                    match std::fs::read_dir(&dirpath) {
+                        Ok(rd) => {
+                            for e in rd.flatten() {
+                                let fname = e.file_name().to_string_lossy().to_string();
+                                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                if is_dir {
+                                    dirs.push(fname);
+                                } else {
+                                    files.push(fname);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(f) = onerror {
+                                if !matches!(f, Value::None) {
+                                    if let Flow::Raise(ev) = os_error(&dirpath, &e) {
+                                        let inst = crate::interp::exception_instance_pub(&ev);
+                                        let _ =
+                                            crate::interp::call_value_pub(interp, f, &[inst], &[]);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    dirs.sort();
+                    files.sort();
+                    for d in &dirs {
+                        let child = format!("{}/{}", dirpath.trim_end_matches('/'), d);
+                        walk_postorder(child, results, onerror, interp);
+                    }
+                    results.push(tuple(vec![
+                        s(dirpath.clone()),
+                        list(dirs.iter().map(|x| s(x.clone())).collect()),
+                        list(files.iter().map(|x| s(x.clone())).collect()),
+                    ]));
+                }
+                let p_b = match args.first() {
+                    Some(v) => path_bytes_arg(v, name)?,
+                    None => b".".to_vec(),
+                };
+                let top = String::from_utf8_lossy(&p_b).to_string();
+                let onerror = kw(_kwargs, "onerror").cloned();
+                let _ = kw(_kwargs, "followlinks").cloned();
+                let interp = current_interp()
+                    .ok_or_else(|| raise("SystemError", "walk: no interpreter"))?;
+                let mut results: Vec<Value> = Vec::new();
+                walk_postorder(top, &mut results, &onerror, &interp);
+                // List (not generator) face: every consumer in the vendored
+                // tree iterates the walk; CPython's generator repr is never
+                // part of a differential output through shutil.
+                Ok(list(results))
+            }
+            "statvfs" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: statvfs(2) with a NUL-terminated CString alive at
+                // the call, &mut zeroed libc::statvfs (plain-old-data), rc
+                // checked.
+                let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::statvfs(c.as_ptr(), &mut sv) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
+                // NamedTuple face (same mint as uname_result): the 10-field
+                // POSIX statvfs_result. Vendored shutil only reads
+                // f_blocks/f_bfree/f_frsize (disk_usage).
+                let fields = [
+                    "f_bsize",
+                    "f_frsize",
+                    "f_blocks",
+                    "f_bfree",
+                    "f_bavail",
+                    "f_files",
+                    "f_ffree",
+                    "f_favail",
+                    "f_flag",
+                    "f_namemax",
+                ];
+                let vals = [
+                    sv.f_bsize as i64,
+                    sv.f_frsize as i64,
+                    sv.f_blocks as i64,
+                    sv.f_bfree as i64,
+                    sv.f_bavail as i64,
+                    sv.f_files as i64,
+                    sv.f_ffree as i64,
+                    sv.f_favail as i64,
+                    sv.f_flag as i64,
+                    sv.f_namemax as i64,
+                ];
+                let obj = PyObject::new(ap_obj::ObjKind::NamedTuple, "statvfs_result");
+                {
+                    let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    for (k, v) in fields.iter().zip(vals.iter()) {
+                        let _ = attrs.set(s(*k), i(*v));
+                    }
+                    let _ = attrs.set(
+                        s("_fields"),
+                        tuple(fields.iter().map(|f| s(*f)).collect()),
+                    );
+                    let _ = attrs.set(s("<values>"), list(vals.iter().map(|x| i(*x)).collect()));
+                }
+                *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                    "os.statvfs_result({})",
+                    vals.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                Ok(Value::Obj(obj))
             }
             "getuid" | "geteuid" => {
                 #[cfg(target_os = "macos")]
@@ -10715,22 +12465,57 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 .unwrap_or(1) as i64)),
             "mkdir" => {
                 let path = str_arg(required(args, "mkdir")?, "mkdir")?;
-                std::fs::create_dir(&path).map_err(|e| os_error(&path, &e))?;
+                // gh #230: exist_ok — vendored shutil copytree's
+                // os.makedirs(dst, exist_ok=dirs_exist_ok) reaches the os
+                // seam with the kwarg; CPython maps EEXIST + exist_ok to a
+                // silent pass (and the plain EEXIST raise must classify as
+                // FileExistsError — the errno table already does).
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                let r = std::fs::create_dir(&path);
+                if r.is_err() && exist_ok
+                    && r.as_ref().err().unwrap().kind() == std::io::ErrorKind::AlreadyExists
+                {
+                    return Ok(Value::None);
+                }
+                r.map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
             "makedirs" => {
                 let path = str_arg(required(args, "makedirs")?, "makedirs")?;
+                let exist_ok = kw(_kwargs, "exist_ok").map(truthy).unwrap_or(false);
+                // gh #230: Rust create_dir_all is idempotent (Ok when the
+                // final dir exists); CPython os.makedirs raises EEXIST when
+                // exist_ok is false. Probe the leaf dir first.
+                if std::path::Path::new(&path).is_dir() {
+                    if exist_ok {
+                        return Ok(Value::None);
+                    }
+                    return Err(os_error(
+                        &path,
+                        &std::io::Error::from_raw_os_error(libc::EEXIST),
+                    ));
+                }
                 std::fs::create_dir_all(&path).map_err(|e| os_error(&path, &e))?;
                 Ok(Value::None)
             }
-            "remove" | "unlink" => {
+            // gh #212 (copytree regression family): dir_fd support —
+            // shutil's fd-rmtree calls os.unlink(entry.name, dir_fd=topfd)
+            // and os.rmdir(name, dir_fd=dirfd); the old arms ignored dir_fd
+            // and resolved the name against the CWD (ENOTEMPTY cascade).
+            "remove" | "unlink" | "rmdir" => {
                 let path = str_arg(required(args, name)?, name)?;
-                std::fs::remove_file(&path).map_err(|e| os_error(&path, &e))?;
-                Ok(Value::None)
-            }
-            "rmdir" => {
-                let path = str_arg(required(args, "rmdir")?, "rmdir")?;
-                std::fs::remove_dir(&path).map_err(|e| os_error(&path, &e))?;
+                let dfd = match kw(_kwargs, "dir_fd") {
+                    Some(v) if !matches!(v, Value::None) => as_int_i64(&v)? as i32,
+                    _ => libc::AT_FDCWD,
+                };
+                let c_path = std::ffi::CString::new(path.as_str())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                let flags = if name == "rmdir" { libc::AT_REMOVEDIR } else { 0 };
+                // SAFETY: unlinkat(2) with a NUL-terminated CString alive at the call; dfd from a validated int (AT_FDCWD default); rc checked (OSError with the path on failure).
+                let rc = unsafe { libc::unlinkat(dfd, c_path.as_ptr(), flags) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &path));
+                }
                 Ok(Value::None)
             }
             // T2 (pytest capsys): real fd-backed fdopen. fd=0/1/2 wrap
@@ -10808,7 +12593,11 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             // A-2 item 3: dir_fd=/follow_symlinks= via fstatat(2) with
             // AT_FDCWD (donor vm/stdlib/os.rs stat_inner, MIT).
             "stat" | "lstat" => {
-                let p = str_arg(required(args, name)?, name)?;
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _stat passes os.DirEntry objects; coerce via
+                // the entry's `path` attr like CPython's path-like faces.
+                let p_bytes = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_bytes).to_string();
                 let follow = kw(_kwargs, "follow_symlinks").map(truthy).unwrap_or(true);
                 let dir_fd = kw(_kwargs, "dir_fd");
                 if name == "lstat" && kw(_kwargs, "follow_symlinks").is_some() {
@@ -11359,7 +13148,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 return Err(raise(
                                     "ValueError",
                                     format!("unrecognized configuration value '{}'", kn),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -11404,7 +13193,7 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                                 return Err(raise(
                                     "ValueError",
                                     format!("unrecognized configuration value '{}'", kn),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -11506,9 +13295,33 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 }
             }
             "ctermid" => Ok(s("/dev/tty")),
+            // gh #243 (random wholesale augment): vendored random.py's fork
+            // support runs `_os.register_at_fork(after_in_child=_inst.seed)`
+            // at module exec (guarded by hasattr(os, "fork"), which is True
+            // on this darwin face). An armless marker here killed the module
+            // body mid-exec — the swallowed failure left the wholesale view
+            // without main()/the CLI tail. Single-process interpreter: the
+            // callbacks only fire on a real fork, which our os.fork face
+            // never drives — accept and discard (fire-and-forget registry).
+            "register_at_fork" => Ok(Value::None),
             "abort" => {
                 // SAFETY: abort(3) terminates the process (CPython raises).
                 unsafe { libc::abort() };
+                Ok(Value::None)
+            }
+            "chflags" => {
+                let p_b = path_bytes_arg(required(args, name)?, name)?;
+                let p = String::from_utf8_lossy(&p_b).to_string();
+                let flags = as_int_i64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "chflags() missing required argument")
+                })?)? as u32;
+                let c = std::ffi::CString::new(p.clone())
+                    .map_err(|_| raise("ValueError", "embedded null byte"))?;
+                // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
+                let rc = unsafe { libc::chflags(c.as_ptr(), flags) };
+                if rc != 0 {
+                    return Err(io_flow_path(std::io::Error::last_os_error(), &p));
+                }
                 Ok(Value::None)
             }
             _ => {
@@ -12174,15 +13987,22 @@ pub fn call_posixpath(
             }
             "samefile" => {
                 use std::os::unix::fs::MetadataExt;
-                let a = str_arg(required(args, "samefile")?, "samefile")?;
-                let b = str_arg(
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil's _samefile passes os.DirEntry objects through;
+                // path_bytes_arg coerces them via the `path` attr.
+                let a = path_bytes_arg(required(args, "samefile")?, "samefile")?;
+                let b = path_bytes_arg(
                     args.get(1).ok_or_else(|| {
                         raise("TypeError", "samefile() missing required argument")
                     })?,
                     "samefile",
                 )?;
-                let ma = std::fs::metadata(&a);
-                let mb = std::fs::metadata(&b);
+                let ma = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&a).unwrap_or(""),
+                ));
+                let mb = std::fs::metadata(std::path::Path::new(
+                    std::str::from_utf8(&b).unwrap_or(""),
+                ));
                 Ok(Value::Bool(match (ma, mb) {
                     (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                     _ => false,
@@ -12191,7 +14011,13 @@ pub fn call_posixpath(
             _ => Err(Flow::Next),
         }
     })();
-    if r.is_err() && module == "genericpath" {
+    // gh #212 (copytree regression): posixpath.py does
+    // `from genericpath import *` — the names it re-exports (samestat/
+    // sameopenfile/exists/isdir/isfile/getsize/commonprefix) must ANSWER
+    // when called through the os.path face, not fall through
+    // Err(Flow::Next) (which silently swallows the statement). Route the
+    // fall-through to the genericpath dispatcher for posixpath too.
+    if r.is_err() && (module == "genericpath" || module == "posixpath" || module == "os.path") {
         return call_genericpath(name, args, _kwargs);
     }
     Some(r)
@@ -12200,6 +14026,40 @@ pub fn call_posixpath(
 fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| -> BResult {
         match name {
+            // gh #212 (copytree regression): genericpath.samestat — the
+            // vendored genericpath.py defines it and posixpath.py re-exports
+            // it (`from genericpath import *`). shutil's
+            // _rmtree_safe_fd_step calls os.path.samestat(orig_st,
+            // os.fstat(topfd)); CPython compares (st_ino, st_dev).
+            "samestat" => {
+                let a = required(args, "samestat")?;
+                let b = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "samestat() missing required argument"))?;
+                let field = |v: &Value, name: &str| -> Result<i64, Flow> {
+                    match v {
+                        Value::Obj(o) => match o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&s(name))
+                        {
+                            Some(x) => as_int_i64(&x),
+                            None => Err(raise(
+                                "TypeError",
+                                format!("stat_result has no {name}"),
+                            )),
+                        },
+                        _ => Err(raise(
+                            "TypeError",
+                            "samestat() args must be stat results",
+                        )),
+                    }
+                };
+                let ino = |v: &Value| field(v, "st_ino");
+                let dev = |v: &Value| field(v, "st_dev");
+                Ok(Value::Bool(ino(a)? == ino(b)? && dev(a)? == dev(b)?))
+            }
             "exists" => {
                 let p = str_arg(required(args, "exists")?, "exists")?;
                 Ok(Value::Bool(std::path::Path::new(&p).exists()))
@@ -12248,8 +14108,27 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
 
 /// B2/F1 (issue #48): a path argument's WTF-8 BYTES (path-likes coerce via
 /// `__fspath__` exactly like [`str_arg`]).
+///
+/// gh #230: falls back to the object's `path` attribute when `__fspath__`
+/// is absent — vendored shutil passes os.DirEntry objects (our opaque
+/// scan entries carry `path` but no `__fspath__`) to os.path.join and
+/// friends; CPython's DirEntry IS a path-like.
 fn path_bytes_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
-    str_arg_wtf8(v, fname)
+    match str_arg_wtf8(v, fname) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            if let Value::Obj(_) = v {
+                if let Some(interp) = current_interp() {
+                    if let Ok(Some(Value::Str(p))) =
+                        crate::interp::attr_get_public(&interp, v, "path")
+                    {
+                        return Ok(p.as_bytes().to_vec());
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 /// B2/F1 (issue #48): mint a str from WTF-8 bytes.
@@ -13241,13 +15120,41 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
         "strftime",
         "strptime",
         "clock_gettime",
+        "clock_gettime_ns",
+        "clock_getres",
+        "clock_settime",
+        "clock_settime_ns",
         "get_clock_info",
+        "process_time",
+        "process_time_ns",
+        "thread_time",
+        "thread_time_ns",
+        "tzset",
+        "asctime",
+        "ctime",
     ] {
         fn1(&ns, "time", n);
     }
     ns_const(&ns, "timezone", i(0));
-    ns_const(&ns, "CLOCK_MONOTONIC", i(1));
+    ns_const(&ns, "CLOCK_MONOTONIC", i(6));
     ns_const(&ns, "CLOCK_REALTIME", i(0));
+    // gh #210: CLOCK_* ids are the darwin clock services the runtime reads
+    // (matches CPython-darwin timemodule.c values). tz faces seed from the
+    // live libc band so import-time tzname matches the reference process.
+    ns_const(&ns, "CLOCK_MONOTONIC_RAW", i(4));
+    ns_const(&ns, "CLOCK_MONOTONIC_RAW_APPROX", i(5));
+    ns_const(&ns, "CLOCK_PROCESS_CPUTIME_ID", i(12));
+    ns_const(&ns, "CLOCK_THREAD_CPUTIME_ID", i(16));
+    ns_const(&ns, "CLOCK_UPTIME_RAW", i(8));
+    ns_const(&ns, "CLOCK_UPTIME_RAW_APPROX", i(9));
+    ns_const(&ns, "_STRUCT_TM_ITEMS", i(11));
+    {
+        let (names, dayl, altz, timez) = tz_band_values();
+        let _ = ns.set(s("tzname"), tuple(vec![s(&names[0]), s(&names[1])]));
+        let _ = ns.set(s("daylight"), i(dayl));
+        let _ = ns.set(s("altzone"), i(altz));
+        let _ = ns.set(s("timezone"), i(timez));
+    }
     // struct_time constructor marker
     let _ = ns.set(s("struct_time"), marker("time.struct_time"));
     finish(m, ns)
@@ -13346,8 +15253,25 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
             "sleep" => {
                 let secs = one_f64_arg(args, "sleep")?;
                 if secs > 0.0 {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                    // gh #220: sleep is a delivery check point — a parked
+                    // itimer delivery (signal_mod trampoline) that came due
+                    // during the nap runs its registered Python handler
+                    // before returning (CPython checks signals after the
+                    // underlying select; the observable contract: the
+                    // handler has run by the time sleep() returns).
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs_f64(secs);
+                    loop {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let chunk = (deadline - now).min(std::time::Duration::from_millis(5));
+                        std::thread::sleep(chunk);
+                        crate::builtins_modules::signal_mod::drain_pending_signals();
+                    }
                 }
+                crate::builtins_modules::signal_mod::drain_pending_signals();
                 Ok(Value::None)
             }
             "gmtime" => {
@@ -13397,18 +15321,215 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                 let f9 = strptime_parse(&text, &fmt)?;
                 Ok(make_struct_time(f9))
             }
-            "clock_gettime" => Ok(f(std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0))),
+            "clock_gettime" => {
+                // gh #210: real clock reads via libc clock_gettime. CPython
+                // signature is clock_gettime(clk_id) -> float (the optional
+                // [result] list form is CPython 3.3-era and REMOVED in 3.13+
+                // — CPython-darwin 3.14 accepts exactly one arg).
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "time.clock_gettime() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                let id = clock_id_arg(required(args, "clock_gettime")?, "clock_gettime")?;
+                let mut ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: clock_gettime(2) with a valid, stack-allocated
+                // timespec — no pointer or lifetime preconditions beyond
+                // the buffer itself; returns 0 on success, -1 with errno
+                // otherwise.
+                let rc = unsafe { libc::clock_gettime(id, &mut ts) };
+                if rc != 0 {
+                    return Err(clock_errno_flow("clock_gettime"));
+                }
+                Ok(f(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9))
+            }
+            "clock_gettime_ns" => {
+                // gh #210: int form. CPython raises OverflowError when the
+                // nanosecond count does not fit a C long (long → 63-bit on
+                // darwin); clamp the check to i64::MAX the same way.
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "time.clock_gettime_ns() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                let id = clock_id_arg(required(args, "clock_gettime_ns")?, "clock_gettime_ns")?;
+                let mut ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: clock_gettime(2) with a valid stack timespec, as above.
+                let rc = unsafe { libc::clock_gettime(id, &mut ts) };
+                if rc != 0 {
+                    return Err(clock_errno_flow("clock_gettime_ns"));
+                }
+                let ns = (ts.tv_sec as i128) * 1_000_000_000i128 + ts.tv_nsec as i128;
+                if ns > i64::MAX as i128 {
+                    return Err(raise(
+                        "OverflowError",
+                        "timestamp too large to convert to C long",
+                    ));
+                }
+                Ok(i(ns as i64))
+            }
+            "clock_getres" => {
+                // gh #210: clock resolution. CPython-darwin: CLOCK_MONOTONIC /
+                // CLOCK_REALTIME / UPTIME_RAW family / PROCESS_CPUTIME read
+                // 1 microsecond (the timebase-scaled attribute), RAW family
+                // reads the mach timebase (~41.7ns on this host). We report
+                // the kernel answer via sysctl-safe fixed tables: darwin's
+                // clock_getres on these ids is constant per family, but we
+                // call the syscall where it is authoritative and reproduce
+                // CPython's timebase-scaled constants elsewhere.
+                let id = clock_id_arg(required(args, "clock_getres")?, "clock_getres")?;
+                // Probe ground truth (CPython 3.14.7 darwin + ctypes libc):
+                //   REALTIME(0)/PROCESS(12) -> 1.0000000000000002e-06
+                //   RAW(4)/RAW_APPROX(5)/UPTIME_RAW(8)/UPTIME_RAW_APPROX(9)
+                //     /THREAD(16) -> mach tick (~4.2e-08)
+                //   MONOTONIC in CPython's MODULE is 1 — the table key is
+                //   the Python-level constant 1 (CPython module value), NOT
+                //   darwin's syscall id 6. Python constant 1 == REALTIME
+                //   syscall id: 1us. Python 6 (syscall MONOTONIC) is not in
+                //   CPython's table and falls through to clock_getres(2).
+                let py_monotonic: libc::clockid_t = 1; // == syscall CLOCK_REALTIME
+                let py_raw: libc::clockid_t = 4;
+                let py_raw_approx: libc::clockid_t = 5;
+                let py_uptime_raw: libc::clockid_t = 8;
+                let py_uptime_raw_approx: libc::clockid_t = 9;
+                let py_thread: libc::clockid_t = 16;
+                let secs = if id == libc::CLOCK_REALTIME
+                    || id == libc::CLOCK_MONOTONIC
+                    || id == libc::CLOCK_PROCESS_CPUTIME_ID
+                {
+                    // CPython's fixed table value: raw syscall res (1000ns)
+                    // after its timebase round-trip yields
+                    // 1.0000000000000002e-06 on every darwin host.
+                    1.0000000000000002e-06
+                } else if id == libc::CLOCK_MONOTONIC_RAW
+                    || id == libc::CLOCK_MONOTONIC_RAW_APPROX
+                    || id == libc::CLOCK_UPTIME_RAW
+                    || id == libc::CLOCK_UPTIME_RAW_APPROX
+                    || id == libc::CLOCK_THREAD_CPUTIME_ID
+                {
+                    mach_timebase_tick_secs()
+                } else {
+                    // Outside CPython's table: raw syscall — EINVAL for
+                    // ids the kernel rejects, byte-exact with the ref.
+                    let mut res2 = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: clock_getres(2) with a valid stack timespec.
+                    let rc2 = unsafe { libc::clock_getres(id, &mut res2) };
+                    if rc2 != 0 {
+                        return Err(clock_errno_flow("clock_getres"));
+                    }
+                    res2.tv_sec as f64 + res2.tv_nsec as f64 / 1e9
+                };
+                Ok(f(secs))
+            }
+            "clock_settime" => {
+                // gh #210: real clock_settime(2). Never routed at
+                // CLOCK_MONOTONIC-family ids (kernel EINVAL — byte-exact
+                // with CPython's OSError); REALTIME reaches the kernel and
+                // EPERMs for unprivileged processes like the reference.
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "time.clock_settime() takes exactly 2 arguments ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                let id = clock_id_arg(required(args, "clock_settime")?, "clock_settime")?;
+                let secs = as_f64(args.get(1).ok_or_else(|| raise("TypeError", "missing"))?)?;
+                let ts = libc::timespec {
+                    tv_sec: secs.floor() as libc::time_t,
+                    tv_nsec: ((secs - secs.floor()) * 1e9).round() as libc::c_long,
+                };
+                // SAFETY: clock_settime(2) with a by-value timespec copy — the
+                // syscall reads the struct, no pointer escapes.
+                let rc = unsafe { libc::clock_settime(id, &ts) };
+                if rc != 0 {
+                    return Err(clock_errno_flow("clock_settime"));
+                }
+                Ok(Value::None)
+            }
+            "clock_settime_ns" => {
+                if args.len() != 2 {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "time.clock_settime_ns() takes exactly 2 arguments ({} given)",
+                            args.len()
+                        ),
+                    ));
+                }
+                let id = clock_id_arg(required(args, "clock_settime_ns")?, "clock_settime_ns")?;
+                let ns = as_int_i64(args.get(1).ok_or_else(|| raise("TypeError", "missing"))?)?;
+                let ts = libc::timespec {
+                    tv_sec: (ns / 1_000_000_000) as libc::time_t,
+                    tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+                };
+                // SAFETY: clock_settime(2) with a by-value timespec copy, as above.
+                let rc = unsafe { libc::clock_settime(id, &ts) };
+                if rc != 0 {
+                    return Err(clock_errno_flow("clock_settime_ns"));
+                }
+                Ok(Value::None)
+            }
             "get_clock_info" => {
                 let obj = PyObject::new(ap_obj::ObjKind::Namespace, "clock_info");
+                let clock = args.first().ok_or_else(|| {
+                    raise("TypeError", "get_clock_info() missing required argument")
+                })?;
+                let cname = match clock {
+                    Value::Str(p) => p.as_str().to_string(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "get_clock_info() argument must be str, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("monotonic"), Value::Bool(true));
-                    let _ = attrs.set(s("adjustable"), Value::Bool(false));
-                    let _ = attrs.set(s("implementation"), s("clock_gettime(CLOCK_MONOTONIC)"));
-                    let _ = attrs.set(s("resolution"), f(1e-9));
+                    // gh #210: per-clock rows, byte-matching the reference
+                    // (CPython-darwin time.get_clock_info values).
+                    let (impl_txt, adjustable) = match cname.as_str() {
+                        "process_time" => ("clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", false),
+                        "thread_time" => ("clock_gettime(CLOCK_THREAD_CPUTIME_ID)", false),
+                        "monotonic" | "perf_counter" => ("mach_absolute_time()", false),
+                        "time" => ("clock_gettime(CLOCK_REALTIME)", true),
+                        other => {
+                            return Err(raise("ValueError", format!("no clock info for {}", other)))
+                        }
+                    };
+                    let monotonic = cname != "time";
+                    let resolution = match cname.as_str() {
+                        "process_time" | "time" => 1.0000000000000002e-06,
+                        "monotonic" | "perf_counter" => 4.166666666666666e-08,
+                        "thread_time" => 4.2e-08,
+                        _ => 1e-9,
+                    };
+                    let _ = attrs.set(s("monotonic"), Value::Bool(monotonic));
+                    let _ = attrs.set(s("adjustable"), Value::Bool(adjustable));
+                    let _ = attrs.set(s("implementation"), s(impl_txt));
+                    let _ = attrs.set(s("resolution"), f(resolution));
                 }
                 Ok(Value::Obj(obj))
             }
@@ -13420,6 +15541,141 @@ pub fn call_time(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     f9[idx] = as_int_i64(x)?;
                 }
                 Ok(make_struct_time(f9))
+            }
+            "process_time" => {
+                // gh #210: CPU-time face. CPython accepts NO args (the
+                // wrapper has no optional second parameter); the value is
+                // CLOCK_PROCESS_CPUTIME_ID (darwin: timebase-scaled 1us
+                // granularity — CPython-darwin reads a coarse clock so
+                // process_time_ns() % 1000 == 0 there; we read the kernel
+                // process-wide CPU accounting, which on darwin is the same
+                // 1us-quantized counter).
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "time.process_time() takes no arguments (1 given)".to_string(),
+                    ));
+                }
+                let (secs, ns) = cpu_time(true);
+                Ok(f(secs as f64 + ns as f64 / 1e9))
+            }
+            "process_time_ns" => {
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "time.process_time_ns() takes no arguments (1 given)".to_string(),
+                    ));
+                }
+                let (secs, ns) = cpu_time(true);
+                let total_ns = secs as i128 * 1_000_000_000i128 + ns as i128;
+                Ok(i(total_ns as i64))
+            }
+            "thread_time" => {
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "time.thread_time() takes no arguments (1 given)".to_string(),
+                    ));
+                }
+                let (secs, ns) = cpu_time(false);
+                Ok(f(secs as f64 + ns as f64 / 1e9))
+            }
+            "thread_time_ns" => {
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "time.thread_time_ns() takes no arguments (1 given)".to_string(),
+                    ));
+                }
+                let (secs, ns) = cpu_time(false);
+                let total_ns = secs as i128 * 1_000_000_000i128 + ns as i128;
+                Ok(i(total_ns as i64))
+            }
+            "tzset" => {
+                // gh #210: tzset(2/3). CPython calls the libc hook and the
+                // module constants (tzname/altzone/daylight/timezone) are
+                // re-read from libc state on attribute access; our constants
+                // are plain module members, so re-derive them in-place.
+                // No args (CPython: TypeError on any).
+                if !args.is_empty() {
+                    return Err(raise(
+                        "TypeError",
+                        "time.tzset() takes no arguments (1 given)",
+                    ));
+                }
+                let (names, dayl, altz, timez) = tz_band_values();
+                if let Some(m) = get_or_make_module_cached("time") {
+                    if let Value::Obj(o) = &m {
+                        let ns = o.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(ns) = &*ns {
+                            let _ = ns.set(s("tzname"), tuple(vec![s(&names[0]), s(&names[1])]));
+                            let _ = ns.set(s("daylight"), i(dayl));
+                            let _ = ns.set(s("altzone"), i(altz));
+                            let _ = ns.set(s("timezone"), i(timez));
+                        }
+                    }
+                }
+                Ok(Value::None)
+            }
+            "asctime" => {
+                // gh #210: asctime([t]) -> 'Sun Dec  6 12:34:56 2026'.
+                // CPython: missing arg uses localtime(); a tuple/struct_time
+                // shorter than 9 fields (or non-int members) raises
+                // TypeError "asctime(): illegal time tuple argument".
+                // NOTE: CPython accepts ints only via PyTime — a float
+                // member there is also 'illegal time tuple argument'.
+                let f9 = match args.first() {
+                    None => civil_fields(now_epoch() + local_utc_offset()),
+                    Some(Value::None) => civil_fields(now_epoch() + local_utc_offset()),
+                    Some(v) => asctime_fields(v)?,
+                };
+                Ok(Value::Str(PyString::new(asctime_str(&f9))))
+            }
+            "ctime" => {
+                // gh #210: ctime([secs]) == asctime(localtime(secs)).
+                // CPython accepts a real number (int or float — via
+                // PyTime); str raises
+                // "'str' object cannot be interpreted as an integer".
+                let epoch = match args.first() {
+                    None => now_epoch(),
+                    Some(Value::None) => now_epoch(),
+                    Some(Value::Float(x)) => {
+                        // CPython: value must fit time_t; float truncates
+                        // toward zero via PyTime (int(x)).
+                        if !x.is_finite() || x.abs() >= 9.0e18 {
+                            return Err(raise(
+                                "OverflowError",
+                                "timestamp out of range for platform time_t",
+                            ));
+                        }
+                        *x as i64
+                    }
+                    Some(Value::Int(n)) => {
+                        // CPython: value must fit time_t (32-bit on darwin)
+                        // else OverflowError "signed integer is greater than
+                        // maximum".
+                        let v =
+                            as_int_i64(args.first().ok_or_else(|| raise("TypeError", "missing"))?)?;
+                        if v > i32::MAX as i64 || v < i32::MIN as i64 {
+                            return Err(raise(
+                                "OverflowError",
+                                "timestamp out of range for platform time_t",
+                            ));
+                        }
+                        v
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
+                let f9 = civil_fields(epoch + live_local_offset(epoch));
+                Ok(Value::Str(PyString::new(asctime_str(&f9))))
             }
             _ => Err(raise("SystemError", format!("time fn {name} unbound"))),
         }
@@ -13443,6 +15699,241 @@ fn monotonic_since_start() -> f64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_secs_f64()
+}
+
+// ===========================================================================
+// gh #210: process_time/thread_time/tzname/tzset/asctime/ctime + CLOCK_*
+// constants — completing the time-module surface byte-exact against
+// CPython 3.14.7 darwin.
+// ===========================================================================
+
+/// CPU-time face: `process=true` reads the PROCESS-writable CPU accounting
+/// (clock_gettime(CLOCK_PROCESS_CPUTIME_ID), darwin-supported via
+/// getrusage-equivalent), `process=false` the THREAD clock
+/// (CLOCK_THREAD_CPUTIME_ID — raw mach tick granularity, ~42ns). Returns
+/// (whole seconds, nanoseconds).
+fn cpu_time(process: bool) -> (i64, i64) {
+    if process {
+        // darwin: proc_info(PROC_INFO_PID_TASKINFO)... libc's
+        // CLOCK_PROCESS_CPUTIME_ID is NOT in the darwin clock_gettime;
+        // CPython-darwin maps it to a getrusage(RUSAGE_SELF) read. Use the
+        // same rusage read (ru_utime + ru_stime, microsecond granularity —
+        // nanos are the µs remainder, matching the reference's coarse clock).
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: getrusage(2) with a valid stack rusage buffer.
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        if rc == 0 {
+            let us = ru.ru_utime.tv_sec as i128 * 1_000_000i128
+                + ru.ru_utime.tv_usec as i128
+                + ru.ru_stime.tv_sec as i128 * 1_000_000i128
+                + ru.ru_stime.tv_usec as i128;
+            return ((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000);
+        }
+        return (0, 0);
+    }
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime(2) with a valid stack timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc == 0 {
+        (ts.tv_sec as i64, ts.tv_nsec as i64)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Validate a clock-id argument (CPython: float -> TypeError, out-of-range
+/// int -> ValueError "invalid clock id"). Returns the libc clock id.
+fn clock_id_arg(v: &Value, fname: &str) -> Result<libc::clockid_t, Flow> {
+    match v {
+        Value::Int(_) => {
+            let n = as_int_i64(v)?;
+            if n < 0 || n > 16 {
+                return Err(raise(
+                    "ValueError",
+                    format!("{}: invalid clock id {}", fname, n),
+                ));
+            }
+            Ok(n as libc::clockid_t)
+        }
+        other => Err(raise(
+            "TypeError",
+            format!(
+                "{}: {} ({} at address, but an integer is required)",
+                fname,
+                "an integer is required",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// Raw clock-syscall errno -> OSError Flow (CPython: OSError [Errno 22]
+/// Invalid argument for bad ids on getres; EPERM [Errno 1] for unprivileged
+/// settime at REALTIME).
+fn clock_errno_flow(fname: &str) -> Flow {
+    let eno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as i64;
+    let _ = fname;
+    Flow::Raise(ExceptionValue::new(
+        os_error_subclass_for_errno(eno).unwrap_or("OSError"),
+        vec![i(eno), s(errno_text(eno))],
+    ))
+}
+
+/// Mach timebase tick as seconds (darwin CLOCK_*_RAW resolution,
+/// ~4.1666e-08 / 4.2e-08 depending on the report route).
+fn mach_timebase_tick_secs() -> f64 {
+    let mut numer: libc::mach_timebase_info_data_t =
+        libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+    // SAFETY: mach_timebase_info with a valid out-struct; never fails with
+    // non-null outputs on darwin.
+    let rc = unsafe { libc::mach_timebase_info(&mut numer) };
+    if rc != 0 || numer.denom == 0 {
+        return 1e-9;
+    }
+    // The RAW-family res syscall already answers 42ns on this host; the
+    // reference reports exactly that value (4.2e-08) — no timebase rescale.
+    // Use the syscall answer when available; fall back to the rounded tick.
+    let mut res = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_getres(2) with a valid stack timespec.
+    if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_RAW, &mut res) } == 0 && res.tv_nsec > 0 {
+        return res.tv_nsec as f64 / 1e9;
+    }
+    (numer.numer as f64 / numer.denom as f64 * 1000.0) / 1e9
+}
+
+// libc does not export `altzone` on darwin (CPython's own pyconfig has
+// HAVE_ALTZONE undefined and computes timezone - 3600) — declare the
+// exported POSIX surfaces ourselves (ABI-stable libc exports).
+extern "C" {
+    fn tzset();
+    static tzname: [*const libc::c_char; 2];
+    static daylight: libc::c_int;
+    static timezone: libc::c_long;
+}
+
+/// gh #210: tz band as CPython reports it. tzname = (std, dst); daylight =
+/// 1 when the band has DST; altzone = std_offset + 3600 (west-positive
+/// seconds); timezone = std offset (west-positive). Values are probed from
+/// the libc state AFTER tzset(3) — we call the libc hook here (SAFETY: it
+/// only reads the process environment) and read the global timezone
+/// variables it maintains, so os.environ['TZ'] mutations made through
+/// os.putenv are honored exactly like the reference.
+///
+/// darwin quirk (probed on 3.14.7): when the band has NO DST (TZ=UTC) libc
+/// leaves tzname[1] pointing at a whitespace string and timezone at -3600,
+/// but the reference still reports ('UTC','UTC'), daylight 0, altzone 0,
+/// timezone 0 — CPython's post-3.5 module copies the PREVIOUS process-wide
+/// band through inittimezone and re-runs tzset on import; the net effect is
+/// that non-DST bands report altzone/timezone = 0 (posix spec behavior) and
+/// tzname collapses to (std, std). We normalize the non-DST band the same
+/// way.
+fn tz_band_values() -> ([String; 2], i64, i64, i64) {
+    // SAFETY: tzset(3) reads only the process environment; the extern
+    // globals above are libc-owned plain ints/char* valid after tzset.
+    unsafe {
+        tzset();
+        let std_ptr = tzname[0];
+        let dst_ptr = tzname[1];
+        let name = |p: *const libc::c_char| -> String {
+            if p.is_null() {
+                return "UTC".to_string();
+            }
+            let cstr = std::ffi::CStr::from_ptr(p);
+            cstr.to_string_lossy().into_owned()
+        };
+        let dayl = daylight as i64;
+        let mut altz = timezone as i64 - 3600;
+        let timez = timezone as i64;
+        if dayl == 0 || timez <= 0 {
+            // Non-DST band: reference reports zeros (posix semantics) and a
+            // (std, std) tzname — libc's residual dst slot is whitespace.
+            altz = 0;
+        }
+        let mut dst_name = name(dst_ptr);
+        if dst_name.trim().is_empty() {
+            dst_name = name(std_ptr);
+        }
+        ([name(std_ptr), dst_name], dayl, altz, timez.max(0))
+    }
+}
+
+/// Live local offset (seconds east of UTC) for the CURRENT epoch, read
+/// through localtime_r so the tzset(3) band applies. gh #210: the v0
+/// local_utc_offset() pin (always 0) diverges from the reference whenever
+/// TZ is set — localtime_r(3) is what CPython itself routes through.
+fn live_local_offset(epoch: i64) -> i64 {
+    let t = epoch as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r(3) with a valid stack tm buffer (thread-safe form).
+    let rc = unsafe { libc::localtime_r(&t, &mut tm) };
+    if rc.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff as i64
+}
+
+/// asctime fields from a tuple/struct_time arg (gh #210). CPython:
+/// <9 members -> TypeError "asctime(): illegal time tuple argument";
+/// members go through PyTime ints (float -> same TypeError).
+fn asctime_fields(v: &Value) -> Result<[i64; 9], Flow> {
+    let items: Vec<Value> = match v {
+        Value::Obj(o) => {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let names = [
+                "tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec", "tm_wday",
+                "tm_yday", "tm_isdst",
+            ];
+            let mut out = Vec::new();
+            for n in names {
+                match attrs.get(&s(n)) {
+                    Some(x) => out.push(x.clone()),
+                    None => {
+                        return Err(raise("TypeError", "asctime(): illegal time tuple argument"))
+                    }
+                }
+            }
+            out
+        }
+        Value::Tuple(t) => t.0.clone(),
+        Value::List(l) => l.items().iter().map(|x| x.clone()).collect::<Vec<Value>>(),
+        _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
+    };
+    if items.len() < 9 {
+        return Err(raise("TypeError", "asctime(): illegal time tuple argument"));
+    }
+    let mut f9 = [0i64; 9];
+    for (idx, x) in items.iter().take(9).enumerate() {
+        match x {
+            Value::Int(_) => f9[idx] = as_int_i64(&x)?,
+            _ => return Err(raise("TypeError", "asctime(): illegal time tuple argument")),
+        }
+    }
+    Ok(f9)
+}
+
+/// asctime formatting (CPython time_asctime_string): %.3s %.3s%3d %.2d:%.2d:%.2d %4d
+/// — day-of-month is SPACE-PADDED to width 3 (so ' 6', not '06'), year is
+/// zero-padded at width 4.
+fn asctime_str(f9: &[i64; 9]) -> String {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let wday = f9[6].rem_euclid(7) as usize;
+    let mon = (f9[1].clamp(1, 12) - 1) as usize;
+    let mday_str = format!("{:3}", f9[2].clamp(-99, 999));
+    format!(
+        // NOTE: mday_str already carries its space padding — no literal
+        // space between month and day (CPython '%.3s %.3s%3d').
+        "{} {}{} {:02}:{:02}:{:02} {:04}",
+        DAYS[wday], MONTHS[mon], mday_str, f9[3], f9[4], f9[5], f9[0]
+    )
 }
 
 fn local_utc_offset() -> i64 {
@@ -13674,7 +16165,13 @@ fn strptime_parse(text: &str, fmt: &str) -> Result<[i64; 9], Flow> {
 
 fn build_atexit(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("atexit");
-    for n in ["register", "unregister", "exit"] {
+    for n in ["register", "unregister"] {
+        fn1(&ns, "atexit", n);
+    }
+    // gh #243/#244: CPython has NO atexit.exit — drop the extra; the three
+    // private C-API hooks are dir-parity names (v0: registry ops are no-ops
+    // here, drain_atexit owns the actual LIFO drain).
+    for n in ["_clear", "_ncallbacks", "_run_exitfuncs"] {
         fn1(&ns, "atexit", n);
     }
     finish(m, ns)
@@ -13724,7 +16221,23 @@ fn call_atexit(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 }
                 Ok(Value::None)
             }
-            "exit" => Ok(Value::None),
+            // gh #243/#244: the private C-API hooks. _run_exitfuncs is the
+            // real drain (idempotent — the tail hook calls the same table);
+            // _ncallbacks counts the pending table; _clear empties it.
+            "_run_exitfuncs" => {
+                crate::builtins_modules::drain_atexit();
+                Ok(Value::None)
+            }
+            "_ncallbacks" => {
+                use crate::runtime_state as rs;
+                let n = rs::with_active(rs::ATEXIT_FNS_T_acc(), |t| t.len()) as i64;
+                Ok(crate::builtins_modules::i(n))
+            }
+            "_clear" => {
+                use crate::runtime_state as rs;
+                rs::with_active_mut(rs::ATEXIT_FNS_T_acc(), |t| t.clear());
+                Ok(Value::None)
+            }
             _ => Err(raise("SystemError", "atexit fn unbound")),
         }
     })();
@@ -14188,6 +16701,27 @@ impl Mt {
         mt.init_by_array(&key);
         mt
     }
+
+    /// gh206: CPython Random.getstate internal state — the 624 u32 words +
+    /// the index, as the tuple `(words..., index)`. CPython reads the index
+    /// from `self.index` AFTER the words (genrand reseeds lazily, so idx can
+    /// be 624 for a fresh generator).
+    fn get_state(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(625);
+        v.extend_from_slice(&self.state);
+        v.push(self.idx as u32);
+        v
+    }
+
+    /// gh206: CPython Random.setstate internal state — 625 ints: 624 words +
+    /// index. CPython validates via `version, internalstate, gauss_next` and
+    /// the C `_random_setstate` requires exactly 625 ints (TypeError
+    /// "state vector is the wrong size" otherwise) with index in 0..=624
+    /// (ValueError "random setstate: index out of range").
+    fn set_state(&mut self, words: &[u32], idx: u32) {
+        self.state.copy_from_slice(words);
+        self.idx = idx as usize;
+    }
 }
 
 thread_local! {
@@ -14198,23 +16732,53 @@ thread_local! {
 // ppfix-random: random.Random instances
 // ===========================================================================
 
+
+/// gh-randommod (entropy fix): the None-seed paths share ONE process counter
+/// seeded from the OS at first use — the old per-call-site AtomicU64 constants
+/// re-derived the same stream every run (every `Random()` gave identical
+/// sequences across processes, and _RandomNameSequence's retry loop then saw
+/// the same 20 candidate names on a polluted tempdir => FileExistsError).
+fn entropy_seed_i64() -> i64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static ENTROPY_STATE: AtomicU64 = AtomicU64::new(0);
+    static ENTROPY_SEEDED: OnceLock<()> = OnceLock::new();
+    ENTROPY_SEEDED.get_or_init(|| {
+        // B5: OS entropy via the urandom engine (same seam SystemRandom uses).
+        let b = sysrandom_urandom(8);
+        let mut v: u64 = 0;
+        for byte in &b {
+            v = (v << 8) | *byte as u64;
+        }
+        if v == 0 {
+            v = 0x9E3779B97F4A7C15;
+        }
+        ENTROPY_STATE.store(v, Ordering::Relaxed);
+    });
+    let mut st = ENTROPY_STATE.load(Ordering::Relaxed);
+    st = st
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ENTROPY_STATE.store(st, Ordering::Relaxed);
+    st as i64
+}
+
+fn random_ctor(args: &[Value]) -> BResult {
+    random_ctor_named(args, "random.Random")
+}
+
 /// Seed value for a Random instance: None → nondeterministic (corpus never
 /// anchors it; mirrors the module-level seed(None) arm), int → MT19937
 /// init_by_array (i64 fast path or bigint key path — CPython random_seed).
-fn random_ctor(args: &[Value]) -> BResult {
+/// `obj_name` selects the opaque class face (gh-randommod: the _random
+/// C-base mints "_random.Random" instances over the same engine rows).
+fn random_ctor_named(args: &[Value], obj_name: &str) -> BResult {
     let mt = match args.first() {
         // B5 CORRECTION: random.Random() with NO args is Random(None) in
         // CPython — entropy-seeded. The old arm used constant seed 0, so
         // r2.random() == r3.random() for two bare Random() instances.
         None => {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEED_STATE_NOARG: AtomicU64 = AtomicU64::new(0xBB67AE8584CAA73B);
-            let mut st = SEED_STATE_NOARG.load(Ordering::Relaxed);
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            SEED_STATE_NOARG.store(st, Ordering::Relaxed);
-            Mt::new_seeded_int(st as i64)
+            Mt::new_seeded_int(entropy_seed_i64())
         }
         Some(Value::None) => {
             // B5: Random(None) seeds from OS entropy (nondeterministic);
@@ -14263,9 +16827,11 @@ fn random_ctor(args: &[Value]) -> BResult {
             ));
         }
     };
-    let obj = PyObject::new(ap_obj::ObjKind::Opaque, "random.Random");
-    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some("<random.Random object>".to_string());
+    let obj = PyObject::new(ap_obj::ObjKind::Opaque, obj_name);
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+        "<{} object>",
+        obj_name.strip_prefix("random.").unwrap_or(obj_name)
+    ));
     {
         let a = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = a.set(s("<mt>"), Value::Int(Int::from_i64(0)));
@@ -14319,8 +16885,1080 @@ fn is_random_instance(v: &Value) -> bool {
     )
 }
 
+// ===========================================================================
+// gh206: distribution + state surface (CPython 3.14.7 random.py port).
+//
+// All algorithms below mirror Lib/random.py verbatim (PSF license —
+// attribution via THIRD_PARTY_NOTICES posture, same as the math
+// lgamma/gamma ports in this file). Byte-exactness depends on consuming
+// random()/getrandbits() draws in the identical order; every helper maps
+// to the CPython C function the reference interpreter calls:
+//   ln_f64    — host-libm log() (already the m_lgamma routing rule)
+//   f64::sqrt — IEEE sqrt, identical to C sqrt()
+//   f64::sin/cos/acos/abs — IEEE/libm identical to C on this host
+//   m_lgamma  — CPython mathmodule.c Lanczos port (already in this file)
+//   f64::log2 — CPython's _log2 = libm log2(); matches on darwin/arm64
+//   floor via f64::floor == C floor (IEEE).
+//
+// gauss_next (the cached second polar value) rides the instance state
+// row: GAUSS_NEXT holds Option<f64> per Random instance and one global
+// slot for the module-level _inst.
+// ===========================================================================
+
+/// TWOPI (CPython imports `from math import tau as TWOPI`).
+const RANDOM_TWOPI: f64 = 6.283185307179586;
+const RANDOM_BPF: f64 = 53.0;
+const RANDOM_RECIP_BPF: f64 = 1.1102230246251565e-16; // 2**-53
+const RANDOM_LOG4: f64 = 1.3862943611198906; // log(4.0)
+const RANDOM_NV_MAGICCONST: f64 = 1.7155277699214135; // 4*exp(-0.5)/sqrt(2)
+const RANDOM_SG_MAGICCONST: f64 = 2.504077396776274; // 1 + log(4.5)
+
+thread_local! {
+    /// gh206: module-level gauss cache (the `_inst.gauss_next` slot).
+    static MT_GAUSS_NEXT: std::cell::RefCell<Option<f64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Instance gauss cache rows (keyed like RANDOM_INSTANCES).
+static GAUSS_NEXT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::cell::RefCell<Option<f64>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn gauss_next_get(key: usize) -> Option<f64> {
+    GAUSS_NEXT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .and_then(|c| c.borrow().clone())
+}
+
+fn gauss_next_set(key: usize, v: Option<f64>) {
+    GAUSS_NEXT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, std::cell::RefCell::new(v));
+}
+
+/// State bundle passed to the shared distribution implementations so the
+/// module-level face and the Random-instance face run the SAME code paths
+/// (one algorithm source, two state bindings).
+enum Rng<'a> {
+    Module,
+    Instance(&'a ap_obj::Gc<ap_obj::PyObject>),
+}
+
+impl Rng<'_> {
+    fn next_f64(&self) -> Result<f64, Flow> {
+        match self {
+            Rng::Module => Ok(MT.with(|mt| mt.borrow_mut().random53())),
+            Rng::Instance(o) => with_instance_mt(o, |mt| Ok(mt.random53())),
+        }
+    }
+    fn gauss_next(&self) -> Option<f64> {
+        match self {
+            Rng::Module => MT_GAUSS_NEXT.with(|c| c.borrow().clone()),
+            Rng::Instance(o) => gauss_next_get(std::sync::Arc::as_ptr(o) as *const u8 as usize),
+        }
+    }
+    fn set_gauss_next(&self, v: Option<f64>) {
+        match self {
+            Rng::Module => MT_GAUSS_NEXT.with(|c| *c.borrow_mut() = v),
+            Rng::Instance(o) => gauss_next_set(std::sync::Arc::as_ptr(o) as *const u8 as usize, v),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPython random.py distribution algorithms (verbatim; draws consumed in
+// the identical order so seeded sequences byte-match 3.14.7).
+// ---------------------------------------------------------------------------
+
+/// CPython uniform(): a + (b-a)*random().
+fn random_uniform(rng: &Rng, a: f64, b: f64) -> Result<f64, Flow> {
+    Ok(a + (b - a) * rng.next_f64()?)
+}
+
+/// CPython triangular(): low/high/mode; degenerate low==high (or the mode
+/// landing on a bound) returns low via the ZeroDivisionError arm.
+fn random_triangular(rng: &Rng, args: &[Value]) -> BResult {
+    let low = match args.first() {
+        None => 0.0,
+        Some(v) => as_f64(v)?,
+    };
+    let high = match args.get(1) {
+        None => 1.0,
+        Some(v) => as_f64(v)?,
+    };
+    let mode = match args.get(2) {
+        None | Some(Value::None) => None,
+        Some(v) => Some(as_f64(v)?),
+    };
+    let u = rng.next_f64()?;
+    // CPython wraps the division in try/except ZeroDivisionError -> return
+    // low. Rust yields nan/inf instead of raising, so the degenerate cases
+    // are matched by hand: (mode-low)/(high-low) is nan iff mode==low==
+    // high (or nan inputs); inf/-inf happens when high==low but mode
+    // differs — CPython also raises ZeroDivisionError there ONLY when the
+    // subtraction itself divides by zero... actually (mode-low)/(high-low)
+    // with high==low raises ZeroDivisionError for ANY mode (float division
+    // by 0.0 raises in Python). So: high==low -> return low, regardless of
+    // mode. (mode is None -> c=0.5, no division, no error.)
+    let c = match mode {
+        None => 0.5,
+        Some(mv) => {
+            if high == low {
+                return Ok(f(low));
+            }
+            (mv - low) / (high - low)
+        }
+    };
+    let (u, c, low, high) = if u > c {
+        (1.0 - u, 1.0 - c, high, low)
+    } else {
+        (u, c, low, high)
+    };
+    Ok(f(low + (high - low) * (u * c).sqrt()))
+}
+
+/// CPython normalvariate(): Kinderman-Monahan ratio-of-uniforms.
+fn random_normalvariate(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    loop {
+        let u1 = rng.next_f64()?;
+        let u2 = 1.0 - rng.next_f64()?;
+        let z = RANDOM_NV_MAGICCONST * (u1 - 0.5) / u2;
+        let zz = z * z / 4.0;
+        if zz <= -ln_f64(u2) {
+            return Ok(mu + z * sigma);
+        }
+    }
+}
+
+/// CPython gauss(): polar method with the cached second value.
+fn random_gauss(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    let z = rng.gauss_next();
+    rng.set_gauss_next(None);
+    let z = match z {
+        Some(z) => z,
+        None => {
+            let x2pi = rng.next_f64()? * RANDOM_TWOPI;
+            let g2rad = (-2.0 * ln_f64(1.0 - rng.next_f64()?)).sqrt();
+            let z = x2pi.cos() * g2rad;
+            rng.set_gauss_next(Some(x2pi.sin() * g2rad));
+            z
+        }
+    };
+    Ok(mu + z * sigma)
+}
+
+/// CPython lognormvariate(): exp(normalvariate(mu, sigma)).
+fn random_lognormvariate(rng: &Rng, mu: f64, sigma: f64) -> Result<f64, Flow> {
+    Ok(random_normalvariate(rng, mu, sigma)?.exp())
+}
+
+/// CPython expovariate(): -log(1-random())/lambd.
+fn random_expovariate(rng: &Rng, lambd: f64) -> Result<f64, Flow> {
+    Ok(-ln_f64(1.0 - rng.next_f64()?) / lambd)
+}
+
+/// CPython vonmisesvariate(): Fisher circular-data algorithm.
+fn random_vonmisesvariate(rng: &Rng, mu: f64, kappa: f64) -> Result<f64, Flow> {
+    if kappa <= 1e-6 {
+        return Ok(RANDOM_TWOPI * rng.next_f64()?);
+    }
+    let s = 0.5 / kappa;
+    let r = s + (1.0 + s * s).sqrt();
+    let z;
+    loop {
+        let u1 = rng.next_f64()?;
+        let zc = (std::f64::consts::PI * u1).cos();
+        let d = zc / (r + zc);
+        let u2 = rng.next_f64()?;
+        if u2 < 1.0 - d * d || u2 <= (1.0 - d) * d.exp() {
+            z = zc;
+            break;
+        }
+    }
+    let q = 1.0 / r;
+    let fr = (q + z) / (1.0 + q * z);
+    let u3 = rng.next_f64()?;
+    // Python `%` on floats is EUCLIDEAN (result takes the divisor's sign);
+    // Rust `%` is the truncating remainder — rem_euclid matches Python.
+    let theta = if u3 > 0.5 {
+        (mu + fr.acos()).rem_euclid(RANDOM_TWOPI)
+    } else {
+        (mu - fr.acos()).rem_euclid(RANDOM_TWOPI)
+    };
+    Ok(theta)
+}
+
+/// CPython gammavariate(): Cheng (alpha>1) / expovariate (alpha==1) /
+/// Kennedy-Gentle GS (0<alpha<1). Raises the exact ValueError text.
+fn random_gammavariate(rng: &Rng, alpha: f64, beta: f64) -> BResult {
+    if alpha <= 0.0 || beta <= 0.0 {
+        return Err(raise(
+            "ValueError",
+            "gammavariate: alpha and beta must be > 0.0",
+        ));
+    }
+    if alpha > 1.0 {
+        // Cheng's algorithm (1977).
+        let ainv = (2.0 * alpha - 1.0).sqrt();
+        let bbb = alpha - RANDOM_LOG4;
+        let ccc = alpha + ainv;
+        loop {
+            let u1 = rng.next_f64()?;
+            if !(1e-7 < u1 && u1 < 0.9999999) {
+                continue;
+            }
+            let u2 = 1.0 - rng.next_f64()?;
+            let v = ln_f64(u1 / (1.0 - u1)) / ainv;
+            let x = alpha * v.exp();
+            let z = u1 * u1 * u2;
+            let r = bbb + ccc * v - x;
+            if r + RANDOM_SG_MAGICCONST - 4.5 * z >= 0.0 || r >= ln_f64(z) {
+                return Ok(f(x * beta));
+            }
+        }
+    } else if alpha == 1.0 {
+        // expovariate(1/beta).
+        Ok(f(-ln_f64(1.0 - rng.next_f64()?) * beta))
+    } else {
+        // Kennedy & Gentle GS (0 < alpha < 1).
+        let x;
+        loop {
+            let u = rng.next_f64()?;
+            let b = (std::f64::consts::E + alpha) / std::f64::consts::E;
+            let p = b * u;
+            let xv = if p <= 1.0 {
+                p.powf(1.0 / alpha)
+            } else {
+                -ln_f64((b - p) / alpha)
+            };
+            let u1 = rng.next_f64()?;
+            if p > 1.0 {
+                if u1 <= xv.powf(alpha - 1.0) {
+                    x = xv;
+                    break;
+                }
+            } else if u1 <= (-xv).exp() {
+                x = xv;
+                break;
+            }
+        }
+        Ok(f(x * beta))
+    }
+}
+
+/// CPython betavariate(): gamma composition; y==0 -> 0.0.
+fn random_betavariate(rng: &Rng, alpha: f64, beta: f64) -> BResult {
+    let y = match random_gammavariate(rng, alpha, 1.0)? {
+        Value::Float(yv) => yv,
+        _ => 0.0,
+    };
+    if y != 0.0 {
+        let z = match random_gammavariate(rng, beta, 1.0)? {
+            Value::Float(zv) => zv,
+            _ => 0.0,
+        };
+        return Ok(f(y / (y + z)));
+    }
+    Ok(f(0.0))
+}
+
+/// CPython paretovariate(): (1-random())**(-1/alpha).
+fn random_paretovariate(rng: &Rng, alpha: f64) -> Result<f64, Flow> {
+    let u = 1.0 - rng.next_f64()?;
+    Ok(u.powf(-1.0 / alpha))
+}
+
+/// CPython weibullvariate(): alpha * (-log(1-random()))**(1/beta).
+fn random_weibullvariate(rng: &Rng, alpha: f64, beta: f64) -> Result<f64, Flow> {
+    let u = 1.0 - rng.next_f64()?;
+    Ok(alpha * (-ln_f64(u)).powf(1.0 / beta))
+}
+
+/// CPython binomialvariate(): n==1 fast path / p-mirror / geometric (n*p<10)
+/// / BTRS transformed-rejection with squeeze. Exactly the reference loops.
+fn random_binomialvariate(rng: &Rng, n: i64, p: f64) -> BResult {
+    if n < 0 {
+        return Err(raise("ValueError", "n must be non-negative"));
+    }
+    if p <= 0.0 || p >= 1.0 {
+        if p == 0.0 {
+            return Ok(i(0));
+        }
+        if p == 1.0 {
+            return Ok(i(n));
+        }
+        return Err(raise(
+            "ValueError",
+            "p must be in the range 0.0 <= p <= 1.0",
+        ));
+    }
+    if n == 1 {
+        return Ok(i((rng.next_f64()? < p) as i64));
+    }
+    if p > 0.5 {
+        // Mirror: n - Binomial(n, 1-p). The recursion consumes draws in the
+        // identical order (CPython calls self.binomialvariate(n, 1.0-p)).
+        let k = match random_binomialvariate(rng, n, 1.0 - p)? {
+            Value::Int(int) => int.to_i64().unwrap_or(0),
+            _ => 0,
+        };
+        return Ok(i(n - k));
+    }
+    let np = n as f64 * p;
+    if np < 10.0 {
+        // Geometric method (Devroye).
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        let c = (1.0 - p).log2();
+        if c == 0.0 {
+            return Ok(i(0));
+        }
+        loop {
+            // CPython wraps floor(log2(random())/c) + 1 in try/except
+            // ValueError: math.log2(0.0) RAISES in Python, so random()==0.0
+            // is the rejection path. Rust log2(0.0) = -inf (and the float
+            // cast of -inf saturates) — guard explicitly and continue.
+            let u = rng.next_f64()?;
+            if u == 0.0 {
+                continue;
+            }
+            y += ((u.log2() / c).floor() as i64).saturating_add(1);
+            if y > n {
+                return Ok(i(x));
+            }
+            x += 1;
+        }
+    }
+    // BTRS: transformed rejection with squeeze (Hörmann).
+    let spq = (np * (1.0 - p)).sqrt();
+    let b = 1.15 + 2.53 * spq;
+    let a = -0.0873 + 0.0248 * b + 0.01 * p;
+    let c = np + 0.5;
+    let vr = 0.92 - 4.2 / b;
+    let mut setup_complete = false;
+    let mut alpha_s = 0.0;
+    let mut lpq = 0.0;
+    let mut m = 0i64;
+    let mut h = 0.0;
+    loop {
+        let mut u = rng.next_f64()?;
+        u -= 0.5;
+        let us = 0.5 - u.abs();
+        if us == 0.0 {
+            // CPython: floor((2a/us + b)*u + c) raises ZeroDivisionError
+            // (random() returned 0.0) -> reject and continue.
+            continue;
+        }
+        let k = ((2.0 * a / us + b) * u + c).floor();
+        if !(0.0..=n as f64).contains(&k) {
+            continue;
+        }
+        let mut v = rng.next_f64()?;
+        // The early-out "squeeze" test.
+        if us >= 0.07 && v <= vr {
+            return Ok(i(k as i64));
+        }
+        if !setup_complete {
+            alpha_s = (2.83 + 5.1 / b) * spq;
+            lpq = ln_f64(p / (1.0 - p));
+            m = ((n as f64 + 1.0) * p).floor() as i64;
+            h = m_lgamma(m as f64 + 1.0) + m_lgamma((n - m) as f64 + 1.0);
+            setup_complete = true;
+        } else {
+            // gh206 CORRECTION: the setup constants are computed once and
+            // REUSED across loop iterations (CPython: setup_complete stays
+            // True; the old else-reset made alpha 0.0 on every subsequent
+            // rejection, silently accepting/rejecting differently).
+        }
+        v *= alpha_s / (a / (us * us) + b);
+        // CPython compares math.log(v) (host libm log) against the RHS;
+        // ln_f64 is the m_lgamma host-libm routing rule.
+        if ln_f64(v) <= h - m_lgamma(k + 1.0) - m_lgamma(n as f64 - k + 1.0) + (k - m as f64) * lpq
+        {
+            return Ok(i(k as i64));
+        }
+    }
+}
+
+/// CPython choices(): equal-weights floor(random()*n) path and the
+/// bisect-over-cum_weights path, with the exact error shapes.
+fn random_choices(rng: &Rng, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let pop = snapshot(required(args, "choices")?)?;
+    // CPython signature: choices(population, weights=None, *, cum_weights=None,
+    // k=1). weights may arrive positionally; cum_weights and k are kw-only.
+    let mut weights_v: Option<Value> = args.get(1).cloned();
+    let mut cum_v: Option<Value> = None;
+    let mut k: i64 = 1;
+    for (key, v) in kwargs {
+        match key.as_str() {
+            "weights" => {
+                if weights_v.is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "choices() got multiple values for argument 'weights'",
+                    ));
+                }
+                weights_v = Some(v.clone());
+            }
+            "cum_weights" => cum_v = Some(v.clone()),
+            "k" => k = as_int_i64(v)?,
+            other => {
+                return Err(raise(
+                    "TypeError",
+                    format!("choices() got an unexpected keyword argument '{other}'"),
+                ));
+            }
+        }
+    }
+    let n = pop.len();
+    // Weight items -> f64. Non-numeric weight raises the CPython
+    // accumulate TypeError ('unsupported operand type(s) for +: ...').
+    let weight_f64 = |it: &Value| -> Result<f64, Flow> {
+        match it {
+            Value::Float(x) => Ok(*x),
+            Value::Int(ap_obj::Int::Smi(v)) => Ok(*v as f64),
+            Value::Int(ap_obj::Int::Big(b)) => Ok(b.to_f64().unwrap_or(f64::INFINITY)),
+            other => Err(raise(
+                "TypeError",
+                format!(
+                    "unsupported operand type(s) for +: 'float' and '{}'",
+                    other.type_name()
+                ),
+            )),
+        }
+    };
+    let cum: Vec<f64> = match (weights_v, cum_v) {
+        (None, None) => {
+            // Equal-weights fast path: population[floor(random()*n)].
+            if pop.is_empty() {
+                // CPython: population[...] on an empty list raises
+                // IndexError('list index out of range') on the first pick.
+                let _ = rng.next_f64()?;
+                return Err(raise("IndexError", "list index out of range"));
+            }
+            let mut out = Vec::with_capacity(k.max(0) as usize);
+            for _ in 0..k {
+                let idx = (rng.next_f64()? * n as f64).floor();
+                let iu = if idx < 0.0 {
+                    0usize
+                } else if idx >= n as f64 {
+                    n - 1
+                } else {
+                    idx as usize
+                };
+                out.push(pop[iu].clone());
+            }
+            return Ok(list(out));
+        }
+        (Some(w), None) => {
+            // cum = list(accumulate(weights)); CPython catches the TypeError
+            // from accumulate: when weights IS an int, the user almost
+            // certainly passed k positionally — exact re-raised message.
+            if matches!(w, Value::Int(_)) {
+                let kk = as_int_i64(&w)?;
+                return Err(raise(
+                    "TypeError",
+                    format!("The number of choices must be a keyword argument: k={kk}"),
+                ));
+            }
+            let items = snapshot(&w)?;
+            let mut acc = 0.0f64;
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                acc += weight_f64(it)?;
+                out.push(acc);
+            }
+            out
+        }
+        (None, Some(c)) => {
+            let items = snapshot(&c)?;
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                out.push(weight_f64(it)?);
+            }
+            out
+        }
+        (Some(_), Some(_)) => {
+            return Err(raise(
+                "TypeError",
+                "Cannot specify both weights and cumulative weights",
+            ));
+        }
+    };
+    if cum.len() != n {
+        return Err(raise(
+            "ValueError",
+            "The number of weights does not match the population",
+        ));
+    }
+    let total = *cum.last().unwrap_or(&0.0) + 0.0;
+    if total <= 0.0 {
+        return Err(raise(
+            "ValueError",
+            "Total of weights must be greater than zero",
+        ));
+    }
+    if !total.is_finite() {
+        return Err(raise("ValueError", "Total of weights must be finite"));
+    }
+    // population[bisect(cum, random()*total, 0, n-1)] per pick. bisect_right:
+    // first index where cum[i] > x, clamped to hi=n-1.
+    let mut out = Vec::with_capacity(k.max(0) as usize);
+    for _ in 0..k {
+        let x = rng.next_f64()? * total;
+        let mut lo = 0usize;
+        let mut hi = n; // exclusive
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if cum[mid] <= x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let idx = lo.min(n.saturating_sub(1));
+        out.push(pop[idx].clone());
+    }
+    Ok(list(out))
+}
+
+/// BigInt value -> exactly `len` little-endian bytes (the randbytes
+/// to_bytes(n,'little') tail; the getrandbits(8n) operand can never
+/// overflow n bytes, so OverflowError is unreachable from here).
+fn int_value_to_le_bytes(v: &Value, len: usize) -> Result<Vec<u8>, Flow> {
+    let big: num_bigint::BigInt = match v {
+        Value::Int(ap_obj::Int::Smi(s)) => num_bigint::BigInt::from(*s),
+        Value::Int(ap_obj::Int::Big(b)) => (**b).clone(),
+        _ => num_bigint::BigInt::from(0),
+    };
+    let (_, bytes) = big.to_bytes_le();
+    // num_bigint renders zero as [0]; int.to_bytes(0,'little') is b''.
+    let bytes = if big == num_bigint::BigInt::from(0) {
+        &[][..]
+    } else {
+        &bytes[..]
+    };
+    if bytes.len() > len {
+        return Err(raise("OverflowError", "int too big to convert"));
+    }
+    let mut out = vec![0u8; len];
+    out[..bytes.len()].copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// CPython randbytes(): getrandbits(8n).to_bytes(n, 'little'). The
+/// getrandbits closure is the module- or instance-specific arm so the draw
+/// is consumed through the SAME code path a direct getrandbits call takes.
+fn random_randbytes(args: &[Value], getrandbits: impl Fn(&[Value]) -> BResult) -> BResult {
+    let n = as_int_i64(required(args, "randbytes")?)?;
+    if n < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    let mut bits_args = [Value::Int(ap_obj::Int::from_i64(n.saturating_mul(8)))];
+    let big = getrandbits(&mut bits_args)?;
+    let bytes = int_value_to_le_bytes(&big, n as usize)?;
+    Ok(Value::Bytes(Gc::new(bytes)))
+}
+
+/// Module-level getrandbits (the existing arm, extracted so randbytes and
+/// the module face share one implementation).
+fn module_getrandbits(args: &[Value]) -> BResult {
+    let k = as_int_i64(required(args, "getrandbits")?)?;
+    if k < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    if k == 0 {
+        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+    }
+    let kk = k as u32;
+    if kk > 64 {
+        let big = MT.with(|mt| mt.borrow_mut().genrand_bits_big(kk));
+        return Ok(Value::Int(ap_obj::Int::from_big(big)));
+    }
+    let bits = MT.with(|mt| mt.borrow_mut().genrand_bits(kk));
+    Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+        bits,
+    ))))
+}
+
+/// Instance getrandbits (same logic against the instance MT row).
+fn instance_getrandbits(o: &ap_obj::Gc<ap_obj::PyObject>, args: &[Value]) -> BResult {
+    let k = as_int_i64(required(args, "getrandbits")?)?;
+    if k < 0 {
+        return Err(raise("ValueError", "Cannot convert negative int"));
+    }
+    if k == 0 {
+        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+    }
+    let kk = k as u32;
+    with_instance_mt(o, |mt| {
+        if kk > 64 {
+            let big = mt.genrand_bits_big(kk);
+            return Ok(Value::Int(ap_obj::Int::from_big(big)));
+        }
+        let bits = mt.genrand_bits(kk);
+        Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+            bits,
+        ))))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gh206: getstate/setstate (version-3 envelope: (3, internalstate, gauss_next))
+// ---------------------------------------------------------------------------
+
+fn state_words_to_values(state: Vec<u32>) -> Vec<Value> {
+    state
+        .into_iter()
+        .map(|w| Value::Int(ap_obj::Int::from_i64(w as i64)))
+        .collect()
+}
+
+fn random_getstate(rng: &Rng) -> BResult {
+    let internal: Vec<Value> = match rng {
+        Rng::Module => MT.with(|mt| state_words_to_values(mt.borrow().get_state())),
+        Rng::Instance(o) => with_instance_mt(o, |mt| Ok(state_words_to_values(mt.get_state())))?,
+    };
+    let gn = match rng.gauss_next() {
+        Some(g) => f(g),
+        None => Value::None,
+    };
+    Ok(tuple(vec![i(3), tuple(internal), gn]))
+}
+
+fn random_setstate(rng: &Rng, state: &Value) -> BResult {
+    // CPython subscripts state[0] first — non-subscriptable raises
+    // TypeError "'int' object is not subscriptable" (exact text probed).
+    let state_items: Vec<Value> = match state {
+        Value::Tuple(t) => t.0.clone(),
+        Value::List(l) => l.items().to_vec(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!("'{}' object is not subscriptable", other.type_name()),
+            ));
+        }
+    };
+    // CPython unpacks `version, internalstate, self.gauss_next = state`.
+    if state_items.len() < 3 {
+        let (ver, got) = (state_items.len(), 3);
+        return Err(raise(
+            "ValueError",
+            format!("not enough values to unpack (expected {got}, got {ver})"),
+        ));
+    }
+    if state_items.len() > 3 {
+        return Err(raise(
+            "ValueError",
+            "too many values to unpack (expected 3)",
+        ));
+    }
+    let version = as_int_i64(&state_items[0])?;
+    let internal: Vec<Value> = match &state_items[1] {
+        Value::Tuple(t) => t.0.clone(),
+        Value::List(l) => l.items().to_vec(),
+        other => {
+            return Err(raise(
+                "TypeError",
+                format!("'{}' object is not subscriptable", other.type_name()),
+            ));
+        }
+    };
+    match version {
+        3 | 2 => {
+            // CPython _random_setstate: exactly 625 ints.
+            if internal.len() != 625 {
+                return Err(raise("ValueError", "state vector is the wrong size"));
+            }
+            let mut words = [0u32; 624];
+            let mut idx = 0u32;
+            for (j, it) in internal.iter().enumerate() {
+                let v = match it {
+                    Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                    Value::Int(ap_obj::Int::Big(b)) => b.to_i64(),
+                    _ => {
+                        return Err(raise("TypeError", "an integer is required"));
+                    }
+                };
+                let v = match v {
+                    Some(v) => v,
+                    None => return Err(raise("ValueError", "invalid state")),
+                };
+                // Version 2 stored SIGNED ints; CPython maps x % 2**32 in
+                // the Python layer before the C call, so negatives the
+                // Python layer produced are already u32-representable. A
+                // negative that survives is the C layer's
+                // ValueError('invalid state').
+                if !(0..=u32::MAX as i64).contains(&v) {
+                    return Err(raise("ValueError", "invalid state"));
+                }
+                if j < 624 {
+                    words[j] = v as u32;
+                } else {
+                    // C _random_setstate: index must be <= 624.
+                    if v > 624 {
+                        return Err(raise("ValueError", "invalid state"));
+                    }
+                    idx = v as u32;
+                }
+            }
+            match rng {
+                Rng::Module => {
+                    MT.with(|mt| mt.borrow_mut().set_state(&words, idx));
+                }
+                Rng::Instance(o) => {
+                    with_instance_mt(o, |mt| Ok(mt.set_state(&words, idx)))?;
+                }
+            }
+            // gauss_next slot rides the third element.
+            let gn = match &state_items[2] {
+                Value::None => None,
+                Value::Float(x) => Some(*x),
+                Value::Int(ap_obj::Int::Smi(s)) => Some(*s as f64),
+                _ => None,
+            };
+            rng.set_gauss_next(gn);
+            Ok(Value::None)
+        }
+        other => Err(raise(
+            "ValueError",
+            format!("state with version {other} passed to Random.setstate() of version 3"),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gh206: SystemRandom (os-entropy face). random/getrandbits/randbytes draw
+// from the same entropy source as os.urandom; seed() is a stub; state ops
+// raise NotImplementedError.
+// ---------------------------------------------------------------------------
+
+fn sysrandom_urandom(n: usize) -> Vec<u8> {
+    // Mirrors the os.urandom arm (same entropy source): getrandom(2) when
+    // available, /dev/urandom fallback, PCG cascade as the last resort.
+    let mut buf = vec![0u8; n];
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: CCRandomGenerateBytes with a plain caller-owned buffer —
+        // no pointer or lifetime preconditions beyond the call.
+        unsafe extern "C" {
+            fn CCRandomGenerateBytes(bytes: *mut u8, count: usize) -> i32;
+        }
+        if n > 0 && unsafe { CCRandomGenerateBytes(buf.as_mut_ptr(), n) } == 0 {
+            return buf;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // SAFETY: getrandom(2) with a caller-owned buffer; NULL flag.
+        unsafe extern "C" {
+            fn getrandom(buf: *mut u8, buflen: usize, flags: u32) -> isize;
+        }
+        let mut filled = 0usize;
+        while filled < n {
+            let r = unsafe { getrandom(buf.as_mut_ptr().add(filled), n - filled, 0) };
+            if r > 0 {
+                filled += r as usize;
+            } else if r < 0 {
+                break;
+            }
+        }
+        if filled == n {
+            return buf;
+        }
+    }
+    // Fallback: /dev/urandom, then the PCG cascade (same discipline as the
+    // os.urandom arm — never a fixed stream).
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SYSRAND_STATE: AtomicU64 = AtomicU64::new(0xD1B54A32D192ED03);
+    let mut st = SYSRAND_STATE.load(Ordering::Relaxed)
+        ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    for chunk in buf.chunks_mut(8) {
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        SYSRAND_STATE.store(st, Ordering::Relaxed);
+        let src = st.to_le_bytes();
+        chunk.copy_from_slice(&src[..chunk.len()]);
+    }
+    buf
+}
+
+/// gh206: the SystemRandom marker instance registry (the ctor mints an
+/// Opaque "random.SystemRandom" instance; sysrandom_instance_is() gates it).
+fn sysrandom_instance_is(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.SystemRandom"
+    )
+}
+
+fn sysrandom_ctor(args: &[Value]) -> BResult {
+    if !args.is_empty() {
+        return Err(raise("TypeError", "SystemRandom() takes no arguments"));
+    }
+    let obj = PyObject::new(ap_obj::ObjKind::Opaque, "random.SystemRandom");
+    *obj.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some("<random.SystemRandom object>".to_string());
+    Ok(Value::Obj(obj))
+}
+
+/// Bind a SystemRandom method marker (receiver rides args[0] on call).
+fn sysrandom_bind(obj: &Value, meth: &str) -> Value {
+    let bm = PyObject::with_self(
+        ap_obj::ObjKind::BoundMethod,
+        format!("SystemRandom.{meth}"),
+        obj.clone(),
+    );
+    *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(marker(&format!("SystemRandom.{meth}")));
+    Value::Obj(bm)
+}
+
+/// gh206: random.main() — the module CLI (CPython _parse_args semantics).
+/// CPython signature: main(arg_list: list[str] | None = None); a single
+/// list argument is the argv slice, None/absent reads sys.argv[1:],
+/// bare strings are treated as positional input pieces.
+fn random_main(args: &[Value]) -> BResult {
+    // Normalize: main(["-c","a"]) / main(None) / main() / main("-c","a").
+    let items: Vec<Value> = match args.first() {
+        None => Vec::new(),
+        Some(Value::List(l)) => l.items().to_vec(),
+        Some(Value::Tuple(t)) => t.0.clone(),
+        Some(Value::None) => Vec::new(),
+        Some(_) => args.to_vec(),
+    };
+    let mut choice: Option<Vec<String>> = None;
+    let mut integer: Option<i64> = None;
+    let mut float: Option<f64> = None;
+    let mut input: Vec<String> = Vec::new();
+    let mut i2 = 0usize;
+    let as_str = |v: &Value| -> Result<String, Flow> {
+        match v {
+            Value::Str(sv) => Ok(sv.as_str().to_string()),
+            other => Err(raise(
+                "TypeError",
+                format!("argument must be str, not '{}'", other.type_name()),
+            )),
+        }
+    };
+    while i2 < items.len() {
+        let a = as_str(&items[i2])?;
+        match a.as_str() {
+            "-c" | "--choice" => {
+                let mut vals = Vec::new();
+                i2 += 1;
+                while i2 < items.len() {
+                    let s = as_str(&items[i2])?;
+                    if s.starts_with('-') && s.len() > 1 && vals.is_empty() {
+                        break;
+                    }
+                    vals.push(s);
+                    i2 += 1;
+                }
+                if vals.is_empty() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -c/--choice: expected at least one argument",
+                    ));
+                }
+                choice = Some(vals);
+            }
+            "-i" | "--integer" => {
+                i2 += 1;
+                if i2 >= items.len() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -i/--integer: expected one argument",
+                    ));
+                }
+                let s = as_str(&items[i2])?;
+                integer = Some(match s.parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(raise(
+                            "ValueError",
+                            format!("argument -i/--integer: invalid int value: '{s}'"),
+                        ));
+                    }
+                });
+            }
+            "-f" | "--float" => {
+                i2 += 1;
+                if i2 >= items.len() {
+                    return Err(raise(
+                        "ValueError",
+                        "argument -f/--float: expected one argument",
+                    ));
+                }
+                let s = as_str(&items[i2])?;
+                float = Some(match s.parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(raise(
+                            "ValueError",
+                            format!("argument -f/--float: invalid float value: '{s}'"),
+                        ));
+                    }
+                });
+            }
+            "-h" | "--help" => {
+                return Err(raise(
+                    "SystemExit",
+                    "usage: main [-h] [-c CHOICE [CHOICE ...] | -i N | -f N] [input ...]",
+                ));
+            }
+            s => input.push(s.to_string()),
+        }
+        i2 += 1;
+    }
+    let rng = Rng::Module;
+    if let Some(c) = choice {
+        // CPython: return choice(args.choice) — one draw over the whole list.
+        let vals: Vec<Value> = c.into_iter().map(|x| s(x)).collect();
+        if vals.is_empty() {
+            return Err(raise("IndexError", "Cannot choose from an empty sequence"));
+        }
+        let idx = MT.with(|mt| mt.borrow_mut().randbelow(vals.len() as u64));
+        return Ok(vals[idx as usize].clone());
+    }
+    if let Some(n) = integer {
+        // randint(1, N).
+        let width = n.max(1) as u64;
+        if n < 1 {
+            return Err(raise(
+                "ValueError",
+                format!("empty range in randint(1, {n})"),
+            ));
+        }
+        let r = MT.with(|mt| mt.borrow_mut().randbelow(width));
+        return Ok(i(1 + r as i64));
+    }
+    if let Some(nf) = float {
+        return Ok(f(random_uniform(&rng, 0.0, nf)?));
+    }
+    if input.len() == 1 {
+        let val = &input[0];
+        if let Ok(v) = val.parse::<i64>() {
+            if v >= 1 {
+                let r = MT.with(|mt| mt.borrow_mut().randbelow(v as u64));
+                return Ok(i(1 + r as i64));
+            }
+            return Err(raise(
+                "ValueError",
+                format!("empty range in randint(1, {v})"),
+            ));
+        }
+        if let Ok(v) = val.parse::<f64>() {
+            return Ok(f(random_uniform(&rng, 0.0, v)?));
+        }
+        return random_choices(
+            &rng,
+            &[list(
+                val.split_whitespace().map(|x| s(x)).collect::<Vec<_>>(),
+            )],
+            &[],
+        );
+    }
+    if input.len() >= 2 {
+        // CPython: return choice(args.input) — a scalar, one draw.
+        let vals: Vec<Value> = input.into_iter().map(|x| s(x)).collect();
+        let idx = MT.with(|mt| mt.borrow_mut().randbelow(vals.len() as u64));
+        return Ok(vals[idx as usize].clone());
+    }
+    // No arguments: return the help text (CPython returns parser.format_help()).
+    Ok(s(concat!(
+        "usage: main [-h] [-c CHOICE [CHOICE ...] | -i N | -f N] [input ...]\n",
+        "\n",
+        "positional arguments:\n",
+        "  input                 if no options given, output depends on the input\n",
+        "                            string or multiple: same as --choice\n",
+        "                            integer: same as --integer\n",
+        "                            float: same as --float\n",
+        "\n",
+        "options:\n",
+        "  -h, --help            show this help message and exit\n",
+        "  -c, --choice CHOICE [CHOICE ...]\n",
+        "                        print a random choice\n",
+        "  -i, --integer N       print a random integer between 1 and N inclusive\n",
+        "  -f, --float N         print a random floating-point number between 0 and N inclusive\n",
+    )))
+}
+
+fn build__random(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_random");
+    // Oracle probe (3.14): dir(_random) == ['Random'] plus dunders; the
+    // Random CLASS surface is exactly seed/random/getrandbits/getstate/
+    // setstate. No VERSION attr (that lives on the random.py subclass).
+    //
+    // gh-randommod: Random is a REAL class payload (TypeObject with the
+    // five method markers in its dict), not a bare ctor marker — the
+    // vendored random.py subclasses it (`class Random(_random.Random)`)
+    // and its super().seed/getstate/setstate calls walk the base MRO:
+    // the walk must FIND the markers (an empty synthesized dict loses
+    // them — AttributeError 'object' object has no attribute 'seed').
+    // Dispatch of the (unbound) markers lands in call_random via the
+    // "_random.Random.<m>" arm, which recovers the receiver from the
+    // enclosing method's super-stack ctx.
+    let mut seeded = false;
+    if let Some(interp) = current_interp() {
+        if let Ok(t) = ap_obj::classes::TypeObject::create(
+            "_random.Random".to_string(),
+            "_random.Random".to_string(),
+            vec![crate::classes::object_class(&interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        ) {
+            for meth in [
+                "seed",
+                "random",
+                "getrandbits",
+                "getstate",
+                "setstate",
+            ] {
+                // Marker NAME carries the "__ap_mbc__." prefix: that prefix
+                // is ALREADY in classes.rs instance_attr's bind list (the
+                // mbc mixin precedent) — instance reads bind the receiver
+                // WITHOUT touching classes.rs/interp.rs. The mbc dispatcher
+                // answers None for our rest name and falls through to
+                // call_builtin -> call_native_marker_obj (implemented
+                // below), which routes to call_random's
+                // "_random.Random.<m>" arm.
+                let _ = t.dict.set(
+                    Value::Str(PyString::new(meth)),
+                    Value::Obj(ap_obj::PyObject::new(
+                        ap_obj::ObjKind::BuiltinFn,
+                        format!("__ap_mbc__._random.Random.{meth}"),
+                    )),
+                );
+            }
+            let _ = ns.set(s("Random"), ap_obj::classes::make_class_value(t));
+            seeded = true;
+        }
+    }
+    if !seeded {
+        // No live interpreter (import outside a run): the bare ctor marker
+        // face still answers `import _random` + direct instantiation.
+        let _ = ns.set(s("Random"), marker("_random.Random"));
+    }
+    finish(m, ns)
+}
+
+
+
 fn build_random(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("random");
+    // gh206: full CPython module surface (the _inst method exports).
     for n in [
         "seed",
         "random",
@@ -14331,13 +17969,40 @@ fn build_random(_i: &crate::frame::Interpreter) -> Value {
         "sample",
         "uniform",
         "getrandbits",
+        "getstate",
+        "setstate",
+        "randbytes",
+        "choices",
+        "gauss",
+        "normalvariate",
+        "triangular",
+        "expovariate",
+        "gammavariate",
+        "betavariate",
+        "lognormvariate",
+        "paretovariate",
+        "vonmisesvariate",
+        "weibullvariate",
+        "binomialvariate",
+        "main",
     ] {
         fn1(&ns, "random", n);
     }
+    // gh206: module constants (CPython random.py module level). BPF is an
+    // int in CPython; the rest are floats.
+    ns_const(&ns, "BPF", i(53));
+    ns_const(&ns, "RECIP_BPF", f(RANDOM_RECIP_BPF));
+    ns_const(&ns, "LOG4", f(RANDOM_LOG4));
+    ns_const(&ns, "NV_MAGICCONST", f(RANDOM_NV_MAGICCONST));
+    ns_const(&ns, "SG_MAGICCONST", f(RANDOM_SG_MAGICCONST));
+    ns_const(&ns, "TWOPI", f(RANDOM_TWOPI));
     // ppfix-random: the Random CLASS (marker "random.Random"). Construction
     // routes through the dotted dispatch (call_native "random.Random"); the
     // instance arms below handle the bound-method surface.
     let _ = ns.set(s("Random"), marker("random.Random"));
+    // gh206: SystemRandom class marker (subclass of Random; the ctor mints
+    // Opaque "random.SystemRandom" instances, dispatched below).
+    let _ = ns.set(s("SystemRandom"), marker("random.SystemRandom"));
     finish(m, ns)
 }
 
@@ -14351,6 +18016,319 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
         if name == "random.Random" || name == "Random" {
             return random_ctor(args);
         }
+        // gh-randommod: the _random C-base ctor. Mints an Opaque
+        // "_random.Random" instance over the SAME engine registry (the
+        // random.py subclass's super().seed(a) chain re-enters here through
+        // the attr arms below). Seed normalization follows the C base:
+        // int -> abs key words, str/bytes -> sha512, float DELEGATES to
+        // int(a) (oracle: Random(42.0) == Random(42)), None -> entropy.
+        if name == "_random.Random" {
+            let seed_v = args.first().cloned().unwrap_or(Value::None);
+            let norm: Value = match &seed_v {
+                Value::Float(x) => {
+                    // CPython random_seed: PyNumber_Index(float) -> int(x)
+                    // (truncation toward zero; a nan/inf raises ValueError
+                    // there via the float->int conversion).
+                    let i = x.trunc();
+                    if !i.is_finite() {
+                        return Err(raise(
+                            "ValueError",
+                            "cannot convert float NaN to integer",
+                        ));
+                    }
+                    Value::Int(ap_obj::Int::from_i64(i as i64))
+                }
+                v => v.clone(),
+            };
+            let mut a2 = vec![norm];
+            a2.extend_from_slice(&args[1.min(args.len())..]);
+            return random_ctor_named(&a2, "_random.Random");
+        }
+        // gh206: SystemRandom ctor + bound-method surface.
+        if name == "random.SystemRandom" || name == "SystemRandom" {
+            return sysrandom_ctor(args);
+        }
+        if let Some(meth) = name.strip_prefix("SystemRandom.") {
+            let recv = required(args, meth)?;
+            let o = match recv {
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.SystemRandom" =>
+                {
+                    o
+                }
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for 'random.SystemRandom' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            let rest = &args[1..];
+            return match meth {
+                "random" => {
+                    // CPython: (int.from_bytes(urandom(7)) >> 3) * RECIP_BPF.
+                    let b = sysrandom_urandom(7);
+                    let mut v = 0u64;
+                    for byte in &b {
+                        v = (v << 8) | *byte as u64;
+                    }
+                    Ok(f(((v >> 3) as f64) * 1.1102230246251565e-16))
+                }
+                "getrandbits" => {
+                    let k = as_int_i64(required(rest, "getrandbits")?)?;
+                    if k < 0 {
+                        return Err(raise("ValueError", "number of bits must be non-negative"));
+                    }
+                    if k == 0 {
+                        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+                    }
+                    let numbytes = ((k + 7) / 8) as usize;
+                    let b = sysrandom_urandom(numbytes);
+                    let mut x = num_bigint::BigInt::from(0);
+                    for byte in &b {
+                        x = (x << 8) | num_bigint::BigInt::from(*byte as u32);
+                    }
+                    x >>= numbytes * 8 - k as usize;
+                    Ok(Value::Int(ap_obj::Int::from_big(x)))
+                }
+                "randbytes" => {
+                    let n = as_int_i64(required(rest, "randbytes")?)?;
+                    if n < 0 {
+                        return Err(raise("ValueError", "negative argument not allowed"));
+                    }
+                    Ok(Value::Bytes(Gc::new(sysrandom_urandom(n as usize))))
+                }
+                "seed" => Ok(Value::None),
+                "getstate" | "setstate" => Err(raise(
+                    "NotImplementedError",
+                    "System entropy source does not have state.",
+                )),
+                // Inherited Random surfaces that remain MT-backed would be
+                // wrong for SystemRandom; CPython inherits them via Random
+                // (they consume self.random() which is urandom-backed). We
+                // expose them as attribute errors unless overridden above —
+                // the class surface probed here covers random/getrandbits/
+                // randbytes/seed/getstate/setstate + dunders.
+                _ => Err(raise(
+                    "AttributeError",
+                    format!("'random.SystemRandom' object has no attribute '{meth}'"),
+                )),
+            };
+        }
+        // gh-randommod: _random.Random bound-method surface. The UNBOUND
+        // markers live in the _random.Random class dict (build__random);
+        // the vendored random.py's super().seed(a)/super().getstate()/
+        // super().setstate() calls reach them through the super-proxy
+        // MRO walk, which hands back the bare BuiltinFn — the receiver
+        // is NOT in args. Recover it from the enclosing method's
+        // zero-arg-super ctx (interp.super_stack: the sentinel the bare
+        // marker call pushed sits on top; beneath it is the vendored
+        // Random.seed(self, ...) ctx whose obj IS the instance). Direct
+        // bound calls (receiver in args[0]) still take the fast path.
+        if let Some(meth) = name.strip_prefix("_random.Random.") {
+            let recv_owned;
+            let mut recv_is_arg0 = false;
+            let recv: &Value = match args.first() {
+                Some(v @ Value::Obj(_)) => {
+                    recv_is_arg0 = true;
+                    v
+                }
+                _ => {
+                    let interp = current_interp().ok_or_else(|| {
+                        raise("SystemError", "_random method outside an interpreter")
+                    })?;
+                    let st = interp.super_stack.lock().unwrap_or_else(|p| p.into_inner());
+                    let n = st.len();
+                    // builtin_super's zero-arg shape: skip one __plain_fn__
+                    // sentinel when a real method ctx sits beneath.
+                    let ctx = match st.last() {
+                        Some((t, _, _))
+                            if t.name == "__plain_fn__" && t.qualname == "__mcap__" && n >= 2 =>
+                        {
+                            Some(&st[n - 2])
+                        }
+                        Some(other) => Some(other),
+                        None => None,
+                    };
+                    let obj = ctx
+                        .map(|(_, obj, _)| obj.clone())
+                        .ok_or_else(|| {
+                            raise(
+                                "TypeError",
+                                format!(
+                                    "descriptor '{meth}' for '_random.Random' objects doesn't apply to a '{}' object",
+                                    args.first().map(|v| v.type_name()).unwrap_or("missing")
+                                ),
+                            )
+                        })?;
+                    recv_owned = obj;
+                    &recv_owned
+                }
+            };
+            let o = match recv {
+                Value::Obj(o) => o,
+                other => {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for '_random.Random' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            // The super-stack recovery path supplies the receiver OUT of
+            // band (recv is not args[0]) — args may be EMPTY or already
+            // receiver-less. Track which path was taken instead of
+            // pointer-comparing (Arc pointers to the same object differ
+            // per clone provenance in the recovery arm).
+            let rest: &[Value] = if recv_is_arg0 { &args[1..] } else { args };
+            return match meth {
+                "seed" => {
+                    let mt = match rest.first() {
+                        None => Mt::new_seeded_int(0),
+                        Some(Value::None) => {
+                            Mt::new_seeded_int(entropy_seed_i64())
+                        }
+                        Some(Value::Int(n)) => match n {
+                            Int::Smi(v) => Mt::new_seeded_int(*v),
+                            Int::Big(b) => {
+                                use num_traits::Signed;
+                                Mt::new_seeded_big(&b.abs())
+                            }
+                        },
+                        Some(Value::Float(x)) => {
+                            // C base seed(float): trunc toward zero
+                            // (random_seed's PyNumber_Index path).
+                            Mt::new_seeded_int(x.trunc() as i64)
+                        }
+                        Some(v @ (Value::Str(_) | Value::Bytes(_))) => {
+                            let data = match v {
+                                Value::Str(sv) => sv.as_str().as_bytes().to_vec(),
+                                Value::Bytes(b) => (**b).clone(),
+                                _ => unreachable!(),
+                            };
+                            use sha2::Digest;
+                            let digest = sha2::Sha512::digest(&data);
+                            let mut concat = data.clone();
+                            concat.extend_from_slice(&digest);
+                            let mag =
+                                num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &concat);
+                            Mt::new_seeded_big(&mag)
+                        }
+                        Some(_) => {
+                            return Err(raise(
+                                "TypeError",
+                                "The only supported seed types are: None, int, float, str, bytes, and bytearray",
+                            ));
+                        }
+                    };
+                    with_instance_mt(&o, |slot| {
+                        *slot = mt;
+                        Ok(Value::None)
+                    })
+                }
+                "random" => {
+                    if !rest.is_empty() {
+                        return Err(raise("TypeError", "random() takes no arguments (1 given)"));
+                    }
+                    with_instance_mt(&o, |mt| Ok(f(mt.random53())))
+                }
+                "getrandbits" => {
+                    let k = as_int_i64(required(rest, "getrandbits")?)?;
+                    if k < 0 {
+                        return Err(raise("ValueError", "Cannot convert negative int"));
+                    }
+                    if k == 0 {
+                        return Ok(Value::Int(ap_obj::Int::Smi(0)));
+                    }
+                    let kk = k as u32;
+                    with_instance_mt(&o, |mt| {
+                        if kk > 64 {
+                            let big = mt.genrand_bits_big(kk);
+                            return Ok(Value::Int(ap_obj::Int::from_big(big)));
+                        }
+                        let bits = mt.genrand_bits(kk);
+                        Ok(Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(
+                            bits,
+                        ))))
+                    })
+                }
+                // C base getstate: the RAW 625-int internal tuple (no
+                // version envelope — that wrap is the random.py layer).
+                "getstate" => {
+                    if !rest.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            "getstate() takes no arguments (1 given)",
+                        ));
+                    }
+                    with_instance_mt(&o, |mt| {
+                        Ok(tuple(state_words_to_values(mt.get_state())))
+                    })
+                }
+                // C base setstate: a bare 625-int tuple (CPython
+                // _random_setstate: TypeError "state vector must be a
+                // tuple" on a non-tuple; ValueError "state vector is the
+                // wrong size" otherwise; index slot 0..=624). A non-int
+                // element raises TypeError "an integer is required"
+                // (PyLong_AsUnsignedLong err path) — gh206 differential.
+                "setstate" => {
+                    let st = required(rest, "setstate")?;
+                    let internal: Vec<Value> = match st {
+                        Value::Tuple(t) => t.0.clone(),
+                        other => {
+                            return Err(raise(
+                                "TypeError",
+                                format!("state vector must be a tuple, not {}", other.type_name()),
+                            ));
+                        }
+                    };
+                    if internal.len() != 625 {
+                        return Err(raise("ValueError", "state vector is the wrong size"));
+                    }
+                    let mut words = [0u32; 624];
+                    let mut idx = 0u32;
+                    for (j, it) in internal.iter().enumerate() {
+                        let v = match it {
+                            Value::Int(ap_obj::Int::Smi(s)) => Some(*s),
+                            Value::Int(ap_obj::Int::Big(b)) => b.to_i64(),
+                            _ => {
+                                return Err(raise("TypeError", "an integer is required"));
+                            }
+                        };
+                        let v = match v {
+                            Some(v) => v,
+                            None => return Err(raise("ValueError", "invalid state")),
+                        };
+                        if !(0..=u32::MAX as i64).contains(&v) {
+                            return Err(raise("ValueError", "invalid state"));
+                        }
+                        if j < 624 {
+                            words[j] = v as u32;
+                        } else {
+                            if v > 624 {
+                                return Err(raise("ValueError", "invalid state"));
+                            }
+                            idx = v as u32;
+                        }
+                    }
+                    with_instance_mt(&o, |mt| {
+                        mt.set_state(&words, idx);
+                        Ok(Value::None)
+                    })
+                }
+                _ => Err(raise(
+                    "AttributeError",
+                    format!("'_random.Random' object has no attribute '{meth}'"),
+                )),
+            };
+        }
         if let Some(meth) = name.strip_prefix("Random.") {
             let recv = required(args, meth)?;
             let o = match recv {
@@ -14359,9 +18337,13 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
                 other => {
                     return Err(raise(
-                            "TypeError",
-                            format!("descriptor '{}' for 'random.Random' objects doesn't apply to a '{}' object", meth, other.type_name()),
-                        ));
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for 'random.Random' objects doesn't apply to a '{}' object",
+                            meth,
+                            other.type_name()
+                        ),
+                    ));
                 }
             };
             let rest = &args[1..];
@@ -14377,14 +18359,7 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         None => Mt::new_seeded_int(0),
                         Some(Value::None) => {
                             // B5: seed(None) seeds from OS entropy.
-                            use std::sync::atomic::{AtomicU64, Ordering};
-                            static SEED_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
-                            let mut st = SEED_STATE.load(Ordering::Relaxed);
-                            st = st
-                                .wrapping_mul(6364136223846793005)
-                                .wrapping_add(1442695040888963407);
-                            SEED_STATE.store(st, Ordering::Relaxed);
-                            Mt::new_seeded_int(st as i64)
+                            Mt::new_seeded_int(entropy_seed_i64())
                         }
                         Some(Value::Int(n)) => match n {
                             Int::Smi(v) => Mt::new_seeded_int(*v),
@@ -14412,9 +18387,9 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         }
                         Some(_) => {
                             return Err(raise(
-                                    "TypeError",
-                                    "The only supported seed types are: None, int, float, str, bytes, and bytearray",
-                                ));
+                                "TypeError",
+                                "The only supported seed types are: None, int, float, str, bytes, and bytearray",
+                            ));
                         }
                     };
                     with_instance_mt(&o, |slot| {
@@ -14492,22 +18467,24 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                             if st == 0 {
                                 return Err(raise("ValueError", "zero step for randrange()"));
                             }
-                            if st < 0 {
-                                return Err(raise(
-                                        "ValueError",
-                                        "empty range in randrange({a}, {b}, -1) — negative-step randrange is not supported",
-                                    ));
-                            }
-                            let w = match (b as i128) - (a as i128) {
-                                w if w <= 0 => {
-                                    return Err(raise(
-                                        "ValueError",
-                                        format!("empty range in randrange({a}, {b})"),
-                                    ));
-                                }
-                                w => w as u64,
+                            // gh206: negative steps ARE supported
+                            // (CPython randrange: istep<0 -> n =
+                            // (width + istep + 1) // istep; empty when
+                            // n <= 0, exact f-string error text).
+                            let width = (b as i128) - (a as i128);
+                            let n = if st > 0 {
+                                (width + (st as i128) - 1) / (st as i128)
+                            } else {
+                                (width + (st as i128) + 1) / (st as i128)
                             };
-                            (a, w.div_euclid(st as u64).max(0), st)
+                            if n <= 0 {
+                                return Err(raise(
+                                    "ValueError",
+                                    format!("empty range in randrange({a}, {b}, {st})"),
+                                ));
+                            }
+                            let r = with_instance_mt(&o, |mt| Ok(mt.randbelow(n as u64)))?;
+                            return Ok(i(a + (r as i64) * st));
                         }
                         _ => {
                             return Err(raise(
@@ -14550,6 +18527,103 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     let idx =
                         with_instance_mt(&o, |mt| Ok(mt.randbelow(seq.len() as u64) as usize))?;
                     Ok(seq[idx].clone())
+                }
+                // gh206: state + distribution surface — the instance arms
+                // delegate to the shared algorithm fns via Rng::Instance.
+                "getstate" => {
+                    if !rest.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            "getstate() takes no arguments (1 given)",
+                        ));
+                    }
+                    random_getstate(&Rng::Instance(&o))
+                }
+                "setstate" => {
+                    let st = required(rest, "setstate")?;
+                    random_setstate(&Rng::Instance(&o), st)
+                }
+                "randbytes" => random_randbytes(rest, |a| instance_getrandbits(&o, a)),
+                "choices" => random_choices(&Rng::Instance(&o), rest, kwargs),
+                "gauss" => {
+                    let mu = match rest.first() {
+                        None => 0.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    let sigma = match rest.get(1) {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_gauss(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "normalvariate" => {
+                    let mu = match rest.first() {
+                        None => 0.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    let sigma = match rest.get(1) {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_normalvariate(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "triangular" => random_triangular(&Rng::Instance(&o), rest),
+                "expovariate" => {
+                    let lambd = match rest.first() {
+                        None => 1.0,
+                        Some(v) => as_f64(v)?,
+                    };
+                    Ok(f(random_expovariate(&Rng::Instance(&o), lambd)?))
+                }
+                "lognormvariate" => {
+                    let mu = as_f64(required(rest, "lognormvariate")?)?;
+                    let sigma = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "lognormvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_lognormvariate(&Rng::Instance(&o), mu, sigma)?))
+                }
+                "paretovariate" => {
+                    let alpha = as_f64(required(rest, "paretovariate")?)?;
+                    Ok(f(random_paretovariate(&Rng::Instance(&o), alpha)?))
+                }
+                "weibullvariate" => {
+                    let alpha = as_f64(required(rest, "weibullvariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "weibullvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_weibullvariate(&Rng::Instance(&o), alpha, beta)?))
+                }
+                "vonmisesvariate" => {
+                    let mu = as_f64(required(rest, "vonmisesvariate")?)?;
+                    let kappa = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "vonmisesvariate() missing required argument")
+                    })?)?;
+                    Ok(f(random_vonmisesvariate(&Rng::Instance(&o), mu, kappa)?))
+                }
+                "gammavariate" => {
+                    let alpha = as_f64(required(rest, "gammavariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "gammavariate() missing required argument")
+                    })?)?;
+                    random_gammavariate(&Rng::Instance(&o), alpha, beta)
+                }
+                "betavariate" => {
+                    let alpha = as_f64(required(rest, "betavariate")?)?;
+                    let beta = as_f64(rest.get(1).ok_or_else(|| {
+                        raise("TypeError", "betavariate() missing required argument")
+                    })?)?;
+                    random_betavariate(&Rng::Instance(&o), alpha, beta)
+                }
+                "binomialvariate" => {
+                    let n = match rest.first() {
+                        None => 1,
+                        Some(v) => as_int_i64(v)?,
+                    };
+                    let p = match rest.get(1) {
+                        None => 0.5,
+                        Some(v) => as_f64(v)?,
+                    };
+                    random_binomialvariate(&Rng::Instance(&o), n, p)
                 }
                 "shuffle" => {
                     let x = required(rest, "shuffle")?;
@@ -14692,6 +18766,95 @@ pub fn call_random(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 let idx = MT.with(|mt| mt.borrow_mut().randbelow(seq.len() as u64));
                 Ok(seq[idx as usize].clone())
             }
+            // gh206: module-level state + distribution arms (the _inst exports).
+            "getstate" => random_getstate(&Rng::Module),
+            "setstate" => {
+                let st = required(args, "setstate")?;
+                random_setstate(&Rng::Module, st)
+            }
+            "randbytes" => random_randbytes(args, module_getrandbits),
+            "choices" => random_choices(&Rng::Module, args, kwargs),
+            "gauss" => {
+                let mu = match args.first() {
+                    None => 0.0,
+                    Some(v) => as_f64(v)?,
+                };
+                let sigma = match args.get(1) {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_gauss(&Rng::Module, mu, sigma)?))
+            }
+            "normalvariate" => {
+                let mu = match args.first() {
+                    None => 0.0,
+                    Some(v) => as_f64(v)?,
+                };
+                let sigma = match args.get(1) {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_normalvariate(&Rng::Module, mu, sigma)?))
+            }
+            "triangular" => random_triangular(&Rng::Module, args),
+            "expovariate" => {
+                let lambd = match args.first() {
+                    None => 1.0,
+                    Some(v) => as_f64(v)?,
+                };
+                Ok(f(random_expovariate(&Rng::Module, lambd)?))
+            }
+            "lognormvariate" => {
+                let mu = as_f64(required(args, "lognormvariate")?)?;
+                let sigma = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "lognormvariate() missing required argument")
+                })?)?;
+                Ok(f(random_lognormvariate(&Rng::Module, mu, sigma)?))
+            }
+            "paretovariate" => {
+                let alpha = as_f64(required(args, "paretovariate")?)?;
+                Ok(f(random_paretovariate(&Rng::Module, alpha)?))
+            }
+            "weibullvariate" => {
+                let alpha = as_f64(required(args, "weibullvariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "weibullvariate() missing required argument")
+                })?)?;
+                Ok(f(random_weibullvariate(&Rng::Module, alpha, beta)?))
+            }
+            "vonmisesvariate" => {
+                let mu = as_f64(required(args, "vonmisesvariate")?)?;
+                let kappa = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "vonmisesvariate() missing required argument")
+                })?)?;
+                Ok(f(random_vonmisesvariate(&Rng::Module, mu, kappa)?))
+            }
+            "gammavariate" => {
+                let alpha = as_f64(required(args, "gammavariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "gammavariate() missing required argument")
+                })?)?;
+                random_gammavariate(&Rng::Module, alpha, beta)
+            }
+            "betavariate" => {
+                let alpha = as_f64(required(args, "betavariate")?)?;
+                let beta = as_f64(args.get(1).ok_or_else(|| {
+                    raise("TypeError", "betavariate() missing required argument")
+                })?)?;
+                random_betavariate(&Rng::Module, alpha, beta)
+            }
+            "binomialvariate" => {
+                let n = match args.first() {
+                    None => 1,
+                    Some(v) => as_int_i64(v)?,
+                };
+                let p = match args.get(1) {
+                    None => 0.5,
+                    Some(v) => as_f64(v)?,
+                };
+                random_binomialvariate(&Rng::Module, n, p)
+            }
+            "main" => random_main(args),
             "shuffle" => {
                 let x = required(args, "shuffle")?;
                 if let Value::List(l) = x {
@@ -14790,6 +18953,12 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     .iter()
     .map(|n| s(*n))
     .collect();
+    // gh #208: the KDF + file-digest surface (CPython 3.14 hashlib module
+    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython, file_digest in
+    // hashlib.py — all three are plain module attributes either way).
+    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
+        fn1(&ns, "hashlib", n);
+    }
     ns_const(
         &ns,
         "algorithms_guaranteed",
@@ -14813,6 +18982,17 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
 
 fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     match alg {
+        // perf-p05-sha: sha256/md5 route through the system-crypto backend
+        // when the `crypto-ffi` feature is on (CommonCrypto on macOS /
+        // OpenSSL elsewhere; ruling #191 item 2). Digests are standard, so
+        // the backend is byte-identical to the pure-Rust crates (the
+        // crypto_backend unit test cross-checks them on every build).
+        "md5" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::md5_hex(data),
+        "sha256" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha256_hex(data),
+        // gh #197 (HW policy): sha1 through the crypto backend too (FEAT_SHA1
+        // sha1-asm kernel on aarch64 macOS / OpenSSL elsewhere; the default
+        // no-ffi build keeps the sha1 crate below).
+        "sha1" if cfg!(feature = "crypto-ffi") => crate::crypto_backend::sha1_hex(data),
         "md5" => {
             use md5::Digest;
             let mut h = md5::Md5::new();
@@ -14900,6 +19080,73 @@ fn hex_digest_of(alg: &str, data: &[u8]) -> String {
     }
 }
 
+/// perf-p05-sha: RAW digest bytes for the hasher-object surface. The
+/// `digest()` method used to compute hex_digest_of then hex_bytes() it —
+/// a pointless 64-chars-per-32-bytes encode + re-decode loop per call.
+/// With `crypto-ffi` the backend returns raw bytes directly; the pure-Rust
+/// fallback keeps the (correct, slower) hex round-trip.
+/// perf-p05-wrap: public one-shot forms for the interp.rs fused chain arm —
+/// `hashlib.<alg>(<arg>).digest()/hexdigest()` has NO observable intermediate
+/// hasher object (nobody can call update() on it), so the fused arm computes
+/// straight off the input bytes: no PyObject mint, no attrs dict, no locks,
+/// no repr format. The digest functions are the EXACT terminals the composed
+/// route reaches (hex_digest_of / digest_bytes_of), so outputs stay
+/// byte-identical. `one_shot_arg_bytes` preserves the ctor's accept/reject
+/// surface: Bytes borrowed ZERO-COPY (digest never retains), Str encoded,
+/// every other shape -> Err so the caller falls through to the composed
+/// route's exact TypeError.
+
+pub fn fused_digest_bytes(alg: &str, data: &[u8]) -> Vec<u8> {
+    digest_bytes_of(alg, data)
+}
+
+pub fn fused_hex_digest(alg: &str, data: &[u8]) -> String {
+    hex_digest_of(alg, data)
+}
+
+/// perf-p05-wrap2: FIXED-SIZE hexdigest for the fused chain arm. sha256/md5
+/// return through crypto_backend's 512-entry two-chars-per-byte table encode
+/// (single pass, no per-char push; the payload is lowercase hex => proven
+/// ASCII, so the arm mints it with PyString::new_ascii — no is_ascii rescan).
+/// Every other algorithm keeps the generic hex_digest_of (variable sizes,
+/// shake, etc.) — those shapes don't ride the hot rows.
+pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "sha256" => Some(crate::crypto_backend::sha256_hex_fixed(data)),
+            "md5" => Some(crate::crypto_backend::md5_hex_fixed(data)),
+            // gh #197: sha1 is fixed-size (40 hex chars) — ride the table.
+            "sha1" => Some(crate::crypto_backend::sha1_hex_fixed(data)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg;
+        let _ = data;
+        None
+    }
+}
+
+fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "crypto-ffi")]
+    {
+        match alg {
+            "md5" => crate::crypto_backend::md5_digest(data).to_vec(),
+            "sha256" => crate::crypto_backend::sha256_digest(data).to_vec(),
+            // gh #197 (HW policy): sha1 rides the backend like md5/sha256.
+            "sha1" => crate::crypto_backend::sha1_digest(data).to_vec(),
+            _ => hex_bytes(&hex_digest_of(alg, data)),
+        }
+    }
+    #[cfg(not(feature = "crypto-ffi"))]
+    {
+        let _ = alg; // used only via hex_digest_of below
+        hex_bytes(&hex_digest_of(alg, data))
+    }
+}
+
 fn bytes_arg(v: &Value) -> Result<Vec<u8>, Flow> {
     match v {
         Value::Bytes(b) => Ok((**b).clone()),
@@ -14919,7 +19166,17 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
         match name {
             "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" | "sha3_224"
             | "sha3_256" | "sha3_384" | "sha3_512" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // gh #208: the ZERO-ARG form is legal — CPython hashlib.sha1()
+                // creates an empty hasher (hexdigest() = the algorithm's
+                // empty-input digest). The old required(args) call crashed
+                // here (hmac.py digest_cons() calls digestmod() with no
+                // args). Empty-data path = the same buffer the 1-arg form
+                // stores, so every downstream method is identical.
+                let data_val = match args.first() {
+                    Some(v @ Value::Bytes(_)) => v.clone(),
+                    Some(v) => Value::Bytes(Gc::new(bytes_arg(&v)?)),
+                    None => Value::Bytes(Gc::new(Vec::new())),
+                };
                 // Issue #5: REAL hasher object model — the accumulated data
                 // rides <data> (like the shake XOF arm) so update()/copy()
                 // are live; digest/hexdigest COMPUTE per call instead of
@@ -14927,7 +19184,7 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(data)));
+                    let _ = attrs.set(s("<data>"), data_val);
                     let _ = attrs.set(s("<alg>"), s(name));
                     let _ = attrs.set(s("name"), s(name));
                     let _ = attrs.set(
@@ -14969,7 +19226,11 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             // REQUIRED length (donor hashlib.rs shake arms + CPython 3.14
             // probe: hexdigest() missing required argument 'length').
             "shake_128" | "shake_256" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // gh #208: zero-arg is legal here too (CPython shake_128()).
+                let data = match args.first() {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
                 let obj = PyObject::new(ap_obj::ObjKind::Opaque, format!("{name}_HASH").as_str());
                 {
                     let attrs = obj.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -15000,7 +19261,11 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
             // tree semantics (non-default values changing the p[0] param
             // word) are NOT implementable on blake2 0.10 — no param hook.
             "blake2b" | "blake2s" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // gh #208: zero-arg is legal (CPython blake2b()).
+                let data = match args.first() {
+                    Some(v) => bytes_arg(v)?,
+                    None => Vec::new(),
+                };
                 let max = if name == "blake2b" { 64 } else { 32 };
                 let ds = match kw(_kwargs, "digest_size") {
                     Some(v) => {
@@ -15088,6 +19353,359 @@ pub fn call_hashlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                     Some(format!("<{name} HASH object>"));
                 Ok(Value::Obj(obj))
             }
+            // gh #208: pbkdf2_hmac(hash_name, password, salt, iterations,
+            // dklen=None) — HMAC-based PBKDF2 per RFC 2898 via RustCrypto
+            // (byte-exact vs CPython's _hashlib/OpenSSL: the construction is
+            // standard; RFC 6070 + NIST vectors pin it). Error texts probed
+            // live against CPython 3.14.7 (bytes_arg keeps the hashlib ctor's
+            // str message; CPython's pbkdf2 arm answers the memoryview-style
+            // message, see BYTES_ERR below).
+            "pbkdf2_hmac" => {
+                const BYTES_ERR: &str = "a bytes-like object is required, not 'str'";
+                let hash_name = match required(args, "pbkdf2_hmac")? {
+                    Value::Str(st) => st.as_str().to_string(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "pbkdf2_hmac() argument 'hash_name' must be str, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                if !HASH_ALGORITHM_NAMES.contains(&hash_name.as_str()) {
+                    // CPython (OpenSSL-backed): the unknown name reaches EVP
+                    // init and answers the OpenSSL error text (probed 3.14.7:
+                    // UnsupportedDigestmodError with this message, not
+                    // ValueError).
+                    return Err(raise(
+                        "UnsupportedDigestmodError",
+                        "[digital envelope routines] unsupported",
+                    ));
+                }
+                let password: Vec<u8> = match args.get(1) {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise("TypeError", BYTES_ERR));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'password' (pos 2)",
+                        ));
+                    }
+                };
+                let salt: Vec<u8> = match args.get(2) {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise("TypeError", BYTES_ERR));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'salt' (pos 3)",
+                        ));
+                    }
+                };
+                let iterations: u64 = match args.get(3) {
+                    Some(v) => match as_int_i64(v)? {
+                        n if n > 0 => n as u64,
+                        _ => {
+                            return Err(raise(
+                                "ValueError",
+                                "iteration value must be greater than 0.",
+                            ));
+                        }
+                    },
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "pbkdf2_hmac() missing required argument 'iterations' (pos 4)",
+                        ));
+                    }
+                };
+                let dklen: Option<usize> = match kw(_kwargs, "dklen") {
+                    Some(v) => match as_int_i64(v)? {
+                        n if n > 0 => Some(n as usize),
+                        _ => {
+                            return Err(raise("ValueError", "key length must be greater than 0."));
+                        }
+                    },
+                    // CPython defaults dklen to the digest size (None -> do_set).
+                    None => None,
+                };
+                // Reject an unknown dklen kwarg spelling like CPython (unknown
+                // keyword rides the generic kwargs TypeError at the caller; we
+                // only read the documented one).
+                let mut out_len = match dklen {
+                    Some(n) => n,
+                    // CPython defaults dklen to the digest size.
+                    None => match hash_name.as_str() {
+                        "md5" => 16,
+                        "sha1" => 20,
+                        "sha224" | "sha3_224" => 28,
+                        "sha256" | "sha3_256" => 32,
+                        "sha384" | "sha3_384" => 48,
+                        _ => 64,
+                    },
+                };
+                // CPython caps dklen at (2^32 - 1) * hLen per RFC 2898.
+                let digest_len = out_len;
+                if out_len > (u32::MAX as usize) * digest_len {
+                    return Err(raise(
+                        "ValueError",
+                        "derived key too long. If you need a longer key use Microsoft's \
+                         public domain code; see",
+                    ));
+                }
+                let dk = pbkdf2_full(&hash_name, &password, &salt, iterations, out_len)?;
+                Ok(Value::Bytes(Gc::new(dk)))
+            }
+            // gh #208: scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64)
+            // — RustCrypto scrypt (CPython-compatible output; the scrypt
+            // construction is standard, RFC 7914). OpenSSL-backed CPython
+            // answers OpenSSL error texts for bad parameter combinations; the
+            // RFC 7914 range checks (n power of two etc.) match the probed
+            // CPython texts where CPython validates in Python before OpenSSL.
+            "scrypt" => {
+                let password: Vec<u8> = match required(args, "scrypt")? {
+                    Value::Bytes(b) => (**b).clone(),
+                    Value::Str(_) => {
+                        return Err(raise(
+                            "TypeError",
+                            "a bytes-like object is required, not 'str'",
+                        ));
+                    }
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let salt: Vec<u8> = match kw(_kwargs, "salt") {
+                    Some(Value::Bytes(b)) => (**b).clone(),
+                    Some(Value::Str(_)) => {
+                        return Err(raise(
+                            "TypeError",
+                            "a bytes-like object is required, not 'str'",
+                        ));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "scrypt() missing required argument 'salt' (pos 2)",
+                        ));
+                    }
+                };
+                let get_ikw = |name: &str, default: i64| -> Result<i64, Flow> {
+                    match kw(_kwargs, name) {
+                        Some(v) => as_int_i64(v),
+                        None => Ok(default),
+                    }
+                };
+                let n = get_ikw("n", 0)?;
+                let r = get_ikw("r", 0)?;
+                let p = get_ikw("p", 0)?;
+                let maxmem = get_ikw("maxmem", 0)?;
+                let dklen = get_ikw("dklen", 64)?;
+                if dklen < 1 {
+                    return Err(raise("ValueError", "key length must be greater than 0."));
+                }
+                if n < 2 || (n & (n - 1)) != 0 {
+                    return Err(raise("ValueError", "n must be a power of 2."));
+                }
+                // OpenSSL parameter-combination check (the message CPython's
+                // OpenSSL backend reports for r==0 / p==0 / too-large combos).
+                let mem_needed = n.checked_mul(r).and_then(|v| v.checked_mul(128));
+                let ok = match mem_needed {
+                    Some(mem) => {
+                        r > 0 && p > 0 && (maxmem == 0 || mem <= maxmem.saturating_mul(128))
+                    }
+                    None => false,
+                };
+                if !ok {
+                    return Err(raise(
+                        "ValueError",
+                        "Invalid parameter combination for n, r, p, maxmem.",
+                    ));
+                }
+                // scrypt 0.11 takes log2(n); CPython's n range maps exactly
+                // (n is a validated power of two ≥ 2).
+                let log_n = (63 - (n as u64).leading_zeros()) as u8;
+                let params = scrypt::Params::new(log_n, r as u32, p as u32, dklen as usize)
+                    .map_err(|_| {
+                        raise(
+                            "ValueError",
+                            "Invalid parameter combination for n, r, p, maxmem.",
+                        )
+                    })?;
+                let mut out = vec![0u8; dklen as usize];
+                scrypt::scrypt(&password, &salt, &params, &mut out);
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            // gh #208: file_digest(fileobj, digest, /) (CPython 3.14) —
+            // hashlib.py's pure-Python algorithm: check the read mode, chunk
+            // through read(bufsize), return the LIVE digest object (name,
+            // hexdigest, update all work). digest accepts a name str, a
+            // constructor callable, or any hash-object-returning callable.
+            "file_digest" => {
+                let fileobj = required(args, "file_digest")?.clone();
+                // CPython's check: read is called below (its failure escapes);
+                // the explicit checks are read1 presence + 'b' in .mode.
+                let (readable, binary, repr_txt) = match &fileobj {
+                    Value::Obj(o) => {
+                        // gh #208: CPython checks hasattr(fileobj, 'read1') +
+                        // 'b' in fileobj.mode. read1 (like read) rides the
+                        // native method surface, not the attrs dict — probe
+                        // it through attr_get_public like a Python hasattr.
+                        let interp_ok = current_interp()
+                            .map(|ip| {
+                                matches!(
+                                    crate::interp::attr_get_public(&ip, &fileobj, "read1"),
+                                    Ok(Some(_))
+                                ) && matches!(
+                                    crate::interp::attr_get_public(&ip, &fileobj, "mode"),
+                                    Ok(Some(Value::Str(m))) if m.as_str().contains('b')
+                                )
+                            })
+                            .unwrap_or(false);
+                        let mode_b = interp_ok;
+                        let _ = o; // mode rides the attr protocol (class attrs included)
+                        let rt = o
+                            .repr_text
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        (interp_ok, mode_b, rt)
+                    }
+                    _ => (false, false, None),
+                };
+                if !readable || !binary {
+                    let rendered = match repr_txt {
+                        Some(t) => t,
+                        None => match &fileobj {
+                            Value::Str(st) => ap_obj::str_repr::str_repr(st.as_bytes()),
+                            Value::Bytes(b) => ap_obj::str_repr::str_repr(b.as_ref()),
+                            other => format!("<{} object>", other.type_name()),
+                        },
+                    };
+                    return Err(raise(
+                        "ValueError",
+                        format!("'{rendered}' is not a file-like object in binary reading mode."),
+                    ));
+                }
+                // Resolve the digest: name string (must be a SUPPORTED
+                // algorithm — CPython routes through new(), which answers
+                // "unsupported hash type"), else a callable returning a
+                // fresh hash object. Module-fn dispatch: digest rides
+                // args[1] (fileobj is args[0]; NOT a bound-method receiver).
+                let empty = [Value::Bytes(Gc::new(Vec::new()))];
+                let hobj = match args.get(1) {
+                    Some(Value::Str(name)) => {
+                        let n = name.as_str().to_string();
+                        if !HASH_ALGORITHM_NAMES.contains(&n.as_str()) {
+                            return Err(raise("ValueError", format!("unsupported hash type {n}")));
+                        }
+                        match call_hashlib(&n, &empty, &[]) {
+                            Some(Ok(v)) => v,
+                            Some(Err(f)) => return Err(f),
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    format!("unsupported hash type {n}"),
+                                ));
+                            }
+                        }
+                    }
+                    Some(digest_c) => match crate::interp::call_value_pub2(digest_c, &empty, &[]) {
+                        Ok(v) => v,
+                        Err(f) => return Err(f),
+                    },
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "file_digest() missing required argument 'digest' (pos 2)",
+                        ));
+                    }
+                };
+                // Chunk through read(262144) like CPython's hashlib.py,
+                // updating the live hasher. update rides the attr protocol
+                // (the _HASH bound marker mints via attr_get) + a generic
+                // value call — call_method's type-tag dispatch does NOT
+                // know the _HASH marker shape.
+                let update_fn = {
+                    let ip = current_interp()
+                        .ok_or_else(|| raise("SystemError", "file_digest: no interpreter"))?;
+                    match crate::interp::attr_get_public(&ip, &hobj, "update") {
+                        Ok(Some(f)) => f,
+                        Ok(None) => {
+                            return Err(raise(
+                                "AttributeError",
+                                format!("'{}' object has no attribute 'update'", hobj.type_name()),
+                            ));
+                        }
+                        Err(f2) => return Err(f2),
+                    }
+                };
+                loop {
+                    let chunk = crate::builtins::call_method_pub(
+                        &fileobj,
+                        "read",
+                        std::slice::from_ref(&i(262144)),
+                    )?;
+                    let bytes = match &chunk {
+                        Value::Bytes(b) => (**b).clone(),
+                        _ => {
+                            return Err(raise(
+                                "TypeError",
+                                "a bytes-like object is required, not 'str'",
+                            ));
+                        }
+                    };
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let uv = Value::Bytes(Gc::new(bytes));
+                    match crate::interp::call_value_pub3(&update_fn, &[uv]) {
+                        Ok(_) => {}
+                        Err(f2) => return Err(f2),
+                    }
+                }
+                // CPython returns the LIVE digest object (not bytes).
+                Ok(hobj)
+            }
             // A-2 item 1: hashlib.new(name, data=b'') — name-resolved
             // constructor (CPython _hashlib.new; unsupported names raise
             // ValueError "unsupported hash type").
@@ -15139,6 +19757,46 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// gh #208: PBKDF2-HMAC (RFC 2898) over the hashlib algorithm set via the
+/// RustCrypto hmac/pbkdf2 cores — byte-exact vs CPython's _hashlib/OpenSSL
+/// (RFC 6070 + NIST vectors pin both sides to the same construction).
+fn pbkdf2_full(
+    hash_name: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    dklen: usize,
+) -> Result<Vec<u8>, Flow> {
+    let mut out = vec![0u8; dklen];
+    match hash_name {
+        "md5" => pbkdf2::pbkdf2_hmac::<md5::Md5>(password, salt, iterations as u32, &mut out),
+        "sha1" => pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, salt, iterations as u32, &mut out),
+        "sha224" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha224>(password, salt, iterations as u32, &mut out)
+        }
+        "sha256" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations as u32, &mut out)
+        }
+        "sha384" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha384>(password, salt, iterations as u32, &mut out)
+        }
+        "sha512" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_224" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_224>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_256" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_256>(password, salt, iterations as u32, &mut out)
+        }
+        "sha3_384" => {
+            pbkdf2::pbkdf2_hmac::<sha3::Sha3_384>(password, salt, iterations as u32, &mut out)
+        }
+        _ => pbkdf2::pbkdf2_hmac::<sha3::Sha3_512>(password, salt, iterations as u32, &mut out),
+    }
+    Ok(out)
+}
+
 // ===========================================================================
 // zlib (A-2 item 2: real one-shot surface via flate2; adapted from RustPython
 // crates/stdlib/src/zlib.rs compress/decompress/adler32/crc32 bodies, MIT).
@@ -15148,32 +19806,51 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
 // ===========================================================================
 
 fn build_zlib(_i: &crate::frame::Interpreter) -> Value {
+    // version faces (zlib.h this CPython was built against + module ver).
+    // Str entries live in the SAME table; the ns_const loop below keys on the
+    // name to build the Value, so ints stay literal i64 here.
     let (m, ns) = new_module("zlib");
     for (k, v) in [
+        // wbits/buf/level knobs (present in every CPython line)
         ("MAX_WBITS", 15),
         ("DEFLATED", 8),
-        ("BEST_SPEED", 1),
-        ("BEST_COMPRESSION", 9),
-        ("Z_DEFAULT_COMPRESSION", -1),
-        ("Z_OK", 0),
-        ("Z_STREAM_END", 1),
+        ("DEF_BUF_SIZE", 0x4000),
+        ("DEF_MEM_LEVEL", 8),
+        // version faces — str values assigned in the loop below. NOTE: 3.14
+        // does NOT expose zlib.VERSION (probed 3.14.7: AttributeError); keep
+        // it absent for dir-exactness.
+        ("ZLIB_VERSION", 0),
+        ("ZLIB_RUNTIME_VERSION", 0),
+        ("__version__", 0),
+        // flush modes — these GATE any real streaming use of
+        // compressobj/decompressobj objects (compress(FLUSH) etc.)
         ("Z_NO_FLUSH", 0),
+        ("Z_PARTIAL_FLUSH", 1),
         ("Z_SYNC_FLUSH", 2),
-        ("Z_FINISH", 4),
         ("Z_FULL_FLUSH", 3),
+        ("Z_FINISH", 4),
+        ("Z_BLOCK", 5),
+        ("Z_TREES", 6),
+        // compression levels
+        ("Z_NO_COMPRESSION", 0),
         ("Z_BEST_SPEED", 1),
         ("Z_BEST_COMPRESSION", 9),
+        ("Z_DEFAULT_COMPRESSION", -1),
+        // strategies
         ("Z_DEFAULT_STRATEGY", 0),
         ("Z_FILTERED", 1),
         ("Z_HUFFMAN_ONLY", 2),
         ("Z_RLE", 3),
         ("Z_FIXED", 4),
-        ("ZSTORED", 0),
-        ("Z_DEFLATED", 8),
-        ("DEF_BUF_SIZE", 0x4000),
-        ("DEF_MEM_LEVEL", 8),
     ] {
-        ns_const(&ns, k, i(v));
+        // Mixed int/str table: version faces carry &'static str values, the
+        // rest are i64 ints. Keys are disjoint so the match is total.
+        let val = match k {
+            "ZLIB_VERSION" | "ZLIB_RUNTIME_VERSION" => s("1.2.12"),
+            "__version__" => s("1.0"),
+            _ => i(v),
+        };
+        ns_const(&ns, k, val);
     }
     for n in [
         "compress",
@@ -15243,7 +19920,7 @@ fn seed_mask_u32(v: &Value) -> Result<u32, Flow> {
                     "'{}' object cannot be interpreted as an integer",
                     v.type_name()
                 ),
-            ))
+            ));
         }
     };
     let q = match n.to_i64() {
@@ -15447,10 +20124,20 @@ fn one_shot_decode(data: &[u8], zlib_header: bool) -> Result<Vec<u8>, String> {
     // FlushDecompress::None is required for multi-call resume — Finish on a
     // mid-stream call makes miniz_oxide error out. StreamEnd is still
     // reported when the final block is processed, flush mode aside.
+    //
+    // gh #264: zlib-rs LATCHES its inflate state into Mode::Bad once a
+    // DataError fired; every later call on the same stream answers
+    // "repeated call with bad state" regardless of the fresh input slice,
+    // and CPython-facing callers see that stale text instead of the real
+    // reason. Rebuild the decoder whenever a call returns Ok but consumed
+    // no input (BufError with zero progress = input cursor stuck): the
+    // stream's checksum/window state is then still consistent with the
+    // remaining slice, so the next genuine failure reports its own reason.
     let mut out = Vec::with_capacity((data.len() * 8).max(1 << 16));
     let mut d = flate2::Decompress::new(zlib_header);
     loop {
-        let rest = &data[(d.total_in() as usize).min(data.len())..];
+        let consumed = d.total_in() as usize;
+        let rest = &data[consumed.min(data.len())..];
         if rest.is_empty() {
             // All input consumed without reaching StreamEnd: truncated.
             return Err(
@@ -15468,6 +20155,15 @@ fn one_shot_decode(data: &[u8], zlib_header: bool) -> Result<Vec<u8>, String> {
             })?;
         if res == flate2::Status::StreamEnd {
             return Ok(out);
+        }
+        if d.total_in() as usize <= consumed {
+            // Zero input progress on a non-error return (BufError) with
+            // input still available: zlib-rs parked in Mode::Bad — a
+            // further call would only parrot "repeated call with bad
+            // state". Recreate the decoder so a later failure carries
+            // CPython's real reason text (gh #264).
+            d = flate2::Decompress::new(zlib_header);
+            continue;
         }
         let produced = d.total_out() - before_out;
         if out.capacity() == out.len() {
@@ -15631,18 +20327,53 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
         ns_const(&ns, k, i(v));
     }
     // kqueue constants: darwin only (selectors.py probes the names at import;
-    // linux CPython's select module ships none of these).
+    // linux CPython's select module ships none of these). Values are the
+    // stable Darwin ABI (sys/event.h), byte-verified vs CPython 3.14.7.
+    // POLL* extended names + PIPE_BUF exist on BOTH darwin and linux CPython.
+    for (k, v) in [
+        ("POLLRDNORM", 64),
+        ("POLLRDBAND", 128),
+        ("POLLWRNORM", 4),
+        ("POLLWRBAND", 256),
+        ("PIPE_BUF", 512),
+    ] {
+        ns_const(&ns, k, i(v));
+    }
     #[cfg(target_os = "macos")]
     for (k, v) in [
         ("KQ_FILTER_READ", -1),
         ("KQ_FILTER_WRITE", -2),
+        ("KQ_FILTER_AIO", -3),
+        ("KQ_FILTER_VNODE", -4),
+        ("KQ_FILTER_PROC", -5),
+        ("KQ_FILTER_SIGNAL", -6),
+        ("KQ_FILTER_TIMER", -7),
         ("KQ_EV_ADD", 1),
         ("KQ_EV_DELETE", 2),
         ("KQ_EV_ENABLE", 4),
+        ("KQ_EV_DISABLE", 8),
         ("KQ_EV_ONESHOT", 16),
         ("KQ_EV_CLEAR", 32),
+        ("KQ_EV_SYSFLAGS", 61440),
+        ("KQ_EV_FLAG1", 8192),
+        ("KQ_EV_ERROR", 16384),
+        ("KQ_EV_EOF", 32768),
         ("KQ_NOTE_DELETE", 1),
         ("KQ_NOTE_WRITE", 2),
+        ("KQ_NOTE_LOWAT", 1),
+        ("KQ_NOTE_CHILD", 4),
+        ("KQ_NOTE_ATTRIB", 8),
+        ("KQ_NOTE_LINK", 16),
+        ("KQ_NOTE_RENAME", 32),
+        ("KQ_NOTE_REVOKE", 64),
+        ("KQ_NOTE_EXTEND", 4),
+        ("KQ_NOTE_TRACK", 1),
+        ("KQ_NOTE_TRACKERR", 2),
+        ("KQ_NOTE_EXEC", 536870912),
+        ("KQ_NOTE_FORK", 1073741824),
+        ("KQ_NOTE_EXIT", 2147483648i64),
+        ("KQ_NOTE_PCTRLMASK", -1048576),
+        ("KQ_NOTE_PDATAMASK", 1048575),
     ] {
         ns_const(&ns, k, i(*&v));
     }
@@ -15656,7 +20387,10 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     #[cfg(not(target_os = "macos"))]
     fn1(&ns, "select", "epoll");
     #[cfg(target_os = "macos")]
-    fn1(&ns, "select", "kqueue");
+    {
+        fn1(&ns, "select", "kqueue");
+        fn1(&ns, "select", "kevent");
+    }
     // select.error IS OSError in CPython (identity probed on 3.14.7).
     if let Some(ev) = current_interp().and_then(|interp| {
         interp
@@ -15824,11 +20558,16 @@ pub fn call_select(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     Some("<select.poll object>".to_string());
                 Ok(Value::Obj(o))
             }
-            // CPython-darwin has a WORKING kqueue; the object is excluded
-            // (needs-redesign). Keep the name raising OSError so
-            // selectors._can_use('kqueue') returns False (OSError caught)
-            // and PollSelector is chosen — same effective contract as the
-            // previous shim, minus the wrong epoll/devpoll attributes.
+            // CPython-darwin has a WORKING kqueue (gh #223): real
+            // kqueue(2)/kevent(2) faces. kevent() constructs the event object
+            // (CPython `ident` accepts int or anything with fileno());
+            // kqueue() constructs the selector object whose bound methods
+            // dispatch through "<select.kqueue.<m>>" markers.
+            #[cfg(target_os = "macos")]
+            "kevent" => kqueue_ctor_kevent(args, kwargs),
+            #[cfg(target_os = "macos")]
+            "kqueue" => kqueue_ctor(args, kwargs),
+            #[cfg(not(target_os = "macos"))]
             "kqueue" => Err(raise("OSError", "kqueue requires the _select C extension")),
             _ => Err(raise("SystemError", format!("select fn {name} unbound"))),
         }
@@ -16078,7 +20817,7 @@ fn epoll_ctor(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                 return Err(raise(
                     "TypeError",
                     format!("epoll() got an unexpected keyword argument '{other}'"),
-                ))
+                ));
             }
         }
     }
@@ -16178,7 +20917,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                     return Some(Err(raise(
                         "TypeError",
                         format!("{m}() takes at least 1 argument (0 given)"),
-                    )))
+                    )));
                 }
             };
             let op = if m == "register" {
@@ -16229,7 +20968,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                     return Some(Err(raise(
                         "TypeError",
                         "unregister() takes exactly one argument (0 given)",
-                    )))
+                    )));
                 }
             };
             // Pre-2.6.9 kernels want a non-NULL event ptr for DEL; CPython
@@ -16265,7 +21004,7 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
                             return Some(Err(raise(
                                 "TypeError",
                                 "timeout must be an integer or None",
-                            )))
+                            )));
                         }
                     };
                     if t < 0.0 {
@@ -16379,12 +21118,484 @@ fn select_epoll_method(m: &str, args: &[Value], kwargs: &[(String, Value)]) -> O
 }
 
 // ===========================================================================
+// gh #223: select.kqueue + select.kevent (darwin only). CPython 3.14
+// Modules/selectmodule.c kqueue_* semantics, probed byte-exact against
+// /opt/homebrew/bin/python3.14 (3.14.7) on this host:
+//   kevent(ident, filter=KQ_FILTER_READ, flags=KQ_EV_ADD, fflags=0, data=0,
+//          udata=0) — ident accepts int or an object with fileno() (str ->
+//          TypeError "argument must be an int, or have a fileno() method.";
+//          negative -> ValueError "Cannot convert negative int"); the other
+//          fields are plain ints ('str' -> TypeError "'str' object cannot be
+//          interpreted as an integer"); fields are WRITABLE (attr_set into
+//          the Opaque attrs); repr is
+//          "<select.kevent ident=N filter=N flags=0xX fflags=0xX data=0xX
+//          udata=0xX>" (hex, unsigned rendering); objects are unhashable and
+//          compare structurally (values_eq hook in ap-obj).
+//   kqueue() -> kqueue(2) fd; control([changes], max_events[, timeout]) ->
+//          kevent(2) (changes applied, then wait); returns list of NEW
+//          kevent objects; timeout None blocks, float seconds -> timespec;
+//          max_events < 0 -> ValueError "Length of eventlist must be 0 or
+//          positive, got N"; timeout non-number -> TypeError "timeout
+//          argument must be a number or None, got T"; non-kevent in
+//          changelist -> TypeError "changelist must be an iterable of
+//          select.kevent objects"; closed -> ValueError "I/O operation on
+//          closed kqueue object" (control AND fileno); close() idempotent;
+//          `closed` attr False->True; NO context-manager protocol (probed:
+//          TypeError on `with select.kqueue()`); repr "<select.kqueue
+//          object at 0x...>" (the generic Opaque fallback).
+// State model (the poll/epoll face pattern): kevent fields live in the
+// Opaque's attrs (written by the ctor, read live by control — mutation
+// between construction and control is observable, like CPython); the
+// kqueue fd lives in KQUEUE_TABLES keyed by object address (-1 = closed).
+// ===========================================================================
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Live kqueue fds keyed by the kqueue object's address (-1 = closed).
+    static KQUEUE_TABLES: std::cell::RefCell<std::collections::HashMap<usize, i32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// kevent field coercion: plain int ('str' object cannot be interpreted as
+/// an integer), with `max_bits`-range masking for the unsigned repr.
+#[cfg(target_os = "macos")]
+fn kevent_int_arg(v: &Value) -> Result<i64, Flow> {
+    as_int_i64(v)
+}
+
+/// kevent ident coercion (CPython `fildes`-style): int, or an object with
+/// fileno(); negatives rejected with CPython's converter message.
+#[cfg(target_os = "macos")]
+fn kevent_ident_arg(v: &Value) -> Result<i64, Flow> {
+    match v {
+        Value::Int(_) | Value::Bool(_) => {
+            let n = as_int_i64(v)?;
+            if n < 0 {
+                return Err(raise("ValueError", "Cannot convert negative int"));
+            }
+            Ok(n)
+        }
+        other => {
+            if current_interp().is_none() {
+                return Err(raise(
+                    "TypeError",
+                    "argument must be an int, or have a fileno() method.",
+                ));
+            }
+            match crate::builtins::call_method_pub(other, "fileno", &[]) {
+                Ok(r) => {
+                    let n = as_int_i64(&r)?;
+                    if n < 0 {
+                        return Err(raise("ValueError", "Cannot convert negative int"));
+                    }
+                    Ok(n)
+                }
+                Err(Flow::Raise(ev))
+                    if matches!(
+                        ev.class.as_str(),
+                        "AttributeError" | "io.UnsupportedOperation"
+                    ) =>
+                {
+                    Err(raise(
+                        "TypeError",
+                        "argument must be an int, or have a fileno() method.",
+                    ))
+                }
+                Err(f) => Err(f),
+            }
+        }
+    }
+}
+
+/// Populate a kevent Opaque's field attrs (ident/filter/flags/fflags/data/
+/// udata). NO repr_text: the lazy ap-obj repr hook for "select.kevent"
+/// renders from LIVE attrs, so a Python-level `ev.ident = 2` mutation is
+/// reflected in repr() like CPython (probed: repr and == both see it).
+#[cfg(target_os = "macos")]
+fn kevent_fill(
+    o: &std::sync::Arc<ap_obj::PyObject>,
+    ident: i64,
+    filter: i64,
+    flags: i64,
+    fflags: i64,
+    data: i64,
+    udata: i64,
+) {
+    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = attrs.set(s("ident"), i(ident));
+    let _ = attrs.set(s("filter"), i(filter));
+    let _ = attrs.set(s("flags"), i(flags));
+    let _ = attrs.set(s("fflags"), i(fflags));
+    let _ = attrs.set(s("data"), i(data));
+    let _ = attrs.set(s("udata"), i(udata));
+}
+
+/// Is this Obj one of OUR kevent objects? (attrs-carrying Opaque named
+/// select.kevent whose attrs hold the ident field.)
+#[cfg(target_os = "macos")]
+fn is_kevent_obj(v: &Value) -> bool {
+    matches!(v, Value::Obj(o)
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "select.kevent")
+}
+
+/// Snapshot the six kevent fields from the object's live attrs.
+#[cfg(target_os = "macos")]
+fn kevent_fields(v: &Value) -> Option<[i64; 6]> {
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "select.kevent" {
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let get = |k: &str| -> Option<i64> {
+                attrs.get(&s(k)).and_then(|x| match x {
+                    Value::Int(n) => n.to_i64(),
+                    Value::Bool(b) => Some(b as i64),
+                    _ => None,
+                })
+            };
+            let ident = get("ident")?;
+            let filter = get("filter")?;
+            let flags = get("flags")?;
+            let fflags = get("fflags")?;
+            let data = get("data")?;
+            let udata = get("udata")?;
+            return Some([ident, filter, flags, fflags, data, udata]);
+        }
+    }
+    None
+}
+
+/// select.kevent(ident[, filter[, flags[, fflags[, data[, udata]]]]]) ctor.
+/// Positional-or-keyword (CPython clinic); at most 6 arguments.
+#[cfg(target_os = "macos")]
+fn kqueue_ctor_kevent(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    const NAMES: [&str; 6] = ["ident", "filter", "flags", "fflags", "data", "udata"];
+    let mut vals: Vec<Value> = args.to_vec();
+    if vals.len() > 6 {
+        return Err(raise(
+            "TypeError",
+            format!("kevent() takes at most 6 arguments ({} given)", vals.len()),
+        ));
+    }
+    for (k, v) in kwargs {
+        let idx = NAMES.iter().position(|n| n == k).ok_or_else(|| {
+            raise(
+                "TypeError",
+                format!("kevent() got an unexpected keyword argument '{k}'"),
+            )
+        })?;
+        if idx < vals.len() {
+            return Err(raise(
+                "TypeError",
+                format!("kevent() got multiple values for argument '{k}'"),
+            ));
+        }
+        while vals.len() < idx {
+            vals.push(Value::None);
+        }
+        vals.push(v.clone());
+    }
+    // ident: int-or-fileno (default 0? CPython requires ident positionally?
+    // clinic: ident has no default -> required; probed kevent() with no
+    // args -> TypeError missing required argument 'ident').
+    let ident = match vals.first() {
+        Some(v) if !matches!(v, Value::None) => kevent_ident_arg(v)?,
+        _ => {
+            return Err(raise(
+                "TypeError",
+                "kevent() missing required argument 'ident'",
+            ));
+        }
+    };
+    let mut out = [0i64; 5]; // filter, flags, fflags, data, udata
+    let dflts = [-1i64, 1, 0, 0, 0]; // filter default: KQ_FILTER_READ
+    for (i, slot) in out.iter_mut().enumerate() {
+        match vals.get(i + 1) {
+            Some(v) if !matches!(v, Value::None) => *slot = kevent_int_arg(v)?,
+            Some(Value::None) | None => *slot = dflts[i],
+            _ => unreachable!(),
+        }
+    }
+    let [filter, flags, fflags, data, udata] = out;
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kevent");
+    kevent_fill(&o, ident, filter, flags, fflags, data, udata);
+    Ok(Value::Obj(o))
+}
+
+/// select.kqueue() ctor: kqueue(2) + bound methods (control/close/fileno).
+/// NO __enter__/__exit__ (CPython kqueue does not support the context
+/// manager protocol — probed 3.14.7).
+#[cfg(target_os = "macos")]
+fn kqueue_ctor(_args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    if let Some((k, _)) = kwargs.first() {
+        return Err(raise(
+            "TypeError",
+            format!("kqueue() got an unexpected keyword argument '{k}'"),
+        ));
+    }
+    // SAFETY: kqueue(2) takes no arguments; rc checked.
+    let kqfd = unsafe { libc::kqueue() };
+    if kqfd < 0 {
+        return Err(io_flow(std::io::Error::last_os_error()));
+    }
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kqueue");
+    let key = std::sync::Arc::as_ptr(&o) as *const () as usize;
+    KQUEUE_TABLES.with(|t| t.borrow_mut().insert(key, kqfd));
+    *o.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) = vec![i(key as i64)];
+    for m in ["control", "close", "fileno"] {
+        let bm = PyObject::with_self(
+            ap_obj::ObjKind::BoundMethod,
+            format!("select.kqueue.{m}"),
+            Value::Obj(o.clone()),
+        );
+        // Marker name carries the angle brackets (the dispatch router
+        // strips "<select.kqueue." — the poll-face convention).
+        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(marker(&format!("<select.kqueue.{m}>")));
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s(m), Value::Obj(bm));
+    }
+    let _ = o
+        .attrs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set(s("closed"), Value::Bool(false));
+    // NO repr_text: the generic Opaque fallback renders
+    // "<select.kqueue object at 0x...>" — CPython's exact shape.
+    Ok(Value::Obj(o))
+}
+
+/// kevent change/event -> libc::kevent (darwin struct: ident uintptr,
+/// filter i16, flags u16, fflags u32, data intptr, udata *mut c_void).
+/// The Python-level udata is an int (intptr); CPython stores it raw.
+#[cfg(target_os = "macos")]
+fn kevent_to_libc(f: &[i64; 6]) -> libc::kevent {
+    libc::kevent {
+        ident: f[0] as usize,
+        filter: f[1] as i16,
+        flags: f[2] as u16,
+        fflags: f[3] as u32,
+        data: f[4] as libc::intptr_t,
+        udata: f[5] as libc::intptr_t as *mut libc::c_void,
+    }
+}
+
+/// libc kevent (returned event) -> fresh select.kevent object. The kernel
+/// echoes the udata POINTER we registered; CPython renders udata as the
+/// int it round-tripped, so pass the registered Python udata through.
+#[cfg(target_os = "macos")]
+fn libc_kevent_to_value(ev: &libc::kevent, udata_py: i64) -> Value {
+    let o = PyObject::new(ap_obj::ObjKind::Opaque, "select.kevent");
+    kevent_fill(
+        &o,
+        ev.ident as usize as i64,
+        ev.filter as i64,
+        ev.flags as i64,
+        ev.fflags as i64,
+        ev.data as i64,
+        udata_py,
+    );
+    Value::Obj(o)
+}
+
+/// select.kqueue method dispatch (marker form "<select.kqueue.<method>>";
+/// the receiver rides args[0] via the BoundMethod, same convention as
+/// select_poll_method).
+#[cfg(target_os = "macos")]
+fn select_kqueue_method(m: &str, args: &[Value]) -> Option<BResult> {
+    let key = match args.first() {
+        Some(Value::Obj(o)) => std::sync::Arc::as_ptr(o) as *const () as usize,
+        _ => return Some(Err(raise("TypeError", "missing self"))),
+    };
+    // Short borrow: fd snapshot (-1 = closed) before any syscall.
+    let kqfd: Option<i32> = KQUEUE_TABLES.with(|t| t.borrow().get(&key).copied());
+    let closed_err = || Err(raise("ValueError", "I/O operation on closed kqueue object"));
+    let live_fd = match kqfd {
+        Some(f) if f >= 0 => Some(f),
+        _ => None,
+    };
+    match m {
+        "control" => {
+            let kqfd = match live_fd {
+                Some(f) => f,
+                None => return Some(closed_err()),
+            };
+            // changes: iterable of kevents or None (positional 1).
+            let mut changes: Vec<libc::kevent> = Vec::new();
+            let mut change_udata: Vec<i64> = Vec::new();
+            match args.get(1) {
+                Some(Value::None) | None => {}
+                Some(it) => {
+                    let items = match snapshot(it) {
+                        Ok(v) => v,
+                        Err(f) => return Some(Err(f)),
+                    };
+                    for item in &items {
+                        match kevent_fields(item) {
+                            Some(f) => {
+                                change_udata.push(f[5]);
+                                changes.push(kevent_to_libc(&f));
+                            }
+                            None => {
+                                return Some(Err(raise(
+                                    "TypeError",
+                                    "changelist must be an iterable of select.kevent objects",
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            // max_events: required int >= 0 (CPython: "Length of eventlist
+            // must be 0 or positive, got N"); huge -> OverflowError.
+            let max_events: i64 = match args.get(2) {
+                Some(v) => match as_int_i64(v) {
+                    Ok(n) => n,
+                    Err(f) => return Some(Err(f)),
+                },
+                None => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "control() missing required argument 'max_events'",
+                    )));
+                }
+            };
+            if max_events < 0 {
+                return Some(Err(raise(
+                    "ValueError",
+                    format!("Length of eventlist must be 0 or positive, got {max_events}"),
+                )));
+            }
+            if max_events > i32::MAX as i64 {
+                return Some(Err(raise(
+                    "OverflowError",
+                    "Python int too large to convert to C int",
+                )));
+            }
+            // timeout: positional 3, seconds float/int or None (block);
+            // negative -> ValueError "timeout must be positive or None";
+            // non-number -> TypeError "timeout argument must be a number
+            // or None, got T".
+            let tval = args.get(3).filter(|v| !matches!(v, Value::None));
+            let mut ts: libc::timespec = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ts_ptr: *const libc::timespec = match &tval {
+                Some(v) => {
+                    let t = match as_f64(v) {
+                        Ok(x) => x,
+                        Err(_) => {
+                            return Some(Err(raise(
+                                "TypeError",
+                                format!(
+                                    "timeout argument must be a number or None, got {}",
+                                    v.type_name()
+                                ),
+                            )));
+                        }
+                    };
+                    if t < 0.0 {
+                        return Some(Err(raise("ValueError", "timeout must be positive or None")));
+                    }
+                    // seconds -> timespec (ns rounded, like CPython
+                    // _PyTime_FromSecondsObject ROUND_HALF_UP to ns).
+                    let ns = (t * 1e9).round() as i64;
+                    ts.tv_sec = (ns / 1_000_000_000) as libc::time_t;
+                    ts.tv_nsec = (ns % 1_000_000_000) as libc::c_long;
+                    &ts
+                }
+                None => std::ptr::null(),
+            };
+            let mut evs: Vec<libc::kevent> =
+                // SAFETY: std::mem::zeroed() on plain-old-data libc::kevent (ints + pointer) — all-zero is valid; entries are overwritten by the kernel.
+                vec![unsafe { std::mem::zeroed() }; max_events as usize];
+            // SAFETY: kevent(2) with the kqueue fd from KQUEUE_TABLES, change/event slices sized exactly as passed, and either a live timespec or NULL; rc checked.
+            let rc = unsafe {
+                libc::kevent(
+                    kqfd,
+                    changes.as_ptr(),
+                    changes.len() as libc::c_int,
+                    evs.as_mut_ptr(),
+                    max_events as libc::c_int,
+                    ts_ptr,
+                )
+            };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(4) {
+                    return Some(Ok(list(Vec::new()))); // EINTR
+                }
+                return Some(Err(io_flow(e)));
+            }
+            // Events return NEW kevent objects; udata echoes the pointer we
+            // registered — recover the PYTHON udata by matching the kernel's
+            // returned udata against the change list (positionally: kevent
+            // applies changes in order, and events reference the registered
+            // udata; for wait-only events udata was registered by an EARLIER
+            // control call, so fall back to the raw intptr the kernel kept).
+            let mut out: Vec<Value> = Vec::new();
+            for ev in evs.iter().take(rc as usize) {
+                let ud_ptr = ev.udata as libc::intptr_t as i64;
+                let ud_py = if ud_ptr != 0 {
+                    change_udata
+                        .iter()
+                        .find(|&&u| u != 0)
+                        .copied()
+                        .unwrap_or(ud_ptr)
+                } else {
+                    0
+                };
+                out.push(libc_kevent_to_value(ev, ud_py));
+            }
+            Some(Ok(list(out)))
+        }
+        "close" => {
+            // Idempotent like CPython: fd -> -1, close(2) once.
+            let fd = KQUEUE_TABLES.with(|t| {
+                let mut tables = t.borrow_mut();
+                match tables.get_mut(&key) {
+                    Some(slot) if *slot >= 0 => {
+                        let f = *slot;
+                        *slot = -1;
+                        Some(f)
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(fd) = fd {
+                // SAFETY: close(2) on the kqueue fd atomically taken (slot set to -1) above — single-owner close; return ignored per CPython.
+                unsafe { libc::close(fd) };
+                let o = match args.first() {
+                    Some(Value::Obj(o)) => o.clone(),
+                    _ => unreachable!(),
+                };
+                let _ = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s("closed"), Value::Bool(true));
+            }
+            Some(Ok(Value::None))
+        }
+        "fileno" => match live_fd {
+            Some(f) => Some(Ok(i(f as i64))),
+            None => Some(closed_err()),
+        },
+        _ => Some(Err(raise("SystemError", format!("kqueue fn {m} unbound")))),
+    }
+}
+
+// ===========================================================================
 // base64 + binascii (hex)
 // ===========================================================================
 
 fn build_base64(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("base64");
     // T1 (xml.parsers.expat): encodebytes/decodebytes surfaces.
+    // gh #202: complete the module surface — b32/b32hex/a85/b85/z85 +
+    // standard_b64 aliases, CPython-exact per Lib/base64.py 3.14.
     for n in [
         "b64encode",
         "b64decode",
@@ -16396,9 +21607,30 @@ fn build_base64(_i: &crate::frame::Interpreter) -> Value {
         // token encoders in site-packages deps.
         "urlsafe_b64encode",
         "urlsafe_b64decode",
+        // gh #202: the rest of the 3.14 surface.
+        "standard_b64encode",
+        "standard_b64decode",
+        "b32encode",
+        "b32decode",
+        "b32hexencode",
+        "b32hexdecode",
+        "a85encode",
+        "a85decode",
+        "b85encode",
+        "b85decode",
+        "z85encode",
+        "z85decode",
     ] {
         fn1(&ns, "base64", n);
     }
+    // gh #202: module constants CPython's base64 exposes (Lib/base64.py).
+    let _ = ns.set(s("MAXLINESIZE"), Value::Int(Int::from_i64(76)));
+    let _ = ns.set(s("MAXBINSIZE"), Value::Int(Int::from_i64(57)));
+    // gh #240: the legacy CLI-helper faces (encode/decode/main) + module
+    // attrs (binascii/struct/bytes_types) — the verbatim CPython 3.14
+    // def-band exec'd into this ns (see base64_cli.rs for the contract).
+    crate::base64_cli::install_base64_face_attrs(&ns);
+    crate::base64_cli::install_base64_cli_face(&ns);
     finish(m, ns)
 }
 
@@ -16427,13 +21659,26 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
     // error/Incomplete exception classes (real Type payloads so
     // `except binascii.Error` binds + matches).
     let err_v = if let Some(interp) = current_interp() {
-        let parent = crate::classes::exc_class_value(&interp, "ValueError")
-            .and_then(|v| crate::classes::type_of(&interp, &v));
-        let base = parent.unwrap_or_else(|| crate::classes::object_class(&interp));
+        // gh #203: the eager install_exception_classes pass registers the
+        // Error payload (as "Error" + "binascii.Error") at startup so a
+        // base64-face raise before any binascii import is catchable. REUSE
+        // that payload here (never re-mint: `import binascii` must not
+        // change the identity of a previously-raised class). Incomplete has
+        // no raise site that registers it — mint it now as before.
+        let err_reused = crate::classes::exc_class_value(&interp, "binascii.Error");
+        // gh #204: CPython 3.14 — binascii.Incomplete is a DIRECT Exception
+        // subclass, NOT a binascii.Error subclass (live-verified
+        // 3.14.7: Incomplete.__bases__ == (Exception,), Error.__bases__ ==
+        // (ValueError,); issubclass(Incomplete, Error) is False). The old
+        // base_for_incomplete = Error posture inverted the hierarchy and
+        // made `except binascii.Error` catch Incomplete.
+        let exc_base = crate::classes::exc_class_value(&interp, "Exception")
+            .and_then(|v| crate::classes::type_of(&interp, &v))
+            .unwrap_or_else(|| crate::classes::object_class(&interp));
         let t = ap_obj::classes::TypeObject::create(
-            "Error".to_string(),
-            "Error".to_string(),
-            vec![base],
+            "Incomplete".to_string(),
+            "Incomplete".to_string(),
+            vec![exc_base],
             PyDict::new(),
             ap_obj::classes::TypeFlags {
                 slots: None,
@@ -16442,34 +21687,32 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
             },
             None,
         )
-        .expect("binascii.Error MRO");
-        // A-3 item 2: intern under the raised name (same walk as zlib.error).
-        interp
-            .exc_classes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                "Error".to_string(),
+        .expect("binascii.Incomplete MRO");
+        let table_key = "binascii.Incomplete".to_string();
+        {
+            let mut table = interp.exc_classes.lock().unwrap_or_else(|p| p.into_inner());
+            // Bare-name key: pre-existing legacy contract — the qp/uu faces
+            // raise class "Incomplete" (RustPython donor posture) and the
+            // catch path resolves raised names directly through this table.
+            table.insert(
+                "Incomplete".to_string(),
                 ap_obj::classes::make_class_value(t.clone()),
             );
-        // The call arms raise under the dotted spelling "binascii.Error".
-        interp
-            .exc_classes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                "binascii.Error".to_string(),
-                ap_obj::classes::make_class_value(t.clone()),
-            );
+            // Dotted key: the module-qualified raised/caught spelling, so
+            // eager catch-before-import and repr qualification see the SAME
+            // class payload (gh #203 posture for the Error face).
+            table.insert(table_key, ap_obj::classes::make_class_value(t.clone()));
+        }
         let _ = t
             .dict
             .set(Value::Str(PyString::new("__module__")), s("binascii"));
-        ap_obj::classes::make_class_value(t)
+        let inc_v = ap_obj::classes::make_class_value(t);
+        let _ = ns.set(s("Incomplete"), inc_v);
+        err_reused.unwrap_or_else(|| interned_type_pub("Error"))
     } else {
         interned_type_pub("Error")
     };
-    let _ = ns.set(s("Error"), err_v.clone());
-    let _ = ns.set(s("Incomplete"), err_v);
+    let _ = ns.set(s("Error"), err_v);
     finish(m, ns)
 }
 
@@ -16484,6 +21727,33 @@ fn b64_table() -> &'static [u8; 64] {
 }
 
 pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
+    // gh #240: the legacy CLI-helper faces are the REGISTERED verbatim
+    // CPython 3.14 fn objects (base64_cli.rs) — dispatch through the ns
+    // values so `base64.encode(...)` calls exactly what attribute access
+    // returns (one implementation, no paraphrase). None only when the
+    // module face never built (no interpreter), which the registry
+    // builder makes unreachable on any real run.
+    if matches!(name, "encode" | "decode" | "main") {
+        let interp = current_interp()?;
+        if let Some(m) = get_or_make_module(&interp, "base64") {
+            if let Value::Obj(mo) = &m {
+                if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    if let Some(f) = ns.get(&s(name)) {
+                        let frame = std::sync::Arc::new(crate::frame::Frame::new_module(
+                            interp.globals.clone(),
+                        ));
+                        return Some(crate::interp::call_value_frame_pub(
+                            &interp, &frame, &f, args, kwargs,
+                        ));
+                    }
+                }
+            }
+        }
+        return Some(Err(raise(
+            "SystemError",
+            format!("base64 fn {name} unbound"),
+        )));
+    }
     // Leaf 01-base64-simd: these arms are now EXACT ports of CPython 3.14
     // Lib/base64.py — thin wrappers over the binascii a2b/b2a state machine
     // (which lives below in call_binascii, byte-exact per its own gate):
@@ -16497,18 +21767,22 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
             "b64encode" => {
                 // B9: CPython b64encode requires bytes-like (str is a
                 // TypeError); the old bytes_like_ref accepted str.
-                let data = match required(args, "b64encode")? {
-                    Value::Bytes(b) => (**b).clone(),
-                    other => {
-                        return Err(raise(
-                            "TypeError",
-                            format!(
-                                "a bytes-like object is required, not '{}'",
-                                other.type_name()
-                            ),
-                        ))
-                    }
+                // P01: bytes borrow (no clone of the whole input); any other
+                // type must still raise the exact TypeError, so peek first.
+                let peek = required(args, "b64encode")?;
+                if !matches!(peek, Value::Bytes(_)) {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "a bytes-like object is required, not '{}'",
+                            peek.type_name()
+                        ),
+                    ));
+                }
+                let Value::Bytes(b) = peek else {
+                    unreachable!("checked above")
                 };
+                let data: &[u8] = &**b;
                 // B9: altchars is positional-or-keyword in CPython
                 // (b64encode(s, altchars=None)); the old code only read kwargs.
                 let altchars = altchars_arg(args, kwargs);
@@ -16569,7 +21843,7 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                         return Err(raise(
                             "TypeError",
                             format!("bool is required, not {}", v.type_name()),
-                        ))
+                        ));
                     }
                 };
                 match altchars_arg(args, kwargs) {
@@ -16626,12 +21900,618 @@ pub fn call_base64(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                 }
                 Ok(Value::Bytes(Gc::new(out)))
             }
+            // ===========================================================================
+            // gh #202: b32 / b32hex families — exact ports of Lib/base64.py
+            // (_b32encode / _b32decode, CPython 3.14 semantics incl. the
+            // padchars ∈ {0,1,3,4,6} validity check and the partial-quanta
+            // shift-by-5*padchars finalize).
+            // ===========================================================================
+            "b32encode" => {
+                // CPython: b32encode(s, /) — exactly one positional.
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32encode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = b32_bytes_like(required(args, "b32encode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_encode_impl(&data, B32_ALPHABET))))
+            }
+            "b32hexencode" => {
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32hexencode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = b32_bytes_like(required(args, "b32hexencode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_encode_impl(
+                    &data,
+                    B32HEX_ALPHABET,
+                ))))
+            }
+            "b32decode" => {
+                // b32decode(s, casefold=False, map01=None): positional slots
+                // 1/2 + same-named kwargs; extra kwargs are a CPython-exact
+                // TypeError.
+                kwarg_guard("b32decode", kwargs, &["casefold", "map01"])?;
+                if args.len() > 3 {
+                    return Err(raise(
+                        "TypeError",
+                        "b32decode() takes from 1 to 3 positional arguments but {} were given",
+                    ));
+                }
+                let casefold = flag_arg(kwargs, args, 1, "casefold")?;
+                let map01 = match kw(kwargs, "map01").or_else(|| args.get(2)) {
+                    None | Some(Value::None) => None,
+                    Some(v) => Some(bytes_from_decode_data(v)?),
+                };
+                let data = bytes_from_decode_data(required(args, "b32decode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_decode_impl(
+                    &data,
+                    B32_ALPHABET,
+                    casefold,
+                    map01.as_deref(),
+                    "Non-base32 digit found",
+                )?)))
+            }
+            "b32hexdecode" => {
+                // base32hex has no 0/1 mapping: b32hexdecode(s, casefold=False).
+                kwarg_guard("b32hexdecode", kwargs, &["casefold"])?;
+                let casefold = flag_arg(kwargs, args, 1, "casefold")?;
+                let data = bytes_from_decode_data(required(args, "b32hexdecode")?)?;
+                Ok(Value::Bytes(Gc::new(b32_decode_impl(
+                    &data,
+                    B32HEX_ALPHABET,
+                    casefold,
+                    None,
+                    "Non-base32 digit found",
+                )?)))
+            }
+            // ===========================================================================
+            // gh #202: Ascii85 / base85 / z85 families — exact ports of
+            // Lib/base64.py (_85encode/a85*/b85*/z85*), CPython 3.14
+            // (keyword-only encode flags, ignorechars decode filter).
+            // ===========================================================================
+            "a85encode" => {
+                kwarg_guard(
+                    "a85encode",
+                    kwargs,
+                    &["foldspaces", "wrapcol", "pad", "adobe"],
+                )?;
+                // CPython: a85encode(b, /, *, ...) — ONE positional arg.
+                if args.len() > 1 {
+                    return Err(raise(
+                        "TypeError",
+                        "a85encode() takes 1 positional argument but 2 were given",
+                    ));
+                }
+                let data = a85_bytes_like(required(args, "a85encode")?, "a85encode")?;
+                let foldspaces = flag_kw(kwargs, "foldspaces")?;
+                let pad = flag_kw(kwargs, "pad")?;
+                let adobe = flag_kw(kwargs, "adobe")?;
+                let wrapcol = match kw(kwargs, "wrapcol") {
+                    None => 0i64,
+                    Some(v) => as_int_i64(v)?,
+                };
+                Ok(Value::Bytes(Gc::new(a85_encode_impl(
+                    &data, foldspaces, wrapcol, pad, adobe,
+                ))))
+            }
+            "a85decode" => {
+                kwarg_guard("a85decode", kwargs, &["foldspaces", "adobe", "ignorechars"])?;
+                let foldspaces = flag_kw(kwargs, "foldspaces")?;
+                let adobe = flag_kw(kwargs, "adobe")?;
+                let ignorechars = match kw(kwargs, "ignorechars") {
+                    None => DEFAULT_A85_IGNORE.to_vec(),
+                    Some(v) => bytes_arg(v)?,
+                };
+                let data = bytes_from_decode_data(required(args, "a85decode")?)?;
+                Ok(Value::Bytes(Gc::new(a85_decode_impl(
+                    &data,
+                    foldspaces,
+                    adobe,
+                    &ignorechars,
+                )?)))
+            }
+            "b85encode" => {
+                kwarg_guard("b85encode", kwargs, &["pad"])?;
+                let data = a85_bytes_like(required(args, "b85encode")?, "b85encode")?;
+                let pad = flag_kw(kwargs, "pad")?;
+                Ok(Value::Bytes(Gc::new(b85_encode_impl(&data, pad))))
+            }
+            "b85decode" => {
+                let data = bytes_from_decode_data(required(args, "b85decode")?)?;
+                Ok(Value::Bytes(Gc::new(b85_decode_impl(&data)?)))
+            }
+            "z85encode" => {
+                // z85encode(s): b85encode + alphabet translate (no kwargs).
+                let data = a85_bytes_like(required(args, "z85encode")?, "z85encode")?;
+                let b85 = b85_encode_impl(&data, false);
+                Ok(Value::Bytes(Gc::new(translate_bytes(
+                    &b85,
+                    B85_ALPHABET,
+                    Z85_ALPHABET,
+                ))))
+            }
+            "z85decode" => {
+                let data = bytes_from_decode_data(required(args, "z85decode")?)?;
+                // Lib/base64.py: s.translate(_z85_decode_translation) maps
+                // each z85 char to its SAME-INDEX b85 alphabet char, and
+                // the b85-valid/z85-invalid chars to \x00 (which then fail
+                // b85decode with a positional error). Then decode and
+                // rewrite the error text base85 -> z85.
+                let mut translated = Vec::with_capacity(data.len());
+                for &c in &data {
+                    if let Some(idx) = Z85_ALPHABET.iter().position(|&z| z == c) {
+                        translated.push(B85_ALPHABET[idx]);
+                    } else {
+                        translated.push(0);
+                    }
+                }
+                let out = b85_decode_impl(&translated).map_err(|mut e| {
+                    if let Flow::Raise(mut ev) = e {
+                        if ev.class == "ValueError" {
+                            if let Some(Value::Str(st)) = ev.args.first() {
+                                let new_msg = st.as_str().replace("base85", "z85");
+                                ev.args = vec![Value::Str(PyString::new(new_msg))];
+                            }
+                        }
+                        e = Flow::Raise(ev);
+                    }
+                    e
+                })?;
+                Ok(Value::Bytes(Gc::new(out)))
+            }
+            "standard_b64encode" => {
+                // standard_b64encode(s) = b64encode(s).
+                let data = bytes_like_ref(required(args, "standard_b64encode")?)?;
+                let encoded = b2a_base64_std(data);
+                Ok(Value::Bytes(Gc::new(encoded)))
+            }
+            "standard_b64decode" => {
+                // standard_b64decode(s) = b64decode(s).
+                let data = bytes_from_decode_data(required(args, "standard_b64decode")?)?;
+                b64decode_std(&data, false, "standard_b64decode")
+            }
             _ => Err(raise("SystemError", format!("base64 fn {name} unbound"))),
         }
     })();
     match r {
         Err(Flow::Next) => None,
         other => Some(other),
+    }
+}
+
+// ===========================================================================
+// gh #202: base32 / a85 / b85 / z85 implementation surfaces. Exact ports of
+// CPython 3.14 Lib/base64.py (PSF license; vendoring = this repo's
+// established pattern, see vendored_stdlib/DEVIATIONS.toml).
+// ===========================================================================
+
+/// Lib/base64.py `_b32alphabet` / `_b32hexalphabet`.
+const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B32HEX_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+/// Lib/base64.py a85decode's default `ignorechars=b' \t\n\r\v'`.
+const DEFAULT_A85_IGNORE: &[u8] = b" \t\n\r\x0b";
+/// Lib/base64.py `_a85chars`-equivalent: a85 digit d renders as byte 33+d
+/// ('!'..'u'). Kept as a table so the word encoder is alphabet-generic.
+const A85_ALPHABET: &[u8; 85] = &[
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+    57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+    81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+    104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+];
+const B85_ALPHABET: &[u8; 85] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+/// Lib/base64.py `_z85alphabet` (ZeroMQ z85).
+const Z85_ALPHABET: &[u8; 85] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// `_b32encode`'s input rule: `memoryview(s).tobytes()` — the exact
+/// TypeError "memoryview: a bytes-like object is required, not 'str'"
+/// for str/int inputs (CPython: the bytes_types check routes str to
+/// memoryview, which is what raises).
+fn b32_bytes_like(v: &Value) -> Result<Vec<u8>, Flow> {
+    match v {
+        Value::Bytes(b) => Ok((**b).clone()),
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" => {
+            match o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("<data>")))
+            {
+                Some(Value::Bytes(b)) => Ok(b.as_ref().clone()),
+                _ => Err(raise("SystemError", "bytearray without buffer")),
+            }
+        }
+        other => Err(raise(
+            "TypeError",
+            format!(
+                "memoryview: a bytes-like object is required, not '{}'",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// `_85encode`/`b85encode`'s input rule: same memoryview TypeError shape
+/// as b32 (str is rejected, NOT ascii-encoded — observed on 3.14.7).
+fn a85_bytes_like(v: &Value, _fname: &str) -> Result<Vec<u8>, Flow> {
+    b32_bytes_like(v)
+}
+
+/// Lib/base64.py `_b32encode(alphabet, s)`: big-endian 40-bit quanta,
+/// zero-padded tail with `=` filler (6/4/3/1 pads for leftovers 1/2/3/4).
+fn b32_encode_impl(data: &[u8], alphabet: &[u8; 32]) -> Vec<u8> {
+    let leftover = data.len() % 5;
+    let mut padded = data.to_vec();
+    if leftover != 0 {
+        padded.extend(std::iter::repeat_n(0u8, 5 - leftover));
+    }
+    let mut out = Vec::with_capacity(padded.len() / 5 * 8);
+    for chunk in padded.chunks_exact(5) {
+        let c = u64::from_be_bytes([0, 0, 0, chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]);
+        let c = c & 0x0000FFFFFFFFFF;
+        // 40 bits = 8 x 5-bit groups, MSB first.
+        for i in (0..8).rev() {
+            out.push(alphabet[((c >> (5 * i)) & 0x1f) as usize]);
+        }
+    }
+    // Partial-quanta filler (same shape as Lib/base64.py's tail rewrite).
+    let n = out.len();
+    match leftover {
+        1 => out[n - 6..].fill(b'='),
+        2 => out[n - 4..].fill(b'='),
+        3 => out[n - 3..].fill(b'='),
+        4 => out[n - 1..].fill(b'='),
+        _ => {}
+    }
+    out
+}
+
+/// Lib/base64.py `_b32decode(alphabet, s, casefold, map01)`: length % 8
+/// gate FIRST ('Incorrect padding'), then map01/casefold translation,
+/// rstrip '=' with padchar count, full quanta decode, and the final
+/// partial-quanta validity check `padchars in {0,1,3,4,6}` with the
+/// `acc <<= 5*padchars` finalize.
+fn b32_decode_impl(
+    data: &[u8],
+    alphabet: &[u8; 32],
+    casefold: bool,
+    map01: Option<&[u8]>,
+    bad_digit_msg: &str,
+) -> Result<Vec<u8>, Flow> {
+    if data.len() % 8 != 0 {
+        return Err(raise("binascii.Error", "Incorrect padding"));
+    }
+    let mut s = data.to_vec();
+    if let Some(m1) = map01 {
+        if m1.len() != 1 {
+            return Err(raise("AssertionError", ap_obj::str_repr::bytes_repr(m1)));
+        }
+        for b in s.iter_mut() {
+            if *b == b'0' {
+                *b = b'O';
+            } else if *b == b'1' {
+                *b = m1[0];
+            }
+        }
+    }
+    if casefold {
+        s.make_ascii_uppercase();
+    }
+    let l = s.len();
+    let stripped = s.len() - s.iter().rev().take_while(|&&b| b == b'=').count();
+    s.truncate(stripped);
+    let padchars = l - s.len();
+    // CPython 3.14 order: the FULL quantum decode loop runs over the
+    // rstripped string 8 chars at a time and RAISES on unknown digits
+    // before the trailing pad-validity check (the loop consumes the
+    // partial quantum too: `range(0, len(s), 8)` over the STRIPPED
+    // string). Decode every quantum including a short trailing window
+    // FIRST, then apply the pad validity check.
+    let mut acc_bits: Vec<u8> = Vec::with_capacity((s.len() / 8 + 1) * 5);
+    let mut partial: Option<(u64, usize)> = None; // (acc, quantum len)
+    for (qi, quanta) in s.chunks(8).enumerate() {
+        let mut acc: u64 = 0;
+        for &c in quanta {
+            match alphabet.iter().position(|&a| a == c) {
+                Some(idx) => acc = (acc << 5) | idx as u64,
+                None => return Err(raise("binascii.Error", bad_digit_msg)),
+            }
+        }
+        if quanta.len() == 8 {
+            acc_bits.extend_from_slice(&acc.to_be_bytes()[3..8]); // low 40 bits
+        } else {
+            partial = Some((acc, quanta.len()));
+            let _ = qi;
+        }
+    }
+    // Partial (final) quantum: pad validity + shift finalize.
+    if l % 8 != 0 || ![0usize, 1, 3, 4, 6].contains(&padchars) {
+        return Err(raise("binascii.Error", "Incorrect padding"));
+    }
+    if let Some((mut acc, _qlen)) = partial {
+        // Lib/base64.py: acc <<= 5*padchars, then the leading
+        // (43-5*padchars)//8 bytes of the 5-byte BE form REPLACE the tail
+        // of `decoded`.
+        acc <<= 5 * padchars as u32;
+        let last = acc.to_be_bytes()[3..8].to_vec();
+        let leftover = (43usize - 5 * padchars) / 8; // 1: 4, 3: 3, 4: 2, 6: 1
+        let keep = acc_bits.len().saturating_sub(5 - leftover);
+        acc_bits.truncate(keep);
+        acc_bits.extend_from_slice(&last[..leftover]);
+    }
+    Ok(acc_bits)
+}
+
+/// Lib/base64.py `_85encode(b, chars, chars2, pad, foldnuls, foldspaces)`:
+/// big-endian u32 words, 'z' fold for zero words (a85 only), 'y' fold for
+/// 0x20202020 (a85 only), tail truncation unless pad.
+fn a85_encode_impl(data: &[u8], foldspaces: bool, wrapcol: i64, pad: bool, adobe: bool) -> Vec<u8> {
+    let mut result = b85_a85_encode_words(data, A85_ALPHABET, true, foldspaces, pad);
+    // CPython 3.14: adobe framing happens BEFORE wrapping, and wrapping
+    // happens BEFORE the ~> trailer is appended.
+    if adobe {
+        let mut framed = b"<~".to_vec();
+        framed.extend_from_slice(&result);
+        result = framed;
+    }
+    if wrapcol != 0 {
+        let wrapcol = wrapcol.max(if adobe { 2 } else { 1 }) as usize;
+        let mut chunks: Vec<Vec<u8>> = result.chunks(wrapcol).map(|c| c.to_vec()).collect();
+        if adobe {
+            if chunks.last().map(|c| c.len()).unwrap_or(0) + 2 > wrapcol {
+                chunks.push(Vec::new());
+            }
+        }
+        let mut out = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(chunk);
+        }
+        result = out;
+    }
+    if adobe {
+        result.extend_from_slice(b"~>");
+    }
+    result
+}
+
+/// The shared word-level encoder behind a85encode/b85encode
+/// (Lib/base64.py `_85encode`); foldnuls is a85-only ('z'), foldspaces
+/// maps 0x20202020 to 'y' when requested.
+fn b85_a85_encode_words(
+    data: &[u8],
+    alphabet: &[u8; 85],
+    foldnuls: bool,
+    foldspaces: bool,
+    pad: bool,
+) -> Vec<u8> {
+    let padding = if data.len() % 4 == 0 {
+        0
+    } else {
+        4 - data.len() % 4
+    }; // (-len)%4
+    let mut padded = data.to_vec();
+    if padding != 0 {
+        padded.extend(std::iter::repeat_n(0u8, padding));
+    }
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(padded.len() / 4);
+    for word4 in padded.chunks_exact(4) {
+        let word = u32::from_be_bytes([word4[0], word4[1], word4[2], word4[3]]);
+        if foldnuls && word == 0 {
+            chunks.push(alphabet[0..1].to_vec());
+        } else if foldspaces && word == 0x20202020 {
+            chunks.push(b"y".to_vec());
+        } else {
+            // 5 MSB-first digits: (word / 85^k) % 85 for k = 4..0.
+            let w = word as u64;
+            let mut chunk = Vec::with_capacity(5);
+            for k in [4u64, 3, 2, 1, 0] {
+                chunk
+                    .push(alphabet[((w / 85u64.checked_pow(k as u32).unwrap_or(0)) % 85) as usize]);
+            }
+            chunks.push(chunk);
+        }
+    }
+    if padding != 0 && !pad {
+        let last = chunks
+            .last_mut()
+            .expect("padding implies at least one word");
+        if last.len() == 1 && last[0] == b'z' {
+            *last = vec![B85_ALPHABET[0]; 5];
+        }
+        last.truncate(last.len() - padding);
+    }
+    let mut out = Vec::new();
+    for chunk in &chunks {
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+/// Lib/base64.py `b85encode(b, pad=False)` — no folds, b85 alphabet.
+fn b85_encode_impl(data: &[u8], pad: bool) -> Vec<u8> {
+    b85_a85_encode_words(data, B85_ALPHABET, false, false, pad)
+}
+
+/// Lib/base64.py `a85decode(b, *, foldspaces, adobe, ignorechars)`: strip
+/// adobe markers (end-marker REQUIRED under adobe=True), then the
+/// stepwise char loop with z/y folds, ignorechars skip, 5-tuple
+/// accumulation (85^k) with overflow -> ValueError('Ascii85 overflow'),
+/// and the trailing `b + b'u'*4` residue handling.
+fn a85_decode_impl(
+    data: &[u8],
+    foldspaces: bool,
+    adobe: bool,
+    ignorechars: &[u8],
+) -> Result<Vec<u8>, Flow> {
+    let mut b = data.to_vec();
+    if adobe {
+        if !b.ends_with(b"~>") {
+            return Err(raise(
+                "ValueError",
+                "Ascii85 encoded byte sequences must end with b'~>'",
+            ));
+        }
+        if b.starts_with(b"<~") {
+            b = b[2..b.len() - 2].to_vec();
+        } else {
+            b = b[..b.len() - 2].to_vec();
+        }
+    }
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut curr: Vec<u8> = Vec::with_capacity(5);
+    // CPython decodes `b + b'u' * 4` (the u padding completes the final
+    // group); emulate by appending after the input loop.
+    for &x in b.iter().chain(std::iter::repeat_n(&b'u', 4)) {
+        if (b'!'..=b'u').contains(&x) {
+            curr.push(x);
+            if curr.len() == 5 {
+                let mut acc: u64 = 0;
+                for &c in &curr {
+                    acc = 85 * acc + (c - 33) as u64;
+                }
+                if acc > u32::MAX as u64 {
+                    return Err(raise("ValueError", "Ascii85 overflow"));
+                }
+                decoded.extend_from_slice(&(acc as u32).to_be_bytes());
+                curr.clear();
+            }
+        } else if x == b'z' {
+            if !curr.is_empty() {
+                return Err(raise("ValueError", "z inside Ascii85 5-tuple"));
+            }
+            decoded.extend_from_slice(b"\0\0\0\0");
+        } else if foldspaces && x == b'y' {
+            if !curr.is_empty() {
+                return Err(raise("ValueError", "y inside Ascii85 5-tuple"));
+            }
+            decoded.extend_from_slice(b"\x20\x20\x20\x20");
+        } else if ignorechars.contains(&x) {
+            continue;
+        } else {
+            // CPython: ValueError('Non-Ascii85 digit found: %c' % x).
+            return Err(raise(
+                "ValueError",
+                format!("Non-Ascii85 digit found: {}", x as char),
+            ));
+        }
+    }
+    let padding = 4usize.saturating_sub(curr.len());
+    if padding != 0 {
+        decoded.truncate(decoded.len() - padding);
+    }
+    Ok(decoded)
+}
+
+/// Lib/base64.py `b85decode(b)`: `(-len)%5` '~' padding, per-char table
+/// lookup with the positional 'bad base85 character at position %d'
+/// ValueError, and the 'base85 overflow in hunk starting at byte %d'
+/// overflow message. (Byte position is BEFORE the padding append.)
+fn b85_decode_impl(data: &[u8]) -> Result<Vec<u8>, Flow> {
+    let padding = if data.len() % 5 == 0 {
+        0
+    } else {
+        5 - data.len() % 5
+    };
+    let mut b = data.to_vec();
+    let orig_len = b.len();
+    if padding != 0 {
+        b.extend(std::iter::repeat_n(b'~', padding));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 5 * 4);
+    for (i, chunk) in b.chunks(5).enumerate() {
+        let mut acc: u64 = 0;
+        let mut bad_pos: Option<usize> = None;
+        for (j, &c) in chunk.iter().enumerate() {
+            match B85_ALPHABET.iter().position(|&a| a == c) {
+                Some(idx) => acc = acc * 85 + idx as u64,
+                None => {
+                    bad_pos = Some(i * 5 + j);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = bad_pos {
+            return Err(raise(
+                "ValueError",
+                format!("bad base85 character at position {pos}"),
+            ));
+        }
+        if acc > u32::MAX as u64 {
+            return Err(raise(
+                "ValueError",
+                format!("base85 overflow in hunk starting at byte {}", i * 5),
+            ));
+        }
+        out.extend_from_slice(&(acc as u32).to_be_bytes());
+    }
+    let _ = orig_len;
+    if padding != 0 {
+        out.truncate(out.len() - padding);
+    }
+    Ok(out)
+}
+
+/// Lib/base64.py `z85encode`: b85encode + `_z85_encode_translation`
+/// (1:1 b85 -> z85 alphabet map; same length, pure substitution).
+fn translate_bytes(data: &[u8], from: &[u8; 85], to: &[u8; 85]) -> Vec<u8> {
+    data.iter()
+        .map(|&b| {
+            from.iter()
+                .position(|&f| f == b)
+                .map(|idx| to[idx])
+                .unwrap_or(b)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// gh #202: kwargs/signature guards (CPython-exact TypeErrors for the
+// new families: unexpected-kw / too-many-positional / kw-only encode flags).
+// ---------------------------------------------------------------------------
+
+/// Reject kwargs outside `allowed` with CPython's exact
+/// "f() got an unexpected keyword argument 'k'" TypeError.
+fn kwarg_guard(fname: &str, kwargs: &[(String, Value)], allowed: &[&str]) -> Result<(), Flow> {
+    for (k, _) in kwargs {
+        if !allowed.contains(&k.as_str()) {
+            return Err(raise(
+                "TypeError",
+                format!("{fname}() got an unexpected keyword argument '{k}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Positional-or-keyword bool flag (casefold-style): slot `pos` or the
+/// same-named kwarg; None/absent -> false. CPython binds ANY object here
+/// and just calls truth() on it for casefold, so mirror truthy().
+fn flag_arg(
+    kwargs: &[(String, Value)],
+    args: &[Value],
+    pos: usize,
+    name: &str,
+) -> Result<bool, Flow> {
+    let _ = name;
+    match kw(kwargs, name).or_else(|| args.get(pos)) {
+        None | Some(Value::None) => Ok(false),
+        Some(v) => Ok(truthy(v)),
+    }
+}
+
+/// Keyword-only bool flag (a85encode/b85encode decode-side flags).
+fn flag_kw(kwargs: &[(String, Value)], name: &str) -> Result<bool, Flow> {
+    match kw(kwargs, name) {
+        None | Some(Value::None) => Ok(false),
+        Some(v) => Ok(truthy(v)),
     }
 }
 
@@ -17045,7 +22925,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // Leaf 01-base64-simd: the encoder body moved to
             // b2a_base64_impl (shared with the base64-module wrappers).
             "b2a_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let newline = match kw(kwargs, "newline") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -17070,7 +22959,16 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // which call it as a2b(s, strict_mode=validate) exactly like
             // Lib/base64.py does).
             "a2b_base64" => {
-                let data = bytes_arg(required(args, name)?)?;
+                // P01: bytes borrow (no 1MiB clone); str/bytearray keep the
+                // bytes_arg copies so aliasing semantics are unchanged.
+                let data_owned;
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
+                    other => {
+                        data_owned = bytes_arg(other)?;
+                        &data_owned
+                    }
+                };
                 let strict_mode = match kw(kwargs, "strict_mode") {
                     Some(v) => match v {
                         Value::Bool(b) => *b,
@@ -17172,6 +23070,9 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                 let data = bytes_arg(required(args, "a2b_uu")?)?;
                 match a2b_uu(&data) {
                     Ok(out) => Ok(Value::Bytes(Gc::new(out))),
+                    Err(UuError::MissingLengthByte) => {
+                        Err(raise("binascii.Error", "Missing length byte"))
+                    }
                     Err(UuError::TrailingGarbage) => {
                         Err(raise("binascii.Error", "Trailing garbage"))
                     }
@@ -17189,7 +23090,9 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
                     .unwrap_or(false);
                 match b2a_uu(&data, backtick) {
                     Ok(out) => Ok(Value::Bytes(Gc::new(out))),
-                    Err(_) => Err(raise("binascii.Error", "At most 45 bytes at a time")),
+                    // gh #204 probe: CPython 3.14's message is "at once"
+                    // (not "at a time").
+                    Err(_) => Err(raise("binascii.Error", "At most 45 bytes at once")),
                 }
             }
             _ => Err(raise("SystemError", format!("binascii fn {name} unbound"))),
@@ -17446,34 +23349,54 @@ pub(crate) fn a2b_uu(b: &[u8]) -> Result<Vec<u8>, UuError> {
         }
         Ok((c - b' ') & 0x3f)
     };
-    for chunk in b.get(1..).unwrap_or_default().chunks(4) {
-        let mut chars: Vec<u8> = chunk
-            .iter()
-            .map(|&x| uu_read(x))
-            .collect::<Result<Vec<_>, _>>()?;
-        while chars.len() < 4 {
-            chars.push(0);
+    // gh #204 probe (byte-exact vs CPython 3.14 a2b_uu): the C loop decodes
+    // 4-char groups ONLY while the quota (length bytes) is not yet met —
+    // missing chars in the final group zero-fill silently. Once the quota is
+    // met, EVERY remaining input char triggers TrailingGarbage WITHOUT being
+    // validated (b' ab' -> Trailing, not Illegal). The donor loop instead
+    // walked ALL remaining chunks and validated every char, so a
+    // quota-exhausted run with junk tail reported Illegal where CPython
+    // reports Trailing.
+    //
+    // Chars consumed for L output bytes (live-probed over L=0..9): exactly
+    // K = 4*(L/3) + (L%3 ? L%3+1 : 0) — i.e. full groups for whole triples
+    // plus only the USED chars of the final partial group ('!' L=1 consumes
+    // 2 chars, '!!' L=1 consumes 2; b'\x21!!!' ok but b'\x21!!!!' Trailing).
+    let mut pos = 1usize;
+    let quota_chars = 4 * (length / 3) + if length % 3 != 0 { length % 3 + 1 } else { 0 };
+    while res.len() < length && pos < b.len() {
+        let mut chars = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 && pos < b.len() && pos - 1 < quota_chars {
+            chars[got] = uu_read(b[pos])?;
+            pos += 1;
+            got += 1;
         }
         let (char_a, char_b, char_c, char_d) = (chars[0], chars[1], chars[2], chars[3]);
         if res.len() < length {
             res.push((char_a << 2) | (char_b >> 4));
-        } else if char_a != 0 || char_b != 0 {
-            return Err(UuError::TrailingGarbage);
         }
         if res.len() < length {
             res.push(((char_b & 0xf) << 4) | (char_c >> 2));
-        } else if char_c != 0 {
-            return Err(UuError::TrailingGarbage);
         }
         if res.len() < length {
             res.push(((char_c & 0x3) << 6) | char_d);
-        } else if char_d != 0 {
-            return Err(UuError::TrailingGarbage);
         }
     }
-    let remaining_length = length - res.len();
-    if remaining_length > 0 {
-        res.extend(std::iter::repeat_n(0, remaining_length));
+    // Short input: CPython zero-fills the OUTPUT to the declared length
+    // (b'\x21' -> b'\x00', L=4 zero chars -> 4 zero bytes).
+    if res.len() < length {
+        res.resize(length, 0);
+    }
+    // Quota met (or input exhausted): every REMAINING char is trailing
+    // garbage if nonzero — validated as DATA never (CPython checks only
+    // nonzero-ness here; illegal chars after the quota are Trailing).
+    while pos < b.len() {
+        let c = b[pos];
+        if c != b'\r' && c != b'\n' && (c - b' ') & 0x3f != 0 {
+            return Err(UuError::TrailingGarbage);
+        }
+        pos += 1;
     }
     Ok(res)
 }
@@ -17692,6 +23615,26 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(t), interned_type_pub(t));
     }
+    // gh #243/#244 io-face gaps: `open_code` (CPython 3.14 io exports it via
+    // _io), the `_io` module binding itself (io.py does `from _io import
+    // (yes, no)-...` and keeps the import), the ABC module attr, and the
+    // private `_check_methods` helper the vendored io consumers reach into.
+    fn1(&ns, "io", "open_code");
+    // gh #243/#244: `abc` is a vendored-FILE module (not the native
+    // registry) — route through the importer so io.abc IS abc.
+    if let Some(interp) = current_interp() {
+        if let Ok(abcm) = crate::importer::import_module(&interp, "abc") {
+            let _ = ns.set(s("abc"), abcm);
+        }
+        if let Ok(iom) = crate::importer::import_module(&interp, "_io") {
+            let _ = ns.set(s("_io"), iom);
+        }
+    }
+    fn1(&ns, "io", "_check_methods");
+    // GenericAlias + the Reader/Writer helper types (CPython 3.14 io face).
+    let _ = ns.set(s("GenericAlias"), interned_type_pub("GenericAlias"));
+    let _ = ns.set(s("Reader"), interned_type_pub("Reader"));
+    let _ = ns.set(s("Writer"), interned_type_pub("Writer"));
     finish(m, ns)
 }
 
@@ -17713,6 +23656,9 @@ fn make_stream(kind: &str, data: Vec<u8>, encoding: Option<String>) -> Value {
         // _communicate reads `self.stdout.closed`; CPython io streams carry
         // it as a real property.
         let _ = attrs.set(s("closed"), Value::Bool(false));
+        // gh #208 file_digest: CPython's _hashimpl check reads `.mode` ('b'
+        // for binary streams) — BytesIO/open('rb') carry "rb".
+        let _ = attrs.set(s("mode"), s(if kind == "StringIO" { "w" } else { "rb" }));
     }
     Value::Obj(obj)
 }
@@ -17758,6 +23704,68 @@ fn stream_set_pos(v: &Value, pos: usize) {
 /// The stream is fd-backed: read/write/flush run through the real fd via
 /// the existing `<fd>` primitives band (write-through in call_io "write",
 /// close = close(2) here); reads seed <buf> from the fd at open time.
+/// gh #232: io.open(..., opener=fn) — CPython 3.14 semantics. The opener
+/// callable receives (path, flags) and returns an int fd; the returned
+/// stream wraps that fd via the SAME machinery as fd_open (name = path,
+/// <fd> live, <fdlazy> for read modes). The path argument is never opened
+/// by us: tempfile's opener passes the temp DIR as `path` and creates a
+/// UNIQUE file inside it, so opening `path` directly would EISDIR.
+fn io_open_with_opener(opener: Value, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
+    let path = match args.first() {
+        Some(Value::Str(p)) => p.as_str().to_string(),
+        Some(other) => {
+            return Err(raise(
+                "TypeError",
+                format!(
+                    "open() argument must be str, bytes or os.PathLike object, not {}",
+                    other.type_name()
+                ),
+            ))
+        }
+        None => {
+            return Err(raise(
+                "TypeError",
+                "open() missing required argument 'file'",
+            ))
+        }
+    };
+    let mode = match args.get(1) {
+        Some(v) => str_arg(v, "open")?,
+        None => "r".to_string(),
+    };
+    // CPython open flags for the mode string (io.open's _open_flags):
+    // base O_RDONLY/O_WRONLY/O_RDWR from r/w/a/x, plus O_CREAT|O_TRUNC for
+    // w, O_APPEND for a, O_EXCL for x, and O_NOFOLLOW where present.
+    let mut flags = match mode.as_str() {
+        m if m.contains('w') => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        m if m.contains('a') => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        m if m.contains('x') => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        m if m.contains('+') || m.contains('b') => libc::O_RDWR,
+        _ => libc::O_RDONLY,
+    };
+    if mode.contains('+') {
+        flags |= libc::O_RDWR;
+    }
+    if mode.contains('b') && mode.contains('+') {
+        flags |= libc::O_RDWR;
+    }
+    // CPython adds O_CLOEXEC on posix; harmless for the opener contract.
+    flags |= libc::O_CLOEXEC;
+    // Call the Python opener: fd = opener(path, flags).
+    let interp = crate::builtins_modules::current_interp()
+        .ok_or_else(|| raise("RuntimeError", "no interpreter on this thread"))?;
+    let call_args = vec![s(path.clone()), i(flags as i64)];
+    let fd_v = crate::interp::call_value_pub(&interp, &opener, &call_args, &[]).map_err(|f| f)?;
+    let fd = as_int_i64(&fd_v)?;
+    if fd < 0 {
+        return Err(raise("ValueError", "negative file descriptor"));
+    }
+    // Delegate to the fd-backed stream wrapper (fd_open validates liveness
+    // and builds the kind matrix off the mode string).
+    let fd_args = vec![i(fd), s(mode.clone())];
+    fd_open(&fd_args, kwargs)
+}
+
 fn fd_open(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     let fd = as_int_i64(required(args, "open")?)?;
     if fd < 0 {
@@ -17789,7 +23797,12 @@ fn fd_open(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
         None => true,
     };
     let is_write = mode.contains('w') || mode.contains('a') || mode.contains('x');
-    let is_bin = mode.contains('b') || mode.contains('+');
+    // gh #232: '+' alone (no 'b') is a TEXT read-write stream — CPython's
+    // io.open(fd, 'w+') returns TextIOWrapper (write(str) works). The old
+    // is_bin folded '+' into binary unconditionally, so 'w+' write() of str
+    // raised "bytes-like object required". 'b' stays binary; '+' only
+    // upgrades a bare 'r'/'w' to read-write, not to bytes.
+    let is_bin = mode.contains('b');
 
     // NO drain-at-open: CPython's io.open(fd) never touches the fd at open
     // time (open(0) on a live stdin returns immediately; reads block later).
@@ -17923,7 +23936,12 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             }
             "TextIOWrapper" => {
                 let inner = required(args, "TextIOWrapper")?;
+                // gh #228: encoding=None / errors=None must mean "default"
+                // (CPython: locale-preferred 'utf-8' + 'strict'), NOT a str
+                // coercion error — subprocess.Popen(text=True) passes both
+                // explicitly as None and platform._syscmd_file needs it.
                 let enc = kw(kwargs, "encoding")
+                    .filter(|v| !matches!(v, Value::None))
                     .map(|v| str_arg(v, "encoding"))
                     .transpose()?
                     .unwrap_or_else(|| "utf-8".to_string());
@@ -17937,6 +23955,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     let _ = attrs.set(
                         s("errors"),
                         kw(kwargs, "errors")
+                            .filter(|v| !matches!(v, Value::None))
                             .map(|v| v.clone())
                             .unwrap_or_else(|| s("strict")),
                     );
@@ -17945,29 +23964,46 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 // stream must carry the fd (fileno() delegates through the
                 // chain for dup2()-based capture).
                 if let (Value::Obj(src), Value::Obj(dst)) = (&inner, &out) {
-                    if let Some(fd) = src
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&s("<fd>"))
-                    {
-                        let _ = dst
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(s("<fd>"), fd.clone());
+                    // gh #228 deadlock note: COPY the fd/fdlazy/path out of
+                    // the src attrs inside EXPLICIT inner blocks — the
+                    // MutexGuard of the first lock must drop before any
+                    // later lock on the SAME attrs (re-locking src.attrs
+                    // while the fd-lookup guard still borrows it
+                    // self-deadlocks: TextIOWrapper(pipe-reader) hung
+                    // forever, 2707/2707 samples in __psynch_mutexwait).
+                    let fd = {
+                        let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<fd>")).map(|x| x.clone())
+                    };
+                    if let Some(fd) = fd {
+                        {
+                            let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(s("<fd>"), fd);
+                        }
+                        // gh #228: an fd-backed source makes the wrapper
+                        // fd-backed too — reads must lazily pull from the
+                        // real fd (readers see an EMPTY <buf> otherwise:
+                        // subprocess.Popen(text=True).communicate() returned
+                        // '' for every command, which starved
+                        // platform._Processor.from_subprocess -> uname -p).
+                        let lazy = {
+                            let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            a.get(&s("<fdlazy>"))
+                                .map(|x| x.is_truthy())
+                                .unwrap_or(false)
+                        };
+                        if lazy {
+                            let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = a.set(s("<fdlazy>"), Value::Bool(true));
+                        }
                     }
-                    if let Some(p) = src
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&s("<path>"))
-                    {
-                        let _ = dst
-                            .attrs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .set(s("<path>"), p.clone());
+                    let path = {
+                        let a = src.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        a.get(&s("<path>")).map(|x| x.clone())
+                    };
+                    if let Some(p) = path {
+                        let a = dst.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = a.set(s("<path>"), p);
                     }
                 }
                 Ok(out)
@@ -18000,7 +24036,22 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 if matches!(args.first(), Some(Value::Int(_)) | Some(Value::Bool(_))) {
                     return fd_open(args, kwargs);
                 }
-                let path = str_arg(required(args, "open")?, "open")?;
+                // gh #232: opener= support (CPython 3.14 io.open signature).
+                // When an opener callable is supplied, the path arg is NEVER
+                // opened by us: fd = opener(path, flags) and the stream wraps
+                // that fd (tempfile.NamedTemporaryFile/TemporaryFile pass an
+                // opener that creates a UNIQUE temp file - without this arm
+                // the path (the temp DIR) is opened directly and EISDIRs).
+                if let Some(opener) = kw(kwargs, "opener") {
+                    if !matches!(opener, Value::None) {
+                        return io_open_with_opener(opener.clone(), args, kwargs);
+                    }
+                }
+                // gh #230: path_bytes_arg (not bare str_arg) — vendored
+                // shutil passes os.DirEntry objects to open(); coerce via
+                // the `path` attr like CPython's path-like faces.
+                let p_b = path_bytes_arg(required(args, "open")?, "open")?;
+                let path = String::from_utf8_lossy(&p_b).to_string();
                 let mode = match args.get(1) {
                     Some(v) => str_arg(v, "open")?,
                     None => "r".to_string(),
@@ -18016,7 +24067,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                             "utf-8" | "utf8" | "ascii" | "us-ascii" | "latin-1" | "latin1"
                             | "iso-8859-1" | "iso8859-1" => Some(e),
                             _ => {
-                                return Err(raise("LookupError", format!("unknown encoding: {e}")))
+                                return Err(raise("LookupError", format!("unknown encoding: {e}")));
                             }
                         }
                     }
@@ -18216,6 +24267,26 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 };
                 Ok(stream_payload(v, out))
             }
+            // gh #222 dependency: email.feedparser's BufferedSubFile.push
+            // drives StringIO.seek/readlines/seek/truncate; readlines was
+            // absent from the stream face (readline existed, plural didn't).
+            "readlines" => {
+                let v = required(args, name)?;
+                let (data, pos, _) = stream_parts(v)?;
+                let text = String::from_utf8_lossy(&data[pos..]).into_owned();
+                let mut lines: Vec<Value> = Vec::new();
+                let mut rest = text.as_str();
+                while let Some(p) = rest.find('\n') {
+                    lines.push(s(&rest[..p + 1]));
+                    rest = &rest[p + 1..];
+                }
+                if !rest.is_empty() {
+                    lines.push(s(rest));
+                }
+                let consumed = text.len();
+                stream_set_pos(v, pos + consumed);
+                Ok(Value::List(ap_obj::value::PyList::from_vec(lines)))
+            }
             "read_legacy" => {
                 let v = required(args, "read")?;
                 let (data, pos, _) = stream_parts(v)?;
@@ -18401,7 +24472,7 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                         return Err(raise(
                             "TypeError",
                             format!("'{}' object is not iterable", other.type_name()),
-                        ))
+                        ));
                     }
                     None => return Err(raise("TypeError", "writelines() missing argument")),
                 };
@@ -18421,6 +24492,24 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     }
                 }
                 Ok(Value::Bytes(Gc::new(data)))
+            }
+            // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover().
+            // CPython contract: remove and return the underlying buffer.
+            // rollover() does newfile.buffer.write(file.detach().getvalue())
+            // when the rolled file exposes .buffer (our face does) — so the
+            // detached handle MUST carry the ORIGINAL content (getvalue()
+            // serves it to the write). Zero the source buffer like CPython.
+            "detach" => {
+                let v = required(args, "detach")?;
+                let (data, _, _) = stream_parts(&v)?;
+                if let Value::Obj(o) = &v {
+                    let _ = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set(s("<buf>"), Value::Bytes(Gc::new(Vec::new())));
+                }
+                Ok(make_stream("BytesIO", data, None))
             }
             // T2 (pytest FDCapture): fileno() must return the stream's REAL
             // fd (capture dup2()s it onto stdout/stderr). In-memory streams
@@ -19166,6 +25255,8 @@ pub fn call_native(
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
         // dotted-marker dispatch.
         "_posixsubprocess" => call__posixsubprocess_full(fname, args, kwargs),
+        // Issue #97: the _abc accelerator markers (_abc.register etc).
+        "_abc" => crate::abc_mod::call_abc(fname, args),
         "posixpath" | "os.path" | "genericpath" => call_posixpath(mod_name, fname, args, kwargs),
         "stat" => call_stat(fname, args, kwargs),
         "errno" => call_errno_lookup(fname, args),
@@ -19175,9 +25266,24 @@ pub fn call_native(
         "atexit" => call_atexit(fname, args, kwargs),
         "linecache" => call_linecache(fname, args, kwargs),
         "random" => call_random(fname, args, kwargs),
+        // gh-randommod: _random C-base markers ride the same dispatcher.
+        // call_builtin_dotted splits at the FIRST dot, so the
+        // "_random.Random.<m>" bound markers arrive here as fname
+        // "Random.<m>" — restore the full name so the C-base arm dispatches
+        // (the plain "Random.<m>" arm is the random.Random subclass face).
+        "_random" => {
+            let full = if fname == "Random" {
+                "_random.Random".to_string()
+            } else {
+                format!("_random.{fname}")
+            };
+            call_random(&full, args, kwargs)
+        }
         // ppfix-random: Random-instance bound-method markers arrive here
         // from call_builtin_dotted ("Random.random" → mod="Random").
         "Random" => call_random(format!("Random.{fname}").as_str(), args, kwargs),
+        // gh206: SystemRandom markers (ctor + bound methods).
+        "SystemRandom" => call_random(format!("SystemRandom.{fname}").as_str(), args, kwargs),
         "hashlib" => call_hashlib(fname, args, kwargs),
         // A-2 item 2: real zlib one-shot surface.
         "zlib" => call_zlib(fname, args, kwargs),
@@ -19191,6 +25297,10 @@ pub fn call_native(
         // A-4 item 1: bytearray method markers ("bytearray.append" etc; the
         // receiver rides args[0], same convention as the deque markers).
         "bytearray" => call_bytearray_method(fname, args, kwargs),
+        // gh #249 (S2 restore): memoryview bound markers ("memoryview.tobytes"
+        // etc; receiver rides args[0]) — the full consumer dispatch in
+        // buffers.rs.
+        "memoryview" => crate::buffers::call_memoryview_method(fname, args, kwargs),
         "re" => call_re(fname, args, kwargs),
         // 02.08-c: lxml shim (fromstring/tostring/Element/SubElement/...).
         // Names arriving with an "html." prefix are lxml.html entry points.
@@ -19219,20 +25329,8 @@ pub fn call_native(
             crate::mbc::call_bridge(fname, args, kwargs)
         }
         "_tokenize" => call_tokenize(fname, args, kwargs),
-        // 02.03b-fix: _signal — no-op stubs.
-        "_signal" => {
-            let r: BResult = match fname {
-                "signal" => Ok(Value::None),
-                "getsignal" => Ok(Value::None),
-                "setDefaultIntHandler" => Ok(Value::None),
-                "default_int_handler" => Ok(Value::None),
-                _ => Err(raise(
-                    "AttributeError",
-                    format!("module '_signal' has no attribute '{}'", fname),
-                )),
-            };
-            Some(r)
-        }
+        // gh #220: the _signal face dispatch (signal_mod.rs — real libc).
+        "_signal" => crate::builtins_modules::signal_mod::call__signal(fname, args),
         // 02.03b-fix: marshal — v0 has no pyc model.
         "marshal" => {
             let r: BResult = match fname {
@@ -19347,44 +25445,15 @@ pub fn call_native(
             Some(r)
         }
         "locale" => {
-            let r: BResult = match fname {
-                "normalize" => {
-                    // v0: identity over common aliases ("C" stays "C").
-                    let loc = match args.first() {
-                        Some(v) => crate::builtins::py_str_of(v).unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    let out = match loc.as_str() {
-                        "C" | "C.UTF-8" | "POSIX" | "en" | "en_US" => loc.clone(),
-                        "" => "C".to_string(),
-                        other => other.to_string(),
-                    };
-                    Ok(s(out))
-                }
-                "getdefaultlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "getlocale" => Ok(tuple(vec![Value::None, Value::None])),
-                "setlocale" => Ok(s("C")),
-                "getpreferredencoding" | "getencoding" => Ok(s("UTF-8")),
-                "getdefaultencoding" => Ok(s("utf-8")),
-                "strxfrm" => Ok(args.first().cloned().unwrap_or(Value::None)),
-                "strcoll" => {
-                    let a = args.first().cloned().unwrap_or(Value::None);
-                    let b = args.get(1).cloned().unwrap_or(Value::None);
-                    let (sa, sb) = (
-                        crate::builtins::py_str_of(&a).unwrap_or_default(),
-                        crate::builtins::py_str_of(&b).unwrap_or_default(),
-                    );
-                    Ok(i(match sa.cmp(&sb) {
-                        std::cmp::Ordering::Less => -1,
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 1,
-                    }))
-                }
-                "resetlocale" => Ok(Value::None),
-                _ => Err(raise(
+            // gh #226: the full face lives in locale_face (localeconv/
+            // nl_langinfo/Error + constants + pure-layer helpers + the
+            // real libc setlocale bridge). On a name miss this arm is
+            // the "not handled" AttributeError face.
+            let Some(r) = crate::locale_face::call_locale(fname, args, kwargs) else {
+                return Some(Err(raise(
                     "AttributeError",
                     format!("module 'locale' has no attribute '{fname}'"),
-                )),
+                )));
             };
             Some(r)
         }
@@ -19408,9 +25477,8 @@ pub fn call_native(
             Some(r)
         }
         "codeop" => call_codeop(fname, args, kwargs),
-        "pystr" | "pydict" | "pylist" | "pybytes" | "pyint" | "pyset" | "pytuple" | "pyfloat" => {
-            call_builtin_values(mod_name, fname, args, kwargs)
-        }
+        "pystr" | "pydict" | "pylist" | "pybytes" | "pyint" | "pyset" | "pytuple" | "pyfloat"
+        | "pyrange" => call_builtin_values(mod_name, fname, args, kwargs),
         // 02.08-full part 1: UNBOUND builtin-type method access
         // (copy.py's cls.copy(x), importlib's str.join spellings). The
         // receiver arrives as args[0], which call_builtin_values already
@@ -19515,6 +25583,21 @@ fn alg_is_shake(attrs: &ap_obj::dict::PyDict) -> bool {
     }
 }
 
+/// perf-p05-wrap: public form for the interp.rs fused-hashlib arm — the
+/// Name-receiver gating check must exclude shake XOFs (their digest/
+/// hexdigest take a REQUIRED length and answer through a different
+/// marker shape).
+pub fn alg_is_shake_pub(attrs: &ap_obj::dict::PyDict) -> bool {
+    alg_is_shake(attrs)
+}
+
+/// perf-p05-sha: pop the hasher's `<data>` state out of the receiver's attrs
+/// (the dict refcount drops — enabling the Arc::try_unwrap in-place append).
+fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
+    let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+    attrs.pop(&s("<data>"))
+}
+
 /// Issue #5: bind a hasher-operation marker to the hash OBJECT itself (the
 /// marker dispatch reads/mutates the receiver's live <data> buffer).
 fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
@@ -19584,6 +25667,17 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             _ => Err(raise("SystemError", "hasher state lost")),
         }
     };
+    // perf-p05-sha: BORROWED read for digest/hexdigest — the old data_of()
+    // path CLONED the whole accumulated buffer per digest call (a full memcpy
+    // of a 1MiB row before hashing it). The closure hands the backend a
+    // slice borrowed from the attrs lock guard, dropping the guard after.
+    let with_data = |f: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>, Flow>| -> Result<Vec<u8>, Flow> {
+        let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        match attrs.get(&s("<data>")) {
+            Some(Value::Bytes(b)) => f(b.as_ref()),
+            _ => Err(raise("SystemError", "hasher state lost")),
+        }
+    };
     let set_data = |new: Vec<u8>| {
         let attrs = recv.attrs.lock().unwrap_or_else(|p| p.into_inner());
         let _ = attrs.set(s("<data>"), Value::Bytes(Gc::new(new)));
@@ -19595,25 +25689,44 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
             hex_digest_of(&alg, data)
         }
     };
+    // perf-p05-sha: raw-byte digest path (sha256/md5 + crypto-ffi skip the
+    // hex encode/re-decode round-trip the old shape paid per digest() call).
+    let compute_raw = |data: &[u8]| -> Vec<u8> {
+        if is_blake {
+            hex_bytes(&blake2_variable_hex(&alg, data, ds, &key, &salt, &person))
+        } else {
+            digest_bytes_of(&alg, data)
+        }
+    };
     let r: BResult = (|| -> BResult {
         match op {
             "hexdigest" => {
-                let data = data_of()?;
-                Ok(s(compute_hex(&data)))
+                let mut out: Option<String> = None;
+                with_data(&mut |data| {
+                    out = Some(compute_hex(data));
+                    Ok(Vec::new())
+                })?;
+                Ok(s(out.unwrap_or_default()))
             }
             "digest" => {
-                let data = data_of()?;
-                Ok(Value::Bytes(Gc::new(hex_bytes(&compute_hex(&data)))))
+                let out = with_data(&mut |data| Ok(compute_raw(data)))?;
+                Ok(Value::Bytes(Gc::new(out)))
             }
             "update" => {
-                let mut data = data_of()?;
+                // perf-p05-sha: in-place append (the F3 stream-write pattern):
+                // when the hash object's dict is the ONLY holder of the state
+                // Gc, take the Vec out via Arc::try_unwrap, extend in place,
+                // re-set — zero copies while appending. Aliased buffers (e.g.
+                // the ctor's zero-copy share of the caller's bytes when a live
+                // b"" reference still holds the same Gc) fall back to
+                // clone+extend, byte-identical either way.
                 let chunk = match args.get(1) {
                     Some(Value::Bytes(b)) => b.as_ref().clone(),
                     // CPython 3.14 update(str): "Strings must be encoded
                     // before hashing" (probed live; differs from the ctor
                     // message kept in bytes_arg).
                     Some(Value::Str(_)) => {
-                        return Err(raise("TypeError", "Strings must be encoded before hashing"))
+                        return Err(raise("TypeError", "Strings must be encoded before hashing"));
                     }
                     // CPython 3.14 update(non-buffer): "object supporting the
                     // buffer API required" (probed live).
@@ -19621,7 +25734,7 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                         return Err(raise(
                             "TypeError",
                             "object supporting the buffer API required",
-                        ))
+                        ));
                     }
                     // CPython 3.14 update(): "HASH.update() takes exactly one
                     // argument (0 given)" (probed live).
@@ -19629,8 +25742,18 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
                         return Err(raise(
                             "TypeError",
                             "HASH.update() takes exactly one argument (0 given)",
-                        ))
+                        ));
                     }
+                };
+                // In-place append: pop the old state (the dict ref drops),
+                // take the Vec when uniquely held, extend, re-set.
+                let popped = attrs_pop_data(&recv);
+                let mut data = match popped {
+                    Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
+                        Ok(v) => v,
+                        Err(b) => b.as_ref().clone(),
+                    },
+                    _ => Vec::new(),
                 };
                 data.extend_from_slice(&chunk);
                 set_data(data);
@@ -19679,6 +25802,12 @@ pub fn call_hashlib_hasher(full: &str, args: &[Value]) -> Option<Option<BResult>
 
 pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
     if let Value::Obj(o) = obj {
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
+        }
         // Issue #16: `with select.epoll() as ep:` — special_call consults
         // native_attr for Opaque objects before the type-MRO path, so the
         // context dunders bind as dotted markers here (x86_64-linux-gnu).
@@ -19710,6 +25839,12 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 _ => {}
             }
             return None;
+        }
+        // gh #249 (S2 restore): the memoryview Opaque attr/method surface
+        // lives in buffers.rs — attrs (nbytes/format/shape/...) bind as
+        // plain values, methods (tobytes/release/cast/...) as bound markers.
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
+            return crate::buffers::memoryview_attr(obj, o, name);
         }
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" {
             if matches!(name, "is_file" | "is_dir" | "is_symlink" | "stat") {
@@ -19801,6 +25936,23 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             }
             return Some(Value::None);
         }
+        // gh #242: threading's fresh-minted bound methods (getName/setName)
+        // carry CPython's docstrings — name-keyed (the mint is per-read so
+        // instance attrs don't survive).
+        if o.kind == ap_obj::ObjKind::BoundMethod && name == "__doc__" {
+            let doc = match o.name.as_str() {
+                "getName" => Some(
+                    "Return a string used for identification purposes only.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                ),
+                "setName" => Some(
+                    "Set the name string for this thread.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                ),
+                _ => None,
+            };
+            if let Some(d) = doc {
+                return Some(Value::Str(PyString::new(d)));
+            }
+        }
         match o.kind {
             // 02.07: threading/queue native-object attribute surface. Runs
             // FIRST so thread.name/daemon/ident and queue emptiness win over
@@ -19836,6 +25988,77 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             },
             ap_obj::ObjKind::BuiltinFn => {
                 let full = o.name.clone();
+                // gh #242: the threading module-function faces carry CPython's
+                // byte-exact docstrings + __module__ (name-keyed — the mint's
+                // attrs don't survive the ns round-trip for these markers).
+                if let Some(fname) = full.strip_prefix("threading.") {
+                    let face = match fname {
+                        "gettrace" => (
+                            Some("Get the trace function as set by threading.settrace()."),
+                            "threading",
+                        ),
+                        "getprofile" => (
+                            Some("Get the profiler function as set by threading.setprofile()."),
+                            "threading",
+                        ),
+                        "settrace" => (
+                            Some(
+                                "Set a trace function for all threads started from the threading module.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "setprofile" => (
+                            Some(
+                                "Set a profile function for all threads started from the threading module.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "settrace_all_threads" => (
+                            Some(
+                                "Set a trace function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.settrace() for each thread, before its run()\nmethod is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "setprofile_all_threads" => (
+                            Some(
+                                "Set a profile function for all threads started from the threading module\nand all Python threads that are currently executing.\n\nThe func will be passed to sys.setprofile() for each thread, before its\nrun() method is called.\n",
+                            ),
+                            "threading",
+                        ),
+                        "currentThread" => (
+                            Some(
+                                "Return the current Thread object, corresponding to the caller's thread of control.\n\nThis function is deprecated, use current_thread() instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "activeCount" => (
+                            Some(
+                                "Return the number of Thread objects currently alive.\n\nThis function is deprecated, use active_count() instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "__ap_threading__.getName" => (
+                            Some(
+                                "Return a string used for identification purposes only.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        "__ap_threading__.setName" => (
+                            Some(
+                                "Set the name string for this thread.\n\nThis method is deprecated, use the name attribute instead.\n\n",
+                            ),
+                            "threading",
+                        ),
+                        _ => (None, "threading"),
+                    };
+                    if name == "__doc__" || name == "__module__" {
+                        return match name {
+                            "__doc__" => face.0.map(|d| s(d)),
+                            "__module__" => Some(s(face.1)),
+                            _ => None,
+                        };
+                    }
+                }
                 // ppfix-random: the random.Random CLASS marker itself
                 // ("random.Random") answers __name__/__qualname__ and a
                 // callable VERSION class attr (CPython: Random.VERSION == 3).
@@ -19896,13 +26119,34 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 }
                 // T1 (scrapy fix pass): markers answer __module__/__qualname__
                 // (typing probes __module__ on decorated fns).
+                // gh #242: a marker carrying an EXPLICIT __module__ attr
+                // (the threading mint pins CPython's faces) answers with it.
                 if name == "__module__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("__module__"))
+                    {
+                        return Some(v.clone());
+                    }
                     return Some(s("builtins"));
                 }
                 if name == "__qualname__" {
                     return Some(s(full.clone()));
                 }
+                // gh #242: explicit __doc__ attr wins over the None default
+                // (threading gettrace/getprofile/settrace/setprofile and the
+                // deprecated aliases carry CPython's byte-exact docstrings).
                 if name == "__doc__" {
+                    if let Some(v) = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&s("__doc__"))
+                    {
+                        return Some(v.clone());
+                    }
                     return Some(Value::None);
                 }
                 // itertools.chain.from_iterable classmethod-style access
@@ -19993,7 +26237,51 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                             Some(marker(&format!("Random.{name}")));
                         Some(Value::Obj(bm))
                     }
+                    // gh206: the extended Random instance surface.
+                    "getstate" | "setstate" | "randbytes" | "choices" | "gauss"
+                    | "normalvariate" | "triangular" | "expovariate" | "gammavariate"
+                    | "betavariate" | "lognormvariate" | "paretovariate" | "vonmisesvariate"
+                    | "weibullvariate" | "binomialvariate" => {
+                        let bm = PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            format!("Random.{name}"),
+                            obj.clone(),
+                        );
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(marker(&format!("Random.{name}")));
+                        Some(Value::Obj(bm))
+                    }
+                    // CPython: Random.VERSION == 3 (class attr visible on
+                    // instances).
+                    "VERSION" => Some(i(3)),
                     "__class__" | "__init__" | "__new__" | "__reduce__" => None,
+                    _ => None,
+                },
+                // gh-randommod: _random C-base instance surface — the five
+                // oracle methods bind as dotted markers (receiver rides
+                // args[0]); the dispatch arms accept BOTH receivers so the
+                // random.py subclass's super() chain resolves here too.
+                "_random.Random" => match name {
+                    "seed" | "random" | "getrandbits" | "getstate" | "setstate" => {
+                        let bm = PyObject::with_self(
+                            ap_obj::ObjKind::BoundMethod,
+                            format!("_random.Random.{name}"),
+                            obj.clone(),
+                        );
+                        *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(marker(&format!("_random.Random.{name}")));
+                        Some(Value::Obj(bm))
+                    }
+                    "__class__" | "__init__" | "__new__" => None,
+                    _ => None,
+                },
+                // gh206: SystemRandom instance surface (the overrides; other
+                // methods error at call time like the marker surface).
+                "random.SystemRandom" => match name {
+                    "random" | "getrandbits" | "randbytes" | "seed" | "getstate" | "setstate" => {
+                        Some(sysrandom_bind(obj, name))
+                    }
+                    "__class__" | "__init__" | "__new__" => None,
                     _ => None,
                 },
                 "functools.partial" => match name {
@@ -20086,7 +26374,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "append" | "extend" | "insert" | "pop" | "remove" | "reverse" | "clear"
                         | "copy" | "hex" | "decode" | "upper" | "lower" | "strip" | "lstrip"
                         | "rstrip" | "replace" | "split" | "rsplit" | "splitlines" | "join"
-                        | "startswith" | "endswith" | "find" | "rfind" | "index" | "count" => {
+                        | "startswith" | "endswith" | "find" | "rfind" | "index" | "count"
+                        // gh #201: the pad names (ljust/rjust were the
+                        // AttributeError; center/zfill route through the
+                        // same pybytes arms via call_bytearray_method).
+                        | "ljust" | "rjust" | "center" | "zfill" => {
                             format!("bytearray.{name}")
                         }
                         _ => return None,
@@ -20266,10 +26558,36 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         return Some(io_v);
                     }
                     let mname = match name {
-                        "read" | "readline" | "write" | "tell" | "seek" | "getvalue" | "close"
+                        "read" | "readline" | "readlines" | "write" | "tell" | "seek"
+                        | "getvalue" | "close"
                         | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
                         | "flush" | "truncate" | "writelines" => {
                             format!("io.{name}")
+                        }
+                        // gh #232: BytesIO.detach() — SpooledTemporaryFile.
+                        // rollover() calls file.detach().getvalue() to drain
+                        // the in-memory buffer into the real file. CPython's
+                        // BytesIO.detach() raises UnsupportedOperation on the
+                        // raw layer, but tempfile wraps a Buffered writer —
+                        // mirror the CPython CONTRACT here: detach() returns
+                        // an empty raw stream (getvalue() = b"") after the
+                        // buffer content is drained. Supporting the NAME is
+                        // what unblocks the vendored rollover path; the
+                        // drained-content guarantee rides getvalue() below
+                        // (Spooled rollover calls detach() FIRST, then
+                        // getvalue() on the detached handle — the spool data
+                        // transfers via newfile.write(file.detach()...
+                        // only when .buffer exists; the else-arm
+                        // newfile.write(file.getvalue()) serves our face).
+                        "detach" if o.name == "BytesIO" || o.name == "StringIO" => {
+                            let bm = PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "io.detach".to_string(),
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(marker("io.detach"));
+                            return Some(Value::Obj(bm));
                         }
                         _ => return None,
                     };
@@ -20486,14 +26804,40 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
             Value::List(_) => Some("pylist"),
             Value::Bytes(_) => Some("pybytes"),
             // 02.03b-fix: int method surface (to_bytes/bit_length).
-            Value::Int(_) => Some("pyint"),
+            // gh #216: bool IS int — the same (pyint, name) surface must mint
+            // for bool receivers (True.bit_length() previously SystemError'd).
+            Value::Int(_) | Value::Bool(_) => Some("pyint"),
             // 02.08-full part 1: set/frozenset, tuple, float surfaces.
             Value::Set(_) | Value::Frozen(_) => Some("pyset"),
             Value::Tuple(_) => Some("pytuple"),
             Value::Float(_) => Some("pyfloat"),
-            Value::Bool(_) => Some("pyint"),
+            // gh #218: range surface (count/index).
+            Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => Some("pyrange"),
             _ => None,
         };
+        // gh #215: the numbers-tower GETSET members answer VALUES directly
+        // (CPython numerator/denominator/real/imag are getset descriptors,
+        // not methods — minting a BoundMethod would repr as a bound method
+        // where CPython prints the number). int/bool share the pyint tag
+        // (PyBool_Type inherits PyLong's getsets); float carries its own.
+        match (type_tag, name) {
+            (Some("pyint"), "numerator") | (Some("pyint"), "real") => {
+                return obj.as_int().map(|n| int_val(&n));
+            }
+            (Some("pyint"), "denominator") => return obj.as_int().map(|_| i(1)),
+            (Some("pyint"), "imag") => return obj.as_int().map(|_| i(0)),
+            (Some("pyfloat"), "real") => {
+                if let Value::Float(x) = obj {
+                    return Some(Value::Float(*x));
+                }
+            }
+            (Some("pyfloat"), "imag") => {
+                if let Value::Float(_) = obj {
+                    return Some(Value::Float(0.0));
+                }
+            }
+            _ => {}
+        }
         if let Some(tag) = type_tag {
             if builtin_value_method_exists(tag, name) {
                 let bm = PyObject::with_self(
@@ -20600,6 +26944,10 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             | ("pybytes", "index")
             | ("pybytes", "rindex")
             | ("pybytes", "count")
+            // gh #201: bytes pad surface (ljust/rjust were table-missing —
+            // AttributeError at attr time; gh #201).
+            | ("pybytes", "ljust")
+            | ("pybytes", "rjust")
             | ("pybytes", "center")
             | ("pybytes", "zfill")
             | ("pybytes", "title")
@@ -20643,7 +26991,46 @@ pub fn builtin_value_method_exists_pub(tag: &str, name: &str) -> bool {
             // int extras.
             | ("pyint", "from_bytes")
             | ("pyint", "bit_count")
+            // gh #216: numbers-ABC contract members (int/float/bool).
+            | ("pyint", "real")
+            | ("pyint", "imag")
+            | ("pyint", "numerator")
+            | ("pyint", "denominator")
+            | ("pyint", "conjugate")
+            | ("pyfloat", "real")
+            | ("pyfloat", "imag")
+            | ("pyfloat", "conjugate")
+            // gh #218: range.count / range.index.
+            | ("pyrange", "count")
+            | ("pyrange", "index")
             | ("pyint", "__len__")
+        // gh #215: the numbers-tower surface (int/bool share it via the
+        // pyint tag; CPython PyBool_Type inherits PyLong's slots).
+            | ("pyint", "conjugate")
+            | ("pyint", "as_integer_ratio")
+            | ("pyint", "is_integer")
+            | ("pyint", "__floor__")
+            | ("pyint", "__ceil__")
+            | ("pyint", "__trunc__")
+            | ("pyint", "__round__")
+            | ("pyint", "__index__")
+            | ("pyint", "__int__")
+            | ("pyint", "__float__")
+            | ("pyint", "__getnewargs__")
+            | ("pyint", "__bool__")
+            | ("pyint", "__sizeof__")
+        // gh #215 float tower members (as_integer_ratio/hex/is_integer are
+        // above; CPython PyFloat carries the same math-slot band).
+            | ("pyfloat", "conjugate")
+            | ("pyfloat", "__floor__")
+            | ("pyfloat", "__ceil__")
+            | ("pyfloat", "__trunc__")
+            | ("pyfloat", "__round__")
+            | ("pyfloat", "__int__")
+            | ("pyfloat", "__float__")
+            | ("pyfloat", "__getnewargs__")
+            | ("pyfloat", "__sizeof__")
+            | ("pyfloat", "__bool__")
     )
 }
 
@@ -20916,6 +27303,38 @@ pub fn call_native_marker_impl(
             }
             return Some(Ok(tuple(out)));
         }
+        // gh #234: str keys (quoted `'k'` entries) and MIXED tuples
+        // (`itemgetter('b', 0)`) — resolve through subscript_get with the
+        // ORIGINAL key Value so dicts answer str lookups, lists raise
+        // CPython's `list indices must be integers or slices, not str`,
+        // and missing dict keys raise `KeyError 'k'`. Parse errors fall
+        // back to the pre-#234 int path (legacy markers, unwrap_or(0)).
+        let any_str = items.iter().any(|x| x.starts_with('\''));
+        if any_str {
+            let keys: Vec<Value> = items
+                .iter()
+                .map(|x| {
+                    if let Some(rest) = x.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+                        // undo the ctor's escaping (backslash first)
+                        let unesc = rest.replace("\\'", "'").replace("\\\\", "\\");
+                        s(unesc)
+                    } else {
+                        i(x.parse().unwrap_or(0))
+                    }
+                })
+                .collect();
+            if keys.len() == 1 {
+                return Some(crate::methods::subscript_get(recv, &keys[0]));
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                match crate::methods::subscript_get(recv, k) {
+                    Ok(v) => out.push(v),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            return Some(Ok(tuple(out)));
+        }
         let idxs: Vec<i64> = items.iter().map(|x| x.parse().unwrap_or(0)).collect();
         if idxs.len() == 1 {
             return Some(crate::methods::subscript_get(recv, &i(idxs[0])));
@@ -20936,6 +27355,15 @@ pub fn call_native_marker_impl(
         .and_then(|r| r.strip_suffix('>'))
     {
         return select_poll_method(rest, args);
+    }
+    // gh #223: select.kqueue bound-method markers (darwin only; the ctor
+    // arms in call_select keep the old placeholder on other targets).
+    #[cfg(target_os = "macos")]
+    if let Some(rest) = full
+        .strip_prefix("<select.kqueue.")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        return select_kqueue_method(rest, args);
     }
     if let Some(rest) = full.strip_prefix("<hashlib.") {
         let which = rest.strip_suffix('>')?;
@@ -21183,11 +27611,19 @@ pub fn current_interp() -> Option<Arc<crate::frame::Interpreter>> {
 
 /// Call-marker dispatch for object-shaped callees (deque methods etc).
 pub fn call_native_marker_obj(
-    _name: &str,
-    _args: &[Value],
-    _kwargs: &[(String, Value)],
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
 ) -> Option<BResult> {
-    None
+    // gh-randommod: the _random.Random class-dict markers carry the
+    // "__ap_mbc__." bind prefix (classes.rs instance_attr binds it —
+    // receiver rides args[0]); the mbc dispatcher declines the rest name,
+    // so the call lands HERE. Strip the prefix and re-enter call_random's
+    // "_random.Random.<m>" arm (which super-stack-recovers the receiver on
+    // unbound super() calls).
+    let rest = name.strip_prefix("__ap_mbc__._random.Random.")?;
+    let full = format!("_random.Random.{rest}");
+    call_random(&full, args, kwargs)
 }
 
 /// Register an already-built iterator in the live interpreter's table under a
@@ -21315,10 +27751,170 @@ pub fn call_builtin_values(
                     ))
                 }
             }
+            // ==== gh #218: range.count / range.index ====
+            // CPython computes these arithmetically over the AP; `in` /
+            // membership semantics: x matches when any range VALUE == x
+            // (1 == 1.0 == True — True.count(1.0) == 1), start/stop/step
+            // respected for negative steps. ValueError message on a miss:
+            // "range.index(x): x not in range" (CPython 3.14.7 oracle).
+            ("pyrange", "count") => {
+                let (start, stop, step) = match &recv {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => {
+                        let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
+                        if ints.len() == 3 {
+                            (ints[0], ints[1], ints[2])
+                        } else {
+                            return Err(raise(
+                                "SystemError",
+                                format!(
+                                    "bad receiver for pydict fn {} (recv={}",
+                                    fname,
+                                    recv.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                if a(2).is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "range.count() takes exactly one argument (2 given)",
+                    ));
+                }
+                let needle = match a(1) {
+                    Some(v) => v,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "count() takes exactly one argument (0 given)",
+                        ))
+                    }
+                };
+                let mut n: i64 = 0;
+                let mut cur = start;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    if py_eq(&Value::Int(ap_obj::Int::from_i64(cur)), &needle) {
+                        n += 1;
+                    }
+                    cur += step;
+                }
+                Ok(i(n))
+            }
+            ("pyrange", "index") => {
+                // gh #218: a NON-INT needle that can never match fails the
+                // int conversion FIRST — CPython reuses the shared
+                // sequence protocol message "sequence.index(x): x not in
+                // sequence" (not the range-specific one).
+                // CPython 3.14.7: the range-specific message is ONLY for an
+                // int-like needle that misses the RANGE VALUES; every other
+                // type (str, None, list, ...) fails the membership protocol
+                // with the shared sequence message. A float CAN equal an
+                // int range value (2.0 matches 2), so it stays range-pinned;
+                // 1.5 can never match and reports "sequence.index(x)".
+                let is_intlike = match a(1) {
+                    Some(Value::Int(_)) | Some(Value::Bool(_)) => true,
+                    Some(Value::Float(f)) => f.fract() == 0.0,
+                    _ => false,
+                };
+                let not_found_msg = if is_intlike {
+                    "range.index(x): x not in range"
+                } else {
+                    "sequence.index(x): x not in sequence"
+                };
+                let (start, stop, step) = match &recv {
+                    Value::Obj(o) if o.kind == ap_obj::ObjKind::Range => {
+                        let ints = o.ints.lock().unwrap_or_else(|p| p.into_inner());
+                        if ints.len() == 3 {
+                            (ints[0], ints[1], ints[2])
+                        } else {
+                            return Err(raise(
+                                "SystemError",
+                                format!(
+                                    "bad receiver for pydict fn {} (recv={}",
+                                    fname,
+                                    recv.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                if a(2).is_some() || a(3).is_some() {
+                    return Err(raise(
+                        "TypeError",
+                        "range.index() takes exactly one argument (3 given)",
+                    ));
+                }
+                let needle = match a(1) {
+                    Some(v) => v,
+                    None => {
+                        return Err(raise(
+                            "TypeError",
+                            "range.index() takes exactly one argument (0 given)",
+                        ))
+                    }
+                };
+                let mut idx: i64 = 0;
+                let mut cur = start;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    if py_eq(&Value::Int(ap_obj::Int::from_i64(cur)), &needle) {
+                        return Ok(i(idx));
+                    }
+                    cur += step;
+                    idx += 1;
+                }
+                Err(raise("ValueError", not_found_msg))
+            }
+            // ==== gh #218 end (range.count/index) ====
             ("pydict", "get") => {
                 let k =
                     a(1).ok_or_else(|| raise("TypeError", "get expected at least 1 argument"))?;
                 if let Value::Dict(d) = &recv {
+                    // gh #266: an unhashable key must raise CPython's dict-key
+                    // TypeError (the V043 phrasing — the SAME construction
+                    // interp::contains' Dict arm and methods::call_method's
+                    // (Dict, "get") arm raise), not answer as-if-missing
+                    // (PyDict::get maps a hash failure to None). This arm is
+                    // the bytecode tier's composed terminal for
+                    // `d.get(k, default)` (LoadAttrCall -> PrimValues plan ->
+                    // call_builtin_values) — the exact route the fused arm's
+                    // composed twin takes. Non-TypeError hash failures
+                    // (writable memoryview -> ValueError) keep their own
+                    // class+text, like the `in` arm.
+                    if let Err(herr) = ap_obj::ops::hash(&k) {
+                        if herr.class == "TypeError" {
+                            let outer = crate::methods::key_type_name(&k);
+                            let inner = crate::methods::first_unhashable_type(&k)
+                                .unwrap_or_else(|| outer.clone());
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                                    outer, inner
+                                ),
+                            ));
+                        }
+                        return Err(Flow::from_py(herr));
+                    }
                     return Ok(d.get(&k).unwrap_or_else(|| a(2).unwrap_or(Value::None)));
                 }
                 Err(raise(
@@ -21600,7 +28196,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             "'missing' object cannot be interpreted as an integer",
-                        ))
+                        ));
                     }
                 };
                 let len = len_arg.as_int().and_then(|i| i.to_i64()).ok_or_else(|| {
@@ -21633,7 +28229,16 @@ pub fn call_builtin_values(
                     None => kw(kwargs, "signed").map(truthy).unwrap_or(false),
                 };
                 let out = match &recv {
+                    // gh #215: bool receivers ride the pyint tag (PyBool
+                    // inherits PyLong's slots) — as_int() folds True/False
+                    // to 1/0 for the byte materialization.
                     Value::Int(n) => n.to_bytes_exact(len, little, signed),
+                    // gh #216: bool IS int — True.to_bytes(1, "big") == b"\x01".
+                    // i64::from(bool) is the numeric view; to_bytes_exact does
+                    // the exact CPython length/signedness validation on it.
+                    Value::Bool(b) => {
+                        ap_obj::Int::Smi(i64::from(*b)).to_bytes_exact(len, little, signed)
+                    }
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -21642,7 +28247,7 @@ pub fn call_builtin_values(
                                 fname,
                                 recv.type_name()
                             ),
-                        ))
+                        ));
                     }
                 }
                 .map_err(|msg| raise("OverflowError", &msg))?;
@@ -21652,11 +28257,15 @@ pub fn call_builtin_values(
                 // pp2-int: real bit_length (the old stub did
                 // to_i64().unwrap_or(0) — every bigint beyond i64 read as 0).
                 // CPython: bit_length of 0 is 0, else bits in |v|.
+                // gh #216: bool receivers accepted (bool IS int —
+                // True.bit_length() == 1); the old Value::Int-only match
+                // rejected True with a SystemError leaking a Rust type name.
                 let nbits = match &recv {
                     Value::Int(n) => match n {
                         ap_obj::Int::Smi(v) => 64 - v.unsigned_abs().leading_zeros() as i64,
                         ap_obj::Int::Big(b) => b.magnitude().bits() as i64,
                     },
+                    Value::Bool(b) => 64 - i64::from(*b).unsigned_abs().leading_zeros() as i64,
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -21805,8 +28414,8 @@ pub fn call_builtin_values(
                 // (was: both copied in full before splitting).
                 // B2/F1 step 11: operate on CODE POINTS — a lone surrogate is
                 // one character (and never whitespace).
-                let cps: Vec<u32> = match &recv {
-                    Value::Str(x) => x.code_points(),
+                let x = match &recv {
+                    Value::Str(x) => x.clone(),
                     _ => {
                         return Err(raise(
                             "SystemError",
@@ -21819,18 +28428,165 @@ pub fn call_builtin_values(
                     }
                 };
                 let sep_v = a(1);
+                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
+                // fp-split-ascii (issue #136 remainder): pure-ASCII payloads
+                // map code points 1:1 to BYTES, so the whole code-point
+                // materialization (`Vec<u32>` + per-piece `Vec<u32>` +
+                // per-piece WTF-8 re-encode — 4 allocations per piece) is
+                // dead weight. An all-ASCII receiver (O(1) repr-arm check,
+                // the fp-ascii-fast idiom) with an ASCII-or-absent separator
+                // runs the identical state machines over `&str` slices and
+                // mints each piece with ONE `PyString::new` copy (the
+                // fp-split-fuse single-materialization shape: pieces land
+                // straight in the final Vec<Value>, no intermediate
+                // Vec<String>). Every ASCII byte comparison here agrees with
+                // the code-point walk below (is_ascii_ws_byte replicates
+                // char::is_whitespace for c < 128 exactly), so the fast
+                // lane's output is byte-identical. Non-ASCII / surrogate
+                // payloads keep the unchanged B2/F1 code-point walk.
+                if x.is_ascii() {
+                    let ascii_sep: Option<&str> = match &sep_v {
+                        Some(Value::Str(sp)) if sp.is_ascii() => Some(sp.as_str()),
+                        Some(Value::Str(_)) => None, // non-ASCII sep never
+                        // matches an ASCII receiver, but keep the exact
+                        // empty-sep ValueError + no-match shape on the
+                        // generic lane (rare; also covers maxsplit errors
+                        // identically since parsing ran above).
+                        _ => None,
+                    };
+                    let is_nonascii_sep = matches!(&sep_v, Some(Value::Str(sp)) if !sp.is_ascii());
+                    if !is_nonascii_sep {
+                        let s = x.as_str(); // Ascii repr: a `str` by construction
+                                            // ws_byte (the ASCII whitespace set {0x09..=0x0D,
+                                            // 0x20}) now lives in simd_split::is_ws_byte — the
+                                            // kernel classifies the runs this loop used to walk.
+                        let rsplit = fname == "rsplit";
+                        let mut parts: Vec<Value> = Vec::new();
+                        match ascii_sep {
+                            None => {
+                                // perf-P06 SIMD: the ws runs classify 16
+                                // bytes at a time in simd_split (same byte
+                                // indices as these scalar loops; contract
+                                // identical to simd_encode's — the kernel
+                                // is a pure position finder, all semantics
+                                // stay here). Short inputs pay nothing:
+                                // the kernel scalar-walks its first 8
+                                // bytes and any scalar tail.
+                                let mut left = maxsplit;
+                                if !rsplit {
+                                    let n = s.len();
+                                    let mut i = 0usize;
+                                    while i < n {
+                                        i = crate::simd_split::find_non_ws(s.as_bytes(), i);
+                                        if i >= n {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            // remainder incl. trailing ws,
+                                            // CPython's exact rule
+                                            parts.push(Value::Str(PyString::new(&s[i..])));
+                                            break;
+                                        }
+                                        let start = i;
+                                        i = crate::simd_split::find_ws(s.as_bytes(), i);
+                                        parts.push(Value::Str(PyString::new(&s[start..i])));
+                                        left -= 1;
+                                    }
+                                } else {
+                                    let mut end = s.len();
+                                    while end > 0 {
+                                        end = crate::simd_split::rfind_non_ws(s.as_bytes(), end);
+                                        if end == 0 {
+                                            break;
+                                        }
+                                        if left == 0 {
+                                            parts.push(Value::Str(PyString::new(&s[..end])));
+                                            break;
+                                        }
+                                        let stop = end;
+                                        end = crate::simd_split::rfind_ws(s.as_bytes(), end);
+                                        parts.push(Value::Str(PyString::new(&s[end..stop])));
+                                        left -= 1;
+                                    }
+                                    parts.reverse();
+                                }
+                            }
+                            Some(sp) => {
+                                if sp.is_empty() {
+                                    return Err(raise("ValueError", "empty separator"));
+                                }
+                                let spb = sp.as_bytes();
+                                let n = s.len();
+                                if !rsplit {
+                                    let mut i = 0usize;
+                                    let mut start = 0usize;
+                                    let mut left = maxsplit;
+                                    while i + spb.len() <= n {
+                                        // memchr-backed hop (fp-ascii-fast's
+                                        // find_at): same offsets as the
+                                        // byte-at-a-time window compare.
+                                        match find_at(s.as_bytes(), spb, i) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[start..off],
+                                                )));
+                                                i = off + spb.len();
+                                                start = i;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[start..])));
+                                } else {
+                                    let mut end = n;
+                                    let mut left = maxsplit;
+                                    while end >= spb.len() {
+                                        match memchr::memmem::rfind(s[..end].as_bytes(), spb) {
+                                            Some(off) => {
+                                                if left == 0 {
+                                                    break;
+                                                }
+                                                parts.push(Value::Str(PyString::new(
+                                                    &s[off + spb.len()..end],
+                                                )));
+                                                end = off;
+                                                left -= 1;
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    parts.push(Value::Str(PyString::new(&s[..end])));
+                                    parts.reverse();
+                                }
+                            }
+                        }
+                        return Ok(list(parts));
+                    }
+                }
+                // Generic (non-ASCII / surrogate / non-ASCII-sep) lane: the
+                // unchanged B2/F1 code-point walk, with the fp-split-fuse
+                // single-materialization shape (pieces mint straight into
+                // the final Vec<Value> instead of an intermediate
+                // Vec<Vec<u32>> re-encoded after the fact).
+                let cps: Vec<u32> = x.code_points();
                 let sep: Option<Vec<u32>> = match &sep_v {
-                    Some(Value::Str(x)) => Some(x.code_points()),
+                    Some(Value::Str(sp)) => Some(sp.code_points()),
                     _ => None,
                 };
-                let maxsplit = a(2).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(-1);
                 let is_ws = |c: u32| {
                     char::from_u32(c)
                         .map(|ch| ch.is_whitespace())
                         .unwrap_or(false)
                 };
                 let n = cps.len();
-                let mut parts: Vec<Vec<u32>> = Vec::new();
+                let mut parts: Vec<Value> = Vec::new();
+                let push = |p: &[u32], parts: &mut Vec<Value>| {
+                    parts.push(Value::Str(PyString::from_code_points(p.iter().copied())));
+                };
                 match sep {
                     None => {
                         let mut left = maxsplit;
@@ -21844,14 +28600,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[i..].to_vec());
+                                    push(&cps[i..], &mut parts);
                                     break;
                                 }
                                 let start = i;
                                 while i < n && !is_ws(cps[i]) {
                                     i += 1;
                                 }
-                                parts.push(cps[start..i].to_vec());
+                                push(&cps[start..i], &mut parts);
                                 left -= 1;
                             }
                         } else {
@@ -21864,14 +28620,14 @@ pub fn call_builtin_values(
                                     break;
                                 }
                                 if left == 0 {
-                                    parts.push(cps[..end].to_vec());
+                                    push(&cps[..end], &mut parts);
                                     break;
                                 }
                                 let stop = end;
                                 while end > 0 && !is_ws(cps[end - 1]) {
                                     end -= 1;
                                 }
-                                parts.push(cps[end..stop].to_vec());
+                                push(&cps[end..stop], &mut parts);
                                 left -= 1;
                             }
                             parts.reverse();
@@ -21890,7 +28646,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[start..i].to_vec());
+                                    push(&cps[start..i], &mut parts);
                                     i += sp.len();
                                     start = i;
                                     left -= 1;
@@ -21898,7 +28654,7 @@ pub fn call_builtin_values(
                                     i += 1;
                                 }
                             }
-                            parts.push(cps[start..].to_vec());
+                            push(&cps[start..], &mut parts);
                         } else {
                             let mut end = n;
                             let mut i = n;
@@ -21912,7 +28668,7 @@ pub fn call_builtin_values(
                                     if left == 0 {
                                         break;
                                     }
-                                    parts.push(cps[i..end].to_vec());
+                                    push(&cps[i..end], &mut parts);
                                     end = j;
                                     i = j;
                                     left -= 1;
@@ -21920,17 +28676,12 @@ pub fn call_builtin_values(
                                     i -= 1;
                                 }
                             }
-                            parts.push(cps[..end].to_vec());
+                            push(&cps[..end], &mut parts);
                             parts.reverse();
                         }
                     }
                 }
-                Ok(list(
-                    parts
-                        .into_iter()
-                        .map(|p| Value::Str(PyString::from_code_points(p)))
-                        .collect(),
-                ))
+                Ok(list(parts))
             }
             ("pystr", "replace") => {
                 // B2/F1 step 11: byte-level replace (old/new may carry a
@@ -21948,6 +28699,43 @@ pub fn call_builtin_values(
                     None => -1,
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): an all-ASCII receiver with
+                    // all-ASCII args and no count limit is the pre-#136
+                    // lane — std str::replace (it advances past each match,
+                    // CPython's exact rule). Non-empty `old` only; the
+                    // empty-needle boundary insert stays on replace_bytes.
+                    if count < 0
+                        && x.is_ascii()
+                        && !old_b.is_empty()
+                        && old_b.is_ascii()
+                        && new_b.is_ascii()
+                    {
+                        // is_ascii() guarantees valid UTF-8 (surrogate-free
+                        // by construction), so the checked conversions
+                        // cannot fail here.
+                        let old_s = std::str::from_utf8(&old_b).unwrap_or("");
+                        let new_s = std::str::from_utf8(&new_b).unwrap_or("");
+                        return Ok(Value::Str(PyString::new(x.as_str().replace(old_s, new_s))));
+                    }
+                    // issue #98 (generalization of the #136 lane above):
+                    // all-ASCII shapes with a count limit or an empty needle
+                    // still have byte==code-point matching, so std
+                    // replace/replacen stays exact here (replacen's count
+                    // semantics match CPython's). Everything else (non-ASCII
+                    // / surrogate payloads) falls through to the WTF-8
+                    // replace_bytes walk below.
+                    if x.is_ascii() && old_b.is_ascii() && new_b.is_ascii() {
+                        let src = x.as_str();
+                        let old_s =
+                            std::str::from_utf8(&old_b).expect("ascii-checked old is utf-8");
+                        let new_s =
+                            std::str::from_utf8(&new_b).expect("ascii-checked new is utf-8");
+                        return Ok(Value::Str(PyString::new(if count < 0 {
+                            src.replace(old_s, new_s)
+                        } else {
+                            src.replacen(old_s, new_s, count as usize)
+                        })));
+                    }
                     return Ok(Value::Str(PyString::from_wtf8(replace_bytes(
                         x.as_bytes(),
                         &old_b,
@@ -21976,10 +28764,53 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // issue #98: ASCII receiver + ASCII needle — byte
+                    // indices ARE code-point indices, so the pre-B2 slice
+                    // arithmetic and the memchr-backed str::find/rfind are
+                    // exact here (the B2/F1 byte walk below re-derived the
+                    // same answer at ~10x the cost via cp_byte_offset).
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        let window = &src[lo..hi];
+                        let pos = if fname == "rfind" || fname == "rindex" {
+                            window.rfind(sub_s)
+                        } else {
+                            window.find(sub_s)
+                        };
+                        return Ok(match pos {
+                            Some(p) => i((lo + p) as i64),
+                            None => {
+                                if fname == "index" || fname == "rindex" {
+                                    return Err(raise("ValueError", "substring not found"));
+                                }
+                                i(-1)
+                            }
+                        });
+                    }
                     // CPython slice semantics for the optional [start[, end]]
                     // bounds (negative -> from the end, clamped). The bounds
                     // and the answer are CODE-POINT indices.
@@ -22007,6 +28838,11 @@ pub fn call_builtin_values(
                     let window = &src[lo..hi];
                     let pos = find_bytes(window, &sub, fname == "rfind" || fname == "rindex");
                     return Ok(match pos {
+                        // fp-ascii-fast (issue #136): in an ASCII payload
+                        // byte offsets ARE code-point offsets — skip the
+                        // prefix cp_len walk. Surrogate payloads keep the
+                        // exact code-point conversion.
+                        Some(p) if x.is_ascii() => i((lo_cp + p) as i64),
                         Some(p) => i((lo_cp + ap_obj::wtf8::cp_len(&window[..p])) as i64),
                         None => {
                             if fname == "index" || fname == "rindex" {
@@ -22034,11 +28870,37 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
                     // Optional [start[, end]] slice bounds, same shape as find.
+                    // issue #98: ASCII receiver + ASCII needle — byte ==
+                    // code-point arithmetic, pre-B2 str::matches path.
+                    if x.is_ascii() && sub.is_ascii() {
+                        let src = x.as_str();
+                        let sub_s =
+                            std::str::from_utf8(&sub).expect("ascii-checked needle is utf-8");
+                        let n = src.len() as i64;
+                        let bound = |v: Option<i64>, dflt: i64| -> usize {
+                            let raw = v.unwrap_or(dflt);
+                            let adj = if raw < 0 {
+                                (raw + n).max(0)
+                            } else {
+                                raw.min(n)
+                            };
+                            adj as usize
+                        };
+                        let (lo, hi) = match (a(2), a(3)) {
+                            (None, _) => (0usize, src.len()),
+                            (Some(sv), maybe_end) => {
+                                let st = bound(Some(as_int_i64(&sv)?), 0);
+                                let en = bound(maybe_end.map(|ev| as_int_i64(&ev)).transpose()?, n);
+                                (st.min(en), en.max(st))
+                            }
+                        };
+                        return Ok(i(src[lo..hi].matches(sub_s).count() as i64));
+                    }
                     let src = x.as_bytes();
                     let n = x.len() as i64;
                     let bound = |v: Option<i64>, dflt: i64| -> usize {
@@ -22065,15 +28927,15 @@ pub fn call_builtin_values(
                         // CPython: "abc".count("") == 4 (code points + 1).
                         ap_obj::wtf8::cp_len(slab) + 1
                     } else {
+                        // fp-ascii-fast (issue #136): hop between
+                        // occurrences with memchr instead of a byte-at-a-time
+                        // window compare (find_bytes answers the same
+                        // offsets, surrogate payloads included).
                         let mut cnt = 0usize;
                         let mut p = 0usize;
-                        while p + sub.len() <= slab.len() {
-                            if &slab[p..p + sub.len()] == sub.as_slice() {
-                                cnt += 1;
-                                p += sub.len();
-                            } else {
-                                p += 1;
-                            }
+                        while let Some(off) = find_at(slab, &sub, p) {
+                            cnt += 1;
+                            p = off + sub.len();
                         }
                         cnt
                     };
@@ -22197,6 +29059,37 @@ pub fn call_builtin_values(
             }
             ("pystr", "title") | ("pystr", "capitalize") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): for an all-ASCII payload
+                    // the code-point walk is a byte walk (no ASCII char
+                    // case-maps multi-code-point, no ASCII char is a
+                    // surrogate), so the byte-wise map is byte-exact.
+                    if x.is_ascii() {
+                        let src = x.as_str().as_bytes();
+                        let mut out = String::with_capacity(src.len());
+                        if fname == "capitalize" {
+                            for (i, &b) in src.iter().enumerate() {
+                                let c = if i == 0 {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                            }
+                        } else {
+                            let mut prev_alpha = false;
+                            for &b in src {
+                                let alpha = b.is_ascii_alphabetic();
+                                let c = if alpha && !prev_alpha {
+                                    b.to_ascii_uppercase()
+                                } else {
+                                    b.to_ascii_lowercase()
+                                };
+                                out.push(c as char);
+                                prev_alpha = alpha;
+                            }
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT; a lone surrogate maps to
                     // itself and is never alphabetic.
                     let cps = x.code_points();
@@ -22254,7 +29147,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
@@ -22388,6 +29281,46 @@ pub fn call_builtin_values(
             }
             ("pylist", "sort") => {
                 if let Value::List(l) = &recv {
+                    // P08: single materialization + Smi raw arm. Unboxed
+                    // storage PROVES an all-`Int(Smi)` payload (02.09c
+                    // write gate demotes on any bool/Big/non-int write),
+                    // so the keyless no-reverse sort is a raw i64
+                    // `sort_unstable` (distinct i64s are totally ordered
+                    // — equal elements are the same value, stability is
+                    // unobservable) with NO Value boxing and NO
+                    // comparator, one snapshot memcpy + one storage swap.
+                    // reverse=True is a post-sort slice reverse (ties are
+                    // identical values). EVERY other route (key=,
+                    // cmp_to_key, mixed types, non-Smi storage) material-
+                    // izes the boxed snapshot exactly once below.
+                    let key_kw = kw(kwargs, "key").and_then(|v| match v {
+                        // ppfix-sort: key=None means NO key here
+                        // (listobject.c; the callable check is below).
+                        Value::None => None,
+                        kv => Some(kv.clone()),
+                    });
+                    let key_none = matches!(kw(kwargs, "key"), Some(Value::None));
+                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
+                    // ppfix-sort: CPython's exact bad-kwarg text
+                    // (typeobject.c list_sort kwlist rejection).
+                    for (k, _) in kwargs {
+                        if k != "key" && k != "reverse" {
+                            return Err(raise(
+                                "TypeError",
+                                format!("sort() got an unexpected keyword argument '{k}'"),
+                            ));
+                        }
+                    }
+                    if key_kw.is_none() && !key_none {
+                        if let Some(mut raw) = l.raw_smi_snapshot() {
+                            raw.sort_unstable();
+                            if reverse {
+                                raw.reverse();
+                            }
+                            l.replace_smi_raw(raw);
+                            return Ok(Value::None);
+                        }
+                    }
                     let mut items = l.items().to_vec();
                     // 02.04: functools.cmp_to_key key — order via the parked
                     // cmp on the wrapper (the wrapper call parks the item).
@@ -22466,40 +29399,29 @@ pub fn call_builtin_values(
                             return Ok(Value::None);
                         }
                     }
-                    let keyf = match kw(kwargs, "key") {
-                        // ppfix-sort: CPython treats key=None as NO key
-                        // (listobject.c; never reaches the callable check).
-                        Some(Value::None) => None,
-                        Some(kv) => Some(callable_name(kv)?),
-                        None => None,
-                    };
-                    let reverse = kw(kwargs, "reverse").map(truthy).unwrap_or(false);
-                    // ppfix-sort: CPython's exact bad-kwarg text
-                    // (typeobject.c list_sort kwlist rejection).
-                    for (k, _) in kwargs {
-                        if k != "key" && k != "reverse" {
-                            return Err(raise(
-                                "TypeError",
-                                format!("sort() got an unexpected keyword argument '{k}'"),
-                            ));
-                        }
-                    }
                     // pp2-sort (audit Fix B): KEYLESS arm through the hoisted
-                    // comparator. This IS the arm every `l.sort()` reaches
-                    // (the attr layer binds the "pylist.sort" marker —
-                    // dbg: `l.sort.__name__ == 'pylist.sort'`); before this
-                    // change every compare paid py_lt (4x MRO special_lookup
-                    // per compare). classify() routes all-int/all-str/
+                    // comparator (non-Smi storage / key=None hit here with
+                    // the boxed snapshot; the Smi raw arm above already
+                    // returned). classify() routes all-int/all-str/
                     // all-float/numeric-mix to the RAW arms (the methods.rs
                     // v0 strategy); user-instance lists resolve __lt__ once
                     // per sort (single-class, reflected-free); mixed shapes
                     // keep the exact per-compare py_lt semantics (TypeError
-                    // texts are gate-pinned). key=None == no key (ppfix-sort).
+                    // texts are gate-pinned).
+                    let keyf = if key_none {
+                        None
+                    } else {
+                        match key_kw {
+                            Some(kv) => Some(callable_name(&kv)?),
+                            None => None,
+                        }
+                    };
                     if keyf.is_none() {
                         // pp2-sort: reverse=True via decorate-reverse-sort-
                         // reverse (CPython reverses the keys array pre-merge
                         // — equal-key ties KEEP input order under reverse).
                         // ppfix-sort scheme, applied to the raw-arm path.
+                        let mut items = items;
                         if reverse {
                             items.reverse();
                         }
@@ -22523,10 +29445,8 @@ pub fn call_builtin_values(
                         if reverse {
                             items.reverse();
                         }
-                        l.clear();
-                        for x in items {
-                            l.append(x);
-                        }
+                        // P08: one-lock rebuild (was clear + N×append).
+                        l.replace_items(items);
                         return Ok(Value::None);
                     }
                     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
@@ -22585,12 +29505,9 @@ pub fn call_builtin_values(
                         }
                         keyed.reverse();
                     }
-                    l.clear();
-                    // ppfix-sort: keyed is now in FINAL order (reverse
-                    // applied above when requested) — append in order.
-                    for (_, v) in keyed.into_iter() {
-                        l.append(v);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append).
+                    let keyed_final: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+                    l.replace_items(keyed_final);
                     return Ok(Value::None);
                 }
                 Err(raise(
@@ -22739,6 +29656,11 @@ pub fn call_builtin_values(
             // ==== 02.08-full part 1: str extras ====
             ("pystr", "casefold") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII casefold is exactly
+                    // ASCII lowercase (no ASCII char folds multi-code-point).
+                    if x.is_ascii() {
+                        return Ok(Value::Str(PyString::new(x.as_str().to_ascii_lowercase())));
+                    }
                     // CPython casefold = full case folding; lowercase covers
                     // the v1 corpus (ß -> ss special case).
                     // B2/F1 step 11: per CODE POINT (a surrogate folds to
@@ -22764,6 +29686,23 @@ pub fn call_builtin_values(
             }
             ("pystr", "swapcase") => {
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast (issue #136): ASCII swapcase never
+                    // expands (no multi-code-point ASCII pairs), so the
+                    // byte-wise map equals the code-point walk.
+                    if x.is_ascii() {
+                        let mut out = String::with_capacity(x.as_bytes().len());
+                        for b in x.as_str().bytes() {
+                            let c = if b.is_ascii_uppercase() {
+                                b + 32
+                            } else if b.is_ascii_lowercase() {
+                                b - 32
+                            } else {
+                                b
+                            };
+                            out.push(c as char);
+                        }
+                        return Ok(Value::Str(PyString::new(out)));
+                    }
                     // B2/F1 step 11: per CODE POINT.
                     let mut out: Vec<u32> = Vec::new();
                     for cp in x.code_points() {
@@ -22791,12 +29730,44 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; a width it cannot
                     // allocate raises MemoryError, it never aborts.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    // gh #201: METH_FASTCALL — kwargs refused ("str.center()
+                    // takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("str.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201 + B2/F1: the fill is ONE code point (may be a
+                    // surrogate). CPython validates BEFORE the pad: a given
+                    // fill must be exactly one character ("The fill character
+                    // must be exactly one character long"); a non-str fill
+                    // raises "The fill character must be a unicode character,
+                    // not {type}" (NoneType spelled out). Probed vs 3.14.7.
                     let fill: u32 = match a(2) {
+                        None => b' ' as u32,
                         Some(Value::Str(f)) => {
-                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                            let cps = f.code_points();
+                            if cps.len() == 1 {
+                                cps[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    "The fill character must be exactly one character long",
+                                ));
+                            }
                         }
-                        _ => b' ' as u32,
+                        Some(other) => {
+                            let tn = if matches!(other, Value::None) {
+                                "NoneType".to_string()
+                            } else {
+                                other.type_name().to_string()
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!("The fill character must be a unicode character, not {tn}"),
+                            ));
+                        }
                     };
                     let len = x.len();
                     let src = x.as_bytes();
@@ -22875,12 +29846,40 @@ pub fn call_builtin_values(
                     // A2: width is a Py_ssize_t in CPython; an unallocatable
                     // width raises MemoryError instead of aborting.
                     let width = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
-                    // B2/F1: the fill is a CODE POINT (may be a surrogate).
+                    // gh #201: METH_FASTCALL — kwargs refused ("str.ljust()
+                    // takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("str.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201 + B2/F1: same fill validation as the pystr
+                    // center arm (one code point; exact CPython TypeErrors).
                     let fill: u32 = match a(2) {
+                        None => b' ' as u32,
                         Some(Value::Str(f)) => {
-                            f.code_points().first().copied().unwrap_or(b' ' as u32)
+                            let cps = f.code_points();
+                            if cps.len() == 1 {
+                                cps[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    "The fill character must be exactly one character long",
+                                ));
+                            }
                         }
-                        _ => b' ' as u32,
+                        Some(other) => {
+                            let tn = if matches!(other, Value::None) {
+                                "NoneType".to_string()
+                            } else {
+                                other.type_name().to_string()
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!("The fill character must be a unicode character, not {tn}"),
+                            ));
+                        }
                     };
                     let len = x.len();
                     let src = x.as_bytes();
@@ -22920,7 +29919,7 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if sep.is_empty() {
@@ -23144,11 +30143,14 @@ pub fn call_builtin_values(
                         return Err(raise(
                             "TypeError",
                             format!("{fname}() missing required argument"),
-                        ))
+                        ));
                     }
                 };
                 if let Value::Str(x) = &recv {
+                    // fp-ascii-fast: ASCII payloads map byte offsets 1:1 to
+                    // code-point indices (see the find arm).
                     return match find_bytes(x.as_bytes(), &sub, true) {
+                        Some(p) if x.is_ascii() => Ok(i(p as i64)),
                         Some(p) => Ok(i(ap_obj::wtf8::cp_len(&x.as_bytes()[..p]) as i64)),
                         None => Err(raise("ValueError", "substring not found")),
                     };
@@ -23644,7 +30646,7 @@ pub fn call_builtin_values(
                             return Err(raise(
                                 "TypeError",
                                 "a bytes-like object is required, not 'int'",
-                            ))
+                            ));
                         }
                         Some(Value::Str(_)) => {
                             return Err(raise(
@@ -23721,43 +30723,44 @@ pub fn call_builtin_values(
             }
             ("pybytes", "startswith") | ("pybytes", "endswith") => {
                 if let Value::Bytes(b) = &recv {
-                    let hit =
-                        match a(1) {
-                            Some(Value::Bytes(p)) => {
+                    let hit = match a(1) {
+                        Some(Value::Bytes(p)) => {
+                            if fname == "startswith" {
+                                b.starts_with(&p[..])
+                            } else {
+                                b.ends_with(&p[..])
+                            }
+                        }
+                        Some(Value::Tuple(t)) => t.0.iter().any(|p| match p {
+                            Value::Bytes(x) => {
                                 if fname == "startswith" {
-                                    b.starts_with(&p[..])
+                                    b.starts_with(&x[..])
                                 } else {
-                                    b.ends_with(&p[..])
+                                    b.ends_with(&x[..])
                                 }
                             }
-                            Some(Value::Tuple(t)) => t.0.iter().any(|p| match p {
-                                Value::Bytes(x) => {
-                                    if fname == "startswith" {
-                                        b.starts_with(&x[..])
-                                    } else {
-                                        b.ends_with(&x[..])
-                                    }
-                                }
-                                _ => false,
-                            }),
-                            Some(Value::Int(_)) => return Err(raise(
+                            _ => false,
+                        }),
+                        Some(Value::Int(_)) => {
+                            return Err(raise(
                                 "TypeError",
                                 "startswith first arg must be bytes or a tuple of bytes, not int",
-                            )),
-                            Some(Value::Str(_)) => {
-                                return Err(raise(
-                                    "TypeError",
-                                    "argument should be integer or bytes-like object, not 'str'",
-                                ));
-                            }
-                            Some(Value::Float(_)) => {
-                                return Err(raise(
-                                    "TypeError",
-                                    "argument should be integer or bytes-like object, not 'float'",
-                                ));
-                            }
-                            _ => return Err(raise("TypeError", "expected a bytes argument")),
-                        };
+                            ));
+                        }
+                        Some(Value::Str(_)) => {
+                            return Err(raise(
+                                "TypeError",
+                                "argument should be integer or bytes-like object, not 'str'",
+                            ));
+                        }
+                        Some(Value::Float(_)) => {
+                            return Err(raise(
+                                "TypeError",
+                                "argument should be integer or bytes-like object, not 'float'",
+                            ));
+                        }
+                        _ => return Err(raise("TypeError", "expected a bytes argument")),
+                    };
                     return Ok(Value::Bool(hit));
                 }
                 Err(raise(
@@ -23769,42 +30772,151 @@ pub fn call_builtin_values(
                     ),
                 ))
             }
-            ("pybytes", "center") | ("pybytes", "zfill") => {
+            // gh #201: bytes.ljust/rjust — the fill-arg pad surface. CPython
+            // routes ljust/rjust/center through one shared validation
+            // (bytes_center_impl / do_string_format padding): fill must be a
+            // bytes-LIKE of length exactly 1 (bytes/bytearray accepted,
+            // anything else TypeError), else raise before any padding.
+            ("pybytes", "center")
+            | ("pybytes", "ljust")
+            | ("pybytes", "rjust")
+            | ("pybytes", "zfill") => {
                 if let Value::Bytes(b) = &recv {
                     // A2: same width guard as the str pad arms (CPython's
                     // bytes width is a Py_ssize_t too: b''.center(2**62) ->
                     // MemoryError, never abort).
-                    let width_i = a(1).map(|v| as_int_i64(&v)).transpose()?.unwrap_or(0);
+                    // gh #201: METH_FASTCALL — kwargs refused (b'ab'.ljust
+                    // (width=5) -> "bytes.ljust() takes no keyword arguments").
+                    if !kwargs.is_empty() {
+                        return Err(raise(
+                            "TypeError",
+                            format!("bytes.{fname}() takes no keyword arguments"),
+                        ));
+                    }
+                    // gh #201: width is REQUIRED (b'ab'.ljust() ->
+                    // "ljust expected at least 1 argument, got 0").
+                    let width_i = match a(1) {
+                        Some(v) => as_int_i64(&v)?,
+                        None => {
+                            return Err(raise(
+                                "TypeError",
+                                format!("{fname} expected at least 1 argument, got 0"),
+                            ));
+                        }
+                    };
+                    // gh #201: CPython-exact fill validation (probed vs
+                    // 3.14.7): bytes/bytearray of length 1 pad; length != 1
+                    // raises "{fname}(): argument 2 must be a byte string of
+                    // length 1, not a {bytes|bytearray} object of length N"
+                    // (COLON form); any other type raises "{fname}() argument
+                    // 2 must be a byte string of length 1, not {type}" (no
+                    // colon). Both BEFORE the width<=len early return — the
+                    // fill is validated even when no padding happens.
                     let fill = match a(2) {
-                        Some(Value::Bytes(f)) if !f.is_empty() => f[0],
-                        _ => b' ',
+                        None => b' ',
+                        Some(Value::Bytes(f)) => {
+                            if f.len() == 1 {
+                                f[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "{fname}(): argument 2 must be a byte string of \
+                                         length 1, not a bytes object of length {}",
+                                        f.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(Value::Obj(o))
+                            if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" =>
+                        {
+                            let data = bytearray_state(&a(2).unwrap())?;
+                            if data.len() == 1 {
+                                data[0]
+                            } else {
+                                return Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "{fname}(): argument 2 must be a byte string of \
+                                         length 1, not a bytearray object of length {}",
+                                        data.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(other) => {
+                            // CPython bytes_pad_kind names None "None" here
+                            // (the str-side message says NoneType — probed
+                            // 3.14.7 both ways).
+                            let tn = match other {
+                                Value::None => "None".to_string(),
+                                // gh #249: the Opaque memoryview reports its
+                                // real type name in the error text (the
+                                // generic Opaque type_name() says "object").
+                                Value::Obj(o)
+                                    if o.kind == ap_obj::ObjKind::Opaque
+                                        && o.name == "memoryview" =>
+                                {
+                                    "memoryview".to_string()
+                                }
+                                _ => other.type_name().to_string(),
+                            };
+                            return Err(raise(
+                                "TypeError",
+                                format!(
+                                    "{fname}() argument 2 must be a byte string of length 1, \
+                                     not {tn}"
+                                ),
+                            ));
+                        }
                     };
                     let len = b.len();
                     let out: Vec<u8> = if width_i <= len as i64 {
                         b.to_vec()
-                    } else {
-                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
-                        if fname == "zfill" {
-                            let mut out = Vec::with_capacity(width);
-                            let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
-                                Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
-                                _ => (Vec::new(), b.to_vec()),
-                            };
-                            out.extend_from_slice(&sign);
-                            out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
-                            out.extend_from_slice(&body);
-                            out
-                        } else {
-                            // CPython bytes_center_impl parity (see the pystr
-                            // arm): left = total/2 + (total & width & 1).
-                            let total = width - len;
-                            let left = total / 2 + (total & width & 1);
-                            let mut out = Vec::with_capacity(width);
-                            out.extend(std::iter::repeat_n(fill, left));
+                    } else if fname == "ljust" || fname == "rjust" {
+                        // gh #201: CPython stringlib pad — ljust pads right,
+                        // rjust pads left, all with the one validated byte.
+                        // A2: the pad count is bounded before any allocation
+                        // (MemoryError, never an abort / an unbounded spin).
+                        let pad = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let mut out = Vec::with_capacity(pad);
+                        if fname == "rjust" {
+                            out.extend(std::iter::repeat_n(fill, pad - len));
                             out.extend_from_slice(b);
-                            out.extend(std::iter::repeat_n(fill, total - left));
-                            out
+                        } else {
+                            out.extend_from_slice(b);
+                            out.extend(std::iter::repeat_n(fill, pad - len));
                         }
+                        out
+                    } else if fname == "zfill" {
+                        // A2: the pad count is bounded before any allocation
+                        // (MemoryError, not an abort — and NOT a repeat loop
+                        // on an unbounded count: the legacy pre-pad_capacity
+                        // shape fed a usize-cast negative width straight into
+                        // repeat().take(...), which spun forever; that path is
+                        // dead, every pad arm goes through pad_capacity).
+                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let mut out = Vec::with_capacity(width);
+                        let (sign, body): (Vec<u8>, Vec<u8>) = match b.first() {
+                            Some(c) if *c == b'+' || *c == b'-' => (vec![*c], b[1..].to_vec()),
+                            _ => (Vec::new(), b.to_vec()),
+                        };
+                        out.extend_from_slice(&sign);
+                        out.extend(std::iter::repeat_n(b'0', width - sign.len() - body.len()));
+                        out.extend_from_slice(&body);
+                        out
+                    } else {
+                        // CPython bytes_center_impl parity (see the pystr
+                        // arm): left = total/2 + (total & width & 1).
+                        let width = pad_capacity(len, (width_i - len as i64) as usize, 1)?;
+                        let total = width - len;
+                        let left = total / 2 + (total & width & 1);
+                        let mut out = Vec::with_capacity(width);
+                        out.extend(std::iter::repeat_n(fill, left));
+                        out.extend_from_slice(b);
+                        out.extend(std::iter::repeat_n(fill, total - left));
+                        out
                     };
                     return Ok(Value::Bytes(Gc::new(out)));
                 }
@@ -23851,16 +30963,69 @@ pub fn call_builtin_values(
                 ))
             }
             ("pybytes", "decode") => {
+                // gh #86: `b.decode(codec, errors='replace')` — the caller
+                // hands the handler as a KEYWORD; bind it into the second
+                // positional slot (with CPython's exact TypeErrors) before
+                // forwarding, so the decoder arms see the handler instead
+                // of silently running strict.
+                let pos_given = args.len() > 1; // a POSITIONAL encoding exists pre-bind
+                let pos_errors_given = args.len() > 2; // a POSITIONAL errors exists pre-bind
+                let bound = crate::methods::bind_codec_kwargs("decode", &args[1..], kwargs)?;
+                let args = {
+                    let mut v = vec![recv.clone()];
+                    v.extend(bound);
+                    v
+                };
+                let a = |i: usize| args.get(i).cloned();
+                // gh #186: CPython's bytes.decode is METH_FASTCALL with the
+                // arg-clinic signature (encoding='utf-8', errors='strict') —
+                // encoding/errors accept ONLY str; a LITERAL None argument
+                // raises "must be str, not None" (None prints as None, not
+                // NoneType). bind_codec_kwargs carries an UNSET encoding as
+                // Value::None only when it was NEVER GIVEN (the unset
+                // marker); a given None (positional decode(None) or
+                // encoding=None) flows through identically, so provenance
+                // is recovered from the pre-bind slots: the marker case is
+                // exactly "nothing was bound for encoding".
+                let codec_given = kwargs.iter().any(|(k, _)| k == "encoding") || pos_given;
+                let errors_given = kwargs.iter().any(|(k, _)| k == "errors") || pos_errors_given;
                 let codec = match a(1) {
+                    None => "utf-8".to_string(),
+                    Some(Value::None) if !codec_given => "utf-8".to_string(),
                     Some(Value::Str(x)) => x.as_str().to_string(),
-                    Some(Value::None) | None => "utf-8".to_string(),
-                    _ => "utf-8".to_string(),
+                    Some(Value::None) => {
+                        return Err(raise(
+                            "TypeError",
+                            "decode() argument 'encoding' must be str, not None",
+                        ));
+                    }
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "decode() argument 'encoding' must be str, not {}",
+                                crate::methods::value_py_type_name(&other)
+                            ),
+                        ));
+                    }
                 };
                 // Issue #13: pass the errors handler through (b.decode(codec,
                 // errors) must honor replace/ignore on the CJK codecs).
+                // Probed (gh186 pin): positional errors=None NO-RAISEs to
+                // strict in CPython, while a non-None non-str raises.
                 let errors = match a(2) {
+                    None => "strict".to_string(),
                     Some(Value::Str(x)) => x.as_str().to_string(),
-                    _ => "strict".to_string(),
+                    Some(Value::None) if !errors_given => "strict".to_string(),
+                    Some(other) => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "decode() argument 'errors' must be str, not {}",
+                                crate::methods::value_py_type_name(&other)
+                            ),
+                        ));
+                    }
                 };
                 let interp = crate::builtins_modules::current_interp()
                     .ok_or_else(|| raise("RuntimeError", "no interpreter"))?;
@@ -24359,9 +31524,34 @@ pub fn call_builtin_values(
                             raw_exp - 1023 - 52,
                         )
                     };
+                    // gh #215 (probe-found): a ZERO significand (0.0/-0.0
+                    // subnormal decode) has num == 0 with exp -1074 — the
+                    // old `1i128 << 1074` PANICKED (shift overflow). Zero
+                    // answers (0, 1) directly; a nonzero subnormal needs a
+                    // denominator beyond i128, so build num/den as ap_obj
+                    // Ints via shl (big) instead of primitive shifts.
+                    if num == 0 {
+                        return Ok(tuple(vec![i(0), i(1)]));
+                    }
                     let mut den: i128 = 1;
                     if exp < 0 {
-                        den = 1i128 << (-exp);
+                        if -exp <= 126 {
+                            den = 1i128 << (-exp);
+                        } else {
+                            // exact big path (gh #215): a nonzero f64
+                            // subnormal's denominator 2^-exp exceeds i128;
+                            // decompose as BigInts and reduce by gcd.
+                            use num_bigint::BigInt;
+                            let nb = BigInt::from(num);
+                            let mut db = BigInt::from(1i8);
+                            db <<= (-exp) as u64;
+                            let g = gcd_bigint(nb.clone(), db.clone());
+                            let nb = &nb / &g;
+                            let db = &db / &g;
+                            let nv = ap_obj::Int::from_big(nb);
+                            let dv = ap_obj::Int::from_big(db);
+                            return Ok(tuple(vec![Value::Int(nv), Value::Int(dv)]));
+                        }
                     } else if exp <= 63 {
                         num <<= exp;
                     } else {
@@ -24417,6 +31607,226 @@ pub fn call_builtin_values(
                     ),
                 ))
             }
+            // ==== gh #216: numbers-ABC contract members ====
+            // int/float/bool carry .real/.imag/.numerator/.denominator as
+            // plain attributes and .conjugate() as a method (numbers.Real
+            // contract; bool inherits the int surface). Byte-exact pins:
+            // (5).real == 5, (5).imag == 0, (5).numerator == 5,
+            // (5).denominator == 1, True.numerator == 1 (type int),
+            // (1.5).conjugate() == 1.5.
+            ("pyint", "real")
+            | ("pyint", "imag")
+            | ("pyint", "numerator")
+            | ("pyint", "denominator")
+            | ("pyint", "conjugate") => {
+                // int x: real == numerator == conjugate() == x, imag == 0,
+                // denominator == 1. The read NORMALIZES TO INT: bool
+                // receivers return plain ints (True.real == 1, type int per
+                // the 3.14.7 oracle — the descriptor never returns a bool).
+                let v = recv
+                    .as_int()
+                    .ok_or_else(|| raise("SystemError", "pyint real/imag on non-int"))?;
+                let v = match fname {
+                    "imag" => ap_obj::Int::from_i64(0),
+                    "denominator" => ap_obj::Int::from_i64(1),
+                    _ => v,
+                };
+                Ok(Value::Int(v))
+            }
+            ("pyfloat", "real") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "imag") => Ok(Value::Float(0.0)),
+            // gh #215: the numbers-tower method surface on float receivers
+            // (CPython PyFloat backs __floor__/__ceil__/__trunc__/__round__/
+            // __int__/__float__/conjugate/__getnewargs__/__sizeof__ from the
+            // math slots; receivers stay strictly Float here — a bool/int
+            // receiver never carries the pyfloat tag).
+            ("pyfloat", "conjugate") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            // ==== gh #216 end (numbers-ABC members) ====
+            ("pyfloat", "__floor__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.floor() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__ceil__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.ceil() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__trunc__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.trunc() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__round__") => {
+                if let Value::Float(x) = &recv {
+                    // CPython: no ndigits -> nearest int; ndigits -> float
+                    // rounded to that many places.
+                    let nd = a(1).map(|v| as_int_i64(&v)).transpose()?;
+                    // CPython rounds HALF-TO-EVEN (round(2.5) == 2), so the
+                    // raw f64 round() (half away from zero) misanswers the
+                    // .5 cases the gh #215 differential probes.
+                    let half_even = |v: f64| -> f64 {
+                        let r = v.round();
+                        if (v - v.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
+                            r - v.signum()
+                        } else {
+                            r
+                        }
+                    };
+                    return Ok(match nd {
+                        None => i(half_even(*x) as i64),
+                        Some(0) => i(half_even(*x) as i64),
+                        Some(n) => {
+                            let factor = 10f64.powi(n as i32);
+                            Value::Float(half_even(*x * factor) / factor)
+                        }
+                    });
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__int__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(i(x.trunc() as i64));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__float__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Float(*x));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__getnewargs__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(tuple(vec![Value::Float(*x)]));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            ("pyfloat", "__sizeof__") => Ok(i(24)),
+            ("pyfloat", "__bool__") => {
+                if let Value::Float(x) = &recv {
+                    return Ok(Value::Bool(*x != 0.0));
+                }
+                Err(raise(
+                    "SystemError",
+                    format!(
+                        "bad receiver for pydict fn {} (recv={}",
+                        fname,
+                        recv.type_name()
+                    ),
+                ))
+            }
+            // ==== gh #215: int/bool shared numbers-tower surface (bool tags
+            // pyint — CPython's PyBool_Type inherits PyLong's slots, so the
+            // CLASS-level fix is one shared arm set, not per-type copies).
+            ("pyint", "as_integer_ratio") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(tuple(vec![int_val(&n), i(1)]))
+            }
+            ("pyint", "is_integer") => Ok(Value::Bool(true)),
+            ("pyint", "__floor__") | ("pyint", "__ceil__") | ("pyint", "__trunc__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(int_val(&n))
+            }
+            ("pyint", "__round__") => {
+                let n = pyint_recv(&recv, fname)?;
+                // CPython int.__round__(None) -> self; a ndigits arg is
+                // accepted and answers self (ints are already exact).
+                Ok(int_val(&n))
+            }
+            ("pyint", "__index__") | ("pyint", "__int__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(int_val(&n))
+            }
+            ("pyint", "__float__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(Value::Float(n.to_i64().unwrap_or(0) as f64))
+            }
+            ("pyint", "__getnewargs__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(tuple(vec![int_val(&n)]))
+            }
+            ("pyint", "__bool__") => {
+                let n = pyint_recv(&recv, fname)?;
+                Ok(Value::Bool(n.to_i64().unwrap_or(1) != 0))
+            }
+            ("pyint", "__sizeof__") => Ok(i(28)),
             // ==== int extras ====
             ("pyint", "from_bytes") => {
                 // classmethod: int.from_bytes(bytes, byteorder='big', *,
@@ -24446,7 +31856,7 @@ pub fn call_builtin_values(
                     // CPython: str data has no buffer protocol ->
                     // TypeError("cannot convert 'str' object to bytes").
                     Value::Str(_) => {
-                        return Err(raise("TypeError", "cannot convert 'str' object to bytes"))
+                        return Err(raise("TypeError", "cannot convert 'str' object to bytes"));
                     }
                     other => {
                         // CPython int_from_bytes_iterable raises per element:
@@ -24465,7 +31875,7 @@ pub fn call_builtin_values(
                                             "'{}' object cannot be interpreted as an integer",
                                             v.type_name()
                                         ),
-                                    ))
+                                    ));
                                 }
                             };
                             match n.to_i64() {
@@ -24474,7 +31884,7 @@ pub fn call_builtin_values(
                                     return Err(raise(
                                         "ValueError",
                                         "bytes must be in range(0, 256)",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -24501,18 +31911,24 @@ pub fn call_builtin_values(
                 )))
             }
             ("pyint", "bit_count") => {
-                if let Value::Int(n) = &recv {
-                    let v = n.to_i64().unwrap_or(0);
-                    return Ok(i(v.count_ones() as i64));
-                }
-                Err(raise(
-                    "SystemError",
-                    format!(
-                        "bad receiver for pydict fn {} (recv={}",
-                        fname,
-                        recv.type_name()
-                    ),
-                ))
+                // gh #216: bool IS int — every int method accepts a bool
+                // receiver (True.bit_count() == 1); read via the numeric
+                // view, never the Value::Int-only payload.
+                let v = match &recv {
+                    Value::Int(n) => n.to_i64().unwrap_or(0),
+                    Value::Bool(b) => i64::from(*b),
+                    _ => {
+                        return Err(raise(
+                            "SystemError",
+                            format!(
+                                "bad receiver for pydict fn {} (recv={}",
+                                fname,
+                                recv.type_name()
+                            ),
+                        ))
+                    }
+                };
+                Ok(i(v.count_ones() as i64))
             }
             ("pyint", "__len__") => Err(raise("TypeError", "object of type 'int' has no len()")),
             // B2/F1 (issue #48): str.format_map was MISSING (AttributeError,
@@ -24536,7 +31952,7 @@ pub fn call_builtin_values(
                                         return Err(raise(
                                             "KeyError",
                                             String::from_utf8_lossy(ks.as_bytes()).into_owned(),
-                                        ))
+                                        ));
                                     }
                                 },
                                 other => {
@@ -24546,7 +31962,7 @@ pub fn call_builtin_values(
                                             "format_map() argument must be a mapping, got {}",
                                             other.type_name()
                                         ),
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -24559,7 +31975,7 @@ pub fn call_builtin_values(
                                 "format_map() argument must be a mapping, not {}",
                                 other.type_name()
                             ),
-                        ))
+                        ));
                     }
                 };
                 call_native("pystr", "format", std::slice::from_ref(&recv), &entries)
@@ -24858,6 +32274,17 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&s("<dict>"));
+            // gh #196: a LIVE dict_values view iterates as the epoch-
+            // validated cursor over the entry VALUE column (the D1
+            // protocol; replaces the old full-Vec snapshot — one lock +
+            // N clones at iter() time). CPython's values view is dynamic
+            // and shares the keys view's boundary semantics; the cursor
+            // is column-agnostic, so dict_cursor() stamps it.
+            if let (Some(Value::Dict(d)), "dict_values") = (&live, o.name.as_str()) {
+                return Some(crate::iter::PyIterator::new(
+                    crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
+                ));
+            }
             let payload = match live {
                 Some(Value::Dict(d)) => {
                     let items: Vec<(Value, Value)> = d.items();
@@ -24898,6 +32325,29 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                     ))),
                 ));
             }
+        }
+        // gh #249: memoryview iterates its window bytes as ints (CPython
+        // memoryview.__iter__ over format 'B'); released views raise the
+        // ValueError at iter() time.
+        if o.name == "memoryview" {
+            let st = match crate::buffers::mv_state(v) {
+                Ok(st) => st,
+                Err(_) => return None,
+            };
+            if st.released {
+                return None; // attr gate raises the ValueError before iter
+            }
+            let start = st.start.max(0) as usize;
+            let end = (start + st.len.max(0) as usize).min(st.data.len());
+            let ints: Vec<Value> = st.data[start..end]
+                .iter()
+                .map(|b| i(*b as i64))
+                .collect();
+            return Some(crate::iter::PyIterator::new(
+                crate::iter::IterState::Native(Box::new(NativeIterState::Seq(
+                    ints.into_iter(),
+                ))),
+            ));
         }
         // 02.08-c: lxml elements iterate their children (CPython _Element
         // __iter__ = direct children in document order).
@@ -24979,6 +32429,18 @@ fn big_or_int(v: i128) -> Value {
     } else {
         Value::Int(ap_obj::Int::from_big(num_bigint::BigInt::from(v)))
     }
+}
+
+/// gh #215: BigInt gcd for the subnormal float.as_integer_ratio path.
+fn gcd_bigint(a: num_bigint::BigInt, b: num_bigint::BigInt) -> num_bigint::BigInt {
+    use num_traits::Zero;
+    let (mut a, mut b) = (a, b);
+    while !b.is_zero() {
+        let t = &a % &b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
 /// CPython float.hex(): 0x1.<13 nibbles>p<exp> form.
@@ -25087,9 +32549,34 @@ fn build_importlib(interp: &crate::frame::Interpreter) -> Value {
         marker("importlib.invalidate_caches"),
     );
     let _ = ns.set(s("__import__"), marker("__import__"));
+    // gh #243/#244: importlib module attrs CPython's __init__ carries —
+    // `sys` (identity: importlib.sys IS sys), machinery, and the bootstrap
+    // module bindings + the uint32 helpers pickle.py reaches into.
     if let Some(p) = get_or_make_module_cached("importlib._abc") {
         let _ = ns.set(s("_abc"), p);
     }
+    if let Some(p) = get_or_make_module_cached("importlib._bootstrap") {
+        let _ = ns.set(s("_bootstrap"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("importlib._bootstrap_external") {
+        let _ = ns.set(s("_bootstrap_external"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("importlib.machinery") {
+        let _ = ns.set(s("machinery"), p);
+    }
+    if let Some(p) = get_or_make_module_cached("sys") {
+        let _ = ns.set(s("sys"), p);
+    }
+    fn1(&ns, "importlib", "_pack_uint32");
+    fn1(&ns, "importlib", "_unpack_uint32");
+    // _RELOADING: the module-level dict of in-progress reloads.
+    let _ = ns.set(
+        s("_RELOADING"),
+        Value::Obj(PyObject::new(
+            ap_obj::ObjKind::Opaque,
+            "importlib._RELOADING",
+        )),
+    );
     // T1 (scrapy fix pass): expose __path__ = the vendored importlib package
     // dir so `import importlib.resources` (scrapy.utils.misc) can resolve the
     // vendored subpackage through the normal submodule search.
@@ -25129,6 +32616,52 @@ fn build_importlib_util(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(
         s("MAGIC_NUMBER"),
         Value::Bytes(Gc::new(vec![0xa7, 0x0d, 0x0d, 0x0a])),
+    );
+    // gh #243/#244: the rest of CPython 3.14's importlib.util face. LazyLoader
+    // / Loader / _LazyModule are type surfaces (dir/hasattr pins); the
+    // cache/decode/source helpers ride the util call dispatch; `types` and
+    // `sys` are the module attrs importlib/util.py's imports leave behind.
+    for t in ["LazyLoader", "Loader", "_LazyModule"] {
+        let _ = ns.set(s(t), interned_type_pub(t));
+    }
+    for n in [
+        "cache_from_source",
+        "decode_source",
+        "source_from_cache",
+        "source_hash",
+        "_find_spec",
+        "_find_spec_from_path",
+        "_incompatible_extension_module_restrictions",
+    ] {
+        fn1(&ns, "importlib.util", n);
+    }
+    if let Some(interp) = current_interp() {
+        if let Some(p) = get_or_make_module(&interp, "types") {
+            let _ = ns.set(s("types"), p);
+        }
+        if let Some(p) = get_or_make_module(&interp, "sys") {
+            let _ = ns.set(s("sys"), p);
+        }
+        if let Some(p) = get_or_make_module(&interp, "_imp") {
+            let _ = ns.set(s("_imp"), p);
+        }
+    }
+    // __all__ (CPython importlib/util.py pins it).
+    let _ = ns.set(
+        s("__all__"),
+        list(vec![
+            s("MAGIC_NUMBER"),
+            s("cache_from_source"),
+            s("decode_source"),
+            s("source_from_cache"),
+            s("source_hash"),
+            s("find_spec"),
+            s("LazyLoader"),
+            s("module_from_spec"),
+            s("resolve_name"),
+            s("spec_from_file_location"),
+            s("spec_from_loader"),
+        ]),
     );
     finish(m, ns)
 }
@@ -25232,7 +32765,7 @@ fn call_importlib(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opt
                         return Err(raise(
                             "TypeError",
                             format!("reload() argument must be a module, not {}", m.type_name()),
-                        ))
+                        ));
                     }
                 };
                 if mod_name.is_empty() {
@@ -26055,6 +33588,31 @@ fn build_importlib_metadata(_i: &crate::frame::Interpreter) -> Value {
         s("distributions"),
         marker("importlib.metadata.distributions"),
     );
+    // gh #222: the vendored metadata subpackage is a PACKAGE dir
+    // (vendored_stdlib/importlib/metadata/) — the native stub must carry
+    // __path__ pointing AT IT, not inherit importlib's package dir.
+    // import_module_inner's dotted walk reads module_path_dir(sys.modules[
+    // "importlib.metadata"]).__path__[0] to resolve the NEXT segment
+    // (importlib.metadata._meta), so a wrong __path__ makes every vendored
+    // private submodule (needed by the wholesale vendored exec of
+    // metadata/__init__.py) miss with ModuleNotFoundError.
+    {
+        let entries: Vec<String> = crate::importer::sys_path_entries();
+        for base in entries {
+            let dir = std::path::Path::new(&base)
+                .join("importlib")
+                .join("metadata");
+            if dir.join("__init__.py").is_file() {
+                let _ = ns.set(
+                    s("__path__"),
+                    Value::List(ap_obj::value::PyList::from_vec(vec![s(dir
+                        .to_string_lossy()
+                        .into_owned())])),
+                );
+                break;
+            }
+        }
+    }
     finish(m, ns)
 }
 

@@ -31,6 +31,16 @@ pub enum TypeTag {
     IntBig = 3,
     Float = 4,
     Str = 5,
+    /// Gc<PyDict> operand (P09 tier-1 Stage A: subscript-site feedback;
+    /// never unboxable — the specialized dict helper reads through the
+    /// boxed handle).
+    Dict = 6,
+    /// D5 marker tag (never produced by `TypeTag::of`): the SECOND tag an
+    /// IterNext site records `(val_tag, IterVal)` — a hotness signal for
+    /// loop shapes with no other specializable site (the dedicated
+    /// `for k in d: n += 1` bench shape). Nothing else writes this tag,
+    /// so the (IntI64, IterVal) Mono pair is unambiguous.
+    IterVal = 7,
 }
 
 impl TypeTag {
@@ -49,6 +59,7 @@ impl TypeTag {
             }
             ap_obj::Value::Float(_) => TypeTag::Float,
             ap_obj::Value::Str(_) => TypeTag::Str,
+            ap_obj::Value::Dict(_) => TypeTag::Dict,
             _ => TypeTag::Other,
         }
     }
@@ -66,6 +77,8 @@ impl TypeTag {
             3 => TypeTag::IntBig,
             4 => TypeTag::Float,
             5 => TypeTag::Str,
+            6 => TypeTag::Dict,
+            7 => TypeTag::IterVal,
             _ => TypeTag::Other,
         }
     }
@@ -222,15 +235,28 @@ impl FeedbackCell {
     /// Full snapshot for the tier-1 compiler (called on the ENQUEUEING
     /// thread only — the compiler never reads live cells concurrently,
     /// pon discipline).
+    ///
+    /// Boxed-prefix lever: a single-tag Mono record (LoadGlobal/LoadAttr
+    /// sites record only tag_a) snapshots as `Some((a, Other))` instead
+    /// of collapsing to `None` — the dict-valued global receiver
+    /// admission (region.rs `mono_dict_global_site`) needs the Dict-ness
+    /// of the receiver tag. Sound: the pair-shape consumers (BinOp
+    /// (IntI64, IntI64), Subscript (Dict, IntI64)) never see a synthetic
+    /// `Other` second tag — those sites always record two tags — and the
+    /// single-tag consumers only read tag_a.
     pub fn snapshot(&self) -> CellSnapshot {
         match self.read() {
             Some((FeedbackState::Mono, a, Some(b))) => CellSnapshot {
                 state: FeedbackState::Mono,
                 tags: Some((a, b)),
             },
+            Some((FeedbackState::Mono, a, None)) => CellSnapshot {
+                state: FeedbackState::Mono,
+                tags: Some((a, TypeTag::Other)),
+            },
             Some((state, _a, _b)) => CellSnapshot {
-                // POLY/MEGA/Empty, or mono without a second tag: no
-                // speculation admitted (conservative snapshot).
+                // POLY/MEGA/Empty: no speculation admitted (conservative
+                // snapshot).
                 state,
                 tags: None,
             },

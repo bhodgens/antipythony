@@ -145,7 +145,7 @@ const fn w(off: usize) -> usize {
     off / 8
 }
 
-pub const LAYOUT_NAMES: [&str; 28] = [
+pub const LAYOUT_NAMES: [&str; 33] = [
     "PyTuple_Type",
     "PyType_Type",
     "PyBaseObject_Type",
@@ -176,6 +176,15 @@ pub const LAYOUT_NAMES: [&str; 28] = [
     "PyClassMethod_Type",
     "PyStaticMethod_Type",
     "PyInstanceMethod_Type",
+    // ---- T5 docstr (gh #185 sibling): the numpy _multiarray_umath dlopen
+    // band — the flat-namespace undefined symbols the wheel needs (probed
+    // live: nm -u numpy/_core/_multiarray_umath.so vs our exports). Probed
+    // CPython 3.14.7 arm64 tp_basicsize via id(tp)+32 read.
+    "PyDictProxy_Type",
+    "PyGetSetDescr_Type",
+    "PyMemberDescr_Type",
+    "PyMethodDescr_Type",
+    "PyObject_Type",
 ];
 
 fn name_index(name: &str) -> Option<usize> {
@@ -214,6 +223,12 @@ fn basicsize(name: &str) -> u64 {
         "PyClassMethod_Type" => 32,
         "PyStaticMethod_Type" => 32,
         "PyInstanceMethod_Type" => 24,
+        // ---- T5 docstr sibling band (probed live 2026-12-01, id(tp)+32) ----
+        "PyDictProxy_Type" => 48,
+        "PyGetSetDescr_Type" => 48,
+        "PyMemberDescr_Type" => 48,
+        "PyMethodDescr_Type" => 56,
+        "PyObject_Type" => 16,
         _ => 16,
     }
 }
@@ -250,6 +265,12 @@ fn python_name(name: &str) -> &'static str {
         "PyClassMethod_Type" => "classmethod",
         "PyStaticMethod_Type" => "staticmethod",
         "PyInstanceMethod_Type" => "instancemethod",
+        // ---- T5 docstr sibling band (CPython tp_name values) ----
+        "PyDictProxy_Type" => "mappingproxy",
+        "PyGetSetDescr_Type" => "getset_descriptor",
+        "PyMemberDescr_Type" => "member_descriptor",
+        "PyMethodDescr_Type" => "method_descriptor",
+        "PyObject_Type" => "object",
         _ => "object",
     }
 }
@@ -267,6 +288,12 @@ static mut SUITES: Option<Vec<SuiteBlock>> = None;
 /// (already-leaked) suite blocks; `type_cell_ptr` is the address of the
 /// PyType_Type cell (for ob_type/tp_base wiring). Called from
 /// `populate_all` after all cells are known-addressable.
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn populate(
     cell: *mut TypeLayoutCell,
     suite_block: *mut SuiteBlock,
@@ -346,6 +373,8 @@ pub unsafe fn populate(
                 type_cell_ptr as usize
             }
         };
+        // SAFETY: tuple_of_one mints a process-lifetime leaked 1-tuple holding the
+        // PyBaseObject_Type cell address — no caller memory is deref'd.
         let tup = unsafe { tuple_of_one(base_cell) };
         words[w(0x150)] = AtomicU64::new(tup as u64);
         words[w(0x158)] = AtomicU64::new(tup as u64);
@@ -398,6 +427,21 @@ const PYHEAPTYPE_ALLOC_BYTES: usize = 0x4A8;
 /// seeds alloc (+0x130, (type, nitems)) and new (+0x138, (type, args,
 /// kwds)) — the signature pun holds at the ABI level; init/free/dealloc get
 /// the safe-noop (tp_init's int-0-success pun: NULL == 0 == success).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
+/// gh #103 (CE-04) correction: the alloc/new signature pun does NOT hold
+/// when a normal 3-arg tp_new call lands on the allocfunc — the args-tuple
+/// POINTER arrives in the nitems register and the allocator multiplies
+/// basicsize by it (huge-alloc attempt; the layout-error fallback then
+/// silently answers a too-small 64-byte block = data corruption, not a
+/// failure). tp_alloc (+0x130, (type, nitems)) keeps heaptype_tp_alloc;
+/// tp_new (+0x138, (type, args, kwds)) gets the dedicated 3-arg face
+/// `heaptype_tp_new_face` below. init/free/dealloc keep the safe-noop
+/// (tp_init's int-0-success pun: NULL == 0 == success).
 pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     use std::sync::atomic::AtomicU64;
     // t5-heapaudit: the INSTANCE face — allocations through a heaptype
@@ -407,11 +451,12 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     // make_static_property_type TYPE face — mints type blocks that to_value
     // answers with a class Value).
     let alloc_fn = crate::exports_pyfunc::heaptype_tp_alloc as *const () as u64;
+    let new_fn = heaptype_tp_new_face as *const () as u64;
     let noop_fn = heaptype_slot_noop as *const () as u64;
     for (off, v) in [
         (0x128usize, noop_fn), // tp_init
         (0x130, alloc_fn),     // tp_alloc — THE gh #82 slot
-        (0x138, alloc_fn),     // tp_new (the alloc pun)
+        (0x138, new_fn),       // tp_new — real (type, args, kwds) face (gh #103)
         (0x140, noop_fn),      // tp_free
         (48, noop_fn),         // tp_dealloc
     ] {
@@ -432,13 +477,42 @@ pub unsafe fn seed_heaptype_slot_family(raw: *mut u8) {
     }
 }
 
+/// gh #103 (CE-04): the real tp_new (+0x138) face for seeded heaptype
+/// blocks. CPython's contract is `PyObject *(*)(PyTypeObject *type,
+/// PyObject *args, PyObject *kwds)`; the previous seed reused the
+/// allocfunc `heaptype_tp_alloc` (second parameter `Py_ssize_t nitems`),
+/// so a normal 3-arg call read the args-tuple POINTER as the item count:
+/// `basicsize * nitems` overflows into a huge alloc, whose layout-error
+/// fallback silently answers a 64-byte block (short write = corruption,
+/// not failure). exports_pyfunc's correct 3-arg `heaptype_tp_new` is
+/// module-private (and exports_pyfunc.rs is a separate fix lane), so this
+/// module carries its own thin wrapper: map (type, args, kwds) to the
+/// shared allocator with nitems=0 — CPython's PyType_GenericNew is exactly
+/// `tp_alloc(type, 0)` for fixed-size heap types, and the args/kwds are
+/// legitimately ignored at this face (init does the construction work;
+/// our tp_init is the safe-noop per the ce-handle static dialect).
+/// # Safety
+/// FFI slot — forwards to heaptype_tp_alloc's documented FFI contract.
+unsafe extern "C" fn heaptype_tp_new_face(
+    type_cell: crate::ffi_types::PyObjPtr,
+    _args: crate::ffi_types::PyObjPtr,
+    _kwds: crate::ffi_types::PyObjPtr,
+) -> crate::ffi_types::PyObjPtr {
+    crate::exports_pyfunc::heaptype_tp_alloc(type_cell, 0)
+}
+
 /// A leaked CPython-layout tuple block: ob_refcnt=immortal, ob_type=&tuple
 /// cell, ob_size=1, item0=value. `all_type_info_populate` reads it raw
 /// (reinterpret_borrow<tuple>(t->tp_bases) -> PyTuple walk in libtorch's
 /// own code), so the layout must be the real CPython ABI.
+// SAFETY:
+// Callers (this crate's exports band) pass the pointer args as live
+// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+// payload borrows stay short (worker-serialization protocol).
 unsafe fn tuple_of_one(value: usize) -> *mut u8 {
     use std::sync::atomic::AtomicU64;
-    let layout = std::alloc::Layout::from_size_align(48, 8).unwrap();
+    // 56 bytes: head (32, incl. the +0x18 packed-field word) + item0 + pad.
+    let layout = std::alloc::Layout::from_size_align(56, 8).unwrap();
     let raw = std::alloc::alloc_zeroed(layout);
     assert!(!raw.is_null(), "bases tuple mint: alloc failed");
     let words = raw as *mut AtomicU64;
@@ -447,8 +521,14 @@ unsafe fn tuple_of_one(value: usize) -> *mut u8 {
     if cell != 0 {
         std::ptr::write_unaligned(words.add(1), AtomicU64::new(cell as u64));
     }
-    std::ptr::write_unaligned(words.add(2), AtomicU64::new(1)); // ob_size
-    std::ptr::write_unaligned(words.add(3), AtomicU64::new(value as u64));
+    std::ptr::write_unaligned(words.add(2), AtomicU64::new(1)); // ob_size@0x10
+                                                                // 3.14 layout (t5-addloop ground truth): +0x18 is the packed-field
+                                                                // header word (all-ones on live tuples), ob_item[0]@+0x20.
+    std::ptr::write_unaligned(words.add(3), AtomicU64::new(u64::MAX));
+    std::ptr::write_unaligned(
+        raw.add(0x20) as *mut AtomicU64,
+        AtomicU64::new(value as u64),
+    );
     raw
 }
 
@@ -464,6 +544,9 @@ pub fn object_bases_tuple_pub() -> Option<*mut u8> {
 }
 
 /// The safe-noop slot face (init/free/dealloc; init's int-0-success pun).
+// SAFETY:
+// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `heaptype_slot_noop`
+// must uphold the CPython contract this symbol implements.
 unsafe extern "C" fn heaptype_slot_noop(
     _a: crate::ffi_types::PyObjPtr,
     _b: crate::ffi_types::PyObjPtr,
@@ -505,6 +588,11 @@ pub const PY_IMMORTAL_SHARED_REFCNT: u64 = 0x0005_0000_C000_0000;
 /// ob_type = the PyType_Type cell, tp_name = the caller's cell-derived
 /// static, tp_basicsize = the full alloc (so consumers sizing it see a
 /// real type), tp_flags = DEFAULT|HEAPTYPE.
+// SAFETY:
+// The `unsafe` marks the C-ABI boundary: dlopen'd extensions and ap-run ce_bridge calling `pytype_type_tp_new`
+// must uphold the CPython contract this symbol implements.
+// Inner forwards re-enter sibling exports whose handles are re-validated
+// there (each target null-checks per its own SAFETY pin).
 unsafe extern "C" fn pytype_type_tp_new(
     _type_cell: crate::ffi_types::PyObjPtr,
     _args: crate::ffi_types::PyObjPtr,
@@ -548,6 +636,8 @@ unsafe extern "C" fn pytype_type_tp_new(
     );
     // T5 HEAPTYPE (gh #82): the WORKING slot family — pybind's caster calls
     // type->tp_alloc on blocks allocated here.
+    // SAFETY: raw is the fresh zeroed block allocated in this fn (sized for the
+    // slot family); the seeder writes only inside it.
     unsafe { seed_heaptype_slot_family(raw) };
     // t5-heapaudit: NOTE — this is the PyType_Type.tp_new face (pybind's
     // make_static_property_type route): the mint is a TYPE OBJECT and must
@@ -562,11 +652,14 @@ unsafe extern "C" fn pytype_type_tp_new(
                 let mut bytes = Vec::new();
                 let mut q = p as *const u8;
                 for _ in 0..64 {
+                    // SAFETY: p passed the (0x1000..1<<62) plausibility gate and the scan is
+                    // bounded to 64 bytes — a corrupt word cannot run past the window.
                     let b = unsafe { *q };
                     if b == 0 {
                         break;
                     }
                     bytes.push(b);
+                    // SAFETY: pointer within the same bounded (64-byte) window as the read above.
                     q = unsafe { q.add(1) };
                 }
                 String::from_utf8_lossy(&bytes).into_owned()
@@ -610,6 +703,8 @@ pub unsafe fn heaptype_alloc_pub() -> *mut u8 {
     std::ptr::write_unaligned(words.add(1), AtomicU64::new(type_cell));
     // T5 HEAPTYPE (gh #82): the WORKING slot family (the caster's
     // make_new_instance calls type->tp_alloc through +0x130).
+    // SAFETY: raw is the fresh zeroed allocation in this fn; the seeder writes
+    // only the slot-family words inside it.
     unsafe { seed_heaptype_slot_family(raw) };
     // t5-heapaudit: foreign-shaped the moment pybind writes its C++ value —
     // NEVER a CeObject.
@@ -634,11 +729,21 @@ fn cell_address_pub(name: &str) -> usize {
 /// exported TypeLayoutCells in LAYOUT_NAMES order (callers pass
 /// `&mut [cells]` assembled from the exported statics). Idempotent-guarded
 /// by the caller (resolve_all runs once).
+///
+/// # Safety
+///
+/// Callers (this crate's exports band) pass the pointer args as live
+/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
+/// payload borrows stay short (worker-serialization protocol).
 pub unsafe fn populate_all(cells: &mut [TypeLayoutCell]) {
     let suites: Vec<SuiteBlock> = (0..cells.len()).map(|_| SuiteBlock::new()).collect();
     let base = suites.as_ptr() as usize;
     let stride = std::mem::size_of::<SuiteBlock>();
     std::mem::forget(suites); // process-lifetime (static dialect)
+                              // SAFETY: SUITES is this module's private static; the Vec header was
+                              // mem::forget'd into process-lifetime SuiteBlocks, so overwriting the header
+                              // leaks (already-leaked) storage instead of double-dropping. Runs once in
+                              // populate_all before any consumer reads (the dlopen/resolve contract).
     unsafe {
         (*std::ptr::addr_of_mut!(SUITES)) = None; // (leaked; header dropped)
     }
@@ -647,6 +752,9 @@ pub unsafe fn populate_all(cells: &mut [TypeLayoutCell]) {
     for (i, name) in LAYOUT_NAMES.iter().enumerate() {
         let cell = &mut cells[i] as *mut TypeLayoutCell;
         let sb = (base + i * stride) as *mut SuiteBlock;
+        // SAFETY: cell/sb/type_cell point inside the caller's cells array and the
+        // leaked suites vector (bounded by cells.len()); populate only writes through
+        // those live, correctly-sized regions.
         unsafe {
             populate(cell, sb, type_cell, name);
         }
@@ -656,6 +764,8 @@ pub unsafe fn populate_all(cells: &mut [TypeLayoutCell]) {
 /// The layout face of a symbol address (for tests): a cell is layout-
 /// backed iff its tp_name reads as a valid C string and basicsize non-zero.
 pub fn is_layout_populated(cell_addr: usize) -> bool {
+    // SAFETY: cell_addr is a populated layout cell (static symbol or test array)
+    // — the two words read lie inside the type-object-sized region.
     unsafe {
         let name = *((cell_addr + OFF_TP_NAME) as *const u64);
         if name == 0 {
@@ -672,24 +782,35 @@ mod tests {
 
     #[test]
     fn round2_cell_is_the_type_object() {
-        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
+            std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         let cell_addr = cells.as_ptr() as usize;
         // THE round-1 crash shape, verbatim: ldp x9,x10,[x8,#0x68] where
         // x8 = THE SYMBOL ADDRESS, then ldr x9,[x9,#0x10]:
         let x8 = cell_addr;
+        // SAFETY: x8 is the first cell of the live 28-cell array (cells.as_ptr()) —
+        // in-bounds word reads at documented slot offsets.
         let seq = unsafe { *((x8 + 0x68) as *const u64) };
+        // SAFETY: same live cells array; +0x70 word in bounds.
         let map = unsafe { *((x8 + 0x70) as *const u64) };
         assert_ne!(seq, 0, "tp_as_sequence must be non-null AT THE SYMBOL");
         assert_ne!(map, 0, "tp_as_mapping must be non-null AT THE SYMBOL");
+        // SAFETY: seq is the tp_as_sequence word populate() just set — a pointer
+        // into the leaked suite blocks; +0x10 word read is in bounds.
         let sub_read = unsafe { *((seq + 0x10) as *const u64) };
         let _ = sub_read; // must not fault (defined memory)
                           // header fields readable at the symbol:
+                          // SAFETY: live cells array word read (populate wrote basicsize=32).
         assert_eq!(unsafe { *((x8 + OFF_TP_BASICSIZE) as *const u64) }, 32);
+        // SAFETY: live cells array; tp_name word populate wrote.
         let tp_name = unsafe { *((x8 + OFF_TP_NAME) as *const u64) };
+        // SAFETY: tp_name is the leaked static C string populate installed — live
+        // and NUL-terminated.
         let name = unsafe { std::ffi::CStr::from_ptr(tp_name as *const std::ffi::c_char) };
         assert_eq!(name.to_str().unwrap(), "tuple");
         // ob_type -> the type cell
+        // SAFETY: live cells array; ob_type word in bounds.
         let ob_type = unsafe { *((x8 + OFF_OB_TYPE) as *const u64) } as usize;
         assert_eq!(
             ob_type,
@@ -699,7 +820,8 @@ mod tests {
 
     #[test]
     fn every_layout_populated() {
-        let mut cells: [TypeLayoutCell; 28] = std::array::from_fn(|_| TypeLayoutCell::new());
+        let mut cells: [TypeLayoutCell; LAYOUT_NAMES.len()] =
+            std::array::from_fn(|_| TypeLayoutCell::new());
         unsafe { populate_all(&mut cells) };
         for i in 0..cells.len() {
             let a = cells.as_ptr() as usize + i * std::mem::size_of::<TypeLayoutCell>();

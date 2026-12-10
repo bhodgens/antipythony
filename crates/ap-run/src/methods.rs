@@ -341,6 +341,17 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             let out = slice_seq(b, *lo, *hi, *step);
             Ok(Value::Bytes(Gc::new(out)))
         }
+        // gh #234: a non-int/non-slice key on a list raises CPython's
+        // `list indices must be integers or slices, not {type}` (reached via
+        // operator.itemgetter("a")(list) among others) instead of falling to
+        // the generic not-subscriptable arm.
+        (Value::List(_), Key::Other(k)) => Err(raise(
+            "TypeError",
+            format!(
+                "list indices must be integers or slices, not {}",
+                k.type_name()
+            ),
+        )),
         (Value::List(l), Key::Index(i)) => {
             let idx = normalize_index(*i, l.len() as i64).ok_or_else(|| {
                 if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::IdxDebug) {
@@ -429,6 +440,76 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
         // v0: a stub GenericAlias value (no runtime generic semantics).
         // 02.08-full part 1: NamedTuple subscript (sys.version_info[:2]).
         (Value::Obj(o), _) if o.kind == ap_obj::ObjKind::NamedTuple => {
+            // gh #228: a class __getitem__ override wins first (CPython
+            // u[k] calls type(u).__getitem__; platform.uname_result.
+            // __getitem__ = tuple(self)[key] = 5 fields + processor).
+            {
+                let t_opt = o
+                    .type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|w| w.upgrade());
+                if let Some(t) = t_opt {
+                    if let Some((entry, owner)) = t.lookup_with_owner("__getitem__") {
+                        let is_native = matches!(&entry, Value::Obj(eo) if eo.kind == ap_obj::ObjKind::BuiltinFn && eo.name.starts_with("__ap_namedtuple_"));
+                        let is_default = owner.name == "tuple" || owner.name == "object";
+                        if !is_native && !is_default {
+                            let interp_rc =
+                                crate::builtins_modules::current_interp().ok_or_else(|| {
+                                    Flow::Raise(crate::exc_hier::ExceptionValue::new(
+                                        "SystemError",
+                                        vec![],
+                                    ))
+                                })?;
+                            let bm = ap_obj::PyObject::with_self(
+                                ap_obj::ObjKind::BoundMethod,
+                                "__getitem__",
+                                obj.clone(),
+                            );
+                            *bm.func.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(entry.clone());
+                            *bm.method_owner.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(std::sync::Arc::downgrade(&owner));
+                            let kv = match &k {
+                                Key::Index(i) => Value::Int(ap_obj::Int::from_i64(*i)),
+                                Key::Float => {
+                                    return Err(raise(
+                                        "TypeError",
+                                        "tuple indices must be integers or slices, not float",
+                                    ));
+                                }
+                                Key::Slice { lo, hi, step } => {
+                                    let sl =
+                                        ap_obj::PyObject::new(ap_obj::ObjKind::SliceObj, "slice");
+                                    let ints: Vec<Value> = [
+                                        lo.map(|x| Value::Int(ap_obj::Int::from_i64(x))),
+                                        hi.map(|x| Value::Int(ap_obj::Int::from_i64(x))),
+                                        Some(Value::Int(ap_obj::Int::from_i64(*step))),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                    *sl.slice_parts.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        ints;
+                                    Value::Obj(sl)
+                                }
+                                Key::Other(v) => v.clone(),
+                            };
+                            return match crate::interp::call_value_pub(
+                                &interp_rc,
+                                &Value::Obj(bm),
+                                &[kv],
+                                &[],
+                            ) {
+                                Ok(v) => Ok(v),
+                                Err(Flow::Raise(e)) => Err(Flow::Raise(e)),
+                                Err(other) => Err(other),
+                            };
+                        }
+                    }
+                }
+            }
             let vals = o
                 .attrs
                 .lock()
@@ -929,6 +1010,49 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             crate::buffers::mv_subscript(&st, obj, key)
         }
         (Value::Obj(o), _k) if o.kind == ap_obj::ObjKind::UserInstance => {
+            // gh #222: a USER __getitem__ on the class answers BEFORE payload
+            // delegation (CPython tp_subscript is the subclass slot —
+            // EntryPoints.__getitem__(str) over its tuple payload). Classes
+            // without __getitem__ (AttrsClass payloads) miss the lookup and
+            // take the payload path unchanged.
+            if let Some(t) = {
+                let tr = o
+                    .type_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .and_then(|w| w.upgrade());
+                match tr {
+                    Some(t) => Some(t),
+                    None => o.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                }
+            } {
+                if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
+                    if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
+                        if let Some(interp) = crate::builtins_modules::current_interp() {
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((gowner, obj.clone(), false));
+                            let r = crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop();
+                            return r;
+                        }
+                        return crate::interp::call_value_pub3(
+                            &gf,
+                            &[obj.clone(), key.clone()],
+                        );
+                    }
+                }
+            }
             // T1-d (attr/_make.py): builtin-backed subclass instances carry
             // __ap_tuple_payload__ — subscript/iteration delegate to it
             // (AttrsClass instances ARE tuples).
@@ -940,9 +1064,81 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
             {
                 return subscript_get(&p, key);
             }
+            // gh #249: a bytes-SUBCLASS instance (UserInstance carrying the
+            // __ap_bytes__ payload) subscripts through the payload (CPython:
+            // bytes.__getitem__ of the C layout; index -> int, slice ->
+            // bytes... CPython returns bytes for slices on subclasses).
+            if let Some(Value::Bytes(b)) = o
+                .attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&Value::Str(PyString::new("__ap_bytes__")))
+            {
+                return subscript_get(&Value::Bytes(b.clone()), key);
+            }
             // T2 (pygments _TokenType / traceback StackSummary): tuple- and
             // list-derived instances subscript through their backing builtin.
+            // gh #222: a SUBCLASS __getitem__ override wins first (CPython
+            // tp_subscript is the subclass slot) — EntryPoints.__getitem__
+            // (importlib.metadata) answers str names via select(); the
+            // backing-tuple fast path bypassed it entirely.
             if crate::classes::is_tuple_derived_instance(obj) {
+                if let Some(t) = {
+                    // gh #222: builtin-backed subclass instances may carry the
+                    // USER class in class_ref (type_ref can hold the builtin
+                    // base); consult both.
+                    let g = match obj {
+                        Value::Obj(o) => {
+                            let tr = o
+                                .type_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone()
+                                .and_then(|w| w.upgrade());
+                            match tr {
+                                Some(t) => Some(t),
+                                None => {
+                                    let cr = o
+                                        .class_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone();
+                                    cr
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    g
+                } {
+                    if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
+                        if matches!(&gf, Value::Obj(fo)
+                            if fo.kind == ap_obj::ObjKind::Function)
+                        {
+                            if let Some(interp) = crate::builtins_modules::current_interp() {
+                                interp
+                                    .super_stack
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push((gowner, obj.clone(), false));
+                                let r = crate::interp::call_value_pub3(
+                                    &gf,
+                                    &[obj.clone(), key.clone()],
+                                );
+                                interp
+                                    .super_stack
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .pop();
+                                return r;
+                            }
+                            return crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                        }
+                    }
+                }
                 return subscript_get(
                     &Value::Tuple(crate::classes::tuple_backing_or_new(obj)),
                     key,
@@ -1071,10 +1267,34 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 // (typing._overload_registry = defaultdict(
                                 // partial(defaultdict, dict)) depends on it).
                                 // Misses without the hook raise KeyError.
-                                if let Some((mf, _)) = t.lookup_with_owner("__missing__") {
+                                // gh #222: stage the super context like the
+                                // __getitem__ arm above — FreezableDefaultDict
+                                // (importlib.metadata) calls zero-arg super()
+                                // inside __missing__; an unstaged context died
+                                // with "super(): no arguments".
+                                if let Some((mf, mowner)) = t.lookup_with_owner("__missing__") {
                                     if matches!(&mf, Value::Obj(fo)
                                         if fo.kind == ap_obj::ObjKind::Function)
                                     {
+                                        if let Some(interp) =
+                                            crate::builtins_modules::current_interp()
+                                        {
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .push((mowner, obj.clone(), false));
+                                            let r = crate::interp::call_value_pub3(
+                                                &mf,
+                                                &[obj.clone(), key.clone()],
+                                            );
+                                            interp
+                                                .super_stack
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .pop();
+                                            return r;
+                                        }
                                         return crate::interp::call_value_pub3(
                                             &mf,
                                             &[obj.clone(), key.clone()],
@@ -1090,9 +1310,33 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     }
                 }
                 // 02.03 user __getitem__ (S-03-23 read side).
-                if let Some((gf, _)) = t.lookup_with_owner("__getitem__") {
+                // gh #222: stage the super context like the __missing__/dict
+                // arm above — importlib.metadata._adapters.Message.__getitem__
+                // calls zero-arg super().__getitem__; an unstaged context died
+                // with "super(): no arguments".
+                if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
                     if matches!(&gf, Value::Obj(fo) if fo.kind == ap_obj::ObjKind::Function) {
-                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
+                        if let Some(interp) = crate::builtins_modules::current_interp() {
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((gowner, obj.clone(), false));
+                            let r = crate::interp::call_value_pub3(
+                                &gf,
+                                &[obj.clone(), key.clone()],
+                            );
+                            interp
+                                .super_stack
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop();
+                            return r;
+                        }
+                        return crate::interp::call_value_pub3(
+                            &gf,
+                            &[obj.clone(), key.clone()],
+                        );
                     }
                 }
             }
@@ -1146,7 +1390,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
 
 /// A-4 item 1: observable type name for dict-key errors — bytearray Objs
 /// report 'bytearray', not the Opaque fallback 'object'.
-pub(crate) fn key_type_name(v: &Value) -> String {
+pub fn key_type_name(v: &Value) -> String {
     if let Value::Obj(o) = v {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "bytearray" {
             return "bytearray".to_string();
@@ -1750,6 +1994,140 @@ pub fn builtin_method_routed(name: &str) -> bool {
     )
 }
 
+/// gh #86: Levenshtein distance capped at `max` (early-out on rows all >max).
+fn lev_lte(a: &str, b: &str, max: usize) -> bool {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.len().abs_diff(bv.len()) > max {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    for (i, &ca) in av.iter().enumerate() {
+        let mut cur = vec![i + 1; bv.len() + 1];
+        for (j, &cb) in bv.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        if cur.iter().min().map_or(true, |m| *m > max) {
+            return false;
+        }
+        prev = cur;
+    }
+    prev[bv.len()] <= max
+}
+
+/// gh #86: bind `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` keyword args into positional slots, reproducing CPython's exact
+/// TypeErrors (arity, name/position duplication, duplicate keyword, and the
+/// unexpected-keyword text with the 3.12+ did-you-mean suggestion).
+pub fn bind_codec_kwargs(
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<Vec<Value>, Flow> {
+    let total = args.len() + kwargs.len();
+    if total > 2 {
+        let kind = if args.is_empty() {
+            "keyword arguments"
+        } else {
+            "arguments"
+        };
+        return Err(raise(
+            "TypeError",
+            format!("{name}() takes at most 2 {kind} ({total} given)"),
+        ));
+    }
+    let slots = ["encoding", "errors"];
+    let mut bound: [Option<Value>; 2] = [None, None];
+    for (idx, v) in args.iter().enumerate().take(2) {
+        bound[idx] = Some(v.clone());
+    }
+    for (k, v) in kwargs {
+        let slot = match k.as_str() {
+            "encoding" => 0usize,
+            "errors" => 1usize,
+            other => {
+                let sugg = slots
+                    .iter()
+                    .find(|s| lev_lte(other, s, 2))
+                    .map(|s| format!(". Did you mean '{s}'?"))
+                    .unwrap_or_default();
+                return Err(raise(
+                    "TypeError",
+                    format!("{name}() got an unexpected keyword argument '{other}'{sugg}"),
+                ));
+            }
+        };
+        if bound[slot].is_some() {
+            // occupied by a POSITIONAL arg = name+position collision; by an
+            // earlier kw = duplicate keyword (CPython's two distinct texts).
+            let is_pos = slot < args.len();
+            return Err(raise(
+                "TypeError",
+                if is_pos {
+                    format!(
+                        "argument for {name}() given by name ('{k}') and position ({})",
+                        slot + 1
+                    )
+                } else {
+                    format!("got multiple values for keyword argument '{k}'")
+                },
+            ));
+        }
+        bound[slot] = Some(v.clone());
+    }
+    // Emit up to the LAST bound slot; an unset encoding with errors set
+    // (decode(errors='replace')) is carried as Value::None, which every
+    // downstream arm reads as "absent/default".
+    let mut merged: Vec<Value> = Vec::with_capacity(2);
+    match (bound[0].take(), bound[1].take()) {
+        (Some(v), None) => merged.push(v),
+        (Some(v0), Some(v1)) => {
+            merged.push(v0);
+            merged.push(v1);
+        }
+        (None, Some(v1)) => {
+            merged.push(Value::None);
+            merged.push(v1);
+        }
+        (None, None) => {}
+    }
+    Ok(merged)
+}
+
+/// gh #86: CPython's `bytes.decode(encoding, errors)` / `str.encode(encoding,
+/// errors)` binding for keyword args. The v0 arms below read the handler
+/// positionally ONLY, so `errors='replace'` as a KEYWORD silently ran strict
+/// (the decoder arms in mbc.rs are handler-aware but never saw the handler).
+/// This merges kwargs into the positional slots AFTER reproducing CPython's
+/// exact TypeErrors (arity, name/position duplication, unexpected-keyword
+/// with the 3.12+ did-you-mean suggestion, Levenshtein <= 2 vs the two
+/// allowed names). Returns None when the receiver/name is out of scope so
+/// the caller takes the plain positional route unchanged.
+pub fn call_method_kw(
+    interp: &Interpreter,
+    obj: &Value,
+    name: &str,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Option<MResult> {
+    if kwargs.is_empty() || !matches!(name, "decode" | "encode") {
+        return call_method(interp, obj, name, args);
+    }
+    let scoped = matches!(
+        (obj, name),
+        (Value::Bytes(_), "decode") | (Value::Str(_), "encode")
+    );
+    if !scoped {
+        return call_method(interp, obj, name, args);
+    }
+    let merged = match bind_codec_kwargs(name, args, kwargs) {
+        Ok(m) => m,
+        Err(f) => return Some(Err(f)),
+    };
+    call_method(interp, obj, name, &merged)
+}
+
 pub fn call_method(
     interp: &Interpreter,
     obj: &Value,
@@ -1786,6 +2164,12 @@ pub fn call_method(
         | (Value::Bytes(_), "rstrip")
         | (Value::Bytes(_), "upper")
         | (Value::Bytes(_), "lower")
+        // gh #201: bytes pad surface — route like the other pybytes arms so
+        // methods.rs dispatch answers the same names native_attr's table does.
+        | (Value::Bytes(_), "ljust")
+        | (Value::Bytes(_), "rjust")
+        | (Value::Bytes(_), "center")
+        | (Value::Bytes(_), "zfill")
         | (Value::Bytes(_), "hex") => {
             let interp2 = crate::builtins_modules::current_interp()?;
             let mut a2: Vec<Value> = vec![obj.clone()];
@@ -1837,22 +2221,8 @@ pub fn call_method(
                 }
             })
         }
-        (Value::Str(s), "upper") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
-        (Value::Str(s), "lower") => Some(Ok(Value::Str(PyString::from_code_points(
-            s.code_points()
-                .into_iter()
-                .flat_map(|cp| match char::from_u32(cp) {
-                    Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
-                    None => vec![cp],
-                }),
-        )))),
+        (Value::Str(s), "upper") => Some(Ok(Value::Str(str_case_fast(&s, true)))),
+        (Value::Str(s), "lower") => Some(Ok(Value::Str(str_case_fast(&s, false)))),
         (Value::Str(s), "join") => {
             // fp-join-fast (fast-path 03-rollout): a list is the dominant
             // join input and needs none of the iterable protocol — read
@@ -1871,13 +2241,19 @@ pub fn call_method(
                 // the mutable-alias hazard of a joined str subclass cannot
                 // materialize (join never calls back into Python).
                 let items = l.items();
-                let mut refs: Vec<&Value> = Vec::with_capacity(items.len());
+                // perf-p06: iterate the item slice DIRECTLY (two passes:
+                // size+shape check, then write) instead of materializing a
+                // Vec<&Value> mirror first — a 48KiB join carries ~860
+                // pieces, and the mirror was a heap alloc + second copy of
+                // every pointer on the hottest row. The TypeError shape
+                // (index + type_name message) is identical.
                 let mut total = 0usize;
+                let mut all_ascii = s.is_ascii();
                 for (n, p) in items.iter().enumerate() {
                     match p {
                         Value::Str(x) => {
                             total += x.as_bytes().len();
-                            refs.push(p);
+                            all_ascii &= x.is_ascii();
                         }
                         other => {
                             return Some(Err(raise(
@@ -1891,7 +2267,7 @@ pub fn call_method(
                         }
                     }
                 }
-                return Some(Ok(str_join_writer(s, &refs, total)));
+                return Some(Ok(str_join_writer_items(s, &items, total, all_ascii)));
             }
             // Generic iterable path (unchanged): accepts generators, tuples,
             // dicts, and any user iterable via the public protocol.
@@ -2034,7 +2410,9 @@ pub fn call_method(
             Some(Ok(Value::Str(PyString::from_wtf8(out))))
         }
         // 02.03b-fix: int method surface (importlib pyc paths: .to_bytes).
-        (Value::Int(n), "to_bytes") => {
+        // gh #216: bool receivers accepted — bool IS int (True.to_bytes(1,
+        // "big") == b"\x01"). `as_int()` is the numeric view (bool -> Smi).
+        (Value::Int(_), "to_bytes") | (Value::Bool(_), "to_bytes") => {
             let len = one_arg(args)
                 .and_then(|v| v.as_int())
                 .and_then(|i| i.to_i64())
@@ -2046,7 +2424,9 @@ pub fn call_method(
                     _ => None,
                 })
                 .unwrap_or_else(|| "big".to_string());
-            let i64v = n.to_i64().unwrap_or(0);
+            // gh #216: the numeric view accepts bool receivers —
+            // True.to_bytes(1, "big") == b"\x01".
+            let i64v = obj.as_int().and_then(|n| n.to_i64()).unwrap_or(0);
             let mut out = Vec::with_capacity(len.max(0));
             match byteorder.as_str() {
                 "little" => {
@@ -2062,27 +2442,78 @@ pub fn call_method(
             }
             Some(Ok(Value::Bytes(Gc::new(out))))
         }
-        (Value::Int(n), "bit_length") => {
-            let i64v = n.to_i64().unwrap_or(0).unsigned_abs();
+        // gh #216: bit_length accepts bool receivers too (True.bit_length()
+        // == 1). `as_int()` is the numeric view; the Smi arm reproduces the
+        // CPython "bits in |v|" definition (0 -> 0, True -> 1).
+        (Value::Int(_), "bit_length") | (Value::Bool(_), "bit_length") => {
+            let i64v = obj.as_int().and_then(|n| n.to_i64()).unwrap_or(0);
+            let i64v = i64v.unsigned_abs();
             Some(Ok(Value::Int(ap_obj::Int::from_i64(
                 64 - i64v.leading_zeros() as i64,
             ))))
         }
+        // gh #216: numbers-ABC members — int/bool receivers; the read
+        // NORMALIZES TO INT (True.real == 1 with type int per oracle:
+        // `type(True.numerator) is int`). `conjugate` stays a method and
+        // returns the int (not the bool).
+        (Value::Int(_) | Value::Bool(_), "real")
+        | (Value::Int(_) | Value::Bool(_), "imag")
+        | (Value::Int(_) | Value::Bool(_), "numerator")
+        | (Value::Int(_) | Value::Bool(_), "denominator")
+        | (Value::Int(_) | Value::Bool(_), "conjugate") => {
+            let v = obj.as_int().unwrap_or_else(|| ap_obj::Int::from_i64(0));
+            let v = match name {
+                "imag" => ap_obj::Int::from_i64(0),
+                "denominator" => ap_obj::Int::from_i64(1),
+                _ => v,
+            };
+            Some(Ok(Value::Int(v)))
+        }
+        (Value::Float(x), "real") | (Value::Float(x), "conjugate") => {
+            Some(Ok(Value::Float(*x)))
+        }
+        (Value::Float(_), "imag") => Some(Ok(Value::Float(0.0))),
         (Value::Bytes(_), "from_bytes") | (Value::Int(_), "from_bytes") => None,
         (Value::Str(s), "encode") => {
-            let codec = args
-                .first()
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "utf-8".to_string());
+            // gh #186: str.encode signature (encoding='utf-8',
+            // errors='strict') — same validation family as bytes.decode.
+            if args.len() > 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "encode() takes at most 2 arguments ({} given)",
+                        args.len()
+                    ),
+                )));
+            }
+            let codec = match args.first() {
+                None => "utf-8".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "encode() argument 'encoding' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
             // Issue #13: pass the errors handler through to the mbc engine
             // (str.encode(codec, errors='replace'|'ignore'|...) on the CJK
             // codecs must NOT strict-raise).
             let errors = match args.get(1) {
+                None => "strict".to_string(),
                 Some(Value::Str(x)) => x.as_str().to_string(),
-                _ => "strict".to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "encode() argument 'errors' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
             };
             let name = codec.trim().to_ascii_lowercase().replace([' ', '-'], "_");
             if name == "utf_7" {
@@ -2282,20 +2713,69 @@ pub fn call_method(
                 let kinds: Vec<String> = args.iter().map(|v| v.type_name().to_string()).collect();
                 eprintln!("[DECDBG] args={} kinds={:?}", args.len(), kinds);
             }
-            let codec = args
-                .first()
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "utf-8".to_string());
-            let errors = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Str(x) => Some(x.as_str().to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "strict".to_string());
+            // gh #186: CPython's bytes.decode is METH_FASTCALL with the
+            // argument clinic signature (encoding='utf-8', errors='strict'):
+            // a >2-arg call raises "decode() takes at most 2 arguments (N
+            // given)"; encoding/errors accept ONLY str (exact message
+            // decode() argument 'encoding' must be str, not <type>).
+            // bind_codec_kwargs carries an UNSET encoding as Value::None
+            // (marker for "absent, later slot bound") — that marker must
+            // default, not raise; a GIVEN None still raises (probed gh186:
+            // decode(errors=None) -> must be str, not None).
+            if args.len() > 2 {
+                return Some(Err(raise(
+                    "TypeError",
+                    format!(
+                        "decode() takes at most 2 arguments ({} given)",
+                        args.len()
+                    ),
+                )));
+            }
+            let codec = match args.first() {
+                None => "utf-8".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                // bind_codec_kwargs carries an UNSET encoding (errors=
+                // given by keyword) as Value::None — that marker means
+                // "absent/default", NOT a literal None argument.
+                Some(Value::None) => "utf-8".to_string(),
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "decode() argument 'encoding' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
+            let errors = match args.get(1) {
+                None => "strict".to_string(),
+                Some(Value::Str(x)) => x.as_str().to_string(),
+                Some(Value::None) if args.first().is_none()
+                    || matches!(args.first(), Some(Value::None)) =>
+                {
+                    // marker-None in slot 0 + None slot 1 = the unset-
+                    // encoding marker case (errors= bound by keyword with
+                    // encoding absent); a GIVEN errors=None raises
+                    // (probed gh186) only when encoding was GIVEN.
+                    "strict".to_string()
+                }
+                Some(Value::None) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        "decode() argument 'errors' must be str, not None",
+                    )))
+                }
+                Some(other) => {
+                    return Some(Err(raise(
+                        "TypeError",
+                        format!(
+                            "decode() argument 'errors' must be str, not {}",
+                            value_py_type_name(other)
+                        ),
+                    )))
+                }
+            };
             Some(decode_bytes_err(b, &codec, &errors))
         }
         (Value::List(l), "append") => {
@@ -2333,11 +2813,30 @@ pub fn call_method(
             // tuples) falls through to the generic arm UNCHANGED — its
             // exact TypeError texts are gate-pinned.
             use crate::sortcmp::Homog;
+            // P08 Smi fast path FIRST: unboxed storage means every element
+            // is `Value::Int(Int::Smi)` by the 02.09c write-gate invariant
+            // (bools/Bigs demote on write) — Homog::AllInt with an all-Smi
+            // payload is PROVEN without a boxing pass. Sort the raw i64
+            // array (no Value materialization anywhere; distinct i64s are
+            // totally ordered so an unstable sort is observationally
+            // identical — equal elements are the same value) and swap the
+            // storage back in one lock acquisition. This skips BOTH the
+            // double boxed materialization below AND the comparator
+            // entirely.
+            if let Some(mut raw) = l.raw_smi_snapshot() {
+                raw.sort_unstable();
+                l.replace_smi_raw(raw);
+                return Some(Ok(Value::None));
+            }
+            // P08: ONE materialization. The old body did `l.items()` for
+            // the classify pass, dropped it, then `l.items().to_vec()` —
+            // for an unboxed list EACH acquisition materializes a full
+            // boxed snapshot, so every sort paid the boxing twice.
             let items_snap = l.items();
             match crate::sortcmp::classify(&items_snap) {
                 Homog::AllInt | Homog::AllStr | Homog::AllFloat | Homog::MixedNumeric => {
+                    let mut items = items_snap.to_vec();
                     drop(items_snap);
-                    let mut items = l.items().to_vec();
                     let cmp = match crate::sortcmp::classify(&items) {
                         Homog::AllInt => crate::sortcmp::SortCmp::RawInt,
                         Homog::AllStr => crate::sortcmp::SortCmp::RawStr,
@@ -2360,10 +2859,10 @@ pub fn call_method(
                     if let Some(f) = cmp_err {
                         return Some(Err(f));
                     }
-                    l.clear();
-                    for it in items {
-                        l.append(it);
-                    }
+                    // P08: one-lock rebuild (was clear + N×append = N+1
+                    // lock acquisitions). Boxed arm: the sorted Vec<Value>
+                    // IS the new storage.
+                    l.replace_items(items);
                     return Some(Ok(Value::None));
                 }
                 crate::sortcmp::Homog::Other => {
@@ -2564,7 +3063,10 @@ pub fn call_method(
         (Value::Dict(d), "get") => {
             let k = one_arg(args)?.clone();
             let dv = args.get(1).cloned().unwrap_or(Value::None);
-            Some(Ok(d.get(&k).unwrap_or(dv)))
+            // gh #266: the composed route shares the raise-carrying
+            // terminal — the raw Dict::get swallow answered the default
+            // for an unhashable key.
+            Some(crate::methods::dict_get_terminal(d, &k, &dv))
         }
         (Value::Dict(d), "pop") => {
             let k = one_arg(args)?;
@@ -2645,9 +3147,16 @@ pub fn call_method(
                 None => Some(Err(raise("KeyError", format!("{k:?}")))),
             }
         }
-        (Value::Dict(d), "__contains__") => {
+        (Value::Dict(_), "__contains__") => {
             let k = one_arg(args)?;
-            Some(Ok(Value::Bool(d.get(k).is_some())))
+            // Issue #83: route through the SAME membership engine as the
+            // `k in d` op (interp::contains Dict arm: hash-once, strict
+            // zero-mint probes, borrowed identity scan, CPython's exact
+            // dict-key TypeError text — the old arm called d.get(k),
+            // cloning the whole value handle per probe AND silently
+            // swallowing unhashable keys CPython raises for; parity with
+            // the `in` operator is now by construction).
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
         (Value::Tuple(t), "__len__") => {
@@ -2666,13 +3175,117 @@ pub fn call_method(
     r
 }
 
-/// fp-join-fast: the shared pre-sized writer for `str.join`. Both the
-/// homogeneous-list fast path and the generic iterable path hand it the
-/// same borrowed pieces, so output bytes cannot diverge between them.
-fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+/// fp-ascii-fast (issue #136): `str.upper`/`str.lower` with a pure-ASCII
+/// guard. An all-ASCII payload (cheap `is_ascii` byte scan) maps byte-wise
+/// with no `Vec<u32>` code-point materialization — CPython's ASCII case
+/// maps are exactly `to_ascii_{upper,lower}` (ASCII has no special-case
+/// expansions). Every non-ASCII input (latin-1 accents, astral pairs, lone
+/// surrogates) keeps the B2/F1 surrogate-exact code-point walk unchanged,
+/// because only that walk can represent U+D800..U+DFFF in a Rust `char`.
+fn str_case_fast(s: &Gc<PyString>, upper: bool) -> Gc<PyString> {
+    if s.is_ascii() {
+        // O(1) repr check — an Ascii payload is pure ASCII (all bytes
+        // < 0x80) by construction, and its code points are its bytes.
+        let text = s.as_str(); // Ascii repr: a `str` by construction
+        let mapped: String = if upper {
+            text.to_ascii_uppercase()
+        } else {
+            text.to_ascii_lowercase()
+        };
+        return PyString::new(mapped);
+    }
+    PyString::from_code_points(s.code_points().into_iter().flat_map(|cp| {
+        match char::from_u32(cp) {
+            Some(c) if upper => c.to_uppercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            Some(c) => c.to_lowercase().map(|c| c as u32).collect::<Vec<u32>>(),
+            None => vec![cp],
+        }
+    }))
+}
+
+/// gh #186: the PYTHON type name of a value for argument-clinic error text
+/// (`type(v).__name__`). Static values use the fast path; Obj values report
+/// through PyObject::type_name (user classes named, probed CPython text
+/// "must be str, not Weird").
+pub fn value_py_type_name(v: &Value) -> String {
+    match v {
+        // gh #186 probe: the arg-clinic text prints None as "None", not the
+        // type name "NoneType".
+        Value::None => "None".to_string(),
+        Value::Obj(o) => o.type_name(),
+        other => other.type_name().to_string(),
+    }
+}
+
+/// fp-join-fast (perf-p06): the LIST-path writer. Takes the item slice
+/// behind the ItemsRef guard directly plus the caller-computed total byte
+/// length and all-ASCII verdict (one pass computed both), so the join pays
+/// no Vec<&Value> mirror alloc and no second ASCII scan. Byte output is
+/// identical to `str_join_writer`'s lanes: the ASCII lane writes the same
+/// pre-sized String, the general lane the same WTF-8 buffer.
+fn str_join_writer_items(
+    sep: &Gc<PyString>,
+    items: &[Value],
+    total: usize,
+    all_ascii: bool,
+) -> Value {
+    if all_ascii {
+        // issue #98 lane: every piece + sep proven ASCII — no surrogate is
+        // constructible, so skip the from_wtf8 UTF-8 validation. new_ascii
+        // pins the already-established fact (skips `new`'s full-buffer
+        // is_ascii rescan — a third pass over a 1MiB join).
+        let sep_s = sep.as_str();
+        let mut out = String::with_capacity(total + sep_s.len() * items.len().saturating_sub(1));
+        for (n, piece) in items.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        return Value::Str(PyString::new_ascii(out));
+    }
     // B2/F1 step 11: pieces are WTF-8 BYTES (a piece may carry a lone
-    // surrogate; a `&str` cannot). Every non-surrogate piece lands
+    // surrogate; a `str` cannot). Every non-surrogate piece lands
     // byte-identical to the old writer.
+    let sep_b = sep.as_bytes();
+    let mut out = Vec::with_capacity(total + sep_b.len() * items.len().saturating_sub(1));
+    for (n, piece) in items.iter().enumerate() {
+        if n > 0 {
+            out.extend_from_slice(sep_b);
+        }
+        if let Value::Str(x) = piece {
+            out.extend_from_slice(x.as_bytes());
+        }
+    }
+    Value::Str(PyString::from_wtf8(out))
+}
+
+/// fp-join-fast: the shared pre-sized writer for `str.join` (GENERIC
+/// iterable path: generators/tuples/dicts/user iterables via collect).
+/// The homogeneous-list path uses `str_join_writer_items` (no mirror Vec).
+/// Byte output of the two writers is identical for identical pieces.
+fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value {
+    let sep_s = sep.as_str();
+    let ascii = sep.is_ascii()
+        && parts
+            .iter()
+            .all(|p| matches!(p, Value::Str(x) if x.is_ascii()));
+    if ascii {
+        let mut out = String::with_capacity(total + sep_s.len() * parts.len().saturating_sub(1));
+        for (n, piece) in parts.iter().enumerate() {
+            if n > 0 {
+                out.push_str(sep_s);
+            }
+            if let Value::Str(x) = piece {
+                out.push_str(x.as_str());
+            }
+        }
+        // perf-p06: the lane PROVED sep + every piece ASCII; new_ascii
+        // skips `new`'s redundant full-buffer is_ascii rescan.
+        return Value::Str(PyString::new_ascii(out));
+    }
     let sep = sep.as_bytes();
     let mut out = Vec::with_capacity(total + sep.len() * parts.len().saturating_sub(1));
     for (n, piece) in parts.iter().enumerate() {
@@ -2688,6 +3301,8 @@ fn str_join_writer(sep: &Gc<PyString>, parts: &[&Value], total: usize) -> Value 
 
 /// B2/F1 step 11: first byte offset of `needle` in `hay` (WTF-8 safe — the
 /// needle is a valid sequence, so a match never starts mid-code-point).
+/// fp-ascii-fast (issue #136): memchr's SIMD finders answer the same
+/// offsets as the old byte-at-a-time window scan.
 fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -2695,7 +3310,10 @@ fn find_first_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+    if needle.len() == 1 {
+        return memchr::memchr(needle[0], hay);
+    }
+    memchr::memmem::find(hay, needle)
 }
 
 fn one_arg(args: &[Value]) -> Option<&Value> {
@@ -2854,7 +3472,22 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 out.push(x as char);
             } else if errors == "replace" {
                 out.push('\u{fffd}');
-            } else if errors != "ignore" && errors != "backslashreplace" {
+            } else if errors == "backslashreplace" {
+                // gh #186: decode backslashreplace emits \xNN PER BYTE.
+                out.push_str(&format!("\\x{:02x}", x));
+            } else if errors != "ignore" {
+                // gh #186 probe: an unknown handler name raises LookupError
+                // at the first error (CPython:
+                // "unknown error handler name '<name>'").
+                if !matches!(
+                    errors,
+                    "replace" | "backslashreplace" | "ignore" | "surrogateescape" | "surrogatepass"
+                ) {
+                    return Err(raise(
+                        "LookupError",
+                        format!("unknown error handler name '{errors}'"),
+                    ));
+                }
                 return Err(raise(
                     "UnicodeDecodeError",
                     format!("'ascii' codec can't decode byte 0x{:02x}", x),
@@ -3075,7 +3708,7 @@ pub fn encode_str(s: &[u8], codec: &str) -> MResult {
 }
 /// The type name of the first unhashable element reachable in a tuple/list
 /// (CPython's dict-key error scans members; V043 pins tuple-with-list).
-fn first_unhashable_type(key: &Value) -> Option<String> {
+pub fn first_unhashable_type(key: &Value) -> Option<String> {
     match key {
         Value::Tuple(t) => {
             for e in &t.0 {
@@ -3100,5 +3733,35 @@ fn first_unhashable_type(key: &Value) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+/// gh #266: the SHARED terminal for every `d.get(key[, default])` dispatch
+/// route (tree fused issue-#39 arm, bytecode LoadAttrCall fast arm, tier-1
+/// jit_hook seam, and the composed call_method pydict-get arm). CPython's
+/// `dict.get` hashes the key via PyObject_Hash and RAISES on unhashable
+/// keys with the dict-key phrasing (same surface as `k in d` — V043's
+/// outer/inner split: outer = the key's own type, inner = the first
+/// unhashable member for tuples/lists). The old routes called
+/// `PyDict::get` raw, whose `hash_of` Err -> None contract silently
+/// answered the DEFAULT for an unhashable key. Hashable keys are
+/// bit-identical to `d.get(&k).unwrap_or(dv)` (same probe, same answer);
+/// the raise is the only behavioral change. ap_obj::PyException::unhashable_dict_key
+/// formats the exact CPython text.
+pub fn dict_get_terminal(d: &ap_obj::dict::PyDict, key: &Value, default: &Value) -> Result<Value, Flow> {
+    match ap_obj::ops::hash(key) {
+        Ok(h) => Ok(d.get_hashed(key, h as u64).unwrap_or_else(|| default.clone())),
+        Err(e) if e.class == "TypeError" => {
+            let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
+            Err(raise(
+                "TypeError",
+                format!(
+                    "cannot use '{}' as a dict key (unhashable type: '{}')",
+                    key_type_name(key),
+                    inner
+                ),
+            ))
+        }
+        Err(e) => Err(Flow::from_py(e)),
     }
 }

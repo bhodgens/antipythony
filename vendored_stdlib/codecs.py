@@ -19,7 +19,42 @@ except ImportError as why:
 
 # s037: CPython's codecs.encode/decode are the HELPER forms (bytes-only /
 # str-only results via the codec registry), not the raw _codecs tuples.
-def encode(input, encoding='utf-8', errors='strict'):
+def encode(*args, **kwargs):
+    # gh #186: CPython's codecs.encode/decode are native arg-clinic
+    # builtins — their arity/type errors differ from the Python-function
+    # binder's, so the signature is (*args, **kwargs) with the exact
+    # texts (probed vs 3.14.7): "encode() takes at most 3 arguments
+    # (N given)" / "missing required argument 'obj' (pos 1)" and the
+    # str-only encoding/errors clinic messages.
+    if kwargs:
+        for k in kwargs:
+            if k not in ('obj', 'encoding', 'errors'):
+                raise TypeError(
+                    "encode() got an unexpected keyword argument '%s'" % k)
+    if len(args) > 3:
+        raise TypeError('encode() takes at most 3 arguments (%d given)'
+                        % len(args))
+    if not args:
+        raise TypeError("encode() missing required argument 'obj' (pos 1)")
+    input = args[0]
+    if len(args) > 1 and 'encoding' in kwargs:
+        raise TypeError("argument for encode() given by name ('encoding') and "
+                        "position (2)")
+    if len(args) > 2 and 'errors' in kwargs:
+        raise TypeError("argument for encode() given by name ('errors') and "
+                        "position (3)")
+    encoding = args[1] if len(args) > 1 else kwargs.get('encoding', 'utf-8')
+    errors = args[2] if len(args) > 2 else kwargs.get('errors', 'strict')
+    if encoding is None:
+        raise TypeError("encode() argument 'encoding' must be str, not None")
+    if not isinstance(encoding, str):
+        raise TypeError("encode() argument 'encoding' must be str, not %s"
+                        % type(encoding).__name__)
+    if errors is None:
+        raise TypeError("encode() argument 'errors' must be str, not None")
+    if not isinstance(errors, str):
+        raise TypeError("encode() argument 'errors' must be str, not %s"
+                        % type(errors).__name__)
     # APX issue #13/s037: CPython's codecs.encode returns BARE bytes/str
     # (the CodecInfo entry is a native builtin returning one value), while
     # our registry entries return (bytes, len) tuples. Unwrap tuples.
@@ -28,7 +63,37 @@ def encode(input, encoding='utf-8', errors='strict'):
         return r[0]
     return r
 
-def decode(input, encoding='utf-8', errors='strict'):
+def decode(*args, **kwargs):
+    # gh #186: native arg-clinic arity/type texts (see encode above).
+    if kwargs:
+        for k in kwargs:
+            if k not in ('obj', 'encoding', 'errors'):
+                raise TypeError(
+                    "decode() got an unexpected keyword argument '%s'" % k)
+    if len(args) > 3:
+        raise TypeError('decode() takes at most 3 arguments (%d given)'
+                        % len(args))
+    if not args:
+        raise TypeError("decode() missing required argument 'obj' (pos 1)")
+    input = args[0]
+    if len(args) > 1 and 'encoding' in kwargs:
+        raise TypeError("argument for decode() given by name ('encoding') and "
+                        "position (2)")
+    if len(args) > 2 and 'errors' in kwargs:
+        raise TypeError("argument for decode() given by name ('errors') and "
+                        "position (3)")
+    encoding = args[1] if len(args) > 1 else kwargs.get('encoding', 'utf-8')
+    errors = args[2] if len(args) > 2 else kwargs.get('errors', 'strict')
+    if encoding is None:
+        raise TypeError("decode() argument 'encoding' must be str, not None")
+    if not isinstance(encoding, str):
+        raise TypeError("decode() argument 'encoding' must be str, not %s"
+                        % type(encoding).__name__)
+    if errors is None:
+        raise TypeError("decode() argument 'errors' must be str, not None")
+    if not isinstance(errors, str):
+        raise TypeError("decode() argument 'errors' must be str, not %s"
+                        % type(errors).__name__)
     r = lookup(encoding).decode(input, errors)
     if isinstance(r, tuple):
         return r[0]
