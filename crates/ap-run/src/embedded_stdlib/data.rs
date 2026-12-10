@@ -77,6 +77,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("asyncio.unix_events", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/unix_events.py"))),
     ("asyncio.windows_events", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/windows_events.py"))),
     ("asyncio.windows_utils", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/asyncio/windows_utils.py"))),
+    ("base64", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/base64.py"))),
     ("base64_cli_face", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/base64_cli_face.py"))),
     ("bdb", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/bdb.py"))),
     ("brotli", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/brotli.py"))),
@@ -418,6 +419,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("subprocess", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/subprocess.py"))),
     ("sysconfig", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__init__.py"))),
     ("sysconfig.__main__", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__main__.py"))),
+    ("tempfile", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/tempfile.py"))),
     ("textwrap", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/textwrap.py"))),
     ("threading", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/threading.py"))),
     ("timeit", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/timeit.py"))),
@@ -494,4 +496,4 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
 ];
 
 /// Store stats (mirrored in docs/aot-stdlib-embed.md).
-pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 479;
+pub const EMBEDDED_STDLIB_FILE_COUNT: usize = 482;

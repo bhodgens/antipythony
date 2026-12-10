@@ -797,13 +797,22 @@ pub(crate) enum LoaderPick {
 /// `__doc__`; comments don't reach the IR so a first-stmt string literal IS
 /// the docstring.
 pub(crate) fn module_docstring(compiled: &Compiled) -> Option<String> {
-    for item in compiled.module.items.first() {
-        if let ap_ir::Item::Stmt(ap_ir::Stmt::ExprStmt(e)) = item {
-            if let ap_ir::Expr::LitStr(doc) = e {
-                return Some(doc.clone());
+    // The module item list leads with a T2 traceback `Line` marker per
+    // top-level statement (lower_stmt_list), so the docstring ExprStmt sits
+    // at items[1], not items[0]. Scan past leading Line markers only — the
+    // FIRST non-Line item must be the ExprStmt(LitStr), else there is no
+    // docstring (CPython: any leading string literal IS __doc__).
+    for item in compiled.module.items.iter() {
+        match item {
+            ap_ir::Item::Stmt(ap_ir::Stmt::Line(_)) => continue,
+            ap_ir::Item::Stmt(ap_ir::Stmt::ExprStmt(e)) => {
+                if let ap_ir::Expr::LitStr(doc) = e {
+                    return Some(doc.clone());
+                }
+                return None;
             }
+            _ => return None,
         }
-        break;
     }
     None
 }
@@ -843,13 +852,11 @@ pub(crate) fn finalize_module_face(
         match loader {
             LoaderPick::Frozen => {
                 // CPython os.__loader__ IS the FrozenImporter class object.
-                let _ = ns.set(
-                    s("__loader__"),
-                    crate::builtins::interned_type(
-                        crate::builtins_modules::current_interp().as_ref(),
-                        "FrozenImporter",
-                    ),
-                );
+                let v = match crate::builtins_modules::current_interp() {
+                    Some(interp) => crate::builtins::interned_type(&interp, "FrozenImporter"),
+                    None => Value::None,
+                };
+                let _ = ns.set(s("__loader__"), v);
             }
             LoaderPick::Extension => {
                 let l = PyObject::new(ap_obj::ObjKind::Namespace, "ExtensionFileLoader");
@@ -985,7 +992,7 @@ fn load_into_target(
             let _ = ns.set(s("__doc__"), Value::None);
         }
     }
-    finalize_module_face(ns, name, Some(file), LoaderPick::Source, true, true, doc);
+    finalize_module_face(&ns, name, Some(file), LoaderPick::Source, true, true, doc);
     // T3 (pydantic __init__ module-level `_dynamic_imports` dict literal
     // reads __spec__.parent at BODY-execution time): CPython's module
     // loader sets module.__spec__ BEFORE the body runs, so the name is a
@@ -1304,6 +1311,10 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // PathDistribution/...); the native six-marker stub must not
         // shadow any of it.
         | "importlib.metadata"
+        // gh #327 3a: base64 — the vendored base64.py _b32*/_b85*/_a85*
+        // constant tables + helpers (26 names) fill the native face
+        // (name-gated; the native callables keep their dispatch slots).
+        | "base64"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             // gh #222: insert BEFORE augmenting — the vendored metadata body
@@ -2934,7 +2945,14 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         .unwrap_or_default();
                     format!("{}: {arg0}", exc.class)
                 }
-                other => format!("{other:?}"),
+                other => match other {
+                    Flow::Next => "Next".to_string(),
+                    Flow::Break => "Break".to_string(),
+                    Flow::Continue => "Continue".to_string(),
+                    Flow::Return(_) => "Return(..)".to_string(),
+                    Flow::YieldBack(_) => "YieldBack(..)".to_string(),
+                    Flow::Raise(_) => "Raise(..)".to_string(),
+                },
             };
             eprintln!(
                 "[AUGFAIL] augment {name}: vendored body failed ({msg}); \

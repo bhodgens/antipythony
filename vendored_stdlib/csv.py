@@ -34,6 +34,12 @@ __all__ = [
 ]
 
 
+QUOTE_ALL = 1
+QUOTE_MINIMAL = 0
+QUOTE_NONNUMERIC = 2
+QUOTE_NONE = 3
+
+
 class Error(Exception):
     pass
 
@@ -57,9 +63,16 @@ class Dialect:
         raise NotImplementedError
 
 
-excel = Dialect
-excel_tab = Dialect(delimiter="\t")
-unix_dialect = Dialect(lineterminator="\n")
+class excel(Dialect):
+    pass
+
+
+class excel_tab(excel):
+    delimiter = "\t"
+
+
+class unix_dialect(excel):
+    lineterminator = "\n"
 
 
 def reader(csvfile, dialect="excel", **fmtparams):
@@ -183,12 +196,6 @@ def register_dialect(name, dialect=None, **fmtparams):
 
 def unregister_dialect(name):
     return None
-
-
-QUOTE_ALL = 1
-QUOTE_MINIMAL = 0
-QUOTE_NONNUMERIC = 2
-QUOTE_NONE = 3
 
 
 class Sniffer:

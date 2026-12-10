@@ -1090,6 +1090,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
     if matches!(
         name,
         "posixpath" | "genericpath" | "stat" | "keyword" | "linecache" | "collections" | "string"
+            // gh #327 3a: base64 - the vendored CPython base64.py _b32*/
+            // _b85*/_a85* constant tables + helpers (26 names) fill the
+            // native face (name-gated copy; the native callables keep their
+            // slots - b32encode dispatches the marker).
+            | "base64"
             // W110 (T2): functools.WRAPPER_ASSIGNMENTS must carry
             // '__wrapped__' (vendored copy) or inspect.unwrap breaks on
             // pytest's FixtureFunctionDefinition → signature lookups die.
@@ -1168,22 +1173,44 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     let _ = ns.set(s("__spec__"), Value::None);
     let _ = ns.set(s("__loader__"), Value::None);
     // gh #327 Class 2: the loader-face dunders CPython's C-accel modules
-    // actually carry (measured vs /opt/homebrew/bin/python3.14): __doc__ is
-    // a REAL str, __loader__ an ExtensionFileLoader instance, __file__ a str
-    // path label (the vendored .py label the rest of the import machinery
-    // already reports for these faces). No __cached__/__builtins__ (native
-    // faces never exec). Idempotent per-dunder inside finalize_module_face.
+    // actually carry (measured vs /opt/homebrew/bin/python3.14). The
+    // pre-set None sentinels above are placeholders — REPLACE (not
+    // setdefault) __loader__/__file__/__doc__ here: finalize_module_face's
+    // setdefault would keep the Nones and the oracle rows diverge.
+    // Face shapes (oracle truth table):
+    // - os: FROZEN (loader = FrozenImporter type, __file__ str path,
+    //   __builtins__ dict present — sys.stdlib_module_names faces).
+    // - everything else: C-accel EXTENSION (loader = ExtensionFileLoader
+    //   instance, __file__ str label, no __builtins__).
+    // CPython 3.14 ships json + re as PURE-PYTHON packages (Lib/json,
+    // Lib/re) — their top-level module faces are SourceFileLoader faces
+    // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
+    // C accelerators are separate faces.)
+    let source_backed = matches!(name, "json" | "re");
+    let frozen = name == "os";
+    let file_label = if frozen {
+        format!(
+            "{}/libpython3.14.dylib",
+            crate::embedded_stdlib::build_time_vendored_dir()
+        )
+    } else {
+        format!("{}/{}.py", crate::embedded_stdlib::build_time_vendored_dir(), name)
+    };
+    let _ = ns.pop(&s("__loader__"));
+    let _ = ns.pop(&s("__file__"));
     crate::importer::finalize_module_face(
         &ns,
         name,
-        Some(&format!(
-            "{}/{}.py",
-            crate::embedded_stdlib::build_time_vendored_dir(),
-            name
-        )),
-        crate::importer::LoaderPick::Extension,
-        false,
-        false,
+        Some(&file_label),
+        if frozen {
+            crate::importer::LoaderPick::Frozen
+        } else if source_backed {
+            crate::importer::LoaderPick::Source
+        } else {
+            crate::importer::LoaderPick::Extension
+        },
+        source_backed,
+        frozen || source_backed,
         native_module_doc(name).map(|d| d.to_string()),
     );
     (m, ns)

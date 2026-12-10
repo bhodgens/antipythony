@@ -1463,6 +1463,40 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         )),
         Some(Value::Str(s)) => parse_float_str(s.as_str()),
         Some(Value::Bytes(b)) => parse_float_str(&String::from_utf8_lossy(b)),
+        // gh #327 3a: objects with __float__ (Fraction/Decimal instances in
+        // vendored statistics._convert; CPython float(x) consults __float__).
+        Some(Value::Obj(o)) => {
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                match crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+                {
+                    Some((f, _)) => {
+                        let fargs = [args.first().unwrap().clone()];
+                        return crate::interp::call_value_pub(&interp, &f, &fargs, &[])
+                            .and_then(|v| match v {
+                                Value::Float(x) => Ok(Value::Float(x)),
+                                Value::Int(i) => ap_obj::ops::int_to_f64_exact(&i)
+                                    .map(Value::Float)
+                                    .map_err(Flow::from_py),
+                                other => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__float__ returned non-float (type '{}')",
+                                        other.type_name()
+                                    ),
+                                )),
+                            });
+                    }
+                    None => {}
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "float() argument must be a string or a real number, not '{}'",
+                    o.type_name()
+                ),
+            ))
+        }
         Some(other) => Err(raise(
             "TypeError",
             format!(
@@ -2017,7 +2051,11 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             None => Value::Int(Int::Smi(0)),
         };
         for item in &items {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            // gh #327 3a: eval_binop (not the object-level ops::binop) —
+            // sum() must dispatch user __radd__/__add__ slots (statistics
+            // sums Fractions with an int start: 0 + Fraction needs
+            // Fraction.__radd__, which ops::binop never consults).
+            acc = crate::interp::eval_binop(&acc, ap_ir::BinOp::Add, item)?;
         }
         return Ok(acc);
     }
@@ -2083,7 +2121,8 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
                 "sum() can't sum strings [use ''.join(seq) instead]",
             ));
         }
-        acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        // gh #327 3a: eval_binop — see the generator arm above (__radd__).
+        acc = crate::interp::eval_binop(&acc, ap_ir::BinOp::Add, &item)?;
     }
     Ok(acc)
 }

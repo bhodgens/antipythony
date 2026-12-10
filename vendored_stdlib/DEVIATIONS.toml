@@ -1487,6 +1487,14 @@ deviated_sha256 = "f2b2ba7497fd02d13abcfc2a98099283a94b09e8b4f2c1c822ecacde3bec3
 note = ""
 
 [[file]]
+path = "base64.py"
+upstream_path = "base64.py"
+status = "pristine"
+upstream_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+deviated_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+note = "gh #327 class-3a: vendored pristine CPython 3.14 base64.py (sha-verified) over the native fn-marker face; the _b32*/_b85*/_a85* constant tables + helpers (26 oracle names) and the real encode/decode bodies land via name-gated augmentation (the native callables keep their dispatch slots)."
+
+[[file]]
 path = "email/base64mime.py"
 upstream_path = "email/base64mime.py"
 status = "pristine"
