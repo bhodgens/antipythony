@@ -1274,7 +1274,10 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // Lib/re) — their top-level module faces are SourceFileLoader faces
     // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
     // C accelerators are separate faces.)
-    let source_backed = matches!(name, "json" | "re");
+    // gh #300: operator joins json/re as a PURE-PYTHON package face in
+    // CPython 3.14 (Lib/operator.py) — SourceFileLoader loader + __cached__
+    // pyc path + __builtins__ dict, not the C-accel EXTENSION posture.
+    let source_backed = matches!(name, "json" | "re" | "operator");
     let frozen = name == "os";
     let file_label = if frozen {
         format!(
@@ -5212,13 +5215,88 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
-    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
-    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
-    // type(operator.itemgetter).__name__ == "type"). Construction routes
-    // through call_type_ctor's operator arm.
-    for cls in ["methodcaller", "itemgetter"] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
+    // gh #300: the 46 module-level __dunder__ aliases CPython operator.py
+    // binds after the `from _operator import *` block (`__lt__ = lt`, ...).
+    // Each dunder is the SAME OBJECT as its public face (repr/type/identity
+    // all match; oracle `operator.__add__ is operator.add` is True) — the
+    // dunder keys share the already-minted markers, whose o.name keeps the
+    // public spelling so call dispatch and repr stay byte-exact. The three
+    // spelled-differently rows ride their real targets: __and__/__not__/
+    // __or__ → and_/not_/or_ (CPython operator.py lines 436-450).
+    for (dunder, pub_name) in [
+        ("__lt__", "lt"),
+        ("__le__", "le"),
+        ("__eq__", "eq"),
+        ("__ne__", "ne"),
+        ("__ge__", "ge"),
+        ("__gt__", "gt"),
+        ("__not__", "not_"),
+        ("__abs__", "abs"),
+        ("__add__", "add"),
+        ("__and__", "and_"),
+        ("__call__", "call"),
+        ("__floordiv__", "floordiv"),
+        ("__index__", "index"),
+        ("__inv__", "inv"),
+        ("__invert__", "invert"),
+        ("__lshift__", "lshift"),
+        ("__mod__", "mod"),
+        ("__mul__", "mul"),
+        ("__matmul__", "matmul"),
+        ("__neg__", "neg"),
+        ("__or__", "or_"),
+        ("__pos__", "pos"),
+        ("__pow__", "pow"),
+        ("__rshift__", "rshift"),
+        ("__sub__", "sub"),
+        ("__truediv__", "truediv"),
+        ("__xor__", "xor"),
+        ("__concat__", "concat"),
+        ("__contains__", "contains"),
+        ("__delitem__", "delitem"),
+        ("__getitem__", "getitem"),
+        ("__setitem__", "setitem"),
+        ("__iadd__", "iadd"),
+        ("__iand__", "iand"),
+        ("__iconcat__", "iconcat"),
+        ("__ifloordiv__", "ifloordiv"),
+        ("__ilshift__", "ilshift"),
+        ("__imod__", "imod"),
+        ("__imul__", "imul"),
+        ("__imatmul__", "imatmul"),
+        ("__ior__", "ior"),
+        ("__ipow__", "ipow"),
+        ("__irshift__", "irshift"),
+        ("__isub__", "isub"),
+        ("__itruediv__", "itruediv"),
+        ("__ixor__", "ixor"),
+    ] {
+        if let Some(v) = ns.get(&s(pub_name)) {
+            let _ = ns.set(s(dunder), v);
+        }
+    }
+    // gh #300: `_abs` is the BUILTINS abs object (`from builtins import abs
+    // as _abs`) — a distinct object from operator.abs with the same repr
+    // "<built-in function abs>" and builtins.abs behavior.
+    if let Some(interp) = current_interp() {
+        if let Some(v) = interp.builtins.get(&s("abs")) {
+            let _ = ns.set(s("_abs"), v);
+        }
+    }
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327) + gh #300: the
+    // attrgetter/itemgetter/methodcaller factories are CLASSES in CPython —
+    // mint the interned Type (repr `<class 'operator.X'>` comes from the
+    // Type face; type(operator.itemgetter).__name__ == "type").
+    // Construction routes through call_type_ctor's operator arm.
+    for cls in ["methodcaller", "itemgetter", "attrgetter"] {
+        let t = interned_type_pub(cls);
+        // gh #300: the QUALIFIED repr — interned types default to the bare
+        // `<class 'X'>`; CPython answers <class 'operator.attrgetter'> etc.
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class 'operator.{cls}'>"));
+        }
+        let _ = ns.set(s(cls), t);
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -6244,7 +6322,23 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                         }
                     });
                 }
-                Ok(marker(&format!("<attrgetter:{}/>", attrs.join(","))))
+                // gh #300: CPython attrgetter products carry the
+                // `operator.attrgetter('x')` repr; dotted paths ('a.b.c')
+                // and multi-attr tuples ride the serialized name verbatim —
+                // the dispatch arm splits on '.' per component.
+                let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
+                if let Value::Obj(ao) = &ag {
+                    let args_repr: Vec<String> = attrs
+                        .iter()
+                        .map(|a| format!("'{a}'"))
+                        .collect::<Vec<_>>();
+                    *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!(
+                            "operator.attrgetter({})",
+                            args_repr.join(", ")
+                        ));
+                }
+                Ok(ag)
             }
             "itemgetter" => {
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
@@ -29362,11 +29456,31 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #300: CPython attrgetter semantics — dotted components walk
+        // attribute chains ('a.b.c' == recv.a.b.c); N attrs return a tuple;
+        // attr misses RAISE (AttributeError with the CPython wording), they
+        // never decline the dispatch (the old `.ok()?` swallowed the error
+        // and the marker call fell through to a NameError on the marker
+        // name).
+        let lookup_one = |recv0: &Value, path: &str| -> Result<Value, Flow> {
+            let mut out = recv0.clone();
+            for attr in path.split('.') {
+                out = attr_lookup_value(&out, attr)?;
+            }
+            Ok(out)
+        };
+        let paths: Vec<&str> = attrs_str.split(',').collect();
+        if paths.len() == 1 {
+            return Some(lookup_one(recv, paths[0]));
         }
-        return Some(Ok(out));
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(match lookup_one(recv, p) {
+                Ok(v) => v,
+                Err(f) => return Some(Err(f)),
+            });
+        }
+        return Some(Ok(tuple(out)));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the
