@@ -37,6 +37,12 @@ class UUID:
     def bytes(self):
         return self.int.to_bytes(16, "big")
 
+    def __bytes__(self):
+        # gh #322: uuid3/uuid5 hash bytes(namespace); the bytes() builtin
+        # consults __bytes__ (CPython slot protocol) — a bare property is
+        # invisible to it.
+        return self.int.to_bytes(16, "big")
+
     @property
     def version(self):
         return (self.int >> 76) & 0xF
@@ -62,13 +68,22 @@ def uuid3(namespace, name):
     import hashlib
     h = hashlib.md5(bytes(namespace) + name.encode("utf-8")).digest()
     u = UUID(int=int.from_bytes(h, "big"))
+    # CPython: _RFC_4122_CLEARFLAGS_MASK ~ (0xF<<76 | 0xC<<60 | 1<<0),
+    # VERSION_3_FLAGS = 0x30008000000000000000 (version nibble at 76,
+    # RFC_4122 variant 0x8 at bit 61).
+    u.int &= -0xF000C000000000000001
+    u.int |= 0x30008000000000000000
     return u
 
 
 def uuid5(namespace, name):
     import hashlib
     h = hashlib.sha1(bytes(namespace) + name.encode("utf-8")).digest()
-    return UUID(int=int.from_bytes(h, "big"))
+    # CPython: only the FIRST 16 bytes of the sha1 digest feed the uuid.
+    u = UUID(int=int.from_bytes(h[:16], "big"))
+    u.int &= -0xF000C000000000000001
+    u.int |= 0x50008000000000000000
+    return u
 
 
 def _ns_uuid(i1, i2):

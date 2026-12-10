@@ -7763,15 +7763,90 @@ pub fn call_builtin(
                 // bytes.__new__ accepts any bytes-like; a bytes-subclass
                 // instance IS one). Non-payload instances fall through to
                 // the iterable arm.
-                match o
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&Value::Str(PyString::new("__ap_bytes__")))
-                {
-                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                // gh #322: the payload probe's MutexGuard was the match
+                // SCRUTINEE temporary — it lived across the fallthrough arm,
+                // and the iterable path (dict_backing) re-locks the same
+                // attrs Mutex on this thread: bytes(obj) self-deadlocked for
+                // ANY object without a __ap_bytes__ payload (uuid3's
+                // bytes(namespace)). Copy the probe out, drop the guard,
+                // then fall through.
+                let payload = {
+                    let a = o
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    a.get(&Value::Str(PyString::new("__ap_bytes__")))
+                        .map(|v| v.clone())
+                };
+                match payload {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b)),
                     _ => {
                         let _ = v;
+                        // gh #322: CPython bytes(obj) protocol order —
+                        // __bytes__ first, then __index__ (zero-fill of the
+                        // index value: bytes(obj-with-__index__-65) is 65
+                        // NUL bytes), then the buffer/iterable protocol.
+                        // The old path went straight to iterable_of and
+                        // raised 'UUID' object is not iterable.
+                        let interp2 = crate::builtins_modules::current_interp()
+                            .ok_or_else(|| raise("SystemError", "no live interpreter"))?;
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp2, v, "__bytes__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp2,
+                                &f,
+                                std::slice::from_ref(v),
+                                &[],
+                            )?;
+                            return match r {
+                                Value::Bytes(b) => Ok(Value::Bytes(b)),
+                                other => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__bytes__ returned non-bytes (type {})",
+                                        other.type_name()
+                                    ),
+                                )),
+                            };
+                        }
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp2, v, "__index__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp2,
+                                &f,
+                                std::slice::from_ref(v),
+                                &[],
+                            )?;
+                            return match r {
+                                Value::Int(n) => {
+                                    let n64 = n.to_i64().ok_or_else(|| {
+                                        raise(
+                                            "OverflowError",
+                                            format!(
+                                                "cannot fit '{}' into an index-sized integer",
+                                                o.name
+                                            ),
+                                        )
+                                    })?;
+                                    if n64 < 0 {
+                                        return Err(raise(
+                                            "ValueError",
+                                            "__index__ returned negative",
+                                        ));
+                                    }
+                                    Ok(Value::Bytes(Gc::new(vec![0u8; n64 as usize])))
+                                }
+                                other => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__index__ returned non-int (type {})",
+                                        other.type_name()
+                                    ),
+                                )),
+                            };
+                        }
                         let it = iterable_of(&Value::Obj(o.clone()))?;
                         let items = crate::iter::collect_result(&it)?;
                         let mut out = Vec::with_capacity(items.len());
