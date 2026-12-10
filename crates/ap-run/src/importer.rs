@@ -2498,13 +2498,11 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     let _ = lock_type.dict.set(s("__enter__"), Value::Obj(enter_fn));
     let _ = lock_type.dict.set(s("__exit__"), Value::Obj(exit_fn));
     let lock_class_value = ap_obj::classes::make_class_value(lock_type);
-    // gh #232: the class VALUE stays for `isinstance` / repr fidelity, but
-    // the module attr RLock routes CONSTRUCTION through the real prim ctor
-    // (a marker, like threading.RLock's own module face).
-    let _ = ns.set(
-        s("RLock"),
-        crate::builtins_modules::marker("threading.RLock"),
-    );
+    // Class-1b (gh #327): the module attr IS the RLock type in CPython
+    // (type(_thread.RLock).__name__ == "type"). The class value constructs
+    // through the normal Type-instantiate path (the dict __enter__/__exit__
+    // markers ride), so the old ctor-routing marker is unnecessary here.
+    let _ = ns.set(s("RLock"), lock_class_value.clone());
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -2733,6 +2731,37 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
         // fn-markers (compile_command/_maybe_compile) must ALL be replaced
         // by the vendored real implementations; a name-gated copy would
         // keep the always-None stubs.
+        // Class-1 (gh #327): modules CPython backs with a C accel — the
+        // vendored .py re-execs Python defs whose KIND must report
+        // builtin_function_or_method (the def bodies stay the executor;
+        // only the taxonomy flips). Names here are re-kinded post-exec.
+        const C_ACCEL_FACES: &[(&str, &[&str])] = &[
+            (
+                "heapq",
+                &[
+                    "heappush",
+                    "heappop",
+                    "heapify",
+                    "heapreplace",
+                    "heappushpop",
+                    "_heappush_max",
+                    "_heappop_max",
+                    "_heapify_max",
+                    "_heapreplace_max",
+                    "_heappushpop_max",
+                    "heappush_max",
+                    "heappop_max",
+                    "heapify_max",
+                    "heapreplace_max",
+                    "heappushpop_max",
+                ],
+            ),
+            (
+                "stat",
+                &["S_ISDIR", "S_ISREG", "S_ISPORT", "S_ISDOOR", "S_ISWHT"],
+            ),
+            ("functools", &["reduce", "cmp_to_key"]),
+        ];
         const VENDORED_WINS: &[&str] = &[
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
@@ -2831,6 +2860,29 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                     let _ = loaded
                         .ns
                         .set(s("_ap_vendored_augmented"), Value::Bool(true));
+                }
+                // Class-1 (gh #327): names CPython backs with a C accel module
+                // re-exec as Python defs through the vendored file — the def
+                // kind (`function`) diverges from CPython's
+                // builtin_function_or_method. Re-kind those PyObjects
+                // Function -> BuiltinFn (call dispatch is kind-agnostic: the
+                // BuiltinFn-with-fn_id arm routes to the same call_function).
+                // Behavior unchanged; only the taxonomy surface flips.
+                if let Some((_, accel)) =
+                    C_ACCEL_FACES.iter().find(|(mn, _)| *mn == name)
+                {
+                    for accel_name in *accel {
+                        if let Some(Value::Obj(fo)) =
+                            loaded.ns.get(&Value::Str(PyString::new(*accel_name)))
+                        {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override.store(
+                                    1,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             // gh #232: wholesale augment MUST share the namespace — the

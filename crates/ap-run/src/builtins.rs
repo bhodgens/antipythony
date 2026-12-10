@@ -1027,15 +1027,33 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
                 // Read the enum module from sys.modules (works whether enum
                 // was imported as vendored or native; get_or_make_module
                 // only knows NATIVE modules).
-                let mt_repr = crate::importer::sys_modules_get("enum").and_then(|em| {
-                    crate::interp::attr_get_public(&interp, &em, "EnumType")
-                        .ok()
-                        .flatten()
-                        .and_then(|mt| {
-                            crate::interp::attr_get_public(&interp, &mt, "__repr__").ok()
-                        })
-                        .flatten()
-                });
+                // Class-1b guard (gh #327): only when the class's OWN
+                // metaclass is EnumType. ABCMeta-flavored stub classes
+                // (os.PathLike, collections.ChainMap, ...) now install a
+                // non-type metaclass too — routing them through the enum
+                // repr rendered "<enum 'ChainMap'>" instead of the
+                // module-qualified <class ...> face.
+                let meta_is_enum_type = o
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|t| t.metaclass.read().unwrap_or_else(|p| p.into_inner()).clone())
+                    .map(|m| m.name == "EnumType")
+                    .unwrap_or(false);
+                let mt_repr = if meta_is_enum_type {
+                    crate::importer::sys_modules_get("enum").and_then(|em| {
+                        crate::interp::attr_get_public(&interp, &em, "EnumType")
+                            .ok()
+                            .flatten()
+                            .and_then(|mt| {
+                                crate::interp::attr_get_public(&interp, &mt, "__repr__").ok()
+                            })
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 if let Some(f) = mt_repr {
                     let args = [v.clone()];
                     if let Ok(r) = crate::interp::call_value_pub(&interp, &f, &args, &[]) {
@@ -2812,11 +2830,17 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 }
                 // Class-1b (gh #327): _collections_abc-backed stub types
                 // mint through ABCMeta — type(os.PathLike).__name__ etc.
+                // Also matches the VENDORED class faces (collections.ChainMap/
+                // UserDict/UserList/UserString are real user classes whose
+                // v0 dict/list/str bases resolve metaclass `type`; CPython
+                // mints them through ABCMeta via _collections_abc bases).
                 Value::Obj(o)
-                    if o.kind == ap_obj::ObjKind::Type
-                        && ABC_META_FLAVORED_REPR
-                            .iter()
-                            .any(|(n, _)| *n == o.name.as_str()) =>
+                    if matches!(
+                        o.kind,
+                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
+                    ) && ABC_META_FLAVORED_REPR
+                        .iter()
+                        .any(|(n, _)| *n == o.name.as_str()) =>
                 {
                     "ABCMeta".to_string()
                 }
@@ -5586,7 +5610,9 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     // (classes.rs `__class__` arm returns the metaclass value when set).
     // Also stamp the module-qualified repr CPython carries
     // (`<class 'os.PathLike'>`, `<class 'collections.ChainMap'>`, ...).
-    if let Some(qualifier) = ABC_META_FLAVORED_REPR.get(name) {
+    if let Some((_, qualifier)) =
+        ABC_META_FLAVORED_REPR.iter().find(|(n, _)| *n == name)
+    {
         if let Value::Obj(to) = &t {
             if to
                 .repr_text

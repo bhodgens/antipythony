@@ -4378,11 +4378,16 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "repeat",
         "starmap",
         "takewhile",
-        "tee",
         "zip_longest",
     ] {
-        fn1(&ns, "itertools", n);
+        // Class-1b (gh #327): CPython's itertools C "functions" ARE types
+        // (type(itertools.count) is type; isinstance(count(1), itertools
+        // .count)). Mint the interned Type, not a callable marker — calls
+        // route through call_type_ctor's call_builtin fallback unchanged.
+        // `tee` stays a fn1 marker (a plain function in CPython too).
+        let _ = ns.set(s(n), interned_type_pub(n));
     }
+    fn1(&ns, "itertools", "tee");
     finish(m, ns)
 }
 
@@ -4876,15 +4881,13 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19): the methodcaller/itemgetter factories
-    // are CLASSES in CPython — repr(factory) is `<class 'operator.X'>`.
-    // fn1 mints bare BuiltinFn markers (default repr = obj-at-0x); park the
-    // CPython repr text on the two class factories.
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
+    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
+    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
+    // type(operator.itemgetter).__name__ == "type"). Construction routes
+    // through call_type_ctor's operator arm.
     for cls in ["methodcaller", "itemgetter"] {
-        if let Some(Value::Obj(fo)) = ns.get(&s(cls)) {
-            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(format!("<class 'operator.{cls}'>"));
-        }
+        let _ = ns.set(s(cls), interned_type_pub(cls));
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -8089,8 +8092,16 @@ fn build_collections_abc(_i: &crate::frame::Interpreter) -> Value {
 
 fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("collections");
-    for n in ["deque", "namedtuple"] {
-        fn1(&ns, "collections", n);
+    // Class-1b (gh #327): deque is a TYPE in CPython (type(collections
+    // .deque) is type); namedtuple stays a function (fn1 marker). Calls
+    // route through call_type_ctor's call_builtin fallback.
+    let _ = ns.set(s("deque"), interned_type_pub("deque"));
+    fn1(&ns, "collections", "namedtuple");
+    // Class-1 (gh #327): collections.namedtuple is a pure-Python DEF in
+    // CPython 3.14 — the re-export face must report `function` (override 2)
+    // although the callable face is the native factory marker.
+    if let Some(Value::Obj(fo)) = ns.get(&s("namedtuple")) {
+        fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
     }
     // s015: `abc` submodule surface (collections.abc import identity).
     if let Some(interp) = current_interp() {

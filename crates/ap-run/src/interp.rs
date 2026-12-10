@@ -10043,7 +10043,16 @@ fn call_value_inner_impl(
                     }
                     builtins::call_builtin(interp, &o.name, args, kwargs)
                 }
+                // Class-1 (gh #327): a BuiltinFn-kind object carrying an
+                // fn_id IS a def-shaped body re-kinded to the CPython C-accel
+                // taxonomy (vendored heapq/stat/functools defs post-flipped
+                // so type(m).__name__ answers builtin_function_or_method).
+                // The def-body call path is identical (bind + run), so the
+                // Function arm handles it.
                 ap_obj::ObjKind::Function => call_function(interp, o, args, kwargs),
+                ap_obj::ObjKind::BuiltinFn if o.fn_id.is_some() => {
+                    call_function(interp, o, args, kwargs)
+                }
                 ap_obj::ObjKind::Type => {
                     // 02.08-c fix: types.ModuleType == type(sys) — the
                     // interned "module" Type must construct REAL module
@@ -11362,7 +11371,52 @@ fn call_type_ctor(
             return Ok(Value::Obj(o));
         }
     }
+    // Class-1b (gh #327): the itertools C-"function" ctors and collections
+    // .deque mint as interned TYPES now (type(itertools.count) is type) —
+    // their construction must keep routing to the native tables the old
+    // fn1 markers fed. Route the bare ctor name to the dotted native call
+    // the marker used to carry.
+    if itertools_ctor_name(name) {
+        return crate::builtins_modules::call_native("itertools", name, args, kwargs)
+            .unwrap_or_else(|| Err(raise("TypeError", format!("'{name}' object is not callable"))));
+    }
+    if name == "deque" {
+        return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
+            .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
+    }
+    if name == "itemgetter" || name == "methodcaller" {
+        return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
+            || Err(raise("TypeError", format!("'{name}' object is not callable"))),
+        );
+    }
     builtins::call_builtin(interp, name, args, kwargs)
+}
+
+/// Class-1b (gh #327): the itertools names minted as interned Types whose
+/// construction routes through the itertools native table.
+fn itertools_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "accumulate"
+            | "batched"
+            | "chain"
+            | "combinations"
+            | "combinations_with_replacement"
+            | "compress"
+            | "count"
+            | "cycle"
+            | "dropwhile"
+            | "filterfalse"
+            | "groupby"
+            | "islice"
+            | "pairwise"
+            | "permutations"
+            | "product"
+            | "repeat"
+            | "starmap"
+            | "takewhile"
+            | "zip_longest"
+    )
 }
 
 /// Leaf 1005b (additive shim, NEXT-1004 pattern): the class-protocol
@@ -15463,15 +15517,42 @@ fn class_protocol_builtin(
                             }
                         }
                     }
-                    if let Some(mt_repr) = crate::importer::sys_modules_get("enum").and_then(|em| {
-                        crate::interp::attr_get_public(&interp, &em, "EnumType")
-                            .ok()
-                            .flatten()
-                            .and_then(|mt| {
-                                crate::interp::attr_get_public(&interp, &mt, "__repr__").ok()
-                            })
-                            .flatten()
-                    }) {
+                    if let Some(mt_repr) =
+                        // Class-1b guard (gh #327): the enum-module fallback
+                        // applies only when the class's OWN metaclass IS
+                        // EnumType. ABCMeta-flavored classes (os.PathLike,
+                        // collections.ChainMap, ...) must fall to the
+                        // module-qualified <class ...> default instead.
+                        {
+                            let meta_is_enum_type = o
+                                .class_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .and_then(|t| {
+                                    t.metaclass
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                })
+                                .map(|m| m.name == "EnumType")
+                                .unwrap_or(false);
+                            if meta_is_enum_type {
+                                crate::importer::sys_modules_get("enum").and_then(|em| {
+                                    crate::interp::attr_get_public(&interp, &em, "EnumType")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|mt| {
+                                            crate::interp::attr_get_public(&interp, &mt, "__repr__")
+                                                .ok()
+                                        })
+                                        .flatten()
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    {
                         let args = [subject.unwrap().clone()];
                         if let Ok(r) = crate::interp::call_value_pub(&interp, &mt_repr, &args, &[])
                         {

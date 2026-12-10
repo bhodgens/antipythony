@@ -72,6 +72,12 @@ pub enum ObjKind {
 /// on [`ObjKind`]; unused fields stay default.
 pub struct PyObject {
     pub kind: ObjKind,
+    /// Class-1 (gh #327): post-mint taxonomy override — 0 = none (report
+    /// `kind`), 1 = report builtin_function_or_method. Exists because Gc is
+    /// Arc (kind itself is immutable post-mint) and C-accel module faces are
+    /// re-kinded AFTER the vendored def executes (importer.rs
+    /// C_ACCEL_FACES). The call path is unaffected; only type_name reads it.
+    pub kind_override: std::sync::atomic::AtomicU8,
     /// Type/name string (function name, class name, module name, `<lambda>`).
     pub name: String,
     /// For Function: index into the executor's function table.
@@ -137,6 +143,7 @@ impl PyObject {
     pub fn new(kind: ObjKind, name: impl Into<String>) -> Gc<PyObject> {
         let o = Gc::new(PyObject {
             kind,
+            kind_override: std::sync::atomic::AtomicU8::new(0),
             name: name.into(),
             fn_id: None,
             self_value: Mutex::new(None),
@@ -173,6 +180,7 @@ impl PyObject {
     pub fn with_fn_id(kind: ObjKind, name: impl Into<String>, fn_id: u32) -> Gc<PyObject> {
         let o = Gc::new(PyObject {
             kind,
+            kind_override: std::sync::atomic::AtomicU8::new(0),
             name: name.into(),
             fn_id: Some(fn_id),
             self_value: Mutex::new(None),
@@ -200,6 +208,28 @@ impl PyObject {
 
     /// The Python type name this object reports (`type(v).__name__`).
     pub fn type_name(&self) -> String {
+        // Class-1 (gh #327): a post-mint taxonomy override wins — the
+        // C-accel face flip (importer.rs C_ACCEL_FACES) re-kinds vendored
+        // def callables to builtin_function_or_method without touching
+        // the (immutable-through-Arc) kind field.
+        if self
+            .kind_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            return "builtin_function_or_method".to_string();
+        }
+        if self
+            .kind_override
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 2
+        {
+            // Class-1 (gh #327): a C-backed marker re-exported where CPython
+            // exposes a pure-Python def (collections.namedtuple is `def
+            // namedtuple(...)` in 3.14; functools/sched re-export it) must
+            // report `function` although the callable face is a marker.
+            return "function".to_string();
+        }
         match self.kind {
             // Class-1 kind taxonomy split (gh #327): CPython reports
             // builtin_function_or_method for C callables (`type(math.sqrt)
@@ -215,7 +245,9 @@ impl PyObject {
                         Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
                         // Receiver-less native placeholder (method-surface mint
                         // with no func slot): CPython's bound C method shape.
+                        // A bound of a non-Obj value can't be a user def.
                         None => true,
+                        _ => false,
                     };
                 if builtin_bound {
                     "builtin_function_or_method".to_string()
@@ -509,6 +541,8 @@ impl PyObject {
                     match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                         Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
                         None => true,
+                        // Bound of a non-Obj value: not a user def either.
+                        _ => true,
                     };
                 let qual = match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                     Some(crate::value::Value::Obj(f)) => f.repr_qualname(),
