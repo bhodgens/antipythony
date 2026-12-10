@@ -2371,7 +2371,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
                         );
                     }
                 }
-                for name in ["filters", "defaultaction", "onceregistry"] {
+                for name in ["filters", "defaultaction", "onceregistry", "_warnings_context"] {
                     if let Some(v) = pns.get(&s(name)) {
                         let _ = ns.set(s(name), v.clone());
                     }
@@ -2394,12 +2394,17 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
         "_onceregistry",
         "_filters",
     ] {
-        fn1(&ns, "_warnings", n);
+        // gh #323: names already filled from _py_warnings (shared state /
+        // delegating markers) must NOT be shadowed by fn1 stubs — the
+        // oracle face for defaultaction/onceregistry is the REAL str/dict
+        // object, not a function.
+        if ns.get(&s(n)).is_none() {
+            fn1(&ns, "_warnings", n);
+        }
     }
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
-    fn1(&ns, "_warnings", "_warnings_context");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
     ns_const(
         &ns,
@@ -7470,15 +7475,12 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
             s("Template"),
         ]),
     );
-    for base in crate::importer::sys_path_entries() {
-        let dir = std::path::Path::new(&base).join("string");
-        if dir.is_dir() {
-            ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
-            break;
-        }
+    if let Some(base) = crate::importer::sys_path_entries().first() {
+        let dir = std::path::Path::new(base).join("string");
+        ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
     }
     ns_const(&ns, "_sentinel_dict", Value::Dict(PyDict::new()));
-    let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "_TemplatePattern");
+    let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "string._TemplatePattern");
     *tpat.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
         Some("<string._TemplatePattern object>".to_string());
     let _ = ns.set(s("_TemplatePattern"), Value::Obj(tpat));
@@ -9098,12 +9100,9 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     );
     ns_const(&ns, "__author__", s("Bob Ippolito <bob@redivi.com>"));
     ns_const(&ns, "__version__", s("2.0.9"));
-    for base in crate::importer::sys_path_entries() {
-        let dir = std::path::Path::new(&base).join("json");
-        if dir.is_dir() {
-            ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
-            break;
-        }
+    if let Some(base) = crate::importer::sys_path_entries().first() {
+        let dir = std::path::Path::new(base).join("json");
+        ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
     }
     let default_dec = if let Some(mut r) = call_json("JSONDecoder", &[], &[]) {
         match r { Ok(v) => v, Err(_) => Value::None }

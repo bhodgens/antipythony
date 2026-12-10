@@ -2636,6 +2636,8 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "_warnings.warn"
             | "_warnings.warn_explicit"
             | "_warnings._filters_mutated_lock_held"
+            | "_warnings._acquire_lock"
+            | "_warnings._release_lock"
             // gh #324 weakref — _weakref C accel re-exports
             | "weakref.getweakrefcount"
             | "weakref.getweakrefs"
@@ -2677,6 +2679,19 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                     return Ok(interned_type(interp, &bare));
+                }
+                // gh #315: string._TemplatePattern is an INSTANCE of the
+                // _TemplatePattern class (CPython 3.14); type(x).__name__
+                // must read _TemplatePattern, not the Opaque fallback.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "string._TemplatePattern" {
+                    return Ok(interned_type(interp, "_TemplatePattern"));
+                }
+                // gh #295: json decoder/encoder instances (the s008 Opaque
+                // shape) report their CPython class names.
+                if o.kind == ap_obj::ObjKind::Opaque
+                    && matches!(o.name.as_str(), "JSONDecoder" | "JSONEncoder")
+                {
+                    return Ok(interned_type(interp, &o.name));
                 }
             }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {

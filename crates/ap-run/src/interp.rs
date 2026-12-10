@@ -12631,9 +12631,24 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
             // free vars ('inner' in a fmt() nested def) miss → NameError
             // inside the fiber → the pending-error path → silently empty
             // stream (observed: ast.dump printed Module(body=[])).
+            //
+            // gh #290/#303 (face-gap fleet): MODULE-scope genexps keep the
+            // defining frame — whose locals ARE the module globals — so the
+            // comprehension target (`bytes((x ^ c) for x in ...)` in
+            // hmac.py/pickle.py) LEAKED `x` into dir(module). CPython runs a
+            // genexp body in its own function scope; for module-defining
+            // frames there are no closure free-cells to lose, so a fresh
+            // child frame (globals shared, parent link for reads) is exactly
+            // CPython's scope. Non-module frames keep the pinned defining
+            // frame (nested-def free vars).
+            let scope_frame = if defining2.is_module {
+                std::sync::Arc::new(crate::frame::Frame::new_child(&defining2))
+            } else {
+                defining2.clone()
+            };
             run_comp_clauses_into(
                 &interp2,
-                &defining2,
+                &scope_frame,
                 &elt2,
                 None,
                 &clauses2,
