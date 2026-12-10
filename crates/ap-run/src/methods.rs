@@ -2111,6 +2111,25 @@ pub fn call_method_kw(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Option<MResult> {
+    // gh #311: bytes/str translate(table, /, delete=b'') — the shlex quote
+    // fast path calls `s.encode().translate(None, delete=safe_chars)`; the
+    // kwargs previously fell through call_method (positional-only) and
+    // `delete` was silently IGNORED (every string got quoted). Merge the
+    // delete kwarg positionally.
+    if name == "translate"
+        && matches!(obj, Value::Bytes(_) | Value::Str(_))
+        && !kwargs.is_empty()
+    {
+        let mut merged: Vec<Value> = args.to_vec();
+        for (k, v) in kwargs {
+            if k == "delete" {
+                merged.push(v.clone());
+            }
+            // CPython translate() has no other kwargs: an unknown kw would
+            // raise TypeError; v0 posture keeps ignoring extras.
+        }
+        return call_method(interp, obj, name, &merged);
+    }
     if kwargs.is_empty() || !matches!(name, "decode" | "encode") {
         return call_method(interp, obj, name, args);
     }

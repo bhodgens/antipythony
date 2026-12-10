@@ -725,16 +725,66 @@ fn cell_address_pub(name: &str) -> usize {
     crate::exports_alias::cell_address(name).unwrap_or(0)
 }
 
-/// Populate every suite+layout pair. `cells` is the array of the 15
-/// exported TypeLayoutCells in LAYOUT_NAMES order (callers pass
-/// `&mut [cells]` assembled from the exported statics). Idempotent-guarded
-/// by the caller (resolve_all runs once).
+/// Populate the EXPORTED static TypeLayoutCells IN PLACE. `cells` aliases
+/// the exported statics (the caller passes `layout_cell_addrs()`-derived
+/// pointers) — the address of `cells[i]` IS the symbol address every
+/// consumer (numpy's PyBool_Type bind, PyType_Ready's donor walk) sees.
+///
+/// gh #329 (the SECOND GuardMalloc-confirmed heap corruption, the
+/// setup_scalartypes/PyType_Ready band): the pre-fix shape populated a
+/// TEMPORARY heap Vec<TypeLayoutCell> and then copied the words into the
+/// exported statics — but populate() seeds ob_type(+0x8) and
+/// tp_base(+0x100) with `type_cell_ptr`, the address of the PyType_Type
+/// cell INSIDE THE TEMP VEC. The copy transferred the words verbatim, so
+/// every exported static carried ob_type == tp_base == the temp Vec
+/// address; the Vec (and its Vec<SuiteBlock> sibling) is freed when
+/// resolve_all returns. Under plain malloc the freed pages stay mapped
+/// (silent dangling reads); under GuardMalloc each allocation is
+/// page-isolated and decommitted on free — numpy's setup_scalartypes ->
+/// PyType_Ready(_PyBool_Type) then read the donor at the dangling word
+/// and faulted in the unmapped gap (EXC_BAD_ACCESS 0x…d28, gap
+/// 0x14c000 after MALLOC_TINY; 2/2 decoded .ips). Fix posture: populate
+/// the real statics in place so the metaclass/base words are the
+/// exported PyType_Type symbol address — process-lifetime image memory.
 ///
 /// # Safety
 ///
-/// Callers (this crate's exports band) pass the pointer args as live
-/// minted ce handles (Box::into_raw'd, never freed) or null where guarded;
-/// payload borrows stay short (worker-serialization protocol).
+/// `cells` must be the exported statics array (addresses from
+/// layout_cell_addrs()); populate writes only through those live,
+/// correctly-sized regions. The body is an `unsafe fn`-equivalent: the
+/// raw-pointer writes inside are discharged by the bounds argument above.
+pub unsafe fn populate_all_in_place(addrs: &[*mut TypeLayoutCell]) {
+    let suites: Vec<SuiteBlock> = (0..addrs.len()).map(|_| SuiteBlock::new()).collect();
+    let base = suites.as_ptr() as usize;
+    let stride = std::mem::size_of::<SuiteBlock>();
+    std::mem::forget(suites); // process-lifetime (static dialect)
+                              // SAFETY: SUITES is this module's private static; the Vec header was
+                              // mem::forget'd into process-lifetime SuiteBlocks, so overwriting the header
+                              // leaks (already-leaked) storage instead of double-dropping. Runs once in
+                              // populate_all before any consumer reads (the dlopen/resolve contract).
+                              // SAFETY: addrs are the exported TypeLayoutCell statics (the
+                              // layout_cell_addrs contract — addr_of_mut! of the pub statics);
+                              // populate writes only through those live, correctly-sized regions.
+    unsafe {
+        (*std::ptr::addr_of_mut!(SUITES)) = None; // (leaked; header dropped)
+    }
+    let type_idx = name_index("PyType_Type").unwrap();
+    let type_cell = addrs[type_idx];
+    for (i, name) in LAYOUT_NAMES.iter().enumerate() {
+        let cell = addrs[i];
+        let sb = (base + i * stride) as *mut SuiteBlock;
+        // SAFETY: cell/sb/type_cell point at the exported statics and the
+        // leaked suites vector (bounded by addrs.len()); populate only writes
+        // through those live, correctly-sized regions. The metaclass/base
+        // words now carry the REAL exported cell address (process-lifetime
+        // image __DATA), never a dropped temp allocation.
+        // SAFETY: populate writes only in-bounds words of the live statics
+        // and leaked suites (bounds argued above).
+        populate(cell, sb, type_cell, name);
+    }
+}
+
+/// Populate every suite+layout pair into a CALLER-OWNED cells array.
 pub unsafe fn populate_all(cells: &mut [TypeLayoutCell]) {
     let suites: Vec<SuiteBlock> = (0..cells.len()).map(|_| SuiteBlock::new()).collect();
     let base = suites.as_ptr() as usize;

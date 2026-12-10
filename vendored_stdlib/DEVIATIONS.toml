@@ -3503,6 +3503,14 @@ deviated_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b
 note = ""
 
 [[file]]
+path = "statistics.py"
+upstream_path = "statistics.py"
+status = "deviated"
+upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+deviated_sha256 = "c4a7dfc929794ddecb049e0584995ddf832c65ace0e6bef0ffd1683227380b35"
+note = "gh #314: NormalDist.__slots__ dict (name->docstring) converted to a slot-name tuple + parallel doc mapping — the ap class machinery requires tuple/list __slots__; behavior-identical."
+
+[[file]]
 path = "string.py"
 upstream_path = ""
 status = "deviated"
@@ -3595,8 +3603,8 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "3d50208be09f20c152f5b6f71515b253aa19f9fcaafaede8d576de0e12a3bd28"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110)."
+deviated_sha256 = "456eb3d09086d0ea5e3b16ddfe20d7554809c5a81cb68c401c9180822f365cf0"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins')."
 
 [[file]]
 path = "typing.py"

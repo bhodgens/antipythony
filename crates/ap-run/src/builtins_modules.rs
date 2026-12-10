@@ -248,6 +248,78 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
     // _safe_key instances silently kept insertion order. CPython:
     // tuple.__lt__ IS elementwise with full dispatch. Equality per element
     // via py_eq_semantics: user __eq__ first, then ap-obj eq.
+    // gh #309: namedtuple instances (sched.Event from vendored collections,
+    // native NamedTuple-kind payloads like os.struct_time) compare
+    // element-wise like tuples — CPython namedtuple inherits tuple.__lt__.
+    // Without this arm heapq over Events compares by identity
+    // (nondeterministic pop order for equal times/priorities).
+    {
+        let tuple_items = |o: &ap_obj::PyObject| -> Option<Vec<Value>> {
+            if o.kind == ap_obj::ObjKind::NamedTuple {
+                if let Some(Value::List(l)) = o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<values>")))
+                {
+                    return Some(l.items().to_vec());
+                }
+                return None;
+            }
+            // Vendored namedtuple instances: walk __ap_namedtuple_fields__
+            // (class dict or MRO) and collect field values in declared order.
+            let t = o.type_ref.read().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|w| w.upgrade())?;
+            let mut fields = t
+                .dict
+                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
+            if fields.is_none() {
+                for m in t.mro.lock().unwrap().iter() {
+                    if let Some(v) = m
+                        .dict
+                        .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")))
+                    {
+                        fields = Some(v.clone());
+                        break;
+                    }
+                }
+            }
+            let fields = fields?;
+            let Value::List(fl) = fields else {
+                return None;
+            };
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut items = Vec::with_capacity(fl.items().len());
+            for fv in fl.items().iter() {
+                if let Value::Str(fname) = fv {
+                    items.push(attrs.get(&Value::Str(PyString::new(fname.as_str().to_string())))?.clone());
+                } else {
+                    return None;
+                }
+            }
+            Some(items)
+        };
+        if let (Value::Obj(x), Value::Obj(y)) = (a, b) {
+            if matches!(x.kind, ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance)
+                && matches!(y.kind, ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance)
+            {
+                if let (Some(xs), Some(ys)) = (tuple_items(x), tuple_items(y)) {
+                    let n = xs.len().min(ys.len());
+                    for i in 0..n {
+                        let (ea, eb) = (&xs[i], &ys[i]);
+                        let eqv = crate::interp::user_eq_public(ea, eb);
+                        let eq = match eqv {
+                            Some(r) => r?,
+                            None => ap_obj::ops::eq(ea, eb),
+                        };
+                        if !eq {
+                            return py_lt(ea, eb);
+                        }
+                    }
+                    return Ok(xs.len() < ys.len());
+                }
+            }
+        }
+    }
     if let (Value::Tuple(x), Value::Tuple(y)) = (a, b) {
         let n = x.0.len().min(y.0.len());
         for i in 0..n {
@@ -4444,6 +4516,14 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
     // class, not a function). Interned Type; the ctor routes through
     // call_type_ctor's "batched" arm into the same call_native face.
     let _ = ns.set(s("batched"), interned_type_pub("batched"));
+    // gh #309: CPython's itertools.count is a static type — repr is
+    // `<class 'itertools.count'>` (sched.py binds it as module-level
+    // `count`). The type() arm in builtins.rs routes the marker to the
+    // interned `type` face.
+    if let Some(Value::Obj(fo)) = ns.get(&s("count")) {
+        *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("<class 'itertools.count'>".to_string());
+    }
     finish(m, ns)
 }
 
@@ -15098,12 +15178,31 @@ fn build_keyword(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "softkwlist", list(soft));
     fn1(&ns, "keyword", "iskeyword");
     fn1(&ns, "keyword", "issoftkeyword");
+    // gh #296: CPython's keyword.iskeyword / issoftkeyword are
+    // builtin_function_or_method (frozenset.__contains__ slots). Park the
+    // CPython repr shape on the markers (`<built-in method __contains__ of
+    // frozenset object at 0x...>`); the type() arm in builtins.rs routes
+    // these two marker names to the interned builtin_function_or_method
+    // type so type(keyword.iskeyword).__name__ is byte-exact.
+    for n in ["iskeyword", "issoftkeyword"] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                "<built-in method __contains__ of frozenset object at 0x{:x}>",
+                std::sync::Arc::as_ptr(&fo) as usize
+            ));
+        }
+    }
     finish(m, ns)
 }
 
 pub fn call_keyword(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
     let r: BResult = (|| {
-        let k = str_arg(required(args, name)?, name)?;
+        // gh #296: CPython's frozenset.__contains__ slot answers False for
+        // non-str probes (keyword.iskeyword(123) → False, no TypeError).
+        let k = match required(args, name)? {
+            Value::Str(sv) => sv.as_str().to_string(),
+            _ => return Ok(Value::Bool(false)),
+        };
         match name {
             "iskeyword" => Ok(Value::Bool(
                 [
@@ -15337,6 +15436,41 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
         "ctime",
     ] {
         fn1(&ns, "time", n);
+    }
+    // gh #309: CPython time functions repr as `<built-in function NAME>`
+    // (sched.py's `from time import monotonic as _time` binds the marker;
+    // the default BuiltinFn repr is the obj-at-0x form).
+    for n in [
+        "monotonic",
+        "monotonic_ns",
+        "perf_counter",
+        "perf_counter_ns",
+        "sleep",
+        "time",
+        "time_ns",
+        "gmtime",
+        "localtime",
+        "mktime",
+        "strftime",
+        "strptime",
+        "clock_gettime",
+        "clock_gettime_ns",
+        "clock_getres",
+        "clock_settime",
+        "clock_settime_ns",
+        "get_clock_info",
+        "process_time",
+        "process_time_ns",
+        "thread_time",
+        "thread_time_ns",
+        "tzset",
+        "asctime",
+        "ctime",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<built-in function {n}>"));
+        }
     }
     ns_const(&ns, "timezone", i(0));
     ns_const(&ns, "CLOCK_MONOTONIC", i(6));
@@ -16484,6 +16618,68 @@ thread_local! {
     static LINECACHE_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
+/// gh #297: the module-face `cache` dict (the same PyDict object exposed as
+/// `linecache.cache`). CPython's getline/getlines/updatecache populate it
+/// with `(size, mtime, lines, fullname)` 4-tuples — traceback/inspect
+/// consumers read the mtime element. The native face's hidden LINECACHE
+/// table is the line store; this mirror keeps the observable surface
+/// byte-exact. Process-global: one module object per process.
+static LINECACHE_EXPOSED: std::sync::Mutex<Option<Gc<PyDict>>> = std::sync::Mutex::new(None);
+
+/// Record the exposed cache dict (called from build_linecache).
+fn linecache_set_exposed(d: Gc<PyDict>) {
+    if let Ok(mut g) = LINECACHE_EXPOSED.lock() {
+        *g = Some(d);
+    }
+}
+
+/// Mirror one cached file into the exposed `cache` dict as CPython's
+/// `(size, mtime, lines, fullname)` entry. `size` = byte length of the
+/// source text; `mtime` = fs st_mtime as float, or None when no fs file
+/// backs the entry (loader/embedded source — CPython stores None there).
+fn linecache_mirror_entry(path: &str, lines: &[String], text_bytes: usize) {
+    let d = LINECACHE_EXPOSED
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(d) = d else { return };
+    let mtime_v = match std::fs::metadata(path) {
+        Ok(md) => {
+            use std::os::unix::fs::MetadataExt;
+            Value::Float(md.mtime() as f64 + md.mtime_nsec() as f64 / 1e9)
+        }
+        Err(_) => Value::None,
+    };
+    let lines_v = list(lines.iter().map(|l| s(l.clone())).collect::<Vec<_>>());
+    let entry = Value::Tuple(Gc::new(Tuple(vec![
+        Value::Int(Int::from_i64(text_bytes as i64)),
+        mtime_v,
+        lines_v,
+        s(path.to_string()),
+    ])));
+    let _ = d.set(s(path.to_string()), entry);
+}
+
+/// Drop `path` from the exposed cache dict (checkcache invalidation path).
+fn linecache_unmirror_entry(path: &str) {
+    if let Ok(g) = LINECACHE_EXPOSED.lock() {
+        if let Some(d) = g.as_ref() {
+            let _ = d.pop(&Value::Str(PyString::new(path.to_string())));
+        }
+    }
+}
+
+/// Clear the exposed cache dict (clearcache path).
+fn linecache_mirror_clear() {
+    if let Ok(g) = LINECACHE_EXPOSED.lock() {
+        if let Some(d) = g.as_ref() {
+            for (k, _) in d.items().iter() {
+                let _ = d.pop(k);
+            }
+        }
+    }
+}
+
 /// Leaf 0206-embed: the entry seam's in-memory source, keyed by the script
 /// path the entry reported. The AoT binary carries its program source as
 /// the ap_aot_source blob (link.rs), so `__file__` — the binary's argv[0],
@@ -16561,6 +16757,12 @@ fn build_linecache(_i: &crate::frame::Interpreter) -> Value {
         fn1(&ns, "linecache", n);
     }
     let _ = ns.set(s("cache"), Value::Dict(PyDict::new()));
+    // gh #297: keep a handle to the exposed dict so getline/getlines/
+    // updatecache mirror CPython's (size, mtime, lines, fullname) entries
+    // into the observable face.
+    if let Some(Value::Dict(d)) = ns.get(&s("cache")) {
+        linecache_set_exposed(d.clone());
+    }
     finish(m, ns)
 }
 
@@ -16625,6 +16827,9 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                             if let Some(v) = m.remove(p) {
                                 let bytes = v.iter().map(|l| l.len()).sum::<usize>();
                                 LINECACHE_BYTES.with(|b| b.set(b.get().saturating_sub(bytes)));
+                                // gh #297: drop the stale entry from the
+                                // observable cache face too.
+                                linecache_unmirror_entry(p);
                             }
                         }
                     });
@@ -16638,6 +16843,7 @@ pub fn call_linecache(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                 LINECACHE.with(|c| c.borrow_mut().clear());
                 LINECACHE_ORDER.with(|o| o.borrow_mut().clear());
                 LINECACHE_BYTES.with(|b| b.set(0));
+                linecache_mirror_clear();
                 Ok(Value::None)
             }
             "lazycache" => Ok(Value::Bool(false)),
@@ -16661,11 +16867,14 @@ fn cache_lines(path: &str) -> std::sync::Arc<Vec<String>> {
         // source); the embedded blob is the only ground truth. The cache
         // entry shape is identical to the fs path (Arc<Vec<String>>), so
         // getline/getlines are byte-identical in both modes.
-        if let Some((lines, _nbytes)) = embedded_source_for(path) {
+        if let Some((lines, nbytes)) = embedded_source_for(path) {
             let bytes = lines.iter().map(|l| l.len()).sum::<usize>();
             m.insert(path.to_string(), lines.clone());
             LINECACHE_BYTES.with(|b| b.set(b.get() + bytes));
             LINECACHE_ORDER.with(|o| o.borrow_mut().push(path.to_string()));
+            // gh #297: populate the observable linecache.cache face with
+            // the CPython (size, mtime, lines, fullname) entry.
+            linecache_mirror_entry(path, &lines, nbytes);
             return lines;
         }
         let lines: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
@@ -16677,6 +16886,11 @@ fn cache_lines(path: &str) -> std::sync::Arc<Vec<String>> {
         m.insert(path.to_string(), lines.clone());
         LINECACHE_BYTES.with(|b| b.set(b.get() + bytes));
         LINECACHE_ORDER.with(|o| o.borrow_mut().push(path.to_string()));
+        // gh #297: mirror the fs-backed entry (empty read = no mirror —
+        // CPython's updatecache returns [] without caching on OSError).
+        if !lines.is_empty() {
+            linecache_mirror_entry(path, &lines, bytes);
+        }
         // Cap enforcement: once past the ceiling, drop the OLDEST files
         // until back under it (M6: bounded cache; traceback frames re-read
         // their file on the next access, never wrong, just re-cached).
@@ -16690,6 +16904,7 @@ fn cache_lines(path: &str) -> std::sync::Arc<Vec<String>> {
                     if let Some(v) = m.remove(&oldest) {
                         let removed = v.iter().map(|l| l.len()).sum::<usize>();
                         LINECACHE_BYTES.with(|b| b.set(b.get().saturating_sub(removed)));
+                        linecache_unmirror_entry(&oldest);
                     }
                     ord.remove(0);
                 }
@@ -22580,6 +22795,16 @@ fn build_binascii(_i: &crate::frame::Interpreter) -> Value {
         "b2a_uu",
     ] {
         fn1(&ns, "binascii", n);
+    }
+    // gh #305: quopri re-exports a2b_qp/b2a_qp from binascii — CPython reprs
+    // them `<built-in function NAME>` (the default BuiltinFn repr is the
+    // obj-at-0x form). The type() arm in builtins.rs routes these two
+    // markers to builtin_function_or_method.
+    for n in ["a2b_qp", "b2a_qp"] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            *fo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<built-in function {n}>"));
+        }
     }
     // error/Incomplete exception classes (real Type payloads so
     // `except binascii.Error` binds + matches).

@@ -1511,6 +1511,65 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         )),
         Some(Value::Str(s)) => parse_float_str(s.as_str()),
         Some(Value::Bytes(b)) => parse_float_str(&String::from_utf8_lossy(b)),
+        // gh #314: user-defined reals (Fraction/Decimal from the vendored
+        // stdlib) convert via the __float__ protocol; CPython falls back to
+        // __truediv__ (numbers.Real) when __float__ is absent.
+        Some(Value::Obj(o))
+            if o.kind == ap_obj::ObjKind::UserInstance
+                || o.kind == ap_obj::ObjKind::NamedTuple =>
+        {
+            let interp = crate::interp::current_interp_for_bindings_pub();
+            if let Some((f, _)) = crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+            {
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &f,
+                    std::slice::from_ref(args.first().unwrap()),
+                    &[],
+                )?;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+            }
+            // numbers.Real fallback: float(n/d) via __truediv__ with a 1-int.
+            if let (Some((tdiv, _)), Some((one_f, _))) = (
+                crate::classes::special_lookup(&interp, args.first().unwrap(), "__truediv__"),
+                crate::classes::special_lookup(&interp, &Value::Int(ap_obj::int::Int::from_i64(1)), "__rtruediv__"),
+            ) {
+                let one = Value::Int(ap_obj::int::Int::from_i64(1));
+                let v = crate::interp::call_value_pub(
+                    &interp,
+                    &tdiv,
+                    &[args.first().unwrap().clone(), one.clone()],
+                    &[],
+                )?;
+                let _ = one_f;
+                if let Value::Float(x) = v {
+                    return Ok(Value::Float(x));
+                }
+                if let Value::Int(i) = v {
+                    return Ok(Value::Float(
+                        ap_obj::ops::int_to_f64_exact(&i).map_err(Flow::from_py)?,
+                    ));
+                }
+                if let Value::Obj(_) = v {
+                    // Fraction/Fraction stays a Fraction — recurse once on a
+                    // float() of it would loop; raise the CPython message.
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "float() argument must be a string or a real number, not '{}'",
+                    args.first().unwrap().type_name()
+                ),
+            ))
+        }
         Some(other) => Err(raise(
             "TypeError",
             format!(
@@ -2065,7 +2124,14 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             None => Value::Int(Int::Smi(0)),
         };
         for item in &items {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            // gh #314: user-instance operands need the full binary protocol
+            // (reflected __radd__) — see the generic loop below.
+            if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+                acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, item)?;
+            } else {
+                acc =
+                    ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            }
         }
         return Ok(acc);
     }
@@ -2131,7 +2197,15 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
                 "sum() can't sum strings [use ''.join(seq) instead]",
             ));
         }
-        acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        // gh #314: user-instance operands (Fraction/Decimal in vendored
+        // statistics) need the FULL binary protocol — reflected __radd__
+        // etc. The ap-obj fast binop has no reflected fallback, so
+        // int(0) + Fraction raised. Plain numerics keep the fast path.
+        if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+            acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, &item)?;
+        } else {
+            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        }
     }
     Ok(acc)
 }
@@ -2657,7 +2731,20 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "struct.unpack"
             // gh #310 secrets — compare_digest re-export through hmac
             | "secrets.compare_digest"
-    )
+            // gh #296/#305/#309 (tiny landing) — keyword frozenset.__contains__
+            // slots, binascii quopri re-exports, functools.reduce, and every
+            // time/math/bisect clock/convert fn marker minted by fn1
+            // (sched.py's `from time import monotonic as _time` binds the
+            // same marker). Merged in from tiny's per-name OR-chain; the
+            // module prefixes ride as predicate arms below (exact match first).
+            | "keyword.iskeyword"
+            | "keyword.issoftkeyword"
+            | "binascii.a2b_qp"
+            | "binascii.b2a_qp"
+            | "functools.reduce",
+    ) || name.starts_with("time.")
+        || name.starts_with("math.")
+        || name.starts_with("bisect.")
 }
 
 pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Value)]) -> BResult {
@@ -2892,17 +2979,35 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     let t = interned_type(interp, "builtin_function_or_method");
                     return Ok(t);
                 }
-                // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326):
-                // module-face C functions are fn1-minted dotted markers
-                // ("<mod>.<name>"); CPython answers builtin_function_or_method
-                // for exactly these. The set is an explicit allow-list, NOT a
+                // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326)
+                // + tiny landing (gh #296/#305/#309): module-face C functions
+                // are fn1-minted dotted markers ("<mod>.<name>"); CPython
+                // answers builtin_function_or_method for exactly these. The
+                // set is an explicit allow-list (is_cface_marker), NOT a
                 // shape rule — ctor markers that share the dotted shape
                 // (json.JSONDecoder, typing.Union, random.Random) keep the
                 // marker "function"/type faces the corpus pins depend on.
+                // The allow-list now also carries tiny's keyword/binascii/
+                // functools/time/math/bisect names.
                 Value::Obj(o)
                     if o.kind == ap_obj::ObjKind::BuiltinFn && is_cface_marker(&o.name) =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #309: itertools callables are CLASSES in CPython —
+                // type(itertools.count).__name__ == "type" (sched.py binds
+                // count; statistics binds groupby/repeat). repr for count is
+                // parked in build_itertools as `<class 'itertools.count'>`.
+                // STRUCTURALLY DIFFERENT arm (interned Types, not bfm): kept
+                // as a separate match arm above the allow-list arm.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("itertools.")
+                            || o.name == "operator.itemgetter"
+                            || o.name == "operator.methodcaller") =>
+                {
+                    let t = interned_type(interp, "type");
                     return Ok(t);
                 }
                 // gh #228: a NamedTuple-kind instance whose type_ref points at
