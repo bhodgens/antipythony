@@ -14500,6 +14500,8 @@ fn realpath_walk(filename: &str, strict: bool) -> BResult {
 
 fn build_stat(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("stat");
+    // gh #313: byte-exact module docstring (the vendored stat.py header).
+    ns_const(&ns, "__doc__", s("Constants/functions for interpreting results of os.stat() and os.lstat().\n\nSuggested usage: from stat import *\n"));
     for (k, v) in [
         ("S_IFDIR", 0o040000),
         ("S_IFCHR", 0o020000),
@@ -14562,8 +14564,26 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         "filemode", "S_ISDIR", "S_ISCHR", "S_ISBLK", "S_ISREG", "S_ISFIFO", "S_ISLNK", "S_ISSOCK",
         // A-1 item 4: callable mask forms (donor _stat.rs S_IMODE/S_IFMT consts).
         "S_IMODE", "S_IFMT",
+        // gh #313: the darwin _stat face also exports the door/port/whiteout
+        // predicates (S_IFDOOR/S_IFPORT/S_IFWHT are all 0 on darwin).
+        "S_ISDOOR", "S_ISPORT", "S_ISWHT",
     ] {
-        fn1(&ns, "stat", n);
+        // gh #313 face: C faces report builtin_function_or_method (CPython
+        // _stat surface), not the plain fn1 `function`.
+        cfn_ext(&ns, "stat", "_stat", n);
+    }
+    // gh #313: the S_IFDOOR/S_IFPORT/S_IFWHT constants (darwin: all 0) +
+    // the S_I* aliases the vendored stat.py's own defs shadowed.
+    for (k, v) in [
+        ("S_IFDOOR", 0o0),
+        ("S_IFPORT", 0o0),
+        ("S_IFWHT", 0o160000),
+        ("S_ENFMT", 0o2000),
+        ("S_IEXEC", 0o100),
+        ("S_IREAD", 0o400),
+        ("S_IWRITE", 0o200),
+    ] {
+        ns_const(&ns, k, i(v));
     }
     finish(m, ns)
 }
@@ -14580,6 +14600,11 @@ pub fn call_stat(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             "S_ISFIFO" => Ok(Value::Bool(m & 0o170000 == 0o010000)),
             "S_ISLNK" => Ok(Value::Bool(m & 0o170000 == 0o120000)),
             "S_ISSOCK" => Ok(Value::Bool(m & 0o170000 == 0o140000)),
+            // gh #313: darwin ground truth (probed on CPython 3.14.7):
+            // S_ISDOOR/S_ISPORT answer False for every mode; S_ISWHT is
+            // true at 0o160000 (S_IFWHT).
+            "S_ISDOOR" | "S_ISPORT" => Ok(Value::Bool(false)),
+            "S_ISWHT" => Ok(Value::Bool(m & 0o170000 == 0o160000)),
             // A-1 item 4: callable mask forms (donor _stat.rs S_IMODE/S_IFMT).
             "S_IMODE" => Ok(i(m & 0o7777)),
             "S_IFMT" => Ok(i(m & 0o170000)),

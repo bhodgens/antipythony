@@ -2668,7 +2668,10 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
     // Already augmented?
     if let Value::Obj(o) = m {
         if let Some(ns) = &*o.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
-            if ns.get_str("_ap_vendored_augmented").is_some() {
+            if ns
+                .get(&Value::Int(ap_obj::Int::from_i64(0o17270757)))
+                .is_some()
+            {
                 return;
             }
         }
@@ -2822,7 +2825,13 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         let _ = cns.set(k, v.clone());
                     }
                 }
-                let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
+                // gh #313: sentinel on a NON-STRING key — dir(module)
+                // iterates Str keys, so a Str sentinel leaked an extra
+                // `_ap_vendored_augmented` name into dir(stat) vs CPython.
+                let _ = cns.set(
+                    Value::Int(ap_obj::Int::from_i64(0o17270757)),
+                    Value::Bool(true),
+                );
                 // gh #243: for WHOLESALE modules the view below is REPLACED
                 // by loaded.ns — the marker must live on the SHARED ns or it
                 // is wiped the moment the share lands (shutil/random showed
