@@ -1160,6 +1160,13 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // PathDistribution/...); the native six-marker stub must not
         // shadow any of it.
         | "importlib.metadata"
+        // gh #303: pickle — the vendored CPython pickle.py IS the engine
+        // (round-trips proto 1..5 differential-green); the native _pickle
+        // face carries only PickleBuffer. The augment's pickle rebind wraps
+        // dump/dumps/load/loads as delegating markers so the module face
+        // reports them PyCFunction-kind (is_cface_marker) while behavior
+        // rides the vendored bodies.
+        | "pickle"
     ) {
         if let Some(m) = builtins_modules::get_or_make_module(interp, name) {
             // gh #222: insert BEFORE augmenting — the vendored metadata body
@@ -1684,6 +1691,34 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
             }
         }
         parent_dir = module_path_dir(&m);
+    }
+    // gh #303: the vendored pickle module IS the engine, but CPython's
+    // module face reports dump/dumps/load/loads as PyCFunctions (the _pickle
+    // accel). Wrap the vendored functions as delegating markers so the type
+    // face flips via is_cface_marker while behavior rides the vendored
+    // bodies. (pickle has no native registry face, so augment_with_vendored
+    // never runs for it — this is the hook at the vendored-import completion.)
+    if name == "pickle" {
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for fname in ["dump", "dumps", "load", "loads"] {
+                    let key = s(fname);
+                    if let Some(target) = pns.get(&key) {
+                        if let Value::Obj(to) = &target {
+                            if to.kind != ap_obj::ObjKind::BuiltinFn {
+                                let _ = pns.set(
+                                    key.clone(),
+                                    crate::builtins_modules::make_delegating_marker(
+                                        &format!("pickle.{fname}"),
+                                        target.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     sys_modules_get(name)
         .ok_or_else(|| raise_mnf(name, format!("No module named {}", py_name_repr(name))))

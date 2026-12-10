@@ -1163,6 +1163,54 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                     return Ok(Value::Str(p));
                 }
             }
+            // gh #303 (pickle proto 1/2 SHORT_BINSTRING): the 2-arg
+            // str(bytes, encoding[, errors]) DECODE form — CPython decodes
+            // the buffer with the named codec (errors: strict/replace/
+            // ignore). The single-arg py_str_of fallback below stays the
+            // str(bytes) repr face.
+            if let Value::Bytes(b) = v {
+                let enc = match args.get(1) {
+                    Some(Value::Str(e)) => e.as_str().to_string(),
+                    Some(Value::Bytes(be)) => String::from_utf8_lossy(be.as_slice()).to_string(),
+                    _ => String::new(),
+                };
+                if !enc.is_empty() {
+                    let norm = enc.to_ascii_lowercase().replace(['-', '_'], "");
+                    let errors = match args.get(2) {
+                        Some(Value::Str(e)) => e.as_str().to_string(),
+                        _ => "strict".to_string(),
+                    };
+                    let decoded: Result<String, String> = match norm.as_str() {
+                        "utf8" => String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string()),
+                        "ascii" => {
+                            if b.as_slice().iter().all(|&c| c < 128) {
+                                Ok(String::from_utf8_lossy(b.as_slice()).to_string())
+                            } else {
+                                Err(format!(
+                                    "'{}' codec can't decode byte in position from ascii",
+                                    enc
+                                ))
+                            }
+                        }
+                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => Ok(
+                            b.as_slice().iter().map(|&c| c as char).collect(),
+                        ),
+                        _ => Err(format!("unknown encoding: {enc}")),
+                    };
+                    let text = match decoded {
+                        Ok(t) => t,
+                        Err(msg) => match errors.as_str() {
+                            "replace" => String::from_utf8_lossy(b.as_slice()).to_string(),
+                            "ignore" => String::from_utf8_lossy(b.as_slice())
+                                .chars()
+                                .filter(|c| (*c as u32) < 128)
+                                .collect(),
+                            _ => return Err(raise("UnicodeDecodeError", msg)),
+                        },
+                    };
+                    return Ok(Value::Str(PyString::new(text)));
+                }
+            }
             let s = py_str_of(v).map_err(Flow::from_py)?;
             Ok(Value::Str(PyString::new(s)))
         }
@@ -7835,6 +7883,19 @@ pub fn call_builtin(
                 Ok(Value::Bytes(Gc::new(vec![0u8; len])))
             }
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
+            // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
+            // Opaque shell carries the bytes under <buf>.
+            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" => {
+                match o
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Value::Str(PyString::new("<buf>")))
+                {
+                    Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())),
+                    _ => Err(raise("TypeError", "bytes(PickleBuffer): buffer gone")),
+                }
+            }
             Some(v @ Value::Obj(o)) if o.kind == ap_obj::ObjKind::UserInstance => {
                 // gh #249: bytes(B-instance) re-mints the payload (CPython:
                 // bytes.__new__ accepts any bytes-like; a bytes-subclass

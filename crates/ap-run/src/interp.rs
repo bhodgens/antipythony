@@ -7215,6 +7215,20 @@ fn call_value_inner_impl(
                                     "builtin_function_or_method",
                                 ));
                             }
+                            // Face-gap fleet (gh #290/#303/#310/#323/#324/#326
+                            // /#299): module-face C-fn markers answer CPython's
+                            // builtin_function_or_method — this is the interp
+                            // type() site the module-attr probes dispatch
+                            // through (builtins::builtin_type's twin arm only
+                            // covers the builtin type() callable path).
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && builtins::is_cface_marker(&so.name)
+                            {
+                                return Ok(builtins::interned_type(
+                                    interp,
+                                    "builtin_function_or_method",
+                                ));
+                            }
                             // gh #228: NamedTuple-kind instances with a USER
                             // class payload return the REAL class (same fix
                             // as builtin_type's arm — this is the interp's
@@ -10211,6 +10225,17 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, &so.name));
                                     }
+                                    // gh #303: PickleBuffer instances are
+                                    // Opaque("PickleBuffer") shells — type(pb)
+                                    // is the interned PickleBuffer class.
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "PickleBuffer"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "PickleBuffer",
+                                        ));
+                                    }
                                     if so.kind == ap_obj::ObjKind::Opaque
                                         && so.name.ends_with("_HASH")
                                     {
@@ -10234,6 +10259,21 @@ fn call_value_inner_impl(
                                     // C method), not "method".
                                     if so.kind == ap_obj::ObjKind::BoundMethod
                                         && so.name.starts_with("<hashlib.")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "builtin_function_or_method",
+                                        ));
+                                    }
+                                    // Face-gap fleet (gh #290/#295/#299/#303/
+                                    // #310/#323/#324/#326): module-face C-fn
+                                    // markers answer CPython's
+                                    // builtin_function_or_method. This is the
+                                    // LIVE type(x) route for module attrs (the
+                                    // `type` class-value call) — builtins::
+                                    // builtin_type's twin arm never sees these.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && builtins::is_cface_marker(&so.name)
                                     {
                                         return Ok(builtins::interned_type(
                                             interp,
@@ -11047,6 +11087,13 @@ fn call_type_ctor(
     // the Type call through the existing arm (repr/attr surfaces unchanged).
     if name == "JSONDecoder" {
         return crate::builtins_modules::call_json("JSONDecoder", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #295: JSONEncoder — same posture as the JSONDecoder arm above
+    // (the vendored face reports it a TYPE; construction mints the Opaque
+    // encoder instance over the call_json arm).
+    if name == "JSONEncoder" {
+        return crate::builtins_modules::call_json("JSONEncoder", args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
     }
     // gh #303: itertools.batched is a TYPE in CPython 3.14 (class batched);
@@ -15795,6 +15842,19 @@ fn class_protocol_builtin(
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
                         return Some(Ok(t));
                     }
+                    // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/
+                    // #326): module-face C-fn markers answer CPython's
+                    // builtin_function_or_method — THIS is the type() route
+                    // module-attr probes dispatch through (the native_dispatch
+                    // arm precedes builtins::builtin_type, so that twin arm
+                    // never sees these values).
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::builtins::is_cface_marker(&o.name)
+                    {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
                 }
             }
             let v = args.first()?;
@@ -17977,6 +18037,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                 // 02.08 gap re-verify (issue #19): bare class name (qualified
                 // form is only the repr).
                 "methodcaller"
+            }
+            // Face-gap fleet (gh #290/#303/#310/#323/#324/#326/#299): the
+            // __class__ route answers CPython's builtin_function_or_method for
+            // the module-face C-fn markers — `type(mod.fn)` reads __class__,
+            // NOT builtins::builtin_type, so that twin arm never sees these.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && crate::builtins::is_cface_marker(&o.name) =>
+            {
+                "builtin_function_or_method"
             }
             other => other.type_name(),
         };
