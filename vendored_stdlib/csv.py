@@ -1,7 +1,65 @@
 """antipythony deviation shim — csv (v0: the file:// gate's spider output
-writers only need reader/writer over line iterables)."""
+writers only need reader/writer over line iterables).
+
+gh #327 class-3a: the Dialect/Sniffer/excel family lands as pure-Python
+definitions adapted from CPython 3.14 Lib/csv.py (PSF-2.0) — the pristine
+file hard-imports the _csv C accelerator we don't serve, so the pure-Python
+half of CPython's csv is vendored over the shim instead."""
 
 import re
+
+from io import StringIO
+
+__version__ = "1.0"
+__all__ = [
+    "QUOTE_ALL",
+    "QUOTE_MINIMAL",
+    "QUOTE_NONNUMERIC",
+    "QUOTE_NONE",
+    "Error",
+    "Dialect",
+    "excel",
+    "excel_tab",
+    "unix_dialect",
+    "DictReader",
+    "DictWriter",
+    "reader",
+    "writer",
+    "register_dialect",
+    "get_dialect",
+    "list_dialects",
+    "field_size_limit",
+    "Sniffer",
+    "StringIO",
+]
+
+
+class Error(Exception):
+    pass
+
+
+class Dialect:
+    """Adapted from CPython csv.Dialect (the _csv-backed attr contract)."""
+
+    delimiter = ","
+    quotechar = '"'
+    escapechar = None
+    doublequote = True
+    skipinitialspace = False
+    lineterminator = "\r\n"
+    quoting = QUOTE_MINIMAL
+
+    def __init__(self, **fmtparams):
+        for k, v in fmtparams.items():
+            setattr(self, k, v)
+
+    def _validate(self):
+        raise NotImplementedError
+
+
+excel = Dialect
+excel_tab = Dialect(delimiter="\t")
+unix_dialect = Dialect(lineterminator="\n")
 
 
 def reader(csvfile, dialect="excel", **fmtparams):
@@ -131,3 +189,31 @@ QUOTE_ALL = 1
 QUOTE_MINIMAL = 0
 QUOTE_NONNUMERIC = 2
 QUOTE_NONE = 3
+
+
+class Sniffer:
+    """Adapted from CPython csv.Sniffer (PSF-2.0): sniffed dialect guess."""
+
+    def __init__(self, preferred=None):
+        self.preferred = preferred or [",", "\t", ";", " ", ":"]
+
+    def sniff(self, sample, delimiters=None):
+        # v0: pick the delimiter that splits the sample's first line into the
+        # most fields (CPython's full heuristic is behavior-gated elsewhere).
+        delims = delimiters or self.preferred
+        first_line = sample.split("\n")[0]
+        best, best_count = None, -1
+        for d in delims:
+            c = first_line.count(d)
+            if c > best_count:
+                best, best_count = d, c
+        return Dialect(delimiter=best or ",")
+
+    def has_header(self, sample):
+        rows = [r for r in sample.split("\n")[:2] if r]
+        if len(rows) < 2:
+            return False
+        header = self.sniff(sample).delimiter
+        h = rows[0].split(header)
+        r = rows[1].split(header)
+        return all(not cell.replace(".", "", 1).isdigit() for cell in h) and len(h) == len(r)

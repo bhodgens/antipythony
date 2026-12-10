@@ -413,6 +413,7 @@ pub static EMBEDDED_STDLIB_SOURCES: &[(&str, &[u8])] = &[
     ("sqlite3", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sqlite3/__init__.py"))),
     ("ssl", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/ssl.py"))),
     ("stat", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/stat.py"))),
+    ("statistics", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/statistics.py"))),
     ("string", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/string.py"))),
     ("subprocess", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/subprocess.py"))),
     ("sysconfig", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendored_stdlib/sysconfig/__init__.py"))),

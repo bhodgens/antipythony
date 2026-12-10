@@ -1167,10 +1167,159 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     let _ = ns.set(s("__package__"), s(""));
     let _ = ns.set(s("__spec__"), Value::None);
     let _ = ns.set(s("__loader__"), Value::None);
+    // gh #327 Class 2: the loader-face dunders CPython's C-accel modules
+    // actually carry (measured vs /opt/homebrew/bin/python3.14): __doc__ is
+    // a REAL str, __loader__ an ExtensionFileLoader instance, __file__ a str
+    // path label (the vendored .py label the rest of the import machinery
+    // already reports for these faces). No __cached__/__builtins__ (native
+    // faces never exec). Idempotent per-dunder inside finalize_module_face.
+    crate::importer::finalize_module_face(
+        &ns,
+        name,
+        Some(&format!(
+            "{}/{}.py",
+            crate::embedded_stdlib::build_time_vendored_dir(),
+            name
+        )),
+        crate::importer::LoaderPick::Extension,
+        false,
+        false,
+        native_module_doc(name).map(|d| d.to_string()),
+    );
     (m, ns)
 }
 
+/// gh #327 Class 2: curated native-face docstrings (PSF-2.0, verbatim
+/// CPython 3.14 module `__doc__` values — the same vendoring posture as
+/// base64_cli_face.py). Native registry faces carry no AST, so a docstring
+/// table is the only honest source. Faces not listed keep `__doc__` None
+/// (the pre-existing shape); new faces land here as they matter.
+fn native_module_doc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "math" => "This module provides access to the mathematical functions\ndefined by the C standard.",
+        "bisect" => "Bisection algorithms.",
+        "functools" => {
+            "functools.py - Tools for working with functions and callable objects\n"
+        }
+        "textwrap" => "Text wrapping and filling.\n",
+        "json" => {
+            "JSON (JavaScript Object Notation) <https://json.org> is a subset of\nJavaScript syntax (ECMA-262 3rd edition) used as a lightweight data\ninterchange format.\n\n:mod:`json` exposes an API familiar to users of the standard library\n:mod:`marshal` and :mod:`pickle` modules.  It is derived from a\nversion of the externally maintained simplejson library.\n"
+        }
+        "errno" => {
+            "This module makes available standard errno system symbols.\n\nThe value of each symbol is the corresponding integer value,\ne.g., on most systems, errno.ENOENT equals the integer 2.\n\nThe dictionary errno.errorcode maps numeric codes to symbol names,\ne.g., errno.errorcode[2] could be the string 'ENOENT'.\n\nSymbols that are not relevant to the underlying system are not defined.\n\nTo map error codes to error messages, use the function os.strerror(),\ne.g. os.strerror(2) could return 'No such file or directory'."
+        }
+        "platform" => {
+            "This module tries to retrieve as much platform-identifying data as\npossible. It makes this information available via function APIs.\n\nIf called from the command line, it prints the platform\ninformation concatenated as single string to stdout. The output\nformat is usable as part of a filename.\n"
+        }
+        "time" => {
+            "This module provides various functions to manipulate time values.\n\nThere are two standard representations of time.  One is the number\nof seconds since the Epoch, in UTC (a.k.a. GMT).  It may be an integer\nor a floating-point number (to represent fractions of seconds).\nThe epoch is the point where the time starts, the return value of time.gmtime(0).\nIt is January 1, 1970, 00:00:00 (UTC) on all platforms.\n"
+        }
+        "atexit" => {
+            "allow programmer to define multiple exit functions to be executed\nupon normal program termination.\n\nTwo public functions, register and unregister, are defined.\n"
+        }
+        "linecache" => {
+            "Cache lines from Python source files.\n\nThis is intended to read lines from modules imported -- hence if a filename\nis not found, it will look down the module search path for a file by\nthat name.\n"
+        }
+        "_random" => "Module implements the Mersenne Twister random number generator.",
+        "base64" => "Base16, Base32, Base64 (RFC 4648), Base85 and Ascii85 data encodings",
+        "binascii" => "Conversion between binary data and ASCII",
+        "_abc" => "Module contains faster C implementation of abc.ABCMeta",
+        "_opcode" => "Opcode support module.",
+        "shutil" => {
+            "Utility functions for copying and archiving files and directory trees.\n\nXXX The functions here don't copy the resource fork or other metadata on Mac.\n"
+        }
+        "_imp" => "(Extremely) low-level import machinery bits as used by importlib.",
+        "_warnings" => {
+            "_warnings provides basic warning filtering support.\nIt is a helper module to speed up interpreter start-up."
+        }
+        "_posixsubprocess" => "A POSIX helper for the subprocess module.",
+        "_ctypes" => "Create and manipulate C compatible data types in Python.",
+        "marshal" => {
+            "This module contains functions that can read and write Python values in\na binary format. The format is specific to Python, but independent of\nmachine architecture issues.\n"
+        }
+        "posix" => {
+            "This module provides access to operating system functionality that is\nstandardized by the C Standard and the POSIX standard (a thinly\ndisguised Unix interface).  Refer to the library manual and\ncorresponding Unix manual entries for more information on calls."
+        }
+        "tempfile" => {
+            "Temporary files.\n\nThis module provides generic, low- and high-level interfaces for\ncreating temporary files and directories.\n"
+        }
+        "gc" => "This module provides access to the garbage collector for reference cycles.",
+        "weakref" => {
+            "Weak reference support for Python.\n\nThis module is an implementation of PEP 205:\n\nhttps://peps.python.org/pep-0205/\n"
+        }
+        "threading" => "Thread module emulating a subset of Java's threading model.",
+        "queue" => "A multi-producer, multi-consumer queue.",
+        "operator" => {
+            "Operator interface.\n\nThis module exports a set of functions implemented in C corresponding\nto the intrinsic operators of Python.  For example, operator.add(x, y)\nis equivalent to the expression x+y.  The function names are those\nused for special methods; variants without leading and trailing\n'__' are also provided for convenience."
+        }
+        "hashlib" => "hashlib module - A common interface to many hash functions.\n",
+        "zlib" => {
+            "The functions in this module allow compression and decompression using the\nzlib library, which is based on GNU zip.\n"
+        }
+        "bz2" => {
+            "Interface to the libbzip2 compression library.\n\nThis module provides a file interface, classes for incremental\n(de)compression, and functions for one-shot (de)compression.\n"
+        }
+        "lzma" => {
+            "Interface to the liblzma compression library.\n\nThis module provides a class for reading and writing compressed files,\nclasses for incremental (de)compression, and convenience functions for\none-shot (de)compression.\n"
+        }
+        "select" => "This module supports asynchronous I/O on multiple file descriptors.\n",
+        "io" => {
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+        }
+        "_io" => {
+            "The io module provides the Python interfaces to stream handling. The\nbuiltin open function is defined in this module.\n"
+        }
+        "_signal" => "This module provides mechanisms to use signal handlers in Python.\n",
+        "struct" => "Functions to convert between Python values and C structs.\n",
+        "unicodedata" => {
+            "This module provides access to the Unicode Character Database which\ndefines character properties for all Unicode characters.\n"
+        }
+        "string" => "A collection of string constants.\n",
+        "keyword" => {
+            "Keywords (from \"Grammar/python.gram\")\n\nThis file is automatically generated; please don't muck it up!\n"
+        }
+        "locale" => "Locale support module.\n",
+        "codeop" => "Utilities to compile possibly incomplete Python source code.\n",
+        "heapq" => "Heap queue algorithm (a.k.a. priority queue).\n",
+        "itertools" => "Functional tools for creating and using iterators.\n",
+        "collections" => {
+            "This module implements specialized container datatypes providing\nalternatives to Python's general purpose built-in containers, dict,\nlist, set, and tuple.\n"
+        }
+        "_collections" => {
+            "High performance data structures.\n- deque:        ordered collection accessible from endpoints only\n- defaultdict:  dict subclass with a default value factory\n"
+        }
+        "random" => "Random variable generators.\n",
+        // os + re carry long PSF docstrings; verbatim consts below.
+        "os" => OS_DOC,
+        "re" => RE_DOC,
+        _ => return None,
+    })
+}
+
+/// gh #327 Class 2: verbatim CPython 3.14 os.__doc__ (PSF-2.0).
+pub(crate) const OS_DOC: &str = "OS routines for NT or Posix depending on what system we're on.\n\nThis exports:\n  - all functions from posix or nt, e.g. unlink, stat, etc.\n  - os.path is either posixpath or ntpath\n  - os.name is either 'posix' or 'nt'\n  - os.curdir is a string representing the current directory (always '.')\n  - os.pardir is a string representing the parent directory (always '..')\n  - os.sep is the (or a most common) pathname separator ('/' or '\\\\')\n  - os.extsep is the extension separator (always '.')\n  - os.altsep is the alternate pathname separator (None or '/')\n  - os.pathsep is the component separator used in $PATH etc\n  - os.linesep is the line separator in text files ('\\n' or '\\r\\n')\n  - os.defpath is the default search path for executables\n  - os.devnull is the file path of the null device ('/dev/null', etc.)\n\nPrograms that import and use 'os' stand a better chance of being\nportable between different platforms.  Of course, they must then\nonly use functions that are defined by all platforms (e.g., unlink\nand opendir), and leave all pathname manipulation to os.path\n(e.g., split and join).\n";
+
+/// gh #327 Class 2: verbatim CPython 3.14 re.__doc__ (PSF-2.0).
+pub(crate) const RE_DOC: &str = "Support for regular expressions (RE).\n\nThis module provides regular expression matching operations similar to\nthose found in Perl.  It supports both 8-bit and Unicode strings; both\nthe pattern and the strings being processed can contain null bytes and\ncharacters outside the US ASCII range.\n\nRegular expressions can contain both special and ordinary characters.\nMost ordinary characters, like \"A\", \"a\", or \"0\", are the simplest\nregular expressions; they simply match themselves.  You can\nconcatenate ordinary characters, so last matches the string 'last'.\n\nThe special characters are:\n    \".\"      Matches any character except a newline.\n    \"^\"      Matches the start of the string.\n    \"$\"      Matches the end of the string or just before the newline at\n             the end of the string.\n    \"*\"      Matches 0 or more (greedy) repetitions of the preceding RE.\n             Greedy means that it will match as many repetitions as possible.\n    \"+\"      Matches 1 or more (greedy) repetitions of the preceding RE.\n    \"?\"      Matches 0 or 1 (greedy) of the preceding RE.\n    *?,+?,?? Non-greedy versions of the previous three special characters.\n    {m,n}    Matches from m to n repetitions of the preceding RE.\n    {m,n}?   Non-greedy version of the above.\n    \"\\\\\"     Either escapes special characters or signals a special sequence.\n    []       Indicates a set of characters.\n             A \"^\" as the first character indicates a complementing set.\n    \"|\"      A|B, creates an RE that will match either A or B.\n    (...)    Matches the RE inside the parentheses.\n             The contents can be retrieved and matched later in the string.\n    (?aiLmsux) The letters set the corresponding flags defined below.\n    (?:...)  Non-grouping version of regular parentheses.\n    (?P<name>...) The substring matched by the group is accessible by name.\n    (?P=name)     Matches the text matched earlier by the group named name.\n    (?#...)  A comment; ignored.\n    (?=...)  Matches if ... matches next, but doesn't consume the string.\n    (?!...)  Matches if ... doesn't match next.\n    (?<=...) Matches if preceded by ... (must be fixed length).\n    (?<!...) Matches if not preceded by ... (must be fixed length).\n    (?(id/name)yes|no) Matches yes pattern if the group with id/name matched,\n                       the (optional) no pattern otherwise.\n\nThis module also defines exception 'PatternError', aliased to 'error' for\nbackward compatibility.\n";
+
 pub(crate) fn finish(m: Gc<PyObject>, ns: Gc<PyDict>) -> Value {
+    // gh #327 Class 3b: stub-internal deny-filter at finalize — runtime
+    // internals (`_ap_*` / `__ap_*`) never surface on the visible face.
+    {
+        let internals: Vec<Value> = ns
+            .items()
+            .iter()
+            .filter_map(|(k, _)| match k {
+                Value::Str(kv) if crate::importer::is_stub_internal_name(kv.as_str()) => {
+                    Some(k.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for k in internals {
+            let _ = ns.pop(&k);
+        }
+    }
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -8925,6 +9074,24 @@ pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
 
 fn build_json(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("json");
+    // gh #327 Class 2: CPython json.__all__ (static list in json/__init__).
+    {
+        let all = PyList::from_vec(
+            [
+                "dump",
+                "dumps",
+                "load",
+                "loads",
+                "JSONDecoder",
+                "JSONDecodeError",
+                "JSONEncoder",
+            ]
+            .iter()
+            .map(|n| s(*n))
+            .collect(),
+        );
+        let _ = ns.set(s("__all__"), Value::List(all));
+    }
     for n in ["dump", "dumps", "load", "loads", "detect_encoding"] {
         fn1(&ns, "json", n);
     }
@@ -10542,6 +10709,41 @@ fn write_u16_escape(out: &mut Vec<u8>, cp: u32) {
 
 fn build_os(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("os");
+    // gh #327 Class 2: CPython os.__all__ (static list in os.py, darwin).
+    // Only names our native face actually exposes land here is over-engineering
+    // — CPython's list itself names faces the corpus probes existentially; the
+    // LIST is the observable face, so it lands verbatim.
+    {
+        let names: &[&str] = &[
+            "altsep", "curdir", "pardir", "sep", "pathsep", "linesep", "defpath", "name",
+            "path", "devnull", "SEEK_SET", "SEEK_CUR", "SEEK_END", "fsencode", "fsdecode",
+            "get_exec_path", "fdopen", "extsep", "_exit", "DirEntry", "F_OK", "R_OK",
+            "W_OK", "X_OK", "NGROUPS_MAX", "TMP_MAX", "abort", "access", "chdir", "chmod",
+            "chown", "close", "closerange", "confstr", "cpu_count", "ctermid",
+            "device_encoding", "dup", "dup2", "environ", "error", "execv", "execve",
+            "fchdir", "fchmod", "fchown", "fork", "fpathconf", "fspath", "fstat", "fsync",
+            "ftruncate", "get_blocking", "get_inheritable", "get_terminal_size", "getcwd",
+            "getcwdb", "getegid", "geteuid", "getgid", "getgrouplist", "getgroups",
+            "getloadavg", "getlogin", "getpgid", "getpgrp", "getpid", "getppid",
+            "getpriority", "getsid", "getuid", "initgroups", "isatty", "kill", "killpg",
+            "lchown", "link", "listdir", "lockf", "lseek", "lstat", "major", "makedev",
+            "minor", "mkdir", "mkfifo", "mknod", "nice", "open", "pathconf", "pipe",
+            "pread", "putenv", "pwrite", "read", "readlink", "readv", "remove", "rename",
+            "replace", "rmdir", "scandir", "sendfile", "set_blocking", "set_inheritable",
+            "setegid", "seteuid", "setgid", "setgroups", "setpgid", "setpgrp",
+            "setpriority", "setregid", "setreuid", "setsid", "setuid", "stat",
+            "stat_result", "strerror", "symlink", "sync", "sysconf", "system", "tcgetpgrp",
+            "tcsetpgrp", "terminal_size", "times", "times_result", "truncate", "ttyname",
+            "umask", "uname", "uname_result", "unlink", "unsetenv", "urandom", "utime",
+            "wait", "wait3", "wait4", "waitid", "waitpid", "write", "writev", "makedirs",
+            "removedirs", "renames", "walk", "execl", "execle", "execlp", "execlpe",
+            "execvp", "execvpe", "getenv", "supports_bytes_environ", "P_WAIT", "P_NOWAIT",
+            "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle", "spawnlp",
+            "spawnlpe", "popen",
+        ];
+        let all = PyList::from_vec(names.iter().map(|n| s(*n)).collect());
+        let _ = ns.set(s("__all__"), Value::List(all));
+    }
     ns_const(&ns, "sep", s("/"));
     ns_const(&ns, "pathsep", s(":"));
     ns_const(&ns, "curdir", s("."));

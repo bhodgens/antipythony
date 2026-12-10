@@ -3761,10 +3761,18 @@ note = ""
 [[file]]
 path = "uuid.py"
 upstream_path = "uuid.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
-deviated_sha256 = "bb991cb61fa6430def101a287053951f5d21b0d0bfef9e6229c9d0a6f5a6393a"
-note = "antipythony shim replacing CPython's uuid (94 lines vs 714): uuid4-only surface (os.urandom-based UUID with RFC_4122 variant) for request fingerprints; uuid1/3/5 are absent (4b228b8)."
+deviated_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
+note = "gh #327 class-3c: replaced the 94-line deviation shim with the pristine CPython 3.14 source (sha-verified); the shim's trailing-underscore name workarounds (RFC_4122_/_NSDNS*) leaked stub internals into dir(uuid) and bound RESERVED_*/RFC_4122 as int where the oracle binds str. The pristine exec resolves clean on the runtime (dir parity minus loader dunders, which Class 2 supplies)."
+
+[[file]]
+path = "statistics.py"
+upstream_path = "statistics.py"
+status = "deviated"
+upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+deviated_sha256 = "5bb820ce45266e386d54b3c5e431975026325b9e1e88bec110634569aeba55ca"
+note = "gh #327 class-3a/#314: vendored pristine CPython 3.14 statistics with ONE deviation - NormalDist.__slots__ dict-with-docstrings form (a dict literal) rejected by the runtime's class machinery (__slots__ must be a non-empty iterable); rewritten as the equivalent tuple of keys. Whole-module face: 85 of 90 oracle dir() names at exec."
 
 [[file]]
 path = "warnings.py"
