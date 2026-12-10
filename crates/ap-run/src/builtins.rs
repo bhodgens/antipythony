@@ -1440,6 +1440,22 @@ fn parse_int_str(interp: &Interpreter, text: &str, base: u32) -> BResult {
 
 /// float(v): str parse (inf/nan/underscores), int conversion (OverflowError).
 pub fn builtin_float(args: &[Value]) -> BResult {
+    // gh #314: float(Fraction(...)) — statistics._convert calls float() on
+    // Fractions; the vendored numbers.Real mixin supplies __float__ as a
+    // Python-level slot that the primitive-only arms below never consult.
+    // CPython protocol: __float__ first, then __index__.
+    if let Some(v @ Value::Obj(_)) = args.first() {
+        if let Some(interp) = crate::builtins_modules::current_interp() {
+            for slot in ["__float__", "__index__"] {
+                if let Some((f, _)) = crate::classes::special_lookup(&interp, v, slot) {
+                    let r = crate::interp::call_value_pub3(&f, std::slice::from_ref(v))?;
+                    if matches!(r, Value::Float(_)) {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+    }
     // t5-scalar (gh #189 band): the foreign-token __value__ wrapper face
     // (np.float64(x) instances — mirror the int() arm above).
     if let Some(Value::Obj(o)) = args.first() {
@@ -2008,6 +2024,19 @@ fn call_key_stub(_f: &Value, _v: &Value) -> Result<Value, Flow> {
 }
 
 pub fn builtin_sum(args: &[Value]) -> BResult {
+    // gh #314: sum() over Fraction/Decimal (statistics._sum does
+    // `sum(Fraction(n, d) for ...)`) — the int start must reach the
+    // vendored class's reflected __radd__. The raw ap_obj::ops::binop only
+    // covers primitives; route through the interpreter's eval_binop (same
+    // Wave-63 seam the operator module uses) when an interp is live.
+    fn sum_add(acc: &Value, item: &Value) -> Result<Value, Flow> {
+        if crate::builtins_modules::current_interp().is_some() {
+            if let Ok(v) = crate::interp::eval_binop(acc, ap_ir::expr::BinOp::Add, item) {
+                return Ok(v);
+            }
+        }
+        ap_obj::ops::binop(acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)
+    }
     let first = one(args, "sum")?;
     // PEP-342: generators drain lazily through the executor.
     if let Some(drained) = crate::interp::drain_generator_public(first) {
@@ -2017,7 +2046,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             None => Value::Int(Int::Smi(0)),
         };
         for item in &items {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            acc = sum_add(&acc, item)?;
         }
         return Ok(acc);
     }
@@ -2083,7 +2112,7 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
                 "sum() can't sum strings [use ''.join(seq) instead]",
             ));
         }
-        acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        acc = sum_add(&acc, &item)?;
     }
     Ok(acc)
 }
@@ -2546,16 +2575,29 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         | (Value::Set(_), "Sized")
         | (Value::Set(_), "Set")
         | (Value::Set(_), "MutableSet") => true,
-        // T3 (pydantic FieldInfo dataclass -> dataclasses._add_slots):
-        // object-virtual MARKER fns (BuiltinFn "__object_virtual_*") must
-        // NOT answer isinstance(x, types.FunctionType). CPython's markers
-        // are method-wrapper/builtin-function-like objects; answering
-        // `function` here made dataclasses treat a marker member as a raw
-        // function and read .__code__ off it (AttributeError). Real
-        // builtin fns keep the "function" name-match (isinstance(len,
-        // types.BuiltinFunctionType) chains ride type_name).
+        // gh #327 class 1: builtin fns are builtin_function_or_method now
+        // (the root type_name split) — isinstance(len, FunctionType) is
+        // FALSE (CPython agrees); isinstance(len,
+        // types.BuiltinFunctionType) rides the new name. The
+        // object-virtual MARKER fns (BuiltinFn "__object_virtual_*") keep
+        // the "function" name-match exclusion (dataclasses reads .__code__
+        // off a raw-function match; CPython's markers are
+        // method-wrapper-like and answer NEITHER — but the exclusion arm
+        // stays conservative for the vendored chains that probe it).
         (Value::Obj(o), "function") if o.kind == ap_obj::ObjKind::BuiltinFn => {
             !o.name.starts_with("__object_virtual_")
+        }
+        // gh #327 class 1: builtin_function_or_method name-match — every
+        // BuiltinFn (len, math.sqrt markers) IS one; the object-virtual
+        // markers stay out.
+        (Value::Obj(o), "builtin_function_or_method") if o.kind == ap_obj::ObjKind::BuiltinFn => {
+            !o.name.starts_with("__object_virtual_")
+        }
+        (Value::Obj(o), "builtin_function_or_method") if o.kind == ap_obj::ObjKind::BoundMethod => {
+            // CPython: a bound C method ([].append, sys.stdout.write) IS a
+            // builtin_function_or_method. Our user bound methods
+            // (func-carrying) are plain "method" — excluded via the guard.
+            o.func.lock().unwrap_or_else(|p| p.into_inner()).is_none() || o.name.starts_with("<")
         }
         (a, b) => a.type_name() == b,
     }
@@ -2629,6 +2671,18 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                             Some("<class 'typing.Union'>".to_string());
                     }
                     return Ok(t);
+                }
+                // gh #327 class 1: C-CLASS factory markers
+                // (operator.itemgetter, itertools.count — __ap_typector__
+                // attr) type() as their bare name `type` in CPython.
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_typector__")
+                        .is_some()
+                {
+                    return Ok(crate::builtins::interned_type(interp, "type"));
                 }
                 // 02RESID-B (s014): lru_cache wrapper markers report
                 // type(f) == _lru_cache_wrapper (CPython wraps the user
@@ -5410,6 +5464,35 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
             Value::Obj(ap_obj::PyObject::new(
                 ap_obj::ObjKind::BuiltinFn,
                 "__function_name__",
+            )),
+        );
+        let v = ap_obj::classes::make_class_value(t);
+        interp
+            .type_objects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), v.clone());
+        return v;
+    }
+    // gh #327 class 1: the interned builtin_function_or_method Type —
+    // every type(len)/type(math.sqrt) probe now lands here (the root
+    // type_name split reports BuiltinFn as this name). CPython's
+    // PyCFunction_Type answers Callable via __call__ in its dict.
+    if name == "builtin_function_or_method" {
+        let t = ap_obj::classes::TypeObject::create(
+            "builtin_function_or_method".to_string(),
+            "builtin_function_or_method".to_string(),
+            vec![crate::classes::object_class(interp)],
+            PyDict::new(),
+            ap_obj::classes::TypeFlags::default(),
+            None,
+        )
+        .expect("builtin_function_or_method mro");
+        let _ = t.dict.set(
+            Value::Str(PyString::new("__call__")),
+            Value::Obj(ap_obj::PyObject::new(
+                ap_obj::ObjKind::BuiltinFn,
+                "__function_call__",
             )),
         );
         let v = ap_obj::classes::make_class_value(t);

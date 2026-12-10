@@ -201,7 +201,35 @@ impl PyObject {
     /// The Python type name this object reports (`type(v).__name__`).
     pub fn type_name(&self) -> String {
         match self.kind {
-            ObjKind::Function | ObjKind::BuiltinFn => "function".to_string(),
+            // gh #327 class 1 (root site): CPython mints native-bridge
+            // callables as `builtin_function_or_method`, not `function`.
+            // Our Function kind is the true Python-level function (IR body)
+            // and keeps "function"; every BuiltinFn — the len/print
+            // builtins (bare name + __module__='builtins' attr) AND the
+            // native-bridge markers (dotted names math.sqrt etc.) — is a
+            // PyCFunctionObject in CPython and reports
+            // builtin_function_or_method. The object-virtual dunder
+            // markers (__object_virtual_*) are slot-wrapper-like and stay
+            // on the object-ish generic name (attr walks keep working).
+            ObjKind::Function => "function".to_string(),
+            ObjKind::BuiltinFn => {
+                // gh #327 class 1: a pure-Python face minted as a native
+                // dispatch marker (fn1_pyface — string.capwords,
+                // hashlib.new/file_digest; CPython defines them in the
+                // module .py) keeps the plain `function` type name.
+                if self.name.starts_with("__object_virtual_")
+                    || self
+                        .attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_pyface__")
+                        .is_some()
+                {
+                    "function".to_string()
+                } else {
+                    "builtin_function_or_method".to_string()
+                }
+            }
             ObjKind::BoundMethod => "method".to_string(),
             ObjKind::Type | ObjKind::UserClass => "type".to_string(),
             ObjKind::Module => "module".to_string(),

@@ -119,7 +119,9 @@ pub fn weakref_target_addr(o: &PyObject) -> Option<usize> {
 /// render it; this returns the container-neutral names for error messages.
 pub(crate) fn obj_static_type_name(kind: ObjKind) -> &'static str {
     match kind {
-        ObjKind::Function | ObjKind::BuiltinFn => "function",
+        ObjKind::Function => "function",
+        // gh #327 class 1: BuiltinFn mints report CPython's PyCFunction type.
+        ObjKind::BuiltinFn => "builtin_function_or_method",
         ObjKind::BoundMethod => "method",
         ObjKind::Type | ObjKind::UserClass => "type",
         ObjKind::Module => "module",
@@ -205,6 +207,14 @@ impl Value {
             // Dynamic objects report through PyObject (function, module,
             // range, generator, the exception CLASS NAME, ...). Static
             // callers that need a static string use the fallback.
+            // gh #327 class 1: BuiltinFn (native-bridge/builtin markers) is
+            // builtin_function_or_method — but this STATIC form cannot see
+            // the marker name, so only the plain-function shape answers
+            // here; BuiltinFn receivers take the dynamic
+            // PyObject::type_name path at the surfaces that matter. The
+            // static string stays the conservative "function" for the
+            // error-message callers (identical to the pre-fix text).
+            Value::Obj(o) if o.kind == ObjKind::BuiltinFn => "builtin_function_or_method",
             Value::Obj(o) => obj_static_type_name(o.kind),
         }
     }

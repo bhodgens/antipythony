@@ -10419,6 +10419,19 @@ fn call_value_inner_impl(
                                                         }
                                                     }
                                                     return Ok(t);
+                                                } else if o.kind == ap_obj::ObjKind::BuiltinFn
+                                                    && o.attrs
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .get_str("__ap_typector__")
+                                                        .is_some()
+                                                {
+                                                    // gh #327 class 1: C-CLASS
+                                                    // factory markers
+                                                    // (operator.itemgetter,
+                                                    // itertools.count)
+                                                    // type() as `type`.
+                                                    "type".to_string()
                                                 } else if o.kind == ap_obj::ObjKind::Function
                                                     && o.attrs
                                                         .lock()
@@ -15874,6 +15887,19 @@ fn class_protocol_builtin(
                         o.name.as_str()
                     };
                     let t = crate::builtins::interned_type(interp, tname);
+                    return Some(Ok(t));
+                }
+                // gh #327 class 1: C-CLASS factory markers
+                // (operator.itemgetter, itertools.count — __ap_typector__
+                // attr) type() as `type` (CPython: C type ctor objects).
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_str("__ap_typector__")
+                        .is_some()
+                {
+                    let t = crate::builtins::interned_type(interp, "type");
                     return Some(Ok(t));
                 }
             }

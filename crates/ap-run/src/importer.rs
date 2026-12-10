@@ -842,6 +842,45 @@ fn load_into_target(
             let _ = ns.set(s("__doc__"), Value::None);
         }
     }
+    // gh #327 class 2 (root site): CPython's module exec protocol seeds
+    // __builtins__ (exec_module), __loader__ (the spec's loader) and
+    // __cached__ (SourceFileLoader) into EVERY module namespace before the
+    // body runs. The dunder-quartet seeding above predates the loader/spec
+    // machinery and skipped the trio, so every source-loaded module lost
+    // them from dir()/attr (json.__builtins__, io.__loader__, ...).
+    // setdefault semantics: never clobber what a caller/exec already put
+    // there (a vendored body may rebind any of them).
+    if !ns.contains_str("__builtins__") {
+        let _ = ns.set(s("__builtins__"), s("__builtins__marker__"));
+    }
+    if !ns.contains_str("__loader__") {
+        let loader = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "SourceFileLoader");
+        let _ = ns.set(s("__loader__"), Value::Obj(loader));
+    }
+    if !ns.contains_str("__cached__") {
+        // CPython: a source module's __cached__ is the adjacent .pyc path
+        // (present-but-stale is fine; un writable pyc dir still yields the
+        // path). Packages keep it too.
+        let _ = ns.set(s("__cached__"), s(format!("{file}c")));
+    }
+    // gh #327 class 2b: the module docstring. CPython's compiler parks
+    // co_consts[0] as __doc__; our IR keeps the bare-string ExprStmt in the
+    // body (evaluated for effect, result dropped) and load_into pre-seeded
+    // None — so every source-loaded module reported __doc__ None. Bind the
+    // module's own docstring (first body stmt) BEFORE exec; a body-level
+    // `__doc__ = x` assignment still wins.
+    {
+        let doc = compiled.module.items.iter().find_map(|item| match item {
+            ap_ir::Item::Stmt(ap_ir::Stmt::ExprStmt(e)) => match e {
+                ap_ir::Expr::LitStr(doc) => Some(doc.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let Some(doc) = doc {
+            let _ = ns.set(s("__doc__"), s(doc));
+        }
+    }
     // T3 (pydantic __init__ module-level `_dynamic_imports` dict literal
     // reads __spec__.parent at BODY-execution time): CPython's module
     // loader sets module.__spec__ BEFORE the body runs, so the name is a
@@ -1150,6 +1189,11 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // gh #230: shutil — vendored CPython shutil.py IS the face
         // (25 public names; native v1 stub answered "out of the v1 surface").
         | "shutil"
+        // gh #314: statistics — WHOLE MODULE ABSENT (ModuleNotFoundError);
+        // no native face exists. Vendored pristine CPython Lib/statistics.py
+        // IS the module (pure Python over math/fractions/decimal/random,
+        // all importable), wholesale like shutil/tempfile.
+        | "statistics"
         // gh #228: platform — vendored pristine CPython Lib/platform.py
         // name-gated over the native stub; every name it defines IS the
         // oracle face on this host.
@@ -2803,6 +2847,11 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // gh #230: shutil — vendored CPython shutil.py IS the face
             // (25 public names incl. SameFileError + archive registry).
             || name == "shutil"
+            // gh #314: statistics wholesale — the whole module is absent
+            // natively (ModuleNotFoundError); the vendored pristine
+            // CPython Lib/statistics.py (pure Python over math/fractions/
+            // decimal/random) IS the module face.
+            || name == "statistics"
             // gh #243: random wholesale — vendored random.py exec needs
             // the _random face; native random stub under-fills dir().
             || name == "random"

@@ -1192,6 +1192,46 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
+/// gh #327 class 1: a C-CLASS factory face minted as a native dispatch
+/// marker (operator.itemgetter/methodcaller, itertools.count/groupby/
+/// repeat — CPython's type(x) is the bare `type` since they are C type
+/// ctor objects). Stamps the __ap_typector__ attr the type()/__class__
+/// surfaces consult. fn1 keeps the plain-face default.
+pub(crate) fn fn1_typector(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
+    let m = marker(&format!("{mod_name}.{name}"));
+    if let Value::Obj(o) = &m {
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(
+                Value::Str(PyString::new("__ap_typector__")),
+                Value::Bool(true),
+            );
+    }
+    let _ = ns.set(s(name), m);
+}
+
+/// gh #327 class 1: a PURE-PYTHON face minted as a native dispatch marker
+/// (string.capwords, hashlib.new/file_digest — CPython defines them in the
+/// module's .py, so type(x) is `function`, not
+/// builtin_function_or_method). Stamps the __ap_pyface__ attr the root
+/// type_name split consults. fn1 keeps the C-face default.
+pub(crate) fn fn1_pyface(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
+    let m = marker(&format!("{mod_name}.{name}"));
+    if let Value::Obj(o) = &m {
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(
+                Value::Str(PyString::new("__ap_pyface__")),
+                Value::Bool(true),
+            );
+    }
+    let _ = ns.set(s(name), m);
+}
+
 pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
 }
@@ -3775,19 +3815,63 @@ pub fn call_math(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Opti
                     }
                     Ok(Value::Int(acc))
                 } else {
-                    let mut sum = 0.0f64;
-                    let mut c = 0.0f64;
+                    // gh #314: CPython's float path is TRIPLE-length (Ogita/
+                    // Rump/Oishi tl_fma): each product's fma residual is kept
+                    // in a second accumulator and the residual's sum is
+                    // folded in with Fast2Sum. The old Neumaier loop loses
+                    // the product residual entirely, so statistics'
+                    // _sqrtprod differential correction (sumprod((x,h),(y,-h))
+                    // over nearly-cancelling terms) drifts in the last ulp
+                    // (correlation([1,2,3],[4,5,7]) 0.9819805060619659 vs
+                    // oracle ...56).
+                    let mut hi = 0.0f64;
+                    let mut lo = 0.0f64;
+                    let mut tiny = 0.0f64;
                     for j in 0..p.len() {
-                        let term = as_f64(&p[j])? * as_f64(&q[j])?;
-                        let t = sum + term;
-                        if sum.abs() >= term.abs() {
-                            c += (sum - t) + term;
+                        let x = as_f64(&p[j])?;
+                        let y = as_f64(&q[j])?;
+                        // dl_mul: error-free product transformation.
+                        let pr_hi = x * y;
+                        let pr_lo = x.mul_add(y, -pr_hi);
+                        // dl_sum(total.hi, pr.hi) — |total.hi| >= |pr.hi| is
+                        // NOT guaranteed, so use the symmetric Fast2Sum via
+                        // the assert-free form (algorithm 1.1 with ordering).
+                        let (s_hi, s_lo) = if hi.abs() >= pr_hi.abs() {
+                            let s = hi + pr_hi;
+                            (s, (hi - s) + pr_hi)
                         } else {
-                            c += (term - t) + sum;
-                        }
-                        sum = t;
+                            let s = pr_hi + hi;
+                            (s, (pr_hi - s) + hi)
+                        };
+                        // r1 = dl_sum(total.lo, pr.lo)
+                        let (r1_hi, r1_lo) = if lo.abs() >= pr_lo.abs() {
+                            let s = lo + pr_lo;
+                            (s, (lo - s) + pr_lo)
+                        } else {
+                            let s = pr_lo + lo;
+                            (s, (pr_lo - s) + lo)
+                        };
+                        // r2 = dl_sum(r1.hi, sm.lo)
+                        let (r2_hi, r2_lo) = if r1_hi.abs() >= s_lo.abs() {
+                            let s = r1_hi + s_lo;
+                            (s, (r1_hi - s) + s_lo)
+                        } else {
+                            let s = s_lo + r1_hi;
+                            (s, (s_lo - s) + r1_hi)
+                        };
+                        hi = s_hi;
+                        lo = r2_hi;
+                        tiny += r1_lo + r2_lo;
                     }
-                    Ok(f(sum + c))
+                    // tl_to_d: dl_sum(lo, hi) then tiny + lo + hi.
+                    let last = if lo.abs() >= hi.abs() {
+                        let s = lo + hi;
+                        (s, (lo - s) + hi)
+                    } else {
+                        let s = hi + lo;
+                        (s, (hi - s) + lo)
+                    };
+                    Ok(f(tiny + last.1 + last.0))
                 }
             }
             "fsum" => {
@@ -4366,16 +4450,13 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "combinations",
         "combinations_with_replacement",
         "compress",
-        "count",
         "cycle",
         "dropwhile",
         "filterfalse",
-        "groupby",
         "islice",
         "pairwise",
         "permutations",
         "product",
-        "repeat",
         "starmap",
         "takewhile",
         "tee",
@@ -4383,6 +4464,10 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "itertools", n);
     }
+    // gh #327 class 1: C-CLASS factories (type(x) is `type` in CPython).
+    fn1_typector(&ns, "itertools", "count");
+    fn1_typector(&ns, "itertools", "groupby");
+    fn1_typector(&ns, "itertools", "repeat");
     finish(m, ns)
 }
 
@@ -4848,7 +4933,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "is_none",
         "is_not_none",
         "isub",
-        "itemgetter",
         "itruediv",
         "ixor",
         "le",
@@ -4856,7 +4940,6 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
         "lshift",
         "lt",
         "matmul",
-        "methodcaller",
         "mod",
         "mul",
         "ne",
@@ -4876,6 +4959,9 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
+    // gh #327 class 1: C-CLASS factories (type(x) is `type` in CPython).
+    fn1_typector(&ns, "operator", "itemgetter");
+    fn1_typector(&ns, "operator", "methodcaller");
     // 02.08 gap re-verify (issue #19): the methodcaller/itemgetter factories
     // are CLASSES in CPython — repr(factory) is `<class 'operator.X'>`.
     // fn1 mints bare BuiltinFn markers (default repr = obj-at-0x); park the
@@ -7388,7 +7474,7 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\u{0b}\u{0c}",
         ),
     );
-    fn1(&ns, "string", "capwords");
+    fn1_pyface(&ns, "string", "capwords");
     fn1(&ns, "string", "_ap_raise_keyerror");
     // s027: Template/Formatter come from the VENDORED string.py (real
     // classes: Template.substitute/safe_substitute, Formatter.format).
@@ -8089,9 +8175,11 @@ fn build_collections_abc(_i: &crate::frame::Interpreter) -> Value {
 
 fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("collections");
-    for n in ["deque", "namedtuple"] {
-        fn1(&ns, "collections", n);
-    }
+    // gh #327 class 1: collections.namedtuple is a PURE-PYTHON factory
+    // (CPython Lib/collections/__init__.py def) — `function`, unlike the
+    // C-backed deque ctor.
+    fn1(&ns, "collections", "deque");
+    fn1_pyface(&ns, "collections", "namedtuple");
     // s015: `abc` submodule surface (collections.abc import identity).
     if let Some(interp) = current_interp() {
         if let Some(abc_mod) = get_or_make_module(&interp, "collections.abc") {
@@ -18925,10 +19013,14 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
         "shake_256",
         "blake2b",
         "blake2s",
-        "new",
     ] {
         fn1(&ns, "hashlib", n);
     }
+    // gh #327 class 1: new() + file_digest are defined in CPython's
+    // hashlib.py (pure Python faces -> `function`), unlike the constructor
+    // row above (C _hashlib binds).
+    fn1_pyface(&ns, "hashlib", "new");
+    fn1_pyface(&ns, "hashlib", "file_digest");
     // CPython 3.14: algorithms_guaranteed is a set of the always-present
     // names; algorithms_available is OpenSSL's list (superset). We pin both
     // to the exact set python3.14.7-darwin reports as guaranteed; available
@@ -18954,9 +19046,10 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
     .map(|n| s(*n))
     .collect();
     // gh #208: the KDF + file-digest surface (CPython 3.14 hashlib module
-    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython, file_digest in
-    // hashlib.py — all three are plain module attributes either way).
-    for n in ["pbkdf2_hmac", "scrypt", "file_digest"] {
+    // face; pbkdf2_hmac/scrypt land in _hashlib on CPython. file_digest is
+    // minted as a pyface above (gh #327 class 1 — CPython defines it in
+    // hashlib.py).
+    for n in ["pbkdf2_hmac", "scrypt"] {
         fn1(&ns, "hashlib", n);
     }
     ns_const(
