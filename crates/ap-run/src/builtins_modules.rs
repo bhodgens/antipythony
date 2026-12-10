@@ -24383,31 +24383,65 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pop and set the stream has no <buf>; single-threaded
                     // write semantics make that window unobservable.
                     let popped = attrs.pop(&s("<buf>"));
-                    let total = match popped {
+                    let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
-                                v.extend_from_slice(&payload);
+                                // gh #325: a write after seek(N) OVERWRITES at
+                                // the stream position (CPython BytesIO
+                                // semantics: seek(0); write(b'HE') on
+                                // b'hello' gives b'HEllo'); the old path
+                                // unconditionally extended — zipfile's
+                                // close()-time local-header rewrite appended
+                                // a second header instead of patching the
+                                // first, corrupting every written archive.
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=v.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    v.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > v.len() {
+                                    v.resize(end, 0);
+                                }
+                                v[pos..end].copy_from_slice(&payload);
                                 let t = v.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v)));
-                                t
+                                (t, end)
                             }
                             Err(_b) => {
                                 // Genuinely aliased (>=2 holders even after
                                 // the pop — a snapshot escaped): pre-fix
                                 // clone+extend+replace.
                                 let mut nd = (*_b).clone();
-                                nd.extend_from_slice(&payload);
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=nd.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    nd.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > nd.len() {
+                                    nd.resize(end, 0);
+                                }
+                                nd[pos..end].copy_from_slice(&payload);
                                 let t = nd.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(nd)));
-                                t
+                                (t, end)
                             }
                         },
                         _ => {
                             let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
-                            payload.len()
+                            (payload.len(), payload.len())
                         }
                     };
-                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    let _ = attrs.set(s("<pos>"), i(pos as i64));
                     // T2 (capsys): fd-backed streams write through to
                     // the real fd (the buffer stays for readback). Note the
                     // fast path may have MOVED payload into the buffer —
@@ -24443,6 +24477,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "tell" => {
                 let (_, pos, _) = stream_parts(required(args, "tell")?)?;
                 Ok(i(pos as i64))
+            }
+            // gh #325: IOBase.seekable() — zipfile._open_to_write reads
+            // fileobj.seekable() (BytesIO IS seekable); the absence raised
+            // AttributeError 'object' object has no attribute 'seekable'.
+            "seekable" => {
+                let v = required(args, "seekable")?;
+                match v {
+                    Value::Obj(_) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(false)),
+                }
             }
             "seek" => {
                 let v = required(args, "seek")?;
@@ -26561,7 +26605,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
                         | "getvalue" | "close"
                         | "peek" | "read1" | "decode" | "__enter__" | "__exit__" | "fileno"
-                        | "flush" | "truncate" | "writelines" => {
+                        | "flush" | "truncate" | "writelines"
+                        // gh #325: IOBase.seekable() — zipfile._open_to_write
+                        // reads fileobj.seekable() (BytesIO IS seekable).
+                        | "seekable" => {
                             format!("io.{name}")
                         }
                         // gh #232: BytesIO.detach() — SpooledTemporaryFile.
