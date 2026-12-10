@@ -672,15 +672,46 @@ pub fn init_tier(explicit: Option<&str>) {
                 };
                 // hash_i64 inline fast case: |x| < 2^61-1 the Python hash of
                 // an int is the identity (−1 → −2) — no Int reify needed.
-                let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-                    (if key == -1 { -2 } else { key }) as u64
-                } else {
-                    match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key)))
-                    {
-                        Ok(v) => v as u64,
-                        Err(_) => return Err(()),
+                // gh #358 W1: whole-domain hash_i64 (the exact hash_int
+                // terminal for any i64-magnitude int — replaces the
+                // Big-reify + ops::hash round-trip beyond the band).
+                let h = ap_obj::hash::hash_i64(key) as u64;
+                // gh #358 W1 (F-B): raw i64 terminal for the Big band
+                // (same tri-state posture as the subscript seam: hit =
+                // stored value verbatim; definitive miss = serve the
+                // default IN-PATH exactly like the boxed miss below;
+                // abstain = fall through unchanged to the boxed ladder).
+                if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
+                    match d.get_i64_raw_arm(key, h) {
+                        Ok(Some(v)) => {
+                            let bit = if matches!(v, ap_obj::value::Value::None) {
+                                0
+                            } else {
+                                1
+                            };
+                            ctx.slots[dst_slot as usize] = v;
+                            return Ok(bit);
+                        }
+                        Ok(None) => {
+                            // get miss: the default in-path (bit semantics
+                            // identical to the boxed miss arm below).
+                            if has_dv != 0 {
+                                let dv = ctx.slots[dv_slot as usize].clone();
+                                let bit = if matches!(dv, ap_obj::value::Value::None) {
+                                    0
+                                } else {
+                                    1
+                                };
+                                ctx.slots[dst_slot as usize] = dv;
+                                return Ok(bit);
+                            } else {
+                                ctx.slots[dst_slot as usize] = ap_obj::value::Value::None;
+                                return Ok(0);
+                            }
+                        }
+                        Err(()) => {}
                     }
-                };
+                }
                 let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
                 // gh #196 getseam (spec open question 1, resolved): the
                 // MONO-key probe cache serves 0% on the distinct-key bench
