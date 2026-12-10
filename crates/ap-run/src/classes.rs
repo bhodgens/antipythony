@@ -2495,6 +2495,13 @@ pub fn descr_get(interp: &Arc<Interpreter>, v: &Value, obj: &Value, owner: &Valu
                                 eprintln!("[ap-ce] descr_get property fget name={}", fo.name);
                             }
                         }
+                        // gh #143 (RT-07): the getter body is ordinary Python
+                        // — a nested missing-attribute read INSIDE fget must
+                        // see __getattr__ again (CPython: the slot
+                        // suppression covers only the top-level slot lookup,
+                        // not the descriptor call). The guard restores the
+                        // saved suppression depth on every exit path.
+                        let _no_hook = crate::interp::getattribute_no_hook_suspend();
                         call_value(
                             interp,
                             &module_frame(interp),
@@ -2517,6 +2524,10 @@ pub fn descr_get(interp: &Arc<Interpreter>, v: &Value, obj: &Value, owner: &Valu
             )
             .expect("user descriptor class");
             let g = t.lookup("__get__").expect("checked");
+            // gh #143 (RT-07): same rule as the property arm — the user
+            // descriptor's __get__ body is ordinary Python; nested attr
+            // reads inside it must reach __getattr__.
+            let _no_hook = crate::interp::getattribute_no_hook_suspend();
             call_value(
                 interp,
                 &module_frame(interp),
@@ -3964,6 +3975,44 @@ pub fn attr_get_opt(
     }
 }
 
+/// gh #142 (RT-06): drop SLOT_STORAGE rows whose Weak pin died. The
+/// read-side validator in `instance_attr` keeps stale reads from ever
+/// happening; this is the bulk reclaim so long-running slot-heavy loops
+/// don't accumulate ghost rows between reads. Designed to ride the
+/// major-GC eviction sweep like `sre::sre_match_evict_dead` — CALLER NOTE:
+/// `threading.rs::evict_stale_tables_inner` (another lane's file) should
+/// add `let _ = crate::classes::slot_storage_evict_dead();` beside the
+/// existing `sre_match_evict_dead` call; until that lands, evict fires
+/// lazily at dead-pin reads and at run teardown
+/// (runtime_state::retire_runtime_state).
+#[allow(dead_code)] // wired by the threading.rs evict sweep (other lane); see note
+pub(crate) fn slot_storage_evict_dead() -> usize {
+    use crate::runtime_state as rs;
+    let dead: Vec<usize> = rs::with_active(rs::SLOT_STORAGE_PINS_T_acc(), |pins| {
+        pins.iter()
+            .filter(|(_, p)| p.upgrade().is_none())
+            .map(|(k, _)| *k)
+            .collect()
+    });
+    if dead.is_empty() {
+        return 0;
+    }
+    let mut freed = 0usize;
+    rs::with_active_mut(rs::SLOT_STORAGE_T_acc(), |m| {
+        for k in &dead {
+            if m.remove(k).is_some() {
+                freed += 1;
+            }
+        }
+    });
+    rs::with_active_mut(rs::SLOT_STORAGE_PINS_T_acc(), |p| {
+        for k in &dead {
+            p.remove(k);
+        }
+    });
+    freed
+}
+
 /// S-03-09 on an instance: MRO data descriptor -> instance dict ->
 /// non-data descriptor __get__ -> __getattr__ -> AttributeError.
 fn instance_attr(
@@ -3997,6 +4046,31 @@ fn instance_attr(
             use crate::runtime_state as rs;
             let key = std::sync::Arc::as_ptr(o) as *const u8 as usize;
             let slot_name = name.to_string();
+            // gh #142 (RT-06): the registry is ADDRESS-keyed and object
+            // addresses recycle after GC frees the instance — a row whose
+            // Weak pin died belongs to a DEAD occupant of this address, so
+            // reading it could hand back a stale slot value (CPython:
+            // AttributeError on the fresh instance). Validate the pin on
+            // read (the SRE_MATCH_PINS pattern, sre.rs sre_match_evict_dead):
+            // dead pin -> drop the ghost row from BOTH tables and answer
+            // None. A live pin at this address necessarily pins THIS object
+            // (an address cannot be re-handed while its old owner lives),
+            // and a never-registered address has no storage row either, so
+            // the conservative `true` on pin-absent cannot leak a ghost.
+            let pin_alive =
+                rs::with_active(rs::SLOT_STORAGE_PINS_T_acc(), |pins| match pins.get(&key) {
+                    Some(w) => w.upgrade().is_some(),
+                    None => true,
+                });
+            if !pin_alive {
+                rs::with_active_mut(rs::SLOT_STORAGE_T_acc(), |m| {
+                    m.remove(&key);
+                });
+                rs::with_active_mut(rs::SLOT_STORAGE_PINS_T_acc(), |p| {
+                    p.remove(&key);
+                });
+                return None;
+            }
             let v = rs::with_active(rs::SLOT_STORAGE_T_acc(), |m| {
                 m.get(&key).and_then(|s| s.get(&slot_name)).cloned()
             });
@@ -5163,9 +5237,14 @@ pub fn attr_set_protocol(
                     rs::with_active_mut(rs::SLOT_STORAGE_T_acc(), |m| {
                         m.entry(key).or_default().insert(name.to_string(), v2);
                     });
+                    // gh #142 (RT-06): `insert`, NOT `or_insert` — a ghost
+                    // pin from a recycled-address's previous occupant must
+                    // be REFRESHED to pin this live object, or the read-side
+                    // validator would drop the new owner's rows (sre.rs
+                    // match_table_insert refreshes its pin the same way).
                     let pin = std::sync::Arc::downgrade(o);
                     rs::with_active_mut(rs::SLOT_STORAGE_PINS_T_acc(), |p| {
-                        p.entry(key).or_insert(pin);
+                        p.insert(key, pin);
                     });
                     return Ok(());
                 }

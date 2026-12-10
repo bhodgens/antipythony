@@ -1405,7 +1405,7 @@ fn container_ctor(cls: &str, args: &[Value]) -> BResult {
     if let Some(init) = args.first() {
         if !matches!(init, Value::None) {
             let it = crate::builtins::iterable_of(init)?;
-            let items = crate::iter::collect(&it);
+            let items = crate::iter::collect_result(&it)?;
             let d = container_data(&c).expect("container data");
             for item in items {
                 match &item {
@@ -1570,7 +1570,7 @@ pub fn weakref_surface(cls: &str, op: &str, args: &[Value]) -> BResult {
         (WKD, "update") => {
             let src = arg(1).ok_or_else(|| raise("TypeError", "update needs an argument"))?;
             let it = crate::builtins::iterable_of(&src)?;
-            for item in crate::iter::collect(&it) {
+            for item in crate::iter::collect_result(&it)? {
                 if let Value::Tuple(t) = item {
                     if t.0.len() == 2 {
                         let tok = make_token(&t.0[0])?;
@@ -1705,7 +1705,7 @@ pub fn weakref_surface(cls: &str, op: &str, args: &[Value]) -> BResult {
         (WVD, "update") => {
             let src = arg(1).ok_or_else(|| raise("TypeError", "update needs an argument"))?;
             let it = crate::builtins::iterable_of(&src)?;
-            for item in crate::iter::collect(&it) {
+            for item in crate::iter::collect_result(&it)? {
                 if let Value::Tuple(t) = item {
                     if t.0.len() == 2 {
                         let tok = make_token(&t.0[1])?;

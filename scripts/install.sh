@@ -171,6 +171,21 @@ if [ -f "$TMP/$NAME/libap_aot_crt_hybrid.a" ]; then
     echo "install.sh: crt-hybrid -> $PREFIX/lib/antipythony/libap_aot_crt_hybrid.a"
 fi
 
+# --- C-extension header (installed `build-ext` verb, Plan 10 10.03) -----------
+# G05 (gh #113): package-release.sh SHIPS include/apx_python.h in the archive
+# but the installer never unpacked it, so an installed binary on a checkout-
+# free machine could never locate its own advertised SDK header. ap-cli's
+# build_ext include_dir() probes `<ancestor>/include/apx_python.h` walking
+# up from the exe path (crates/ap-cli/src/build_ext.rs), and the installed
+# exe lives at $PREFIX/bin/antipythony — so $PREFIX/include/apx_python.h is
+# exactly the ancestor-layout path the lookup already supports (bin's
+# parent is $PREFIX). No ap-cli change needed.
+if [ -f "$TMP/$NAME/include/apx_python.h" ]; then
+    mkdir -p "$PREFIX/include"
+    install -m 0644 "$TMP/$NAME/include/apx_python.h" "$PREFIX/include/apx_python.h"
+    echo "install.sh: header    -> $PREFIX/include/apx_python.h"
+fi
+
 # --- PATH + ANTIPTYHONY_STDLIB persistence ------------------------------------
 STDLIB_DIR="$PREFIX/lib/antipythony/vendored_stdlib"
 case ":${SHELL}:" in

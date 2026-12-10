@@ -1496,7 +1496,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                             Value::Tuple(t) => t.0.clone(),
                             other => {
                                 let it = crate::interp::iterable_of_public(other)?;
-                                crate::iter::collect(&it)
+                                crate::iter::collect_result(&it)?
                             }
                         };
                         // span items [start, stop) removed, `items` spliced
@@ -1521,7 +1521,7 @@ pub fn subscript_set(obj: &Value, key: &Value, v: Value) -> Result<(), Flow> {
                         Value::Tuple(t) => t.0.clone(),
                         other => {
                             let it = crate::interp::iterable_of_public(other)?;
-                            crate::iter::collect(&it)
+                            crate::iter::collect_result(&it)?
                         }
                     };
                     if items.len() as i64 != span_len {
@@ -2276,7 +2276,10 @@ pub fn call_method(
                 Err(Flow::Raise(e)) => return Some(Err(Flow::Raise(e))),
                 Err(other) => return Some(Err(other)),
             };
-            let parts = crate::iter::collect(&it);
+            let parts = match crate::iter::collect_result(&it) {
+                Ok(p) => p,
+                Err(f) => return Some(Err(f)),
+            };
             // D9 (memperf audit 2026-11-06): collect borrowed pieces + one
             // pre-sized String (was: Vec<String> full copies, then strs.join
             // which materialized a THIRD buffer internally).
@@ -3389,14 +3392,19 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
             // message names the SELECTED codec ('utf-16-le' after an FF FE
             // BOM); positions are ABSOLUTE (BOM bytes count — probed FF FE
             // + truncated surrogate errors at 2-3).
-            let (body, le, sel, base) = if b.starts_with(&[0xFF, 0xFE]) {
-                (&b[2..], true, "utf-16-le", 2)
+            // #130 (STDLIB-8): the decoder now scans the BOM-stripped
+            // body but reports .object as the FULL original bytes with
+            // the absolute span (probed 2026-12-01: CPython carries
+            // obj=b'\xff\xfe\x00\xd8' start=2 end=4, so e.object[
+            // e.start:e.end] is recoverable).
+            let (base, le, sel) = if b.starts_with(&[0xFF, 0xFE]) {
+                (2usize, true, "utf-16-le")
             } else if b.starts_with(&[0xFE, 0xFF]) {
-                (&b[2..], false, "utf-16-be", 2)
+                (2, false, "utf-16-be")
             } else {
-                (b, true, "utf-16-le", 0)
+                (0, true, "utf-16-le")
             };
-            return crate::surr_codec::decode_utf16_off(body, sel, errors, le, base)
+            return crate::surr_codec::decode_utf16_full(&b[base..], b, sel, errors, le, base)
                 .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-16-le" | "utf16-le" | "utf_16_le" => {
@@ -3408,14 +3416,17 @@ fn decode_bytes_err(b: &[u8], codec: &str, errors: &str) -> MResult {
                 .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32" | "utf32" | "utf_32" => {
-            let (body, le) = if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-                (&b[4..], true)
+            // CPython names the SELECTED endianness in utf-32 errors
+            // (probed: no BOM -> 'utf-32-le'; FF FE 00 00 -> 'utf-32-le';
+            // 00 00 FE FF -> 'utf-32-be'); #130: .object = full original.
+            let (base, le, sel) = if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+                (4usize, true, "utf-32-le")
             } else if b.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
-                (&b[4..], false)
+                (4, false, "utf-32-be")
             } else {
-                (b, true)
+                (0, true, "utf-32-le")
             };
-            return crate::surr_codec::decode_utf32(body, "utf-32", errors, le)
+            return crate::surr_codec::decode_utf32_full(&b[base..], b, sel, errors, le, base)
                 .map(|t| Value::Str(PyString::from_wtf8(t)));
         }
         "utf-32-le" | "utf32-le" | "utf_32_le" => {

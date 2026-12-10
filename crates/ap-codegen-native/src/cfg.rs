@@ -732,11 +732,12 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::While(cond, body, orelse) => {
                 // hp-forloop: while gained break/continue + else (S-02-16).
-                // Shape: cond_b (head) branches body_b / else-chain entry.
-                // The body's back-edge re-lowers `cond` into its own block
-                // (cond2_b) and branches back to cond_b — the poll sits at
-                // the top of the body block (one per back-edge path, same
-                // position as the pre-existing while lowering).
+                // Shape: cond_b (head, carries the OsrPoll) branches
+                // body_b / else-chain entry; the body's back-edge is a
+                // Goto(cond_b) and `continue` also targets cond_b, so the
+                // head re-evaluates `cond` on every entry (#158 — the
+                // back-edge used to branch to body_b, leaving the poll off
+                // the loop cycle).
                 let cond_b = self.func.new_block();
                 let body_b = self.func.new_block();
                 // Break lands in brk_b; normal exhaustion falls into the
@@ -771,10 +772,15 @@ impl<'a> Lowerer<'a> {
                 self.lower_stmts(body)?;
                 self.loops.pop();
                 if self.func.blocks[self.cur.0 as usize].term.is_none() {
-                    // Re-evaluate cond at the loop head: re-lowering the
-                    // condition into the current block branches back.
-                    let c2 = self.lower_expr(cond)?;
-                    self.set_term(Terminator::Branch(c2, body_b, else_entry));
+                    // #158: back-edge to the loop HEAD (cond_b) — the
+                    // iteration boundary that carries the OsrPoll and the
+                    // block `continue` targets. (Branching back to body_b
+                    // here left the poll off the loop cycle, so
+                    // osr::loop_headers resolved no header and OSR was
+                    // silently ineligible.) cond_b re-evaluates the
+                    // condition on entry; its false arm still runs the
+                    // else chain via else_entry.
+                    self.set_term(Terminator::Goto(cond_b));
                 }
                 // Else chain: runs on normal exhaustion (the false arm of
                 // the head branch); a break edge jumped straight to brk_b,
@@ -1247,6 +1253,18 @@ impl<'a> Lowerer<'a> {
             // try/finally: the dispatch is the unwind path. With the
             // exception in flight the finally body runs, then the record
             // re-raises outward.
+            //
+            // #157: this edge LEAVES the protected region (the record
+            // pushed by `PushExcInfo(region)` is still live at the
+            // dispatch) and routes to the ENCLOSING region's dispatch, so
+            // this region's record must be popped first — exactly like
+            // the normal-exit edge above. Without it the enclosing
+            // handler's `PopExcInfo` pops THIS region's record and
+            // `h_pop_exc` raises a spurious `SystemError: PopExcInfo
+            // region mismatch`. Popped BEFORE the `finally` body so a
+            // bare `raise` in it also unwinds to the enclosing region
+            // against a clean stack.
+            self.push_inst(Inst::PopExcInfo(region));
             if has_finally {
                 let saved = self.inflight_slot;
                 self.inflight_slot = Some(exc_slot);
@@ -1367,10 +1385,12 @@ impl<'a> Lowerer<'a> {
             if let Some(unmatched_b) = unmatched {
                 self.cur = unmatched_b;
                 self.func.blocks[unmatched_b.0 as usize].region = self.cur_region();
-                // Unmatched: no handler claims the record, so it rides the
-                // unwind to the enclosing region (which pops it). The
-                // finally runs first when present, with the exception in
-                // flight.
+                // Unmatched: no handler claims the record. This is also an
+                // EXIT edge of the region, so its record must be popped
+                // before the unwind reaches the enclosing region's
+                // dispatch (which then pops its own) — #157. The finally
+                // runs first when present, with the exception in flight.
+                self.push_inst(Inst::PopExcInfo(region));
                 if has_finally {
                     let saved = self.inflight_slot;
                     self.inflight_slot = Some(exc_slot);
