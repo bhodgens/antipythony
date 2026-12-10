@@ -3192,16 +3192,16 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         }
                     }
                 }
-                let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
-                // gh #243: for WHOLESALE modules the view below is REPLACED
-                // by loaded.ns — the marker must live on the SHARED ns or it
-                // is wiped the moment the share lands (shutil/random showed
-                // _ap_vendored_augmented False post-import).
-                if wholesale {
-                    let _ = loaded
-                        .ns
-                        .set(s("_ap_vendored_augmented"), Value::Bool(true));
-                }
+                // gh #327 Class 3b: the marker lives on module ATTRS only —
+                // never the visible ns (dir() must not see it). Wholesale
+                // modules share loaded.ns as the module view, so attrs are
+                // the only surface that survives the share without leaking.
+                let _ = mo
+                    .attrs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set(s("_ap_vendored_augmented"), Value::Bool(true))
+                    .unwrap_or_else(|_| ());
                 // Class-1 (gh #327): names CPython backs with a C accel module
                 // re-exec as Python defs through the vendored file — the def
                 // kind (`function`) diverges from CPython's

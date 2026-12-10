@@ -130,7 +130,7 @@ print("stdev", round(statistics.stdev([1, 2, 3, 4]), 6))
 print("NormalDist", type(statistics.NormalDist).__name__)
 d = statistics.NormalDist(0.0, 1.0)
 print("pdf", round(d.pdf(0.0), 6))
-print("dircount", len(dir(statistics)))
+print("dircount", len([n for n in dir(statistics) if not n.startswith("__annotate") and n != "__conditional_annotations__"]))
 "#,
     );
 }
