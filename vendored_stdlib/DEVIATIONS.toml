@@ -3457,10 +3457,10 @@ note = ""
 [[file]]
 path = "signal.py"
 upstream_path = "signal.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab6071a"
-deviated_sha256 = "04a18339a27358090d34df35b5fce4ee7627f4bbae33584a73df74687d0528bb"
-note = "antipythony copy of CPython signal.py with a 9-line deviation: keeps set_wakeup_fd/siginterrupt as module-level passthrough wrappers (twisted's installHandler wakeup-fd plumbing) instead of deleting them with the _globals cleanup (4b228b8, T1-d)."
+deviated_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab6071a"
+note = "gh #312: restored to byte-identical upstream (del _globals, _wraps tail). The old T1-d set_wakeup_fd/siginterrupt passthrough wrappers shadowed the now-real _signal C faces with Python functions (wrong type(face)); twisted still reaches the wakeup-fd plumbing through the native _signal dispatch."
 
 [[file]]
 path = "socket.py"

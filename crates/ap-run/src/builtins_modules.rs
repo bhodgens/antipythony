@@ -101,13 +101,31 @@ pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
             )
         }),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-        other => Err(raise(
-            "TypeError",
-            format!(
-                "'{}' object cannot be interpreted as an integer",
-                other.type_name()
-            ),
-        )),
+        // gh #312: enum members (IntEnum instances — signal's Signals) carry
+        // their value in `_value_`; CPython coerces via the int payload. The
+        // int-subclass comparison/equality machinery is a separate gap; this
+        // fallback makes the SIGNAL surface read the enum member value.
+        other => {
+            if let Some(interp) = current_interp() {
+                if let Ok(Some(v)) = crate::interp::attr_get_public(&interp, other, "_value_") {
+                    if let Value::Int(n) = v {
+                        return n.to_i64().ok_or_else(|| {
+                            raise(
+                                "OverflowError",
+                                "Python int too large to convert to C ssize_t",
+                            )
+                        });
+                    }
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name()
+                ),
+            ))
+        }
     }
 }
 
@@ -13342,9 +13360,10 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "chflags" => {
                 let p_b = path_bytes_arg(required(args, name)?, name)?;
                 let p = String::from_utf8_lossy(&p_b).to_string();
-                let flags = as_int_i64(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "chflags() missing required argument")
-                })?)? as u32;
+                let flags =
+                    as_int_i64(args.get(1).ok_or_else(|| {
+                        raise("TypeError", "chflags() missing required argument")
+                    })?)? as u32;
                 let c = std::ffi::CString::new(p.clone())
                     .map_err(|_| raise("ValueError", "embedded null byte"))?;
                 // SAFETY: chflags(2) with a NUL-terminated CString alive at the call; rc checked.
@@ -14075,15 +14094,9 @@ fn call_genericpath(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> 
                             .get(&s(name))
                         {
                             Some(x) => as_int_i64(&x),
-                            None => Err(raise(
-                                "TypeError",
-                                format!("stat_result has no {name}"),
-                            )),
+                            None => Err(raise("TypeError", format!("stat_result has no {name}"))),
                         },
-                        _ => Err(raise(
-                            "TypeError",
-                            "samestat() args must be stat results",
-                        )),
+                        _ => Err(raise("TypeError", "samestat() args must be stat results")),
                     }
                 };
                 let ino = |v: &Value| field(v, "st_ino");
