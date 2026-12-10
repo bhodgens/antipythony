@@ -962,13 +962,13 @@ pub fn build_weakref_module_pub() -> Value {
     // The mapping/set surfaces (02.04 completion): Opaque-backed native
     // classes over the weakref token machinery (keys/values weakly held).
     // Class-1b (gh #327): CPython's WeakKeyDictionary/WeakValueDictionary
-    // are _collections_abc ABCMeta classes — mint the module-attr Types
-    // through interned_type so the ABCMeta flavor (type-name match + repr)
-    // applies; constructor dispatch stays on call_weakref.
-    for cls in [WKD, WVD] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
-    }
-    for cls in [WS, "WeakMethod"] {
+    // are _collections_abc ABCMeta classes. The ABCMeta answer rides the
+    // builtins.rs type() name-match arm (ABC_META_FLAVORED_REPR includes
+    // both names) — the faces stay the native Opaque Types because the
+    // interned-Type mint broke the vendored weakref.py chain (its
+    // KeyedRef subclass of a synthesized builtin base loses the callable
+    // ref surface; gc_differential weakvaluedict probe).
+    for cls in [WKD, WVD, WS, "WeakMethod"] {
         let _ = ns.set(
             s(cls),
             Value::Obj(PyObject::new(ap_obj::ObjKind::Type, cls)),
