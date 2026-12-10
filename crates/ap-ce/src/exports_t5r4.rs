@@ -1069,10 +1069,18 @@ pub unsafe extern "C" fn PyModule_AddType(m: PyObjPtr, t: PyObjPtr) -> c_int {
         err_set("SystemError", "PyModule_AddType: NULL type");
         return -1;
     }
-    // The fault-free CPython-layout discriminator: a foreign static type
-    // is NOT a minted CeObject and must never be value_of-deref'd.
-    // SAFETY: the shim reads with vm_read_overwrite (never faults).
-    if unsafe { apx_foreign_cpython_type(t) } == 1 {
+    // gh #330: the foreign probe classifies by LAYOUT words alone — a
+    // MINTED CeObject whose ob_type is a real layout-cell pointer
+    // (kind_cell_word: CeKind::Str -> the PyUnicode_Type cell, > 4096,
+    // refcnt 1) passes the foreign-object probe and takes the
+    // foreign_type_ready_and_add path, which word-writes + walks
+    // tp_methods off the minted block's PayloadSlot words (garbage
+    // pointer -> the 0x421a4 SIGSEGV; race-shaped under parallel test
+    // binaries because the mint address varies per run). Gate on the
+    // mint registry FIRST: a minted handle is never a foreign image.
+    if crate::state::is_minted(t as CeHandle) {
+        // fall through to the in-process type-name route below.
+    } else if unsafe { apx_foreign_cpython_type(t) } == 1 {
         // SAFETY: t passed the apx_foreign_cpython_type probe (vm_read_overwrite —
         // the image is mapped); the private helper only word-reads/writes fields at
         // documented CPython PyTypeObject ABI offsets. m is the live module handle.
