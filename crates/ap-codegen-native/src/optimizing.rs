@@ -214,7 +214,7 @@ fn region_prefix_admissible(func: &Func, region: &TypedRegion) -> bool {
     // Every prefix block must be re-executable boxed code.
     if !prefix
         .iter()
-        .all(|&b| crate::region::block_prefix_eligible(&func.blocks[b as usize]))
+        .all(|&b| crate::region::block_prefix_eligible(func, &func.blocks[b as usize]))
     {
         return false;
     }
