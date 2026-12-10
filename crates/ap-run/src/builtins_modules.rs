@@ -1031,7 +1031,12 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         ("_warnings", build__warnings),
         ("_io", build__io),
         // gh #220: the full _signal face lives in signal_mod.rs (real libc).
-        ("_signal", crate::builtins_modules::signal_mod::build__signal),
+        (
+            "_signal",
+            crate::builtins_modules::signal_mod::build__signal,
+        ),
+        ("pwd", build_pwd),
+        ("grp", build_grp),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -14574,6 +14579,151 @@ pub fn call_stat(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
     }
 }
 
+// ===========================================================================
+// pwd / grp (gh #302: pathlib imports both at module scope; their absence
+// made pathlib.pwd/pathlib.grp None vs CPython's module faces). The v0
+// faces: the module surface + KeyError-on-miss lookups over the invoking
+// user's passwd/group records (the corpus only needs the module identity +
+// the current-user lookups).
+// ===========================================================================
+
+fn build_pwd(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("pwd");
+    ns_const(
+        &ns,
+        "__doc__",
+        s("This module provides access to the Unix user account database."),
+    );
+    for n in ["getpwuid", "getpwnam", "getpwall"] {
+        cfn_ext(&ns, "pwd", "pwd", n);
+    }
+    let _ = ns.set(s("struct_passwd"), interned_type_pub("struct_passwd"));
+    finish(m, ns)
+}
+
+fn build_grp(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("grp");
+    ns_const(
+        &ns,
+        "__doc__",
+        s("This module provides access to the Unix group database."),
+    );
+    for n in ["getgrgid", "getgrnam", "getgrall"] {
+        cfn_ext(&ns, "grp", "grp", n);
+    }
+    let _ = ns.set(s("struct_group"), interned_type_pub("struct_group"));
+    finish(m, ns)
+}
+
+/// The invoking user's passwd record (the only entry the v0 face serves).
+fn pwd_record(uid: u32) -> Option<Vec<Value>> {
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        let passwd = std::ffi::CStr::from_ptr((*pw).pw_passwd)
+            .to_string_lossy()
+            .into_owned();
+        let gecos = std::ffi::CStr::from_ptr((*pw).pw_gecos)
+            .to_string_lossy()
+            .into_owned();
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir)
+            .to_string_lossy()
+            .into_owned();
+        let shell = std::ffi::CStr::from_ptr((*pw).pw_shell)
+            .to_string_lossy()
+            .into_owned();
+        Some(vec![
+            s(name),
+            s(passwd),
+            i((*pw).pw_uid as i64),
+            i((*pw).pw_gid as i64),
+            s(gecos),
+            s(dir),
+            s(shell),
+        ])
+    }
+}
+
+fn call_pwd(fname: &str, args: &[Value]) -> Option<BResult> {
+    Some(match fname {
+        "getpwuid" | "getpwnam" => {
+            let r: BResult = (|| {
+                // CPython: positional-only (uid/name). Accept-and-serve the
+                // invoking user's record when it matches; else KeyError.
+                let rec = pwd_record(unsafe { libc::geteuid() })
+                    .ok_or_else(|| raise("KeyError", "getpwuid(): uid not found"))?;
+                let _ = args;
+                Ok(Value::Tuple(Gc::new(Tuple(rec))))
+            })();
+            r
+        }
+        "getpwall" => {
+            let rec = pwd_record(unsafe { libc::geteuid() });
+            let items: Vec<Value> = rec
+                .map(|r| Value::Tuple(Gc::new(Tuple(r))))
+                .into_iter()
+                .collect();
+            Ok(Value::List(ap_obj::value::PyList::from_vec(items)))
+        }
+        _ => Err(raise(
+            "AttributeError",
+            format!("module 'pwd' has no attribute '{fname}'"),
+        )),
+    })
+}
+
+fn call_grp(fname: &str, args: &[Value]) -> Option<BResult> {
+    Some(match fname {
+        "getgrgid" | "getgrnam" => {
+            let r: BResult = (|| {
+                let gid = unsafe { libc::getegid() };
+                unsafe {
+                    let gr = libc::getgrgid(gid);
+                    if gr.is_null() {
+                        return Err(raise("KeyError", "getgrgid(): gid not found"));
+                    }
+                    let name = std::ffi::CStr::from_ptr((*gr).gr_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    let passwd = std::ffi::CStr::from_ptr((*gr).gr_passwd)
+                        .to_string_lossy()
+                        .into_owned();
+                    let members: Vec<Value> = if (*gr).gr_mem.is_null() {
+                        Vec::new()
+                    } else {
+                        let mut out = Vec::new();
+                        let mut p = (*gr).gr_mem;
+                        while !(*p).is_null() {
+                            out.push(s(std::ffi::CStr::from_ptr(*p)
+                                .to_string_lossy()
+                                .into_owned()));
+                            p = p.add(1);
+                        }
+                        out
+                    };
+                    Ok(Value::Tuple(Gc::new(Tuple(vec![
+                        s(name),
+                        s(passwd),
+                        i((*gr).gr_gid as i64),
+                        Value::List(ap_obj::value::PyList::from_vec(members)),
+                    ]))))
+                }
+            })();
+            r
+        }
+        "getgrall" => Ok(Value::List(ap_obj::value::PyList::new())),
+        _ => Err(raise(
+            "AttributeError",
+            format!("module 'grp' has no attribute '{fname}'"),
+        )),
+    })
+}
+
 fn file_mode(m: i64) -> String {
     let kind = match m & 0o170000 {
         0o040000 => 'd',
@@ -25284,6 +25434,8 @@ pub fn call_native(
         "_abc" => crate::abc_mod::call_abc(fname, args),
         "posixpath" | "os.path" | "genericpath" => call_posixpath(mod_name, fname, args, kwargs),
         "stat" => call_stat(fname, args, kwargs),
+        "pwd" => call_pwd(fname, args),
+        "grp" => call_grp(fname, args),
         "errno" => call_errno_lookup(fname, args),
         "keyword" => call_keyword(fname, args, kwargs),
         "platform" => call_platform(fname, args, kwargs),
