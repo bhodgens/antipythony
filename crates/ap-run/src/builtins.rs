@@ -2017,7 +2017,14 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             None => Value::Int(Int::Smi(0)),
         };
         for item in &items {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            // gh #314: user-instance operands need the full binary protocol
+            // (reflected __radd__) — see the generic loop below.
+            if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+                acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, item)?;
+            } else {
+                acc =
+                    ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+            }
         }
         return Ok(acc);
     }
@@ -2083,7 +2090,15 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
                 "sum() can't sum strings [use ''.join(seq) instead]",
             ));
         }
-        acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        // gh #314: user-instance operands (Fraction/Decimal in vendored
+        // statistics) need the FULL binary protocol — reflected __radd__
+        // etc. The ap-obj fast binop has no reflected fallback, so
+        // int(0) + Fraction raised. Plain numerics keep the fast path.
+        if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
+            acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, &item)?;
+        } else {
+            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+        }
     }
     Ok(acc)
 }
@@ -2779,6 +2794,41 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<hashlib.") =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #296/#305/#309: C face markers that CPython types as
+                // builtin_function_or_method — keyword.iskeyword /
+                // issoftkeyword (frozenset.__contains__ slots),
+                // binascii.a2b_qp/b2a_qp (quopri re-exports), and every
+                // time-module clock/convert function marker minted by fn1
+                // (sched.py's `from time import monotonic as _time` binds
+                // the same marker). type(x).__name__ must be
+                // builtin_function_or_method, not "function".
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name == "keyword.iskeyword"
+                            || o.name == "keyword.issoftkeyword"
+                            || o.name == "binascii.a2b_qp"
+                            || o.name == "binascii.b2a_qp"
+                            || o.name == "functools.reduce"
+                            || o.name.starts_with("time.")
+                            || o.name.starts_with("math.")
+                            || o.name.starts_with("bisect.")) =>
+                {
+                    let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #309: itertools callables are CLASSES in CPython —
+                // type(itertools.count).__name__ == "type" (sched.py binds
+                // count; statistics binds groupby/repeat). repr for count is
+                // parked in build_itertools as `<class 'itertools.count'>`.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("itertools.")
+                            || o.name == "operator.itemgetter"
+                            || o.name == "operator.methodcaller") =>
+                {
+                    let t = interned_type(interp, "type");
                     return Ok(t);
                 }
                 // gh #228: a NamedTuple-kind instance whose type_ref points at

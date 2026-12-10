@@ -7215,6 +7215,40 @@ fn call_value_inner_impl(
                                     "builtin_function_or_method",
                                 ));
                             }
+                            // gh #296/#305/#309: C face markers CPython types
+                            // as builtin_function_or_method —
+                            // keyword.iskeyword/issoftkeyword (frozenset
+                            // __contains__ slots), binascii.a2b_qp/b2a_qp
+                            // (quopri re-exports), every time-module fn
+                            // marker (sched.py's `from time import monotonic
+                            // as _time`).
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && (so.name == "keyword.iskeyword"
+                                    || so.name == "keyword.issoftkeyword"
+                                    || so.name == "binascii.a2b_qp"
+                                    || so.name == "binascii.b2a_qp"
+                                    || so.name == "functools.reduce"
+                                    || so.name.starts_with("time.")
+                                    || so.name.starts_with("math.")
+                                    || so.name.starts_with("bisect."))
+                            {
+                                return Ok(builtins::interned_type(
+                                    interp,
+                                    "builtin_function_or_method",
+                                ));
+                            }
+                            // gh #309: itertools callables are CLASSES in
+                            // CPython — type(itertools.count).__name__ ==
+                            // "type" (sched.py binds count; statistics binds
+                            // groupby/repeat). repr for count is parked in
+                            // build_itertools.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && (so.name.starts_with("itertools.")
+                                    || so.name == "operator.itemgetter"
+                                    || so.name == "operator.methodcaller")
+                            {
+                                return Ok(builtins::interned_type(interp, "type"));
+                            }
                             // gh #228: NamedTuple-kind instances with a USER
                             // class payload return the REAL class (same fix
                             // as builtin_type's arm — this is the interp's
@@ -10239,6 +10273,38 @@ fn call_value_inner_impl(
                                             interp,
                                             "builtin_function_or_method",
                                         ));
+                                    }
+                                    // gh #296/#305/#309: C face markers CPython
+                                    // types as builtin_function_or_method —
+                                    // keyword.iskeyword/issoftkeyword,
+                                    // binascii.a2b_qp/b2a_qp (quopri
+                                    // re-exports), every time-module fn
+                                    // marker (sched.py's `_time`).
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && (so.name == "keyword.iskeyword"
+                                            || so.name == "keyword.issoftkeyword"
+                                            || so.name == "binascii.a2b_qp"
+                                            || so.name == "binascii.b2a_qp"
+                                            || so.name == "functools.reduce"
+                                            || so.name.starts_with("time.")
+                                            || so.name.starts_with("math.")
+                                            || so.name.starts_with("bisect."))
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "builtin_function_or_method",
+                                        ));
+                                    }
+                                    // gh #309: itertools callables are CLASSES
+                                    // in CPython — type(itertools.count).
+                                    // __name__ == "type" (sched.py binds
+                                    // count; statistics groupby/repeat).
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && (so.name.starts_with("itertools.")
+                                            || so.name == "operator.itemgetter"
+                                            || so.name == "operator.methodcaller")
+                                    {
+                                        return Ok(builtins::interned_type(interp, "type"));
                                     }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && so.name.starts_with("<itemgetter:")
@@ -15711,6 +15777,36 @@ fn class_protocol_builtin(
                     }
                     if o.kind == ap_obj::ObjKind::BuiltinFn && o.name.starts_with("<itemgetter:") {
                         let t = crate::builtins::interned_type(interp, "itemgetter");
+                        return Some(Ok(t));
+                    }
+                    // gh #296/#305/#309: C face markers CPython types as
+                    // builtin_function_or_method — keyword.iskeyword /
+                    // issoftkeyword, binascii.a2b_qp/b2a_qp (quopri
+                    // re-exports), every time-module fn marker (sched.py's
+                    // `_time`). Mirrors the builtins.rs builtin_type arm.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name == "keyword.iskeyword"
+                            || o.name == "keyword.issoftkeyword"
+                            || o.name == "binascii.a2b_qp"
+                            || o.name == "binascii.b2a_qp"
+                            || o.name == "functools.reduce"
+                            || o.name.starts_with("time.")
+                            || o.name.starts_with("math.")
+                            || o.name.starts_with("bisect."))
+                    {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // gh #309: itertools callables are CLASSES in CPython —
+                    // type(itertools.count).__name__ == "type" (sched.py
+                    // binds count; statistics binds groupby/repeat).
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("itertools.")
+                            || o.name == "operator.itemgetter"
+                            || o.name == "operator.methodcaller")
+                    {
+                        let t = crate::builtins::interned_type(interp, "type");
                         return Some(Ok(t));
                     }
                     // 02.07: threading objects report their <class> attr
