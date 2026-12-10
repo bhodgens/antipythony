@@ -2871,6 +2871,35 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         let _ = cns.set(k, v.clone());
                     }
                 }
+                // gh #327 class 2 (cont.): name-gated augments copy over a
+                // native ns that already carries the dunder pre-seeds
+                // (__doc__ None from new_module, __loader__ None) — the
+                // `cns.get(&k).is_none()` gate above can never overwrite
+                // them, so the module kept NoneType __doc__/__loader__ even
+                // though load_into_target seeded the vendored loaded.ns
+                // correctly. Copy the vendored dunder face over the native
+                // PLACEHOLDERS only (None / bare SourceFileLoader marker) —
+                // a real native value (the oracle dunder table in
+                // new_module) and a placeholder loaded.ns value (vendored
+                // extension files without a docstring) are both kept.
+                for dk in ["__doc__", "__loader__", "__cached__", "__builtins__"] {
+                    let native = cns.get(&s(dk));
+                    let native_is_placeholder = match native {
+                        None | Some(Value::None) => true,
+                        Some(Value::Obj(o)) => {
+                            o.kind == ap_obj::ObjKind::Namespace && o.name == "SourceFileLoader"
+                        }
+                        _ => false,
+                    };
+                    if !native_is_placeholder {
+                        continue;
+                    }
+                    if let Some(vv) = loaded.ns.get(&s(dk)) {
+                        if !matches!(&vv, Value::None) {
+                            let _ = cns.set(s(dk), vv.clone());
+                        }
+                    }
+                }
                 let _ = cns.set(s("_ap_vendored_augmented"), Value::Bool(true));
                 // gh #243: for WHOLESALE modules the view below is REPLACED
                 // by loaded.ns — the marker must live on the SHARED ns or it
