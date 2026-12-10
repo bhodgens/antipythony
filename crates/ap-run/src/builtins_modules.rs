@@ -23742,6 +23742,42 @@ pub(crate) fn bytes_fromhex(txt: &[u8]) -> BResult {
 // io (BytesIO/StringIO/TextIOWrapper/FileIO/BufferedReader-lite; S-05-4 io row)
 // ===========================================================================
 
+/// gh #293: CPython 3.14.7 io.__doc__ (byte-exact module docstring).
+const IO_DOC: &str = "The io module provides the Python interfaces to stream handling. The
+builtin open function is defined in this module.
+
+At the top of the I/O hierarchy is the abstract base class IOBase. It
+defines the basic interface to a stream. Note, however, that there is no
+separation between reading and writing to streams; implementations are
+allowed to raise an OSError if they do not support a given operation.
+
+Extending IOBase is RawIOBase which deals simply with the reading and
+writing of raw bytes to a stream. FileIO subclasses RawIOBase to provide
+an interface to OS files.
+
+BufferedIOBase deals with buffering on a raw byte stream (RawIOBase). Its
+subclasses, BufferedWriter, BufferedReader, and BufferedRWPair buffer
+streams that are readable, writable, and both respectively.
+BufferedRandom provides a buffered interface to random access
+streams. BytesIO is a simple stream of in-memory bytes.
+
+Another IOBase subclass, TextIOBase, deals with the encoding and decoding
+of streams into text. TextIOWrapper, which extends it, is a buffered text
+interface to a buffered raw stream (`BufferedIOBase`). Finally, StringIO
+is an in-memory stream for text.
+
+Argument names are not part of the specification, and only the arguments
+of open() are intended to be used as keyword arguments.
+
+data:
+
+DEFAULT_BUFFER_SIZE
+
+   An int containing the default buffer size used by the module's buffered
+   I/O classes. open() uses the file's blksize (as obtained by os.stat) if
+   possible.
+";
+
 fn build_io(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("io");
     // F-INTERP-1 (leaf tier1-fileno): io.UnsupportedOperation must be a REAL
@@ -23815,9 +23851,16 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(n), interned_type_pub(n));
     }
-    for n in ["open", "text_encoding", "IncrementalNewlineDecoder"] {
-        fn1(&ns, "io", n);
+    // gh #293: open/open_code/text_encoding are _io C faces
+    // (builtin_function_or_method); IncrementalNewlineDecoder is a TYPE.
+    for n in ["open", "open_code", "text_encoding"] {
+        cfn_ext(&ns, "io", "_io", n);
     }
+    {
+        let t = interned_type_pub("IncrementalNewlineDecoder");
+        let _ = ns.set(s("IncrementalNewlineDecoder"), t);
+    }
+    let mut abc_values: Vec<(String, Value)> = Vec::new();
     for t in [
         "IOBase",
         "RawIOBase",
@@ -23826,13 +23869,18 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
         "UnsupportedOperation",
         "BlockingIOError",
     ] {
-        let _ = ns.set(s(t), interned_type_pub(t));
+        let tv = interned_type_pub(t);
+        // gh #293: only the io ABC bases carry the ABCMeta metaclass face
+        // (UnsupportedOperation/BlockingIOError stay plain `type`).
+        if matches!(t, "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase") {
+            abc_values.push((t.to_string(), tv.clone()));
+        }
+        let _ = ns.set(s(t), tv);
     }
     // gh #243/#244 io-face gaps: `open_code` (CPython 3.14 io exports it via
     // _io), the `_io` module binding itself (io.py does `from _io import
     // (yes, no)-...` and keeps the import), the ABC module attr, and the
     // private `_check_methods` helper the vendored io consumers reach into.
-    fn1(&ns, "io", "open_code");
     // gh #243/#244: `abc` is a vendored-FILE module (not the native
     // registry) — route through the importer so io.abc IS abc.
     if let Some(interp) = current_interp() {
@@ -23848,6 +23896,77 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(s("GenericAlias"), interned_type_pub("GenericAlias"));
     let _ = ns.set(s("Reader"), interned_type_pub("Reader"));
     let _ = ns.set(s("Writer"), interned_type_pub("Writer"));
+    // gh #293: the io ABC faces report metaclass ABCMeta (CPython: the _io
+    // ABC types carry ABCMeta). Set the metaclass back-pointer on the
+    // interned types so type(C).__name__ == "ABCMeta"; the vendored abc
+    // module supplies the class value.
+    {
+        if let Some(interp) = current_interp() {
+            let abcmeta = crate::importer::import_module(&interp, "abc")
+                .ok()
+                .and_then(|m| {
+                    crate::interp::attr_get_public(&interp, &m, "ABCMeta")
+                        .ok()
+                        .flatten()
+                });
+            if let Some(meta_v) = abcmeta {
+                if let Some(mt) = crate::classes::class_of_value(&interp, &meta_v) {
+                    for (_, cv) in &abc_values {
+                        if let Ok(Some(ct)) = crate::classes::base_type_ref(&interp, cv) {
+                            *(ct.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                                Some(mt.clone());
+                        }
+                    }
+                    // Reader/Writer ride the module ns too.
+                    for t in ["Reader", "Writer"] {
+                        if let Some(cv) = ns.get(&s(t)) {
+                            if let Ok(Some(ct)) = crate::classes::base_type_ref(&interp, &cv) {
+                                *(ct.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(mt.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // gh #293: the module identity surface — CPython's byte-exact
+    // __all__/__author__/__doc__ (io.py CPython 3.14.7).
+    ns_const(&ns, "__doc__", s(IO_DOC));
+    ns_const(
+        &ns,
+        "__author__",
+        s("Guido van Rossum <guido@python.org>, Mike Verdone <mike.verdone@gmail.com>, Mark Russell <mark.russell@zen.co.uk>, Antoine Pitrou <solipsis@pitrou.net>, Amaury Forgeot d'Arc <amauryfa@gmail.com>, Benjamin Peterson <benjamin@python.org>"),
+    );
+    let _ = ns.set(
+        s("__all__"),
+        Value::List(ap_obj::value::PyList::from_vec(vec![
+            s("BlockingIOError"),
+            s("open"),
+            s("open_code"),
+            s("IOBase"),
+            s("RawIOBase"),
+            s("FileIO"),
+            s("BytesIO"),
+            s("StringIO"),
+            s("BufferedIOBase"),
+            s("BufferedReader"),
+            s("BufferedWriter"),
+            s("BufferedRWPair"),
+            s("BufferedRandom"),
+            s("TextIOBase"),
+            s("TextIOWrapper"),
+            s("UnsupportedOperation"),
+            s("SEEK_SET"),
+            s("SEEK_CUR"),
+            s("SEEK_END"),
+            s("DEFAULT_BUFFER_SIZE"),
+            s("text_encoding"),
+            s("IncrementalNewlineDecoder"),
+            s("Reader"),
+            s("Writer"),
+        ])),
+    );
     finish(m, ns)
 }
 
