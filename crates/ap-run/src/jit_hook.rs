@@ -452,6 +452,28 @@ pub fn init_tier(explicit: Option<&str>) {
         // and then the locked helper run EXACTLY as before, so KeyError
         // and every non-smi class keep their byte-exact rendering below.
         // APX_DICT_PROBE_CACHE=0 disables the whole ladder (A/B+gates).
+        // gh #358 W1 (F-B): Int keys whose magnitude fits i64 route
+        // through the RAW terminal first (the p09 shape's Big keys are
+        // OUTSIDE the Smi/Str cache admission entirely — the ladder
+        // cannot serve them, only re-derive the verdict through the
+        // boxed replay machinery). Abstain (undecidable entry class /
+        // contention / kill-switch) falls through UNCHANGED to the
+        // ladder + locked path below.
+        if let Value::Int(i) = k {
+            if let Some(raw) = i.to_i64() {
+                if raw < (ap_obj::int::SMI_MIN as i64) || raw > (ap_obj::int::SMI_MAX as i64) {
+                    match d.get_i64_raw_arm(raw, h) {
+                        Ok(Some(v)) => return Ok(v),
+                        Ok(None) => {
+                            let probe =
+                                crate::exc_hier::ExceptionValue::new("KeyError", vec![k.clone()]);
+                            return Err(format!("KeyError: {}", probe.py_str().unwrap_or_default()));
+                        }
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
         if probe_cache_enabled() {
             if let Some(smi_v) = d.mk_probe_get_hashed(k, h) {
                 return Ok(Value::Int(ap_obj::Int::Smi(smi_v)));
@@ -734,14 +756,37 @@ pub fn init_tier(explicit: Option<&str>) {
             // hash_i64 inline fast case: for |x| < 2^61-1 the Python hash of
             // an int is the identity (except -1 -> -2) — the exact hash the
             // tree-walker's py_hash would produce, no Int reify needed.
-            let h = if key > -(0x1fff_ffff_ffff_ffff) && key < 0x1fff_ffff_ffff_ffff {
-                (if key == -1 { -2 } else { key }) as u64
-            } else {
-                match ap_obj::ops::hash(&ap_obj::value::Value::Int(ap_obj::Int::from_i64(key))) {
-                    Ok(v) => v as u64,
-                    Err(_) => return Err("TypeError: unhashable".to_string()),
+            // gh #358 W1: the whole i64 domain routes through hash_i64 —
+            // beyond the identity band it IS the exact hash_int terminal
+            // for any i64-magnitude int (`unsigned_abs % (2^61-1)`, sign,
+            // -1 remap; the Big-magnitude path below SMI is the same
+            // modulus math), which replaces the old `Int::from_i64` Big
+            // ALLOCATION + ops::hash round-trip for the p09 2^62 keys.
+            let h = ap_obj::hash::hash_i64(key) as u64;
+            // gh #358 W1 (F-B): the RAW i64 terminal — the exact probe
+            // over the raw register, NO key reify. The p09 getitem
+            // shape's keys are i64-magnitude `Int::Big`s (mod 2^62 >
+            // SMI_MAX=2^59): the old body paid `Int::from_i64(key)` — a
+            // heap Big ALLOCATION per access — then the generic boxed
+            // reader re-derived the same verdict. The mono/mk ladder
+            // CANNOT serve that domain (both admit Smi/Str only), so the
+            // Big band routes straight to the raw terminal; the Smi band
+            // keeps the boxed ladder FIRST (the Stage C lock-free
+            // terminal's design-target shape — one dict, one hot smi
+            // key — must not regress behind a per-access lock).
+            // Abstain (Bool/Float/Obj entry, contended acquire, kill-
+            // switch off) => fall through UNCHANGED to the exact boxed
+            // path (#172/#175 machinery owns the verdict, pre-W1
+            // behavior verbatim). A definitive miss returns the same
+            // sentinel the boxed miss returns (the twin raises the
+            // exact KeyError text; the seam never renders it).
+            if key < ap_obj::int::SMI_MIN || key > ap_obj::int::SMI_MAX {
+                match d.get_i64_raw_arm(key, h) {
+                    Ok(Some(v)) => return Ok(v),
+                    Ok(None) => return Err("KeyError: (miss)".to_string()),
+                    Err(()) => {}
                 }
-            };
+            }
             let kv = ap_obj::value::Value::Int(ap_obj::Int::from_i64(key));
             match d.probe_cache_get_hashed(&kv, h) {
                 Some(v) => Ok(v),
