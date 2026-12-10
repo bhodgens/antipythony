@@ -43,7 +43,34 @@ try:
     __all__.append("PickleBuffer")
     _HAVE_PICKLE_BUFFER = True
 except ImportError:
-    _HAVE_PICKLE_BUFFER = False
+    # gh #303: pure-Python fallback (CPython's _pickle is optional; the
+    # 3.14 oracle always exposes PickleBuffer). Minimal bytes-backed face:
+    # pickling dispatches save_picklebuffer only with protocol >= 5.
+    class PickleBuffer:
+        def __init__(self, view):
+            if isinstance(view, (bytes, bytearray, memoryview)):
+                self._view = view
+            else:
+                b = bytes(view)
+                if b is None:
+                    raise TypeError("PickleBuffer cannot be constructed from None")
+                self._view = b
+
+        @property
+        def raw(self):
+            return memoryview(self._view) if not isinstance(self._view, memoryview) else self._view
+
+        def __len__(self):
+            return len(self._view)
+
+        def release(self):
+            pass
+
+        def __repr__(self):
+            return "<pickle.PickleBuffer object at 0x%x>" % (id(self) & 0xFFFFFFFFFFFF)
+
+    __all__.append("PickleBuffer")
+    _HAVE_PICKLE_BUFFER = True
 
 
 # Shortcut for use in isinstance testing

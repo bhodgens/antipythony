@@ -1079,6 +1079,64 @@ pub fn builtin_str(args: &[Value]) -> BResult {
         // surrogate survives (py_str_of would have to build a `str`).
         Some(Value::Str(s)) => Ok(Value::Str(s.clone())),
         Some(v) => {
+            // gh #303: str(bytes, encoding[, errors]) DECODES (CPython
+            // str(b'abc', 'utf-8') == 'abc') — pickle's Unpickler decodes
+            // BINUNICODE via str(data, 'utf-8', 'surrogatepass'); the old
+            // single-arg py_str_of path answered b'abc' (the repr), so
+            // every dict key unpickled as bytes and roundtrips failed.
+            if args.len() >= 2 {
+                let enc = match &args[1] {
+                    Value::Str(x) => x.as_str().to_string(),
+                    other => {
+                        let tn = other.type_name().to_string();
+                        return Err(raise(
+                            "TypeError",
+                            format!("encoding must be str, not {tn}"),
+                        ));
+                    }
+                };
+                let errors = match args.get(2) {
+                    None => "strict".to_string(),
+                    Some(Value::Str(x)) => x.as_str().to_string(),
+                    Some(Value::None) => "strict".to_string(),
+                    Some(other) => {
+                        let tn = other.type_name().to_string();
+                        return Err(raise(
+                            "TypeError",
+                            format!("errors must be str, not {tn}"),
+                        ));
+                    }
+                };
+                let data: Vec<u8> = match v {
+                    Value::Bytes(b) => b.iter().cloned().collect(),
+                    other => {
+                        let tn = other.type_name().to_string();
+                        return Err(raise(
+                            "TypeError",
+                            format!("decoding to str: need a bytes-like object, found {tn}"),
+                        ));
+                    }
+                };
+                let canon = if enc.eq_ignore_ascii_case("utf-8")
+                    || enc.eq_ignore_ascii_case("utf8")
+                    || enc.eq_ignore_ascii_case("u8")
+                {
+                    "utf-8"
+                } else if enc.eq_ignore_ascii_case("ascii") {
+                    "ascii"
+                } else if enc.eq_ignore_ascii_case("latin-1")
+                    || enc.eq_ignore_ascii_case("latin1")
+                    || enc.eq_ignore_ascii_case("iso-8859-1")
+                {
+                    "latin-1"
+                } else if enc.eq_ignore_ascii_case("raw-unicode-escape") {
+                    "raw-unicode-escape"
+                } else {
+                    return Err(raise("LookupError", format!("unknown encoding: {enc}")));
+                };
+                return crate::surr_codec::decode_utf8(&data, &errors)
+                    .map(|s| Value::Str(PyString::from_wtf8(s.to_vec())));
+            }
             // gh #260 adjacency (str-mixin enum members): CPython's
             // str.__new__(cls, text) shape arrives as str(cls, text) — the
             // class rides args[0], the TEXT is args[1]. The enum vendored

@@ -24537,6 +24537,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                 }
                 Ok(Value::Bytes(Gc::new(data)))
             }
+            // gh #303: BytesIO.getbuffer() — pickle's _Framer.commit_frame
+            // drains the frame via f.getbuffer(); the surface-only BytesIO
+            // face lacked it ('object' object has no attribute 'getbuffer').
+            // CPython returns a memoryview; every vendored caller only
+            // len()s / write()s it, so a bytes payload answers those (a
+            // memoryview surface is the #303 follow-up).
+            "getbuffer" => {
+                let (data, _, _) = stream_parts(required(args, "getbuffer")?)?;
+                Ok(Value::Bytes(Gc::new(data)))
+            }
             // gh #232: BytesIO.detach() for SpooledTemporaryFile.rollover().
             // CPython contract: remove and return the underlying buffer.
             // rollover() does newfile.buffer.write(file.detach().getvalue())
@@ -26608,7 +26618,9 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         | "flush" | "truncate" | "writelines"
                         // gh #325: IOBase.seekable() — zipfile._open_to_write
                         // reads fileobj.seekable() (BytesIO IS seekable).
-                        | "seekable" => {
+                        | "seekable"
+                        // gh #303: BytesIO.getbuffer() — pickle _Framer.
+                        | "getbuffer" => {
                             format!("io.{name}")
                         }
                         // gh #232: BytesIO.detach() — SpooledTemporaryFile.
