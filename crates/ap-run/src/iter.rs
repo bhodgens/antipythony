@@ -778,11 +778,14 @@ enum DrainOutcome {
 
 fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
     let mut out = Vec::new();
-    // 02.08f (s020): CallFn needs interp access (pull_iter special-case);
-    // pull eagerly here so zip()/list() over an iter(callable, sent) works.
+    // gh #311: UserNext needs interp access like CallFn — the generic
+    // `it.next()` below answers None for UserNext (iter.rs's arm cannot
+    // pull user __next__ without the interpreter), so list(obj)/tuple(obj)
+    // over an __iter__-returning-self object drained EMPTY (shlex.split
+    // answered []). Route through pull_iter's UserNext special-case.
     if matches!(
         &*it.state.lock().unwrap_or_else(|p| p.into_inner()),
-        IterState::CallFn { .. }
+        IterState::UserNext { .. }
     ) {
         let interp = crate::interp::current_interp_for_bindings_pub();
         let id = it.table_id.get();
@@ -790,12 +793,25 @@ fn drain(it: &Gc<PyIterator>) -> DrainOutcome {
             loop {
                 match crate::interp::pull_iter_pub(&interp, id) {
                     Ok(Some(v)) => out.push(v),
-                    // Sentinel/StopIteration exhaustion — clean end.
                     Ok(None) => break,
-                    // #141: the callable raised a non-StopIteration error.
-                    // Report it upward instead of silently truncating. Do
-                    // NOT mark the CallFn state done: CPython's two-arg
-                    // iterator re-invokes the callable on a later next().
+                    Err(f) => return DrainOutcome::Failed(out, f),
+                }
+            }
+            return DrainOutcome::Done(out);
+        }
+        // gh #311: an UNREGISTERED UserNext iterator (table_id None —
+        // user_iter_to_iterator mints PyIterator::new without a table
+        // entry) has no pull_iter id. Drive obj.__next__ directly.
+        let obj = match &*it.state.lock().unwrap_or_else(|p| p.into_inner()) {
+            IterState::UserNext { obj } => obj.clone(),
+            _ => unreachable!("matches! above"),
+        };
+        if let Some((nf, _)) = crate::classes::special_lookup(&interp, &obj, "__next__") {
+            loop {
+                match crate::interp::call_value_pub(&interp, &nf, std::slice::from_ref(&obj), &[])
+                {
+                    Ok(v) => out.push(v),
+                    Err(Flow::Raise(e)) if e.class == "StopIteration" => break,
                     Err(f) => return DrainOutcome::Failed(out, f),
                 }
             }
