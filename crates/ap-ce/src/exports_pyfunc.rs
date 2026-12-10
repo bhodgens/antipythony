@@ -2204,6 +2204,19 @@ pub fn mint_instancemethod_block(func_block: CeHandle) -> CeHandle {
     raw as CeHandle
 }
 
+// ---------------------------------------------------------------------------
+// gh #347 build-gate stub: interp.rs at this branch base (7c0a269e,
+// fix/91-sharedtarget) calls the foreign-fn doc readback face, whose real
+// body landed on origin/main's exports_pyfunc but is absent from this
+// base's snapshot. Answer None (no doc) — byte-identical to the real face
+// whenever no foreign add_docstring has run. REPLACE with main's real face
+// (foreign_fn_blocks cache + block_registry def readback) when this branch
+// rebases onto main.
+// ---------------------------------------------------------------------------
+pub fn pycfunc_doc_for(_module: &str, _name: &str) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod t5cppfn_roundtrip {
     #[test]

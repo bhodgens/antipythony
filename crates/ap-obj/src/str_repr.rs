@@ -412,18 +412,40 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 }
             }
             'x' | 'X' => {
-                let (neg, mag) = big_int_of(&arg)?;
-                // CPython formats the ABSOLUTE value (a negative arg yields
-                // the negated string: hex(-1) == '-1', no two's complement).
-                let mut u = Int::parse_base10(&mag)
-                    .map_err(|_| PyException::new("OverflowError", "int too large to convert"))?;
-                if neg {
-                    u = u.neg();
-                }
+                // gh #347: route through the BIGINT path like %d — the old
+                // int_of() i64 cast raised OverflowError ("int too large
+                // to convert to C long") for any int >= 2^64, breaking
+                // UUID.__str__/hex ("%032x" % self.int) for every
+                // 128-bit namespace UUID. CPython's %-formatting widens
+                // arbitrary-precision ints: %x on negatives formats the
+                // magnitude with a leading '-' sign (two's complement is
+                // C's %x, never Python's).
+                let neg = match &arg {
+                    Value::Int(i) => i.is_negative(),
+                    Value::Bool(b) => false,
+                    other => int_of(other)? < 0,
+                };
+                let mag_digits = match &arg {
+                    Value::Int(i) => {
+                        let mag = i.abs();
+                        match mag.as_big() {
+                            Some(b) => b.to_str_radix(16),
+                            None => {
+                                let dec = mag.to_string_raw();
+                                let d = dec.trim_start_matches('-');
+                                match d.parse::<u128>() {
+                                    Ok(v) => format!("{v:x}"),
+                                    Err(_) => d.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    other => format!("{:x}", int_of(other)?.unsigned_abs()),
+                };
                 let mut s = if conv == 'x' {
-                    u.to_radix_digits(16)
+                    mag_digits
                 } else {
-                    u.to_radix_digits(16).to_uppercase()
+                    mag_digits.to_uppercase()
                 };
                 if let Some(p) = precision {
                     if s.len() < p {
@@ -449,13 +471,31 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 format!("{}{}{}", sign, prefix, s).into_bytes()
             }
             'o' => {
-                let (neg, mag) = big_int_of(&arg)?;
-                let mut u = Int::parse_base10(&mag)
-                    .map_err(|_| PyException::new("OverflowError", "int too large to convert"))?;
-                if neg {
-                    u = u.neg();
-                }
-                let mut s = u.to_radix_digits(8);
+                // gh #347: bigint routing like %x/%d — the old i64 cast
+                // raised OverflowError for ints >= 2^64 (CPython widens).
+                let neg = match &arg {
+                    Value::Int(i) => i.is_negative(),
+                    Value::Bool(b) => false,
+                    other => int_of(other)? < 0,
+                };
+                let mag_digits = match &arg {
+                    Value::Int(i) => {
+                        let mag = i.abs();
+                        match mag.as_big() {
+                            Some(b) => b.to_str_radix(8),
+                            None => {
+                                let dec = mag.to_string_raw();
+                                let d = dec.trim_start_matches('-');
+                                match d.parse::<u128>() {
+                                    Ok(v) => format!("{v:o}"),
+                                    Err(_) => d.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    other => format!("{:o}", int_of(other)?.unsigned_abs()),
+                };
+                let mut s = mag_digits;
                 if let Some(p) = precision {
                     if s.len() < p {
                         s = format!("{}{}", "0".repeat(p - s.len()), s);

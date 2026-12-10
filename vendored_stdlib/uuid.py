@@ -774,13 +774,6 @@ def uuid3(namespace, name):
     if isinstance(name, str):
         name = bytes(name, "utf-8")
     import hashlib
-<<<<<<< HEAD
-    h = hashlib.md5(namespace.bytes + name, usedforsecurity=False)
-    int_uuid_3 = int.from_bytes(h.digest())
-    int_uuid_3 &= _RFC_4122_CLEARFLAGS_MASK
-    int_uuid_3 |= _RFC_4122_VERSION_3_FLAGS
-    return UUID._from_int(int_uuid_3)
-=======
     h = hashlib.md5(bytes(namespace) + name.encode("utf-8")).digest()
     # RFC 4122: stamp version 3 (0x3 at bit 76) + RFC_4122 variant
     # (0x8 << 60), masked from the raw digest — CPython's exact recipe.
@@ -788,7 +781,6 @@ def uuid3(namespace, name):
     u.int = (u.int & ~(0xF << 76)) | (0x3 << 76)
     u.int = (u.int & ~(0x3 << 62)) | (0x2 << 62)  # RFC_4122 variant
     return u
->>>>>>> 942533d4 (fix(stdlib): gh #347 - bytes(obj) __bytes__ dunder dispatch + uuid3/5 shim, byte-exact vs CPython 3.14.7)
 
 def uuid4():
     """Generate a random UUID."""
@@ -802,13 +794,6 @@ def uuid5(namespace, name):
     if isinstance(name, str):
         name = bytes(name, "utf-8")
     import hashlib
-<<<<<<< HEAD
-    h = hashlib.sha1(namespace.bytes + name, usedforsecurity=False)
-    int_uuid_5 = int.from_bytes(h.digest()[:16])
-    int_uuid_5 &= _RFC_4122_CLEARFLAGS_MASK
-    int_uuid_5 |= _RFC_4122_VERSION_5_FLAGS
-    return UUID._from_int(int_uuid_5)
-=======
     h = hashlib.sha1(bytes(namespace) + name.encode("utf-8")).digest()
     # RFC 4122: only the FIRST 16 bytes of the sha1 digest feed the uuid;
     # version 5 (0x5) + RFC_4122 variant stamped like uuid3.
@@ -816,7 +801,6 @@ def uuid5(namespace, name):
     u.int = (u.int & ~(0xF << 76)) | (0x5 << 76)
     u.int = (u.int & ~(0x3 << 62)) | (0x2 << 62)  # RFC_4122 variant: 10 at bits 63-62
     return u
->>>>>>> 942533d4 (fix(stdlib): gh #347 - bytes(obj) __bytes__ dunder dispatch + uuid3/5 shim, byte-exact vs CPython 3.14.7)
 
 
 _last_timestamp_v6 = None
