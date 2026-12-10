@@ -556,6 +556,48 @@ impl Int {
         }
     }
 
+    /// Lowercase radix digits (base 2/8/16) of the ABSOLUTE value, no sign
+    /// (gh #322: "%032x" % <128-bit int> needs bigint hex; %x/%o of any size).
+    /// Mirrors builtins.rs int_to_base_digits without the ap-run dependency.
+    pub fn to_radix_digits(&self, base: u32) -> String {
+        use num_bigint::BigUint;
+        use num_traits::Zero;
+        let mag: BigUint = match self {
+            Int::Smi(v) => {
+                return if base == 16 {
+                    format!("{:x}", v.unsigned_abs())
+                } else if base == 8 {
+                    format!("{:o}", v.unsigned_abs())
+                } else {
+                    format!("{:b}", v.unsigned_abs())
+                };
+            }
+            Int::Big(b) => b.magnitude().clone(),
+        };
+        if mag.is_zero() {
+            return "0".to_string();
+        }
+        let bits = match base {
+            16 => 4usize,
+            8 => 3usize,
+            _ => 1usize,
+        };
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let total_bits = mag.bits() as usize;
+        let ndigits = total_bits.div_ceil(bits);
+        let mut out = vec![b'0'; ndigits];
+        // big-endian fill: digit i (from the left) = (mag >> (i*bits)) & mask
+        let mask = BigUint::from((1u32 << bits) - 1u32);
+        let mut v = mag;
+        for idx in (0..ndigits).rev() {
+            let d = &v & &mask;
+            v >>= bits;
+            let byte = d.to_u32().unwrap_or(0) as u8; // d < 2^bits <= 16
+            out[idx] = DIGITS[byte as usize];
+        }
+        String::from_utf8(out).unwrap_or_default()
+    }
+
     /// Parse a base-10 int literal with surrounding whitespace and optional
     /// sign (S-01-13). Underscores are allowed between digits (Python literal
     /// syntax); leading/trailing/doubled underscores are invalid.

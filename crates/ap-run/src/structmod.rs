@@ -342,6 +342,42 @@ fn pack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325: 's' (bytes) / 'p' (pascal string) consume ONE value for
+        // the whole repeat count (the count IS the field size) — they must
+        // NOT sit inside the per-repeat loop below, which would consume
+        // `count` arguments (zipfile's len(filename) int landed in the
+        // 's' slot: TypeError "required argument is not a bytes-like").
+        if c == 's' || c == 'p' {
+            let payload: Vec<u8> = match vals.get(vi) {
+                Some(Value::Bytes(b)) => b.iter().cloned().collect(),
+                Some(Value::Str(st)) => st.as_str().bytes().collect(),
+                None => Vec::new(),
+                Some(other) => {
+                    let tn = other.type_name().to_string();
+                    return Err(raise(
+                        "TypeError",
+                        format!("required argument is not a bytes-like object: got {tn}"),
+                    ));
+                }
+            };
+            vi += 1;
+            if c == 's' {
+                // CPython: pad with NUL on the right, truncate on the right
+                // ("4s" of b'PK' -> b'PK\0\0'; "4s" of b'abcde' -> b'abcd').
+                let mut field = payload;
+                field.resize(count, 0);
+                out.extend_from_slice(&field[..count]);
+            } else {
+                // 'p': first byte stores the length (min(count-1, len)),
+                // then that many payload bytes, then pad with NUL.
+                let n = count.saturating_sub(1).min(payload.len());
+                let mut field = vec![n as u8];
+                field.extend_from_slice(&payload[..n]);
+                field.resize(count, 0);
+                out.extend_from_slice(&field);
+            }
+            continue;
+        }
         for _ in 0..count {
             match c {
                 'x' => out.push(0),
@@ -491,6 +527,24 @@ fn unpack(fmt: &str, vals: &[Value]) -> crate::builtins_modules::BResult {
         } else {
             count_str.parse().unwrap_or(1)
         };
+        // gh #325: 's'/'p' unpack to ONE bytes value of `count` bytes.
+        if c == 's' || c == 'p' {
+            if off + count > data.len() {
+                return Err(raise("struct.error", "unpack buffer too short"));
+            }
+            let field = &data[off..off + count];
+            off += count;
+            let v: Value = if c == 's' {
+                Value::Bytes(Gc::new(field.to_vec()))
+            } else {
+                // 'p': first byte is the length prefix.
+                let n = field.first().copied().unwrap_or(0) as usize;
+                let n = n.min(count.saturating_sub(1));
+                Value::Bytes(Gc::new(field[1..1 + n].to_vec()))
+            };
+            out.push(v);
+            continue;
+        }
         for _ in 0..count {
             if c == 'x' {
                 off += 1;

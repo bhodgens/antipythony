@@ -3360,6 +3360,20 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             .map(|&c| c as char)
             .collect::<String>()
             .into_bytes()),
+        // gh #277: a str-SUBCLASS instance IS a str for the re engine —
+        // configparser's _Line(str) flows straight into
+        // NONSPACECRE.search(line). Contribute the __ap_str__ payload
+        // (the same de-str the % formatter does).
+        Value::Obj(_) => match crate::classes::str_derived_payload_pystr(v) {
+            Some(p) => Ok(p.as_bytes().to_vec()),
+            None => Err(raise(
+                "TypeError",
+                format!(
+                    "expected string or bytes-like object, got '{}'",
+                    v.type_name()
+                ),
+            )),
+        },
         other => {
             let _ = fname;
             Err(raise(
@@ -25858,31 +25872,66 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pop and set the stream has no <buf>; single-threaded
                     // write semantics make that window unobservable.
                     let popped = attrs.pop(&s("<buf>"));
-                    let total = match popped {
+                    let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
-                                v.extend_from_slice(&payload);
+                                // gh #325: a write after seek(N) OVERWRITES at
+                                // the stream position (CPython BytesIO
+                                // semantics: seek(0); write(b'HE') on
+                                // b'hello' gives b'HEllo'); the old path
+                                // unconditionally extended - zipfile's
+                                // close()-time local-header rewrite appended
+                                // a second header instead of patching the
+                                // first, corrupting every written archive.
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=v.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    v.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > v.len() {
+                                    v.resize(end, 0);
+                                }
+                                v[pos..end].copy_from_slice(&payload);
                                 let t = v.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v)));
-                                t
+                                (t, end)
                             }
                             Err(_b) => {
                                 // Genuinely aliased (>=2 holders even after
                                 // the pop — a snapshot escaped): pre-fix
-                                // clone+extend+replace.
+                                // clone+position-write+replace (gh #325
+                                // semantics, matching the Ok arm).
                                 let mut nd = (*_b).clone();
-                                nd.extend_from_slice(&payload);
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=nd.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    nd.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > nd.len() {
+                                    nd.resize(end, 0);
+                                }
+                                nd[pos..end].copy_from_slice(&payload);
                                 let t = nd.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(nd)));
-                                t
+                                (t, end)
                             }
                         },
                         _ => {
                             let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
-                            payload.len()
+                            (payload.len(), payload.len())
                         }
                     };
-                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    let _ = attrs.set(s("<pos>"), i(pos as i64));
                     // T2 (capsys): fd-backed streams write through to
                     // the real fd (the buffer stays for readback). Note the
                     // fast path may have MOVED payload into the buffer —
@@ -25918,6 +25967,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "tell" => {
                 let (_, pos, _) = stream_parts(required(args, "tell")?)?;
                 Ok(i(pos as i64))
+            }
+            // gh #325: IOBase.seekable() — zipfile._open_to_write reads
+            // fileobj.seekable() (BytesIO IS seekable); the absence raised
+            // AttributeError 'object' object has no attribute 'seekable'.
+            "seekable" => {
+                let v = required(args, "seekable")?;
+                match v {
+                    Value::Obj(_) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(false)),
+                }
             }
             "seek" => {
                 let v = required(args, "seek")?;
@@ -28574,6 +28633,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
                         | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
                         | "__exit__" | "fileno" | "flush" | "truncate" | "writelines"
+                        // gh #325: IOBase.seekable() - zipfile._open_to_write
+                        // reads fileobj.seekable() (BytesIO IS seekable).
+                        | "seekable" => {
+                            format!("io.{name}")
+                        }
                         // gh #303: pickle._Framer.commit_frame calls
                         // frame.getbuffer() on the framing BytesIO; the
                         // buffer bytes ARE the frame payload (CPython mints
@@ -34305,14 +34369,22 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 Err(_) => return None,
             };
             let text = String::from_utf8_lossy(&data[pos..]).to_string();
+            // gh #277: CPython stream iteration yields lines WITH their
+            // trailing newline (keepends=True) — the old splitter dropped
+            // it, so configparser's NONSPACECRE.search(line) over
+            // StringIO-fed lines and every other line-oriented consumer
+            // saw unterminated lines. A trailing '\r' before EOF is kept.
             let mut lines: Vec<Value> = Vec::new();
             let mut cur = String::new();
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    cur.push('\r');
+                    cur.push('\n');
                     lines.push(s(std::mem::take(&mut cur)));
                 } else if c == '\n' || c == '\r' {
+                    cur.push(c);
                     lines.push(s(std::mem::take(&mut cur)));
                 } else {
                     cur.push(c);

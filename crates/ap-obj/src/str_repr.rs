@@ -128,6 +128,7 @@ pub fn bytes_repr(b: &[u8]) -> String {
 }
 
 use crate::exc::PyException;
+use crate::int::Int;
 use crate::value::Value;
 
 /// 02.04a fix pass: printf-style `%` formatting (`fmt % args`) — the surface
@@ -344,14 +345,12 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 }
             }
             'd' | 'i' | 'u' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let digits = n.unsigned_abs().to_string();
+                let (neg, digits_raw) = big_int_of(&arg)?;
                 let digits = match precision {
-                    Some(p) if digits.len() < p => {
-                        format!("{}{}", "0".repeat(p - digits.len()), digits)
+                    Some(p) if digits_raw.len() < p => {
+                        format!("{}{}", "0".repeat(p - digits_raw.len()), digits_raw)
                     }
-                    _ => digits,
+                    _ => digits_raw,
                 };
                 let sign = if neg {
                     "-"
@@ -413,17 +412,18 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 }
             }
             'x' | 'X' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let u = if neg {
-                    (-(n + 1)) as u128 + 1
-                } else {
-                    n as u128
-                };
+                let (neg, mag) = big_int_of(&arg)?;
+                // CPython formats the ABSOLUTE value (a negative arg yields
+                // the negated string: hex(-1) == '-1', no two's complement).
+                let mut u = Int::parse_base10(&mag)
+                    .map_err(|_| PyException::new("OverflowError", "int too large to convert"))?;
+                if neg {
+                    u = u.neg();
+                }
                 let mut s = if conv == 'x' {
-                    format!("{:x}", u)
+                    u.to_radix_digits(16)
                 } else {
-                    format!("{:X}", u)
+                    u.to_radix_digits(16).to_uppercase()
                 };
                 if let Some(p) = precision {
                     if s.len() < p {
@@ -449,14 +449,13 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 format!("{}{}{}", sign, prefix, s).into_bytes()
             }
             'o' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let u = if neg {
-                    (-(n + 1)) as u128 + 1
-                } else {
-                    n as u128
-                };
-                let mut s = format!("{:o}", u);
+                let (neg, mag) = big_int_of(&arg)?;
+                let mut u = Int::parse_base10(&mag)
+                    .map_err(|_| PyException::new("OverflowError", "int too large to convert"))?;
+                if neg {
+                    u = u.neg();
+                }
+                let mut s = u.to_radix_digits(8);
                 if let Some(p) = precision {
                     if s.len() < p {
                         s = format!("{}{}", "0".repeat(p - s.len()), s);
@@ -653,6 +652,41 @@ fn int_of(v: &Value) -> Result<i64, PyException> {
             .ok_or_else(|| PyException::new("OverflowError", "int too large to convert to C long")),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
         Value::Float(f) => Ok(*f as i64),
+        other => Err(PyException::new(
+            "TypeError",
+            format!(
+                "%d format: a real number is required, not {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// Arbitrary-precision int view for %x/%X/%o/%d (CPython formats Python ints
+/// of ANY size — gh #322: "%032x" % uuid.int raised OverflowError because the
+/// i64 path rejected 128-bit values). Returns (negative, magnitude decimal
+/// string).
+fn big_int_of(v: &Value) -> Result<(bool, String), PyException> {
+    match v {
+        Value::Int(i) => {
+            let neg = i.is_negative();
+            let mag = match i.as_big() {
+                Some(b) => {
+                    let s = b.to_string();
+                    match s.strip_prefix('-') {
+                        Some(m) => m.to_string(),
+                        None => s,
+                    }
+                }
+                None => {
+                    let n = i.to_i64().unwrap_or(0);
+                    n.unsigned_abs().to_string()
+                }
+            };
+            Ok((neg, mag))
+        }
+        Value::Bool(b) => Ok((false, if *b { "1" } else { "0" }.to_string())),
+        Value::Float(f) => Ok((*f < 0.0, (*f as i64).unsigned_abs().to_string())),
         other => Err(PyException::new(
             "TypeError",
             format!(
