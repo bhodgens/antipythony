@@ -923,8 +923,8 @@ path = "collections.py"
 upstream_path = "collections/__init__.py"
 status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
-deviated_sha256 = "dd7e146856fcfd8c6f1811114a82147792b0fd80af3646210860f52f28450d04"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the shim (deque/UserDict seed for the T1 pickle/csv chain)."
+deviated_sha256 = "b6a667de4bcd0a63cc45a018a61a2267fd9009496c187aef91d90c0debdc9253"
+note = "gh #276: the real CPython 3.14 Lib/collections/__init__.py IS the module face (wholesale vendored over the native stub; the private band _Link/_chain/_sys/... + ABCMeta-metaclass ChainMap/UserDict/UserList/UserString + order-aware OrderedDict rows are the oracle face). Declared deviations, all marked APX-DEV inline: (1) three super() calls inside dict-subclass bodies (Counter.__init__/update/__delitem__) spelled as explicit dict.X(self, ...) — our engine's super() on a dict-subclass stub does not bind the interned dict methods; (2) the try: from _collections import OrderedDict/defaultdict blocks dropped — our native _collections.OrderedDict/defaultdict are name-table stubs without the C order-aware/__missing__ surface, so the pure-Python classes (appended at the tail) stay the module faces (byte-equal behavior, same dir rows); (3) collections.namedtuple rebinds post-share to the native factory marker (kind function) — the real 200-line namedtuple's generated class body rides tuple-subclass instance storage the engine does not back. Verified dir()-surface + behavior byte-exact vs 3.14.7 live oracle (gh #276 differential)."
 
 [[file]]
 path = "colorsys.py"
@@ -2675,8 +2675,8 @@ path = "enum.py"
 upstream_path = "enum.py"
 status = "deviated"
 upstream_sha256 = "fd23a7598fa1104ef892abcd4154d3627283e6361eb7a91cd11dc4a7b6fb3a93"
-deviated_sha256 = "bccd2a5ab0b5e9fef0e6811af21ceef0e640b9d70f8d4c6e677ac8b91cc7c613"
-note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 1 line - classdict._member_names read via getattr(..., []) fallback; our class-dict instance may lack the attr during partial metaclass construction."
+deviated_sha256 = "b1e4c00342f8502feab9385df9437403ead12099f9e647924441e42de94b16aa"
+note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 1 line - classdict._member_names read via getattr(..., []) fallback; our class-dict instance may lack the attr during partial metaclass construction. gh #284 second deviation: the module-level _builtin_type_names binding dropped and its single use site inlined (upstream 3.14.7 refactored _find_data_type away from the table; the name does NOT exist on the 3.14.7 module face - our stale-vintage copy kept it and the extra dir() row diverged)."
 
 [[file]]
 path = "faulthandler.py"

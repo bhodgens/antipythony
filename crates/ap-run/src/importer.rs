@@ -1558,26 +1558,33 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // carry __path__ so later dotted children resolve through the file
         // finder (CPython _find_spec walks parent.__path__).
         attach_native_vendored_path(&m);
-        // T1-d: a dotted NATIVE import must have its ancestor prefixes in
-        // sys.modules too (inspect's `import importlib.machinery` then
-        // binds top `importlib` in the importer namespace; CPython inserts
-        // every prefix during the walk).
-        let parts: Vec<&str> = name.split('.').collect();
-        if parts.len() > 1 {
-            for i in 1..parts.len() {
-                let anc = parts[..i].join(".");
-                if sys_modules_get(&anc).is_none() {
-                    if let Some(am) = builtins_modules::get_or_make_module(interp, &anc) {
-                        attach_native_vendored_path(&am);
-                        sys_modules_insert(&anc, &am);
-                        link_parent_attr(&anc, &am);
+        // gh #276: `collections` is WHOLESALE-vendored (the real CPython
+        // Lib/collections/__init__.py IS the module face — the private
+        // band _Link/_chain/_sys/... + the order-aware OrderedDict are
+        // namesakes the copy-loop must overwrite). It must reach the
+        // augment arm; the native registry return above would bypass it.
+        if name != "collections" {
+            // T1-d: a dotted NATIVE import must have its ancestor prefixes in
+            // sys.modules too (inspect's `import importlib.machinery` then
+            // binds top `importlib` in the importer namespace; CPython inserts
+            // every prefix during the walk).
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() > 1 {
+                for i in 1..parts.len() {
+                    let anc = parts[..i].join(".");
+                    if sys_modules_get(&anc).is_none() {
+                        if let Some(am) = builtins_modules::get_or_make_module(interp, &anc) {
+                            attach_native_vendored_path(&am);
+                            sys_modules_insert(&anc, &am);
+                            link_parent_attr(&anc, &am);
+                        }
                     }
                 }
             }
+            link_parent_attr(name, &m);
+            sys_modules_insert(name, &m);
+            return Ok(m);
         }
-        link_parent_attr(name, &m);
-        sys_modules_insert(name, &m);
-        return Ok(m);
     }
     // 02.08-c: importlib.abc probes `import _frozen_importlib[ _external]`
     // and compares `exc.name`; CPython has these frozen. Alias them to the
@@ -3397,9 +3404,22 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // every name it defines IS the oracle face on this host.
             || name == "platform"
             // gh #222: importlib.metadata — the vendored metadata/__init__.py
-            // (pristine sha 5476c7c2) IS the class face; the native
-            // six-marker stub must not shadow any of it.
-            || name == "importlib.metadata";
+            // (pristine sha 5476c7c2) IS the class face; the native six-marker
+            // stub must not shadow any of it.
+            || name == "importlib.metadata"
+            // gh #276: collections — the vendored pristine CPython
+            // Lib/collections/__init__.py IS the face: the private band
+            // (_Link/_OrderedDict*View/_chain/_count_elements/_deque_iterator/
+            // _eq/_iskeyword/_itemgetter/_proxy/_recursive_repr/_repeat/
+            // _starmap/_sys/_tuplegetter/__path__/_collections_abc) has NO
+            // native rows, and the order-aware OrderedDict/UserDict/UserList/
+            // UserString/ChainMap (ABCMeta metaclass rows + move_to_end/
+            // popitem(last=False)) are namesakes the copy-loop must
+            // OVERWRITE (the name-gated copy keeps the native interned types
+            // whose stubs answer bare-dict semantics). deque stays native
+            // (the vendored body's `from _collections import deque` picks the
+            // native face up through the pre-seeded native ns).
+            || name == "collections";
         if let Value::Obj(mo) = m {
             if let Some(cns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
                 for (k, v) in loaded.ns.items() {
@@ -3544,6 +3564,42 @@ if name == "heapq" {
                             .unwrap_or_else(|p| p.into_inner())
                             .set(s("__ap_cfunc__"), Value::None);
                         let _ = loaded.ns.set(s(n), Value::Obj(o));
+                    }
+                }
+                // gh #276: collections is a PACKAGE in CPython (its __path__
+                // is a LIST of one dir; abc.py is a submodule of it). The
+                // flat vendored collections.py exec doesn't bind __path__
+                // (only package faces get the seed) — seed it post-share so
+                // the dir() row reports `list` and `import collections.abc`
+                // walks like CPython's (abc resolves through the
+                // _collections_abc exec arm, not the file finder).
+                if name == "collections" && loaded.ns.get_str("__path__").is_none() {
+                    let dir = crate::embedded_stdlib::build_time_vendored_dir();
+                    let _ = loaded.ns.set(
+                        s("__path__"),
+                        Value::List(ap_obj::value::PyList::from_vec(vec![s(format!(
+                            "{dir}/collections"
+                        ))])),
+                    );
+                }
+                // gh #276: the vendored real namedtuple's generated class
+                // body rides tuple-subclass instance storage our engine
+                // doesn't back (getattr chains misresolve -> recursive
+                // repr, broken field reads). Rebind the module ns row to
+                // the NATIVE namedtuple factory marker (kind override 2 =
+                // `function`, the gh #327 class-1 face; same dir() row,
+                // pinned native behavior).
+                if name == "collections" {
+                    if let Some(Value::Obj(fo)) = loaded.ns.get(&s("namedtuple")) {
+                        if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                            let marker =
+                                crate::builtins_modules::marker("collections.namedtuple");
+                            if let Value::Obj(mo3) = &marker {
+                                mo3.kind_override
+                                    .store(2, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let _ = loaded.ns.set(s("namedtuple"), marker);
+                        }
                     }
                 }
             }
