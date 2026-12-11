@@ -2902,6 +2902,16 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // A-3 item 5: opaque native result records report their own
                 // name (type(os.uname()) == "uname_result"; stat_result too).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque => match o.name.as_str() {
+                    // gh #321: the _typing ctor mints these Opaque instances;
+                    // CPython type(typing.TypeVar('T')).__name__ == "TypeVar"
+                    // (same for ParamSpec/TypeVarTuple). The TypeAliasType
+                    // PEP-695 alias instance (typing._Func) reports its class
+                    // bare; NoDefault is the NoDefaultType singleton.
+                    "_typing.TypeVar instance" => "TypeVar".to_string(),
+                    "_typing.ParamSpec instance" => "ParamSpec".to_string(),
+                    "_typing.TypeVarTuple instance" => "TypeVarTuple".to_string(),
+                    "TypeAliasType" => "TypeAliasType".to_string(),
+                    "typing.NoDefault" => "NoDefaultType".to_string(),
                     // CPython type(C[int]).__name__ == _GenericAlias (bare —
                     // the __module__-qualified form is only the REPR).
                     "typing._GenericAlias" => "_GenericAlias".to_string(),
@@ -2999,6 +3009,24 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                         && o.name.starts_with("<hashlib.") =>
                 {
                     let t = interned_type(interp, "builtin_function_or_method");
+                    return Ok(t);
+                }
+                // gh #321: typing.TypeVar/ParamSpec/TypeVarTuple/Union are
+                // CLASSES in CPython (type(typing.TypeVar).__name__ == "type")
+                // even though the face value stays a _typing marker for call
+                // dispatch (the ctor arms below). repr is parked as
+                // `<class 'typing.X'>` in typing_stub_module.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && matches!(
+                            o.name.as_str(),
+                            "_typing.TypeVar"
+                                | "_typing.ParamSpec"
+                                | "_typing.TypeVarTuple"
+                                | "_typing.Union"
+                        ) =>
+                {
+                    let t = interned_type(interp, "type");
                     return Ok(t);
                 }
                 // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/#326)
@@ -7893,6 +7921,10 @@ pub fn call_builtin(
             });
         }
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, format!("_typing.{rest} instance"));
+        // gh #321: the type() faces route by the mint name (Opaque arms map
+        // "_typing.TypeVar instance" -> "TypeVar" etc.) — no class_ref here:
+        // a raw TypeRef on class_ref makes type(x) answer the METACLASS
+        // (<class 'type'>) via the class_of_value fallthrough, not the class.
         {
             let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
             let nm = args.first().and_then(|v| match v {
@@ -7953,12 +7985,14 @@ pub fn call_builtin(
                 vec![Value::Str(PyString::new("__ap_typevar__"))];
             // T5-modattr (gh #94): CPython reprs a TypeVar as `~T` /
             // ParamSpec as `~P` (the bound/variance prefix with the
-            // declared name). The default Opaque object repr diverged.
+            // declared name); a TypeVarTuple reprs BARE `TT` (no prefix).
+            // The default Opaque object repr diverged.
             if let Some(nmv) = args.first() {
                 match nmv {
                     Value::Str(sv) => {
+                        let prefix = if rest == "TypeVarTuple" { "" } else { "~" };
                         *o.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(format!("~{}", sv.as_str()));
+                            Some(format!("{prefix}{}", sv.as_str()));
                     }
                     _ => {}
                 }

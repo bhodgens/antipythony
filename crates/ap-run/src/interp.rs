@@ -7241,6 +7241,30 @@ fn call_value_inner_impl(
                             {
                                 return Ok(builtins::interned_type(interp, "typing._GenericAlias"));
                             }
+                            // gh #321: the _typing ctor mints these Opaque
+                            // instances; type(typing.TypeVar('T')).__name__
+                            // == "TypeVar" (same ParamSpec/TypeVarTuple), the
+                            // PEP-695 TypeAliasType alias reports its class
+                            // bare, NoDefault is the NoDefaultType singleton.
+                            if mo.kind == ap_obj::ObjKind::Opaque
+                                && matches!(
+                                    mo.name.as_str(),
+                                    "_typing.TypeVar instance"
+                                        | "_typing.ParamSpec instance"
+                                        | "_typing.TypeVarTuple instance"
+                                        | "TypeAliasType"
+                                        | "typing.NoDefault"
+                                )
+                            {
+                                let bare = match mo.name.as_str() {
+                                    "_typing.TypeVar instance" => "TypeVar",
+                                    "_typing.ParamSpec instance" => "ParamSpec",
+                                    "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                                    "TypeAliasType" => "TypeAliasType",
+                                    _ => "NoDefaultType",
+                                };
+                                return Ok(builtins::interned_type(interp, bare));
+                            }
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
@@ -7385,6 +7409,20 @@ fn call_value_inner_impl(
                                     interp,
                                     "builtin_function_or_method",
                                 ));
+                            }
+                            // gh #321: typing.TypeVar/ParamSpec/TypeVarTuple/
+                            // Union are CLASSES in CPython even though the
+                            // face value stays a marker for call dispatch.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && matches!(
+                                    so.name.as_str(),
+                                    "_typing.TypeVar"
+                                        | "_typing.ParamSpec"
+                                        | "_typing.TypeVarTuple"
+                                        | "_typing.Union"
+                                )
+                            {
+                                return Ok(builtins::interned_type(interp, "type"));
                             }
                             // gh #309: itertools callables are CLASSES in
                             // CPython — type(itertools.count).__name__ ==
@@ -10269,6 +10307,14 @@ fn call_value_inner_impl(
                             let mut at = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
                             let _ = at.set(Value::Str(PyString::new("__name__")), n.clone());
                             let _ = at.set(Value::Str(PyString::new("__value__")), v.clone());
+                            // gh #321: CPython reprs a PEP-695 alias by its
+                            // own name (`_Func`), not the generic Opaque form.
+                            if o.name == "TypeAliasType" {
+                                if let Value::Str(sv) = n {
+                                    *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(sv.as_str().to_string());
+                                }
+                            }
                         }
                         return Ok(Value::Obj(inst));
                     }
@@ -10471,6 +10517,21 @@ fn call_value_inner_impl(
                                     // Structurally different arm (interned
                                     // "type" face): kept separate from the
                                     // allow-list bfm arm.
+                                    // gh #321: typing.TypeVar/ParamSpec/
+                                    // TypeVarTuple/Union are CLASSES in
+                                    // CPython even though the face value
+                                    // stays a marker for call dispatch.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "_typing.TypeVar"
+                                                | "_typing.ParamSpec"
+                                                | "_typing.TypeVarTuple"
+                                                | "_typing.Union"
+                                        )
+                                    {
+                                        return Ok(builtins::interned_type(interp, "type"));
+                                    }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && (so.name.starts_with("itertools.")
                                             || so.name == "operator.itemgetter"
@@ -16070,6 +16131,30 @@ fn class_protocol_builtin(
                             interp,
                             "typing._GenericAlias",
                         )));
+                    }
+                    // gh #321: the _typing ctor mints these Opaque instances;
+                    // type(typing.TypeVar('T')).__name__ == "TypeVar" (same
+                    // for ParamSpec/TypeVarTuple), the TypeAliasType PEP-695
+                    // alias instance reports its class bare, and NoDefault
+                    // is the NoDefaultType singleton.
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && matches!(
+                            o.name.as_str(),
+                            "_typing.TypeVar instance"
+                                | "_typing.ParamSpec instance"
+                                | "_typing.TypeVarTuple instance"
+                                | "TypeAliasType"
+                                | "typing.NoDefault"
+                        )
+                    {
+                        let bare = match o.name.as_str() {
+                            "_typing.TypeVar instance" => "TypeVar",
+                            "_typing.ParamSpec instance" => "ParamSpec",
+                            "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                            "TypeAliasType" => "TypeAliasType",
+                            _ => "NoDefaultType",
+                        };
+                        return Some(Ok(crate::builtins::interned_type(interp, bare)));
                     }
                     // 02RESID-B (s014): lru_cache wrapper markers report
                     // type(f) == _lru_cache_wrapper (CPython wraps the user

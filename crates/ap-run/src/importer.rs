@@ -2829,6 +2829,17 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(t), crate::builtins::interned_type(interp, t));
     }
+    // gh #321: typing.NoDefault is the SINGLETON INSTANCE of NoDefaultType
+    // (type(typing.NoDefault).__name__ == "NoDefaultType", repr is
+    // "typing.NoDefault") — not a type. The type() faces route by the Opaque
+    // mint name ("typing.NoDefault" -> "NoDefaultType"); no class_ref here
+    // (a raw TypeRef would make type() answer the metaclass).
+    {
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing.NoDefault");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("typing.NoDefault".to_string());
+        let _ = ns.set(s("NoDefault"), Value::Obj(inst));
+    }
     // Generic must be a class-derivable base: a real (object-derived)
     // TypeObject so `class Protocol(Generic)` and subclasses synthesize MROs.
     let generic = ap_obj::classes::TypeObject::create(
