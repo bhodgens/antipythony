@@ -21520,6 +21520,15 @@ fn build_hashlib(_i: &crate::frame::Interpreter) -> Value {
 }
 
 fn hex_digest_of(alg: &str, data: &[u8]) -> String {
+    // gh #365 W8: the runtime-dlopen EVP one-shot serves md5/sha256 when
+    // resolved (byte-identical outputs; see digest_bytes_of's note).
+    if let Some(raw) = match alg {
+        "md5" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Md5, data),
+        "sha256" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Sha256, data),
+        _ => None,
+    } {
+        return crate::hasher_core::hex_lower(&raw);
+    }
     match alg {
         // perf-p05-sha: sha256/md5 route through the system-crypto backend
         // when the `crypto-ffi` feature is on (CommonCrypto on macOS /
@@ -21689,6 +21698,19 @@ pub fn fused_hex_digest_fixed(alg: &str, data: &[u8]) -> Option<String> {
 }
 
 fn digest_bytes_of(alg: &str, data: &[u8]) -> Vec<u8> {
+    // gh #365 W8: the runtime-dlopen EVP one-shot first (the fused
+    // P05 chain — sha256(data)/md5(data) never materialize a live hasher —
+    // must ride the SAME kernel as the live cores for the rows to move).
+    // None (rust override / no dylib / wasm) => the exact old path below.
+    // Digests are standard algorithm outputs: bit-identical either way
+    // (gh365 hash-backend equivalence pins).
+    if let Some(v) = match alg {
+        "md5" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Md5, data),
+        "sha256" => crate::evp_backend::oneshot(crate::evp_backend::EvpAlg::Sha256, data),
+        _ => None,
+    } {
+        return v;
+    }
     #[cfg(feature = "crypto-ffi")]
     {
         match alg {
