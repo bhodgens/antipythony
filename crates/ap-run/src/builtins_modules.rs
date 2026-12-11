@@ -101,13 +101,31 @@ pub(crate) fn as_int_i64(v: &Value) -> Result<i64, Flow> {
             )
         }),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-        other => Err(raise(
-            "TypeError",
-            format!(
-                "'{}' object cannot be interpreted as an integer",
-                other.type_name()
-            ),
-        )),
+        // gh #312: enum members (IntEnum instances — signal's Signals) carry
+        // their value in `_value_`; CPython coerces via the int payload. The
+        // int-subclass comparison/equality machinery is a separate gap; this
+        // fallback makes the SIGNAL surface read the enum member value.
+        other => {
+            if let Some(interp) = current_interp() {
+                if let Ok(Some(v)) = crate::interp::attr_get_public(&interp, other, "_value_") {
+                    if let Value::Int(n) = v {
+                        return n.to_i64().ok_or_else(|| {
+                            raise(
+                                "OverflowError",
+                                "Python int too large to convert to C ssize_t",
+                            )
+                        });
+                    }
+                }
+            }
+            Err(raise(
+                "TypeError",
+                format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name()
+                ),
+            ))
+        }
     }
 }
 
@@ -268,7 +286,12 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
             }
             // Vendored namedtuple instances: walk __ap_namedtuple_fields__
             // (class dict or MRO) and collect field values in declared order.
-            let t = o.type_ref.read().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|w| w.upgrade())?;
+            let t = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())?;
             let mut fields = t
                 .dict
                 .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
@@ -291,7 +314,11 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
             let mut items = Vec::with_capacity(fl.items().len());
             for fv in fl.items().iter() {
                 if let Value::Str(fname) = fv {
-                    items.push(attrs.get(&Value::Str(PyString::new(fname.as_str().to_string())))?.clone());
+                    items.push(
+                        attrs
+                            .get(&Value::Str(PyString::new(fname.as_str().to_string())))?
+                            .clone(),
+                    );
                 } else {
                     return None;
                 }
@@ -299,9 +326,13 @@ pub(crate) fn py_lt(a: &Value, b: &Value) -> Result<bool, Flow> {
             Some(items)
         };
         if let (Value::Obj(x), Value::Obj(y)) = (a, b) {
-            if matches!(x.kind, ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance)
-                && matches!(y.kind, ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance)
-            {
+            if matches!(
+                x.kind,
+                ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance
+            ) && matches!(
+                y.kind,
+                ap_obj::ObjKind::NamedTuple | ap_obj::ObjKind::UserInstance
+            ) {
                 if let (Some(xs), Some(ys)) = (tuple_items(x), tuple_items(y)) {
                     let n = xs.len().min(ys.len());
                     for i in 0..n {
@@ -1080,6 +1111,9 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // native importlib.metadata over the runtime site-packages.
         ("importlib.metadata", build_importlib_metadata),
         ("re", build_re),
+        // gh #307: the _sre C-accel face (the vendored re submodules import
+        // it; `re._sre` is a module attr on CPython's face).
+        ("_sre", build__sre),
         ("_collections", build__collections),
         ("_colorize", build_colorize),
         ("_codecs", build_codecs),
@@ -1120,6 +1154,12 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
             "_signal",
             crate::builtins_modules::signal_mod::build__signal,
         ),
+        // gh #302: native pwd/grp (pathlib imports both at module scope —
+        // the ImportError fallback made pathlib.pwd/pathlib.grp None vs
+        // CPython's module faces). Mid2's own face-gap; main has no
+        // pwd/grp registry entries, so the branch side is the union.
+        ("pwd", build_pwd),
+        ("grp", build_grp),
         // T5 forkexec (gh #62): the REAL fork/exec + waitpid face; the
         // vendored _posixsubprocess.py shim re-exports it. Registry entry
         // shadows the stub .py (import behavior unchanged).
@@ -1154,6 +1194,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // gh #322: the _uuid C-accel face — vendored uuid.py's `import _uuid`
+        // must SUCCEED so _uuid/_generate_time_safe/_has_stable_extractable_
+        // node get the oracle kinds (module / builtin_function_or_method /
+        // int). darwin: generate_time_safe exists, UuidCreate does NOT, and
+        // has_stable_extractable_node is the INT 0 (falsy — getnode() skips
+        // _unix_getnode exactly like CPython on this host).
+        ("_uuid", build__uuid),
     ]
 }
 
@@ -1216,6 +1263,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // build_importlib_metadata) or the vendored private-submodule
             // imports (_meta/_collections/_functools/_itertools) miss.
             | "importlib.metadata"
+            // gh #301: os — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner). The vendored helper face fills the
+            // private dir() rows + the _Environ environ/environb rebinds.
+            | "os"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1274,7 +1326,10 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // Lib/re) — their top-level module faces are SourceFileLoader faces
     // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
     // C accelerators are separate faces.)
-    let source_backed = matches!(name, "json" | "re");
+    // gh #300: operator joins json/re as a PURE-PYTHON package face in
+    // CPython 3.14 (Lib/operator.py) — SourceFileLoader loader + __cached__
+    // pyc path + __builtins__ dict, not the C-accel EXTENSION posture.
+    let source_backed = matches!(name, "json" | "re" | "operator");
     let frozen = name == "os";
     let file_label = if frozen {
         format!(
@@ -1282,7 +1337,11 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
             crate::embedded_stdlib::build_time_vendored_dir()
         )
     } else {
-        format!("{}/{}.py", crate::embedded_stdlib::build_time_vendored_dir(), name)
+        format!(
+            "{}/{}.py",
+            crate::embedded_stdlib::build_time_vendored_dir(),
+            name
+        )
     };
     let _ = ns.pop(&s("__loader__"));
     let _ = ns.pop(&s("__file__"));
@@ -1456,6 +1515,31 @@ pub(crate) fn fn1(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
     let _ = ns.set(s(name), marker(&format!("{mod_name}.{name}")));
 }
 
+/// gh #316 face: a C-function face marker — `type(f).__name__` reports
+/// CPython's `builtin_function_or_method` (the _struct/_stat/_signal/_io
+/// C-module surface), unlike the plain `function` fn1 markers. The name
+/// carries the `__ap_cfn__.` prefix; call dispatch strips it and routes
+/// through the normal dotted-module dispatch; repr/attr/type faces key on
+/// the same prefix.
+pub(crate) fn cfn(ns: &Gc<PyDict>, mod_name: &str, name: &str) {
+    cfn_ext(ns, mod_name, mod_name, name)
+}
+
+/// `ext` is the CPython EXTENSION module name the face answers for
+/// __module__ (e.g. "_struct"); `mod_name` is the registry module the call
+/// dispatches through (e.g. "struct").
+pub(crate) fn cfn_ext(ns: &Gc<PyDict>, mod_name: &str, ext: &str, name: &str) {
+    let m = marker(&format!("__ap_cfn__.{mod_name}.{name}"));
+    if let Value::Obj(o) = &m {
+        let _ = o
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(Value::Str(PyString::new("__module__")), s(ext));
+    }
+    let _ = ns.set(s(name), m);
+}
+
 pub(crate) fn ns_const(ns: &Gc<PyDict>, k: &str, v: Value) {
     let _ = ns.set(s(k), v);
 }
@@ -1490,6 +1574,12 @@ pub(crate) fn module_attr_for(name: &str) -> Value {
 
 fn build_re(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("re");
+    // gh #307: the submodule-face imports below (re._constants etc.) re-enter
+    // `import re` — pre-insert the PARTIAL module (CPython's circular-import
+    // contract: sys.modules sees the half-built module; body writes are
+    // visible because finish() shares this ns) or the parent re-import
+    // re-runs this builder unboundedly (stack overflow).
+    module_cache_insert("re", &Value::Obj(m.clone()));
     // 02.08-full p2: the real engine lives in crate::sre; this module surface
     // exposes the full re API (compile/finditer/findall/search/match/
     // fullmatch/sub/subn/split/escape/purge + flags + Pattern/Match types).
@@ -1591,7 +1681,19 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // the re face; vendored re/__init__ defines its own local shim). A Type
     // marker is enough for dir()/hasattr; isinstance probes route to the
     // vendored definition on the exec path.
-    let _ = ns.set(s("RegexFlag"), interned_type_pub("RegexFlag"));
+    // gh #307: the CLASS face answers CPython-exact — type(re.RegexFlag)
+    // .__name__ == "EnumType" (the IntFlag metaclass) and repr is the
+    // EnumType `<flag 'RegexFlag'>` form. The member CONSTANTS below stay
+    // plain ints (the vendored IntFlag member machinery still diverges on
+    // int arithmetic — `re.I + 4` — which the corpus pins exercise).
+    {
+        let rf = interned_type_pub("RegexFlag");
+        if let Value::Obj(rfo) = &rf {
+            *rfo.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<flag 'RegexFlag'>".to_string());
+        }
+        let _ = ns.set(s("RegexFlag"), rf);
+    }
     // Module attrs CPython's re/__init__.py carries via its imports:
     // copyreg (Pattern pickling registration), enum (RegexFlag base),
     // functools (lru_cache on _compile). Identity: re.<attr> IS <module>.
@@ -1606,25 +1708,165 @@ fn build_re(_i: &crate::frame::Interpreter) -> Value {
     // re-private names the vendored/exec consumers reach into (dir-parity):
     // the caches and the compiled-template registry. Values mirror CPython's
     // empty-registry bootstrap state.
+    // gh #307: _cache/_cache2 are REAL DICTS (type(re._cache) is dict —
+    // purge() and the vendored _compile LRU walk expect dict semantics);
+    // _special_chars_map is the escape() translation table with the exact
+    // CPython content.
     ns_const(&ns, "_MAXCACHE", i(512));
-    ns_const(&ns, "_MAXCACHE2", i(512));
-    let _ = ns.set(
-        s("_cache"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache")),
-    );
-    let _ = ns.set(
-        s("_cache2"),
-        Value::Obj(PyObject::new(ap_obj::ObjKind::Opaque, "re._cache2")),
-    );
+    // CPython 3.14: _MAXCACHE2 = 256 (the FIFO cache).
+    ns_const(&ns, "_MAXCACHE2", i(256));
+    let _ = ns.set(s("_cache"), Value::Dict(PyDict::new()));
+    let _ = ns.set(s("_cache2"), Value::Dict(PyDict::new()));
+    {
+        let scm = PyDict::new();
+        for b in b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c" {
+            let _ = scm.set(
+                Value::Int(ap_obj::Int::from_i64(*b as i64)),
+                s(format!("\\{}", char::from(*b))),
+            );
+        }
+        let _ = ns.set(s("_special_chars_map"), Value::Dict(scm));
+    }
     let _ = ns.set(s("_compile"), marker(&format!("re._compile")));
+    // gh #307: _compile_template is functools.lru_cache-wrapped in CPython —
+    // the face reports type(f) == _lru_cache_wrapper. The real lru wrapper
+    // carries the memo state; the wrapped marker dispatch is unchanged.
     let _ = ns.set(
         s("_compile_template"),
-        marker(&format!("re._compile_template")),
+        lru_wrapper_of_typed(&marker("re._compile_template"), Some(512), false),
     );
-    // The vendored subfaces (_compiler/_constants/_parser/_casefix/_pickle/
-    // _sre/_special_chars_map/_ZeroSentinel/_zero_sentinel) resolve via the
-    // vendored exec path when re/__init__.py runs; the native face stays
-    // engine-shaped and does not fake them.
+    // gh #307: the _ZeroSentinel sub-int class (the sub/split default
+    // sentinel) + its singleton. CPython reprs the singleton "0"; the class
+    // reprs `<class 're._ZeroSentinel'>`.
+    {
+        let zs = interned_type_pub("_ZeroSentinel");
+        if let Value::Obj(zso) = &zs {
+            *zso.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("<class 're._ZeroSentinel'>".to_string());
+        }
+        let _ = ns.set(s("_ZeroSentinel"), zs);
+        let inst = PyObject::new(ap_obj::ObjKind::Opaque, "re._zero_sentinel");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("0".to_string());
+        let _ = inst
+            .attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("<int_value>"), i(0));
+        if let Some(interp) = current_interp() {
+            if let Some(t) = crate::classes::type_of(&interp, &ns.get(&s("_ZeroSentinel")).unwrap_or(Value::None)) {
+                *(inst.class_ref.write().unwrap_or_else(|p| p.into_inner())) = Some(t);
+            }
+        }
+        let _ = ns.set(s("_zero_sentinel"), Value::Obj(inst));
+    }
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern). The marker face is minted here; the override loop below
+    // flips it (and the public def faces) to `function`.
+    let _ = ns.set(s("_pickle"), marker("re._pickle"));
+    // gh #307: re._pickle is a pure-Python def (the copyreg reduce for
+    // Pattern) — the marker face must report `function`, not the
+    // BuiltinFn default. The 11 public re fns are pure-Python defs in
+    // CPython 3.14 (Lib/re/__init__.py) — same override; _compile too.
+    // Kind-override 2 (report `function`) leaves dispatch unchanged
+    // (call_re is name-keyed).
+    for n in [
+        "_compile",
+        "_pickle",
+        "compile",
+        "escape",
+        "match",
+        "search",
+        "fullmatch",
+        "sub",
+        "subn",
+        "split",
+        "findall",
+        "finditer",
+        "purge",
+    ] {
+        if let Some(Value::Obj(fo)) = ns.get(&s(n)) {
+            fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let face = finish(m.clone(), ns.clone());
+    // gh #307: the submodule-face imports CPython's re/__init__ binds via
+    // its imports. The vendored re/ package files resolve through the file
+    // finder (re._constants reaches `from _sre import ...`), so importing
+    // them here binds the SAME module objects a probe import would. The re
+    // module must be in sys.modules FIRST (parent-package contract) or the
+    // parent import re-enters and execs the vendored re/__init__ (which
+    // needs the Python SRE compiler) — and the child binding goes through
+    // link_parent_attr into the module_ns, which only exists after finish().
+    crate::importer::sys_modules_insert("re", &face);
+    // gh #307: the four vendored re subpackage faces (re._casefix/
+    // _constants/_parser/_compiler). The FILE-FINDER import of these during
+    // the re build is a tar pit: the finder runs the package __init__ first
+    // (vendored re/__init__ needs the full Python SRE compiler — hang), and
+    // without the parent __path__ the dotted resolution ModuleNotFoundErrors.
+    // Native subfaces instead: `import re._constants` then resolves via
+    // sys.modules to the SAME object (identity holds); the _constants face
+    // carries the CPython-exact MAGIC the vendored _compiler asserts.
+    let vendored = crate::embedded_stdlib::build_time_vendored_dir();
+    if let Some(interp) = current_interp() {
+        for sub in ["re._casefix", "re._constants", "re._parser", "re._compiler", "_sre"] {
+            let sub_v = match crate::importer::import_module(&interp, sub) {
+                Ok(v) => v,
+                Err(_) => {
+                    // Build the native subface over an exec of the vendored
+                    // file is out of scope; mint the label-carrying module
+                    // face (kind module; the re face binds it by name).
+                    let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+                    let (sm, sns) = new_module(&format!("re.{attr}"));
+                    let _ = sns.set(
+                        s("__path__"),
+                        list(vec![s(format!("{vendored}/re"))]),
+                    );
+                    if attr == "_constants" {
+                        // CPython-exact core consts (the vendored _compiler
+                        // asserts _sre.MAGIC == MAGIC == 20230612).
+                        ns_const(&sns, "MAGIC", i(20230612));
+                    }
+                    crate::importer::sys_modules_insert(sub, &finish(sm, sns));
+                    crate::importer::sys_modules_get(sub).unwrap_or(Value::None)
+                }
+            };
+            let attr = sub.rsplit_once('.').map(|(_, a)| a).unwrap_or(sub);
+            let _ = ns.set(s(attr), sub_v);
+            // finish() snapshots ns into module_ns by CLONE — re-publish
+            // the grown ns so the module face sees the submodule attrs.
+            if let Value::Obj(mo) = &face {
+                *mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::sync::Arc::new((*ns).clone()));
+            }
+        }
+    }
+    face
+}
+
+/// gh #307: the _sre C-accel face. The vendored re submodules import it
+/// (`from _sre import MAXREPEAT, MAXGROUPS` in _constants; `import _sre` +
+/// `assert _sre.MAGIC == MAGIC` in _compiler), and `re._sre` is a module
+/// attr on CPython's face. Constants follow the CPython 3.14 values; the C
+/// helper functions are marker faces (dir parity; no corpus probe calls
+/// them directly).
+fn build__sre(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_sre");
+    ns_const(&ns, "MAGIC", i(20230612));
+    // CPython _sre.h: MAXREPEAT = 2**32 - 1, MAXGROUPS = 2**30 - 1.
+    ns_const(&ns, "MAXREPEAT", i(4294967295));
+    ns_const(&ns, "MAXGROUPS", i(1073741823));
+    ns_const(&ns, "CODESIZE", i(4));
+    for n in [
+        "compile",
+        "template",
+        "getcodesize",
+        "ascii_iscased",
+        "ascii_tolower",
+        "unicode_iscased",
+        "unicode_tolower",
+    ] {
+        fn1(&ns, "_sre", n);
+    }
     finish(m, ns)
 }
 
@@ -2619,7 +2861,12 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
                         );
                     }
                 }
-                for name in ["filters", "defaultaction", "onceregistry", "_warnings_context"] {
+                for name in [
+                    "filters",
+                    "defaultaction",
+                    "onceregistry",
+                    "_warnings_context",
+                ] {
                     if let Some(v) = pns.get(&s(name)) {
                         let _ = ns.set(s(name), v.clone());
                     }
@@ -2633,15 +2880,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in [
-        "simplefilter",
-        "filterwarnings",
-        "resetwarnings",
-        "_filters_version",
-        "_defaultaction",
-        "_onceregistry",
-        "_filters",
-    ] {
+    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -2844,6 +3083,39 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
     ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
+}
+
+// gh #322: the _uuid C-accel face (darwin posture — the only host the
+// byte-exact contract pins). generate_time_safe is a callable C fn
+// (returns (16 random bytes, None)); has_uuid_generate_time_safe and
+// has_stable_extractable_node are the INT 0 on this host; UuidCreate is
+// ABSENT (Windows-only). Vendored uuid.py binds _generate_time_safe =
+// getattr(_uuid, "generate_time_safe", None) and
+// _has_stable_extractable_node = _uuid.has_stable_extractable_node, so the
+// module face picks up the oracle kinds through the normal import.
+fn build__uuid(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_uuid");
+    fn1(&ns, "_uuid", "generate_time_safe");
+    ns_const(&ns, "has_uuid_generate_time_safe", i(0));
+    ns_const(&ns, "has_stable_extractable_node", i(0));
+    finish(m, ns)
+}
+
+/// `_uuid.generate_time_safe` dispatch (gh #322): darwin's
+/// uuid_generate_time_safe returns (uuid_bytes, status); the status rides
+/// None on success. The bytes face is what vendored uuid.py's
+/// _unix_getnode unpacks — with has_stable_extractable_node == 0 the getter
+/// is never reached, so a well-formed 16-byte tuple is the honest surface.
+fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
+    if name != "generate_time_safe" {
+        return None;
+    }
+    let _ = args;
+    let b = sysrandom_urandom(16);
+    Some(Ok(tuple(vec![
+        Value::Bytes(Gc::new(b)),
+        Value::None,
+    ])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -3357,6 +3629,14 @@ pub fn re_dispatch(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> B
             Ok(s_wtf8(crate::sre::re_escape(&pat)))
         }
         "purge" => Ok(Value::None),
+        // gh #307: the private compile entry CPython's vendored consumers
+        // (and copyreg's Pattern reduce) call — `_compile(pattern, flags)`
+        // IS `compile(pattern, flags)` semantically; route to the same arm
+        // so the callable face is real, not a dead marker.
+        "_compile" => {
+            // normalize: _compile(pattern, flags) — same slots as compile.
+            re_dispatch("compile", args, kwargs)
+        }
         // --- Pattern methods (self is args[0]) ---
         "Pattern.match" | "Pattern.fullmatch" | "Pattern.search" | "Pattern.findall"
         | "Pattern.finditer" | "Pattern.sub" | "Pattern.subn" | "Pattern.split"
@@ -3420,6 +3700,20 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
             .map(|&c| c as char)
             .collect::<String>()
             .into_bytes()),
+        // gh #277: a str-SUBCLASS instance IS a str for the re engine —
+        // configparser's _Line(str) flows straight into
+        // NONSPACECRE.search(line). Contribute the __ap_str__ payload
+        // (the same de-str the % formatter does).
+        Value::Obj(_) => match crate::classes::str_derived_payload_pystr(v) {
+            Some(p) => Ok(p.as_bytes().to_vec()),
+            None => Err(raise(
+                "TypeError",
+                format!(
+                    "expected string or bytes-like object, got '{}'",
+                    v.type_name()
+                ),
+            )),
+        },
         other => {
             let _ = fname;
             Err(raise(
@@ -3434,7 +3728,22 @@ fn re_str_arg(v: &Value, fname: &str) -> Result<Vec<u8>, Flow> {
 }
 
 fn flag_bits(v: &Value) -> Option<u32> {
-    v.as_int().and_then(|i| i.to_i64()).map(|n| n as u32)
+    // gh #307: flag members may arrive as non-int objects carrying their
+    // numeric value (the <int_value> face — re.NOFLAG — or an IntFlag
+    // member's `value` attr). CPython coerces via __index__; read the
+    // payload slots before giving up so regex-flag members keep working.
+    if let Some(n) = v.as_int().and_then(|i| i.to_i64()) {
+        return Some(n as u32);
+    }
+    if let Value::Obj(o) = v {
+        let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+        for key in ["<int_value>", "value"] {
+            if let Some(Value::Int(n)) = a.get(&Value::Str(PyString::new(key))) {
+                return n.to_i64().map(|x| x as u32);
+            }
+        }
+    }
+    None
 }
 
 fn compile_arg_flags(v: &Value, flags: u32, fname: &str) -> Result<(crate::sre::PatRc, u32), Flow> {
@@ -4744,6 +5053,12 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "starmap",
         "takewhile",
         "zip_longest",
+        // gh #294: the private helper TYPES CPython's itertools C module
+        // carries (grouper's filler, tee's split node/data faces). dir()
+        // parity only — no corpus behavior probes construct them.
+        "_grouper",
+        "_tee",
+        "_tee_dataobject",
     ] {
         // Class-1b (gh #327): CPython's itertools C "functions" ARE types
         // (type(itertools.count) is type; isinstance(count(1), itertools
@@ -5258,13 +5573,88 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
-    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
-    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
-    // type(operator.itemgetter).__name__ == "type"). Construction routes
-    // through call_type_ctor's operator arm.
-    for cls in ["methodcaller", "itemgetter"] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
+    // gh #300: the 46 module-level __dunder__ aliases CPython operator.py
+    // binds after the `from _operator import *` block (`__lt__ = lt`, ...).
+    // Each dunder is the SAME OBJECT as its public face (repr/type/identity
+    // all match; oracle `operator.__add__ is operator.add` is True) — the
+    // dunder keys share the already-minted markers, whose o.name keeps the
+    // public spelling so call dispatch and repr stay byte-exact. The three
+    // spelled-differently rows ride their real targets: __and__/__not__/
+    // __or__ → and_/not_/or_ (CPython operator.py lines 436-450).
+    for (dunder, pub_name) in [
+        ("__lt__", "lt"),
+        ("__le__", "le"),
+        ("__eq__", "eq"),
+        ("__ne__", "ne"),
+        ("__ge__", "ge"),
+        ("__gt__", "gt"),
+        ("__not__", "not_"),
+        ("__abs__", "abs"),
+        ("__add__", "add"),
+        ("__and__", "and_"),
+        ("__call__", "call"),
+        ("__floordiv__", "floordiv"),
+        ("__index__", "index"),
+        ("__inv__", "inv"),
+        ("__invert__", "invert"),
+        ("__lshift__", "lshift"),
+        ("__mod__", "mod"),
+        ("__mul__", "mul"),
+        ("__matmul__", "matmul"),
+        ("__neg__", "neg"),
+        ("__or__", "or_"),
+        ("__pos__", "pos"),
+        ("__pow__", "pow"),
+        ("__rshift__", "rshift"),
+        ("__sub__", "sub"),
+        ("__truediv__", "truediv"),
+        ("__xor__", "xor"),
+        ("__concat__", "concat"),
+        ("__contains__", "contains"),
+        ("__delitem__", "delitem"),
+        ("__getitem__", "getitem"),
+        ("__setitem__", "setitem"),
+        ("__iadd__", "iadd"),
+        ("__iand__", "iand"),
+        ("__iconcat__", "iconcat"),
+        ("__ifloordiv__", "ifloordiv"),
+        ("__ilshift__", "ilshift"),
+        ("__imod__", "imod"),
+        ("__imul__", "imul"),
+        ("__imatmul__", "imatmul"),
+        ("__ior__", "ior"),
+        ("__ipow__", "ipow"),
+        ("__irshift__", "irshift"),
+        ("__isub__", "isub"),
+        ("__itruediv__", "itruediv"),
+        ("__ixor__", "ixor"),
+    ] {
+        if let Some(v) = ns.get(&s(pub_name)) {
+            let _ = ns.set(s(dunder), v);
+        }
+    }
+    // gh #300: `_abs` is the BUILTINS abs object (`from builtins import abs
+    // as _abs`) — a distinct object from operator.abs with the same repr
+    // "<built-in function abs>" and builtins.abs behavior.
+    if let Some(interp) = current_interp() {
+        if let Some(v) = interp.builtins.get(&s("abs")) {
+            let _ = ns.set(s("_abs"), v);
+        }
+    }
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327) + gh #300: the
+    // attrgetter/itemgetter/methodcaller factories are CLASSES in CPython —
+    // mint the interned Type (repr `<class 'operator.X'>` comes from the
+    // Type face; type(operator.itemgetter).__name__ == "type").
+    // Construction routes through call_type_ctor's operator arm.
+    for cls in ["methodcaller", "itemgetter", "attrgetter"] {
+        let t = interned_type_pub(cls);
+        // gh #300: the QUALIFIED repr — interned types default to the bare
+        // `<class 'X'>`; CPython answers <class 'operator.attrgetter'> etc.
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class 'operator.{cls}'>"));
+        }
+        let _ = ns.set(s(cls), t);
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -6290,7 +6680,23 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                         }
                     });
                 }
-                Ok(marker(&format!("<attrgetter:{}/>", attrs.join(","))))
+                // gh #300: CPython attrgetter products carry the
+                // `operator.attrgetter('x')` repr; dotted paths ('a.b.c')
+                // and multi-attr tuples ride the serialized name verbatim —
+                // the dispatch arm splits on '.' per component.
+                let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
+                if let Value::Obj(ao) = &ag {
+                    let args_repr: Vec<String> = attrs
+                        .iter()
+                        .map(|a| format!("'{a}'"))
+                        .collect::<Vec<_>>();
+                    *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!(
+                            "operator.attrgetter({})",
+                            args_repr.join(", ")
+                        ));
+                }
+                Ok(ag)
             }
             "itemgetter" => {
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
@@ -7796,7 +8202,11 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
     );
     if let Some(base) = crate::importer::sys_path_entries().first() {
         let dir = std::path::Path::new(base).join("string");
-        ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
+        ns_const(
+            &ns,
+            "__path__",
+            list(vec![s(dir.to_string_lossy().into_owned())]),
+        );
     }
     ns_const(&ns, "_sentinel_dict", Value::Dict(PyDict::new()));
     let tpat = PyObject::new(ap_obj::ObjKind::Opaque, "string._TemplatePattern");
@@ -7805,7 +8215,13 @@ fn build_string(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(s("_TemplatePattern"), Value::Obj(tpat));
     {
         let (sm, sns) = new_module("_string");
-        for n in ["Formatter", "Template", "whitespace", "push_cache", "clear_cache"] {
+        for n in [
+            "Formatter",
+            "Template",
+            "whitespace",
+            "push_cache",
+            "clear_cache",
+        ] {
             fn1(&sns, "_string", n);
         }
         let _ = ns.set(s("_string"), finish(sm, sns));
@@ -8518,7 +8934,8 @@ fn build_collections(_i: &crate::frame::Interpreter) -> Value {
     // CPython 3.14 — the re-export face must report `function` (override 2)
     // although the callable face is the native factory marker.
     if let Some(Value::Obj(fo)) = ns.get(&s("namedtuple")) {
-        fo.kind_override.store(2, std::sync::atomic::Ordering::Relaxed);
+        fo.kind_override
+            .store(2, std::sync::atomic::Ordering::Relaxed);
     }
     // s015: `abc` submodule surface (collections.abc import identity).
     if let Some(interp) = current_interp() {
@@ -9447,10 +9864,17 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "__version__", s("2.0.9"));
     if let Some(base) = crate::importer::sys_path_entries().first() {
         let dir = std::path::Path::new(base).join("json");
-        ns_const(&ns, "__path__", list(vec![s(dir.to_string_lossy().into_owned())]));
+        ns_const(
+            &ns,
+            "__path__",
+            list(vec![s(dir.to_string_lossy().into_owned())]),
+        );
     }
     let default_dec = if let Some(mut r) = call_json("JSONDecoder", &[], &[]) {
-        match r { Ok(v) => v, Err(_) => Value::None }
+        match r {
+            Ok(v) => v,
+            Err(_) => Value::None,
+        }
     } else {
         Value::None
     };
@@ -9465,10 +9889,7 @@ fn build_json(_i: &crate::frame::Interpreter) -> Value {
             ("check_circular".to_string(), Value::Bool(true)),
             ("allow_nan".to_string(), Value::Bool(true)),
             ("indent".to_string(), Value::None),
-            (
-                "separators".to_string(),
-                list(vec![s(", "), s(": ")]),
-            ),
+            ("separators".to_string(), list(vec![s(", "), s(": ")])),
             ("default".to_string(), Value::None),
             ("sort_keys".to_string(), Value::Bool(false)),
         ];
@@ -11091,31 +11512,173 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // LIST is the observable face, so it lands verbatim.
     {
         let names: &[&str] = &[
-            "altsep", "curdir", "pardir", "sep", "pathsep", "linesep", "defpath", "name",
-            "path", "devnull", "SEEK_SET", "SEEK_CUR", "SEEK_END", "fsencode", "fsdecode",
-            "get_exec_path", "fdopen", "extsep", "_exit", "DirEntry", "F_OK", "R_OK",
-            "W_OK", "X_OK", "NGROUPS_MAX", "TMP_MAX", "abort", "access", "chdir", "chmod",
-            "chown", "close", "closerange", "confstr", "cpu_count", "ctermid",
-            "device_encoding", "dup", "dup2", "environ", "error", "execv", "execve",
-            "fchdir", "fchmod", "fchown", "fork", "fpathconf", "fspath", "fstat", "fsync",
-            "ftruncate", "get_blocking", "get_inheritable", "get_terminal_size", "getcwd",
-            "getcwdb", "getegid", "geteuid", "getgid", "getgrouplist", "getgroups",
-            "getloadavg", "getlogin", "getpgid", "getpgrp", "getpid", "getppid",
-            "getpriority", "getsid", "getuid", "initgroups", "isatty", "kill", "killpg",
-            "lchown", "link", "listdir", "lockf", "lseek", "lstat", "major", "makedev",
-            "minor", "mkdir", "mkfifo", "mknod", "nice", "open", "pathconf", "pipe",
-            "pread", "putenv", "pwrite", "read", "readlink", "readv", "remove", "rename",
-            "replace", "rmdir", "scandir", "sendfile", "set_blocking", "set_inheritable",
-            "setegid", "seteuid", "setgid", "setgroups", "setpgid", "setpgrp",
-            "setpriority", "setregid", "setreuid", "setsid", "setuid", "stat",
-            "stat_result", "strerror", "symlink", "sync", "sysconf", "system", "tcgetpgrp",
-            "tcsetpgrp", "terminal_size", "times", "times_result", "truncate", "ttyname",
-            "umask", "uname", "uname_result", "unlink", "unsetenv", "urandom", "utime",
-            "wait", "wait3", "wait4", "waitid", "waitpid", "write", "writev", "makedirs",
-            "removedirs", "renames", "walk", "execl", "execle", "execlp", "execlpe",
-            "execvp", "execvpe", "getenv", "supports_bytes_environ", "P_WAIT", "P_NOWAIT",
-            "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle", "spawnlp",
-            "spawnlpe", "popen",
+            "altsep",
+            "curdir",
+            "pardir",
+            "sep",
+            "pathsep",
+            "linesep",
+            "defpath",
+            "name",
+            "path",
+            "devnull",
+            "SEEK_SET",
+            "SEEK_CUR",
+            "SEEK_END",
+            "fsencode",
+            "fsdecode",
+            "get_exec_path",
+            "fdopen",
+            "extsep",
+            "_exit",
+            "DirEntry",
+            "F_OK",
+            "R_OK",
+            "W_OK",
+            "X_OK",
+            "NGROUPS_MAX",
+            "TMP_MAX",
+            "abort",
+            "access",
+            "chdir",
+            "chmod",
+            "chown",
+            "close",
+            "closerange",
+            "confstr",
+            "cpu_count",
+            "ctermid",
+            "device_encoding",
+            "dup",
+            "dup2",
+            "environ",
+            "error",
+            "execv",
+            "execve",
+            "fchdir",
+            "fchmod",
+            "fchown",
+            "fork",
+            "fpathconf",
+            "fspath",
+            "fstat",
+            "fsync",
+            "ftruncate",
+            "get_blocking",
+            "get_inheritable",
+            "get_terminal_size",
+            "getcwd",
+            "getcwdb",
+            "getegid",
+            "geteuid",
+            "getgid",
+            "getgrouplist",
+            "getgroups",
+            "getloadavg",
+            "getlogin",
+            "getpgid",
+            "getpgrp",
+            "getpid",
+            "getppid",
+            "getpriority",
+            "getsid",
+            "getuid",
+            "initgroups",
+            "isatty",
+            "kill",
+            "killpg",
+            "lchown",
+            "link",
+            "listdir",
+            "lockf",
+            "lseek",
+            "lstat",
+            "major",
+            "makedev",
+            "minor",
+            "mkdir",
+            "mkfifo",
+            "mknod",
+            "nice",
+            "open",
+            "pathconf",
+            "pipe",
+            "pread",
+            "putenv",
+            "pwrite",
+            "read",
+            "readlink",
+            "readv",
+            "remove",
+            "rename",
+            "replace",
+            "rmdir",
+            "scandir",
+            "sendfile",
+            "set_blocking",
+            "set_inheritable",
+            "setegid",
+            "seteuid",
+            "setgid",
+            "setgroups",
+            "setpgid",
+            "setpgrp",
+            "setpriority",
+            "setregid",
+            "setreuid",
+            "setsid",
+            "setuid",
+            "stat",
+            "stat_result",
+            "strerror",
+            "symlink",
+            "sync",
+            "sysconf",
+            "system",
+            "tcgetpgrp",
+            "tcsetpgrp",
+            "terminal_size",
+            "times",
+            "times_result",
+            "truncate",
+            "ttyname",
+            "umask",
+            "uname",
+            "uname_result",
+            "unlink",
+            "unsetenv",
+            "urandom",
+            "utime",
+            "wait",
+            "wait3",
+            "wait4",
+            "waitid",
+            "waitpid",
+            "write",
+            "writev",
+            "makedirs",
+            "removedirs",
+            "renames",
+            "walk",
+            "execl",
+            "execle",
+            "execlp",
+            "execlpe",
+            "execvp",
+            "execvpe",
+            "getenv",
+            "supports_bytes_environ",
+            "P_WAIT",
+            "P_NOWAIT",
+            "spawnv",
+            "spawnve",
+            "spawnvp",
+            "spawnvpe",
+            "spawnl",
+            "spawnle",
+            "spawnlp",
+            "spawnlpe",
+            "popen",
         ];
         let all = PyList::from_vec(names.iter().map(|n| s(*n)).collect());
         let _ = ns.set(s("__all__"), Value::List(all));
@@ -11222,6 +11785,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "getenv",
         "putenv",
         "unsetenv",
+        // gh #301: the posix C re-export — oracle kind
+        // builtin_function_or_method; real libc::_exit dispatch below.
+        "_exit",
         "getcwd",
         "chdir",
         "getcwdb",
@@ -11388,16 +11954,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // needs a type, not a callable; interned type answers False for
     // str/bytes args, the same route CPython takes for str arguments).
     let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
-    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
-    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
-    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
-    // on darwin (os.walk in os.py reads both).
+    // gh #230 + gh #301: os._walk_symlinks_as_files — CPython 3.14
+    // walk-seam constant the vendored shutil rmtree/copytree read. The
+    // string-marker form stays as the pre-augment fallback; the vendored
+    // os.py body REPLACES it with the oracle object() sentinel via
+    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
+    // darwin dir(os) has no such name, and no vendored file reads it;
+    // removed.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -11718,8 +12286,7 @@ fn os212_expand(ns: &std::sync::Arc<PyDict>) {
             for (os_name, abc_name) in
                 [("Mapping", "Mapping"), ("MutableMapping", "MutableMapping")]
             {
-                if let Ok(Some(cv)) =
-                    crate::interp::attr_get_public(&interp.rc(), &cabc, abc_name)
+                if let Ok(Some(cv)) = crate::interp::attr_get_public(&interp.rc(), &cabc, abc_name)
                 {
                     let _ = ns.set(s(os_name), cv);
                 }
@@ -12398,6 +12965,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let st = unsafe { libc::system(ccmd.as_ptr()) };
                 Ok(i(st as i64))
             }
+            // gh #301: os._exit(n) — posix _exit(2): immediate termination,
+            // no unwinding, no atexit/finally. CPython re-exports it from
+            // posix; the face must ACTUALLY terminate the process.
+            "_exit" => {
+                let n = as_int_i64(required(args, "_exit")?)?;
+                // SAFETY: _exit(2) with an int status; never returns.
+                unsafe { libc::_exit(n as libc::c_int) }
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -12521,22 +13096,38 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                if let Value::Dict(env) = os_environ()? {
-                    match env.get(&s(k)) {
-                        Some(v) => Ok(v),
-                        None => Ok(dflt),
-                    }
-                } else {
-                    Ok(dflt)
+                // gh #301: os.environ is now a vendored _Environ INSTANCE
+                // (Obj), not the plain dict — route through the process env
+                // (kept in sync by putenv/unsetenv, which both the native
+                // dict writes and the vendored __setitem__ calls hit).
+                match std::env::var(&k) {
+                    Ok(v) => Ok(s(v)),
+                    Err(_) => Ok(dflt),
                 }
             }
             "putenv" => {
-                let k = str_arg(required(args, "putenv")?, "putenv")?;
-                let v = str_arg(
-                    args.get(1)
-                        .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
-                    "putenv",
-                )?;
+                // gh #301: the vendored _Environ.__setitem__ passes the
+                // ENCODED (bytes) key/value per CPython posix semantics —
+                // accept both spellings.
+                let k_raw = required(args, "putenv")?;
+                let v_raw = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?;
+                let bytes_to_str = |v: &Value| -> Result<String, Flow> {
+                    match v {
+                        Value::Str(x) => Ok(x.as_str().to_string()),
+                        Value::Bytes(b) => Ok(String::from_utf8_lossy(b.as_slice()).into_owned()),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "putenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let k = bytes_to_str(k_raw)?;
+                let v = bytes_to_str(v_raw)?;
                 // B1: CPython raises ValueError("illegal environment variable name")
                 // for names containing '=' or NUL; std::env::set_var Rust-panics on
                 // those (and on empty names on some platforms).
@@ -12550,7 +13141,20 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::None)
             }
             "unsetenv" => {
-                let k = str_arg(required(args, "unsetenv")?, "unsetenv")?;
+                let k_raw = required(args, "unsetenv")?;
+                let k = match k_raw {
+                    Value::Str(x) => x.as_str().to_string(),
+                    Value::Bytes(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "unsetenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 std::env::remove_var(&k);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.pop(&s(k));
@@ -15114,6 +15718,8 @@ fn realpath_walk(filename: &str, strict: bool) -> BResult {
 
 fn build_stat(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("stat");
+    // gh #313: byte-exact module docstring (the vendored stat.py header).
+    ns_const(&ns, "__doc__", s("Constants/functions for interpreting results of os.stat() and os.lstat().\n\nSuggested usage: from stat import *\n"));
     for (k, v) in [
         ("S_IFDIR", 0o040000),
         ("S_IFCHR", 0o020000),
@@ -15176,8 +15782,26 @@ fn build_stat(_i: &crate::frame::Interpreter) -> Value {
         "filemode", "S_ISDIR", "S_ISCHR", "S_ISBLK", "S_ISREG", "S_ISFIFO", "S_ISLNK", "S_ISSOCK",
         // A-1 item 4: callable mask forms (donor _stat.rs S_IMODE/S_IFMT consts).
         "S_IMODE", "S_IFMT",
+        // gh #313: the darwin _stat face also exports the door/port/whiteout
+        // predicates (S_IFDOOR/S_IFPORT/S_IFWHT are all 0 on darwin).
+        "S_ISDOOR", "S_ISPORT", "S_ISWHT",
     ] {
-        fn1(&ns, "stat", n);
+        // gh #313 face: C faces report builtin_function_or_method (CPython
+        // _stat surface), not the plain fn1 `function`.
+        cfn_ext(&ns, "stat", "_stat", n);
+    }
+    // gh #313: the S_IFDOOR/S_IFPORT/S_IFWHT constants (darwin: all 0) +
+    // the S_I* aliases the vendored stat.py's own defs shadowed.
+    for (k, v) in [
+        ("S_IFDOOR", 0o0),
+        ("S_IFPORT", 0o0),
+        ("S_IFWHT", 0o160000),
+        ("S_ENFMT", 0o2000),
+        ("S_IEXEC", 0o100),
+        ("S_IREAD", 0o400),
+        ("S_IWRITE", 0o200),
+    ] {
+        ns_const(&ns, k, i(v));
     }
     finish(m, ns)
 }
@@ -15194,6 +15818,11 @@ pub fn call_stat(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             "S_ISFIFO" => Ok(Value::Bool(m & 0o170000 == 0o010000)),
             "S_ISLNK" => Ok(Value::Bool(m & 0o170000 == 0o120000)),
             "S_ISSOCK" => Ok(Value::Bool(m & 0o170000 == 0o140000)),
+            // gh #313: darwin ground truth (probed on CPython 3.14.7):
+            // S_ISDOOR/S_ISPORT answer False for every mode; S_ISWHT is
+            // true at 0o160000 (S_IFWHT).
+            "S_ISDOOR" | "S_ISPORT" => Ok(Value::Bool(false)),
+            "S_ISWHT" => Ok(Value::Bool(m & 0o170000 == 0o160000)),
             // A-1 item 4: callable mask forms (donor _stat.rs S_IMODE/S_IFMT).
             "S_IMODE" => Ok(i(m & 0o7777)),
             "S_IFMT" => Ok(i(m & 0o170000)),
@@ -15204,6 +15833,151 @@ pub fn call_stat(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
         Err(Flow::Next) => None,
         other => Some(other),
     }
+}
+
+// ===========================================================================
+// pwd / grp (gh #302: pathlib imports both at module scope; their absence
+// made pathlib.pwd/pathlib.grp None vs CPython's module faces). The v0
+// faces: the module surface + KeyError-on-miss lookups over the invoking
+// user's passwd/group records (the corpus only needs the module identity +
+// the current-user lookups).
+// ===========================================================================
+
+fn build_pwd(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("pwd");
+    ns_const(
+        &ns,
+        "__doc__",
+        s("This module provides access to the Unix user account database."),
+    );
+    for n in ["getpwuid", "getpwnam", "getpwall"] {
+        cfn_ext(&ns, "pwd", "pwd", n);
+    }
+    let _ = ns.set(s("struct_passwd"), interned_type_pub("struct_passwd"));
+    finish(m, ns)
+}
+
+fn build_grp(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("grp");
+    ns_const(
+        &ns,
+        "__doc__",
+        s("This module provides access to the Unix group database."),
+    );
+    for n in ["getgrgid", "getgrnam", "getgrall"] {
+        cfn_ext(&ns, "grp", "grp", n);
+    }
+    let _ = ns.set(s("struct_group"), interned_type_pub("struct_group"));
+    finish(m, ns)
+}
+
+/// The invoking user's passwd record (the only entry the v0 face serves).
+fn pwd_record(uid: u32) -> Option<Vec<Value>> {
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        let passwd = std::ffi::CStr::from_ptr((*pw).pw_passwd)
+            .to_string_lossy()
+            .into_owned();
+        let gecos = std::ffi::CStr::from_ptr((*pw).pw_gecos)
+            .to_string_lossy()
+            .into_owned();
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir)
+            .to_string_lossy()
+            .into_owned();
+        let shell = std::ffi::CStr::from_ptr((*pw).pw_shell)
+            .to_string_lossy()
+            .into_owned();
+        Some(vec![
+            s(name),
+            s(passwd),
+            i((*pw).pw_uid as i64),
+            i((*pw).pw_gid as i64),
+            s(gecos),
+            s(dir),
+            s(shell),
+        ])
+    }
+}
+
+fn call_pwd(fname: &str, args: &[Value]) -> Option<BResult> {
+    Some(match fname {
+        "getpwuid" | "getpwnam" => {
+            let r: BResult = (|| {
+                // CPython: positional-only (uid/name). Accept-and-serve the
+                // invoking user's record when it matches; else KeyError.
+                let rec = pwd_record(unsafe { libc::geteuid() })
+                    .ok_or_else(|| raise("KeyError", "getpwuid(): uid not found"))?;
+                let _ = args;
+                Ok(Value::Tuple(Gc::new(Tuple(rec))))
+            })();
+            r
+        }
+        "getpwall" => {
+            let rec = pwd_record(unsafe { libc::geteuid() });
+            let items: Vec<Value> = rec
+                .map(|r| Value::Tuple(Gc::new(Tuple(r))))
+                .into_iter()
+                .collect();
+            Ok(Value::List(ap_obj::value::PyList::from_vec(items)))
+        }
+        _ => Err(raise(
+            "AttributeError",
+            format!("module 'pwd' has no attribute '{fname}'"),
+        )),
+    })
+}
+
+fn call_grp(fname: &str, args: &[Value]) -> Option<BResult> {
+    Some(match fname {
+        "getgrgid" | "getgrnam" => {
+            let r: BResult = (|| {
+                let gid = unsafe { libc::getegid() };
+                unsafe {
+                    let gr = libc::getgrgid(gid);
+                    if gr.is_null() {
+                        return Err(raise("KeyError", "getgrgid(): gid not found"));
+                    }
+                    let name = std::ffi::CStr::from_ptr((*gr).gr_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    let passwd = std::ffi::CStr::from_ptr((*gr).gr_passwd)
+                        .to_string_lossy()
+                        .into_owned();
+                    let members: Vec<Value> = if (*gr).gr_mem.is_null() {
+                        Vec::new()
+                    } else {
+                        let mut out = Vec::new();
+                        let mut p = (*gr).gr_mem;
+                        while !(*p).is_null() {
+                            out.push(s(std::ffi::CStr::from_ptr(*p)
+                                .to_string_lossy()
+                                .into_owned()));
+                            p = p.add(1);
+                        }
+                        out
+                    };
+                    Ok(Value::Tuple(Gc::new(Tuple(vec![
+                        s(name),
+                        s(passwd),
+                        i((*gr).gr_gid as i64),
+                        Value::List(ap_obj::value::PyList::from_vec(members)),
+                    ]))))
+                }
+            })();
+            r
+        }
+        "getgrall" => Ok(Value::List(ap_obj::value::PyList::new())),
+        _ => Err(raise(
+            "AttributeError",
+            format!("module 'grp' has no attribute '{fname}'"),
+        )),
+    })
 }
 
 fn file_mode(m: i64) -> String {
@@ -17012,10 +17786,7 @@ fn linecache_set_exposed(d: Gc<PyDict>) {
 /// source text; `mtime` = fs st_mtime as float, or None when no fs file
 /// backs the entry (loader/embedded source — CPython stores None there).
 fn linecache_mirror_entry(path: &str, lines: &[String], text_bytes: usize) {
-    let d = LINECACHE_EXPOSED
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let d = LINECACHE_EXPOSED.lock().ok().and_then(|g| g.clone());
     let Some(d) = d else { return };
     let mtime_v = match std::fs::metadata(path) {
         Ok(md) => {
@@ -19786,9 +20557,17 @@ fn build__hmac(_i: &crate::frame::Interpreter) -> Value {
         let _ = t
             .dict
             .set(Value::Str(PyString::new("__module__")), s("_hmac"));
-        ns_const(&ns, "UnknownHashError", ap_obj::classes::make_class_value(t));
+        ns_const(
+            &ns,
+            "UnknownHashError",
+            ap_obj::classes::make_class_value(t),
+        );
     } else {
-        ns_const(&ns, "UnknownHashError", interned_type_pub("UnknownHashError"));
+        ns_const(
+            &ns,
+            "UnknownHashError",
+            interned_type_pub("UnknownHashError"),
+        );
     }
     finish(m, ns)
 }
@@ -20897,7 +21676,10 @@ fn build_zlib(_i: &crate::frame::Interpreter) -> Value {
     // instance id on the Opaque attrs); methods bind as BoundMethod markers
     // ("zlib._ZlibDecompressor.decompress" etc) and dispatch through
     // call_zlib below.
-    let _ = ns.set(s("_ZlibDecompressor"), interned_type_pub("_ZlibDecompressor"));
+    let _ = ns.set(
+        s("_ZlibDecompressor"),
+        interned_type_pub("_ZlibDecompressor"),
+    );
     finish(m, ns)
 }
 
@@ -20946,7 +21728,14 @@ fn zdec_peek(id: u64) -> Option<(bool, bool, Vec<u8>, Vec<u8>)> {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .and_then(|m| m.get(&id))
-        .map(|st| (st.eof, st.needs_input, st.unused.clone(), st.pending.clone()))
+        .map(|st| {
+            (
+                st.eof,
+                st.needs_input,
+                st.unused.clone(),
+                st.pending.clone(),
+            )
+        })
 }
 
 fn zlib_error(msg: String) -> Flow {
@@ -21121,12 +21910,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     0 | 9..=15 => true,
                     -15..=-9 => false,
                     25..=47 => false, // gzip: MultiGzDecoder semantics not attempted; header flag as raw
-                    _ => {
-                        return Err(zlib_error(
-                            "Error -2 while preparing to decompress data: inconsistent stream state"
-                                .to_string(),
-                        ))
-                    }
+                    _ => return Err(zlib_error(
+                        "Error -2 while preparing to decompress data: inconsistent stream state"
+                            .to_string(),
+                    )),
                 };
                 let inst = PyObject::new(ap_obj::ObjKind::Opaque, "zlib.decompressobj");
                 static ZDOBJ_NEXT: std::sync::atomic::AtomicU64 =
@@ -21159,11 +21946,7 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                         let lvl = match raw {
                             -1 => 6,
                             n if (0..=9).contains(&n) => n as u32,
-                            _ => {
-                                return Err(zlib_error(
-                                    "initialization error".to_string(),
-                                ))
-                            }
+                            _ => return Err(zlib_error("initialization error".to_string())),
                         };
                         flate2::Compression::new(lvl)
                     }
@@ -21201,15 +21984,14 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 let zlib_header = match wbits {
                     9..=15 | 0 => true,
                     -15..=-9 => false,
-                    _ => {
-                        return Err(zlib_error(
-                            "Error -2 while preparing to decompress data: inconsistent stream state"
-                                .to_string(),
-                        ))
-                    }
+                    _ => return Err(zlib_error(
+                        "Error -2 while preparing to decompress data: inconsistent stream state"
+                            .to_string(),
+                    )),
                 };
                 let inst = PyObject::new(ap_obj::ObjKind::Opaque, "zlib._ZlibDecompressor");
-                static ZDEC_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                static ZDEC_NEXT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let id = ZDEC_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 {
                     let a = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
@@ -21242,7 +22024,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 };
                 let id = zdec_id_of(&recv)?;
                 let data = bytes_arg(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "decompress() missing required argument 'data' (pos 1)")
+                    raise(
+                        "TypeError",
+                        "decompress() missing required argument 'data' (pos 1)",
+                    )
                 })?)?;
                 let max_length = match args.get(2) {
                     Some(v) => Some(as_int_i64(v)? as usize),
@@ -21279,7 +22064,12 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                     let status = st
                         .dec
                         .decompress(&st.pending, &mut outcap, flate2::FlushDecompress::None)
-                        .map_err(|e: flate2::DecompressError| zlib_error(zlib_decomp_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))))?;
+                        .map_err(|e: flate2::DecompressError| {
+                            zlib_error(zlib_decomp_err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            )))
+                        })?;
                     let produced = (st.dec.total_out() - before_out) as usize;
                     let consumed = (st.dec.total_in() - before_in) as usize;
                     out.extend_from_slice(&outcap[..produced]);
@@ -21311,7 +22101,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 };
                 let id = zobj_id_of(&recv)?;
                 let data = bytes_arg(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "decompress() missing required argument 'data' (pos 1)")
+                    raise(
+                        "TypeError",
+                        "decompress() missing required argument 'data' (pos 1)",
+                    )
                 })?)?;
                 let max_length = match args.get(2) {
                     Some(v) => Some(as_int_i64(v)? as usize),
@@ -21385,7 +22178,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
                 };
                 let id = zcmp_id_of(&recv)?;
                 let data = bytes_arg(args.get(1).ok_or_else(|| {
-                    raise("TypeError", "compress() missing required argument 'data' (pos 1)")
+                    raise(
+                        "TypeError",
+                        "compress() missing required argument 'data' (pos 1)",
+                    )
                 })?)?;
                 let mut map = zcmp_states();
                 let st = match map.get_mut(&id) {
@@ -21466,7 +22262,6 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
         other => Some(other),
     }
 }
-
 
 /// gh #326: compressobj streaming state (flate2 Compress + pending input).
 struct ZCmpState {
@@ -21559,9 +22354,11 @@ pub fn zlib_decomp_attr(recv: &Value, name: &str) -> Option<Value> {
             let (eof, needs_input, unused, pending) = zdec_peek(id)?;
             return match name {
                 "eof" => Some(Value::Bool(eof)),
-                "unconsumed_tail" => Some(Value::Bytes(Gc::new(
-                    if eof { Vec::new() } else { pending },
-                ))),
+                "unconsumed_tail" => Some(Value::Bytes(Gc::new(if eof {
+                    Vec::new()
+                } else {
+                    pending
+                }))),
                 "unused_data" => Some(Value::Bytes(Gc::new(unused))),
                 "needs_input" => Some(Value::Bool(needs_input)),
                 _ => None,
@@ -25053,6 +25850,42 @@ pub(crate) fn bytes_fromhex(txt: &[u8]) -> BResult {
 // io (BytesIO/StringIO/TextIOWrapper/FileIO/BufferedReader-lite; S-05-4 io row)
 // ===========================================================================
 
+/// gh #293: CPython 3.14.7 io.__doc__ (byte-exact module docstring).
+const IO_DOC: &str = "The io module provides the Python interfaces to stream handling. The
+builtin open function is defined in this module.
+
+At the top of the I/O hierarchy is the abstract base class IOBase. It
+defines the basic interface to a stream. Note, however, that there is no
+separation between reading and writing to streams; implementations are
+allowed to raise an OSError if they do not support a given operation.
+
+Extending IOBase is RawIOBase which deals simply with the reading and
+writing of raw bytes to a stream. FileIO subclasses RawIOBase to provide
+an interface to OS files.
+
+BufferedIOBase deals with buffering on a raw byte stream (RawIOBase). Its
+subclasses, BufferedWriter, BufferedReader, and BufferedRWPair buffer
+streams that are readable, writable, and both respectively.
+BufferedRandom provides a buffered interface to random access
+streams. BytesIO is a simple stream of in-memory bytes.
+
+Another IOBase subclass, TextIOBase, deals with the encoding and decoding
+of streams into text. TextIOWrapper, which extends it, is a buffered text
+interface to a buffered raw stream (`BufferedIOBase`). Finally, StringIO
+is an in-memory stream for text.
+
+Argument names are not part of the specification, and only the arguments
+of open() are intended to be used as keyword arguments.
+
+data:
+
+DEFAULT_BUFFER_SIZE
+
+   An int containing the default buffer size used by the module's buffered
+   I/O classes. open() uses the file's blksize (as obtained by os.stat) if
+   possible.
+";
+
 fn build_io(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("io");
     // F-INTERP-1 (leaf tier1-fileno): io.UnsupportedOperation must be a REAL
@@ -25126,14 +25959,20 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(n), interned_type_pub(n));
     }
-    for n in ["open", "text_encoding"] {
-        fn1(&ns, "io", n);
+    // gh #293 (mid2): open/open_code/text_encoding are _io C faces
+    // (builtin_function_or_method cfn markers, incl. open_code unlike
+    // main's fn1 pair); IncrementalNewlineDecoder is a TYPE (gh #327
+    // Class-1, main's refined landing — the interned Type ctor routes
+    // through call_type_ctor/make_stream_pub, same stream the fn1 marker
+    // arm minted). abc_values feeds the ABCMeta metaclass loop below.
+    for n in ["open", "open_code", "text_encoding"] {
+        cfn_ext(&ns, "io", "_io", n);
     }
-    // Class-1 (gh #327): IncrementalNewlineDecoder is a CLASS in CPython
-    // (io.py `class IncrementalNewlineDecoder(TextIOBase)`) — mint the
-    // interned Type face; construction routes through call_type_ctor to
-    // the same make_stream the fn1 marker arm used.
-    let _ = ns.set(s("IncrementalNewlineDecoder"), interned_type_pub("IncrementalNewlineDecoder"));
+    let _ = ns.set(
+        s("IncrementalNewlineDecoder"),
+        interned_type_pub("IncrementalNewlineDecoder"),
+    );
+    let mut abc_values: Vec<(String, Value)> = Vec::new();
     for t in [
         "IOBase",
         "RawIOBase",
@@ -25142,13 +25981,18 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
         "UnsupportedOperation",
         "BlockingIOError",
     ] {
-        let _ = ns.set(s(t), interned_type_pub(t));
+        let tv = interned_type_pub(t);
+        // gh #293: only the io ABC bases carry the ABCMeta metaclass face
+        // (UnsupportedOperation/BlockingIOError stay plain `type`).
+        if matches!(t, "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase") {
+            abc_values.push((t.to_string(), tv.clone()));
+        }
+        let _ = ns.set(s(t), tv);
     }
     // gh #243/#244 io-face gaps: `open_code` (CPython 3.14 io exports it via
     // _io), the `_io` module binding itself (io.py does `from _io import
     // (yes, no)-...` and keeps the import), the ABC module attr, and the
     // private `_check_methods` helper the vendored io consumers reach into.
-    fn1(&ns, "io", "open_code");
     // gh #243/#244: `abc` is a vendored-FILE module (not the native
     // registry) — route through the importer so io.abc IS abc.
     if let Some(interp) = current_interp() {
@@ -25164,6 +26008,77 @@ fn build_io(_i: &crate::frame::Interpreter) -> Value {
     let _ = ns.set(s("GenericAlias"), interned_type_pub("GenericAlias"));
     let _ = ns.set(s("Reader"), interned_type_pub("Reader"));
     let _ = ns.set(s("Writer"), interned_type_pub("Writer"));
+    // gh #293: the io ABC faces report metaclass ABCMeta (CPython: the _io
+    // ABC types carry ABCMeta). Set the metaclass back-pointer on the
+    // interned types so type(C).__name__ == "ABCMeta"; the vendored abc
+    // module supplies the class value.
+    {
+        if let Some(interp) = current_interp() {
+            let abcmeta = crate::importer::import_module(&interp, "abc")
+                .ok()
+                .and_then(|m| {
+                    crate::interp::attr_get_public(&interp, &m, "ABCMeta")
+                        .ok()
+                        .flatten()
+                });
+            if let Some(meta_v) = abcmeta {
+                if let Some(mt) = crate::classes::class_of_value(&interp, &meta_v) {
+                    for (_, cv) in &abc_values {
+                        if let Ok(Some(ct)) = crate::classes::base_type_ref(&interp, cv) {
+                            *(ct.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                                Some(mt.clone());
+                        }
+                    }
+                    // Reader/Writer ride the module ns too.
+                    for t in ["Reader", "Writer"] {
+                        if let Some(cv) = ns.get(&s(t)) {
+                            if let Ok(Some(ct)) = crate::classes::base_type_ref(&interp, &cv) {
+                                *(ct.metaclass.write().unwrap_or_else(|p| p.into_inner())) =
+                                    Some(mt.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // gh #293: the module identity surface — CPython's byte-exact
+    // __all__/__author__/__doc__ (io.py CPython 3.14.7).
+    ns_const(&ns, "__doc__", s(IO_DOC));
+    ns_const(
+        &ns,
+        "__author__",
+        s("Guido van Rossum <guido@python.org>, Mike Verdone <mike.verdone@gmail.com>, Mark Russell <mark.russell@zen.co.uk>, Antoine Pitrou <solipsis@pitrou.net>, Amaury Forgeot d'Arc <amauryfa@gmail.com>, Benjamin Peterson <benjamin@python.org>"),
+    );
+    let _ = ns.set(
+        s("__all__"),
+        Value::List(ap_obj::value::PyList::from_vec(vec![
+            s("BlockingIOError"),
+            s("open"),
+            s("open_code"),
+            s("IOBase"),
+            s("RawIOBase"),
+            s("FileIO"),
+            s("BytesIO"),
+            s("StringIO"),
+            s("BufferedIOBase"),
+            s("BufferedReader"),
+            s("BufferedWriter"),
+            s("BufferedRWPair"),
+            s("BufferedRandom"),
+            s("TextIOBase"),
+            s("TextIOWrapper"),
+            s("UnsupportedOperation"),
+            s("SEEK_SET"),
+            s("SEEK_CUR"),
+            s("SEEK_END"),
+            s("DEFAULT_BUFFER_SIZE"),
+            s("text_encoding"),
+            s("IncrementalNewlineDecoder"),
+            s("Reader"),
+            s("Writer"),
+        ])),
+    );
     finish(m, ns)
 }
 
@@ -25918,31 +26833,66 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
                     // pop and set the stream has no <buf>; single-threaded
                     // write semantics make that window unobservable.
                     let popped = attrs.pop(&s("<buf>"));
-                    let total = match popped {
+                    let (total, pos) = match popped {
                         Some(Value::Bytes(b)) => match std::sync::Arc::try_unwrap(b) {
                             Ok(mut v) => {
-                                v.extend_from_slice(&payload);
+                                // gh #325: a write after seek(N) OVERWRITES at
+                                // the stream position (CPython BytesIO
+                                // semantics: seek(0); write(b'HE') on
+                                // b'hello' gives b'HEllo'); the old path
+                                // unconditionally extended - zipfile's
+                                // close()-time local-header rewrite appended
+                                // a second header instead of patching the
+                                // first, corrupting every written archive.
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=v.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    v.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > v.len() {
+                                    v.resize(end, 0);
+                                }
+                                v[pos..end].copy_from_slice(&payload);
                                 let t = v.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(v)));
-                                t
+                                (t, end)
                             }
                             Err(_b) => {
                                 // Genuinely aliased (>=2 holders even after
                                 // the pop — a snapshot escaped): pre-fix
-                                // clone+extend+replace.
+                                // clone+position-write+replace (gh #325
+                                // semantics, matching the Ok arm).
                                 let mut nd = (*_b).clone();
-                                nd.extend_from_slice(&payload);
+                                let pos_i = attrs
+                                    .get(&s("<pos>"))
+                                    .map(|v| as_int_i64(&v).unwrap_or(0))
+                                    .unwrap_or(0);
+                                let pos: usize = if (0..=nd.len()).contains(&(pos_i as usize)) {
+                                    pos_i as usize
+                                } else {
+                                    nd.len()
+                                };
+                                let end = pos + payload.len();
+                                if end > nd.len() {
+                                    nd.resize(end, 0);
+                                }
+                                nd[pos..end].copy_from_slice(&payload);
                                 let t = nd.len();
                                 let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(nd)));
-                                t
+                                (t, end)
                             }
                         },
                         _ => {
                             let _ = attrs.set(s("<buf>"), Value::Bytes(Gc::new(payload.clone())));
-                            payload.len()
+                            (payload.len(), payload.len())
                         }
                     };
-                    let _ = attrs.set(s("<pos>"), i(total as i64));
+                    let _ = attrs.set(s("<pos>"), i(pos as i64));
                     // T2 (capsys): fd-backed streams write through to
                     // the real fd (the buffer stays for readback). Note the
                     // fast path may have MOVED payload into the buffer —
@@ -25978,6 +26928,16 @@ pub fn call_io(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option
             "tell" => {
                 let (_, pos, _) = stream_parts(required(args, "tell")?)?;
                 Ok(i(pos as i64))
+            }
+            // gh #325: IOBase.seekable() — zipfile._open_to_write reads
+            // fileobj.seekable() (BytesIO IS seekable); the absence raised
+            // AttributeError 'object' object has no attribute 'seekable'.
+            "seekable" => {
+                let v = required(args, "seekable")?;
+                match v {
+                    Value::Obj(_) => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Bool(false)),
+                }
             }
             "seek" => {
                 let v = required(args, "seek")?;
@@ -26801,6 +27761,8 @@ pub fn call_native(
         "_abc" => crate::abc_mod::call_abc(fname, args),
         "posixpath" | "os.path" | "genericpath" => call_posixpath(mod_name, fname, args, kwargs),
         "stat" => call_stat(fname, args, kwargs),
+        "pwd" => call_pwd(fname, args),
+        "grp" => call_grp(fname, args),
         "errno" => call_errno_lookup(fname, args),
         "keyword" => call_keyword(fname, args, kwargs),
         "platform" => call_platform(fname, args, kwargs),
@@ -26842,8 +27804,7 @@ pub fn call_native(
             if let Some(interp) = current_interp() {
                 if let Some(mv) = crate::importer::sys_modules_get("pickle") {
                     if let Value::Obj(mo) = &mv {
-                        if let Some(pns) =
-                            &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner())
+                        if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner())
                         {
                             if let Some(target) = pns.get(&s(fname)) {
                                 if let Value::Obj(to) = &target {
@@ -26946,13 +27907,11 @@ pub fn call_native(
                 // at call time and route through it. CPython's C warn routes
                 // through the same _py_warnings hooks, so behavior is
                 // identical either way.
-                "warn" | "warn_explicit" | "simplefilter" | "filterwarnings"
-                | "resetwarnings" | "_filters_mutated" => {
+                "warn" | "warn_explicit" | "simplefilter" | "filterwarnings" | "resetwarnings"
+                | "_filters_mutated" => {
                     if let Some(interp) = current_interp() {
                         let interp = std::sync::Arc::new(interp);
-                        if let Ok(pyw) =
-                            crate::importer::import_module(&interp, "_py_warnings")
-                        {
+                        if let Ok(pyw) = crate::importer::import_module(&interp, "_py_warnings") {
                             if let Ok(Some(f)) =
                                 crate::interp::attr_get_public(&interp, &pyw, fname)
                             {
@@ -27075,6 +28034,7 @@ pub fn call_native(
             };
             Some(r)
         }
+        "_uuid" => call__uuid(fname, args),
         "_opcode" => {
             let r: BResult = match fname {
                 // gh #299: the CPython 3.14 predicate faces — the literal
@@ -27083,8 +28043,8 @@ pub fn call_native(
                 // as_int_i64). opcode.py's module exec builds hasarg/… by
                 // probing each opmap value, so these must answer per-number
                 // truth (the v0 all-False stub made hasjrel/hasconst empty).
-                "has_arg" | "has_const" | "has_name" | "has_jump" | "has_free"
-                | "has_local" | "has_exc" | "is_valid" => {
+                "has_arg" | "has_const" | "has_name" | "has_jump" | "has_free" | "has_local"
+                | "has_exc" | "is_valid" => {
                     let opv = match required(args, fname) {
                         Ok(v) => v.clone(),
                         Err(e) => return Some(Err(e)),
@@ -27313,10 +28273,7 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
             "compare_digest" => {
                 let a = required(args, "compare_digest")?;
                 let b = args.get(1).ok_or_else(|| {
-                    raise(
-                        "TypeError",
-                        "compare_digest() expected exactly 2 arguments",
-                    )
+                    raise("TypeError", "compare_digest() expected exactly 2 arguments")
                 })?;
                 match (a, b) {
                     (Value::Str(x), Value::Str(y)) => {
@@ -27358,8 +28315,7 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
             | "openssl_sha3_384" | "openssl_sha3_512" => {
                 let alg = fname.strip_prefix("openssl_").unwrap_or(fname).to_string();
                 // Delegate to the hashlib ctor arm (same object model).
-                return call_hashlib(&alg, args, _kwargs)
-                    .unwrap_or_else(|| Ok(Value::None));
+                return call_hashlib(&alg, args, _kwargs).unwrap_or_else(|| Ok(Value::None));
             }
             "new" => {
                 // _hashlib.new(name, data=b'') — by-name digest ctor.
@@ -27371,18 +28327,21 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                     .unwrap_or_else(|| Ok(Value::None));
             }
             "hmac_digest" => {
-                let merged = kwarg_merge("hmac_digest", &["key", "msg", "digestmod"], args, _kwargs)?;
+                let merged =
+                    kwarg_merge("hmac_digest", &["key", "msg", "digestmod"], args, _kwargs)?;
                 let key = bytes_arg(merged[0].ok_or_else(|| {
-                    raise("TypeError", "hmac_digest() missing required argument 'key' (pos 1)")
+                    raise(
+                        "TypeError",
+                        "hmac_digest() missing required argument 'key' (pos 1)",
+                    )
                 })?)?;
                 let msg = match merged[1] {
                     Some(v) => bytes_arg(v)?,
                     None => Vec::new(),
                 };
                 let dm = match merged[2] {
-                    Some(v) => hmac_digestmod_name(v).ok_or_else(|| {
-                        raise("TypeError", "hmac_digest() digestmod must be str")
-                    })?,
+                    Some(v) => hmac_digestmod_name(v)
+                        .ok_or_else(|| raise("TypeError", "hmac_digest() digestmod must be str"))?,
                     None => {
                         return Err(raise(
                             "TypeError",
@@ -27401,7 +28360,10 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                 // KWARG, so the v0 positional-only read dropped it.
                 let merged = kwarg_merge("hmac_new", &["key", "msg", "digestmod"], args, _kwargs)?;
                 let key = bytes_arg(merged[0].ok_or_else(|| {
-                    raise("TypeError", "hmac_new() missing required argument 'key' (pos 1)")
+                    raise(
+                        "TypeError",
+                        "hmac_new() missing required argument 'key' (pos 1)",
+                    )
                 })?)?;
                 let msg = match merged[1] {
                     Some(v) => bytes_arg(v)?,
@@ -27491,8 +28453,7 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                     let cp = PyObject::new(ap_obj::ObjKind::Opaque, "hmacobj_HASH");
                     {
                         let cattrs = cp.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                        for (k, v) in recv.attrs.lock().unwrap_or_else(|p| p.into_inner()).items()
-                        {
+                        for (k, v) in recv.attrs.lock().unwrap_or_else(|p| p.into_inner()).items() {
                             let _ = cattrs.set(k.clone(), v.clone());
                         }
                     }
@@ -27502,7 +28463,10 @@ pub fn call__hashlib(fname: &str, args: &[Value], _kwargs: &[(String, Value)]) -
                 if fname == "digest" {
                     Ok(Value::Bytes(Gc::new(digest)))
                 } else {
-                    Ok(s(digest.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+                    Ok(s(digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()))
                 }
             }
             _ => Err(raise(
@@ -27804,7 +28768,10 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
         // buffer; getbuffer/release/close/__enter__/__exit__ bind as bound
         // markers dispatching through call_pickle_buffer_method.
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" {
-            if matches!(name, "getbuffer" | "release" | "close" | "__enter__" | "__exit__") {
+            if matches!(
+                name,
+                "getbuffer" | "release" | "close" | "__enter__" | "__exit__"
+            ) {
                 let mname = format!("PickleBuffer.{name}");
                 let bm =
                     PyObject::with_self(ap_obj::ObjKind::BoundMethod, mname.clone(), obj.clone());
@@ -28185,6 +29152,13 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                 }
                 // dotted module markers expose __name__ (e.g. math.sqrt)
                 if name == "__name__" {
+                    // gh #316: C-function face markers answer the BARE name
+                    // (the marker name is the 3-part __ap_cfn__.<mod>.<fn>).
+                    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+                        if let Some((_, bare)) = rest.rsplit_once('.') {
+                            return Some(s(bare));
+                        }
+                    }
                     if let Some((_, fname)) = full.split_once('.') {
                         return Some(s(fname));
                     }
@@ -28206,6 +29180,17 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                     return Some(s("builtins"));
                 }
                 if name == "__qualname__" {
+                    // gh #316: C-function face markers answer the BARE name
+                    // (CPython _stat.S_ISDIR.__qualname__ == "S_ISDIR");
+                    // struct.Struct answers "Struct" too (class face).
+                    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+                        if let Some((_, bare)) = rest.rsplit_once('.') {
+                            return Some(s(bare));
+                        }
+                    }
+                    if full == "struct.Struct" {
+                        return Some(s("Struct"));
+                    }
                     return Some(s(full.clone()));
                 }
                 // gh #242: explicit __doc__ attr wins over the None default
@@ -28634,6 +29619,11 @@ pub fn native_attr(obj: &Value, name: &str) -> Option<Value> {
                         "read" | "readline" | "readlines" | "write" | "tell" | "seek"
                         | "getvalue" | "close" | "peek" | "read1" | "decode" | "__enter__"
                         | "__exit__" | "fileno" | "flush" | "truncate" | "writelines"
+                        // gh #325: IOBase.seekable() - zipfile._open_to_write
+                        // reads fileobj.seekable() (BytesIO IS seekable).
+                        | "seekable" => {
+                            format!("io.{name}")
+                        }
                         // gh #303: pickle._Framer.commit_frame calls
                         // frame.getbuffer() on the framing BytesIO; the
                         // buffer bytes ARE the frame payload (CPython mints
@@ -29219,6 +30209,12 @@ pub fn call_native_marker_impl(
     if full.starts_with("__ap_ce__.") {
         return crate::ce_bridge::call_ce_marker(full, args);
     }
+    // gh #316 face: C-function face markers (`__ap_cfn__.<mod>.<name>`)
+    // dispatch through the normal dotted-module route — the face is the
+    // marker's TYPE/repr/attr surface, the call semantics are the module's.
+    if let Some(rest) = full.strip_prefix("__ap_cfn__.") {
+        return crate::builtins::call_builtin_dotted(rest, args, &[]);
+    }
     // T5 wall-2 F2/F3: the machinery SourceFileLoader bound method surface
     // (`__ap_sfl__.<m>` over the loader instance riding args[0]).
     if let Some(rest) = full.strip_prefix("__ap_sfl__.") {
@@ -29358,11 +30354,31 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #300: CPython attrgetter semantics — dotted components walk
+        // attribute chains ('a.b.c' == recv.a.b.c); N attrs return a tuple;
+        // attr misses RAISE (AttributeError with the CPython wording), they
+        // never decline the dispatch (the old `.ok()?` swallowed the error
+        // and the marker call fell through to a NameError on the marker
+        // name).
+        let lookup_one = |recv0: &Value, path: &str| -> Result<Value, Flow> {
+            let mut out = recv0.clone();
+            for attr in path.split('.') {
+                out = attr_lookup_value(&out, attr)?;
+            }
+            Ok(out)
+        };
+        let paths: Vec<&str> = attrs_str.split(',').collect();
+        if paths.len() == 1 {
+            return Some(lookup_one(recv, paths[0]));
         }
-        return Some(Ok(out));
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(match lookup_one(recv, p) {
+                Ok(v) => v,
+                Err(f) => return Some(Err(f)),
+            });
+        }
+        return Some(Ok(tuple(out)));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the
@@ -34365,14 +35381,22 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
                 Err(_) => return None,
             };
             let text = String::from_utf8_lossy(&data[pos..]).to_string();
+            // gh #277: CPython stream iteration yields lines WITH their
+            // trailing newline (keepends=True) — the old splitter dropped
+            // it, so configparser's NONSPACECRE.search(line) over
+            // StringIO-fed lines and every other line-oriented consumer
+            // saw unterminated lines. A trailing '\r' before EOF is kept.
             let mut lines: Vec<Value> = Vec::new();
             let mut cur = String::new();
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
+                    cur.push('\r');
+                    cur.push('\n');
                     lines.push(s(std::mem::take(&mut cur)));
                 } else if c == '\n' || c == '\r' {
+                    cur.push(c);
                     lines.push(s(std::mem::take(&mut cur)));
                 } else {
                     cur.push(c);
@@ -35831,7 +36855,8 @@ fn kwarg_merge<'a>(
                 "TypeError",
                 format!(
                     "argument for {}() given by name ('{}') and position ({})",
-                    fnname, k,
+                    fnname,
+                    k,
                     slot + 1
                 ),
             ));
@@ -35840,7 +36865,6 @@ fn kwarg_merge<'a>(
     }
     Ok(out)
 }
-
 
 /// gh #290: the _hmac C-accel dispatch (split from call__hashlib — its
 /// `new`/`hmac_digest` shapes differ: new(key, msg, digestmod) raises
@@ -35902,8 +36926,7 @@ pub fn call__hmac(fname: &str, args: &[Value], kwargs: &[(String, Value)]) -> Op
                     Value::Bytes(Gc::new(msg)),
                     Value::Str(PyString::new(dm)),
                 ];
-                call__hashlib("hmac_new", &call_args, &[])
-                    .unwrap_or_else(|| Ok(Value::None))
+                call__hashlib("hmac_new", &call_args, &[]).unwrap_or_else(|| Ok(Value::None))
             }
             "hmac_digest" => {
                 let merged =

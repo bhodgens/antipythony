@@ -263,6 +263,8 @@ fn itimer_error_value() -> Value {
 }
 
 #[allow(non_snake_case)] // CPython-exact identifier
+static WAKEUP_FD: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std::sync::OnceLock::new();
+
 pub(crate) fn build__signal(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = crate::builtins_modules::new_module("_signal");
 
@@ -331,7 +333,9 @@ pub(crate) fn build__signal(_i: &crate::frame::Interpreter) -> Value {
         "valid_signals",
         "default_int_handler",
     ] {
-        crate::builtins_modules::fn1(&ns, "_signal", name);
+        // gh #312 face: C faces report builtin_function_or_method (CPython
+        // _signal surface), not the plain fn1 `function`.
+        crate::builtins_modules::cfn_ext(&ns, "_signal", "_signal", name);
     }
 
     crate::builtins_modules::finish(m, ns)
@@ -484,7 +488,8 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
             }
             "set_wakeup_fd" => {
                 // asyncio's wakeup-fd plumbing: fd >= 0 must be non-blocking
-                // (CPython ValueError otherwise); -1 disables.
+                // (CPython ValueError otherwise); -1 disables. CPython returns
+                // the PREVIOUS wakeup fd (initially -1).
                 let fd = as_int_i64(required_arg(args, "set_wakeup_fd")?)?;
                 if fd >= 0 {
                     // SAFETY: fcntl(2) F_GETFL on an int fd.
@@ -496,7 +501,10 @@ pub(crate) fn call__signal(fname: &str, args: &[Value]) -> Option<BResult> {
                         return Err(raise("ValueError", "fd must be non-blocking"));
                     }
                 }
-                Ok(Value::None)
+                let prev = WAKEUP_FD
+                    .get_or_init(|| std::sync::atomic::AtomicI64::new(-1))
+                    .swap(fd, std::sync::atomic::Ordering::SeqCst);
+                Ok(i(prev))
             }
             "siginterrupt" => {
                 let sig = as_int_i64(required_arg(args, "siginterrupt")?)? as libc::c_int;

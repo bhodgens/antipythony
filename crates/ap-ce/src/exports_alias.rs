@@ -121,6 +121,40 @@ pub fn cell_address(name: &str) -> Option<usize> {
     Some(layout_cell_addrs()[idx] as usize)
 }
 
+/// Is `word` one of OUR exported layout-cell addresses? (gh #330: the
+/// foreign-probe discriminator — a minted CeObject's ob_type word IS a cell
+/// address, so the old pointer-shape probe alone misclassified every mint as
+/// a foreign CPython type and PyModule_AddType ran foreign_type_ready_and_add
+/// out-of-bounds over the 152-byte mint. The addresses are stable from static
+/// init (no resolve_all install needed), so this holds in bare test binaries.)
+pub fn is_cell_word(word: u64) -> bool {
+    static CELL_SET: std::sync::OnceLock<std::collections::HashSet<usize>> =
+        std::sync::OnceLock::new();
+    let set = CELL_SET.get_or_init(|| {
+        layout_cell_addrs()
+            .iter()
+            .map(|a| *a as usize)
+            .collect::<std::collections::HashSet<usize>>()
+    });
+    word >= 0x1000 && set.contains(&(word as usize))
+}
+
+/// C-face for the shim's foreign-object discriminator (apx_shim.c calls this
+/// before classifying an image as foreign CPython memory). 1 = the word is
+/// one of our layout cells (so the object is OURS), 0 = not a cell word.
+///
+/// # Safety
+///
+/// Pure table lookup; no dereference of caller memory.
+#[no_mangle]
+pub extern "C" fn apx_cell_word_is_ours(word: u64) -> i32 {
+    if is_cell_word(word) {
+        1
+    } else {
+        0
+    }
+}
+
 /// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
 /// (the populate_all contract). SAFETY: addr_of_mut! on the exported
 /// statics — Rust marks non-mut statics immutable in ITS type system, but

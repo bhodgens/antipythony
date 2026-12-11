@@ -595,6 +595,22 @@ impl PyObject {
                     None => format!("<{} object at 0x{:x}>", self.name, ptr),
                 }
             }
+            // gh #316 face: C-function face markers render CPython's
+            // `<built-in function NAME>`; the struct.Struct class-face
+            // marker renders the qualified class repr.
+            ObjKind::BuiltinFn
+                if self.name.starts_with("__ap_cfn__.") =>
+            {
+                let bare = self
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, b)| b)
+                    .unwrap_or(&self.name);
+                format!("<built-in function {bare}>")
+            }
+            ObjKind::BuiltinFn if self.name == "struct.Struct" => {
+                "<class '_struct.Struct'>".to_string()
+            }
             _ => format!("<{} object at 0x{:x}>", self.name, ptr),
         }
     }

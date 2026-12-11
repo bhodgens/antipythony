@@ -3181,6 +3181,29 @@ pub fn call_method(
             Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
+        // gh #277 (en-route): bound dunder CALLS on builtin values —
+        // l.__iter__() returned None (no arm), so dict(section) via the
+        // MutableMapping mixin (keys() -> iter(self)) died with
+        // 'NoneType' object is not callable. iter() itself routes through
+        // iterable_of, which has its own arms; this serves the METHOD
+        // surface with the same engine.
+        (v, "__iter__") => {
+            let it = match crate::interp::iterable_of_public(v) {
+                Ok(it) => it,
+                Err(f) => return Some(Err(f)),
+            };
+            let obj = ap_obj::PyObject::new(ap_obj::ObjKind::Iterator, "iterator");
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                let id = interp
+                    .next_iter_id
+                    .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                *obj.gen_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+                let mut its = interp.iterators.lock().unwrap_or_else(|p| p.into_inner());
+                it.table_id.set(Some(id));
+                its.insert(id, it);
+            }
+            Some(Ok(Value::Obj(obj)))
+        }
         (Value::Tuple(t), "__len__") => {
             Some(Ok(Value::Int(ap_obj::Int::from_i64(t.0.len() as i64))))
         }

@@ -336,7 +336,7 @@ pub fn sys_modules_get(name: &str) -> Option<Value> {
     rs::with_active(rs::SYS_MODULES_T_acc(), |m| m.get(name).cloned())
 }
 
-fn sys_modules_insert(name: &str, v: &Value) {
+pub fn sys_modules_insert(name: &str, v: &Value) {
     if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::ModDbg)
         && name.contains("_py_warnings")
     {
@@ -1287,6 +1287,11 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
         // carries the full tri-state surface; augment wholesale.
         | "codeop"
+        // gh #301: os — the vendored helper face fills the private rows the
+        // native stub lacks (_Environ/_check_methods/_execvpe/... kind-exact)
+        // and rebinds environ/environb as real _Environ instances (oracle
+        // kind rows). Name-gated: the native callables keep their slots.
+        | "os"
         // gh #243/#244: weakref/textwrap/heapq/random — same posture; the
         // vendored CPython Lib/ copies carry the full dir() face the native
         // stubs under-fill. queue excluded (pre-existing Condition bug — see
@@ -2829,6 +2834,17 @@ fn typing_stub_module(interp: &crate::frame::Interpreter) -> Value {
     ] {
         let _ = ns.set(s(t), crate::builtins::interned_type(interp, t));
     }
+    // gh #321: typing.NoDefault is the SINGLETON INSTANCE of NoDefaultType
+    // (type(typing.NoDefault).__name__ == "NoDefaultType", repr is
+    // "typing.NoDefault") — not a type. The type() faces route by the Opaque
+    // mint name ("typing.NoDefault" -> "NoDefaultType"); no class_ref here
+    // (a raw TypeRef would make type() answer the metaclass).
+    {
+        let inst = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, "typing.NoDefault");
+        *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some("typing.NoDefault".to_string());
+        let _ = ns.set(s("NoDefault"), Value::Obj(inst));
+    }
     // Generic must be a class-derivable base: a real (object-derived)
     // TypeObject so `class Protocol(Generic)` and subclasses synthesize MROs.
     let generic = ap_obj::classes::TypeObject::create(
@@ -3056,8 +3072,18 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 &["S_ISDIR", "S_ISREG", "S_ISPORT", "S_ISDOOR", "S_ISWHT"],
             ),
             ("functools", &["reduce", "cmp_to_key"]),
+            // gh #301: _create_environ is a posix C re-export in CPython
+            // (kind builtin_function_or_method); the vendored os.py body
+            // defines it as a Python def — flip the taxonomy only.
+            ("os", &["_create_environ"]),
         ];
         const VENDORED_WINS: &[&str] = &[
+            // gh #301: os environ/environb rebind as real _Environ instances
+            // (the native plain-dict faces lose the kind row), and the walk
+            // sentinel replaces the string marker with CPython's object().
+            "environ",
+            "environb",
+            "_walk_symlinks_as_files",
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
             // __repr__/most_common/total/__sub__/__missing__; the native
@@ -3175,9 +3201,19 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         let _ = cns.set(k, v.clone());
                     }
                 }
-                // gh #327 Class 3b: the augmentation marker lives on the
-                // module PyObject ATTRS, NOT the visible namespace (it must
-                // not show in dir()); attrs survive wholesale ns shares.
+                // Augmentation marker, BOTH mechanisms kept (mechanism
+                // union — they are complementary):
+                // - mid2 gh #313: sentinel on a NON-STRING ns key — dir()
+                //   iterates Str keys, so the Int sentinel never leaks a
+                //   visible name (the cfn-face modules rely on it).
+                // - main gh #327 3b: the marker ALSO lives on the module
+                //   PyObject ATTRS (never the visible ns; attrs survive
+                //   wholesale ns shares — functools/shutil/random dir()
+                //   leak fix). The attrs check is the augmented gate.
+                let _ = cns.set(
+                    Value::Int(ap_obj::Int::from_i64(0o17270757)),
+                    Value::Bool(true),
+                );
                 mo.attrs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -3203,16 +3239,6 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                         }
                     }
                 }
-                // gh #327 Class 3b: the marker lives on module ATTRS only —
-                // never the visible ns (dir() must not see it). Wholesale
-                // modules share loaded.ns as the module view, so attrs are
-                // the only surface that survives the share without leaking.
-                let _ = mo
-                    .attrs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .set(s("_ap_vendored_augmented"), Value::Bool(true))
-                    .unwrap_or_else(|_| ());
                 // Class-1 (gh #327): names CPython backs with a C accel module
                 // re-exec as Python defs through the vendored file — the def
                 // kind (`function`) diverges from CPython's
@@ -3220,18 +3246,14 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 // Function -> BuiltinFn (call dispatch is kind-agnostic: the
                 // BuiltinFn-with-fn_id arm routes to the same call_function).
                 // Behavior unchanged; only the taxonomy surface flips.
-                if let Some((_, accel)) =
-                    C_ACCEL_FACES.iter().find(|(mn, _)| *mn == name)
-                {
+                if let Some((_, accel)) = C_ACCEL_FACES.iter().find(|(mn, _)| *mn == name) {
                     for accel_name in *accel {
                         if let Some(Value::Obj(fo)) =
                             loaded.ns.get(&Value::Str(PyString::new(*accel_name)))
                         {
                             if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
-                                fo.kind_override.store(
-                                    1,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                fo.kind_override
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
                     }
