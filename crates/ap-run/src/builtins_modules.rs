@@ -34294,19 +34294,21 @@ pub fn call_builtin_values(
                 Ok(Value::Dict(d))
             }
             ("pydict", "items") | ("pydict", "keys") | ("pydict", "values") => {
-                if let Value::Dict(d) = &recv {
-                    let items: Vec<(Value, Value)> = d.items();
-                    let payload = match fname {
-                        "keys" => items.into_iter().map(|(k, _)| k).collect(),
-                        "values" => items.into_iter().map(|(_, v)| v).collect(),
-                        _ => items.into_iter().map(|(k, v)| tuple(vec![k, v])).collect(),
-                    };
+                if matches!(&recv, Value::Dict(_)) {
+                    // gh #359 FI1: the view carries ONLY the live <dict>
+                    // back-pointer now — the eager `d.items()` snapshot +
+                    // tuple-per-pair mint at CALL time (the 237 ns/op flat
+                    // wall, tier-independent) is gone. repr/len/membership
+                    // already render from <dict> lazily (L05), and
+                    // native_iter pulls the epoch-validated cursor. The
+                    // payload Vec is dead for live views (make_dict_view_of
+                    // ignores it when <dict> is set).
                     let kind = match fname {
                         "keys" => "dict_keys",
                         "values" => "dict_values",
                         _ => "dict_items",
                     };
-                    return Ok(make_dict_view_of(kind, payload, Some(recv.clone())));
+                    return Ok(make_dict_view_of(kind, Vec::new(), Some(recv.clone())));
                 }
                 Err(raise(
                     "SystemError",
@@ -35411,10 +35413,38 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             // N clones at iter() time). CPython's values view is dynamic
             // and shares the keys view's boundary semantics; the cursor
             // is column-agnostic, so dict_cursor() stamps it.
-            if let (Some(Value::Dict(d)), "dict_values") = (&live, o.name.as_str()) {
-                return Some(crate::iter::PyIterator::new(
-                    crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
-                ));
+            // gh #359 FI1: the same lazy-cursor route now covers keys()
+            // (column twin of values) and items() (pair column + the
+            // REUSED result tuple, CPython's dict_itemiterator di_pair
+            // posture). The snapshot-vs-cursor boundary shift is toward
+            // CPython-exactness: mutating the dict mid-iteration of a
+            // LIVE view now raises `RuntimeError: dictionary changed size
+            // during iteration` at the next pull (the old eager snapshot
+            // silently iterated stale contents). CPython's own views are
+            // dynamic + raise; payload-only views (no <dict>, dead-code
+            // creator today) keep the old Seq-snapshot route below.
+            if let Some(Value::Dict(d)) = &live {
+                match o.name.as_str() {
+                    "dict_values" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    "dict_keys" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    _ => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictItemsCursor(
+                                d.clone(),
+                                d.dict_cursor(),
+                                None,
+                            ),
+                        ));
+                    }
+                }
             }
             let payload = match live {
                 Some(Value::Dict(d)) => {

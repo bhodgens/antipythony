@@ -2631,6 +2631,44 @@ impl PyDict {
         Ok(None)
     }
 
+    /// gh #359 FI1: pull the next KEY-VALUE PAIR — the items-column twin
+    /// of [`Self::next_key`] / [`Self::next_value`] for the lazy
+    /// dict_items cursor. The validation block is byte-identical to the
+    /// other two pull APIs — keep the four in lockstep (CPython-exact
+    /// epoch semantics live in ALL of them; the same cursor is
+    /// column-agnostic across the three views, so a keys/items/values
+    /// interleaving shares one di_used story exactly like CPython).
+    /// One lock + two Value clones PER PULL, zero O(n) materialization.
+    pub fn next_pair(&self, c: &mut DictCursor) -> Result<Option<(Value, Value)>, IterMutated> {
+        if c.done {
+            return Ok(None);
+        }
+        if c.poisoned {
+            return Err(IterMutated);
+        }
+        let state = self.lock_state_bounded();
+        let epoch = self.mutation_epoch();
+        if epoch != c.epoch {
+            if state.used != c.used {
+                c.poisoned = true;
+                return Err(IterMutated);
+            }
+            c.epoch = epoch;
+        }
+        while c.slot < state.entries.len() {
+            match &state.entries[c.slot] {
+                Some(e) => {
+                    let pair = (e.key.clone(), e.value.clone());
+                    c.slot += 1;
+                    return Ok(Some(pair));
+                }
+                None => c.slot += 1,
+            }
+        }
+        c.done = true;
+        Ok(None)
+    }
+
     /// gh #196: RAW pull the next VALUE — the boxed-free twin of
     /// [`Self::next_value`], identical protocol to [`Self::next_key_raw`]:
     ///

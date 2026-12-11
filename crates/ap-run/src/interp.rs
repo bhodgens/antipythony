@@ -14484,6 +14484,15 @@ fn pull_iter_cached(
                     | crate::iter::IterState::SharedTuple(..)
                     | crate::iter::IterState::Range { .. }
                     | crate::iter::IterState::DictCursor(..)
+                    // gh #359 FI1: the values/items cursor arms join the
+                    // handle cache (gh #196 left DictValuesCursor out by
+                    // omission). The cached fast path's rejection convert
+                    // (take_dict_error above) is arm-generic — the sticky
+                    // RuntimeError story is identical to the DictCursor
+                    // arm's — so a hot `for k,v in d.items()` loop stops
+                    // paying the iterators-table Mutex per pull.
+                    | crate::iter::IterState::DictValuesCursor(..)
+                    | crate::iter::IterState::DictItemsCursor(..)
                     | crate::iter::IterState::Native(..)
             );
             if cachable {
