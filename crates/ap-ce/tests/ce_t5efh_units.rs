@@ -33,8 +33,19 @@ extern "C" fn foreign_hook(
     std::ptr::null_mut()
 }
 
+// gh #330 class: EVAL_FRAME_HOOK is a PROCESS-GLOBAL cell (the runtime has
+// one interpreter-state slot) shared by every test in this binary. Under
+// default parallel test threads the Set/Get sequences interleave
+// (set_noop_when_unchanged's final Set(None) reset the cell mid-flight of
+// set_normalizes_default_and_records_foreign's Get — the 1/30 flake) and
+// the observed default-vs-foreign asserts fail nondeterministically.
+// Serialize the hook-mutating tests; the read-only identity/noop gates
+// stay parallel.
+static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn get_unset_answers_the_default() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // The NULL-face dialect (pystate.c exact): the default walker, never
     // NULL — and the identity IS the exported _PyEval_EvalFrameDefault.
     let g = band::_PyInterpreterState_GetEvalFrameFunc(interp_token());
@@ -48,6 +59,7 @@ fn get_unset_answers_the_default() {
 
 #[test]
 fn set_normalizes_default_and_records_foreign() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let interp = interp_token();
     // Install the default: normalized to the unset cell.
     band::_PyInterpreterState_SetEvalFrameFunc(
@@ -99,6 +111,7 @@ fn set_normalizes_default_and_records_foreign() {
 
 #[test]
 fn set_noop_when_unchanged() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let interp = interp_token();
     band::_PyInterpreterState_SetEvalFrameFunc(interp, Some(foreign_hook));
     let cell_before = band::apx_eval_frame_hook_cell();

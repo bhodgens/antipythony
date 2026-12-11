@@ -1487,6 +1487,14 @@ deviated_sha256 = "f2b2ba7497fd02d13abcfc2a98099283a94b09e8b4f2c1c822ecacde3bec3
 note = ""
 
 [[file]]
+path = "base64.py"
+upstream_path = "base64.py"
+status = "pristine"
+upstream_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+deviated_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+note = "gh #327 class-3a: vendored pristine CPython 3.14 base64.py (sha-verified) over the native fn-marker face; the _b32*/_b85*/_a85* constant tables + helpers (26 oracle names) and the real encode/decode bodies land via name-gated augmentation (the native callables keep their dispatch slots)."
+
+[[file]]
 path = "email/base64mime.py"
 upstream_path = "email/base64mime.py"
 status = "pristine"
@@ -3457,10 +3465,10 @@ note = ""
 [[file]]
 path = "signal.py"
 upstream_path = "signal.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab6071a"
-deviated_sha256 = "04a18339a27358090d34df35b5fce4ee7627f4bbae33584a73df74687d0528bb"
-note = "antipythony copy of CPython signal.py with a 9-line deviation: keeps set_wakeup_fd/siginterrupt as module-level passthrough wrappers (twisted's installHandler wakeup-fd plumbing) instead of deleting them with the _globals cleanup (4b228b8, T1-d)."
+deviated_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab6071a"
+note = "gh #312: restored to byte-identical upstream (del _globals, _wraps tail). The old T1-d set_wakeup_fd/siginterrupt passthrough wrappers shadowed the now-real _signal C faces with Python functions (wrong type(face)); twisted still reaches the wakeup-fd plumbing through the native _signal dispatch."
 
 [[file]]
 path = "socket.py"
@@ -3501,6 +3509,14 @@ status = "pristine"
 upstream_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b3c6"
 deviated_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b3c6"
 note = ""
+
+[[file]]
+path = "statistics.py"
+upstream_path = "statistics.py"
+status = "deviated"
+upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+deviated_sha256 = "c4a7dfc929794ddecb049e0584995ddf832c65ace0e6bef0ffd1683227380b35"
+note = "gh #314: NormalDist.__slots__ dict (name->docstring) converted to a slot-name tuple + parallel doc mapping — the ap class machinery requires tuple/list __slots__; behavior-identical."
 
 [[file]]
 path = "string.py"
@@ -3595,16 +3611,16 @@ path = "types.py"
 upstream_path = "types.py"
 status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
-deviated_sha256 = "3d50208be09f20c152f5b6f71515b253aa19f9fcaafaede8d576de0e12a3bd28"
-note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110)."
+deviated_sha256 = "456eb3d09086d0ea5e3b16ddfe20d7554809c5a81cb68c401c9180822f365cf0"
+note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins')."
 
 [[file]]
 path = "typing.py"
 upstream_path = "typing.py"
 status = "deviated"
 upstream_sha256 = "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b"
-deviated_sha256 = "28e4a27b2fc382efec1fda7eef39a34abb32f09bbe1fa9f6ad3f1d885fefe1ed"
-note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109)."
+deviated_sha256 = "49442fe14e927978d0aff55d8e832590943702c0893789b08559ef239dd46c4c"
+note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109). gh #321: the PEP 695 `type _Func = ...` statement (outside the v1 grammar; the compiler silently dropped the name) replaced with the explicit TypeAliasType constructor, and the _any_repr metaclass-shim helper deleted from the module namespace (CPython carries it on _AnyMeta only)."
 
 [[file]]
 path = "unittest/__init__.py"
@@ -3761,10 +3777,18 @@ note = ""
 [[file]]
 path = "uuid.py"
 upstream_path = "uuid.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
-deviated_sha256 = "bb991cb61fa6430def101a287053951f5d21b0d0bfef9e6229c9d0a6f5a6393a"
-note = "antipythony shim replacing CPython's uuid (94 lines vs 714): uuid4-only surface (os.urandom-based UUID with RFC_4122 variant) for request fingerprints; uuid1/3/5 are absent (4b228b8)."
+deviated_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
+note = "gh #327 class-3c: replaced the 94-line deviation shim with the pristine CPython 3.14 source (sha-verified); the shim's trailing-underscore name workarounds (RFC_4122_/_NSDNS*) leaked stub internals into dir(uuid) and bound RESERVED_*/RFC_4122 as int where the oracle binds str. The pristine exec resolves clean on the runtime (dir parity minus loader dunders, which Class 2 supplies)."
+
+[[file]]
+path = "statistics.py"
+upstream_path = "statistics.py"
+status = "deviated"
+upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
+deviated_sha256 = "5bb820ce45266e386d54b3c5e431975026325b9e1e88bec110634569aeba55ca"
+note = "gh #327 class-3a/#314: vendored pristine CPython 3.14 statistics with ONE deviation - NormalDist.__slots__ dict-with-docstrings form (a dict literal) rejected by the runtime's class machinery (__slots__ must be a non-empty iterable); rewritten as the equivalent tuple of keys. Whole-module face: 85 of 90 oracle dir() names at exec."
 
 [[file]]
 path = "warnings.py"

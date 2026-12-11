@@ -5153,6 +5153,28 @@ fn eval_compare_body(
 ) -> Result<bool, Flow> {
     // Bound methods == by (__func__, __self__) (S-03-21; c024).
     if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        // gh #309: NamedTuple == NamedTuple compares the <values> elementwise
+        // (CPython namedtuple inherits tuple.__eq__); the identity default
+        // answers False for distinct instances of equal value.
+        if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
+            if a.kind == ap_obj::ObjKind::NamedTuple && b.kind == ap_obj::ObjKind::NamedTuple {
+                let vals_of = |o: &ap_obj::PyObject| -> Option<Vec<Value>> {
+                    o.attrs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&Value::Str(PyString::new("<values>")))
+                        .map(|v| match v {
+                            Value::List(l) => l.items().to_vec(),
+                            other => vec![other.clone()],
+                        })
+                };
+                if let (Some(xs), Some(ys)) = (vals_of(a), vals_of(b)) {
+                    let eq = xs.len() == ys.len()
+                        && xs.iter().zip(ys.iter()).all(|(x, y)| ap_obj::ops::eq(x, y));
+                    return Ok(if op == CmpOp::Eq { eq } else { !eq });
+                }
+            }
+        }
         if let (Value::Obj(a), Value::Obj(b)) = (left, right) {
             if a.kind == ap_obj::ObjKind::BoundMethod && b.kind == ap_obj::ObjKind::BoundMethod {
                 let funcs_eq = match (
@@ -5265,6 +5287,65 @@ fn eval_compare_body(
                     _ => unreachable!(),
                 };
                 return Ok(b);
+            }
+        }
+    }
+    // gh #309: vendored namedtuple instances (sched.Event) inherit
+    // tuple.__lt__ in CPython — elementwise ordering, NOT a TypeError.
+    // Try the namedtuple conversion first; fall through to the reject
+    // when neither side is a vendored namedtuple.
+    if matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE) {
+        let to_tuple = |o: &ap_obj::PyObject| -> Option<Value> {
+            if o.kind != ap_obj::ObjKind::UserInstance {
+                return None;
+            }
+            let t = o
+                .type_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|w| w.upgrade())?;
+            let mut fields = t
+                .dict
+                .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
+            if fields.is_none() {
+                for m in t.mro.lock().unwrap().iter() {
+                    if let Some(v) = m
+                        .dict
+                        .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")))
+                    {
+                        fields = Some(v);
+                        break;
+                    }
+                }
+            }
+            let fields = fields?;
+            let Value::List(fl) = fields else {
+                return None;
+            };
+            let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut items = Vec::with_capacity(fl.items().len());
+            for fv in fl.items().iter() {
+                if let Value::Str(fname) = fv {
+                    let v = attrs.get(&Value::Str(PyString::new(fname.as_str().to_string())))?;
+                    items.push(v.clone());
+                } else {
+                    return None;
+                }
+            }
+            Some(Value::Tuple(Gc::new(Tuple(items))))
+        };
+        if let (Value::Obj(lo), Value::Obj(ro)) = (left, right) {
+            if let (Some(lt), Some(rt)) = (to_tuple(lo), to_tuple(ro)) {
+                let ord = ap_obj::dict::values_cmp(&lt, &rt).map_err(Flow::from_py)?;
+                use std::cmp::Ordering as CmpOrdering;
+                return Ok(match op {
+                    CmpOp::Lt => ord == CmpOrdering::Less,
+                    CmpOp::LtE => ord != CmpOrdering::Greater,
+                    CmpOp::Gt => ord == CmpOrdering::Greater,
+                    CmpOp::GtE => ord != CmpOrdering::Less,
+                    _ => unreachable!(),
+                });
             }
         }
     }
@@ -5397,17 +5478,83 @@ fn eval_compare_body(
             // CPython: version_info IS a tuple; compare over the <values>.
             if let Value::Obj(o) = left {
                 if o.kind == ap_obj::ObjKind::NamedTuple {
-                    if let Some(vals) = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&Value::Str(PyString::new("<values>")))
-                    {
+                    let vals =
+                        o.attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("<values>")))
+                            .or_else(|| {
+                                // gh #309: vendored namedtuple instances carry
+                                // field values as instance attrs (the class has
+                                // __ap_namedtuple_fields__), not a <values> list.
+                                // Same tuple semantics — CPython namedtuple
+                                // inherits tuple.__lt__.
+                                let t = o
+                                    .type_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_ref()
+                                    .and_then(|w| w.upgrade())?;
+                                let mut fields = t
+                                    .dict
+                                    .get(&Value::Str(PyString::new("__ap_namedtuple_fields__")));
+                                if fields.is_none() {
+                                    for m in t.mro.lock().unwrap().iter() {
+                                        if let Some(v) = m.dict.get(&Value::Str(PyString::new(
+                                            "__ap_namedtuple_fields__",
+                                        ))) {
+                                            fields = Some(v);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let fields = fields?;
+                                let Value::List(fl) = fields else {
+                                    return None;
+                                };
+                                let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut items = Vec::with_capacity(fl.items().len());
+                                for fv in fl.items().iter() {
+                                    if let Value::Str(fname) = fv {
+                                        items.push(
+                                            attrs
+                                                .get(&Value::Str(PyString::new(
+                                                    fname.as_str().to_string(),
+                                                )))?
+                                                .clone(),
+                                        );
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                Some(Value::Tuple(Gc::new(Tuple(items))))
+                            });
+                    if let Some(vals) = vals {
                         let tup = Value::Tuple(Gc::new(Tuple(match vals {
                             Value::List(l) => l.items().to_vec(),
                             other => vec![other.clone()],
                         })));
-                        let ord = ap_obj::dict::values_cmp(&tup, right).map_err(Flow::from_py)?;
+                        // gh #309: right may be another namedtuple instance
+                        // (sched heapq pops compare Event<Event>) — normalize
+                        // to its tuple form too, else values_cmp compares a
+                        // tuple against an opaque Obj and answers non-Less.
+                        let right_cmp = match right {
+                            Value::Obj(ro2) if ro2.kind == ap_obj::ObjKind::NamedTuple => ro2
+                                .attrs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(&Value::Str(PyString::new("<values>")))
+                                .map(|v| match v {
+                                    Value::List(l) => {
+                                        Value::Tuple(Gc::new(Tuple(l.items().to_vec())))
+                                    }
+                                    other => Value::Tuple(Gc::new(Tuple(vec![other.clone()]))),
+                                })
+                                .unwrap_or_else(|| right.clone()),
+                            _ => right.clone(),
+                        };
+                        let ord =
+                            ap_obj::dict::values_cmp(&tup, &right_cmp).map_err(Flow::from_py)?;
                         return Ok(match op {
                             CmpOp::Lt => ord == Ordering::Less,
                             CmpOp::LtE => ord != Ordering::Greater,
@@ -7087,6 +7234,30 @@ fn call_value_inner_impl(
                             {
                                 return Ok(builtins::interned_type(interp, "typing._GenericAlias"));
                             }
+                            // gh #321: the _typing ctor mints these Opaque
+                            // instances; type(typing.TypeVar('T')).__name__
+                            // == "TypeVar" (same ParamSpec/TypeVarTuple), the
+                            // PEP-695 TypeAliasType alias reports its class
+                            // bare, NoDefault is the NoDefaultType singleton.
+                            if mo.kind == ap_obj::ObjKind::Opaque
+                                && matches!(
+                                    mo.name.as_str(),
+                                    "_typing.TypeVar instance"
+                                        | "_typing.ParamSpec instance"
+                                        | "_typing.TypeVarTuple instance"
+                                        | "TypeAliasType"
+                                        | "typing.NoDefault"
+                                )
+                            {
+                                let bare = match mo.name.as_str() {
+                                    "_typing.TypeVar instance" => "TypeVar",
+                                    "_typing.ParamSpec instance" => "ParamSpec",
+                                    "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                                    "TypeAliasType" => "TypeAliasType",
+                                    _ => "NoDefaultType",
+                                };
+                                return Ok(builtins::interned_type(interp, bare));
+                            }
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
@@ -7214,6 +7385,65 @@ fn call_value_inner_impl(
                                     interp,
                                     "builtin_function_or_method",
                                 ));
+                            }
+                            // Face-gap fleet (gh #290/#303/#310/#323/#324/#326
+                            // /#299) + tiny landing (gh #296/#305/#309):
+                            // module-face C-fn markers answer CPython's
+                            // builtin_function_or_method — this is the interp
+                            // type() site the module-attr probes dispatch
+                            // through (builtins::builtin_type's twin arm only
+                            // covers the builtin type() callable path). The
+                            // allow-list carries tiny's keyword/binascii/
+                            // functools/time/math/bisect names too, PLUS the
+                            // mid2 gh #316 `__ap_cfn__.` prefix shape (the
+                            // _struct/_stat/_signal/_io C-module markers —
+                            // main's builtin_type keeps the same prefix arm,
+                            // so the two arms stay shape-compatible).
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && (so.name.starts_with("__ap_cfn__.")
+                                    || builtins::is_cface_marker(&so.name))
+                            {
+                                return Ok(builtins::interned_type(
+                                    interp,
+                                    "builtin_function_or_method",
+                                ));
+                            }
+                            // gh #316/#302 (mid2): struct.Struct is a TYPE in
+                            // CPython (<class '_struct.Struct'>); the call
+                            // face stays the marker ctor. itertools.chain
+                            // likewise (pathlib's `from itertools import
+                            // chain` binds it).
+                            // gh #309 (main): itertools callables are CLASSES
+                            // in CPython — type(itertools.count).__name__ ==
+                            // gh #321: typing.TypeVar/ParamSpec/TypeVarTuple/
+                            // Union are CLASSES in CPython even though the
+                            // face value stays a marker for call dispatch.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && matches!(
+                                    so.name.as_str(),
+                                    "_typing.TypeVar"
+                                        | "_typing.ParamSpec"
+                                        | "_typing.TypeVarTuple"
+                                        | "_typing.Union"
+                                )
+                            {
+                                return Ok(builtins::interned_type(interp, "type"));
+                            }
+                            // gh #309: itertools callables are CLASSES in
+                            // CPython — type(itertools.count).__name__ ==
+                            // "type" (sched.py binds count; statistics binds
+                            // groupby/repeat). repr for count is parked in
+                            // build_itertools. Structurally different arm
+                            // (interned "type" face): kept separate from the
+                            // allow-list bfm arm above.
+                            if so.kind == ap_obj::ObjKind::BuiltinFn
+                                && (so.name == "struct.Struct"
+                                    || so.name == "itertools.chain"
+                                    || so.name.starts_with("itertools.")
+                                    || so.name == "operator.itemgetter"
+                                    || so.name == "operator.methodcaller")
+                            {
+                                return Ok(builtins::interned_type(interp, "type"));
                             }
                             // gh #228: NamedTuple-kind instances with a USER
                             // class payload return the REAL class (same fix
@@ -10070,7 +10300,16 @@ fn call_value_inner_impl(
                     // name-routed arms.
                     builtins::call_builtin(interp, &o.name, args, kwargs)
                 }
+                // Class-1 (gh #327): a BuiltinFn-kind object carrying an
+                // fn_id IS a def-shaped body re-kinded to the CPython C-accel
+                // taxonomy (vendored heapq/stat/functools defs post-flipped
+                // so type(m).__name__ answers builtin_function_or_method).
+                // The def-body call path is identical (bind + run), so the
+                // Function arm handles it.
                 ap_obj::ObjKind::Function => call_function(interp, o, args, kwargs),
+                ap_obj::ObjKind::BuiltinFn if o.fn_id.is_some() => {
+                    call_function(interp, o, args, kwargs)
+                }
                 ap_obj::ObjKind::Type => {
                     // 02.08-c fix: types.ModuleType == type(sys) — the
                     // interned "module" Type must construct REAL module
@@ -10102,6 +10341,14 @@ fn call_value_inner_impl(
                             let mut at = inst.attrs.lock().unwrap_or_else(|p| p.into_inner());
                             let _ = at.set(Value::Str(PyString::new("__name__")), n.clone());
                             let _ = at.set(Value::Str(PyString::new("__value__")), v.clone());
+                            // gh #321: CPython reprs a PEP-695 alias by its
+                            // own name (`_Func`), not the generic Opaque form.
+                            if o.name == "TypeAliasType" {
+                                if let Value::Str(sv) = n {
+                                    *inst.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(sv.as_str().to_string());
+                                }
+                            }
                         }
                         return Ok(Value::Obj(inst));
                     }
@@ -10179,6 +10426,59 @@ fn call_value_inner_impl(
                                         return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
                                 }
+                                // gh #321: the _typing ctor mints these Opaque
+                                // instances; type(typing.TypeVar('T')).
+                                // __name__ == "TypeVar" (same ParamSpec/
+                                // TypeVarTuple), the PEP-695 TypeAliasType
+                                // alias reports its class bare, NoDefault is
+                                // the NoDefaultType singleton.
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "_typing.TypeVar instance"
+                                                | "_typing.ParamSpec instance"
+                                                | "_typing.TypeVarTuple instance"
+                                                | "TypeAliasType"
+                                                | "typing.NoDefault"
+                                        )
+                                    {
+                                        let bare = match so.name.as_str() {
+                                            "_typing.TypeVar instance" => "TypeVar",
+                                            "_typing.ParamSpec instance" => "ParamSpec",
+                                            "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                                            "TypeAliasType" => "TypeAliasType",
+                                            _ => "NoDefaultType",
+                                        };
+                                        return Ok(builtins::interned_type(interp, bare));
+                                    }
+                                }
+                                // gh #307: re face kinds — the RegexFlag
+                                // IntFlag class mints through EnumType, the
+                                // _zero_sentinel singleton is a _ZeroSentinel
+                                // instance, and _compile_template is the
+                                // functools lru_cache C closure.
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Type && so.name == "RegexFlag" {
+                                        return Ok(builtins::interned_type(interp, "EnumType"));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "re._zero_sentinel"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "_ZeroSentinel",
+                                        ));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && so.name.starts_with("functools._lruwrapper_")
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "_lru_cache_wrapper",
+                                        ));
+                                    }
+                                }
                                 // Descriptors report their kind (property/
                                 // staticmethod/member_descriptor, c008/c016/c024);
                                 // super objects report "super" (c021).
@@ -10238,6 +10538,14 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, &so.name));
                                     }
+                                    // gh #303: PickleBuffer instances are
+                                    // Opaque("PickleBuffer") shells — type(pb)
+                                    // is the interned PickleBuffer class.
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "PickleBuffer"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "PickleBuffer"));
+                                    }
                                     if so.kind == ap_obj::ObjKind::Opaque
                                         && so.name.ends_with("_HASH")
                                     {
@@ -10266,6 +10574,54 @@ fn call_value_inner_impl(
                                             interp,
                                             "builtin_function_or_method",
                                         ));
+                                    }
+                                    // Face-gap fleet (gh #290/#295/#299/#303/
+                                    // #310/#323/#324/#326) + tiny landing (gh
+                                    // #296/#305/#309): module-face C-fn
+                                    // markers answer CPython's
+                                    // builtin_function_or_method. This is the
+                                    // LIVE type(x) route for module attrs (the
+                                    // `type` class-value call) — builtins::
+                                    // builtin_type's twin arm never sees these.
+                                    // The allow-list carries tiny's keyword/
+                                    // binascii/functools/time/math/bisect
+                                    // names too.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && builtins::is_cface_marker(&so.name)
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "builtin_function_or_method",
+                                        ));
+                                    }
+                                    // gh #309: itertools callables are CLASSES
+                                    // in CPython — type(itertools.count).
+                                    // __name__ == "type" (sched.py binds
+                                    // count; statistics groupby/repeat).
+                                    // Structurally different arm (interned
+                                    // "type" face): kept separate from the
+                                    // allow-list bfm arm.
+                                    // gh #321: typing.TypeVar/ParamSpec/
+                                    // TypeVarTuple/Union are CLASSES in
+                                    // CPython even though the face value
+                                    // stays a marker for call dispatch.
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && matches!(
+                                            so.name.as_str(),
+                                            "_typing.TypeVar"
+                                                | "_typing.ParamSpec"
+                                                | "_typing.TypeVarTuple"
+                                                | "_typing.Union"
+                                        )
+                                    {
+                                        return Ok(builtins::interned_type(interp, "type"));
+                                    }
+                                    if so.kind == ap_obj::ObjKind::BuiltinFn
+                                        && (so.name.starts_with("itertools.")
+                                            || so.name == "operator.itemgetter"
+                                            || so.name == "operator.methodcaller")
+                                    {
+                                        return Ok(builtins::interned_type(interp, "type"));
                                     }
                                     if so.kind == ap_obj::ObjKind::BuiltinFn
                                         && so.name.starts_with("<itemgetter:")
@@ -10495,6 +10851,61 @@ fn call_value_inner_impl(
                                                     // type(f) == _lru_cache_wrapper
                                                     // (CPython C closure type).
                                                     "_lru_cache_wrapper".to_string()
+                                                } else if o.kind == ap_obj::ObjKind::Type
+                                                    && (o
+                                                        .class_ref
+                                                        .read()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .as_ref()
+                                                        .and_then(|t| {
+                                                            t.metaclass
+                                                                .read()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .clone()
+                                                        })
+                                                        .is_some()
+                                                        || crate::builtins::ABC_META_FLAVORED_REPR
+                                                            .iter()
+                                                            .any(|(n, _)| *n == o.name.as_str()))
+                                                {
+                                                    // gh #293 (mid2): a Type-kind
+                                                    // value whose payload carries
+                                                    // a metaclass (the io ABC faces
+                                                    // report ABCMeta) reports the
+                                                    // metaclass name; main's gh #327
+                                                    // Class-1b name-table (stub ABC
+                                                    // types minting through ABCMeta)
+                                                    // rides the same arm.
+                                                    let tn2 = o
+                                                        .class_ref
+                                                        .read()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .as_ref()
+                                                        .and_then(|t| {
+                                                            t.metaclass
+                                                                .read()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .clone()
+                                                        })
+                                                        .map(|m| m.name.clone())
+                                                        .unwrap_or_else(|| "ABCMeta".to_string());
+                                                    tn2
+                                                } else if o.kind == ap_obj::ObjKind::BuiltinFn
+                                                    && (o.name.starts_with("__ap_cfn__.")
+                                                        || o.name == "struct.Struct"
+                                                        || o.name == "itertools.chain")
+                                                {
+                                                    // gh #316 face (mid2): C-function
+                                                    // face markers report CPython's
+                                                    // builtin_function_or_method;
+                                                    // struct.Struct/chain are types.
+                                                    if o.name == "struct.Struct"
+                                                        || o.name == "itertools.chain"
+                                                    {
+                                                        "type".to_string()
+                                                    } else {
+                                                        "builtin_function_or_method".to_string()
+                                                    }
                                                 } else {
                                                     o.type_name().to_string()
                                                 }
@@ -11126,6 +11537,39 @@ fn call_type_ctor(
         let o = ap_obj::PyObject::new(ap_obj::ObjKind::Opaque, format!("string.{name}"));
         return Ok(Value::Obj(o));
     }
+    // gh #295: json.JSONDecoder is the interned Type (kind face) while the
+    // instance stays the s008 Opaque the call_json ctor arm mints — route
+    // the Type call through the existing arm (repr/attr surfaces unchanged).
+    if name == "JSONDecoder" {
+        return crate::builtins_modules::call_json("JSONDecoder", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #295: JSONEncoder — same posture as the JSONDecoder arm above
+    // (the vendored face reports it a TYPE; construction mints the Opaque
+    // encoder instance over the call_json arm).
+    if name == "JSONEncoder" {
+        return crate::builtins_modules::call_json("JSONEncoder", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #303: itertools.batched is a TYPE in CPython 3.14 (class batched);
+    // the ctor reuses call_native's batched arm (same instance shape the
+    // fn-marker path minted).
+    if name == "batched" {
+        return crate::builtins_modules::call_native("itertools", "batched", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #326: zlib._ZlibDecompressor(wbits) — the streaming decompressor
+    // TYPE; construction mints the Opaque instance over the flate2 state.
+    if name == "_ZlibDecompressor" {
+        return crate::builtins_modules::call_zlib("_ZlibDecompressor", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #303: _pickle.PickleBuffer(buffer) — a real buffer handle (CPython
+    // 3.14 class). Instances carry the bytes under <buf>; raw/getbuffer/
+    // release/close bind through native_attr.
+    if name == "PickleBuffer" {
+        return crate::builtins_modules::call_pickle_buffer_ctor(args);
+    }
     // Issue #13: _multibytecodec mixin types — an Opaque instance whose
     // `codec` class attr (set by the encodings wrappers) carries the codec
     // namespace; encode/decode route through mbc_incremental_method.
@@ -11217,6 +11661,20 @@ fn call_type_ctor(
     if name == "WeakMethod" {
         return crate::gcsupport::call_weakref(name, args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
+    }
+    // Class-1 (gh #327): weakref.finalize is a CLASS — the interned Type
+    // face calls through the gcsupport finalize ctor.
+    if name == "finalize" {
+        return crate::gcsupport::call_weakref(name, args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // Class-1 (gh #327): io.IncrementalNewlineDecoder is a CLASS — the
+    // interned Type face constructs the same stream Opaque the marker arm
+    // minted.
+    if name == "IncrementalNewlineDecoder" {
+        return Ok(crate::builtins_modules::make_stream_pub(
+            "IncrementalNewlineDecoder",
+        ));
     }
     // Interned type objects double as the builtin callables (bool/str/int
     // ...); route class-protocol subjects through the 02.03 layer first.
@@ -11438,7 +11896,57 @@ fn call_type_ctor(
             return Ok(Value::Obj(o));
         }
     }
+    // Class-1b (gh #327): the itertools C-"function" ctors and collections
+    // .deque mint as interned TYPES now (type(itertools.count) is type) —
+    // their construction must keep routing to the native tables the old
+    // fn1 markers fed. Route the bare ctor name to the dotted native call
+    // the marker used to carry.
+    if itertools_ctor_name(name) {
+        return crate::builtins_modules::call_native("itertools", name, args, kwargs)
+            .unwrap_or_else(|| {
+                Err(raise(
+                    "TypeError",
+                    format!("'{name}' object is not callable"),
+                ))
+            });
+    }
+    if name == "deque" {
+        return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
+            .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
+    }
+    if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
+        return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
+            || Err(raise("TypeError", format!("'{name}' object is not callable"))),
+        );
+    }
     builtins::call_builtin(interp, name, args, kwargs)
+}
+
+/// Class-1b (gh #327): the itertools names minted as interned Types whose
+/// construction routes through the itertools native table.
+fn itertools_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "accumulate"
+            | "batched"
+            | "chain"
+            | "combinations"
+            | "combinations_with_replacement"
+            | "compress"
+            | "count"
+            | "cycle"
+            | "dropwhile"
+            | "filterfalse"
+            | "groupby"
+            | "islice"
+            | "pairwise"
+            | "permutations"
+            | "product"
+            | "repeat"
+            | "starmap"
+            | "takewhile"
+            | "zip_longest"
+    )
 }
 
 /// Leaf 1005b (additive shim, NEXT-1004 pattern): the class-protocol
@@ -12642,9 +13150,24 @@ fn ensure_fiber(interp: &Arc<Interpreter>, id: u64) -> Result<(), Flow> {
             // free vars ('inner' in a fmt() nested def) miss → NameError
             // inside the fiber → the pending-error path → silently empty
             // stream (observed: ast.dump printed Module(body=[])).
+            //
+            // gh #290/#303 (face-gap fleet): MODULE-scope genexps keep the
+            // defining frame — whose locals ARE the module globals — so the
+            // comprehension target (`bytes((x ^ c) for x in ...)` in
+            // hmac.py/pickle.py) LEAKED `x` into dir(module). CPython runs a
+            // genexp body in its own function scope; for module-defining
+            // frames there are no closure free-cells to lose, so a fresh
+            // child frame (globals shared, parent link for reads) is exactly
+            // CPython's scope. Non-module frames keep the pinned defining
+            // frame (nested-def free vars).
+            let scope_frame = if defining2.is_module {
+                std::sync::Arc::new(crate::frame::Frame::new_child(&defining2))
+            } else {
+                defining2.clone()
+            };
             run_comp_clauses_into(
                 &interp2,
-                &defining2,
+                &scope_frame,
                 &elt2,
                 None,
                 &clauses2,
@@ -13724,6 +14247,10 @@ pub fn iterable_of_public(v: &Value) -> Result<Gc<PyIterator>, Flow> {
 }
 
 /// thread-local interpreter handle (set at run entry).
+pub fn interp_rc_pub() -> Arc<Interpreter> {
+    interp_rc()
+}
+
 fn interp_rc() -> Arc<Interpreter> {
     CURRENT_INTERP
         .with(|c| c.borrow().clone())
@@ -15539,15 +16066,42 @@ fn class_protocol_builtin(
                             }
                         }
                     }
-                    if let Some(mt_repr) = crate::importer::sys_modules_get("enum").and_then(|em| {
-                        crate::interp::attr_get_public(&interp, &em, "EnumType")
-                            .ok()
-                            .flatten()
-                            .and_then(|mt| {
-                                crate::interp::attr_get_public(&interp, &mt, "__repr__").ok()
-                            })
-                            .flatten()
-                    }) {
+                    if let Some(mt_repr) =
+                        // Class-1b guard (gh #327): the enum-module fallback
+                        // applies only when the class's OWN metaclass IS
+                        // EnumType. ABCMeta-flavored classes (os.PathLike,
+                        // collections.ChainMap, ...) must fall to the
+                        // module-qualified <class ...> default instead.
+                        {
+                            let meta_is_enum_type = o
+                                .class_ref
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .and_then(|t| {
+                                    t.metaclass
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone()
+                                })
+                                .map(|m| m.name == "EnumType")
+                                .unwrap_or(false);
+                            if meta_is_enum_type {
+                                crate::importer::sys_modules_get("enum").and_then(|em| {
+                                    crate::interp::attr_get_public(&interp, &em, "EnumType")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|mt| {
+                                            crate::interp::attr_get_public(&interp, &mt, "__repr__")
+                                                .ok()
+                                        })
+                                        .flatten()
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    {
                         let args = [subject.unwrap().clone()];
                         if let Ok(r) = crate::interp::call_value_pub(&interp, &mt_repr, &args, &[])
                         {
@@ -15788,6 +16342,30 @@ fn class_protocol_builtin(
                             "typing._GenericAlias",
                         )));
                     }
+                    // gh #321: the _typing ctor mints these Opaque instances;
+                    // type(typing.TypeVar('T')).__name__ == "TypeVar" (same
+                    // for ParamSpec/TypeVarTuple), the TypeAliasType PEP-695
+                    // alias instance reports its class bare, and NoDefault
+                    // is the NoDefaultType singleton.
+                    if o.kind == ap_obj::ObjKind::Opaque
+                        && matches!(
+                            o.name.as_str(),
+                            "_typing.TypeVar instance"
+                                | "_typing.ParamSpec instance"
+                                | "_typing.TypeVarTuple instance"
+                                | "TypeAliasType"
+                                | "typing.NoDefault"
+                        )
+                    {
+                        let bare = match o.name.as_str() {
+                            "_typing.TypeVar instance" => "TypeVar",
+                            "_typing.ParamSpec instance" => "ParamSpec",
+                            "_typing.TypeVarTuple instance" => "TypeVarTuple",
+                            "TypeAliasType" => "TypeAliasType",
+                            _ => "NoDefaultType",
+                        };
+                        return Some(Ok(crate::builtins::interned_type(interp, bare)));
+                    }
                     // 02RESID-B (s014): lru_cache wrapper markers report
                     // type(f) == _lru_cache_wrapper (CPython wraps the user
                     // function in a C closure; introspection surfaces —
@@ -15816,13 +16394,47 @@ fn class_protocol_builtin(
                         let t = crate::builtins::interned_type(interp, "attrgetter");
                         return Some(Ok(t));
                     }
+                    // gh #316/#302 (mid2) + gh #296/#305/#309 (main, tiny):
+                    // C-function face markers report CPython's
+                    // builtin_function_or_method — the mid2 `__ap_cfn__.`
+                    // prefix shape (_struct/_stat/_signal/_io C-module
+                    // surface) UNIONED with tiny's named allow-list entries
+                    // (keyword/binascii/functools/time/math/bisect —
+                    // mirrors the builtins.rs builtin_type arm). The named
+                    // type faces (struct.Struct, itertools.*) + the
+                    // itertools/operator interned-"type" arm follow.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name.starts_with("__ap_cfn__.")
+                            || o.name == "keyword.iskeyword"
+                            || o.name == "keyword.issoftkeyword"
+                            || o.name == "binascii.a2b_qp"
+                            || o.name == "binascii.b2a_qp"
+                            || o.name == "functools.reduce"
+                            || o.name.starts_with("time.")
+                            || o.name.starts_with("math.")
+                            || o.name.starts_with("bisect."))
+                    {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // gh #309: itertools callables are CLASSES in CPython —
+                    // type(itertools.count).__name__ == "type" (sched.py
+                    // binds count; statistics binds groupby/repeat).
+                    // Structurally different arm (interned "type" face):
+                    // kept separate from the allow-list bfm arm above.
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && (o.name == "struct.Struct"
+                            || o.name == "itertools.chain"
+                            || o.name.starts_with("itertools.")
+                            || o.name == "operator.itemgetter"
+                            || o.name == "operator.methodcaller")
+                    {
+                        let t = crate::builtins::interned_type(interp, "type");
+                        return Some(Ok(t));
+                    }
                     // 02.07: threading objects report their <class> attr
                     // (type(me).__name__ == "_MainThread" — T108).
-                    if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
-                        if let Value::Obj(so) = vv {
-                            eprintln!("[TDEBUG] cpb type arm: kind={:?} name={}", so.kind, so.name);
-                        }
-                    }
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "thread" {
                         let cls = o
                             .attrs
@@ -15877,6 +16489,19 @@ fn class_protocol_builtin(
                     // builtin_function_or_method, not "function".
                     if o.kind == ap_obj::ObjKind::BuiltinFn
                         && crate::builtins_modules::is_cfunc_marker(&o)
+                    {
+                        let t =
+                            crate::builtins::interned_type(interp, "builtin_function_or_method");
+                        return Some(Ok(t));
+                    }
+                    // Face-gap fleet (gh #290/#295/#299/#303/#310/#323/#324/
+                    // #326): module-face C-fn markers answer CPython's
+                    // builtin_function_or_method — THIS is the type() route
+                    // module-attr probes dispatch through (the native_dispatch
+                    // arm precedes builtins::builtin_type, so that twin arm
+                    // never sees these values).
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && crate::builtins::is_cface_marker(&o.name)
                     {
                         let t =
                             crate::builtins::interned_type(interp, "builtin_function_or_method");
@@ -18084,6 +18709,16 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             Value::Obj(o)
                 if o.kind == ap_obj::ObjKind::BuiltinFn
                     && crate::builtins_modules::is_cfunc_marker(o) =>
+            {
+                "builtin_function_or_method"
+            }
+            // Face-gap fleet (gh #290/#303/#310/#323/#324/#326/#299): the
+            // __class__ route answers CPython's builtin_function_or_method for
+            // the module-face C-fn markers — `type(mod.fn)` reads __class__,
+            // NOT builtins::builtin_type, so that twin arm never sees these.
+            Value::Obj(o)
+                if o.kind == ap_obj::ObjKind::BuiltinFn
+                    && crate::builtins::is_cface_marker(&o.name) =>
             {
                 "builtin_function_or_method"
             }
@@ -21423,6 +22058,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // float.fromhex (V068): builtin marker dispatched by name.
                     "fromhex" if o.name == "float" => {
                         let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "float.fromhex");
+                        Ok(Some(Value::Obj(m)))
+                    }
+                    // gh #353: itertools.chain.from_iterable — CPython 3.14
+                    // exposes it as a classmethod on the chain type (vendored
+                    // importlib/metadata entry_points() and zipfile/_path call
+                    // it at import-consumption time). The native face already
+                    // exists (call_itertools' "chain.from_iterable" arm); this
+                    // attr read just needed to mint the marker — the dotted
+                    // name routes call_builtin_dotted ->
+                    // call_native("itertools", "chain.from_iterable") -> the
+                    // existing arm.
+                    "from_iterable" if o.name == "chain" => {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            "itertools.chain.from_iterable",
+                        );
                         Ok(Some(Value::Obj(m)))
                     }
                     // 02.04a (interp bug #5c): types.py reads

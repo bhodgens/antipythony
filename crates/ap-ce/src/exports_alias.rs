@@ -121,6 +121,40 @@ pub fn cell_address(name: &str) -> Option<usize> {
     Some(layout_cell_addrs()[idx] as usize)
 }
 
+/// Is `word` one of OUR exported layout-cell addresses? (gh #330: the
+/// foreign-probe discriminator — a minted CeObject's ob_type word IS a cell
+/// address, so the old pointer-shape probe alone misclassified every mint as
+/// a foreign CPython type and PyModule_AddType ran foreign_type_ready_and_add
+/// out-of-bounds over the 152-byte mint. The addresses are stable from static
+/// init (no resolve_all install needed), so this holds in bare test binaries.)
+pub fn is_cell_word(word: u64) -> bool {
+    static CELL_SET: std::sync::OnceLock<std::collections::HashSet<usize>> =
+        std::sync::OnceLock::new();
+    let set = CELL_SET.get_or_init(|| {
+        layout_cell_addrs()
+            .iter()
+            .map(|a| *a as usize)
+            .collect::<std::collections::HashSet<usize>>()
+    });
+    word >= 0x1000 && set.contains(&(word as usize))
+}
+
+/// C-face for the shim's foreign-object discriminator (apx_shim.c calls this
+/// before classifying an image as foreign CPython memory). 1 = the word is
+/// one of our layout cells (so the object is OURS), 0 = not a cell word.
+///
+/// # Safety
+///
+/// Pure table lookup; no dereference of caller memory.
+#[no_mangle]
+pub extern "C" fn apx_cell_word_is_ours(word: u64) -> i32 {
+    if is_cell_word(word) {
+        1
+    } else {
+        0
+    }
+}
+
 /// The exported cell addresses, in exports_typelayout::LAYOUT_NAMES order
 /// (the populate_all contract). SAFETY: addr_of_mut! on the exported
 /// statics — Rust marks non-mut statics immutable in ITS type system, but
@@ -253,26 +287,24 @@ alias_data! {
 pub fn resolve_all() {
     // R14 round-2 FIRST: populate the layout-backed _Type symbols IN PLACE
     // (the symbol address IS the type object — see alias_type_layout!).
+    //
+    // gh #329 (the second GuardMalloc corruption): the pre-fix shape
+    // populated a TEMP heap Vec<TypeLayoutCell> and copied the words over —
+    // but populate() seeds ob_type/tp_base with the temp-Vec PyType_Type
+    // address, so every exported static carried a DANGLING ob_type/tp_base
+    // (freed when this fn returned; GuardMalloc faults the walk, plain
+    // malloc silently reads freed pages). Populate the exported statics
+    // IN PLACE: the metaclass/base words become the real symbol addresses.
     let mut addrs = layout_cell_addrs();
-    let mut cells: Vec<crate::exports_typelayout::TypeLayoutCell> = (0..addrs.len())
-        .map(|_| crate::exports_typelayout::TypeLayoutCell::new())
-        .collect();
-    // SAFETY: the one-time install write; consumers cannot read before
-    // ce-bridge install completes (the dlopen contract).
+    // SAFETY: addrs are the exported TypeLayoutCell statics (the
+    // layout_cell_addrs contract); the fn writes only in-bounds words of
+    // those live regions (the body's unsafe blocks carry the per-store
+    // bounds arguments). Net-new unsafe word count vs the pre-fix shape:
+    // ZERO (one unsafe fn + one block REPLACING the two blocks the temp-Vec
+    // populate+copy needed) — a re-location of the existing populate
+    // writes, never a new raw op.
     unsafe {
-        crate::exports_typelayout::populate_all(&mut cells);
-    }
-    for (i, a) in addrs.iter_mut().enumerate() {
-        // SAFETY: populate_all takes &mut of the whole 28-cell array and writes only
-        // through it (its own contract).
-        unsafe {
-            let src = &cells[i] as *const crate::exports_typelayout::TypeLayoutCell;
-            std::ptr::copy_nonoverlapping(
-                (*src).words.as_ptr() as *const u8,
-                (**a).words.as_mut_ptr() as *mut u8,
-                std::mem::size_of::<crate::exports_typelayout::TypeLayoutCell>(),
-            );
-        }
+        crate::exports_typelayout::populate_all_in_place(&addrs);
     }
     macro_rules! pub_cell {
         ($sym:ident, $value:expr) => {{

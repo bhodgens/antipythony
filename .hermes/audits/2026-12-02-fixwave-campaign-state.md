@@ -218,3 +218,35 @@ Attribution table + iteration log:
 plans/antipythony/02-native-backend/T121-PROF-REPORT.md.
 Residual: par4 floor 0.27-0.36s vs ~0.18 ideal — memory-bandwidth/
 dispatch territory (tier-1 02.05 is the recorded mover).
+
+## WAVE P RE-MEASURE (2026-12-05, composed fix-189 tree): NO-GO on the bytecode flip
+
+18-row gate re-measured in bytecode mode on the composed tree (fix-189
+@304cef84, fresh release build sha-verified): **0/18 rows >= 1.0x**, mean
+of medians 0.477x (gate >= 1.5x). The profiler wave moved PARALLEL
+scaling (T121 threading: 2.68x) but did NOT move the bytecode-tier
+serial rows — every family reproduces its old verdict within noise.
+str.split regressed to 0.08x on this lineage (fp-split-fuse not present;
+fp-integrate-main merge is a prerequisite for rows 13-16). NO-GO posted
+on #33/#40. Flip prerequisites: #196 Stages B/C, fp-integrate-main
+merge, the approved memchr/json kernel (#191 item 1).
+
+## T5 ADDTYPE ARC (2026-12-04): numpy dtypes chain advanced another wall
+
+Root cause of the _add_dtype_helper "silent NULL": OUR shim's
+PyObject_CallFunction va-'s' arm returned NULL without error state on a
+NULL C string, where CPython's va-'s' contract maps NULL -> None (probed
+with a built cc extension). Fix: NULL -> Py_None (f6b48d67,
+crates/ap-ce/c/apx_shim.c). RED-first pin t5_addtype_differential 2/0.
+
+Chain progress: 0 -> 16 legacy DType classes registered (24 traced
+_add_dtype_helper calls succeed); import numpy now dies LATER — at the
+StringDType init's wrapped DTypeMeta class construction ("created class
+without payload" in classes.rs), classified LANDABLE (same face family
+as the FromSpec heaptype ctor; recorded in NEXT-T5-ADDTYPE.md with entry
+points). All gates green: t5_addtype 2/0, numpyexec 3/0, numpy189 3/0,
+detach 2/0, descfunc 2/0, entries 1/0, build_ext_gate 8/0, ap-ce 166/0,
+values 53/53 — merged into fix-189 (6a33887d), parent-verified.
+
+Successor: StringDType dtypemeta ctor leaf (dispatch when the landing
+queue clears or immediately — it is the same single-face class).

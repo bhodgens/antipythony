@@ -23,7 +23,7 @@ use ap_obj::int::Gc;
 use ap_obj::value::{interned_key, PyList, PyString, Tuple, Value};
 use ap_obj::PyObject;
 
-use crate::builtins_modules::{i, s, BResult};
+use crate::builtins_modules::{i, interned_type_pub, s, BResult};
 use crate::exc_hier::ExceptionValue;
 
 pub type EResult = Result<Value, Flow>;
@@ -945,9 +945,12 @@ pub fn build_weakref_module_pub() -> Value {
     // of the ref type — construction produces the same token.
     let _ = ns.set(s("KeyedRef"), ref_type);
     let _ = ns.set(s("proxy"), marker("weakref.proxy"));
-    for n in ["getweakrefcount", "getweakrefs", "finalize"] {
+    // Class-1 (gh #327): weakref.finalize is a CLASS in CPython (repr
+    // <class 'weakref.finalize'>); getweakrefcount/getweakrefs stay fns.
+    for n in ["getweakrefcount", "getweakrefs"] {
         let _ = ns.set(s(n), marker(&format!("weakref.{n}")));
     }
+    let _ = ns.set(s("finalize"), interned_type_pub("finalize"));
     let proxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "ProxyType"));
     let cproxy_type = Value::Obj(PyObject::new(ap_obj::ObjKind::Type, "CallableProxyType"));
     let _ = ns.set(s("ProxyType"), proxy_type.clone());
@@ -958,6 +961,13 @@ pub fn build_weakref_module_pub() -> Value {
     );
     // The mapping/set surfaces (02.04 completion): Opaque-backed native
     // classes over the weakref token machinery (keys/values weakly held).
+    // Class-1b (gh #327): CPython's WeakKeyDictionary/WeakValueDictionary
+    // are _collections_abc ABCMeta classes. The ABCMeta answer rides the
+    // builtins.rs type() name-match arm (ABC_META_FLAVORED_REPR includes
+    // both names) — the faces stay the native Opaque Types because the
+    // interned-Type mint broke the vendored weakref.py chain (its
+    // KeyedRef subclass of a synthesized builtin base loses the callable
+    // ref surface; gc_differential weakvaluedict probe).
     for cls in [WKD, WVD, WS, "WeakMethod"] {
         let _ = ns.set(
             s(cls),

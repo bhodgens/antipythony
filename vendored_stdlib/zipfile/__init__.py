@@ -966,6 +966,13 @@ class ZipExtFile(io.BufferedIOBase):
     # Chunk size to read during seek
     MAX_SEEK_READ = 1 << 24
 
+    # gh #325: CPython inherits these from io.IOBase; spelled out here.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, type, value, traceback):
+        self.close()
+
     def __init__(self, fileobj, mode, zipinfo, pwd=None,
                  close_fileobj=False):
         self._fileobj = fileobj
@@ -989,6 +996,10 @@ class ZipExtFile(io.BufferedIOBase):
 
         self.mode = mode
         self.name = zipinfo.filename
+
+        # gh #325: CPython inherits `closed`/__enter__/__exit__ from
+        # io.IOBase; this runtime's io base types are surface-only.
+        self.closed = False
 
         if hasattr(zipinfo, 'CRC'):
             self._expected_crc = zipinfo.CRC
@@ -1219,7 +1230,9 @@ class ZipExtFile(io.BufferedIOBase):
             if self._close_fileobj:
                 self._fileobj.close()
         finally:
-            super().close()
+            # gh #325: CPython delegates to io.IOBase.close() (sets
+            # `closed`); the surface-only io base types need it explicit.
+            self.closed = True
 
     def seekable(self):
         if self.closed:
@@ -1314,6 +1327,16 @@ class _ZipWriteFile(io.BufferedIOBase):
         self._file_size = 0
         self._compress_size = 0
         self._crc = 0
+        # gh #325: CPython inherits `closed`/close()/__enter__/__exit__ from
+        # io.IOBase; this runtime's io base types are surface-only, so the
+        # IOBase protocol state is spelled out here.
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, type, value, traceback):
+        self.close()
 
     @property
     def _fileobj(self):
@@ -1352,8 +1375,8 @@ class _ZipWriteFile(io.BufferedIOBase):
     def close(self):
         if self.closed:
             return
+        self.closed = True
         try:
-            super().close()
             # Flush any data from the compressor, and update header info
             if self._compressor:
                 buf = self._compressor.flush()

@@ -128,6 +128,7 @@ pub fn bytes_repr(b: &[u8]) -> String {
 }
 
 use crate::exc::PyException;
+use crate::int::Int;
 use crate::value::Value;
 
 /// 02.04a fix pass: printf-style `%` formatting (`fmt % args`) — the surface
@@ -344,14 +345,12 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 }
             }
             'd' | 'i' | 'u' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let digits = n.unsigned_abs().to_string();
+                let (neg, digits_raw) = big_int_of(&arg)?;
                 let digits = match precision {
-                    Some(p) if digits.len() < p => {
-                        format!("{}{}", "0".repeat(p - digits.len()), digits)
+                    Some(p) if digits_raw.len() < p => {
+                        format!("{}{}", "0".repeat(p - digits_raw.len()), digits_raw)
                     }
-                    _ => digits,
+                    _ => digits_raw,
                 };
                 let sign = if neg {
                     "-"
@@ -413,17 +412,40 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 }
             }
             'x' | 'X' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let u = if neg {
-                    (-(n + 1)) as u128 + 1
-                } else {
-                    n as u128
+                // gh #347: route through the BIGINT path like %d — the old
+                // int_of() i64 cast raised OverflowError ("int too large
+                // to convert to C long") for any int >= 2^64, breaking
+                // UUID.__str__/hex ("%032x" % self.int) for every
+                // 128-bit namespace UUID. CPython's %-formatting widens
+                // arbitrary-precision ints: %x on negatives formats the
+                // magnitude with a leading '-' sign (two's complement is
+                // C's %x, never Python's).
+                let neg = match &arg {
+                    Value::Int(i) => i.is_negative(),
+                    Value::Bool(b) => false,
+                    other => int_of(other)? < 0,
+                };
+                let mag_digits = match &arg {
+                    Value::Int(i) => {
+                        let mag = i.abs();
+                        match mag.as_big() {
+                            Some(b) => b.to_str_radix(16),
+                            None => {
+                                let dec = mag.to_string_raw();
+                                let d = dec.trim_start_matches('-');
+                                match d.parse::<u128>() {
+                                    Ok(v) => format!("{v:x}"),
+                                    Err(_) => d.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    other => format!("{:x}", int_of(other)?.unsigned_abs()),
                 };
                 let mut s = if conv == 'x' {
-                    format!("{:x}", u)
+                    mag_digits
                 } else {
-                    format!("{:X}", u)
+                    mag_digits.to_uppercase()
                 };
                 if let Some(p) = precision {
                     if s.len() < p {
@@ -449,14 +471,31 @@ pub fn percent_format(fmt: &[u8], args: &[Value]) -> Result<Value, PyException> 
                 format!("{}{}{}", sign, prefix, s).into_bytes()
             }
             'o' => {
-                let n = int_of(&arg)?;
-                let neg = n < 0;
-                let u = if neg {
-                    (-(n + 1)) as u128 + 1
-                } else {
-                    n as u128
+                // gh #347: bigint routing like %x/%d — the old i64 cast
+                // raised OverflowError for ints >= 2^64 (CPython widens).
+                let neg = match &arg {
+                    Value::Int(i) => i.is_negative(),
+                    Value::Bool(b) => false,
+                    other => int_of(other)? < 0,
                 };
-                let mut s = format!("{:o}", u);
+                let mag_digits = match &arg {
+                    Value::Int(i) => {
+                        let mag = i.abs();
+                        match mag.as_big() {
+                            Some(b) => b.to_str_radix(8),
+                            None => {
+                                let dec = mag.to_string_raw();
+                                let d = dec.trim_start_matches('-');
+                                match d.parse::<u128>() {
+                                    Ok(v) => format!("{v:o}"),
+                                    Err(_) => d.to_string(),
+                                }
+                            }
+                        }
+                    }
+                    other => format!("{:o}", int_of(other)?.unsigned_abs()),
+                };
+                let mut s = mag_digits;
                 if let Some(p) = precision {
                     if s.len() < p {
                         s = format!("{}{}", "0".repeat(p - s.len()), s);
@@ -653,6 +692,41 @@ fn int_of(v: &Value) -> Result<i64, PyException> {
             .ok_or_else(|| PyException::new("OverflowError", "int too large to convert to C long")),
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
         Value::Float(f) => Ok(*f as i64),
+        other => Err(PyException::new(
+            "TypeError",
+            format!(
+                "%d format: a real number is required, not {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// Arbitrary-precision int view for %x/%X/%o/%d (CPython formats Python ints
+/// of ANY size — gh #322: "%032x" % uuid.int raised OverflowError because the
+/// i64 path rejected 128-bit values). Returns (negative, magnitude decimal
+/// string).
+fn big_int_of(v: &Value) -> Result<(bool, String), PyException> {
+    match v {
+        Value::Int(i) => {
+            let neg = i.is_negative();
+            let mag = match i.as_big() {
+                Some(b) => {
+                    let s = b.to_string();
+                    match s.strip_prefix('-') {
+                        Some(m) => m.to_string(),
+                        None => s,
+                    }
+                }
+                None => {
+                    let n = i.to_i64().unwrap_or(0);
+                    n.unsigned_abs().to_string()
+                }
+            };
+            Ok((neg, mag))
+        }
+        Value::Bool(b) => Ok((false, if *b { "1" } else { "0" }.to_string())),
+        Value::Float(f) => Ok((*f < 0.0, (*f as i64).unsigned_abs().to_string())),
         other => Err(PyException::new(
             "TypeError",
             format!(

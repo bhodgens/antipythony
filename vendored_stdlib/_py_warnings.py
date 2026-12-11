@@ -520,11 +520,18 @@ def warn_explicit(message, category, filename, lineno,
         if registry.get(key):
             return
         # Search the filters
+        # antipythony (gh #333): the default filter set primed by the C
+        # _warnings face carries "__main__" as a PLAIN STRING (CPython's C
+        # check_matched does exact unicode comparison for str filters, only
+        # calling .match() for compiled regex objects). The pure-Python
+        # fallback upstream never sees those C-shaped filters (the C accel
+        # is always present there); here the vendored body IS the behavior,
+        # so mirror check_matched: str filters match exactly.
         for item in _wm._get_filters():
             action, msg, cat, mod, ln = item
-            if ((msg is None or msg.match(text)) and
+            if ((msg is None or (msg == text if isinstance(msg, str) else msg.match(text))) and
                 issubclass(category, cat) and
-                (mod is None or mod.match(module)) and
+                (mod is None or (mod == module if isinstance(mod, str) else mod.match(module))) and
                 (ln == 0 or lineno == ln)):
                 break
         else:
