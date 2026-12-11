@@ -7288,6 +7288,21 @@ fn call_value_inner_impl(
                     }
                     if o.name == "type" {
                         if let Some(Value::Obj(mo)) = args.first() {
+                            // gh #316: struct.Struct instances report the
+                            // Struct class face (CPython: type(st).__name__
+                            // == "Struct", __module__ == "_struct", repr
+                            // <class '_struct.Struct'>).
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct.Struct" {
+                                let t = builtins::interned_type(interp, "Struct");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class '_struct.Struct'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
@@ -7433,6 +7448,30 @@ fn call_value_inner_impl(
                             // _io.TextIOWrapper); the <fdopen> marker gates
                             // the arm so pre-existing Opaque("TextIOWrapper")
                             // markers (sys.stdin etc.) keep their shape.
+                            if so.kind == ap_obj::ObjKind::Opaque
+                                && so.name == "struct.Struct"
+                            {
+                                // gh #316: Struct instances report the
+                                // Struct class face (CPython: type(st) is
+                                // _struct.Struct).
+                                if let Some(t) = so
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone()
+                                {
+                                    return Ok(crate::classes::class_value_for_public(&t));
+                                }
+                                let t = builtins::interned_type(interp, "Struct");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class '_struct.Struct'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             if so.kind == ap_obj::ObjKind::Opaque
                                 && matches!(
                                     so.name.as_str(),
@@ -10516,6 +10555,34 @@ fn call_value_inner_impl(
                                         return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
                                 }
+                                // gh #316: struct.Struct instances report the
+                                // Struct class face (CPython: type(st) is
+                                // _struct.Struct, __name__ "Struct").
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "struct.Struct"
+                                    {
+                                        if let Some(t) = so
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone()
+                                        {
+                                            return Ok(crate::classes::class_value_for_public(&t));
+                                        }
+                                        let t = builtins::interned_type(interp, "Struct");
+                                        if let Value::Obj(to) = &t {
+                                            let mut rep = to
+                                                .repr_text
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if rep.is_none() {
+                                                *rep =
+                                                    Some("<class '_struct.Struct'>".to_string());
+                                            }
+                                        }
+                                        return Ok(t);
+                                    }
+                                }
                                 // gh #321: the _typing ctor mints these Opaque
                                 // instances; type(typing.TypeVar('T')).
                                 // __name__ == "TypeVar" (same ParamSpec/
@@ -11048,6 +11115,21 @@ fn call_value_inner_impl(
                             // T1-d: dotted markers (bytes.fromhex) dispatch
                             // via the native-module router.
                             if o.name.contains('.') {
+                                // gh #316 (Struct class face): struct.*
+                                // instance-method markers (pack/unpack/
+                                // pack_into/unpack_from/iter_unpack/
+                                // calcsize) read the format from the
+                                // Opaque receiver — self MUST ride args[0]
+                                // (CPython: st.pack(1, 2) is the bound
+                                // pack(self, 1, 2)). Other dotted markers
+                                // keep the static-shape dispatch.
+                                if o.name.starts_with("struct.") {
+                                    let mut full: Vec<Value> = vec![recv.clone()];
+                                    full.extend_from_slice(args);
+                                    return crate::builtins_modules::call_named_kw(
+                                        &o.name, &full, kwargs,
+                                    );
+                                }
                                 return crate::builtins_modules::call_named_kw(
                                     &o.name, args, kwargs,
                                 );
@@ -16421,6 +16503,19 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "lock" {
                         return Some(Ok(crate::builtins::interned_type(interp, "lock")));
                     }
+                    // gh #316: struct.Struct instances report the Struct class
+                    // face (CPython: type(Struct('<iH')).__name__ == "Struct",
+                    // __module__ == "_struct", repr <class '_struct.Struct'>).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" {
+                        let t = crate::builtins::interned_type(interp, "Struct");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_struct.Struct'>".to_string());
+                            }
+                        }
+                        return Some(Ok(t));
+                    }
                     if o.kind == ap_obj::ObjKind::Iterator {
                         // gh #291: the starmap instance's type is the
                         // QUALIFIED interned "itertools.starmap" (repr
@@ -16775,6 +16870,25 @@ fn class_protocol_builtin(
             }
             match crate::classes::class_of_value(interp, v) {
                 Some(t) => {
+                    // gh #316: an INSTANCE subject (UserInstance or an
+                    // Opaque carrying a class_ref payload — struct.Struct
+                    // instances) answers its own class; only CLASS
+                    // subjects answer their metaclass (type(C) is the
+                    // metaclass, c001).
+                    let subject_is_instance = matches!(
+                        v,
+                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::UserInstance
+                            || vo.kind == ap_obj::ObjKind::NamedTuple
+                            || (vo.kind == ap_obj::ObjKind::Opaque
+                                && vo
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .is_some())
+                    );
+                    if subject_is_instance {
+                        return Some(Ok(crate::classes::class_value_for_public(&t)));
+                    }
                     let meta = t
                         .metaclass
                         .read()
@@ -17564,6 +17678,14 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             && !matches!(t, Value::Tuple(_))
             && !is_union
         {
+            // gh #316: struct.Struct's module face is the marker fn (the
+            // class face lives on the interned "Struct" Type) — isinstance(st,
+            // struct.Struct) resolves through it instead of TypeError.
+            if matches!(t, Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn
+                && o.name == "struct.Struct")
+            {
+                return Ok(Value::Bool(crate::builtins::type_matches(v, "Struct")));
+            }
             {
                 let _tn2 = match t {
                     Value::Obj(o) => format!("Obj/{}", o.name),

@@ -2516,6 +2516,14 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
             }
             Ok(Value::Bool(false))
         }
+        // gh #316: struct.Struct's module face is the marker fn (the class
+        // face lives on the interned "Struct" Type) — isinstance(st,
+        // struct.Struct) must resolve through it, not TypeError.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == "struct.Struct" =>
+        {
+            Ok(Value::Bool(type_matches(v, "Struct")))
+        }
         _ => Err(raise(
             "TypeError",
             "isinstance() arg 2 must be a type, a tuple of types, or a tuple",
@@ -2824,6 +2832,20 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                     return Ok(interned_type(interp, &bare));
+                }
+                // gh #316: struct.Struct instances type as the interned "Struct"
+                // class (CPython: type(Struct('<iH')).__name__ == "Struct",
+                // __module__ == "_struct"). Also pins repr(Struct('<iH')) ==
+                // "Struct('<iH>')" via repr_text.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" {
+                    let t = interned_type(interp, "Struct");
+                    if let Value::Obj(to) = &t {
+                        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                        if rep.is_none() {
+                            *rep = Some("<class '_struct.Struct'>".to_string());
+                        }
+                    }
+                    return Ok(t);
                 }
                 // gh #315: string._TemplatePattern is an INSTANCE of the
                 // _TemplatePattern class (CPython 3.14); type(x).__name__
