@@ -255,6 +255,14 @@ impl PyObject {
             // of a user def stays `method`.
             ObjKind::BuiltinFn => "builtin_function_or_method".to_string(),
             ObjKind::BoundMethod => {
+                // gh #286: re.Pattern methods are CPython method_descriptors
+                // — their BOUND face reports `builtin_method` (unlike plain
+                // builtin methods like ''.join, which report
+                // builtin_function_or_method). The runtime's Pattern bound
+                // markers are name-keyed "re.Pattern.<m>".
+                if self.name.starts_with("re.Pattern.") {
+                    return "builtin_method".to_string();
+                }
                 let builtin_bound =
                     match self.func.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                         Some(crate::value::Value::Obj(f)) => f.kind == ObjKind::BuiltinFn,
@@ -469,6 +477,31 @@ impl PyObject {
             };
         }
         match self.kind {
+            // gh #275: compile() products render CPython's code-object repr
+            // `<code object {co_name} at 0x.., file "{co_filename}", line
+            // {co_firstlineno}>` (attrs carried by the <code> marker mint).
+            ObjKind::Namespace if self.name == "<code>" => {
+                let a = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let get_str = |k: &str| -> String {
+                    match a.get(&crate::value::Value::Str(crate::PyString::new(k))) {
+                        Some(crate::value::Value::Str(v)) => v.as_str().to_string(),
+                        _ => String::new(),
+                    }
+                };
+                let line = match a.get(&crate::value::Value::Str(crate::PyString::new(
+                    "co_firstlineno",
+                ))) {
+                    Some(crate::value::Value::Int(n)) => n.to_i64().unwrap_or(1),
+                    _ => 1,
+                };
+                format!(
+                    "<code object {} at 0x{:x}, file \"{}\", line {}>",
+                    get_str("co_name"),
+                    ptr,
+                    get_str("co_filename"),
+                    line
+                )
+            }
             ObjKind::UserInstance => {
                 format!(
                     "<{}.{} object at 0x{:x}>",
@@ -613,9 +646,7 @@ impl PyObject {
             // gh #316 face: C-function face markers render CPython's
             // `<built-in function NAME>`; the struct.Struct class-face
             // marker renders the qualified class repr.
-            ObjKind::BuiltinFn
-                if self.name.starts_with("__ap_cfn__.") =>
-            {
+            ObjKind::BuiltinFn if self.name.starts_with("__ap_cfn__.") => {
                 let bare = self
                     .name
                     .rsplit_once('.')

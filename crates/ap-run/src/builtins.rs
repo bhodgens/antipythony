@@ -5,9 +5,9 @@
 //! stdout byte gate). Numeric routes delegate to ap-obj ops (the C-12..C-16
 //! surface proven in 02.01).
 
+use crate::Flow;
 use crate::exc_hier::ExceptionValue;
 use crate::frame::Interpreter;
-use crate::Flow;
 use ap_obj::dict::{PyDict, PySet};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
@@ -757,7 +757,7 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                         return Err(raise(
                             "ValueError",
                             "operation forbidden on released memoryview object",
-                        ))
+                        ));
                     }
                     Ok(st) => st.len.max(0) as usize,
                     Err(f) => return Err(f),
@@ -1038,7 +1038,12 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
-                    .and_then(|t| t.metaclass.read().unwrap_or_else(|p| p.into_inner()).clone())
+                    .and_then(|t| {
+                        t.metaclass
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    })
                     .map(|m| m.name == "EnumType")
                     .unwrap_or(false);
                 let mt_repr = if meta_is_enum_type {
@@ -1199,7 +1204,9 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                         _ => "strict".to_string(),
                     };
                     let decoded: Result<String, String> = match norm.as_str() {
-                        "utf8" => String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string()),
+                        "utf8" => {
+                            String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string())
+                        }
                         "ascii" => {
                             if b.as_slice().iter().all(|&c| c < 128) {
                                 Ok(String::from_utf8_lossy(b.as_slice()).to_string())
@@ -1210,9 +1217,9 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                                 ))
                             }
                         }
-                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => Ok(
-                            b.as_slice().iter().map(|&c| c as char).collect(),
-                        ),
+                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => {
+                            Ok(b.as_slice().iter().map(|&c| c as char).collect())
+                        }
                         _ => Err(format!("unknown encoding: {enc}")),
                     };
                     let text = match decoded {
@@ -1533,11 +1540,11 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         // stdlib) convert via the __float__ protocol; CPython falls back to
         // __truediv__ (numbers.Real) when __float__ is absent.
         Some(Value::Obj(o))
-            if o.kind == ap_obj::ObjKind::UserInstance
-                || o.kind == ap_obj::ObjKind::NamedTuple =>
+            if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::NamedTuple =>
         {
             let interp = crate::interp::current_interp_for_bindings_pub();
-            if let Some((f, _)) = crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+            if let Some((f, _)) =
+                crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
             {
                 let v = crate::interp::call_value_pub(
                     &interp,
@@ -1557,7 +1564,11 @@ pub fn builtin_float(args: &[Value]) -> BResult {
             // numbers.Real fallback: float(n/d) via __truediv__ with a 1-int.
             if let (Some((tdiv, _)), Some((one_f, _))) = (
                 crate::classes::special_lookup(&interp, args.first().unwrap(), "__truediv__"),
-                crate::classes::special_lookup(&interp, &Value::Int(ap_obj::int::Int::from_i64(1)), "__rtruediv__"),
+                crate::classes::special_lookup(
+                    &interp,
+                    &Value::Int(ap_obj::int::Int::from_i64(1)),
+                    "__rtruediv__",
+                ),
             ) {
                 let one = Value::Int(ap_obj::int::Int::from_i64(1));
                 let v = crate::interp::call_value_pub(
@@ -2179,8 +2190,8 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
                 acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, item)?;
             } else {
-                acc =
-                    ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+                acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item)
+                    .map_err(Flow::from_py)?;
             }
         }
         return Ok(acc);
@@ -2254,7 +2265,8 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
         if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
             acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, &item)?;
         } else {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+            acc =
+                ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
         }
     }
     Ok(acc)
@@ -3031,11 +3043,29 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     "memoryview".to_string()
                 }
+                // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython —
+                // type(capsule).__name__ == "PyCapsule" (the generic Opaque
+                // arm would answer "object").
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+                    "PyCapsule".to_string()
+                }
                 // 02.04a: coroutine stubs report their own name (types.py
                 // CoroutineType must be DISTINCT from object — the ABC
                 // registration in _collections_abc depends on it).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "coroutine" => {
                     "coroutine".to_string()
+                }
+                // gh #272: sys.monitoring.events is a SimpleNamespace
+                // instance in CPython (bdb.E face row).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" =>
+                {
+                    "SimpleNamespace".to_string()
+                }
+                // gh #275: compile() products are CPython code objects —
+                // type(c).__name__ == "code".
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
+                    "code".to_string()
                 }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
@@ -3301,22 +3331,18 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // v0 dict/list/str bases resolve metaclass `type`; CPython
                 // mints them through ABCMeta via _collections_abc bases).
                 Value::Obj(o)
-                    if matches!(
-                        o.kind,
-                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
-                    ) && ABC_META_FLAVORED_REPR
-                        .iter()
-                        .any(|(n, _)| *n == o.name.as_str()) =>
+                    if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass)
+                        && ABC_META_FLAVORED_REPR
+                            .iter()
+                            .any(|(n, _)| *n == o.name.as_str()) =>
                 {
                     "ABCMeta".to_string()
                 }
                 // gh #307: the re.RegexFlag IntFlag class mints through
                 // EnumType — type(re.RegexFlag).__name__ == "EnumType".
                 Value::Obj(o)
-                    if matches!(
-                        o.kind,
-                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
-                    ) && o.name == "RegexFlag" =>
+                    if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass)
+                        && o.name == "RegexFlag" =>
                 {
                     "EnumType".to_string()
                 }
@@ -4103,13 +4129,7 @@ pub fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
     // (octal), and do NOT .nth(k) the forward-only iterator per step (O(n^2)).
     let limbs = mag.to_u32_digits();
     let nlimbs = limbs.len();
-    let limb_at = |idx: usize| -> u32 {
-        if idx < nlimbs {
-            limbs[idx]
-        } else {
-            0
-        }
-    };
+    let limb_at = |idx: usize| -> u32 { if idx < nlimbs { limbs[idx] } else { 0 } };
     let mut out = vec![b'0'; ndigits];
     for d in 0..ndigits {
         let bit_lo = d * bits;
@@ -4368,7 +4388,7 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
                 return Err(raise(
                     "TypeError",
                     format!("sort() got an unexpected keyword argument '{k}'"),
-                ))
+                ));
             }
         }
     }
@@ -4973,38 +4993,42 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             let ev = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "monitoring.events");
             {
                 let eva = ev.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                // CPython 3.14 sys.monitoring.events int members (bdb reads
-                // them at import: E = sys.monitoring.events).
-                for (i, name) in [
-                    "BRANCH",
-                    "BRANCH_LEFT",
-                    "BRANCH_RIGHT",
-                    "CALL",
-                    "C_RAISE",
-                    "C_RETURN",
-                    "EXCEPTION_HANDLED",
-                    "INSTRUCTION",
-                    "JUMP",
-                    "LINE",
-                    "NO_EVENTS",
-                    "PY_RESUME",
-                    "PY_RETURN",
-                    "PY_START",
-                    "PY_THROW",
-                    "PY_UNWIND",
-                    "PY_YIELD",
-                    "RAISE",
-                    "RERAISE",
-                    "STOP_ITERATION",
-                ]
-                .iter()
-                .enumerate()
-                {
+                // gh #272: CPython 3.14 sys.monitoring.events is a
+                // SimpleNamespace with the REAL event bitmask values (bdb
+                // ORs them: GLOBAL_EVENTS = PY_START | PY_RESUME | ...). The
+                // old sequential-0..19 numbering made every mask read wrong.
+                for (name, v) in [
+                    ("PY_START", 1i64),
+                    ("PY_RESUME", 2),
+                    ("PY_RETURN", 4),
+                    ("PY_YIELD", 8),
+                    ("CALL", 16),
+                    ("LINE", 32),
+                    ("INSTRUCTION", 64),
+                    ("JUMP", 128),
+                    ("BRANCH_LEFT", 256),
+                    ("BRANCH_RIGHT", 512),
+                    ("STOP_ITERATION", 1024),
+                    ("RAISE", 2048),
+                    ("EXCEPTION_HANDLED", 4096),
+                    ("PY_UNWIND", 8192),
+                    ("PY_THROW", 16384),
+                    ("RERAISE", 32768),
+                    ("C_RETURN", 65536),
+                    ("C_RAISE", 131072),
+                    ("BRANCH", 262144),
+                    ("NO_EVENTS", 0),
+                ] {
                     let _ = eva.set(
-                        Value::Str(PyString::new(*name)),
-                        Value::Int(ap_obj::Int::from_i64(i as i64)),
+                        Value::Str(PyString::new(name)),
+                        Value::Int(ap_obj::Int::from_i64(v)),
                     );
                 }
+                // gh #272: type(E).__name__ == "SimpleNamespace" and
+                // repr == namespace(...) — the CPython SimpleNamespace faces.
+                // repr_text carries the probed byte-exact rendering (attr
+                // order = insertion order, same as CPython's instance dict).
+                *ev.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("namespace(PY_START=1, PY_RESUME=2, PY_RETURN=4, PY_YIELD=8, CALL=16, LINE=32, INSTRUCTION=64, JUMP=128, BRANCH_LEFT=256, BRANCH_RIGHT=512, STOP_ITERATION=1024, RAISE=2048, EXCEPTION_HANDLED=4096, PY_UNWIND=8192, PY_THROW=16384, RERAISE=32768, C_RETURN=65536, C_RAISE=131072, BRANCH=262144, NO_EVENTS=0)".to_string());
             }
             let _ = ma.set(Value::Str(PyString::new("events")), Value::Obj(ev));
             for f in [
@@ -6153,9 +6177,7 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     // (classes.rs `__class__` arm returns the metaclass value when set).
     // Also stamp the module-qualified repr CPython carries
     // (`<class 'os.PathLike'>`, `<class 'collections.ChainMap'>`, ...).
-    if let Some((_, qualifier)) =
-        ABC_META_FLAVORED_REPR.iter().find(|(n, _)| *n == name)
-    {
+    if let Some((_, qualifier)) = ABC_META_FLAVORED_REPR.iter().find(|(n, _)| *n == name) {
         if let Value::Obj(to) = &t {
             if to
                 .repr_text
@@ -8485,7 +8507,9 @@ pub fn call_builtin(
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
             // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
             // Opaque shell carries the bytes under <buf>.
-            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" => {
+            Some(Value::Obj(o))
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" =>
+            {
                 match o
                     .attrs
                     .lock()
@@ -8509,10 +8533,7 @@ pub fn call_builtin(
                 // bytes(namespace)). Copy the probe out, drop the guard,
                 // then fall through.
                 let payload = {
-                    let a = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     a.get(&Value::Str(PyString::new("__ap_bytes__")))
                         .map(|v| v.clone())
                 };
@@ -8595,7 +8616,7 @@ pub fn call_builtin(
                                     return Err(raise(
                                         "ValueError",
                                         "bytes must be in range(0, 256)",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -8682,7 +8703,17 @@ pub fn call_builtin(
                 // unchanged, CPython behavior).
                 let it = match iterable_of(other) {
                     Ok(it) => it,
-                    Err(Flow::Raise(e)) if e.class == "TypeError" && e.args.first().map(|a| py_str_of(a).map(|s| s.contains("object is not iterable")).unwrap_or(false)).unwrap_or(false) => {
+                    Err(Flow::Raise(e))
+                        if e.class == "TypeError"
+                            && e.args
+                                .first()
+                                .map(|a| {
+                                    py_str_of(a)
+                                        .map(|s| s.contains("object is not iterable"))
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false) =>
+                    {
                         // The subject's OWN type name (o.name) — the
                         // iterable path's synthesized receiver can make
                         // type_name() answer 'object'.
@@ -8692,10 +8723,7 @@ pub fn call_builtin(
                         };
                         return Err(raise(
                             "TypeError",
-                            format!(
-                                "cannot convert '{}' object to bytes",
-                                tname
-                            ),
+                            format!("cannot convert '{}' object to bytes", tname),
                         ));
                     }
                     Err(f) => return Err(f),
@@ -8767,7 +8795,7 @@ pub fn call_builtin(
                                         "'{}' object cannot be interpreted as an integer",
                                         x.type_name()
                                     ),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -9148,6 +9176,17 @@ pub fn call_builtin(
                     Value::Str(PyString::new("co_filename")),
                     Value::Str(PyString::new(filename)),
                 );
+                // gh #275: CPython code-object face rows — co_name (<module>
+                // for module-level compile) + co_firstlineno (1) back the
+                // repr "<code object <module> at 0x.., file F, line 1>".
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_name")),
+                    Value::Str(PyString::new("<module>")),
+                );
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_firstlineno")),
+                    Value::Int(ap_obj::Int::from_i64(1)),
+                );
                 let _ = attrs.set(
                     Value::Str(PyString::new("co_source")),
                     Value::Str(PyString::new(src)),
@@ -9286,11 +9325,7 @@ pub fn builtin_range(args: &[Value]) -> crate::EvalResult {
             Ok(v.as_int().and_then(|i| i.to_i64()).unwrap_or_else(|| {
                 // clamp by sign of the bigint
                 let neg = v.as_int().map(|i| i.is_negative()).unwrap_or(false);
-                if neg {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }
+                if neg { i64::MIN } else { i64::MAX }
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;

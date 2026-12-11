@@ -14,9 +14,9 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
+use ap_obj::value::{PyList, PyString, Tuple, Value, interned_str, interned_str_ref};
 
-use crate::exc_hier::{is_subclass, ExceptionValue};
+use crate::exc_hier::{ExceptionValue, is_subclass};
 
 // 02.09a P3 (the two allowed interp.rs declaration moves — SPLIT-02.09.md
 // file-ownership note): CELL_BACKING / CELL_BACKING_PINS /
@@ -29,10 +29,10 @@ use crate::exc_hier::{is_subclass, ExceptionValue};
 use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
-use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
+use crate::{RunOutcome, builtins, builtins_modules, importer, methods};
+use ap_ir::Module;
 use ap_ir::expr::{Arg, BinOp, BoolOp, CmpOp, Conversion, Expr, FStrPart, UnaryOp};
 use ap_ir::item::{FnDef, Param, ParamKind, Pattern, Stmt, Target};
-use ap_ir::Module;
 use ap_parse::ScopeInfoModule;
 
 type EResult = Result<Value, Flow>;
@@ -174,11 +174,7 @@ pub fn run_module(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        if d.is_empty() {
-            ".".to_string()
-        } else {
-            d
-        }
+        if d.is_empty() { ".".to_string() } else { d }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
 
@@ -2676,7 +2672,7 @@ thread_local! {
 /// Byte-exactness: with no APX flag set, LAST_PY_LOC was never read, so
 /// skipping the write is unobservable.
 pub fn note_py_loc(interp: &Arc<Interpreter>) {
-    use ap_obj::debug_flags::{debug_flag, ApxFlag};
+    use ap_obj::debug_flags::{ApxFlag, debug_flag};
     let armed = debug_flag(ApxFlag::IdxDebug)
         || debug_flag(ApxFlag::TbDbg)
         || debug_flag(ApxFlag::GenDebug);
@@ -6512,12 +6508,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             BinOp::BitAnd => ("__and__", "__rand__", "&", "__iand__"),
         };
         let _ = iop_name; // augmented ops route through exec_stmt's AugAssign
-                          // Union types: X | Y on class values (S-03-31 isinstance union form).
-                          // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
-                          // `|` valid across ALL class-like operands — builtin Types, user
-                          // classes, existing unions (flatten), and typing._GenericAlias
-                          // placeholders (`Any | Sequence[bytes]`). Previously only the
-                          // UserClass|UserClass pair unioned; everything else TypeErrored.
+        // Union types: X | Y on class values (S-03-31 isinstance union form).
+        // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
+        // `|` valid across ALL class-like operands — builtin Types, user
+        // classes, existing unions (flatten), and typing._GenericAlias
+        // placeholders (`Any | Sequence[bytes]`). Previously only the
+        // UserClass|UserClass pair unioned; everything else TypeErrored.
         if op == BinOp::BitOr {
             let is_classlike = |v: &Value| match v {
                 Value::Obj(o)
@@ -7368,11 +7364,12 @@ fn call_value_inner_impl(
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
                                 return Ok(builtins::interned_type(interp, "memoryview"));
                             }
-                            // gh #212: scandir entries/iterators are Opaque
-                            // "os.DirEntry"/"os.ScandirIterator" shells —
-                            // type(e) is the interned bare type (CPython:
-                            // posix.DirEntry; the degenerate object answer
-                            // broke type(e).__name__ probes).
+                            // gh #281: datetime.datetime_CAPI is a PyCapsule —
+                            // type(c).__name__ == "PyCapsule".
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "PyCapsule" {
+                                eprintln!("[CAPDBG] interp arm hit");
+                                return Ok(builtins::interned_type(interp, "PyCapsule"));
+                            }
                             if mo.kind == ap_obj::ObjKind::Opaque
                                 && matches!(mo.name.as_str(), "os.DirEntry" | "os.ScandirIterator")
                             {
@@ -9074,7 +9071,7 @@ fn call_value_inner_impl(
                                                 return Err(raise(
                                                     "ValueError",
                                                     "bytes must be in range(0, 256)",
-                                                ))
+                                                ));
                                             }
                                         }
                                     }
@@ -10554,6 +10551,29 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
+                                    // gh #281: datetime.datetime_CAPI is a
+                                    // PyCapsule in CPython — type(c).__name__
+                                    // == "PyCapsule".
+                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "PyCapsule"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "PyCapsule"));
+                                    }
+                                    // gh #272: sys.monitoring.events is a
+                                    // SimpleNamespace instance in CPython.
+                                    if so.kind == ap_obj::ObjKind::Namespace
+                                        && so.name == "monitoring.events"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "SimpleNamespace",
+                                        ));
+                                    }
+                                    // gh #275: compile() products are CPython
+                                    // code objects — type(c).__name__ == "code".
+                                    if so.kind == ap_obj::ObjKind::Namespace && so.name == "<code>"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "code"));
+                                    }
                                 }
                                 // gh #316: struct.Struct instances report the
                                 // Struct class face (CPython: type(st) is
@@ -11150,12 +11170,13 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
-                    let mut full: Vec<Value> = vec![o
-                        .self_value
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                        .unwrap_or(Value::None)];
+                    let mut full: Vec<Value> = vec![
+                        o.self_value
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ];
                     // gh #260: an object-virtual __format__ BoundMethod rides
                     // the receiver as full[0] AND the func marker carries it
                     // in slice_parts — the marker arm's unbound-shape read
@@ -12087,9 +12108,13 @@ fn call_type_ctor(
             .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
     }
     if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
-        return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
-            || Err(raise("TypeError", format!("'{name}' object is not callable"))),
-        );
+        return crate::builtins_modules::call_native("operator", name, args, kwargs)
+            .unwrap_or_else(|| {
+                Err(raise(
+                    "TypeError",
+                    format!("'{name}' object is not callable"),
+                ))
+            });
     }
     builtins::call_builtin(interp, name, args, kwargs)
 }
@@ -16543,6 +16568,22 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
                         let t = crate::builtins::interned_type(interp, "memoryview");
                         return Some(Ok(t));
+                    }
+                    // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython
+                    // — type(c).__name__ == "PyCapsule".
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "PyCapsule")));
+                    }
+                    // gh #272: sys.monitoring.events is a SimpleNamespace.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "SimpleNamespace",
+                        )));
+                    }
+                    // gh #275: compile() products are code objects.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "code")));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
