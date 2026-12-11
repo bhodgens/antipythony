@@ -2607,6 +2607,11 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" && want == "Struct" {
             return true;
         }
+        // gh #371: struct_time instances ARE instances of time.struct_time
+        // (isinstance(gmtime(), time.struct_time) — the 9-field structseq).
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" && want == "struct_time" {
+            return true;
+        }
         // gh #293 (io ABC band): native stream instances satisfy the io ABC
         // bases by inheritance (CPython: BytesIO ⊂ BufferedIOBase ⊂ IOBase,
         // StringIO/TextIOWrapper ⊂ TextIOBase, FileIO ⊂ RawIOBase, buffered
@@ -3016,6 +3021,42 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     return Ok(interned_type(interp, "type"));
                 }
             }
+            // gh #371: struct_time instances must type as the CACHED
+            // interned "time.struct_time" Type VALUE — the exact object the
+            // time module ns slot carries — so the identity
+            // `type(t) is time.struct_time` holds (a name-based re-mint
+            // produces a fresh Type and breaks `is`). Sits BEFORE the
+            // name-based fallthrough (which returns interned_type(name) —
+            // interned_type DOES cache by name, but under the BARE key
+            // "struct_time", not the dotted slot key).
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                    // gh #371: read the payload off the LIVE module-slot
+                    // object (the identity instance probes answer through
+                    // class_of_value) — the interned cache can hold a
+                    // Type PyObject minted pre-interp (payload None) while
+                    // the slot carries the real one.
+                    if let Some(slot) = crate::importer::sys_modules_get("time") {
+                        if let Value::Obj(mo) = &slot {
+                            if let Some(ns) =
+                                &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner())
+                            {
+                                if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                    let cr = to
+                                        .class_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone();
+                                    if let Some(tr) = cr {
+                                        return Ok(crate::classes::class_value_for_public(&tr));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(interned_type(interp, "time.struct_time"));
+                }
+            }
             if ap_obj::debug_flags::debug_flag(ap_obj::debug_flags::ApxFlag::TDebug) {
                 if let Value::Obj(o) = v {
                     eprintln!(
@@ -3250,8 +3291,7 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     // CPython's 'lock' (3.14 _thread.lock face); vendored
                     // tempfile._once_lock rides this face.
                     "lock" => "lock".to_string(),
-                    "uname_result" | "stat_result" | "statvfs_result" | "struct_time"
-                    | "bytearray"
+                    "uname_result" | "stat_result" | "statvfs_result" | "bytearray"
                     // ppfix-random: Random instances report "Random".
                     | "random.Random" => {
                         if o.name == "random.Random" {
@@ -3451,6 +3491,35 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) => o.type_name(),
                 other => other.type_name().to_string(),
             };
+            // gh #371: struct_time instances resolve through the LIVE time
+            // module slot's payload — the identity source class_of_value
+            // answers through — never the bare name-intern above.
+            if name == "object" {
+                if let Value::Obj(o) = v {
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                        if let Some(slot) = crate::importer::sys_modules_get("time") {
+                            if let Value::Obj(mo) = &slot {
+                                if let Some(ns) = &*mo
+                                    .module_ns
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                {
+                                    if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                        let cr = to
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone();
+                                        if let Some(tr) = cr {
+                                            return Ok(crate::classes::class_value_for_public(&tr));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(interned_type(interp, &name))
         }
         // 02.03b: 3-arg type(name, bases, dict, **kwds) — dynamic class
@@ -6071,6 +6140,28 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         .unwrap_or_else(|p| p.into_inner())
         .get(name)
     {
+        // gh #371: the interned "time.struct_time" Type is minted with a
+        // UserClass-payload CLASS VALUE at creation; on a cache hit return
+        // that SAME class value (identity across probes), not the Type
+        // PyObject wrapper (the two carry different payload arcs).
+        if name == "time.struct_time" {
+            if let Value::Obj(to) = &t {
+                if let Some(cv) = to
+                    .class_ref
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .and_then(|tr| {
+                        tr.class_value
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    })
+                {
+                    return cv;
+                }
+            }
+        }
         return t.clone();
     }
     // Issue #13: the _multibytecodec mixin types need REAL class payloads
@@ -6293,6 +6384,36 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
         if let Value::Obj(to) = &t {
             *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some("<class 'typing._GenericAlias'>".to_string());
+        }
+    }
+    // gh #371: the interned "time.struct_time" Type — stamp __name__ to
+    // the BARE "struct_time" (CPython: type(t).__name__ == "struct_time",
+    // __module__ == "time"; the dotted key only feeds the repr). Without
+    // this the generic dotted-name strip rides a different arm and
+    // __name__ answers the qualified form on some read paths.
+    if name == "time.struct_time" {
+        if let Value::Obj(to) = &t {
+            let _ = to.attrs.lock().unwrap_or_else(|p| p.into_inner()).set(
+                Value::Str(PyString::new("__name__")),
+                Value::Str(PyString::new("struct_time")),
+            );
+        }
+    }
+    // gh #371 (repr face): the CLASS VALUE payload minted from the
+    // TypeRef carries the BARE name; CPython reprs the class object
+    // `<class 'time.struct_time'>` — stamp the payload's repr_text.
+    if name == "time.struct_time" {
+        if let Value::Obj(to) = &t {
+            let tr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(tr) = tr {
+                let cv = ap_obj::classes::make_class_value(tr);
+                if let Value::Obj(co) = &cv {
+                    let mut rep = co.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                    if rep.is_none() {
+                        *rep = Some("<class 'time.struct_time'>".to_string());
+                    }
+                }
+            }
         }
     }
     // Plan 10 S2 slice 3: the weakref ref type is the interned "ref"

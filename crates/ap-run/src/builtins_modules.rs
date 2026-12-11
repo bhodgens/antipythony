@@ -17433,8 +17433,22 @@ fn build_time(_i: &crate::frame::Interpreter) -> Value {
         let _ = ns.set(s("altzone"), i(altz));
         let _ = ns.set(s("timezone"), i(timez));
     }
-    // struct_time constructor marker
-    let _ = ns.set(s("struct_time"), marker("time.struct_time"));
+    // gh #371: struct_time is a TYPE in CPython (the structseq class,
+    // `time.struct_time` answers <class 'time.struct_time'> and
+    // isinstance(time.gmtime(), time.struct_time) is True — against a
+    // marker fn it TypeErrors). The ctor call face rides the same
+    // "time.struct_time" dotted-marker dispatch the marker served;
+    // the type identity face comes from the interned type mint.
+    let st_t = interned_type_pub("time.struct_time");
+    if let Value::Obj(to) = &st_t {
+        // CPython repr(time.struct_time) == "<class 'time.struct_time'>"
+        // (module-qualified; the generic Type arm renders the bare name).
+        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+        if rep.is_none() {
+            *rep = Some("<class 'time.struct_time'>".to_string());
+        }
+    }
+    let _ = ns.set(s("struct_time"), st_t);
     finish(m, ns)
 }
 

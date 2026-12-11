@@ -361,6 +361,30 @@ pub fn type_of(_interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
             }
             cached
         }
+        // gh #371: struct_time instances share ONE TypeRef — the payload
+        // cached on the interned "time.struct_time" Type PyObject (the
+        // module slot value). type_of's generic Opaque fallthrough mints a
+        // fresh object-derived TypeRef per call, so `type(t) is
+        // time.struct_time` failed. Resolve the module slot's class_ref
+        // (identity by construction). Must sit BEFORE the wave-39 arm (an
+        // instance built through the Type-call path carries a class_ref
+        // pointing at a FRESH payload from that call).
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" =>
+        {
+            if let Some(interp) = crate::builtins_modules::current_interp() {
+                let slot = crate::builtins::interned_type(&interp, "time.struct_time");
+                if let Value::Obj(to) = &slot {
+                    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+                    if let Some(t) = cr {
+                        return Some(t);
+                    }
+                }
+            }
+            // fall through to the generic arms when the interned Type has
+            // no payload yet (first touch before any type() probe).
+            None
+        }
         // T2 (wave-39): stream-derived instances are Opaque carrying the
         // user class ref; super()/isinstance must see the user class.
         Value::Obj(o)
@@ -438,6 +462,26 @@ pub fn class_of_value(interp: &Interpreter, v: &Value) -> Option<Arc<TypeRef>> {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
+        }
+        // gh #371: struct_time instances resolve the class VALUE cached on
+        // the interned "time.struct_time" Type PyObject (the module slot
+        // object) — the shared-payload identity `type(t) is
+        // time.struct_time` requires. Sits BEFORE the wave-39 arm (the
+        // Type-call construction route stamps a FRESH class_ref per ctor).
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" => {
+            if let Some(slot) = crate::importer::sys_modules_get("time") {
+                if let Value::Obj(mo) = &slot {
+                    if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                        if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                            let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            if cr.is_some() {
+                                return cr;
+                            }
+                        }
+                    }
+                }
+            }
+            None
         }
         // gh #344: the _ctypes C-TYPE markers carry a CACHED class_ref (the
         // synthesized payload base_type_ref mints) — type(Structure) reads

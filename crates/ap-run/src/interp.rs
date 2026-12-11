@@ -7572,6 +7572,39 @@ fn call_value_inner_impl(
                     }
                     if o.name == "type" {
                         if let Some(Value::Obj(mo)) = args.first() {
+                            // gh #371: type(struct_time instance) returns the
+                            // interned "time.struct_time" Type VALUE — the
+                            // exact object the time module ns slot carries —
+                            // so `type(t) is time.struct_time` holds
+                            // (mirrors the struct.Struct arm below).
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time" {
+                                // gh #371: resolve through the LIVE module
+                                // slot's payload (class_of_value's identity
+                                // source) — the interned cache can hold a
+                                // different Type PyObject than the slot.
+                                if let Some(slot) = crate::importer::sys_modules_get("time") {
+                                    if let Value::Obj(mo2) = &slot {
+                                        if let Some(ns) = &*mo2
+                                            .module_ns
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                        {
+                                            if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                                let cr = to
+                                                    .class_ref
+                                                    .read()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .clone();
+                                                if let Some(tr) = cr {
+                                                    return Ok(crate::classes::class_value_for_public(&tr));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(builtins::interned_type(interp, "time.struct_time"));
+                            }
+
                             // gh #316: struct.Struct instances report the
                             // Struct class face (CPython: type(st).__name__
                             // == "Struct", __module__ == "_struct", repr
@@ -7680,6 +7713,15 @@ fn call_value_inner_impl(
                                     .unwrap_or_else(|| "Thread".to_string());
                                 return Ok(builtins::interned_type(interp, &cls));
                             }
+                            // gh #371: struct_time instances answer the LIVE
+                            // slot-payload class value (identity with
+                            // t.__class__) — BEFORE the A-3 name-intern list.
+                            if so.kind == ap_obj::ObjKind::Opaque && so.name == "struct_time" {
+                                if let Some(t) = struct_time_slot_class_value(interp) {
+                                    return Ok(t);
+                                }
+                                return Ok(builtins::interned_type(interp, "time.struct_time"));
+                            }
                             // A-3 item 5: opaque native result records report
                             // their own name (type(os.uname()) == "uname_result";
                             // stat_result too; A-4: bytearray).
@@ -7689,7 +7731,6 @@ fn call_value_inner_impl(
                                     "uname_result"
                                         | "stat_result"
                                         | "statvfs_result"
-                                        | "struct_time"
                                         | "bytearray"
                                         // gh #249 (S2 restore): type(mv) is memoryview.
                                         | "memoryview"
@@ -10999,6 +11040,21 @@ fn call_value_inner_impl(
                     if t.name == "type" && !t.flags.builtin_exc && t.bases.len() == 1 {
                         if let Some(subject) = args.first() {
                             if args.len() == 1 {
+                                // gh #371: type(struct_time instance) — the
+                                // LIVE slot-payload class value (identity with
+                                // t.__class__) BEFORE every other face.
+                                if let Some(r) =
+                                    struct_time_slot_class_value_2(interp, args)
+                                {
+                                    return r;
+                                }
+                                // FALLBACK: the class_of_value path (the same
+                                // read t.__class__ answers through) — covers
+                                // the case where the slot lookup itself hasn't
+                                // been primed yet.
+                                if let Some(t) = crate::classes::class_of_value(interp, subject) {
+                                    return Ok(crate::classes::class_value_for_public(&t));
+                                }
                                 // gh #228: NamedTuple-kind instances with a
                                 // USER class payload (namedtuple subclasses —
                                 // platform.uname_result) return the REAL
@@ -11449,7 +11505,9 @@ fn call_value_inner_impl(
                                                             "uname_result"
                                                                 | "stat_result"
                                                                 | "statvfs_result"
-                                                                | "struct_time"
+                                                                // gh #371: struct_time identity
+                                                                // rides the slot-payload arm —
+                                                                // never the bare name-intern.
                                                                 | "bytearray"
                                                                 // ppfix-random: Random
                                                                 // instances report
@@ -12320,6 +12378,26 @@ fn call_type_ctor(
         return crate::builtins_modules::call_itertools("starmap", args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
     }
+    // gh #371: time.struct_time is a TYPE (the structseq class) whose
+    // interned "time.struct_time" Type CALLS as the ctor — same posture
+    // as the starmap arm above. Route through the time surface (the
+    // "struct_time" arm of call_time mints the 9-field instance; also
+    // keep the plain-marker dispatch alive for callers holding the old
+    // dotted marker).
+    if name == "time.struct_time" || name == "struct_time" {
+        return crate::builtins_modules::call_time("struct_time", args, kwargs)
+            .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #371: type(x) with x a struct_time instance — the interned
+    // `type` object's call route lands here (call_type_ctor("type")) and
+    // the generic fallthrough answers `object`. Resolve through the LIVE
+    // time module slot's payload (the identity source instance probes
+    // answer through).
+    if name == "type" {
+        if let Some(r) = struct_time_slot_class_value_2(interp, args) {
+            return r;
+        }
+    }
     // gh #292: operator.attrgetter/itemgetter/methodcaller are C TYPES;
     // the interned bare-name Types CALL as factories.
     if matches!(name, "attrgetter" | "itemgetter" | "methodcaller") {
@@ -12774,6 +12852,25 @@ fn call_type_ctor(
             });
     }
     builtins::call_builtin(interp, name, args, kwargs)
+}
+
+/// gh #371: type(x) with x a struct_time instance — the call_type_ctor
+/// "type" arm's generic fallthrough lands in builtin_type's name-matching
+/// (which answers `object` for the Opaque). Resolve through the LIVE time
+/// module slot's payload (the identity source the __class__ read answers
+/// through) BEFORE the fallthrough.
+fn struct_time_slot_class_value_2(interp: &Arc<Interpreter>, args: &[Value]) -> Option<EResult> {
+    let Value::Obj(mo) = args.first()? else { return None };
+    if !(mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time") {
+        return None;
+    }
+    let slot = crate::importer::sys_modules_get("time")?;
+    let Value::Obj(mo2) = &slot else { return None };
+    let ns = mo2.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+    let ns = ns.as_ref()?;
+    let Value::Obj(to) = ns.get_str("struct_time")? else { return None };
+    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+    Some(Ok(crate::classes::class_value_for_public(&cr)))
 }
 
 /// Class-1b (gh #327): the itertools names minted as interned Types whose
@@ -16806,6 +16903,18 @@ fn user_compare(
     None
 }
 
+/// gh #371: the class VALUE carried by the LIVE time module's struct_time
+/// slot (the shared-payload identity source). None = slot/payload absent.
+fn struct_time_slot_class_value(interp: &Arc<Interpreter>) -> Option<Value> {
+    let slot = crate::importer::sys_modules_get("time")?;
+    let Value::Obj(mo) = &slot else { return None };
+    let ns = mo.module_ns.lock().unwrap_or_else(|p| p.into_inner());
+    let ns = ns.as_ref()?;
+    let Value::Obj(to) = ns.get_str("struct_time")? else { return None };
+    let cr = to.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+    Some(crate::classes::class_value_for_public(&cr))
+}
+
 fn class_protocol_builtin(
     interp: &Arc<Interpreter>,
     name: &str,
@@ -17162,6 +17271,35 @@ fn class_protocol_builtin(
             if args.len() >= 3 {
                 return Some(builtins::call_builtin(interp, "type", args, kwargs));
             }
+            // gh #371: type(struct_time instance) — resolve through the
+            // LIVE time module slot's payload (the identity source the
+            // __class__ read answers through). FIRST, before every other
+            // face.
+            if let Some(Value::Obj(mo)) = args.first() {
+                if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct_time" {
+                    if let Some(slot) = crate::importer::sys_modules_get("time") {
+                        if let Value::Obj(mo2) = &slot {
+                            if let Some(ns) = &*mo2
+                                .module_ns
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                            {
+                                if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                    let cr = to
+                                        .class_ref
+                                        .read()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone();
+                                    if let Some(tr) = cr {
+                                        return Some(Ok(crate::classes::class_value_for_public(&tr)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some(Ok(crate::builtins::interned_type(interp, "time.struct_time")));
+                }
+            }
             // 02.08-full part 1: values whose __class__ differs from the
             // static type name (named native iterators → "count" etc).
             if let Some(vv) = args.first() {
@@ -17176,6 +17314,40 @@ fn class_protocol_builtin(
                     // check BEFORE the generic fallthroughs.
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "random.Random" {
                         return Some(Ok(crate::builtins::interned_type(interp, "Random")));
+                    }
+                    // gh #371: type(struct_time instance) is the interned
+                    // "time.struct_time" Type VALUE — the exact object the
+                    // time module ns slot carries — so the identity
+                    // `type(t) is time.struct_time` holds. FIRST, before
+                    // the struct_time name-match arm further down.
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                        // resolve through the LIVE slot payload (identity
+                        // with t.__class__); interned_type can hold a
+                        // payload-less pre-interp Type PyObject.
+                        if let Some(slot) = crate::importer::sys_modules_get("time") {
+                            if let Value::Obj(mo2) = &slot {
+                                if let Some(ns) = &*mo2
+                                    .module_ns
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                {
+                                    if let Some(Value::Obj(to)) = ns.get_str("struct_time") {
+                                        let cr = to
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone();
+                                        if let Some(tr) = cr {
+                                            return Some(Ok(crate::classes::class_value_for_public(&tr)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "time.struct_time",
+                        )));
                     }
                     // gh #212: scandir entries/iterators are Opaque
                     // "os.DirEntry"/"os.ScandirIterator" shells — type(e) is
@@ -17290,6 +17462,16 @@ fn class_protocol_builtin(
                                 Some("<class 'typing.Union'>".to_string());
                         }
                         return Some(Ok(t));
+                    }
+                    // gh #371: type(struct_time instance) is the interned
+                    // "time.struct_time" Type VALUE — the exact object the
+                    // time module ns slot carries — so the identity
+                    // `type(t) is time.struct_time` holds.
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "time.struct_time",
+                        )));
                     }
                     // 02.08 gap re-verify (issue #19): type(C[int]) is
                     // typing._GenericAlias (CPython: parameterized user
@@ -17575,6 +17757,14 @@ fn class_protocol_builtin(
                     };
                     let t = crate::builtins::interned_type(interp, tname);
                     return Some(Ok(t));
+                }
+                // gh #371: struct_time rides the slot-payload identity arm —
+                // never the bare name-intern above.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                    if let Some(t) = struct_time_slot_class_value(interp) {
+                        return Some(Ok(t));
+                    }
+                    return Some(Ok(crate::builtins::interned_type(interp, "time.struct_time")));
                 }
             }
             match crate::classes::class_of_value(interp, v) {
@@ -19674,6 +19864,15 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
             {
                 let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                 return Ok(Some(crate::builtins::interned_type(interp, &bare)));
+            }
+            // gh #371: struct_time instances answer __class__ with the
+            // interned "time.struct_time" Type VALUE (the module slot
+            // object) — the t.__class__ is time.struct_time identity.
+            if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct_time" {
+                return Ok(Some(crate::builtins::interned_type(
+                    interp,
+                    "time.struct_time",
+                )));
             }
         }
         // 02.08 gap re-verify (issue #19): alias placeholders answer
