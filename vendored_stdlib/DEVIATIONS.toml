@@ -1335,6 +1335,22 @@ deviated_sha256 = "073a27ffbf59e60e985b8218bb12c31c50d3e222cdc0a23f9552f8c63ba65
 note = "T1 chain: Context attribute surface"
 
 [[file]]
+path = "dbm/__init__.py"
+upstream_path = "dbm/__init__.py"
+status = "pristine"
+upstream_sha256 = "64576a77d107294ffcb7be37049c2bedb6b61d102526d31e5ca1d8d5aa138459"
+deviated_sha256 = "64576a77d107294ffcb7be37049c2bedb6b61d102526d31e5ca1d8d5aa138459"
+note = ""
+
+[[file]]
+path = "dbm/dumb.py"
+upstream_path = "dbm/dumb.py"
+status = "pristine"
+upstream_sha256 = "7e18577a32d85827efd72c5da14709b9f3fb7fe0eed86abf74b5f6df54acecb3"
+deviated_sha256 = "7e18577a32d85827efd72c5da14709b9f3fb7fe0eed86abf74b5f6df54acecb3"
+note = ""
+
+[[file]]
 path = "defusedxml/ElementTree.py"
 upstream_path = ""
 status = "deviated"
@@ -3447,6 +3463,14 @@ deviated_sha256 = "a0815d3f23dc95d534a6d8558c3a9164c73466ef9b722a0cd8204b718b2ec
 note = "antipythony deviation shim with no CPython counterpart: inert service_identity.pyopenssl extract_from_certificate (returns []); twisted _sslverify chain (wave-110)."
 
 [[file]]
+path = "shelve.py"
+upstream_path = "shelve.py"
+status = "pristine"
+upstream_sha256 = "6a10724762dea768c4348bcf8f829cea8cf683c8bef2cb5874cd0583c59cc80e"
+deviated_sha256 = "6a10724762dea768c4348bcf8f829cea8cf683c8bef2cb5874cd0583c59cc80e"
+note = ""
+
+[[file]]
 path = "shlex.py"
 upstream_path = "shlex.py"
 status = "pristine"
@@ -3796,6 +3820,14 @@ upstream_path = "weakref.py"
 status = "pristine"
 upstream_sha256 = "5e5f727a19a858cb4c56dbaf3e0a138ded02fb954a9a58a840a0764216ae9522"
 deviated_sha256 = "5e5f727a19a858cb4c56dbaf3e0a138ded02fb954a9a58a840a0764216ae9522"
+note = ""
+
+[[file]]
+path = "wave.py"
+upstream_path = "wave.py"
+status = "pristine"
+upstream_sha256 = "9b2249d6e3d0d1b2cbc183f59ca301cdfeb34f1b022f8712bf0318c2618a4edd"
+deviated_sha256 = "9b2249d6e3d0d1b2cbc183f59ca301cdfeb34f1b022f8712bf0318c2618a4edd"
 note = ""
 
 [[file]]
