@@ -124,6 +124,12 @@ pub struct PyObject {
     /// For BoundMethod: the class whose dict the function was found in
     /// (zero-arg super() start-class, S-03-17/18).
     pub method_owner: Mutex<Option<std::sync::Weak<crate::classes::TypeObject>>>,
+    /// gh #365 F2 (W5): typed native payload slot for builtin objects that
+    /// carry opaque Rust state (the hashlib live-hasher cores). Lives and
+    /// dies with the object — no side tables, no address-keyed maps, no
+    /// reference cycles (the payload must NOT hold a strong Gc back to this
+    /// object; Weak handles are the contract). None on every other object.
+    pub native_state: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl Drop for PyObject {
@@ -164,6 +170,7 @@ impl PyObject {
             type_ref: RwLock::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
+            native_state: Mutex::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o
@@ -201,6 +208,7 @@ impl PyObject {
             type_ref: RwLock::new(None),
             descr_kind: Mutex::new(None),
             method_owner: Mutex::new(None),
+            native_state: Mutex::new(None),
         });
         crate::gc_gate::gc_register_pub(&Value::Obj(o.clone()));
         o

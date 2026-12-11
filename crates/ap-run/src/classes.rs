@@ -2759,6 +2759,7 @@ pub fn bind_function_owned(f: &Value, receiver: Value, owner: Option<&Arc<TypeRe
                 type_ref: std::sync::RwLock::new(None),
                 descr_kind: std::sync::Mutex::new(None),
                 method_owner: std::sync::Mutex::new(owner.map(std::sync::Arc::downgrade)),
+                native_state: std::sync::Mutex::new(None),
             };
             let mo = ap_obj::int::Gc::new(m);
             return Value::Obj(mo);

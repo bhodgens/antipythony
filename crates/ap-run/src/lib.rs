@@ -40,6 +40,9 @@ pub mod classes;
 // the opt-in `crypto-ffi` feature (macOS CommonCrypto / native OpenSSL);
 // default + wasm keep pure-Rust sha2/md-5.
 pub mod crypto_backend;
+// gh #365 F2 (W5): incremental EVP-style hasher cores riding the PyObject
+// native_state payload (compress-at-ctor/update; O(1) digest reads).
+pub mod hasher_core;
 // SHA256H-KERNEL leaf: direct FEAT_SHA256 NEON sha256 kernel (opt-in via
 // AP_SHA256_KERNEL=1; CommonCrypto binding stays the default — measured
 // verdict is NO-WIN, see the module doc).

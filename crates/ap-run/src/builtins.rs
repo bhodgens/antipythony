@@ -6493,6 +6493,45 @@ pub fn builtin_dir(interp: &Interpreter, args: &[Value]) -> BResult {
 /// Per-type dir() surface (v0 approximation: enough for the corpus's
 /// `len(dir(int)) > 10` / `"append" in dir(list)` shape checks).
 fn dir_surface(v: &Value) -> Vec<String> {
+    // gh #365 F2 (W5): hashlib HASH instances answer CPython's public face
+    // (dir(hashlib.sha256()) minus dunders == these seven names, probed
+    // 3.14.7). Without the arm the generic Opaque fallthrough lists nothing
+    // — and the private <data>/<alg> bookkeeping attrs must NOT leak, so a
+    // plain attrs listing was not an option.
+    if let Value::Obj(o) = v {
+        if o.kind == ap_obj::ObjKind::Opaque
+            && o.name.ends_with("_HASH")
+            && o.name != "hmacobj_HASH"
+        {
+            // gh #365 F2: blake2 HASH objects carry the four CPython
+            // _blake2 module constants on the instance face (probed 3.14.7:
+            // dir() shows MAX_DIGEST_SIZE/MAX_KEY_SIZE/PERSON_SIZE/SALT_SIZE).
+            if o.name.starts_with("blake2") {
+                return dir_table(&[
+                    "MAX_DIGEST_SIZE",
+                    "MAX_KEY_SIZE",
+                    "PERSON_SIZE",
+                    "SALT_SIZE",
+                    "block_size",
+                    "copy",
+                    "digest",
+                    "digest_size",
+                    "hexdigest",
+                    "name",
+                    "update",
+                ]);
+            }
+            return dir_table(&[
+                "block_size",
+                "copy",
+                "digest",
+                "digest_size",
+                "hexdigest",
+                "name",
+                "update",
+            ]);
+        }
+    }
     // 02.04: user classes list their MRO dicts (unittest.getTestCaseNames
     // discovers test methods through dir()).
     if let Value::Obj(o) = v {
