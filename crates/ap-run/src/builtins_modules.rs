@@ -25207,8 +25207,17 @@ pub fn call_binascii(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> 
             // and routes through the NEON bulk + exact scalar error arms.
             "hexlify" | "b2a_hex" => {
                 const BPS_DEFAULT: i64 = 0;
-                let data = match required(args, name)? {
-                    Value::Bytes(b) => (**b).clone(),
+                // gh #369 (D1): zero-copy input borrow — the old
+                // `(**b).clone()` memcpy'd the whole 48KiB buffer before the
+                // kernel started (macOS sample: call_binascii -> Vec Clone
+                // -> memmove = 4.3% of the route, ~1.15us @48KiB). CPython
+                // reads the Py_buffer in place; hexlify_impl already takes
+                // &[u8] and every pre-kernel use is read-only, so the
+                // borrow is allocation-side only (diff_hex 1976-row gate
+                // stays byte-clean by construction). Non-Bytes faces keep
+                // their exact TypeError texts.
+                let data: &[u8] = match required(args, name)? {
+                    Value::Bytes(b) => &**b,
                     Value::Str(_) => {
                         return Err(raise(
                             "TypeError",
