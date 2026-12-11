@@ -31116,15 +31116,31 @@ pub fn call_builtin_values(
                         // updates module __dict__ with a members dict that
                         // can alias it) and every unittest/mock/inspect/
                         // dataclasses probe timing out at 240s.
+                        // gh #359 FB2: both branches now BUFFER into the
+                        // bulk face (hash per element, store in one batch).
+                        // Byte-exactness vs the old per-store loop: set()
+                        // errors were DISCARDED (`let _ =`), so an
+                        // unhashable source key was silently skipped —
+                        // mirrored by skipping hash failures here; the
+                        // fresh-buffer-then-flush order preserves first-
+                        // key-kept + insertion order, and the source never
+                        // mutates mid-iteration (borrow held / snapshot
+                        // taken), so a single flush is equivalent.
+                        let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                         if std::ptr::eq(Arc::as_ptr(&o), Arc::as_ptr(d)) {
                             for (k, v) in o.items() {
-                                let _ = d.set(k, v);
+                                if let Ok(h) = PyDict::hash_key(&k) {
+                                    pairs.push((k, v, h));
+                                }
                             }
                         } else {
                             o.foreach(|k, v| {
-                                let _ = d.set(k.clone(), v.clone());
+                                if let Ok(h) = PyDict::hash_key(k) {
+                                    pairs.push((k.clone(), v.clone(), h));
+                                }
                             });
                         }
+                        d.insert_many_hashed(pairs);
                     }
                     Some(other) if dict_like_mapping(&other) => {
                         // CPython update(mapping): keys() + __getitem__

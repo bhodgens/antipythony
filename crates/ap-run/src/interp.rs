@@ -13659,6 +13659,15 @@ fn run_comp(
     let mut list_out = Vec::new();
     let set_out = ap_obj::PySet::new();
     let dict_out = PyDict::new();
+    // gh #359 FB2: the dict-comp store buffer. The leaf element routes
+    // (key, value) through PyDict::hash_key at ELEMENT time (unhashable
+    // errors keep CPython's raise-before-store ordering — the exact same
+    // py_hash call `set` makes) and lands here; the recursion unwinds to
+    // run_comp, which flushes the whole stream through the bulk face:
+    // one lock, one entries.reserve, one epoch bump for the build.
+    // Clause order/append order inside the buffer is the store order of
+    // the old per-element `set` loop, so insertion order is unchanged.
+    let mut dict_build: Vec<(Value, Value, i64)> = Vec::new();
     let comp_frame = Arc::new(comp_frame);
     run_comp_clauses(
         interp,
@@ -13675,7 +13684,11 @@ fn run_comp(
         &dict_out,
         None,
         false,
+        &mut dict_build,
     )?;
+    if matches!(kind, CompKind::Dict) && !dict_build.is_empty() {
+        dict_out.insert_many_hashed(std::mem::take(&mut dict_build));
+    }
     Ok(match kind {
         CompKind::List => Value::List(PyList::from_vec(list_out)),
         CompKind::Set => Value::Set(set_out),
@@ -13716,6 +13729,9 @@ fn run_comp_clauses_into(
         &dict_out,
         pre_iter,
         genexp_yield,
+        // kind is List here (genexp sink): the dict leaf is unreachable,
+        // the buffer stays empty (gh #359 FB2 plumbing).
+        &mut Vec::new(),
     )?;
     sink.append(&mut out);
     Ok(())
@@ -13754,6 +13770,10 @@ fn run_comp_clauses(
     dict_out: &PyDict,
     pre_iter: Option<u64>,
     genexp_yield: bool,
+    // gh #359 FB2: the dict-comp store buffer (see run_comp). None for
+    // non-dict kinds — the leaf only routes to the bulk face when the
+    // kind is Dict; every other sink keeps its old in-place append.
+    dict_build: &mut Vec<(Value, Value, i64)>,
 ) -> Result<(), Flow> {
     if ci == clauses.len() {
         let e = eval_expr(interp, cf, elt, reg)?;
@@ -13775,7 +13795,28 @@ fn run_comp_clauses(
             CompKind::Set => set_out.add(e).map_err(Flow::from_py)?,
             CompKind::Dict => {
                 let v = eval_expr(interp, cf, val.expect("dict comp value"), reg)?;
-                dict_out.set(e, v).map_err(Flow::from_py)?;
+                // gh #359 FB2: SCALAR-KEY GATE + deferred bulk store.
+                // Scalar keys (int/str/bytes/float/bool/None/Ellipsis)
+                // have pure, element-time-independent hashes AND static
+                // eq verdicts — hash AT THE ELEMENT (same py_hash call
+                // set() makes) and buffer; run_comp flushes the whole
+                // build through insert_many_hashed (one lock / one
+                // entries.reserve / one epoch). Any other key shape
+                // (Obj payloads, tuple-with-Obj) could observe user-code
+                // payload drift between the deferred probe and the old
+                // element-time probe — flush the buffered prefix FIRST
+                // (store order preserved: prefix landed before this key
+                // in the old loop too) and take the per-store `set`
+                // VERBATIM (its hash_of error text/order unchanged).
+                if PyDict::bulk_key_safe(&e) {
+                    let h = PyDict::hash_key(&e).map_err(Flow::from_py)?;
+                    dict_build.push((e, v, h));
+                } else {
+                    if !dict_build.is_empty() {
+                        dict_out.insert_many_hashed(std::mem::take(dict_build));
+                    }
+                    dict_out.set(e, v).map_err(Flow::from_py)?;
+                }
             }
         }
         return Ok(());
@@ -13843,6 +13884,7 @@ fn run_comp_clauses(
                 dict_out,
                 pre_iter,
                 genexp_yield,
+                dict_build,
             )?;
         }
     }
