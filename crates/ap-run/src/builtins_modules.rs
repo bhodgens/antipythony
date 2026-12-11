@@ -28462,7 +28462,12 @@ fn attrs_pop_data(recv: &Gc<PyObject>) -> Option<Value> {
 /// cache keys ride the attrs dict under "<hm:op>" sentinels; every existing
 /// lookup branch on native_attr keys off the PUBLIC names, so the sentinel
 /// keys stay inert (vars() on a hasher is a pre-existing documented
-/// divergence — CPython's HASH has no __dict__).
+/// divergence — CPython's HASH has no __dict__). DOCUMENTED trade-off of
+/// the (owner-directed) cache: `h.digest is h.digest` answers True on the
+/// hash object where CPython mints fresh per access and answers False.
+/// No differential pin asserts bound-method identity, and the P05 fixed
+/// cost demanded one mint per (object, op) — the divergence is confined to
+/// `is` on transient method reads.
 fn bound_hasher_marker(recv: &Gc<PyObject>, op: &str) -> Value {
     let cache_key = format!("<hm:{op}>");
     {
