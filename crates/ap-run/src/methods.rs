@@ -3,9 +3,9 @@
 //! (`__len__`, `__bool__`, `__str__`, `__repr__` — the V048/V050/V066/f12
 //! surface; the full class model is 02.03).
 
+use crate::Flow;
 use crate::exc_hier::ExceptionValue;
 use crate::frame::Interpreter;
-use crate::Flow;
 
 use ap_obj::int::{Gc, Int};
 use ap_obj::dict::PyDict;
@@ -55,11 +55,7 @@ pub fn slice_indices(
             if v < 0 {
                 (v + len).max(if step < 0 { -1 } else { 0 })
             } else if v > len {
-                if step < 0 {
-                    len - 1
-                } else {
-                    len
-                }
+                if step < 0 { len - 1 } else { len }
             } else {
                 v
             }
@@ -77,11 +73,7 @@ pub fn slice_indices(
             if v < 0 {
                 (v + len).max(if step < 0 { -1 } else { 0 })
             } else if v > len {
-                if step < 0 {
-                    len - 1
-                } else {
-                    len
-                }
+                if step < 0 { len - 1 } else { len }
             } else {
                 v
             }
@@ -1025,7 +1017,11 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                     .and_then(|w| w.upgrade());
                 match tr {
                     Some(t) => Some(t),
-                    None => o.class_ref.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                    None => o
+                        .class_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
                 }
             } {
                 if let Some((gf, gowner)) = t.lookup_with_owner("__getitem__") {
@@ -1036,10 +1032,8 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push((gowner, obj.clone(), false));
-                            let r = crate::interp::call_value_pub3(
-                                &gf,
-                                &[obj.clone(), key.clone()],
-                            );
+                            let r =
+                                crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                             interp
                                 .super_stack
                                 .lock()
@@ -1047,10 +1041,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .pop();
                             return r;
                         }
-                        return crate::interp::call_value_pub3(
-                            &gf,
-                            &[obj.clone(), key.clone()],
-                        );
+                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                     }
                 }
             }
@@ -1323,10 +1314,8 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push((gowner, obj.clone(), false));
-                            let r = crate::interp::call_value_pub3(
-                                &gf,
-                                &[obj.clone(), key.clone()],
-                            );
+                            let r =
+                                crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                             interp
                                 .super_stack
                                 .lock()
@@ -1334,10 +1323,7 @@ pub fn subscript_get(obj: &Value, key: &Value) -> MResult {
                                 .pop();
                             return r;
                         }
-                        return crate::interp::call_value_pub3(
-                            &gf,
-                            &[obj.clone(), key.clone()],
-                        );
+                        return crate::interp::call_value_pub3(&gf, &[obj.clone(), key.clone()]);
                     }
                 }
             }
@@ -2117,10 +2103,7 @@ pub fn call_method_kw(
     // kwargs previously fell through call_method (positional-only) and
     // `delete` was silently IGNORED (every string got quoted). Merge the
     // delete kwarg positionally.
-    if name == "translate"
-        && matches!(obj, Value::Bytes(_) | Value::Str(_))
-        && !kwargs.is_empty()
-    {
+    if name == "translate" && matches!(obj, Value::Bytes(_) | Value::Str(_)) && !kwargs.is_empty() {
         let mut merged: Vec<Value> = args.to_vec();
         for (k, v) in kwargs {
             if k == "delete" {
@@ -3329,6 +3312,16 @@ pub fn call_method(
             // the `in` operator is now by construction).
             Some(crate::interp::contains(k, obj).map(Value::Bool))
         }
+        // gh #283: set/frozenset bound __contains__ (difflib's
+        // `isbjunk = self.bjunk.__contains__` Shape) had NO call arm —
+        // the bound marker fell through and the call died
+        // "'NoneType' object is not callable". Same membership engine
+        // as the `in` op (the Set arm: identity + NaN + rich-compare
+        // fallback).
+        (Value::Set(_), "__contains__") | (Value::Frozen(_), "__contains__") => {
+            let k = one_arg(args)?;
+            Some(crate::interp::contains(k, obj).map(Value::Bool))
+        }
         (Value::List(l), "__len__") => Some(Ok(Value::Int(ap_obj::Int::from_i64(l.len() as i64)))),
         // gh #277 (en-route): bound dunder CALLS on builtin values —
         // l.__iter__() returned None (no arm), so dict(section) via the
@@ -3950,9 +3943,15 @@ pub fn first_unhashable_type(key: &Value) -> Option<String> {
 /// bit-identical to `d.get(&k).unwrap_or(dv)` (same probe, same answer);
 /// the raise is the only behavioral change. ap_obj::PyException::unhashable_dict_key
 /// formats the exact CPython text.
-pub fn dict_get_terminal(d: &ap_obj::dict::PyDict, key: &Value, default: &Value) -> Result<Value, Flow> {
+pub fn dict_get_terminal(
+    d: &ap_obj::dict::PyDict,
+    key: &Value,
+    default: &Value,
+) -> Result<Value, Flow> {
     match ap_obj::ops::hash(key) {
-        Ok(h) => Ok(d.get_hashed(key, h as u64).unwrap_or_else(|| default.clone())),
+        Ok(h) => Ok(d
+            .get_hashed(key, h as u64)
+            .unwrap_or_else(|| default.clone())),
         Err(e) if e.class == "TypeError" => {
             let inner = first_unhashable_type(key).unwrap_or_else(|| key_type_name(key));
             Err(raise(

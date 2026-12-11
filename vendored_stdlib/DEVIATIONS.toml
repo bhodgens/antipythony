@@ -1,6 +1,6 @@
 # Provenance manifest for vendored_stdlib/ (robustness-ci 03.02).
 #
-# One [[file]] entry per tracked vendored file:
+# One  entry per tracked vendored file:
 #   path              file relative to vendored_stdlib/ (slash-separated)
 #   upstream_path     file relative to CPython 3.14.7 Lib/ ("" = no counterpart)
 #   status            pristine | deviated
@@ -22,7 +22,6 @@ upstream_sha256 = ""
 deviated_sha256 = "40673c10d48e9ffb679ed2e3f2b7b76d8f32af327567eea046dfecd0cf1783a2"
 note = "antipythony shim with no CPython counterpart: pyOpenSSL.SSL constant surface (Error, TLS method/OP_* flags) for the twisted import chain; the file:// gate performs no TLS (4b228b8)."
 
-
 [[file]]
 path = "OpenSSL/__init__.py"
 upstream_path = ""
@@ -30,7 +29,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "942d7f962bd2c03f8c30a92949cb8746ed05036ea04a60c34193c83cec890332"
 note = "antipythony shim with no CPython counterpart: pyOpenSSL package namespace stub re-exporting the SSL/version/crypto/_util shim modules (4b228b8)."
-
 
 [[file]]
 path = "OpenSSL/_util.py"
@@ -40,7 +38,6 @@ upstream_sha256 = ""
 deviated_sha256 = "622fd66cc41d898a742627f4e837e8242b74c58a40d5118fca38e2ee4a24c4b8"
 note = "antipythony shim with no CPython counterpart: inert lib object and byte/text string helpers for the pyOpenSSL import chain (4b228b8)."
 
-
 [[file]]
 path = "OpenSSL/crypto.py"
 upstream_path = ""
@@ -48,7 +45,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "d702c197268af3c6efe02fca97759597b36b2f8db7880973dad715d3c448af07"
 note = "antipythony shim with no CPython counterpart: pyOpenSSL.crypto constant/inert surface (FILETYPE_*, X509/PKey stubs, load_certificate/load_privatekey); no certificate work happens in the gate (4b228b8)."
-
 
 [[file]]
 path = "OpenSSL/version.py"
@@ -58,7 +54,6 @@ upstream_sha256 = ""
 deviated_sha256 = "d7f916abfa0823646ce4d66290456bbc48aa28aa9d9a2d54c2ee60b49ece90ff"
 note = "antipythony shim with no CPython counterpart: constant pyOpenSSL version strings ('23.0.0') for import-time probes (4b228b8)."
 
-
 [[file]]
 path = "__future__.py"
 upstream_path = "__future__.py"
@@ -66,14 +61,6 @@ status = "pristine"
 upstream_sha256 = "981d4c398849f9ebcab72300d9c1fe288fd6d7f28957b3b3fa3a493a5836d95c"
 deviated_sha256 = "981d4c398849f9ebcab72300d9c1fe288fd6d7f28957b3b3fa3a493a5836d95c"
 note = ""
-
-
-[[file]]
-path = "_aix_support.py"
-upstream_path = "_aix_support.py"
-status = "pristine"
-upstream_sha256 = "0982f187c62fbfc1e8d368c8eb4104b56df71009a6b2823565a699e7b4cd945c"
-deviated_sha256 = "0982f187c62fbfc1e8d368c8eb4104b56df71009a6b2823565a699e7b4cd945c"
 
 [[file]]
 path = "_ast.py"
@@ -83,7 +70,6 @@ upstream_sha256 = ""
 deviated_sha256 = "b826e312be1c21c280d79f181f4a414d1dfcf853e351dc6d23be69d1f5a68d88"
 note = "antipythony shim: native bridge module (class hierarchy + from_native dict→AST converter consumed by compile(PyCF_ONLY_AST)). W114: adds AST._field_types (ASDL list-typed fields) and per-class _optional_fields (ASDL `?` fields) so ast.dump matches CPython omit semantics; no CPython Lib/_ast.py counterpart to hash."
 
-
 [[file]]
 path = "_ast_unparse.py"
 upstream_path = "_ast_unparse.py"
@@ -91,7 +77,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "d13f71f55587db8acdd97f1c08f71bb21eb18ee5f0b4da24676a756d5135b5fa"
 note = "s023 ast.unparse surface (NEXT-0208f/02resid-b): unparse output byte-exact vs CPython 3.14.7 with our AST shapes; drift documented, byte-exactness gate lives in the stdlib slice"
-
 
 [[file]]
 path = "_collections_abc.py"
@@ -101,7 +86,6 @@ upstream_sha256 = "50b68b76687edc29824e5d735914b9c9ebb5145b663ba4ab7fce273283356
 deviated_sha256 = "38466d74540d9e77f39c6dfd77d6a3c8e519e683d24a2327b32e626ddc2e7ed6"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): ~80 lines - binding shims for registry/ABC machinery our runtime exposes differently. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 wrapped the bare Set/MutableSet/Mapping/KeysView/ItemsView/ValuesView/MutableMapping concrete-register probes in try/except RuntimeError (legacy name-Type register probe mis-fires in our runtime)."
 
-
 [[file]]
 path = "_collections_abc_append.py"
 upstream_path = ""
@@ -109,7 +93,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "8a9874ae92bed055bb69aad8394d7b0665bf06b6e197399ca80f7033955c65b6"
 note = "antipythony helper with no CPython counterpart: one-line T1-d patch marker file (4b228b8)."
-
 
 [[file]]
 path = "_collections_userdict_shim.py"
@@ -119,7 +102,6 @@ upstream_sha256 = ""
 deviated_sha256 = "2035e9792fd1a26442830decbac851737252e1ab83974e0051b87727229a42ba"
 note = "antipythony helper with no CPython counterpart: one-line placeholder superseded by the collections.py shim (4b228b8)."
 
-
 [[file]]
 path = "_compat_pickle.py"
 upstream_path = "_compat_pickle.py"
@@ -127,7 +109,6 @@ status = "pristine"
 upstream_sha256 = "028d2d9845d7acac2e1ceb565aacaee64e3f8019fba96174d65eff1609b50cd0"
 deviated_sha256 = "028d2d9845d7acac2e1ceb565aacaee64e3f8019fba96174d65eff1609b50cd0"
 note = ""
-
 
 [[file]]
 path = "_contextvars.py"
@@ -137,7 +118,6 @@ upstream_sha256 = ""
 deviated_sha256 = "d9216b7b9725a83a61eecbc9f77c7ec5817001c707bbdf2d6b99e625c4d4eb40"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (Token/Context/copy_context surface); diff reviewed, shim-only. Re-declared 2026-12-06 (gh #248): ContextVar.get() now raises LookupError when unset with no default (CPython semantics) — the None return made _pydecimal.getcontext() hand back None and Decimal(1)+1 crash on 'NoneType'.object has no attribute 'rounding'."
 
-
 [[file]]
 path = "_markupbase.py"
 upstream_path = "_markupbase.py"
@@ -145,7 +125,6 @@ status = "pristine"
 upstream_sha256 = "01046da4883344a898fb1261a0805a7ab1bae371e95ade31311ac03b43b33c98"
 deviated_sha256 = "01046da4883344a898fb1261a0805a7ab1bae371e95ade31311ac03b43b33c98"
 note = ""
-
 
 [[file]]
 path = "_multibytecodec.py"
@@ -155,7 +134,6 @@ upstream_sha256 = ""
 deviated_sha256 = "5e889ae21858005e9a5249a076780cdcdda8fb94881d5eccc4600aeab5200afa"
 note = "antipythony shim with no CPython counterpart: docstring + empty exec body satisfying the native-module augment hook; the _multibytecodec mixin surface is carried by the native engine (crates/ap-run/src/mbc.rs, issue #13, a8841dc)."
 
-
 [[file]]
 path = "_opcode_metadata.py"
 upstream_path = "_opcode_metadata.py"
@@ -163,7 +141,6 @@ status = "pristine"
 upstream_sha256 = "d9badc5ab19a66415e230bf8f4299491b2207d584981a92b6e7c447cfa1aeac3"
 deviated_sha256 = "d9badc5ab19a66415e230bf8f4299491b2207d584981a92b6e7c447cfa1aeac3"
 note = ""
-
 
 [[file]]
 path = "_osx_support.py"
@@ -173,7 +150,6 @@ upstream_sha256 = "363d3240acbba18a270bd3161f1ddb478f8492dc14fc451b2dc314db5c5ee
 deviated_sha256 = "363d3240acbba18a270bd3161f1ddb478f8492dc14fc451b2dc314db5c5ee09c"
 note = ""
 
-
 [[file]]
 path = "_posixsubprocess.py"
 upstream_path = ""
@@ -181,7 +157,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "0882514c6a51eaa2c4bab13c45be730cfcd959cc3e8f67114e89158a59b0d328"
 note = "runtime-side subprocess surface stub (no upstream counterpart); T1 chain. Re-declared 2026-12-01 (issue #90): 539128f3 (#62) replaced the stub with a REAL fork_exec implementation for macOS arm64; subprocess.run byte-exact vs CPython 3.14.7 verified in that commit. The stale hash predates the rewrite."
-
 
 [[file]]
 path = "_py_abc.py"
@@ -191,7 +166,6 @@ upstream_sha256 = "f9c6fe3dd9b51bd7d93f867356e9d362600c924febfd903ee1c6e298860dc
 deviated_sha256 = "f9c6fe3dd9b51bd7d93f867356e9d362600c924febfd903ee1c6e298860dca92"
 note = ""
 
-
 [[file]]
 path = "_py_warnings.py"
 upstream_path = "_py_warnings.py"
@@ -199,7 +173,6 @@ status = "deviated"
 upstream_sha256 = "7728580177727fa3b295478cef4777a9d2a364c5cbd809efcea352db31144f85"
 deviated_sha256 = "7728580177727fa3b295478cef4777a9d2a364c5cbd809efcea352db31144f85"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 3 lines - warn-path binding to the native warnings surface. Re-declared 2026-10-25 (provenance audit): hash refreshed to current bytes; diff reviewed, shim-only."
-
 
 [[file]]
 path = "_pydatetime.py"
@@ -209,7 +182,6 @@ upstream_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df6
 deviated_sha256 = "00e8b7b2a3c8a75f15ac016c8f4f97101394d679cba63a055205358ff3df656b"
 note = ""
 
-
 [[file]]
 path = "_pydecimal.py"
 upstream_path = "_pydecimal.py"
@@ -217,7 +189,6 @@ status = "deviated"
 upstream_sha256 = "b9da2f4c7c740b8ff0d9fa57a0c567898569e5ee740b83c8aef7222fe953e103"
 deviated_sha256 = "ba859245f9bb60e59e92d2bdc21b3c9a79ef74311d1bc26a889918054e75d2e5"
 note = "T1 chain: import-time surface adjustments"
-
 
 [[file]]
 path = "_pyrepl/__init__.py"
@@ -227,7 +198,6 @@ upstream_sha256 = "f2de534027869b0b5cf0f9a62d3d0b53e62688b483ef0d8b351257e07f255
 deviated_sha256 = "f2de534027869b0b5cf0f9a62d3d0b53e62688b483ef0d8b351257e07f255165"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/__main__.py"
 upstream_path = "_pyrepl/__main__.py"
@@ -235,7 +205,6 @@ status = "pristine"
 upstream_sha256 = "3b207710ddae4728028d57c550d4315f88a626f06265cb719dd29f7b04977685"
 deviated_sha256 = "3b207710ddae4728028d57c550d4315f88a626f06265cb719dd29f7b04977685"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/_module_completer.py"
@@ -245,7 +214,6 @@ upstream_sha256 = "bb684a455564e1adf6696a8366bfad881b75ca1903ab988bd31b7b104b07a
 deviated_sha256 = "bb684a455564e1adf6696a8366bfad881b75ca1903ab988bd31b7b104b07a708"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/_threading_handler.py"
 upstream_path = "_pyrepl/_threading_handler.py"
@@ -253,7 +221,6 @@ status = "pristine"
 upstream_sha256 = "fa38840e7d147f5969bc76e2269ccfeb6ab4e64350845a6b34f9df576a04d7fe"
 deviated_sha256 = "fa38840e7d147f5969bc76e2269ccfeb6ab4e64350845a6b34f9df576a04d7fe"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/base_eventqueue.py"
@@ -263,7 +230,6 @@ upstream_sha256 = "4ec1110f52ccba2e4e751e8c0fc0f6842ea2b67c2458b8639cc62c068f6e1
 deviated_sha256 = "4ec1110f52ccba2e4e751e8c0fc0f6842ea2b67c2458b8639cc62c068f6e11f1"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/commands.py"
 upstream_path = "_pyrepl/commands.py"
@@ -271,7 +237,6 @@ status = "pristine"
 upstream_sha256 = "178119b89d3676f6e2071476b00216b400c358c5602ab14726267ccfd0f6db7f"
 deviated_sha256 = "178119b89d3676f6e2071476b00216b400c358c5602ab14726267ccfd0f6db7f"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/completing_reader.py"
@@ -281,7 +246,6 @@ upstream_sha256 = "76d6331e15088d54bd6b8db78c9e36d6ff2a3d47dde249727c253e267260b
 deviated_sha256 = "76d6331e15088d54bd6b8db78c9e36d6ff2a3d47dde249727c253e267260b495"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/console.py"
 upstream_path = "_pyrepl/console.py"
@@ -289,7 +253,6 @@ status = "pristine"
 upstream_sha256 = "f006cf1ad1de56c5b41f2d37b6a28403c9f7ac387395621efaaf041a6c645db7"
 deviated_sha256 = "f006cf1ad1de56c5b41f2d37b6a28403c9f7ac387395621efaaf041a6c645db7"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/fancy_termios.py"
@@ -299,7 +262,6 @@ upstream_sha256 = "a9228c28fb0bbbcd55957945e91aab7e7e97a0e4cb6ea79dd1cb71e03ce8b
 deviated_sha256 = "a9228c28fb0bbbcd55957945e91aab7e7e97a0e4cb6ea79dd1cb71e03ce8b8b3"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/historical_reader.py"
 upstream_path = "_pyrepl/historical_reader.py"
@@ -307,7 +269,6 @@ status = "pristine"
 upstream_sha256 = "cab5c4ab74ffcd5ad413b3e8e3b557064db24545bdd16abe0cdd242a75e1b799"
 deviated_sha256 = "cab5c4ab74ffcd5ad413b3e8e3b557064db24545bdd16abe0cdd242a75e1b799"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/input.py"
@@ -317,7 +278,6 @@ upstream_sha256 = "182bf1a99c86e95798e443de79f0f02a0b7d6e5bd2b8d51015dcfe64b5267
 deviated_sha256 = "182bf1a99c86e95798e443de79f0f02a0b7d6e5bd2b8d51015dcfe64b5267ab3"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/keymap.py"
 upstream_path = "_pyrepl/keymap.py"
@@ -325,7 +285,6 @@ status = "pristine"
 upstream_sha256 = "b8c2fa9bf99adcbfc56b2f45784a9006dec50f02dd8d518f741a62c47f4fa46c"
 deviated_sha256 = "b8c2fa9bf99adcbfc56b2f45784a9006dec50f02dd8d518f741a62c47f4fa46c"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/main.py"
@@ -335,7 +294,6 @@ upstream_sha256 = "6bf86e18aea5d678a1c7c32fc3fae3c2c421bebf81b519130dbc2886ecc89
 deviated_sha256 = "6bf86e18aea5d678a1c7c32fc3fae3c2c421bebf81b519130dbc2886ecc8900f"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/mypy.ini"
 upstream_path = "_pyrepl/mypy.ini"
@@ -343,7 +301,6 @@ status = "pristine"
 upstream_sha256 = "e645bb87dcaf295c22350795e24e4508914aa825e63daa294b5e218e0683da2a"
 deviated_sha256 = "e645bb87dcaf295c22350795e24e4508914aa825e63daa294b5e218e0683da2a"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/pager.py"
@@ -353,7 +310,6 @@ upstream_sha256 = "00226d6adb0239a8d7e708259d864345c068ca1e67c60d6b4371679d065db
 deviated_sha256 = "00226d6adb0239a8d7e708259d864345c068ca1e67c60d6b4371679d065db5fb"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/reader.py"
 upstream_path = "_pyrepl/reader.py"
@@ -361,7 +317,6 @@ status = "pristine"
 upstream_sha256 = "ab4c48c8353f4bc09fb2887b5fda87330fab6b3955fb107e48bd8eaaa19b8287"
 deviated_sha256 = "ab4c48c8353f4bc09fb2887b5fda87330fab6b3955fb107e48bd8eaaa19b8287"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/readline.py"
@@ -371,7 +326,6 @@ upstream_sha256 = "0aa869de4165f45d34d75a4da13de3586168ebfc4e4336a4a1fe26cd56d06
 deviated_sha256 = "0aa869de4165f45d34d75a4da13de3586168ebfc4e4336a4a1fe26cd56d06d9e"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/simple_interact.py"
 upstream_path = "_pyrepl/simple_interact.py"
@@ -379,7 +333,6 @@ status = "pristine"
 upstream_sha256 = "441b7ff283b6b82b4df038b39455259cfd5d6f800ac7233381971caca45d78de"
 deviated_sha256 = "441b7ff283b6b82b4df038b39455259cfd5d6f800ac7233381971caca45d78de"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/terminfo.py"
@@ -389,7 +342,6 @@ upstream_sha256 = "af39087c07b02c10c845e646d98facf243df12359dbdf0446c9ad61df99ea
 deviated_sha256 = "af39087c07b02c10c845e646d98facf243df12359dbdf0446c9ad61df99ea612"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/trace.py"
 upstream_path = "_pyrepl/trace.py"
@@ -397,7 +349,6 @@ status = "pristine"
 upstream_sha256 = "41bbca51aff4922b3f5d5146648e23411c866d61b3b92025f60d98fcafb6bde3"
 deviated_sha256 = "41bbca51aff4922b3f5d5146648e23411c866d61b3b92025f60d98fcafb6bde3"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/types.py"
@@ -407,7 +358,6 @@ upstream_sha256 = "f7aa0bd36205ea53a7c4237df213767a177d683887f467e06b6e4b31c48f9
 deviated_sha256 = "f7aa0bd36205ea53a7c4237df213767a177d683887f467e06b6e4b31c48f9aa7"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/unix_console.py"
 upstream_path = "_pyrepl/unix_console.py"
@@ -415,7 +365,6 @@ status = "pristine"
 upstream_sha256 = "5465570d8e9052226c5e1e28b9c67067ba625a825ae77f8f19eb41d484351c36"
 deviated_sha256 = "5465570d8e9052226c5e1e28b9c67067ba625a825ae77f8f19eb41d484351c36"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/unix_eventqueue.py"
@@ -425,7 +374,6 @@ upstream_sha256 = "85fcc878c81b99f10f2735ce83aabd5acb8f923758aaa1395d8e50d6edd8c
 deviated_sha256 = "85fcc878c81b99f10f2735ce83aabd5acb8f923758aaa1395d8e50d6edd8c0e8"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/utils.py"
 upstream_path = "_pyrepl/utils.py"
@@ -433,7 +381,6 @@ status = "pristine"
 upstream_sha256 = "2b2df7e09958a6ccaeaf89d11b925eee79f0bfc98df7df77fe7fc5d3f0ee5de3"
 deviated_sha256 = "2b2df7e09958a6ccaeaf89d11b925eee79f0bfc98df7df77fe7fc5d3f0ee5de3"
 note = ""
-
 
 [[file]]
 path = "_pyrepl/windows_console.py"
@@ -443,7 +390,6 @@ upstream_sha256 = "ace5cf4f8947134db472bdb67a4544923e9fc96455ef6a350701ad782a3ef
 deviated_sha256 = "ace5cf4f8947134db472bdb67a4544923e9fc96455ef6a350701ad782a3efbe5"
 note = ""
 
-
 [[file]]
 path = "_pyrepl/windows_eventqueue.py"
 upstream_path = "_pyrepl/windows_eventqueue.py"
@@ -451,14 +397,6 @@ status = "pristine"
 upstream_sha256 = "ca39efc778d55c97357fc8b95f25f1c9301f79f487ee7486f24bf872a87c3aa7"
 deviated_sha256 = "ca39efc778d55c97357fc8b95f25f1c9301f79f487ee7486f24bf872a87c3aa7"
 note = ""
-
-
-[[file]]
-path = "_sitebuiltins.py"
-upstream_path = "_sitebuiltins.py"
-status = "pristine"
-upstream_sha256 = "f688c89b860d5839aff1047d4f3df6c9695f136e2ae8a167bbbfa51846bbdaa5"
-deviated_sha256 = "f688c89b860d5839aff1047d4f3df6c9695f136e2ae8a167bbbfa51846bbdaa5"
 
 [[file]]
 path = "_string_errors.py"
@@ -468,7 +406,6 @@ upstream_sha256 = ""
 deviated_sha256 = "083ef75223823e404c6eef1d74e47746aa076c2147dd606606b14f737057e726"
 note = "runtime-side codecs error-handler helpers (no upstream counterpart); T1 chain"
 
-
 [[file]]
 path = "_sysconfig_vars__darwin_darwin.json"
 upstream_path = ""
@@ -476,7 +413,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "5cf8137dce9dab7b001698a8b670cdb3af48e0a156c11095a0235593d7234e99"
 note = "darwin-only sysconfig vars (3.14.7); upstream files exist only on darwin hosts (setup-python linux has none), so no host-stable upstream exists — declared no-upstream-counterpart per the codecs-helpers precedent"
-
 
 [[file]]
 path = "_sysconfigdata__darwin_darwin.py"
@@ -486,14 +422,6 @@ upstream_sha256 = ""
 deviated_sha256 = "b7790060b306ad6782019d782efd4ab397e0e55d3aa71f342f92d7c89d813de0"
 note = "darwin-only sysconfig data (3.14.7); upstream files exist only on darwin hosts (setup-python linux has none), so no host-stable upstream exists — declared no-upstream-counterpart per the codecs-helpers precedent"
 
-
-[[file]]
-path = "_threading_local.py"
-upstream_path = "_threading_local.py"
-status = "pristine"
-upstream_sha256 = "c28a8fee862741e9173f5a76f0c680761b5f61e1dd9f2ca479b02c69c9ada4e7"
-deviated_sha256 = "c28a8fee862741e9173f5a76f0c680761b5f61e1dd9f2ca479b02c69c9ada4e7"
-
 [[file]]
 path = "_weakrefset.py"
 upstream_path = "_weakrefset.py"
@@ -501,7 +429,6 @@ status = "pristine"
 upstream_sha256 = "2dd7cb459d654fe78b00c5c47ee8e786c037ee77763304603f5e976dd62cbf81"
 deviated_sha256 = "2dd7cb459d654fe78b00c5c47ee8e786c037ee77763304603f5e976dd62cbf81"
 note = ""
-
 
 [[file]]
 path = "abc.py"
@@ -511,7 +438,6 @@ upstream_sha256 = "e558702a95cdce3febd289da021715d2b92bc43995b8a1bc58dfa1c3d8010
 deviated_sha256 = "e558702a95cdce3febd289da021715d2b92bc43995b8a1bc58dfa1c3d8010287"
 note = ""
 
-
 [[file]]
 path = "aiohttp/__init__.py"
 upstream_path = ""
@@ -519,7 +445,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "26562a4d0ed97f2c9d86350e6b77208d849b7c934cfa4b4421a6e065bc4e4d0d"
 note = "antipythony shim with no CPython counterpart: aiohttp import-success surface for the remote_control extension (test data only); the crawl gate never issues HTTP requests and all request methods raise NotImplementedError lazily."
-
 
 [[file]]
 path = "aiohttp/web/__init__.py"
@@ -529,7 +454,6 @@ upstream_sha256 = ""
 deviated_sha256 = "32c3fce356f0a23e8cf2f9163ceeabb054aa7ee3e291bd25e45ea170a89941e3"
 note = "antipythony shim with no CPython counterpart: aiohttp.web v0 surface (Application/RouteTableDef validate-only, run() raises); remote_control imports it at module level but it is never enabled in the gate."
 
-
 [[file]]
 path = "annotationlib.py"
 upstream_path = "annotationlib.py"
@@ -537,14 +461,6 @@ status = "deviated"
 upstream_sha256 = "1cce29393714b91e3f71571ffbedacc7f73f11ad26be10701debeb86ec059a32"
 deviated_sha256 = "66b38977befd8f6a99fad1e90b0814e6f2c02a6e0b0825fedb972ad503e41a3c"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): REPLACED by a self-declared minimal shim (docstring says so); CPython's uses t-strings (PEP 750), outside the v1 grammar. Re-declared 2026-10-22 (wave-5 audit): 2619a0f added the callable-obj annotations branch; shim-only. Re-declared 2026-10-25 (A-4 closeout): b5ca2fd (in-flight sibling snapshot) extended the minimal shim's callable-object annotations branch. Re-declared 2026-11-26 (T3 S2.5 wave, commit 4a270b5): ForwardRef.__owner__ assignment for typing.evaluate_forward_ref (pydantic chain requirement)."
-
-
-[[file]]
-path = "antigravity.py"
-upstream_path = "antigravity.py"
-status = "pristine"
-upstream_sha256 = "8a5ee63e1b79ba2733e7ff4290b6eefea60e7f3a1ccb6bb519535aaf92b44967"
-deviated_sha256 = "8a5ee63e1b79ba2733e7ff4290b6eefea60e7f3a1ccb6bb519535aaf92b44967"
 
 [[file]]
 path = "argparse.py"
@@ -554,7 +470,6 @@ upstream_sha256 = "b9f0fa53be3d7c9c10a71a8eecc538a27c32fbe7abe337818d0d36e138bfc
 deviated_sha256 = "b9f0fa53be3d7c9c10a71a8eecc538a27c32fbe7abe337818d0d36e138bfc5c5"
 note = ""
 
-
 [[file]]
 path = "ast.py"
 upstream_path = "ast.py"
@@ -562,7 +477,6 @@ status = "deviated"
 upstream_sha256 = "5ea9a796353544bea0d706153516f04ef3d92be305d15a73238403837d77e34c"
 deviated_sha256 = "9f874b5f433c0b96df56845d72309a7dceddd129567a1f4405d52694a6d8ccb1"
 note = "W114 round-38: bytes/bytearray source decode in parse() (utf-8-sig, latin-1 fallback per PEP 263-lite); dump omits None-optional and empty-list fields via _optional_fields/_field_types (native _ast classes carry no typing annotations); dump/_dump_impl alias."
-
 
 [[file]]
 path = "asyncio/__init__.py"
@@ -572,7 +486,6 @@ upstream_sha256 = "8148552daea881e3b33639d6e9bdab0da2021367ab694ee0604431c33c169
 deviated_sha256 = "8148552daea881e3b33639d6e9bdab0da2021367ab694ee0604431c33c16983f"
 note = ""
 
-
 [[file]]
 path = "asyncio/__main__.py"
 upstream_path = "asyncio/__main__.py"
@@ -580,7 +493,6 @@ status = "pristine"
 upstream_sha256 = "cbe42559a5d94fd9692a24f2ba984f64623eb6caef7b1917306d0901450e4c5c"
 deviated_sha256 = "cbe42559a5d94fd9692a24f2ba984f64623eb6caef7b1917306d0901450e4c5c"
 note = ""
-
 
 [[file]]
 path = "asyncio/base_events.py"
@@ -590,7 +502,6 @@ upstream_sha256 = "0e1738510759762904a42e114eef136e57fda8cec0c0cb70d1341edf7c5fe
 deviated_sha256 = "582b502896c65742cac42a8687faf1e2359e24374b8422e619d76450a6f26b54"
 note = "antipythony copy of CPython asyncio.base_events with a 5-line deviation: no-op the sys.get/set_asyncgen_hooks calls (not implemented by the runtime yet, native sys surface, sibling-owned) - matches CPython defaults when unset (APX-W110)."
 
-
 [[file]]
 path = "asyncio/base_futures.py"
 upstream_path = "asyncio/base_futures.py"
@@ -598,7 +509,6 @@ status = "pristine"
 upstream_sha256 = "2f3798c4b82f5ac77647908b157c924f734f36871d98970e72849ea9a9a07856"
 deviated_sha256 = "2f3798c4b82f5ac77647908b157c924f734f36871d98970e72849ea9a9a07856"
 note = ""
-
 
 [[file]]
 path = "asyncio/base_subprocess.py"
@@ -608,7 +518,6 @@ upstream_sha256 = "23578fd6d8647243b791583ef0c1bc997c3eef34250719e2544b04b82ff67
 deviated_sha256 = "23578fd6d8647243b791583ef0c1bc997c3eef34250719e2544b04b82ff67aac"
 note = ""
 
-
 [[file]]
 path = "asyncio/base_tasks.py"
 upstream_path = "asyncio/base_tasks.py"
@@ -616,7 +525,6 @@ status = "pristine"
 upstream_sha256 = "56efac65b63db927af336fa55eb5bda93c97a2defa4734ea8d695ed20fd6712a"
 deviated_sha256 = "56efac65b63db927af336fa55eb5bda93c97a2defa4734ea8d695ed20fd6712a"
 note = ""
-
 
 [[file]]
 path = "asyncio/constants.py"
@@ -626,7 +534,6 @@ upstream_sha256 = "873fc2f9e66313c3c19c337269e704f204b59f9e91d6ecbec59f68335484d
 deviated_sha256 = "873fc2f9e66313c3c19c337269e704f204b59f9e91d6ecbec59f68335484d338"
 note = ""
 
-
 [[file]]
 path = "asyncio/coroutines.py"
 upstream_path = "asyncio/coroutines.py"
@@ -634,7 +541,6 @@ status = "deviated"
 upstream_sha256 = "c5b8563c88e343f3076630aa6545fc77c548ceefb76936a360d7895c13691753"
 deviated_sha256 = "cbf44ed7f5d43e14971e86a4de7436682ca17b6f2f78a4f69a7c8945821f081b"
 note = "antipythony copy of CPython asyncio.coroutines with a 12-line deviation: iscoroutine also accepts the runtime's Namespace coroutine markers (checks the __ap_coroutine__ attr dict directly because getattr may misroute through marker dispatch) (wave-96)."
-
 
 [[file]]
 path = "asyncio/events.py"
@@ -644,7 +550,6 @@ upstream_sha256 = "62e2c619c38407309c0d2c98638642174ee7be5b874676c0225392fed4a00
 deviated_sha256 = "62e2c619c38407309c0d2c98638642174ee7be5b874676c0225392fed4a00b0f"
 note = ""
 
-
 [[file]]
 path = "asyncio/exceptions.py"
 upstream_path = "asyncio/exceptions.py"
@@ -652,7 +557,6 @@ status = "pristine"
 upstream_sha256 = "a5971f88be14cd1417d59adf539ae48c5d818f95362a4e0eb00017e3690ab37b"
 deviated_sha256 = "a5971f88be14cd1417d59adf539ae48c5d818f95362a4e0eb00017e3690ab37b"
 note = ""
-
 
 [[file]]
 path = "asyncio/format_helpers.py"
@@ -662,7 +566,6 @@ upstream_sha256 = "c02f2f8c1e2508ddb2f8d8c1bef452be1f6b9a1d2a998b89a56d153e42a5f
 deviated_sha256 = "c02f2f8c1e2508ddb2f8d8c1bef452be1f6b9a1d2a998b89a56d153e42a5f1ef"
 note = ""
 
-
 [[file]]
 path = "asyncio/futures.py"
 upstream_path = "asyncio/futures.py"
@@ -670,7 +573,6 @@ status = "pristine"
 upstream_sha256 = "2f482524292a7c5d1b818aeb92434d183bd089e014cf50b785432284d2c8bc12"
 deviated_sha256 = "2f482524292a7c5d1b818aeb92434d183bd089e014cf50b785432284d2c8bc12"
 note = ""
-
 
 [[file]]
 path = "asyncio/graph.py"
@@ -680,7 +582,6 @@ upstream_sha256 = "d8239a86873ce72ec720bebbdaaf14341c79321bff78dfec11ad59a1b5202
 deviated_sha256 = "d8239a86873ce72ec720bebbdaaf14341c79321bff78dfec11ad59a1b5202caa"
 note = ""
 
-
 [[file]]
 path = "asyncio/locks.py"
 upstream_path = "asyncio/locks.py"
@@ -688,7 +589,6 @@ status = "pristine"
 upstream_sha256 = "8ded089e680b9b67fca60893071356fa29343539f5113e66cf9da5f6ab734285"
 deviated_sha256 = "8ded089e680b9b67fca60893071356fa29343539f5113e66cf9da5f6ab734285"
 note = ""
-
 
 [[file]]
 path = "asyncio/log.py"
@@ -698,7 +598,6 @@ upstream_sha256 = "80e4cc3ded4b138baba486519e7444801a23d6ac35f229d336a407a96af7e
 deviated_sha256 = "80e4cc3ded4b138baba486519e7444801a23d6ac35f229d336a407a96af7e8d2"
 note = ""
 
-
 [[file]]
 path = "asyncio/mixins.py"
 upstream_path = "asyncio/mixins.py"
@@ -706,7 +605,6 @@ status = "pristine"
 upstream_sha256 = "8f4a3e16eca845ebfba422550cbcee7340ec8166d2bff6b750a8ed0de6b9ae3c"
 deviated_sha256 = "8f4a3e16eca845ebfba422550cbcee7340ec8166d2bff6b750a8ed0de6b9ae3c"
 note = ""
-
 
 [[file]]
 path = "asyncio/proactor_events.py"
@@ -716,7 +614,6 @@ upstream_sha256 = "8983929097fdad77fc1e89d9f6ebb6ab4479b8bef07c9c4604bd56291983d
 deviated_sha256 = "8983929097fdad77fc1e89d9f6ebb6ab4479b8bef07c9c4604bd56291983d5c1"
 note = ""
 
-
 [[file]]
 path = "asyncio/protocols.py"
 upstream_path = "asyncio/protocols.py"
@@ -724,7 +621,6 @@ status = "pristine"
 upstream_sha256 = "1d1b49988c338b4ef06e30f9e92d9db2e00080c341f0a3f573bb8312deb8aff6"
 deviated_sha256 = "1d1b49988c338b4ef06e30f9e92d9db2e00080c341f0a3f573bb8312deb8aff6"
 note = ""
-
 
 [[file]]
 path = "asyncio/queues.py"
@@ -734,7 +630,6 @@ upstream_sha256 = "9ce87bf63f113509d479ea25fecd25a705766d750c304a180d1bff02a0fe6
 deviated_sha256 = "9ce87bf63f113509d479ea25fecd25a705766d750c304a180d1bff02a0fe6f6a"
 note = ""
 
-
 [[file]]
 path = "asyncio/runners.py"
 upstream_path = "asyncio/runners.py"
@@ -742,7 +637,6 @@ status = "deviated"
 upstream_sha256 = "d3b0765c4bd022dac4d101a034ba8c16b6e9c598e44d7b9d82b3239f3106fe65"
 deviated_sha256 = "4f2dd5bedddf1b5623cc40c0bca2706a876b821373e87078c4d6ce4e44481748"
 note = "antipythony copy of CPython asyncio.runners with a 1-line deviation: adds an import sys inside the loop for the runtime's sys surface."
-
 
 [[file]]
 path = "asyncio/selector_events.py"
@@ -752,7 +646,6 @@ upstream_sha256 = "1938ac8e095741b3c1237c6d7b72ede732b9dcbbe7452d81c171e2e9e48bb
 deviated_sha256 = "1938ac8e095741b3c1237c6d7b72ede732b9dcbbe7452d81c171e2e9e48bb259"
 note = ""
 
-
 [[file]]
 path = "asyncio/sslproto.py"
 upstream_path = "asyncio/sslproto.py"
@@ -760,7 +653,6 @@ status = "pristine"
 upstream_sha256 = "b33d2f13fc373b7220402c4358dc96c770cea14489f5570b49774b37f9ac052f"
 deviated_sha256 = "b33d2f13fc373b7220402c4358dc96c770cea14489f5570b49774b37f9ac052f"
 note = ""
-
 
 [[file]]
 path = "asyncio/staggered.py"
@@ -770,7 +662,6 @@ upstream_sha256 = "8be17b2fa59a3a207b2e004f278257fc220c592afc8b6aa1cbe47030e1b9b
 deviated_sha256 = "8be17b2fa59a3a207b2e004f278257fc220c592afc8b6aa1cbe47030e1b9b4a9"
 note = ""
 
-
 [[file]]
 path = "asyncio/streams.py"
 upstream_path = "asyncio/streams.py"
@@ -778,7 +669,6 @@ status = "pristine"
 upstream_sha256 = "e2fe3ac8653a3d72dafa326f36f209eec206a86c460e0cfe1fd2c66c0ea58f5d"
 deviated_sha256 = "e2fe3ac8653a3d72dafa326f36f209eec206a86c460e0cfe1fd2c66c0ea58f5d"
 note = ""
-
 
 [[file]]
 path = "asyncio/subprocess.py"
@@ -788,7 +678,6 @@ upstream_sha256 = "7b70605716334f63cc482123b2aaa3b7c5bb7138eeab63a037bd8068d4330
 deviated_sha256 = "7b70605716334f63cc482123b2aaa3b7c5bb7138eeab63a037bd8068d43307c1"
 note = ""
 
-
 [[file]]
 path = "asyncio/taskgroups.py"
 upstream_path = "asyncio/taskgroups.py"
@@ -796,7 +685,6 @@ status = "pristine"
 upstream_sha256 = "df0ea4f0911ea9c1006b4dec45557e0862a09d7a411c63259943731df8c41dda"
 deviated_sha256 = "df0ea4f0911ea9c1006b4dec45557e0862a09d7a411c63259943731df8c41dda"
 note = ""
-
 
 [[file]]
 path = "asyncio/tasks.py"
@@ -806,7 +694,6 @@ upstream_sha256 = "a97ffdb60a42104a86f2ece781878b3371bd88e9eea8f1ac1fa8f397cc11c
 deviated_sha256 = "e2661185a7f9af3871d01fd7cb6547df75147a3cff3224094d5405a6753698f6"
 note = "antipythony copy of CPython asyncio.tasks with a 20-line deviation: replaces itertools.count with a local _TaskNameCounter class since the runtime's Iterator __next__ surface returns the object itself; behavior-identical Task-N names (APX-W110)."
 
-
 [[file]]
 path = "asyncio/threads.py"
 upstream_path = "asyncio/threads.py"
@@ -814,7 +701,6 @@ status = "pristine"
 upstream_sha256 = "95877db9bf2c36ce9e630780ae145627f1401b95a9e8ee101b018df2898e8072"
 deviated_sha256 = "95877db9bf2c36ce9e630780ae145627f1401b95a9e8ee101b018df2898e8072"
 note = ""
-
 
 [[file]]
 path = "asyncio/timeouts.py"
@@ -824,7 +710,6 @@ upstream_sha256 = "dc1544c3c27ace84e2abc10f8fd13e340709a8579ff008ebc64c0d0fae6c0
 deviated_sha256 = "dc1544c3c27ace84e2abc10f8fd13e340709a8579ff008ebc64c0d0fae6c0837"
 note = ""
 
-
 [[file]]
 path = "asyncio/tools.py"
 upstream_path = "asyncio/tools.py"
@@ -832,7 +717,6 @@ status = "pristine"
 upstream_sha256 = "6e74b35d25157f99335d70e2352a11d9be4aeee80f3300294dc80f75862dd00b"
 deviated_sha256 = "6e74b35d25157f99335d70e2352a11d9be4aeee80f3300294dc80f75862dd00b"
 note = ""
-
 
 [[file]]
 path = "asyncio/transports.py"
@@ -842,7 +726,6 @@ upstream_sha256 = "bfd414b25979e07b74081140bf91332957a9bf8b5aa5a0c7ff0d779d93ead
 deviated_sha256 = "bfd414b25979e07b74081140bf91332957a9bf8b5aa5a0c7ff0d779d93eada21"
 note = ""
 
-
 [[file]]
 path = "asyncio/trsock.py"
 upstream_path = "asyncio/trsock.py"
@@ -850,7 +733,6 @@ status = "pristine"
 upstream_sha256 = "c0eac37debcc51b702b808f6b7ed3e417343f5ff5f57125dad600a27eb082328"
 deviated_sha256 = "c0eac37debcc51b702b808f6b7ed3e417343f5ff5f57125dad600a27eb082328"
 note = ""
-
 
 [[file]]
 path = "asyncio/unix_events.py"
@@ -860,7 +742,6 @@ upstream_sha256 = "760967defab5b28d611c46d7dbd51fd734679837a87a0673837ca5bdff8b1
 deviated_sha256 = "760967defab5b28d611c46d7dbd51fd734679837a87a0673837ca5bdff8b1a41"
 note = ""
 
-
 [[file]]
 path = "asyncio/windows_events.py"
 upstream_path = "asyncio/windows_events.py"
@@ -868,7 +749,6 @@ status = "pristine"
 upstream_sha256 = "c88b8c0f6bf0619649587ffba1e4623d3fa621036470ce987a0ac7269a211cb2"
 deviated_sha256 = "c88b8c0f6bf0619649587ffba1e4623d3fa621036470ce987a0ac7269a211cb2"
 note = ""
-
 
 [[file]]
 path = "asyncio/windows_utils.py"
@@ -878,16 +758,6 @@ upstream_sha256 = "b9c40e077d5c00dd22a1058ffd3fad8e21c8753b0710f02d97ade7bfdad03
 deviated_sha256 = "b9c40e077d5c00dd22a1058ffd3fad8e21c8753b0710f02d97ade7bfdad03493"
 note = ""
 
-
-[[file]]
-path = "base64.py"
-upstream_path = "base64.py"
-status = "pristine"
-upstream_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
-deviated_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
-note = "gh #327 class-3a: vendored pristine CPython 3.14 base64.py (sha-verified) over the native fn-marker face; the _b32*/_b85*/_a85* constant tables + helpers (26 oracle names) and the real encode/decode bodies land via name-gated augmentation (the native callables keep their dispatch slots)."
-
-
 [[file]]
 path = "bdb.py"
 upstream_path = "bdb.py"
@@ -895,7 +765,6 @@ status = "pristine"
 upstream_sha256 = "ed54964aed0bb23931265607c3ef1e38ec09ccb681d298fd1b56e5ac1cd4223c"
 deviated_sha256 = "ed54964aed0bb23931265607c3ef1e38ec09ccb681d298fd1b56e5ac1cd4223c"
 note = ""
-
 
 [[file]]
 path = "brotli.py"
@@ -905,7 +774,6 @@ upstream_sha256 = ""
 deviated_sha256 = "c90c00bc27a78d09641670a85842099543d5c53c2af2d4ce4508595e3523d881"
 note = "antipythony deviation shim with no CPython counterpart: brotli/brotlicffi identity-storage codec (compress frames with a BRS1 marker, decompress strips it); the file:// gate never transfers brotli payloads."
 
-
 [[file]]
 path = "brotlicffi.py"
 upstream_path = ""
@@ -913,7 +781,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "c90c00bc27a78d09641670a85842099543d5c53c2af2d4ce4508595e3523d881"
 note = "antipythony shim with no CPython counterpart: brotli identity codec (compress frames with a BRS1 marker, decompress strips it); the file:// gate never transfers brotli payloads (4b228b8)."
-
 
 [[file]]
 path = "bz2.py"
@@ -923,14 +790,6 @@ upstream_sha256 = "368b9ee55f0b6dbfc81b15e1a17c51cccddb009389eae8e9a7acf2402ca41
 deviated_sha256 = "e3c9a03497f8ee8c7bf8f058242c6a78d7b1917454533a2b43e4064b5d55452e"
 note = "antipythony copy of CPython bz2 rewritten as a fallback face (pp2-bz2): the native module registry overrides compress/decompress with the pure-Rust bzip2 crate (CPython-byte-exact); this file keeps the excluded streaming objects (BZ2File/BZ2Compressor/BZ2Decompressor) raising lazily."
 
-
-[[file]]
-path = "cProfile.py"
-upstream_path = "cProfile.py"
-status = "pristine"
-upstream_sha256 = "4349fe3dba56e2636cee1ce4038baac7988104986c96be808b62bb46939ad7bf"
-deviated_sha256 = "4349fe3dba56e2636cee1ce4038baac7988104986c96be808b62bb46939ad7bf"
-
 [[file]]
 path = "calendar.py"
 upstream_path = "calendar.py"
@@ -938,7 +797,6 @@ status = "deviated"
 upstream_sha256 = "071c962f9000d42c565b92bae4063e1b7f615ae2db4f574e7c682c41f99c5146"
 deviated_sha256 = "0cf31e33c501dc435700ff76cccc66bed030cc93bb5cad2b9a02a6113c79af17"
 note = "T1 chain: Calendar.firstweekday property rewritten as plain attr (FnRegistry poisoning workaround; see docs/lxml-shim.md)"
-
 
 [[file]]
 path = "charset_normalizer/__init__.py"
@@ -948,7 +806,6 @@ upstream_sha256 = ""
 deviated_sha256 = "997c6fda6b13aee46c685bb1f96e6ee0d37c06702ac4cc38bfb30acce0f1f5b6"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/__main__.py"
 upstream_path = ""
@@ -956,7 +813,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "cb3631311f8884a44763071295abc4bfca06770c6c47cf66af65f4f6a5c6769b"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/api.py"
@@ -966,7 +822,6 @@ upstream_sha256 = ""
 deviated_sha256 = "55455aa5898f169c803379b698a9fdf808d94002312b238968abb870fc427f81"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/cd.py"
 upstream_path = ""
@@ -974,7 +829,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "e9d24e66f774aeb1045af931e78900132f6a00ffee22e8963008b9c17f0e66c6"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/cli/__init__.py"
@@ -984,7 +838,6 @@ upstream_sha256 = ""
 deviated_sha256 = "0fc23cea5164dbea72e3926fab19e24e2ad28ffb05c84eac8da63fd3e1b5b217"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/cli/__main__.py"
 upstream_path = ""
@@ -992,7 +845,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "34f2b7c980245d713b52fb3a22a8a39206734ba1ba7e0b9116e297ce0a5ff147"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/constant.py"
@@ -1002,7 +854,6 @@ upstream_sha256 = ""
 deviated_sha256 = "b49d4ea5dbc4598665bc66f651caf81564cc1cca4f21a0e45d9491bd5833771b"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/legacy.py"
 upstream_path = ""
@@ -1010,7 +861,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "6e091d12fb9b4c238f94c28ecee10d5c73226ab877e956866d1bd64a522bd4a0"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/md.py"
@@ -1020,7 +870,6 @@ upstream_sha256 = ""
 deviated_sha256 = "cf596c0498a61f91f8d6fef54e296cba3204b178001deda9371f8a8084c378e3"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/models.py"
 upstream_path = ""
@@ -1028,7 +877,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "f8350cead0964f25fc4d477ee0355a6005ce07f7311c686b45a4b66bf38e406b"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/py.typed"
@@ -1038,7 +886,6 @@ upstream_sha256 = ""
 deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
 [[file]]
 path = "charset_normalizer/utils.py"
 upstream_path = ""
@@ -1046,7 +893,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "119ec0e7fb286ef4c8c58585b1f5ee56c9f6261c31c33addd3cb20105d05ae71"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
-
 
 [[file]]
 path = "charset_normalizer/version.py"
@@ -1056,21 +902,6 @@ upstream_sha256 = ""
 deviated_sha256 = "793b9181127b1e37a817ec597c6e6d970bd1130cac7654af99ba2cbda4a9cf57"
 note = "third-party charset_normalizer vendored pure-python (MIT/Apache dual); mypyc .so removed per pure-wheel policy; T1 chain"
 
-
-[[file]]
-path = "cmd.py"
-upstream_path = "cmd.py"
-status = "pristine"
-upstream_sha256 = "2412ce55bbaa0be0bb33e11e3a13735160194e674a7d88a262da708ee00e4d7f"
-deviated_sha256 = "2412ce55bbaa0be0bb33e11e3a13735160194e674a7d88a262da708ee00e4d7f"
-
-[[file]]
-path = "code.py"
-upstream_path = "code.py"
-status = "pristine"
-upstream_sha256 = "fcb15fcef14ca2a66ec8e02d52d2ab88b50e86f232317f8b35811dd9c2aa0de9"
-deviated_sha256 = "fcb15fcef14ca2a66ec8e02d52d2ab88b50e86f232317f8b35811dd9c2aa0de9"
-
 [[file]]
 path = "codecs.py"
 upstream_path = "codecs.py"
@@ -1078,7 +909,6 @@ status = "deviated"
 upstream_sha256 = "718f39b3ea68fe934214d789c5bce3005fa828040b03a72d2f715fc5e2647b7e"
 deviated_sha256 = "eab8c0d19653286b199c4e4e19be44a1419d3a73235d874b5406dc87f32ef315"
 note = "T1 chain: encode/decode helper unwrap; extended by issue #13 (a8841dc): codecs.encode/decode tuple unwrap + incremental writer wrapper glue for the native multibyte CJK engine."
-
 
 [[file]]
 path = "codeop.py"
@@ -1088,7 +918,6 @@ upstream_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911
 deviated_sha256 = "6777d19fa0f88c415d615c78e214ede057dd7507db8494744ca2c53fe9911a3a"
 note = ""
 
-
 [[file]]
 path = "collections.py"
 upstream_path = "collections/__init__.py"
@@ -1096,7 +925,6 @@ status = "deviated"
 upstream_sha256 = "cb8367b8edd188662143ea2e3942d360c2deae51c72fd779ec898f5076d2c2b9"
 deviated_sha256 = "dd7e146856fcfd8c6f1811114a82147792b0fd80af3646210860f52f28450d04"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): runtime-binding shim with no single CPython counterpart file. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the shim (deque/UserDict seed for the T1 pickle/csv chain)."
-
 
 [[file]]
 path = "colorsys.py"
@@ -1106,7 +934,6 @@ upstream_sha256 = "65e3dfbf7bad61d4d7d7731a69dd7e75a347fd350d91327a51010a94e6fd2
 deviated_sha256 = "65e3dfbf7bad61d4d7d7731a69dd7e75a347fd350d91327a51010a94e6fd2f1d"
 note = ""
 
-
 [[file]]
 path = "compression/__init__.py"
 upstream_path = "compression/__init__.py"
@@ -1114,7 +941,6 @@ status = "deviated"
 upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 deviated_sha256 = "50fada627b5cb6240509421f747b939926d56f37df8f91d3b22a78c88bbeacc6"
 note = "antipythony shim replacing CPython's empty compression package __init__: import-level surface only for the C-backed 3.14 compression package (4b228b8)."
-
 
 [[file]]
 path = "compression/zstd/__init__.py"
@@ -1124,7 +950,6 @@ upstream_sha256 = "4575544839872594ad5c9be284d062384dd5abdd0ddcc0258f6d66dac2c51
 deviated_sha256 = "82a2a16a3d46edf68322f5212f8ca14fe4576cdf1eaadcc7e6856ec2dac304b2"
 note = "antipythony shim replacing CPython's C _zstd-backed compression.zstd (24 lines vs 244): compress/decompress/ZstdFile raise NotImplementedError; the gate uses no zstd (4b228b8)."
 
-
 [[file]]
 path = "concurrent/__init__.py"
 upstream_path = "concurrent/__init__.py"
@@ -1132,7 +957,6 @@ status = "pristine"
 upstream_sha256 = "87ad5c8954dd56fbbca04517bf87477ff4dce575170c7dd1281d7ef1f4214ac8"
 deviated_sha256 = "87ad5c8954dd56fbbca04517bf87477ff4dce575170c7dd1281d7ef1f4214ac8"
 note = ""
-
 
 [[file]]
 path = "concurrent/futures/__init__.py"
@@ -1142,7 +966,6 @@ upstream_sha256 = "b70493d1f40759fdb270d09bfdde1e33c4a796cc8af24416fb33012ae2c96
 deviated_sha256 = "b70493d1f40759fdb270d09bfdde1e33c4a796cc8af24416fb33012ae2c966c3"
 note = ""
 
-
 [[file]]
 path = "concurrent/futures/_base.py"
 upstream_path = "concurrent/futures/_base.py"
@@ -1150,7 +973,6 @@ status = "pristine"
 upstream_sha256 = "0932abfae68a9bc4807a367ab60bd2ef31d98ae305ee8b70f9e595a747c3b2a1"
 deviated_sha256 = "0932abfae68a9bc4807a367ab60bd2ef31d98ae305ee8b70f9e595a747c3b2a1"
 note = ""
-
 
 [[file]]
 path = "concurrent/futures/interpreter.py"
@@ -1160,7 +982,6 @@ upstream_sha256 = "424fac5bf71743b4e02cfa8150919cac1a9e53e2e5173729f7ba75dd2da78
 deviated_sha256 = "424fac5bf71743b4e02cfa8150919cac1a9e53e2e5173729f7ba75dd2da78e1e"
 note = ""
 
-
 [[file]]
 path = "concurrent/futures/process.py"
 upstream_path = "concurrent/futures/process.py"
@@ -1168,7 +989,6 @@ status = "pristine"
 upstream_sha256 = "5cecee12ee88255899e980a68d2706442b3fc510ccb9c4a1e0b2c6585ff79aef"
 deviated_sha256 = "5cecee12ee88255899e980a68d2706442b3fc510ccb9c4a1e0b2c6585ff79aef"
 note = ""
-
 
 [[file]]
 path = "concurrent/futures/thread.py"
@@ -1178,7 +998,6 @@ upstream_sha256 = "7f95079dda8064cd372c9c0ea60c7e172b34c8f2aa0c3d9213e85b8584aa0
 deviated_sha256 = "ed22106d5d4cff49fbd0eb832c1e5824e4a95aa7e2daa08a728e5d0f90e0a4a6"
 note = "antipythony copy of CPython concurrent/futures/thread.py with an APX-W113 deviation: _CounterNext class replaces the itertools.count().__next__ counter binding (iterator-bound __next__ as a class attr is not callable on this runtime - same family as the asyncio/tasks.py _TaskNameCounter workaround). Behavior-identical Thread-N names."
 
-
 [[file]]
 path = "concurrent/interpreters/__init__.py"
 upstream_path = "concurrent/interpreters/__init__.py"
@@ -1186,7 +1005,6 @@ status = "pristine"
 upstream_sha256 = "040e47f07bdfb28c67798fa7764fac1d79e13fd0fc0db9c85ee5dae8e1edf249"
 deviated_sha256 = "040e47f07bdfb28c67798fa7764fac1d79e13fd0fc0db9c85ee5dae8e1edf249"
 note = ""
-
 
 [[file]]
 path = "concurrent/interpreters/_crossinterp.py"
@@ -1196,7 +1014,6 @@ upstream_sha256 = "029fa98334c0dd71aead1cb3662a661f292aee5c9960fd71a15c1ac7a941c
 deviated_sha256 = "029fa98334c0dd71aead1cb3662a661f292aee5c9960fd71a15c1ac7a941cc72"
 note = ""
 
-
 [[file]]
 path = "concurrent/interpreters/_queues.py"
 upstream_path = "concurrent/interpreters/_queues.py"
@@ -1204,7 +1021,6 @@ status = "pristine"
 upstream_sha256 = "f08fcd85c03696a2bbb238ae27d2c8a79bde9ae2e5bb160a2821edf044058552"
 deviated_sha256 = "f08fcd85c03696a2bbb238ae27d2c8a79bde9ae2e5bb160a2821edf044058552"
 note = ""
-
 
 [[file]]
 path = "configparser.py"
@@ -1214,7 +1030,6 @@ upstream_sha256 = "de8ddb6cdaa3bb51885ff47a768a81cb32bd279dd5a5eaf5388cde48b7f26
 deviated_sha256 = "de8ddb6cdaa3bb51885ff47a768a81cb32bd279dd5a5eaf5388cde48b7f264a9"
 note = ""
 
-
 [[file]]
 path = "contextlib.py"
 upstream_path = "contextlib.py"
@@ -1222,7 +1037,6 @@ status = "pristine"
 upstream_sha256 = "c1e0d67b2007de11ae93cd36cf6faf38d9ab32656a832d592a49325eec579f96"
 deviated_sha256 = "c1e0d67b2007de11ae93cd36cf6faf38d9ab32656a832d592a49325eec579f96"
 note = ""
-
 
 [[file]]
 path = "contextvars.py"
@@ -1232,7 +1046,6 @@ upstream_sha256 = "cf0d77b49a9cde369bb6fc3e5c3e51658e8878cb9dab64a883b70caa86119
 deviated_sha256 = "cf0d77b49a9cde369bb6fc3e5c3e51658e8878cb9dab64a883b70caa86119007"
 note = ""
 
-
 [[file]]
 path = "copy.py"
 upstream_path = "copy.py"
@@ -1240,7 +1053,6 @@ status = "deviated"
 upstream_sha256 = "15154fde290d6e65b5007905689a47a9a5a724822c5e06eec35d9ffbb2a3aa69"
 deviated_sha256 = "1538ab98d6a69a5062b245cd88e5979c7cf867a44b7255fede54380a2e014cf4"
 note = "antipythony copy of CPython copy with a 15-line deviation: env-gated (APX_SFCDBG) debug printfs pinning the first None-call in the deepcopy reconstruct chain (CrawlerProcess init) (wave-82)."
-
 
 [[file]]
 path = "copyreg.py"
@@ -1250,7 +1062,6 @@ upstream_sha256 = "6376eb5722806396f5842997ac18add369ea9ac3ff4fcfe1460c41a088cac
 deviated_sha256 = "6376eb5722806396f5842997ac18add369ea9ac3ff4fcfe1460c41a088cac425"
 note = ""
 
-
 [[file]]
 path = "cryptography/__init__.py"
 upstream_path = ""
@@ -1258,7 +1069,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "9d39732091f47a7aec177543d53e1ace3c3d89c4f62ccfac078ad2c19d7758fa"
 note = "antipythony deviation shim with no CPython counterpart: cryptography import-success surface; twisted.conch.ssh imports cryptography.hazmat.* broadly at module level. Re-exports the hazmat package plus inert top-level classes/constants; real crypto raises NotImplementedError lazily."
-
 
 [[file]]
 path = "cryptography/exceptions.py"
@@ -1268,7 +1078,6 @@ upstream_sha256 = ""
 deviated_sha256 = "3ab009e7299ee61b2066cd906701ad8ca41094e1f21bb1ca8c0465ac80eb5ea8"
 note = "antipythony deviation shim with no CPython counterpart: cryptography.exceptions (v0) - real exception classes pinned vs CPython 3.14 so `except` clauses resolve (wave-110)."
 
-
 [[file]]
 path = "cryptography/hazmat/__init__.py"
 upstream_path = ""
@@ -1276,7 +1085,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "f725c720acd6fb949a3d781bfe73fc4972b7c86c4ec40a3904d5ef5b3ce32755"
 note = "antipythony deviation shim with no CPython counterpart: real package so `import cryptography.hazmat.X` resolves (no parent-package synthesis)."
-
 
 [[file]]
 path = "cryptography/hazmat/backends/__init__.py"
@@ -1286,7 +1094,6 @@ upstream_sha256 = ""
 deviated_sha256 = "3af1324129ae62d4d1cce1969831a88a78f6049d3861e2edc55d09c88c0230a4"
 note = "antipythony deviation shim with no CPython counterpart: re-exports default_backend."
 
-
 [[file]]
 path = "cryptography/hazmat/decrepit/__init__.py"
 upstream_path = ""
@@ -1294,7 +1101,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "74606c30bc5e8b5c8549e44e3815100edb0600dc99a6def21a699276c407077d"
 note = "antipythony deviation shim with no CPython counterpart: real package re-exporting the decrepit.ciphers subpackage."
-
 
 [[file]]
 path = "cryptography/hazmat/decrepit/ciphers/__init__.py"
@@ -1304,7 +1110,6 @@ upstream_sha256 = ""
 deviated_sha256 = "31d31d51c67d06945160fd4f5cad8e43f2f6c7a89e2327155091bcad749a5409"
 note = "antipythony deviation shim with no CPython counterpart: real package re-exporting algorithms."
 
-
 [[file]]
 path = "cryptography/hazmat/decrepit/ciphers/algorithms.py"
 upstream_path = ""
@@ -1312,7 +1117,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "d45d0fa268e3bc77cb2c922aacee921480e80a42bceff579f93827c7575d4e39"
 note = "antipythony deviation shim with no CPython counterpart: decrepit TripleDES surface (twisted common.py prefers it when present); inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/__init__.py"
@@ -1322,7 +1126,6 @@ upstream_sha256 = ""
 deviated_sha256 = "8d28febc9920b4f3cd03579c398f432c3b93a552cc757dee1d75bba7a3966842"
 note = "antipythony deviation shim with no CPython counterpart: real package so `from cryptography.hazmat.primitives import hashes, serialization` resolves (subpackages)."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/__init__.py"
 upstream_path = ""
@@ -1330,7 +1133,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "db1a55a535a157295c9f8a7f55e741e596da6090b2e338962d1ae59baf820978"
 note = "antipythony deviation shim with no CPython counterpart: real package re-exporting dsa/ec/ed25519/rsa/padding/dh/x25519/utils for twisted's SSH import chain."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/dh.py"
@@ -1340,7 +1142,6 @@ upstream_sha256 = ""
 deviated_sha256 = "d5a3ec92af3fd12312e4144d4863f73a37c60dcfeaf0f6240c897367fca4174f"
 note = "antipythony deviation shim with no CPython counterpart: re-exports DHParameterNumbers from the cryptography root; surface only, inert."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/dsa.py"
 upstream_path = ""
@@ -1348,7 +1149,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "d068be7fbeade207c77a0d357cb37dccb3e120d344eaa14c10ed228c4cc1b575"
 note = "antipythony deviation shim with no CPython counterpart: re-exports DSAParameterNumbers from the cryptography root; surface only, inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/ec.py"
@@ -1358,7 +1158,6 @@ upstream_sha256 = ""
 deviated_sha256 = "06b76f7b5b3b490f660fc437b4de121debe44eeab0cd7ed089f72dcdf5a5e1a6"
 note = "antipythony deviation shim with no CPython counterpart: re-exports ec curve classes (BrainpoolP256R1 etc.) from the cryptography root; surface only, inert."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/ed25519.py"
 upstream_path = ""
@@ -1366,7 +1165,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "f3719982faafaee3321bad0a57209139bd5c31d3b65ddec8eff1f8a8968b70f3"
 note = "antipythony deviation shim with no CPython counterpart: re-exports Ed25519 key classes from the cryptography root; surface only, inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/padding.py"
@@ -1376,7 +1174,6 @@ upstream_sha256 = ""
 deviated_sha256 = "8272fed7b91446a013766702bafc0b39042a86623e270a8ac08431e8ef86a0c4"
 note = "antipythony deviation shim with no CPython counterpart: re-exports AsymmetricPadding from the cryptography root; surface only, inert."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/rsa.py"
 upstream_path = ""
@@ -1384,7 +1181,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "eed1834ecc5756079ab180cd6bebba62ff4305a5547e26714432aac689dbbe0f"
 note = "antipythony deviation shim with no CPython counterpart: re-exports RSA surface from the cryptography root; surface only, inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/utils.py"
@@ -1394,7 +1190,6 @@ upstream_sha256 = ""
 deviated_sha256 = "cb8d80518056e9e7b04d431ab9b7ba57ddc22b954c9e8e39ae4e6a8eed623e9b"
 note = "antipythony deviation shim with no CPython counterpart: re-exports Prehashed etc. from the cryptography root; surface only, inert."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/asymmetric/x25519.py"
 upstream_path = ""
@@ -1402,7 +1197,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "6ddcdb06c8df577ffff3e32b4e8784888f568aff97c9864686bedeaa6402ddad"
 note = "antipythony deviation shim with no CPython counterpart: re-exports X25519 key classes from the cryptography root; surface only, inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/__init__.py"
@@ -1412,7 +1206,6 @@ upstream_sha256 = ""
 deviated_sha256 = "3e16d47e4e1dd7dc24fcf2b3543cdfbfdab529f688730590e3b5fbc3e05e77be"
 note = "antipythony deviation shim with no CPython counterpart: real package so `from ...ciphers import Cipher, algorithms, modes` resolves; Cipher re-exported from the root."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/algorithms/__init__.py"
 upstream_path = ""
@@ -1420,7 +1213,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "ce2e81d820ec26a0bb61a2d3083db0df78a3301e5f0221f90fd3ba2918366ad9"
 note = "antipythony deviation shim with no CPython counterpart: real package so both `import algorithms` and `from ...algorithms import X` forms resolve; re-exports from _mod."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/algorithms/_mod.py"
@@ -1430,7 +1222,6 @@ upstream_sha256 = ""
 deviated_sha256 = "8c3d693935ca1bbddcf05b828182a15bdad36eeefbbb5c6e5c54cda40f39fb86"
 note = "antipythony deviation shim with no CPython counterpart: single source of cipher-algorithm classes (inert, surface only)."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/modes.py"
 upstream_path = ""
@@ -1438,7 +1229,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "8decbcb3cb0ccf59ac2b5f492ed84b62dbad2c1ed8def2b1ff501f9b993617ed"
 note = "antipythony deviation shim with no CPython counterpart: re-exports cipher-mode classes (CBC etc.) from the cryptography root; surface only, inert."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/modes/__init__.py"
@@ -1448,7 +1238,6 @@ upstream_sha256 = ""
 deviated_sha256 = "777b17daec97ce5894ca88017b23912f6472c651dbdd60c5ebe6c54753545017"
 note = "antipythony deviation shim with no CPython counterpart: real package so both import forms resolve; re-exports from _mod."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/ciphers/modes/_mod.py"
 upstream_path = ""
@@ -1456,7 +1245,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "7187ab940f464fb72dd4757b26575560207ef640c5eaad5eb9dd88f8d69cb9e0"
 note = "antipythony deviation shim with no CPython counterpart: single source of cipher-mode classes (inert, surface only)."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/hashes/__init__.py"
@@ -1466,7 +1254,6 @@ upstream_sha256 = ""
 deviated_sha256 = "bebce633ee66463787e730f7a9d8e14e5bb4f30704e79bd2d8028c10d6300b17"
 note = "antipythony deviation shim with no CPython counterpart: real package so both import forms resolve; re-exports from _mod."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/hashes/_mod.py"
 upstream_path = ""
@@ -1474,7 +1261,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "3bddb717267722c65d41985ef0780a7d1c94326006be2ea61c44475db9b8fbb8"
 note = "antipythony deviation shim with no CPython counterpart: single source of hash-algorithm classes (inert, surface only)."
-
 
 [[file]]
 path = "cryptography/hazmat/primitives/serialization/__init__.py"
@@ -1484,7 +1270,6 @@ upstream_sha256 = ""
 deviated_sha256 = "7d42ef18de89867e2f992e3b5bc6b4454a9669b44b24560c6b8c6a50b83824ab"
 note = "antipythony deviation shim with no CPython counterpart: real package so both import forms resolve; re-exports from _mod."
 
-
 [[file]]
 path = "cryptography/hazmat/primitives/serialization/_mod.py"
 upstream_path = ""
@@ -1492,7 +1277,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "6f5fb2520d2cb3ca9337c806e36db06e6a6ff75c1c4b9944a409bfc189bd6047"
 note = "antipythony deviation shim with no CPython counterpart: single source of serialization classes (inert, all ops raise)."
-
 
 [[file]]
 path = "cryptography/utils.py"
@@ -1502,7 +1286,6 @@ upstream_sha256 = ""
 deviated_sha256 = "8e0d9e3e3f5ac189b65c90fd3c6d96664809acfbac6429adfd69709ad40291d5"
 note = "antipythony deviation shim with no CPython counterpart: cryptography.utils (v0) - int_to_bytes does real work (twisted.conch.ssh SSH framing); everything else is surface, pinned vs CPython 3.14 (wave-110)."
 
-
 [[file]]
 path = "csv.py"
 upstream_path = "csv.py"
@@ -1510,7 +1293,6 @@ status = "deviated"
 upstream_sha256 = "1919637c2fbec5a385774b0c7edace6139b3222295a0ba1ba2ea6da75bc28243"
 deviated_sha256 = "ec60fed911a532eebf4567ec37326b52b718e4e3f2118383f49197c0bf82207b"
 note = "antipythony shim replacing CPython's C _csv-backed csv (133 lines vs 527): reader/writer over line iterables plus dialect/QUOTE constants for the spider output writers (4b228b8)."
-
 
 [[file]]
 path = "ctypes/__init__.py"
@@ -1520,56 +1302,6 @@ upstream_sha256 = "72f2df568380c275a5596944810953124ff2ee8d678c5f8ddcf50f0f77577
 deviated_sha256 = "7dd0ab7ec9d520351b652ddf42c6fde9b6e8f6c9648244da2635e4bae7f40ea6"
 note = "antipythony shim replacing CPython's C _ctypes-backed ctypes (v2, ~145 lines vs 683): thin ctypes over the NATIVE _ctypes module (crates/ap-run/src/ctypes_mod.rs) — RTLD_*/CDLL/dlopen imported from the native face (CPython's split); Structure/POINTER/CFUNCTYPE stay inert shim classes (deviation documented in-file). v0 was the inert scrapy probing shim (4b228b8); v2 is the T5 chain R2 dlopen face (torch/_load_global_deps)."
 
-
-[[file]]
-path = "ctypes/macholib/README.ctypes"
-upstream_path = "ctypes/macholib/README.ctypes"
-status = "pristine"
-upstream_sha256 = "dc29d1da83b6a0a09a41647e4111eee878ed079c2d6b54a98fd6d8b88dd581f2"
-deviated_sha256 = "dc29d1da83b6a0a09a41647e4111eee878ed079c2d6b54a98fd6d8b88dd581f2"
-
-[[file]]
-path = "ctypes/macholib/__init__.py"
-upstream_path = "ctypes/macholib/__init__.py"
-status = "pristine"
-upstream_sha256 = "1e77c01eec8f167ed10b754f153c0c743c8e5196ae9c81dffc08f129ab56dbfd"
-deviated_sha256 = "1e77c01eec8f167ed10b754f153c0c743c8e5196ae9c81dffc08f129ab56dbfd"
-
-[[file]]
-path = "ctypes/macholib/dyld.py"
-upstream_path = "ctypes/macholib/dyld.py"
-status = "pristine"
-upstream_sha256 = "7696e1c44b22518e3fed1140feca7a3d9416da5f7a94372c85ded24fe8d5eb8c"
-deviated_sha256 = "7696e1c44b22518e3fed1140feca7a3d9416da5f7a94372c85ded24fe8d5eb8c"
-
-[[file]]
-path = "ctypes/macholib/dylib.py"
-upstream_path = "ctypes/macholib/dylib.py"
-status = "pristine"
-upstream_sha256 = "f19ee056b18165cc6735efab0b4ca3508be9405b9646c38113316c15e8278a6f"
-deviated_sha256 = "f19ee056b18165cc6735efab0b4ca3508be9405b9646c38113316c15e8278a6f"
-
-[[file]]
-path = "ctypes/macholib/fetch_macholib"
-upstream_path = "ctypes/macholib/fetch_macholib"
-status = "pristine"
-upstream_sha256 = "a9f6faacdb1aa00ac2f68043cd445171de9639a732b861bd5e64090a2865ab23"
-deviated_sha256 = "a9f6faacdb1aa00ac2f68043cd445171de9639a732b861bd5e64090a2865ab23"
-
-[[file]]
-path = "ctypes/macholib/fetch_macholib.bat"
-upstream_path = "ctypes/macholib/fetch_macholib.bat"
-status = "pristine"
-upstream_sha256 = "7497fbdbb98afca4ac455e3a057c59bcdebaf1280e25c94741dc301f05cb53e5"
-deviated_sha256 = "7497fbdbb98afca4ac455e3a057c59bcdebaf1280e25c94741dc301f05cb53e5"
-
-[[file]]
-path = "ctypes/macholib/framework.py"
-upstream_path = "ctypes/macholib/framework.py"
-status = "pristine"
-upstream_sha256 = "302439e40d9cbdd61b8b7cffd0b7e1278a6811b635044ee366a36e0d991f62da"
-deviated_sha256 = "302439e40d9cbdd61b8b7cffd0b7e1278a6811b635044ee366a36e0d991f62da"
-
 [[file]]
 path = "ctypes/util.py"
 upstream_path = "ctypes/util.py"
@@ -1577,42 +1309,6 @@ status = "deviated"
 upstream_sha256 = "ca7a95e1850500f469d2a1b45b908163ead044d1ac1f156d68b973972cd793d6"
 deviated_sha256 = "0a282c5b778f6c13a81dba3440dfaa2c5d5d42b609e647abf483f3f27b4cb4e7"
 note = "antipythony shim replacing CPython's find_library machinery (5 lines vs 502): find_library always returns None since no real library loading occurs in the gate (4b228b8)."
-
-
-[[file]]
-path = "curses/__init__.py"
-upstream_path = "curses/__init__.py"
-status = "pristine"
-upstream_sha256 = "63c91938f8825fc8dd24ff367e43d8bbf22173cf46de295597ce5787da5c139d"
-deviated_sha256 = "63c91938f8825fc8dd24ff367e43d8bbf22173cf46de295597ce5787da5c139d"
-
-[[file]]
-path = "curses/ascii.py"
-upstream_path = "curses/ascii.py"
-status = "pristine"
-upstream_sha256 = "780dd8bbaf0ee7e832f164c1772953e694a9cd1031d1ab1471af65344d3645e6"
-deviated_sha256 = "780dd8bbaf0ee7e832f164c1772953e694a9cd1031d1ab1471af65344d3645e6"
-
-[[file]]
-path = "curses/has_key.py"
-upstream_path = "curses/has_key.py"
-status = "pristine"
-upstream_sha256 = "15a052812d9ae80124bb25b3f5b9ffae38e2b03073774e163abf3d773140cfb3"
-deviated_sha256 = "15a052812d9ae80124bb25b3f5b9ffae38e2b03073774e163abf3d773140cfb3"
-
-[[file]]
-path = "curses/panel.py"
-upstream_path = "curses/panel.py"
-status = "pristine"
-upstream_sha256 = "13ef404a30da1825a612ca3e453db88c305d45deef4441c4c9e2ef7ee0ef50c7"
-deviated_sha256 = "13ef404a30da1825a612ca3e453db88c305d45deef4441c4c9e2ef7ee0ef50c7"
-
-[[file]]
-path = "curses/textpad.py"
-upstream_path = "curses/textpad.py"
-status = "pristine"
-upstream_sha256 = "a62185f0041a70132426f7d1a2660c1d1b76da2f314d644b310697182d06d343"
-deviated_sha256 = "a62185f0041a70132426f7d1a2660c1d1b76da2f314d644b310697182d06d343"
 
 [[file]]
 path = "dataclasses.py"
@@ -1622,7 +1318,6 @@ upstream_sha256 = "e8439c8b111856645a8b31e0dbbba532b494426399bad456079c0e5730ad3
 deviated_sha256 = "f97c51f80cba06ecbfd3ea0be6c8f43d2bf5180eefd88d5147359434fa7b18f7"
 note = "T1 chain: __dataclass_HAS_DEFAULT_FACTORY__ sentinel + name fixes"
 
-
 [[file]]
 path = "datetime.py"
 upstream_path = "datetime.py"
@@ -1630,7 +1325,6 @@ status = "pristine"
 upstream_sha256 = "742884b0c8e7dc69911858245db4f34d42e8ec0f769d580c570bd56032b0866c"
 deviated_sha256 = "742884b0c8e7dc69911858245db4f34d42e8ec0f769d580c570bd56032b0866c"
 note = ""
-
 
 [[file]]
 path = "decimal.py"
@@ -1640,7 +1334,6 @@ upstream_sha256 = "af29fa99aa720a68cab5a6384c7beba4c8e9480a6c1d53a512efeeb5a7e5c
 deviated_sha256 = "073a27ffbf59e60e985b8218bb12c31c50d3e222cdc0a23f9552f8c63ba6597d"
 note = "T1 chain: Context attribute surface"
 
-
 [[file]]
 path = "defusedxml/ElementTree.py"
 upstream_path = ""
@@ -1648,7 +1341,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "18b4aaa42cf9f285c63c6cb37ff1f296c3d2f7f75c1953f948de1d2bbcafc8fc"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "defusedxml/__init__.py"
@@ -1658,7 +1350,6 @@ upstream_sha256 = ""
 deviated_sha256 = "45ccde695246eb8a76160cb58e50b36ee45d72110f9c468206bc6093c249fe93"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
 
-
 [[file]]
 path = "defusedxml/cElementTree.py"
 upstream_path = ""
@@ -1666,7 +1357,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "3e968a321deb536f6c63c6a600ae1fcc740a97c81c0180f48752c2a16eb646d9"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "defusedxml/common.py"
@@ -1676,7 +1366,6 @@ upstream_sha256 = ""
 deviated_sha256 = "ddddba8cd5b87cd5f38235a1bd47ecf3701f8b3e44571143ba941bba09123197"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
 
-
 [[file]]
 path = "defusedxml/expatbuilder.py"
 upstream_path = ""
@@ -1684,7 +1373,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "6f8434e6fb01309e52b6489315fe26cb6ac61a8d60672125fe10b931e1533800"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "defusedxml/expatreader.py"
@@ -1694,7 +1382,6 @@ upstream_sha256 = ""
 deviated_sha256 = "28ea52af0912be3e5218e63da535ce336e839f3d34aec26ddf75ae795bf3a6f7"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
 
-
 [[file]]
 path = "defusedxml/lxml.py"
 upstream_path = ""
@@ -1702,7 +1389,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "1d6f8b14a76b7cc4731dd8b455cb9cab8fa7f32cfbbff390c04416160d494180"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "defusedxml/minidom.py"
@@ -1712,7 +1398,6 @@ upstream_sha256 = ""
 deviated_sha256 = "dd0720ca057026a7160d0dc86768a897ccec1f8731dc1457ef448f71dd1b1b68"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
 
-
 [[file]]
 path = "defusedxml/pulldom.py"
 upstream_path = ""
@@ -1720,7 +1405,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "0d88f60f695cef1a31677f207f3ba35e67739ddf28bf30ea1855eac976edc639"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "defusedxml/sax.py"
@@ -1730,7 +1414,6 @@ upstream_sha256 = ""
 deviated_sha256 = "f92174f0cb1cda6584600330eb6a49e4533059c70e72d1529d0c032d82cb9551"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
 
-
 [[file]]
 path = "defusedxml/xmlrpc.py"
 upstream_path = ""
@@ -1738,7 +1421,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "eeb6507b2deda9771cd61aeb337469ace20253a7e2167cbd07d9789e64e2a310"
 note = "third-party defusedxml vendored (PSF-2.0-style); T1 chain"
-
 
 [[file]]
 path = "difflib.py"
@@ -1748,7 +1430,6 @@ upstream_sha256 = "dcf149dea54bce852505d29a195a179402197cef77ac31b467027a2a56265
 deviated_sha256 = "dcf149dea54bce852505d29a195a179402197cef77ac31b467027a2a56265af5"
 note = ""
 
-
 [[file]]
 path = "dis.py"
 upstream_path = "dis.py"
@@ -1756,14 +1437,6 @@ status = "pristine"
 upstream_sha256 = "17d4d9a9195c9ee5aa27a96f3e0871f9363fd501e3a64ef20cb1cc876d7ad553"
 deviated_sha256 = "17d4d9a9195c9ee5aa27a96f3e0871f9363fd501e3a64ef20cb1cc876d7ad553"
 note = ""
-
-
-[[file]]
-path = "doctest.py"
-upstream_path = "doctest.py"
-status = "pristine"
-upstream_sha256 = "3e1c718783b5d9b9b9e95ffa13c2ecc221b58f8a1651732ff4b3484a6bceca60"
-deviated_sha256 = "3e1c718783b5d9b9b9e95ffa13c2ecc221b58f8a1651732ff4b3484a6bceca60"
 
 [[file]]
 path = "email/__init__.py"
@@ -1773,7 +1446,6 @@ upstream_sha256 = "dafca994154b9a6eb2b69d0e6e69e7596f397c2aec9bc62702259f4b39bd1
 deviated_sha256 = "dafca994154b9a6eb2b69d0e6e69e7596f397c2aec9bc62702259f4b39bd111a"
 note = ""
 
-
 [[file]]
 path = "email/_encoded_words.py"
 upstream_path = "email/_encoded_words.py"
@@ -1781,7 +1453,6 @@ status = "pristine"
 upstream_sha256 = "f856ad8d42b87d60c596de64beb9bcc1d0bb1fa189af79ea4bfb0a6f5564b7b4"
 deviated_sha256 = "f856ad8d42b87d60c596de64beb9bcc1d0bb1fa189af79ea4bfb0a6f5564b7b4"
 note = ""
-
 
 [[file]]
 path = "email/_header_value_parser.py"
@@ -1791,7 +1462,6 @@ upstream_sha256 = "7beea37afd292ebc963afec0efb6e003638ec93d894dbd2ce631fd989c510
 deviated_sha256 = "7beea37afd292ebc963afec0efb6e003638ec93d894dbd2ce631fd989c5106b7"
 note = ""
 
-
 [[file]]
 path = "email/_parseaddr.py"
 upstream_path = "email/_parseaddr.py"
@@ -1799,7 +1469,6 @@ status = "pristine"
 upstream_sha256 = "ab5eb0af4e62eec9fbbf23db36c35d85ecdae49e1a653604d4af286a7daaab13"
 deviated_sha256 = "ab5eb0af4e62eec9fbbf23db36c35d85ecdae49e1a653604d4af286a7daaab13"
 note = ""
-
 
 [[file]]
 path = "email/_policybase.py"
@@ -1809,7 +1478,6 @@ upstream_sha256 = "b39778a6dd7803ca768e99c0f3c2f814af8b6fc9ec6a7c8265fcb15e53f2a
 deviated_sha256 = "b39778a6dd7803ca768e99c0f3c2f814af8b6fc9ec6a7c8265fcb15e53f2a3f3"
 note = ""
 
-
 [[file]]
 path = "email/architecture.rst"
 upstream_path = "email/architecture.rst"
@@ -1818,6 +1486,13 @@ upstream_sha256 = "f2b2ba7497fd02d13abcfc2a98099283a94b09e8b4f2c1c822ecacde3bec3
 deviated_sha256 = "f2b2ba7497fd02d13abcfc2a98099283a94b09e8b4f2c1c822ecacde3bec3eae"
 note = ""
 
+[[file]]
+path = "base64.py"
+upstream_path = "base64.py"
+status = "pristine"
+upstream_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+deviated_sha256 = "87fca266896d1069fa218eafd976be35bca402b29fdf24bc2863f855e60c2027"
+note = "gh #327 class-3a: vendored pristine CPython 3.14 base64.py (sha-verified) over the native fn-marker face; the _b32*/_b85*/_a85* constant tables + helpers (26 oracle names) and the real encode/decode bodies land via name-gated augmentation (the native callables keep their dispatch slots)."
 
 [[file]]
 path = "email/base64mime.py"
@@ -1827,7 +1502,6 @@ upstream_sha256 = "f9afd67a21d496a2cb571595ecbf79db1f1d4140e6b8b453a569a7eb8a688
 deviated_sha256 = "f9afd67a21d496a2cb571595ecbf79db1f1d4140e6b8b453a569a7eb8a688822"
 note = ""
 
-
 [[file]]
 path = "email/charset.py"
 upstream_path = "email/charset.py"
@@ -1835,7 +1509,6 @@ status = "pristine"
 upstream_sha256 = "83859d1c941ef69f6f0226bd231d37209278e6fd01f44fe85fdf7de6d310c84a"
 deviated_sha256 = "83859d1c941ef69f6f0226bd231d37209278e6fd01f44fe85fdf7de6d310c84a"
 note = ""
-
 
 [[file]]
 path = "email/contentmanager.py"
@@ -1845,7 +1518,6 @@ upstream_sha256 = "b76b572c0adfd3b3c6e08978e82895fcf9a6da5782d488f26d192759fa3cc
 deviated_sha256 = "b76b572c0adfd3b3c6e08978e82895fcf9a6da5782d488f26d192759fa3cc94d"
 note = ""
 
-
 [[file]]
 path = "email/encoders.py"
 upstream_path = "email/encoders.py"
@@ -1853,7 +1525,6 @@ status = "pristine"
 upstream_sha256 = "cc09bd113246fd8084162298948bdf64c3684ed2c8780f03814c7897ce32dca3"
 deviated_sha256 = "cc09bd113246fd8084162298948bdf64c3684ed2c8780f03814c7897ce32dca3"
 note = ""
-
 
 [[file]]
 path = "email/errors.py"
@@ -1863,7 +1534,6 @@ upstream_sha256 = "16e9ae1143667e7224e2ab4048339d0175ed02f3e4946f30daf94d98a2596
 deviated_sha256 = "16e9ae1143667e7224e2ab4048339d0175ed02f3e4946f30daf94d98a25968be"
 note = ""
 
-
 [[file]]
 path = "email/feedparser.py"
 upstream_path = "email/feedparser.py"
@@ -1871,7 +1541,6 @@ status = "pristine"
 upstream_sha256 = "2e68e34c6e956e94bdbd5077d75f1fff3e0d2423726914555f5695fc5cb2bacd"
 deviated_sha256 = "2e68e34c6e956e94bdbd5077d75f1fff3e0d2423726914555f5695fc5cb2bacd"
 note = ""
-
 
 [[file]]
 path = "email/generator.py"
@@ -1881,7 +1550,6 @@ upstream_sha256 = "afd4e95001c77d3e341cb6b3b0fd50902c22ffd0490be4c9ee3ccc8f0497d
 deviated_sha256 = "afd4e95001c77d3e341cb6b3b0fd50902c22ffd0490be4c9ee3ccc8f0497d601"
 note = ""
 
-
 [[file]]
 path = "email/header.py"
 upstream_path = "email/header.py"
@@ -1889,7 +1557,6 @@ status = "pristine"
 upstream_sha256 = "0af6a163dca4e3405c0b1be9093d0e9f6bb9d3f661a453dfbcf11c286af1e27e"
 deviated_sha256 = "0af6a163dca4e3405c0b1be9093d0e9f6bb9d3f661a453dfbcf11c286af1e27e"
 note = ""
-
 
 [[file]]
 path = "email/headerregistry.py"
@@ -1899,7 +1566,6 @@ upstream_sha256 = "48e7496d406346a7032107f3d8682e87c709d83ae7dede3c7d23970538c71
 deviated_sha256 = "48e7496d406346a7032107f3d8682e87c709d83ae7dede3c7d23970538c7161f"
 note = ""
 
-
 [[file]]
 path = "email/iterators.py"
 upstream_path = "email/iterators.py"
@@ -1907,7 +1573,6 @@ status = "pristine"
 upstream_sha256 = "3fa231c15961a6cf3f61ef8362d9558417b23ab93ce43ab5fc66cb5847e5fcf2"
 deviated_sha256 = "3fa231c15961a6cf3f61ef8362d9558417b23ab93ce43ab5fc66cb5847e5fcf2"
 note = ""
-
 
 [[file]]
 path = "email/message.py"
@@ -1917,7 +1582,6 @@ upstream_sha256 = "65620d24398c60137ea750c3830365916193978af32bd0b412131ee3fa6c7
 deviated_sha256 = "65620d24398c60137ea750c3830365916193978af32bd0b412131ee3fa6c7ee7"
 note = ""
 
-
 [[file]]
 path = "email/mime/__init__.py"
 upstream_path = "email/mime/__init__.py"
@@ -1925,7 +1589,6 @@ status = "pristine"
 upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 note = ""
-
 
 [[file]]
 path = "email/mime/application.py"
@@ -1935,7 +1598,6 @@ upstream_sha256 = "84cd51ceac08e42b7fd0af9dbaad59afee9a62fb7ba3adeb54c28728a32fc
 deviated_sha256 = "84cd51ceac08e42b7fd0af9dbaad59afee9a62fb7ba3adeb54c28728a32fcb87"
 note = ""
 
-
 [[file]]
 path = "email/mime/audio.py"
 upstream_path = "email/mime/audio.py"
@@ -1943,7 +1605,6 @@ status = "pristine"
 upstream_sha256 = "5dcd137f6fa1548648c0a4120eebee5a5d0aee5329d3e33f5d7ae917574e1e7b"
 deviated_sha256 = "5dcd137f6fa1548648c0a4120eebee5a5d0aee5329d3e33f5d7ae917574e1e7b"
 note = ""
-
 
 [[file]]
 path = "email/mime/base.py"
@@ -1953,7 +1614,6 @@ upstream_sha256 = "883ea9430679ff2738bf72619b7ebfefcfe1eed561eef354e6b41e9300bcc
 deviated_sha256 = "883ea9430679ff2738bf72619b7ebfefcfe1eed561eef354e6b41e9300bcc981"
 note = ""
 
-
 [[file]]
 path = "email/mime/image.py"
 upstream_path = "email/mime/image.py"
@@ -1961,7 +1621,6 @@ status = "pristine"
 upstream_sha256 = "846833f2fda471df0a391aa68643867d624a223ddd7a0d78b0b6ee0368921acc"
 deviated_sha256 = "846833f2fda471df0a391aa68643867d624a223ddd7a0d78b0b6ee0368921acc"
 note = ""
-
 
 [[file]]
 path = "email/mime/message.py"
@@ -1971,7 +1630,6 @@ upstream_sha256 = "ee9786db4e3434dc8883ea9df2ee8a9d0471aabf189b5ce08201ed430f5dc
 deviated_sha256 = "ee9786db4e3434dc8883ea9df2ee8a9d0471aabf189b5ce08201ed430f5dc5e5"
 note = ""
 
-
 [[file]]
 path = "email/mime/multipart.py"
 upstream_path = "email/mime/multipart.py"
@@ -1979,7 +1637,6 @@ status = "pristine"
 upstream_sha256 = "5be186cfbf465c7d6d523ccb8628057b7f774e247c4cf526dc40659bb5bd9742"
 deviated_sha256 = "5be186cfbf465c7d6d523ccb8628057b7f774e247c4cf526dc40659bb5bd9742"
 note = ""
-
 
 [[file]]
 path = "email/mime/nonmultipart.py"
@@ -1989,7 +1646,6 @@ upstream_sha256 = "e93a956cf8cc781fc8c36e1fd2d2c3105f2e258df5465292c2980abef2f3d
 deviated_sha256 = "e93a956cf8cc781fc8c36e1fd2d2c3105f2e258df5465292c2980abef2f3d3ed"
 note = ""
 
-
 [[file]]
 path = "email/mime/text.py"
 upstream_path = "email/mime/text.py"
@@ -1997,7 +1653,6 @@ status = "pristine"
 upstream_sha256 = "214c42aa6c1d74320177d8bdc75de5a8490362b1fdd869e0327eb5ce17b3dc8c"
 deviated_sha256 = "214c42aa6c1d74320177d8bdc75de5a8490362b1fdd869e0327eb5ce17b3dc8c"
 note = ""
-
 
 [[file]]
 path = "email/parser.py"
@@ -2007,7 +1662,6 @@ upstream_sha256 = "5af6ef2ef9eb5aed6cae264ec2418ac466fe4316b41fd3f7ece4b149d521a
 deviated_sha256 = "5af6ef2ef9eb5aed6cae264ec2418ac466fe4316b41fd3f7ece4b149d521a1ee"
 note = ""
 
-
 [[file]]
 path = "email/policy.py"
 upstream_path = "email/policy.py"
@@ -2015,7 +1669,6 @@ status = "pristine"
 upstream_sha256 = "9dcd0d4849a92b8e3250b04ac02ebccead57b7172057984fc8abb85f818ba01d"
 deviated_sha256 = "9dcd0d4849a92b8e3250b04ac02ebccead57b7172057984fc8abb85f818ba01d"
 note = ""
-
 
 [[file]]
 path = "email/quoprimime.py"
@@ -2025,7 +1678,6 @@ upstream_sha256 = "d5cadc6903aa0e977d44b46d21608ed7dc4ba99ab6d910a052826402bbda8
 deviated_sha256 = "d5cadc6903aa0e977d44b46d21608ed7dc4ba99ab6d910a052826402bbda8e14"
 note = ""
 
-
 [[file]]
 path = "email/utils.py"
 upstream_path = "email/utils.py"
@@ -2033,7 +1685,6 @@ status = "pristine"
 upstream_sha256 = "1712b710b29fc7c9f22d8ee522be470695c6bf4d580458cfc7e32dcd5cc31c6e"
 deviated_sha256 = "1712b710b29fc7c9f22d8ee522be470695c6bf4d580458cfc7e32dcd5cc31c6e"
 note = ""
-
 
 [[file]]
 path = "encodings/__init__.py"
@@ -2043,7 +1694,6 @@ upstream_sha256 = "2b708410495acf12a6fad9d2de928dd89e567537c253eaa2b51aaae578e96
 deviated_sha256 = "c259cc24f7bcb6f0d08314e36857a8ba2a1b8236fc696f9639ab3f13c501aefc"
 note = "T1 chain: codec registry adjustments for runtime search path"
 
-
 [[file]]
 path = "encodings/_win_cp_codecs.py"
 upstream_path = "encodings/_win_cp_codecs.py"
@@ -2051,7 +1701,6 @@ status = "pristine"
 upstream_sha256 = "a10ef385d2096ff10a4ed00e7adfb7750fefcd10aa8eea1b573846145c9abad7"
 deviated_sha256 = "a10ef385d2096ff10a4ed00e7adfb7750fefcd10aa8eea1b573846145c9abad7"
 note = ""
-
 
 [[file]]
 path = "encodings/aliases.py"
@@ -2061,7 +1710,6 @@ upstream_sha256 = "1ee993f8eb4986999b6501381e53947be9a04443626cb48b4190bcff2e87d
 deviated_sha256 = "533ba267321ba389d99d0c532a89dbb074f2a0b08efd2bb591fdd0a05a19afd0"
 note = "T1 chain: alias table adjustments"
 
-
 [[file]]
 path = "encodings/ascii.py"
 upstream_path = "encodings/ascii.py"
@@ -2069,7 +1717,6 @@ status = "pristine"
 upstream_sha256 = "578aa1173f7cc60dad2895071287fe6182bd14787b3fbf47a6c7983dfe3675e3"
 deviated_sha256 = "578aa1173f7cc60dad2895071287fe6182bd14787b3fbf47a6c7983dfe3675e3"
 note = ""
-
 
 [[file]]
 path = "encodings/base64_codec.py"
@@ -2079,7 +1726,6 @@ upstream_sha256 = "cf9ac7a464f541492486241d1b4bf33e37b45c6499275cc4d69c5a8e564e5
 deviated_sha256 = "cf9ac7a464f541492486241d1b4bf33e37b45c6499275cc4d69c5a8e564e5976"
 note = ""
 
-
 [[file]]
 path = "encodings/big5.py"
 upstream_path = "encodings/big5.py"
@@ -2087,7 +1733,6 @@ status = "pristine"
 upstream_sha256 = "98fac6f86a20dd05da197e2058176ebfd47edee7074c3248f5f48fe0fb672d7c"
 deviated_sha256 = "98fac6f86a20dd05da197e2058176ebfd47edee7074c3248f5f48fe0fb672d7c"
 note = ""
-
 
 [[file]]
 path = "encodings/big5hkscs.py"
@@ -2097,7 +1742,6 @@ upstream_sha256 = "21d051a00fb5c6a86ba187e0c50e811d659ce00991fd5f5b408f71ebb2ef0
 deviated_sha256 = "21d051a00fb5c6a86ba187e0c50e811d659ce00991fd5f5b408f71ebb2ef0f16"
 note = ""
 
-
 [[file]]
 path = "encodings/bz2_codec.py"
 upstream_path = "encodings/bz2_codec.py"
@@ -2105,7 +1749,6 @@ status = "pristine"
 upstream_sha256 = "1181a2a89102a2b1d2b2f1f4473236d5d1ececdd0be8fdaa498a3dbe21a185ab"
 deviated_sha256 = "1181a2a89102a2b1d2b2f1f4473236d5d1ececdd0be8fdaa498a3dbe21a185ab"
 note = ""
-
 
 [[file]]
 path = "encodings/charmap.py"
@@ -2115,7 +1758,6 @@ upstream_sha256 = "1b8b5fdb36ce3becc62a6115ed904a17083949ec8aaef5a80f7078cec232f
 deviated_sha256 = "1b8b5fdb36ce3becc62a6115ed904a17083949ec8aaef5a80f7078cec232f43b"
 note = ""
 
-
 [[file]]
 path = "encodings/cp037.py"
 upstream_path = "encodings/cp037.py"
@@ -2123,7 +1765,6 @@ status = "pristine"
 upstream_sha256 = "fda6ca994d710e4e0c760e0204c29a4273fc0f14ebe3169306d2eb54c9953f58"
 deviated_sha256 = "fda6ca994d710e4e0c760e0204c29a4273fc0f14ebe3169306d2eb54c9953f58"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1006.py"
@@ -2133,7 +1774,6 @@ upstream_sha256 = "eaded38b427841bdf280e878f1e26da506e743eaa9429075332af60cce429
 deviated_sha256 = "eaded38b427841bdf280e878f1e26da506e743eaa9429075332af60cce429473"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1026.py"
 upstream_path = "encodings/cp1026.py"
@@ -2141,7 +1781,6 @@ status = "pristine"
 upstream_sha256 = "f5227237dd7ce5005b16a8e4d8342f0d193193c878e3cf35b9305d22b3b1aaf9"
 deviated_sha256 = "f5227237dd7ce5005b16a8e4d8342f0d193193c878e3cf35b9305d22b3b1aaf9"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1125.py"
@@ -2151,7 +1790,6 @@ upstream_sha256 = "f84c7d30ce222e6a50cff1a4c9737173411da108cbd2c9bb57c854480103c
 deviated_sha256 = "f84c7d30ce222e6a50cff1a4c9737173411da108cbd2c9bb57c854480103c470"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1140.py"
 upstream_path = "encodings/cp1140.py"
@@ -2159,7 +1797,6 @@ status = "pristine"
 upstream_sha256 = "3379d78b244aa905ffe1171a968caaf41b9a0154d1ddc76c05a2abaca2b289fd"
 deviated_sha256 = "3379d78b244aa905ffe1171a968caaf41b9a0154d1ddc76c05a2abaca2b289fd"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1250.py"
@@ -2169,7 +1806,6 @@ upstream_sha256 = "ebcec1adf9167863fb0bab29708c546300c80a77ef07838c9e0437a59e265
 deviated_sha256 = "ebcec1adf9167863fb0bab29708c546300c80a77ef07838c9e0437a59e265970"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1251.py"
 upstream_path = "encodings/cp1251.py"
@@ -2177,7 +1813,6 @@ status = "pristine"
 upstream_sha256 = "d57f8cfa34494c5acb6692ddb31f616ae2dd89a075d2af6d36b0b7ec2ffe7af1"
 deviated_sha256 = "d57f8cfa34494c5acb6692ddb31f616ae2dd89a075d2af6d36b0b7ec2ffe7af1"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1252.py"
@@ -2187,7 +1822,6 @@ upstream_sha256 = "19aa5bee667f5fb387924a813aec9fa1dda47769d09e8483a748bdb202be6
 deviated_sha256 = "19aa5bee667f5fb387924a813aec9fa1dda47769d09e8483a748bdb202be6a84"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1253.py"
 upstream_path = "encodings/cp1253.py"
@@ -2195,7 +1829,6 @@ status = "pristine"
 upstream_sha256 = "8c27696dcfb6894b378869bc89f113703fbd1e9b13a83934463d5999b055d1e8"
 deviated_sha256 = "8c27696dcfb6894b378869bc89f113703fbd1e9b13a83934463d5999b055d1e8"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1254.py"
@@ -2205,7 +1838,6 @@ upstream_sha256 = "06517ec2f74f1c6562d0a1a500c48ba43f2e6e9d0c3d28356d747f274f1a4
 deviated_sha256 = "06517ec2f74f1c6562d0a1a500c48ba43f2e6e9d0c3d28356d747f274f1a4c8d"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1255.py"
 upstream_path = "encodings/cp1255.py"
@@ -2213,7 +1845,6 @@ status = "pristine"
 upstream_sha256 = "54a1b5087578fa78e5bdd0afa6a9e80e8c5467c1e4226cf6e586cfe7a674a653"
 deviated_sha256 = "54a1b5087578fa78e5bdd0afa6a9e80e8c5467c1e4226cf6e586cfe7a674a653"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1256.py"
@@ -2223,7 +1854,6 @@ upstream_sha256 = "ad3768ac2fef2a646b3301c20af705f4d4a1544f22fa8a84241bada27ab84
 deviated_sha256 = "ad3768ac2fef2a646b3301c20af705f4d4a1544f22fa8a84241bada27ab84133"
 note = ""
 
-
 [[file]]
 path = "encodings/cp1257.py"
 upstream_path = "encodings/cp1257.py"
@@ -2231,7 +1861,6 @@ status = "pristine"
 upstream_sha256 = "d9149d2925b3f719809ef2297e541461079f15c658af207a3e498be314ab2c6b"
 deviated_sha256 = "d9149d2925b3f719809ef2297e541461079f15c658af207a3e498be314ab2c6b"
 note = ""
-
 
 [[file]]
 path = "encodings/cp1258.py"
@@ -2241,7 +1870,6 @@ upstream_sha256 = "672e05b51952a82c8dbd5603769195fcedf565e457bb86c0d5bae04955d04
 deviated_sha256 = "672e05b51952a82c8dbd5603769195fcedf565e457bb86c0d5bae04955d04630"
 note = ""
 
-
 [[file]]
 path = "encodings/cp273.py"
 upstream_path = "encodings/cp273.py"
@@ -2249,7 +1877,6 @@ status = "pristine"
 upstream_sha256 = "6c6aec3b213ea3aebc2c526dd4d121c95d4a25a2fc928a87cd80f8448988185f"
 deviated_sha256 = "6c6aec3b213ea3aebc2c526dd4d121c95d4a25a2fc928a87cd80f8448988185f"
 note = ""
-
 
 [[file]]
 path = "encodings/cp424.py"
@@ -2259,7 +1886,6 @@ upstream_sha256 = "30414c2186ea0802bbf3db034122ddec1f8a10061b97c50871e14b74ee36d
 deviated_sha256 = "30414c2186ea0802bbf3db034122ddec1f8a10061b97c50871e14b74ee36d0ca"
 note = ""
 
-
 [[file]]
 path = "encodings/cp437.py"
 upstream_path = "encodings/cp437.py"
@@ -2267,7 +1893,6 @@ status = "pristine"
 upstream_sha256 = "5c2a5015cd36cf7f561269f33dec4c323093d3d88b0673969accdabdcb9ce2cb"
 deviated_sha256 = "5c2a5015cd36cf7f561269f33dec4c323093d3d88b0673969accdabdcb9ce2cb"
 note = ""
-
 
 [[file]]
 path = "encodings/cp500.py"
@@ -2277,7 +1902,6 @@ upstream_sha256 = "630f503f9110d98ea3e1529f2f965ebc275a2f78d3de47f8e9b69d35589d7
 deviated_sha256 = "630f503f9110d98ea3e1529f2f965ebc275a2f78d3de47f8e9b69d35589d764b"
 note = ""
 
-
 [[file]]
 path = "encodings/cp720.py"
 upstream_path = "encodings/cp720.py"
@@ -2285,7 +1909,6 @@ status = "pristine"
 upstream_sha256 = "395496001271b92efe5df07fc0ae7c3410d1dd2bdfebbd3e4d8e806c8166beb0"
 deviated_sha256 = "395496001271b92efe5df07fc0ae7c3410d1dd2bdfebbd3e4d8e806c8166beb0"
 note = ""
-
 
 [[file]]
 path = "encodings/cp737.py"
@@ -2295,7 +1918,6 @@ upstream_sha256 = "be3ca1785a3970ec62310710eaf7de82932181b04d06fe4528f8adaba9fb8
 deviated_sha256 = "be3ca1785a3970ec62310710eaf7de82932181b04d06fe4528f8adaba9fb8c4b"
 note = ""
 
-
 [[file]]
 path = "encodings/cp775.py"
 upstream_path = "encodings/cp775.py"
@@ -2303,7 +1925,6 @@ status = "pristine"
 upstream_sha256 = "e0dba85b99329d7f16907e620adada06be5216abcb964406c827b569b2cf1aeb"
 deviated_sha256 = "e0dba85b99329d7f16907e620adada06be5216abcb964406c827b569b2cf1aeb"
 note = ""
-
 
 [[file]]
 path = "encodings/cp850.py"
@@ -2313,7 +1934,6 @@ upstream_sha256 = "257e29f235e2a8790dd68cee45668776648bab809ce8584f893cdd8fd0079
 deviated_sha256 = "257e29f235e2a8790dd68cee45668776648bab809ce8584f893cdd8fd007993c"
 note = ""
 
-
 [[file]]
 path = "encodings/cp852.py"
 upstream_path = "encodings/cp852.py"
@@ -2321,7 +1941,6 @@ status = "pristine"
 upstream_sha256 = "cc6faaa9dc4a933127da0aaacd1dc7a44c09266051af56bfe3215ff228636b6b"
 deviated_sha256 = "cc6faaa9dc4a933127da0aaacd1dc7a44c09266051af56bfe3215ff228636b6b"
 note = ""
-
 
 [[file]]
 path = "encodings/cp855.py"
@@ -2331,7 +1950,6 @@ upstream_sha256 = "7b25c61c9e8c47b218d3fbb801541a2861926ac712843d2113fff90e2074f
 deviated_sha256 = "7b25c61c9e8c47b218d3fbb801541a2861926ac712843d2113fff90e2074f5ba"
 note = ""
 
-
 [[file]]
 path = "encodings/cp856.py"
 upstream_path = "encodings/cp856.py"
@@ -2339,7 +1957,6 @@ status = "pristine"
 upstream_sha256 = "2e52ec5cb1eafa6739b5569b0b98ee89df5f7358b84ccdc8da64e86f017d359f"
 deviated_sha256 = "2e52ec5cb1eafa6739b5569b0b98ee89df5f7358b84ccdc8da64e86f017d359f"
 note = ""
-
 
 [[file]]
 path = "encodings/cp857.py"
@@ -2349,7 +1966,6 @@ upstream_sha256 = "8d1b769058bfccdb3c6c70c49a104f5081a2fcc9fad68f7b5eb3e4f67f0b3
 deviated_sha256 = "8d1b769058bfccdb3c6c70c49a104f5081a2fcc9fad68f7b5eb3e4f67f0b33da"
 note = ""
 
-
 [[file]]
 path = "encodings/cp858.py"
 upstream_path = "encodings/cp858.py"
@@ -2357,7 +1973,6 @@ status = "pristine"
 upstream_sha256 = "a24930c4a6ad0ff66dde9a69f2027e4b92c2c9c61dcda2992e940654c606577b"
 deviated_sha256 = "a24930c4a6ad0ff66dde9a69f2027e4b92c2c9c61dcda2992e940654c606577b"
 note = ""
-
 
 [[file]]
 path = "encodings/cp860.py"
@@ -2367,7 +1982,6 @@ upstream_sha256 = "2dfae7e31d3d9aa3013cff44a4d7ad842f257ac63765a9998436701b629cd
 deviated_sha256 = "2dfae7e31d3d9aa3013cff44a4d7ad842f257ac63765a9998436701b629cd86a"
 note = ""
 
-
 [[file]]
 path = "encodings/cp861.py"
 upstream_path = "encodings/cp861.py"
@@ -2375,7 +1989,6 @@ status = "pristine"
 upstream_sha256 = "701930d77a2177497586e99bc3fe60f2d4beffb645608f167c76874a72ff405e"
 deviated_sha256 = "701930d77a2177497586e99bc3fe60f2d4beffb645608f167c76874a72ff405e"
 note = ""
-
 
 [[file]]
 path = "encodings/cp862.py"
@@ -2385,7 +1998,6 @@ upstream_sha256 = "15a2844b6ed9544c6400cf7299b42d0c2bef93c9bee70a9e89f66b8610ad6
 deviated_sha256 = "15a2844b6ed9544c6400cf7299b42d0c2bef93c9bee70a9e89f66b8610ad6d6d"
 note = ""
 
-
 [[file]]
 path = "encodings/cp863.py"
 upstream_path = "encodings/cp863.py"
@@ -2393,7 +2005,6 @@ status = "pristine"
 upstream_sha256 = "a3d57f61fce1b98fc81ea8e4ebebaf402fae40bbcdd35d4b8297b9bb49a79aa2"
 deviated_sha256 = "a3d57f61fce1b98fc81ea8e4ebebaf402fae40bbcdd35d4b8297b9bb49a79aa2"
 note = ""
-
 
 [[file]]
 path = "encodings/cp864.py"
@@ -2403,7 +2014,6 @@ upstream_sha256 = "15ad8f1fdfdd842c7522241372e7eddda7df687e815692a89157c5f256f21
 deviated_sha256 = "15ad8f1fdfdd842c7522241372e7eddda7df687e815692a89157c5f256f21a08"
 note = ""
 
-
 [[file]]
 path = "encodings/cp865.py"
 upstream_path = "encodings/cp865.py"
@@ -2411,7 +2021,6 @@ status = "pristine"
 upstream_sha256 = "bdbaded987242ed2a8de7133ec2f61ddcc1c2e9de27816ab7cd0a4c678a3a907"
 deviated_sha256 = "bdbaded987242ed2a8de7133ec2f61ddcc1c2e9de27816ab7cd0a4c678a3a907"
 note = ""
-
 
 [[file]]
 path = "encodings/cp866.py"
@@ -2421,7 +2030,6 @@ upstream_sha256 = "9efcc8e85bbd1687272a0991f6d0429a4c06679db2d114b2ac95db27a70f9
 deviated_sha256 = "9efcc8e85bbd1687272a0991f6d0429a4c06679db2d114b2ac95db27a70f9d13"
 note = ""
 
-
 [[file]]
 path = "encodings/cp869.py"
 upstream_path = "encodings/cp869.py"
@@ -2429,7 +2037,6 @@ status = "pristine"
 upstream_sha256 = "52582d9fb769b24eac7154f18d7dae856588297d6da98f37fb5efd8da883826d"
 deviated_sha256 = "52582d9fb769b24eac7154f18d7dae856588297d6da98f37fb5efd8da883826d"
 note = ""
-
 
 [[file]]
 path = "encodings/cp874.py"
@@ -2439,7 +2046,6 @@ upstream_sha256 = "fe4752fa2e65741e08a563a31ff914fe71068942ce9c6f4070b1dfd7b25e5
 deviated_sha256 = "fe4752fa2e65741e08a563a31ff914fe71068942ce9c6f4070b1dfd7b25e5e7f"
 note = ""
 
-
 [[file]]
 path = "encodings/cp875.py"
 upstream_path = "encodings/cp875.py"
@@ -2447,7 +2053,6 @@ status = "pristine"
 upstream_sha256 = "2fe72632015db2cba2bb4367055551da6fe22051b96d170c7b96fa271c46b257"
 deviated_sha256 = "2fe72632015db2cba2bb4367055551da6fe22051b96d170c7b96fa271c46b257"
 note = ""
-
 
 [[file]]
 path = "encodings/cp932.py"
@@ -2457,7 +2062,6 @@ upstream_sha256 = "99748e28113d2d49f5d666b49b78accd2c6e10a7852f7dd6dece9b5b71aa8
 deviated_sha256 = "99748e28113d2d49f5d666b49b78accd2c6e10a7852f7dd6dece9b5b71aa83c4"
 note = ""
 
-
 [[file]]
 path = "encodings/cp949.py"
 upstream_path = "encodings/cp949.py"
@@ -2465,7 +2069,6 @@ status = "pristine"
 upstream_sha256 = "950a7d29467ce0590b4a1137830d43d88d8f20e4035dcaaa8b2a5c3c3f1de962"
 deviated_sha256 = "950a7d29467ce0590b4a1137830d43d88d8f20e4035dcaaa8b2a5c3c3f1de962"
 note = ""
-
 
 [[file]]
 path = "encodings/cp950.py"
@@ -2475,7 +2078,6 @@ upstream_sha256 = "27811178b450731fc955b1247656a605d04e5ee98e0d585e4596b94b703a2
 deviated_sha256 = "27811178b450731fc955b1247656a605d04e5ee98e0d585e4596b94b703a27f6"
 note = ""
 
-
 [[file]]
 path = "encodings/euc_jis_2004.py"
 upstream_path = "encodings/euc_jis_2004.py"
@@ -2483,7 +2085,6 @@ status = "pristine"
 upstream_sha256 = "9fa426cd9f17629f6320700ed18baa94839304cf1bcabbee7edb501747dc055d"
 deviated_sha256 = "9fa426cd9f17629f6320700ed18baa94839304cf1bcabbee7edb501747dc055d"
 note = ""
-
 
 [[file]]
 path = "encodings/euc_jisx0213.py"
@@ -2493,7 +2094,6 @@ upstream_sha256 = "e28315910da20218dae8b7d5becd81de1e283dfd8b0415a4980d67065de73
 deviated_sha256 = "e28315910da20218dae8b7d5becd81de1e283dfd8b0415a4980d67065de73a0b"
 note = ""
 
-
 [[file]]
 path = "encodings/euc_jp.py"
 upstream_path = "encodings/euc_jp.py"
@@ -2501,7 +2101,6 @@ status = "pristine"
 upstream_sha256 = "b453a439787b0efa031e43416a7d852a6be705c985e1200693eb96d87ea79cdc"
 deviated_sha256 = "b453a439787b0efa031e43416a7d852a6be705c985e1200693eb96d87ea79cdc"
 note = ""
-
 
 [[file]]
 path = "encodings/euc_kr.py"
@@ -2511,7 +2110,6 @@ upstream_sha256 = "633a1a5504bfad04b1ec9c96d44d4ebb3bb99066a218318e7d67d866e2088
 deviated_sha256 = "633a1a5504bfad04b1ec9c96d44d4ebb3bb99066a218318e7d67d866e20887a6"
 note = ""
 
-
 [[file]]
 path = "encodings/gb18030.py"
 upstream_path = "encodings/gb18030.py"
@@ -2519,7 +2117,6 @@ status = "pristine"
 upstream_sha256 = "6c10b4dc49bc63724e539137ede6936304fcca1c97c28d16d89f381e10849521"
 deviated_sha256 = "6c10b4dc49bc63724e539137ede6936304fcca1c97c28d16d89f381e10849521"
 note = ""
-
 
 [[file]]
 path = "encodings/gb2312.py"
@@ -2529,7 +2126,6 @@ upstream_sha256 = "3d2d567d8d079b78f3f3b566ed52ad2f38af61bf832b7dc28858b0039a032
 deviated_sha256 = "3d2d567d8d079b78f3f3b566ed52ad2f38af61bf832b7dc28858b0039a032d6b"
 note = ""
 
-
 [[file]]
 path = "encodings/gbk.py"
 upstream_path = "encodings/gbk.py"
@@ -2537,7 +2133,6 @@ status = "pristine"
 upstream_sha256 = "eff9b8cbc9ad2ef2e10e96afa83d3db1f775ea044aed275b7a35574ae0d8645b"
 deviated_sha256 = "eff9b8cbc9ad2ef2e10e96afa83d3db1f775ea044aed275b7a35574ae0d8645b"
 note = ""
-
 
 [[file]]
 path = "encodings/hex_codec.py"
@@ -2547,7 +2142,6 @@ upstream_sha256 = "fc5f0a31b59efe990b86efb98936769f33dd91d912ce55b49a5a4cfc516cd
 deviated_sha256 = "fc5f0a31b59efe990b86efb98936769f33dd91d912ce55b49a5a4cfc516cd047"
 note = ""
 
-
 [[file]]
 path = "encodings/hp_roman8.py"
 upstream_path = "encodings/hp_roman8.py"
@@ -2555,7 +2149,6 @@ status = "pristine"
 upstream_sha256 = "c43cce763d12e8f71a63dbc16641bd87147eaf5f9d9054ea856864b216b2735b"
 deviated_sha256 = "c43cce763d12e8f71a63dbc16641bd87147eaf5f9d9054ea856864b216b2735b"
 note = ""
-
 
 [[file]]
 path = "encodings/hz.py"
@@ -2565,7 +2158,6 @@ upstream_sha256 = "025a9531e3046e52d3e039c0be04f9a5a74651d7683a13c7c7ebd4c7dfb59
 deviated_sha256 = "025a9531e3046e52d3e039c0be04f9a5a74651d7683a13c7c7ebd4c7dfb5996a"
 note = ""
 
-
 [[file]]
 path = "encodings/idna.py"
 upstream_path = "encodings/idna.py"
@@ -2573,7 +2165,6 @@ status = "pristine"
 upstream_sha256 = "ea8d7f01422af0ad138e4bf58d4ae63112f3ceb68833c486d6c4d18252610fd8"
 deviated_sha256 = "ea8d7f01422af0ad138e4bf58d4ae63112f3ceb68833c486d6c4d18252610fd8"
 note = ""
-
 
 [[file]]
 path = "encodings/iso2022_jp.py"
@@ -2583,7 +2174,6 @@ upstream_sha256 = "461a0e7f72eccb8b29f351c4e7926cfbda58e0edd6d0770bd82e0b36c5feb
 deviated_sha256 = "461a0e7f72eccb8b29f351c4e7926cfbda58e0edd6d0770bd82e0b36c5febe77"
 note = ""
 
-
 [[file]]
 path = "encodings/iso2022_jp_1.py"
 upstream_path = "encodings/iso2022_jp_1.py"
@@ -2591,7 +2181,6 @@ status = "pristine"
 upstream_sha256 = "63bacad13a979a5519fcaa4f1e1e07b2c7415005167fac3a689408c7d886fabd"
 deviated_sha256 = "63bacad13a979a5519fcaa4f1e1e07b2c7415005167fac3a689408c7d886fabd"
 note = ""
-
 
 [[file]]
 path = "encodings/iso2022_jp_2.py"
@@ -2601,7 +2190,6 @@ upstream_sha256 = "5d4248181548b0fc89a9f5ee9cf52ebecb235708ba87d47896ad14130884e
 deviated_sha256 = "5d4248181548b0fc89a9f5ee9cf52ebecb235708ba87d47896ad14130884ef9f"
 note = ""
 
-
 [[file]]
 path = "encodings/iso2022_jp_2004.py"
 upstream_path = "encodings/iso2022_jp_2004.py"
@@ -2609,7 +2197,6 @@ status = "pristine"
 upstream_sha256 = "b4d1468bcd608b46f38cb0c6ef115510dcf9aa0f71e590792f407efc6e165164"
 deviated_sha256 = "b4d1468bcd608b46f38cb0c6ef115510dcf9aa0f71e590792f407efc6e165164"
 note = ""
-
 
 [[file]]
 path = "encodings/iso2022_jp_3.py"
@@ -2619,7 +2206,6 @@ upstream_sha256 = "3aceaa5661909de14e2861d864443b8472460ce39b99cce5c6965346d47aa
 deviated_sha256 = "3aceaa5661909de14e2861d864443b8472460ce39b99cce5c6965346d47aa5ac"
 note = ""
 
-
 [[file]]
 path = "encodings/iso2022_jp_ext.py"
 upstream_path = "encodings/iso2022_jp_ext.py"
@@ -2627,7 +2213,6 @@ status = "pristine"
 upstream_sha256 = "f4c9ed8f3031995faa224bcb10153d2b6144944477d1f27d1a6cc4a879fac34c"
 deviated_sha256 = "f4c9ed8f3031995faa224bcb10153d2b6144944477d1f27d1a6cc4a879fac34c"
 note = ""
-
 
 [[file]]
 path = "encodings/iso2022_kr.py"
@@ -2637,7 +2222,6 @@ upstream_sha256 = "1c86362e17944f0bcf68db02f4995bdeea605867795fff7ab4079073f9670
 deviated_sha256 = "1c86362e17944f0bcf68db02f4995bdeea605867795fff7ab4079073f96705e4"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_1.py"
 upstream_path = "encodings/iso8859_1.py"
@@ -2645,7 +2229,6 @@ status = "pristine"
 upstream_sha256 = "b5cebd515e057d670bf54e10b8a6f162ef3daa7f21b146aee3249160caf3c32d"
 deviated_sha256 = "b5cebd515e057d670bf54e10b8a6f162ef3daa7f21b146aee3249160caf3c32d"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_10.py"
@@ -2655,7 +2238,6 @@ upstream_sha256 = "54c886b41819ebb7f4fb34b8dbae1c45f4fc0864f019ecd772676ccfac5fa
 deviated_sha256 = "54c886b41819ebb7f4fb34b8dbae1c45f4fc0864f019ecd772676ccfac5fae7b"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_11.py"
 upstream_path = "encodings/iso8859_11.py"
@@ -2663,7 +2245,6 @@ status = "pristine"
 upstream_sha256 = "ed5a964470a241b4da7a6cfb718e4149d09644933af38f0497602baab6e563ef"
 deviated_sha256 = "ed5a964470a241b4da7a6cfb718e4149d09644933af38f0497602baab6e563ef"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_13.py"
@@ -2673,7 +2254,6 @@ upstream_sha256 = "7312237e8e5d201d920b4130f057cfdf1b0be9baafaa246826e6d93204fcc
 deviated_sha256 = "7312237e8e5d201d920b4130f057cfdf1b0be9baafaa246826e6d93204fcc206"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_14.py"
 upstream_path = "encodings/iso8859_14.py"
@@ -2681,7 +2261,6 @@ status = "pristine"
 upstream_sha256 = "82778b995a0ee87c5f1180fcc52900359eee15bd9a6e3a0e25f0d963e0b2a343"
 deviated_sha256 = "82778b995a0ee87c5f1180fcc52900359eee15bd9a6e3a0e25f0d963e0b2a343"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_15.py"
@@ -2691,7 +2270,6 @@ upstream_sha256 = "01976a81811873dc9a0c79db9fc00d1c30103487f3c6bc3a6d81b4043cd48
 deviated_sha256 = "01976a81811873dc9a0c79db9fc00d1c30103487f3c6bc3a6d81b4043cd48e02"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_16.py"
 upstream_path = "encodings/iso8859_16.py"
@@ -2699,7 +2277,6 @@ status = "pristine"
 upstream_sha256 = "b5ac8f5a5d8f84c0f903b2b7c342184758d590d8bcf810d561f942fe5b372d66"
 deviated_sha256 = "b5ac8f5a5d8f84c0f903b2b7c342184758d590d8bcf810d561f942fe5b372d66"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_2.py"
@@ -2709,7 +2286,6 @@ upstream_sha256 = "2b57cab6111cae9021505e3ae1b2adbbfc344ec48165fda322f6b069fbb18
 deviated_sha256 = "2b57cab6111cae9021505e3ae1b2adbbfc344ec48165fda322f6b069fbb18adc"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_3.py"
 upstream_path = "encodings/iso8859_3.py"
@@ -2717,7 +2293,6 @@ status = "pristine"
 upstream_sha256 = "4ffdf89004bf0c5230caa7079f7ca3142fc112f8b923ddb2c7358369d2d3c242"
 deviated_sha256 = "4ffdf89004bf0c5230caa7079f7ca3142fc112f8b923ddb2c7358369d2d3c242"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_4.py"
@@ -2727,7 +2302,6 @@ upstream_sha256 = "87bd130daa0eaef3e4cb465e10cffb2bcd194ff74097e0c186b4b8eb7be41
 deviated_sha256 = "87bd130daa0eaef3e4cb465e10cffb2bcd194ff74097e0c186b4b8eb7be41ac5"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_5.py"
 upstream_path = "encodings/iso8859_5.py"
@@ -2735,7 +2309,6 @@ status = "pristine"
 upstream_sha256 = "9961d96cc7b9fdf011ebcaaeaeca7b50b8670fadbd7b75fde66192f8c1f68f30"
 deviated_sha256 = "9961d96cc7b9fdf011ebcaaeaeca7b50b8670fadbd7b75fde66192f8c1f68f30"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_6.py"
@@ -2745,7 +2318,6 @@ upstream_sha256 = "4840e68014346517680f593ca22f67133c39ba7e46f34b9be62c980a72844
 deviated_sha256 = "4840e68014346517680f593ca22f67133c39ba7e46f34b9be62c980a728448c6"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_7.py"
 upstream_path = "encodings/iso8859_7.py"
@@ -2753,7 +2325,6 @@ status = "pristine"
 upstream_sha256 = "b352eca3b819488f64fb3338fd93f39c1e30f32bb13f2f9c577925e58f2960e4"
 deviated_sha256 = "b352eca3b819488f64fb3338fd93f39c1e30f32bb13f2f9c577925e58f2960e4"
 note = ""
-
 
 [[file]]
 path = "encodings/iso8859_8.py"
@@ -2763,7 +2334,6 @@ upstream_sha256 = "4cf9e8a8bbe04accb1c1a80853efb19ae0772d18f81e270adefc1b2386cb3
 deviated_sha256 = "4cf9e8a8bbe04accb1c1a80853efb19ae0772d18f81e270adefc1b2386cb368e"
 note = ""
 
-
 [[file]]
 path = "encodings/iso8859_9.py"
 upstream_path = "encodings/iso8859_9.py"
@@ -2771,7 +2341,6 @@ status = "pristine"
 upstream_sha256 = "84d9b15263e81685f7513c5ab45caf80b2f73c301c68e659f7162c1b1882d359"
 deviated_sha256 = "84d9b15263e81685f7513c5ab45caf80b2f73c301c68e659f7162c1b1882d359"
 note = ""
-
 
 [[file]]
 path = "encodings/johab.py"
@@ -2781,7 +2350,6 @@ upstream_sha256 = "9586615917afd3d848c1c4328656603b2834af6115f2aec932fccc935e1a6
 deviated_sha256 = "9586615917afd3d848c1c4328656603b2834af6115f2aec932fccc935e1a60fb"
 note = ""
 
-
 [[file]]
 path = "encodings/koi8_r.py"
 upstream_path = "encodings/koi8_r.py"
@@ -2789,7 +2357,6 @@ status = "pristine"
 upstream_sha256 = "4d4e353aee8039bb71e2145a6e68fe1e6833a1b4250b70ee0ac5ec70bbb8c51d"
 deviated_sha256 = "4d4e353aee8039bb71e2145a6e68fe1e6833a1b4250b70ee0ac5ec70bbb8c51d"
 note = ""
-
 
 [[file]]
 path = "encodings/koi8_t.py"
@@ -2799,7 +2366,6 @@ upstream_sha256 = "9c9043814abdbe7dc39ff98f3857d5d110a84c978ad2304158d810a4e9eac
 deviated_sha256 = "9c9043814abdbe7dc39ff98f3857d5d110a84c978ad2304158d810a4e9eacef1"
 note = ""
 
-
 [[file]]
 path = "encodings/koi8_u.py"
 upstream_path = "encodings/koi8_u.py"
@@ -2807,7 +2373,6 @@ status = "pristine"
 upstream_sha256 = "d449f9858e357fa8c2edbd4b9fe739337e9f201cac3ded20f99bfcecd4970ff7"
 deviated_sha256 = "d449f9858e357fa8c2edbd4b9fe739337e9f201cac3ded20f99bfcecd4970ff7"
 note = ""
-
 
 [[file]]
 path = "encodings/kz1048.py"
@@ -2817,7 +2382,6 @@ upstream_sha256 = "76beb30e98a911f72f97609a2373782573c17c88a5fb3537db338aa382979
 deviated_sha256 = "76beb30e98a911f72f97609a2373782573c17c88a5fb3537db338aa382979ffc"
 note = ""
 
-
 [[file]]
 path = "encodings/latin_1.py"
 upstream_path = "encodings/latin_1.py"
@@ -2825,7 +2389,6 @@ status = "pristine"
 upstream_sha256 = "b75503e532a27c636477396c855209ff5f3036536d2a4bede0a576c89382b60c"
 deviated_sha256 = "b75503e532a27c636477396c855209ff5f3036536d2a4bede0a576c89382b60c"
 note = ""
-
 
 [[file]]
 path = "encodings/mac_arabic.py"
@@ -2835,7 +2398,6 @@ upstream_sha256 = "5eafd9a3136abfbd8ed52df9c90203c7a283e7429ed60502a87a02511e0fb
 deviated_sha256 = "5eafd9a3136abfbd8ed52df9c90203c7a283e7429ed60502a87a02511e0fb777"
 note = ""
 
-
 [[file]]
 path = "encodings/mac_croatian.py"
 upstream_path = "encodings/mac_croatian.py"
@@ -2843,7 +2405,6 @@ status = "pristine"
 upstream_sha256 = "a880cd05c82a8d11a29c65ee86a396def3344465dd71441b0bb4a73826024953"
 deviated_sha256 = "a880cd05c82a8d11a29c65ee86a396def3344465dd71441b0bb4a73826024953"
 note = ""
-
 
 [[file]]
 path = "encodings/mac_cyrillic.py"
@@ -2853,7 +2414,6 @@ upstream_sha256 = "83616786a1c6308b03a0dc82536908d24d0974b2248d67393d613fe558cea
 deviated_sha256 = "83616786a1c6308b03a0dc82536908d24d0974b2248d67393d613fe558cea4bd"
 note = ""
 
-
 [[file]]
 path = "encodings/mac_farsi.py"
 upstream_path = "encodings/mac_farsi.py"
@@ -2861,7 +2421,6 @@ status = "pristine"
 upstream_sha256 = "f5763c38fb4ab0423fafe2fdca34d6f9932ac7f1a74c0cd8109d60234c7dc624"
 deviated_sha256 = "f5763c38fb4ab0423fafe2fdca34d6f9932ac7f1a74c0cd8109d60234c7dc624"
 note = ""
-
 
 [[file]]
 path = "encodings/mac_greek.py"
@@ -2871,7 +2430,6 @@ upstream_sha256 = "63016a323ddf98cb3aa9cfa78f3bab4768bedbfe9a5262a36a5aecb13d291
 deviated_sha256 = "63016a323ddf98cb3aa9cfa78f3bab4768bedbfe9a5262a36a5aecb13d291f6e"
 note = ""
 
-
 [[file]]
 path = "encodings/mac_iceland.py"
 upstream_path = "encodings/mac_iceland.py"
@@ -2879,7 +2437,6 @@ status = "pristine"
 upstream_sha256 = "753cc1ac635caa7e1b4630fbcebef8db8db332c098154a5b11f652912bf64f37"
 deviated_sha256 = "753cc1ac635caa7e1b4630fbcebef8db8db332c098154a5b11f652912bf64f37"
 note = ""
-
 
 [[file]]
 path = "encodings/mac_latin2.py"
@@ -2889,7 +2446,6 @@ upstream_sha256 = "31670da18ce8b5394cd53fe6bf216268e7e8eae4c0247532e420e2e103727
 deviated_sha256 = "31670da18ce8b5394cd53fe6bf216268e7e8eae4c0247532e420e2e103727d50"
 note = ""
 
-
 [[file]]
 path = "encodings/mac_roman.py"
 upstream_path = "encodings/mac_roman.py"
@@ -2897,7 +2453,6 @@ status = "pristine"
 upstream_sha256 = "230367d96aef8e8d7f185b4acfb84923714f39ddbcbf9cf38a06bf6f5d621c22"
 deviated_sha256 = "230367d96aef8e8d7f185b4acfb84923714f39ddbcbf9cf38a06bf6f5d621c22"
 note = ""
-
 
 [[file]]
 path = "encodings/mac_romanian.py"
@@ -2907,7 +2462,6 @@ upstream_sha256 = "49630cf035c19e896a123ed6e5fee18b5e485123daf2f15da38bf727ff387
 deviated_sha256 = "49630cf035c19e896a123ed6e5fee18b5e485123daf2f15da38bf727ff387bee"
 note = ""
 
-
 [[file]]
 path = "encodings/mac_turkish.py"
 upstream_path = "encodings/mac_turkish.py"
@@ -2915,7 +2469,6 @@ status = "pristine"
 upstream_sha256 = "99758a5cad2825cb3be3fa5d031e0821e4eba910a46f417fd890207b9b6be77b"
 deviated_sha256 = "99758a5cad2825cb3be3fa5d031e0821e4eba910a46f417fd890207b9b6be77b"
 note = ""
-
 
 [[file]]
 path = "encodings/mbcs.py"
@@ -2925,7 +2478,6 @@ upstream_sha256 = "f6ed445ed537c9f856d8defe8b56505727737d0dc9348d0a877abedab4bdd
 deviated_sha256 = "f6ed445ed537c9f856d8defe8b56505727737d0dc9348d0a877abedab4bdd864"
 note = ""
 
-
 [[file]]
 path = "encodings/oem.py"
 upstream_path = "encodings/oem.py"
@@ -2933,7 +2485,6 @@ status = "pristine"
 upstream_sha256 = "481656d3a35f792d0e5109e3f821e6dbfcf097163a19b0cdfcbff3b3db99292f"
 deviated_sha256 = "481656d3a35f792d0e5109e3f821e6dbfcf097163a19b0cdfcbff3b3db99292f"
 note = ""
-
 
 [[file]]
 path = "encodings/palmos.py"
@@ -2943,7 +2494,6 @@ upstream_sha256 = "79b4edcfaede8f7deb25b278d60e472217c0ff55e830ef1ccd2c408413742
 deviated_sha256 = "79b4edcfaede8f7deb25b278d60e472217c0ff55e830ef1ccd2c408413742fa0"
 note = ""
 
-
 [[file]]
 path = "encodings/ptcp154.py"
 upstream_path = "encodings/ptcp154.py"
@@ -2951,7 +2501,6 @@ status = "pristine"
 upstream_sha256 = "0eabcb2c287d335e86b71b0abe5718bd6ddc9aaee234f0f0f2363845d2926d8d"
 deviated_sha256 = "0eabcb2c287d335e86b71b0abe5718bd6ddc9aaee234f0f0f2363845d2926d8d"
 note = ""
-
 
 [[file]]
 path = "encodings/punycode.py"
@@ -2961,7 +2510,6 @@ upstream_sha256 = "1e8d57e06e9b527009c35f2a1486ab56b51540e817f5bd8f239dc71e3fc0b
 deviated_sha256 = "1e8d57e06e9b527009c35f2a1486ab56b51540e817f5bd8f239dc71e3fc0b014"
 note = ""
 
-
 [[file]]
 path = "encodings/quopri_codec.py"
 upstream_path = "encodings/quopri_codec.py"
@@ -2969,7 +2517,6 @@ status = "pristine"
 upstream_sha256 = "502a213c34c05a94ed063ee03f47680bd6efbb35036e06fb4dc809bf398cfa64"
 deviated_sha256 = "502a213c34c05a94ed063ee03f47680bd6efbb35036e06fb4dc809bf398cfa64"
 note = ""
-
 
 [[file]]
 path = "encodings/raw_unicode_escape.py"
@@ -2979,7 +2526,6 @@ upstream_sha256 = "fa6328486b8f5a5cbd10e377e80adb8cf94acbbe19c38b4e1bf708d831a80
 deviated_sha256 = "fa6328486b8f5a5cbd10e377e80adb8cf94acbbe19c38b4e1bf708d831a80a3a"
 note = ""
 
-
 [[file]]
 path = "encodings/rot_13.py"
 upstream_path = "encodings/rot_13.py"
@@ -2987,7 +2533,6 @@ status = "pristine"
 upstream_sha256 = "14767f475acdc0bf48e6272280dd15b80efaecafb93c06be21136f83dd1ee7e4"
 deviated_sha256 = "14767f475acdc0bf48e6272280dd15b80efaecafb93c06be21136f83dd1ee7e4"
 note = ""
-
 
 [[file]]
 path = "encodings/shift_jis.py"
@@ -2997,7 +2542,6 @@ upstream_sha256 = "ad4ac50ebf58294304e412cc0f1b12980988dd6edc414e4110029c0a1abbe
 deviated_sha256 = "ad4ac50ebf58294304e412cc0f1b12980988dd6edc414e4110029c0a1abbe966"
 note = ""
 
-
 [[file]]
 path = "encodings/shift_jis_2004.py"
 upstream_path = "encodings/shift_jis_2004.py"
@@ -3005,7 +2549,6 @@ status = "pristine"
 upstream_sha256 = "d21c5930f21063ea78fea3b0f76dfb8fd92858d2a4a200064a52126a43dd1a99"
 deviated_sha256 = "d21c5930f21063ea78fea3b0f76dfb8fd92858d2a4a200064a52126a43dd1a99"
 note = ""
-
 
 [[file]]
 path = "encodings/shift_jisx0213.py"
@@ -3015,7 +2558,6 @@ upstream_sha256 = "2c8d0b93bb36edf31c1236b1b4d1c0008553868bd2fc9137570115b96b834
 deviated_sha256 = "2c8d0b93bb36edf31c1236b1b4d1c0008553868bd2fc9137570115b96b834f2e"
 note = ""
 
-
 [[file]]
 path = "encodings/tis_620.py"
 upstream_path = "encodings/tis_620.py"
@@ -3023,7 +2565,6 @@ status = "pristine"
 upstream_sha256 = "647c4719e2c1a7375105e15a89b377c66f6b699977dcabbb71d923a4607b7902"
 deviated_sha256 = "647c4719e2c1a7375105e15a89b377c66f6b699977dcabbb71d923a4607b7902"
 note = ""
-
 
 [[file]]
 path = "encodings/undefined.py"
@@ -3033,7 +2574,6 @@ upstream_sha256 = "0e1e3e7c1dbc4690b71494099541e73de23c9010a54b6822f3867aec35a74
 deviated_sha256 = "0e1e3e7c1dbc4690b71494099541e73de23c9010a54b6822f3867aec35a74a62"
 note = ""
 
-
 [[file]]
 path = "encodings/unicode_escape.py"
 upstream_path = "encodings/unicode_escape.py"
@@ -3041,7 +2581,6 @@ status = "pristine"
 upstream_sha256 = "507e7ca8f18df639fd823d7cc23ce4028a3550ceefdfa40b3c76f81d1a94531d"
 deviated_sha256 = "507e7ca8f18df639fd823d7cc23ce4028a3550ceefdfa40b3c76f81d1a94531d"
 note = ""
-
 
 [[file]]
 path = "encodings/utf_16.py"
@@ -3051,7 +2590,6 @@ upstream_sha256 = "08437559c8d255a5ba1449c1c75beaa62b0834fe4259d161ecf8699381e4c
 deviated_sha256 = "08437559c8d255a5ba1449c1c75beaa62b0834fe4259d161ecf8699381e4c8e1"
 note = ""
 
-
 [[file]]
 path = "encodings/utf_16_be.py"
 upstream_path = "encodings/utf_16_be.py"
@@ -3059,7 +2597,6 @@ status = "pristine"
 upstream_sha256 = "3357196f3fa52433326a6626880e34964e00c5570aee50e9a0a0a7c6d86f6e4f"
 deviated_sha256 = "3357196f3fa52433326a6626880e34964e00c5570aee50e9a0a0a7c6d86f6e4f"
 note = ""
-
 
 [[file]]
 path = "encodings/utf_16_le.py"
@@ -3069,7 +2606,6 @@ upstream_sha256 = "3aedaf3eb49769282daef1eaedfd4fa1c31fe5eebeff67fe2307c89dc2e2f
 deviated_sha256 = "3aedaf3eb49769282daef1eaedfd4fa1c31fe5eebeff67fe2307c89dc2e2fd80"
 note = ""
 
-
 [[file]]
 path = "encodings/utf_32.py"
 upstream_path = "encodings/utf_32.py"
@@ -3077,7 +2613,6 @@ status = "pristine"
 upstream_sha256 = "6c235e377e1e277cde5f684cee6f6f8da4c73d153a21891df0cb834f17cd2b6f"
 deviated_sha256 = "6c235e377e1e277cde5f684cee6f6f8da4c73d153a21891df0cb834f17cd2b6f"
 note = ""
-
 
 [[file]]
 path = "encodings/utf_32_be.py"
@@ -3087,7 +2622,6 @@ upstream_sha256 = "cbba20e1f6d0879c7c4293446c371a9f79e7c90bf3c78a77a9b8fc72b1891
 deviated_sha256 = "cbba20e1f6d0879c7c4293446c371a9f79e7c90bf3c78a77a9b8fc72b18915dd"
 note = ""
 
-
 [[file]]
 path = "encodings/utf_32_le.py"
 upstream_path = "encodings/utf_32_le.py"
@@ -3095,7 +2629,6 @@ status = "pristine"
 upstream_sha256 = "9134b91047d85b442898d59effe23e7e0cf4167ca341ae31119a731dbf880a7b"
 deviated_sha256 = "9134b91047d85b442898d59effe23e7e0cf4167ca341ae31119a731dbf880a7b"
 note = ""
-
 
 [[file]]
 path = "encodings/utf_7.py"
@@ -3105,7 +2638,6 @@ upstream_sha256 = "9ff32314f4f1fa074f206bbf7fdb851504e5313128636d73b4bf75b886e4a
 deviated_sha256 = "9ff32314f4f1fa074f206bbf7fdb851504e5313128636d73b4bf75b886e4a87d"
 note = ""
 
-
 [[file]]
 path = "encodings/utf_8.py"
 upstream_path = "encodings/utf_8.py"
@@ -3113,7 +2645,6 @@ status = "pristine"
 upstream_sha256 = "ba0cac060269583523ca9506473a755203037c57d466a11aa89a30a5f6756f3d"
 deviated_sha256 = "ba0cac060269583523ca9506473a755203037c57d466a11aa89a30a5f6756f3d"
 note = ""
-
 
 [[file]]
 path = "encodings/utf_8_sig.py"
@@ -3123,7 +2654,6 @@ upstream_sha256 = "1ef3da8d8aa08149e7f274dc64dbfce2155da812e5258ca8e8f832428d3b5
 deviated_sha256 = "1ef3da8d8aa08149e7f274dc64dbfce2155da812e5258ca8e8f832428d3b5c2d"
 note = ""
 
-
 [[file]]
 path = "encodings/uu_codec.py"
 upstream_path = "encodings/uu_codec.py"
@@ -3131,7 +2661,6 @@ status = "pristine"
 upstream_sha256 = "45ba92000718abf85f158563c755205e100356ce1b4ab9444b4d0a3d21f061a3"
 deviated_sha256 = "45ba92000718abf85f158563c755205e100356ce1b4ab9444b4d0a3d21f061a3"
 note = ""
-
 
 [[file]]
 path = "encodings/zlib_codec.py"
@@ -3141,7 +2670,6 @@ upstream_sha256 = "6ef01e8d3a5fe1cc52f7b5ae008df12f1dbce7304111bf8d4758f1bfc0115
 deviated_sha256 = "6ef01e8d3a5fe1cc52f7b5ae008df12f1dbce7304111bf8d4758f1bfc0115759"
 note = ""
 
-
 [[file]]
 path = "enum.py"
 upstream_path = "enum.py"
@@ -3150,15 +2678,13 @@ upstream_sha256 = "fd23a7598fa1104ef892abcd4154d3627283e6361eb7a91cd11dc4a7b6fb3
 deviated_sha256 = "bccd2a5ab0b5e9fef0e6811af21ceef0e640b9d70f8d4c6e677ac8b91cc7c613"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): 1 line - classdict._member_names read via getattr(..., []) fallback; our class-dict instance may lack the attr during partial metaclass construction."
 
-
 [[file]]
 path = "faulthandler.py"
 upstream_path = ""
 status = "deviated"
 upstream_sha256 = ""
-deviated_sha256 = "960637192d3152859fc8032b739afc6ec2e7df9352fd97e1cbcb388f69b9eca0"
-note = "antipythony deviation shim with no CPython counterpart: faulthandler stub (v0); native traceback dump is inert under our runtime. pytest imports it for the faulthandler plugin; names provided as no-ops. gh #346: carries the full oracle dir() surface (7 private rows added, no __all__) and stateful enable/is_enabled; kind flips (function -> builtin_function_or_method) ride the delegating-marker rebind at vendored-import completion."
-
+deviated_sha256 = "9ea6ae79a17075bd4d88ba2bc5531c83910f01a37202b2500d01c6325f1a3f93"
+note = "antipythony deviation shim with no CPython counterpart: faulthandler stub (v0); native traceback dump is inert under our runtime. pytest imports it for the faulthandler plugin; names provided as no-ops."
 
 [[file]]
 path = "fcntl.py"
@@ -3168,21 +2694,6 @@ upstream_sha256 = ""
 deviated_sha256 = "b91cfb4f70395f8d0aaad5b7308a96b19f854d3c428c988d0b643568e9edc34e"
 note = "antipythony shim with no CPython counterpart (fcntl is a C module): fcntl/ioctl/flock flag constants plus an inert fcntl() for twisted's non-blocking fd setup (4b228b8)."
 
-
-[[file]]
-path = "filecmp.py"
-upstream_path = "filecmp.py"
-status = "pristine"
-upstream_sha256 = "f895d4defb64409dd31f860e8af58f3d2877bfc17aed4f93217d1417c791c28a"
-deviated_sha256 = "f895d4defb64409dd31f860e8af58f3d2877bfc17aed4f93217d1417c791c28a"
-
-[[file]]
-path = "fileinput.py"
-upstream_path = "fileinput.py"
-status = "pristine"
-upstream_sha256 = "c28f39e002286c3e822e7a0767d2db0a04613d5ec4f65599bccf29654a4dff3b"
-deviated_sha256 = "c28f39e002286c3e822e7a0767d2db0a04613d5ec4f65599bccf29654a4dff3b"
-
 [[file]]
 path = "fnmatch.py"
 upstream_path = "fnmatch.py"
@@ -3190,7 +2701,6 @@ status = "pristine"
 upstream_sha256 = "ce582bc266922e4c682e2a85d72095124430a6bf58716c6f2537103480eae742"
 deviated_sha256 = "ce582bc266922e4c682e2a85d72095124430a6bf58716c6f2537103480eae742"
 note = ""
-
 
 [[file]]
 path = "fractions.py"
@@ -3200,15 +2710,13 @@ upstream_sha256 = "7a95f1c506c9ac4b2277df5f2bdd9d61cc67b520c45021a5a961939770221
 deviated_sha256 = "7a95f1c506c9ac4b2277df5f2bdd9d61cc67b520c45021a5a961939770221ef6"
 note = ""
 
-
 [[file]]
 path = "ftplib.py"
 upstream_path = "ftplib.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "8cdd78b6090b1e6a98af349ff156e11837e2600fb54d3f415a854d0ac0915e9c"
-deviated_sha256 = "e7038d97c4e13b4d4bf945b2380b37b0b69ce5309d73b23ac7afb386a894a271"
-note = "antipythony copy of CPython ftplib rewritten as a minimal stdlib-compatible surface (76 lines vs 975): import-level surface for the network import chain; no FTP is performed in the gate."
-
+deviated_sha256 = "8cdd78b6090b1e6a98af349ff156e11837e2600fb54d3f415a854d0ac0915e9c"
+note = ""
 
 [[file]]
 path = "functools.py"
@@ -3218,7 +2726,6 @@ upstream_sha256 = "9db56d38172c4c9e689b21cc58c8538008b09d86b682faf4dd193b529cdd7
 deviated_sha256 = "52601f8a4d790babc3f5e7ab94bed5ca4b42d55c6386815c7dfc6659d3b8fd49"
 note = "antipythony copy of CPython functools with a 13-line deviation: WRAPPER_ASSIGNMENTS adds '__wrapped__' (CPython 3.12+, needed by inspect.unwrap + pytest fixture signature lookups) and an __annotate__ fallback to __annotations__ for PEP 749 lazy-annotate strings (W110/W111, T2)."
 
-
 [[file]]
 path = "genericpath.py"
 upstream_path = "genericpath.py"
@@ -3226,7 +2733,6 @@ status = "pristine"
 upstream_sha256 = "cdac5a68dd738051e0d66fc81d5947d6a1776248fc6fe862253477608d870ec4"
 deviated_sha256 = "cdac5a68dd738051e0d66fc81d5947d6a1776248fc6fe862253477608d870ec4"
 note = ""
-
 
 [[file]]
 path = "getopt.py"
@@ -3236,14 +2742,6 @@ upstream_sha256 = "f42eecb0e854a89b0c08d4c8c10930b49fbde0baea2bfcce9b23e797b7d10
 deviated_sha256 = "f42eecb0e854a89b0c08d4c8c10930b49fbde0baea2bfcce9b23e797b7d10a38"
 note = ""
 
-
-[[file]]
-path = "getpass.py"
-upstream_path = "getpass.py"
-status = "pristine"
-upstream_sha256 = "f1e8b3ea2cc5f2ca15e5568b3e53d355c313da3b2891447a36edad2537b6b077"
-deviated_sha256 = "f1e8b3ea2cc5f2ca15e5568b3e53d355c313da3b2891447a36edad2537b6b077"
-
 [[file]]
 path = "gettext.py"
 upstream_path = "gettext.py"
@@ -3251,7 +2749,6 @@ status = "deviated"
 upstream_sha256 = "54c00df11915aafb017ed23860dcb5197ed063f7ee07e5612625ec86afadcaf5"
 deviated_sha256 = "cb6905bbb4ddd9a881792ee4b96c94448aee4a53715674c092d14ad9714ec615"
 note = "antipythony copy of CPython gettext with a 4-line deviation: env-gated stderr trace lines (TR copied / TR returning) for the translation-load diagnostic."
-
 
 [[file]]
 path = "glob.py"
@@ -3261,22 +2758,13 @@ upstream_sha256 = "21d290be171e3d0643a444e4b58a2c4ee9bfe2c1474bb36ead043794bb769
 deviated_sha256 = "21d290be171e3d0643a444e4b58a2c4ee9bfe2c1474bb36ead043794bb769365"
 note = ""
 
-
-[[file]]
-path = "graphlib.py"
-upstream_path = "graphlib.py"
-status = "pristine"
-upstream_sha256 = "1cfcffd2270ce6b96f300671a88932a3873438d7eb74004431852439fcdd976a"
-deviated_sha256 = "1cfcffd2270ce6b96f300671a88932a3873438d7eb74004431852439fcdd976a"
-
 [[file]]
 path = "gzip.py"
 upstream_path = "gzip.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "bc3f00153a2cfdf28ae0cb41f2dde3ee2e39d88efc220c1e47de87fc58e970cb"
-deviated_sha256 = "fb33f2550adb5d9a6ef7d61c8c06d8a4172bcfb776363ba7d6660dc7bcca8979"
-note = "antipythony shim replacing CPython's gzip (57 lines vs 719): GZS1-framed storage pseudo-compression built on the zlib shim (real DEFLATE is a documented v0 gap) (4b228b8)."
-
+deviated_sha256 = "bc3f00153a2cfdf28ae0cb41f2dde3ee2e39d88efc220c1e47de87fc58e970cb"
+note = ""
 
 [[file]]
 path = "heapq.py"
@@ -3286,7 +2774,6 @@ upstream_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c
 deviated_sha256 = "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
 note = ""
 
-
 [[file]]
 path = "hmac.py"
 upstream_path = "hmac.py"
@@ -3294,7 +2781,6 @@ status = "deviated"
 upstream_sha256 = "10e8952ae06300f63a1a8f4898f7f828e8e5ad17bf29240d4e2d106418f0226b"
 deviated_sha256 = "204e3d00519395178be0a46aed59a7b5ba8a39882dcb8ffe11aa15298ff1666b"
 note = "antipythony copy of CPython hmac.py with a 6-line deviation: when the _operator C accelerator is absent, compare_digest falls back to a plain str/bytes equality function (4b228b8, T1-d)."
-
 
 [[file]]
 path = "html/__init__.py"
@@ -3304,7 +2790,6 @@ upstream_sha256 = "923d82d821e75e8d235392c10c145ab8587927b3faf9c952bbd48081eebd8
 deviated_sha256 = "923d82d821e75e8d235392c10c145ab8587927b3faf9c952bbd48081eebd8522"
 note = ""
 
-
 [[file]]
 path = "html/entities.py"
 upstream_path = "html/entities.py"
@@ -3312,7 +2797,6 @@ status = "pristine"
 upstream_sha256 = "d9c65fb2828dbc1f3e399058a341d51e9375ec5bca95a8e92599c41bd5b78bde"
 deviated_sha256 = "d9c65fb2828dbc1f3e399058a341d51e9375ec5bca95a8e92599c41bd5b78bde"
 note = ""
-
 
 [[file]]
 path = "html/parser.py"
@@ -3322,7 +2806,6 @@ upstream_sha256 = "5c5ed245889135564e75dfed9a47aeb6b4d3e5a2e9614d918a986767e3747
 deviated_sha256 = "5c5ed245889135564e75dfed9a47aeb6b4d3e5a2e9614d918a986767e3747539"
 note = ""
 
-
 [[file]]
 path = "http/__init__.py"
 upstream_path = "http/__init__.py"
@@ -3330,7 +2813,6 @@ status = "deviated"
 upstream_sha256 = "ff5f3d443b9174909975e1c9c67573cf2ffd5fbff9fc2e28529c0601cd17ed9b"
 deviated_sha256 = "a28be1781e01419218a862abf871aa7f6bf9bae173cbe6722f4071728c9c79b3"
 note = "T1 chain: import surface adjustments"
-
 
 [[file]]
 path = "http/client.py"
@@ -3340,7 +2822,6 @@ upstream_sha256 = "016aa7664201a82f0f37ddfb11ed662dd1f07aa23c9470c6a3cb3278aa479
 deviated_sha256 = "016aa7664201a82f0f37ddfb11ed662dd1f07aa23c9470c6a3cb3278aa479230"
 note = ""
 
-
 [[file]]
 path = "http/cookiejar.py"
 upstream_path = "http/cookiejar.py"
@@ -3348,7 +2829,6 @@ status = "pristine"
 upstream_sha256 = "33cdcee4ec52171e50cd079da77923d1d0f6e523cefa39f296a8e1ec1b1acb64"
 deviated_sha256 = "33cdcee4ec52171e50cd079da77923d1d0f6e523cefa39f296a8e1ec1b1acb64"
 note = ""
-
 
 [[file]]
 path = "http/cookies.py"
@@ -3358,7 +2838,6 @@ upstream_sha256 = "d1165ad2e38352b3ca654ef5cc3dbb01233d590f1bed7fc7d1d7c1451a5a1
 deviated_sha256 = "a89b94bd7bea42e2231e65678136ffba4fadfb9a73957c4b6b535cce7b756a8a"
 note = "T1 chain: import surface adjustments"
 
-
 [[file]]
 path = "http/server.py"
 upstream_path = "http/server.py"
@@ -3366,14 +2845,6 @@ status = "pristine"
 upstream_sha256 = "ace1320105a1f21b09b4c50179af8d4cdbda95cd4f82cb5f4527de4cd5ab8551"
 deviated_sha256 = "ace1320105a1f21b09b4c50179af8d4cdbda95cd4f82cb5f4527de4cd5ab8551"
 note = ""
-
-
-[[file]]
-path = "imaplib.py"
-upstream_path = "imaplib.py"
-status = "pristine"
-upstream_sha256 = "16bf4662d7c2096fe8c8f7e9f0241dc500b160f30d8c5f9cbfe8db705960e6c3"
-deviated_sha256 = "16bf4662d7c2096fe8c8f7e9f0241dc500b160f30d8c5f9cbfe8db705960e6c3"
 
 [[file]]
 path = "importlib/__init__.py"
@@ -3383,7 +2854,6 @@ upstream_sha256 = "72b07de4133a7e39b2f6a7920465669aa04626f217e800779587bc0713fe0
 deviated_sha256 = "dfcc7d4ace36dc4419d495f603c946b06cc3f412de2842752ccc1855a2beb1b5"
 note = "antipythony copy of CPython importlib with a 9-line deviation: calls _bootstrap_external._install(_bootstrap) in a try/except because the Rust importer aliases _frozen_importlib_external so CPython's frozen-bootstrap _setup never runs _install; without it sys.path_hooks stays empty and PathFinder finds nothing (T2)."
 
-
 [[file]]
 path = "importlib/_abc.py"
 upstream_path = "importlib/_abc.py"
@@ -3391,7 +2861,6 @@ status = "deviated"
 upstream_sha256 = "80aab7931dc999dee581c8b8b56fcd973fe156335a96ceeaf6acfc03cebf10e8"
 deviated_sha256 = "f1113266f2abc26450187df6341beb8d5db6dcb207e00c9735cbd5174d7cce09"
 note = "T1 chain: Loader metaclass=ABCMeta changed to plain class to break abc/importlib cycle (see docs/lxml-shim.md)"
-
 
 [[file]]
 path = "importlib/_bootstrap.py"
@@ -3401,7 +2870,6 @@ upstream_sha256 = "e50d35b1191ecbc5f7faecc73f54efd242bcf24c510e4ea5eb64bfba9458c
 deviated_sha256 = "b67954888d755b905897e5747037cf0dc36ae138030798a12f022bfdd7f87c2d"
 note = "T1 chain: sys/_warnings module seeding"
 
-
 [[file]]
 path = "importlib/_bootstrap_external.py"
 upstream_path = "importlib/_bootstrap_external.py"
@@ -3409,7 +2877,6 @@ status = "pristine"
 upstream_sha256 = "b9af1fb7b625030cf5ee06b39aeb7838c2a30c97ddee09410286b7afbd8b7098"
 deviated_sha256 = "b9af1fb7b625030cf5ee06b39aeb7838c2a30c97ddee09410286b7afbd8b7098"
 note = ""
-
 
 [[file]]
 path = "importlib/abc.py"
@@ -3419,7 +2886,6 @@ upstream_sha256 = "66da663909ac110b77d89d4402589574308aac2a5b524bba014fabd65f34c
 deviated_sha256 = "4d77bc24507fa498b1b53898ceebd19c79bb76163c8033bfefef74c006fd7b07"
 note = "antipythony copy of CPython importlib.abc with a 9-line deviation: _register inlines ABC registration into _abc_registry and skips frozen-class twin registration, working around the runtime's bound-method self handling (4b228b8, T1-d)."
 
-
 [[file]]
 path = "importlib/machinery.py"
 upstream_path = "importlib/machinery.py"
@@ -3427,7 +2893,6 @@ status = "pristine"
 upstream_sha256 = "34b7583fd83ebb2629b7645c0dd293839ce16b19cf8742801e21a21fe08f5811"
 deviated_sha256 = "34b7583fd83ebb2629b7645c0dd293839ce16b19cf8742801e21a21fe08f5811"
 note = ""
-
 
 [[file]]
 path = "importlib/metadata/__init__.py"
@@ -3437,7 +2902,6 @@ upstream_sha256 = "5476c7c22a65f9e8b5a07b799336d87fa70e792758fd95b161b53b530e3b2
 deviated_sha256 = "5476c7c22a65f9e8b5a07b799336d87fa70e792758fd95b161b53b530e3b2654"
 note = ""
 
-
 [[file]]
 path = "importlib/metadata/_adapters.py"
 upstream_path = "importlib/metadata/_adapters.py"
@@ -3445,7 +2909,6 @@ status = "pristine"
 upstream_sha256 = "c46791664cc0720374649414d0afdf24ca709580ce9feea0a25a4f76441677c1"
 deviated_sha256 = "c46791664cc0720374649414d0afdf24ca709580ce9feea0a25a4f76441677c1"
 note = ""
-
 
 [[file]]
 path = "importlib/metadata/_collections.py"
@@ -3455,7 +2918,6 @@ upstream_sha256 = "089d0e4c21c88d6034648552e2fa0e440b27d91e11d9c40112d3ec6442690
 deviated_sha256 = "089d0e4c21c88d6034648552e2fa0e440b27d91e11d9c40112d3ec6442690126"
 note = ""
 
-
 [[file]]
 path = "importlib/metadata/_functools.py"
 upstream_path = "importlib/metadata/_functools.py"
@@ -3463,7 +2925,6 @@ status = "pristine"
 upstream_sha256 = "3ec636fb8aeb297e1155e442d681a9d65075a660bd78a37cf3f7fe6c3f6e3a80"
 deviated_sha256 = "3ec636fb8aeb297e1155e442d681a9d65075a660bd78a37cf3f7fe6c3f6e3a80"
 note = ""
-
 
 [[file]]
 path = "importlib/metadata/_itertools.py"
@@ -3473,7 +2934,6 @@ upstream_sha256 = "72faffdaff0145bc5c225e71e6575fa9d1e3848f188bcb3cca4e741bf9e6e
 deviated_sha256 = "72faffdaff0145bc5c225e71e6575fa9d1e3848f188bcb3cca4e741bf9e6ea34"
 note = ""
 
-
 [[file]]
 path = "importlib/metadata/_meta.py"
 upstream_path = "importlib/metadata/_meta.py"
@@ -3481,7 +2941,6 @@ status = "pristine"
 upstream_sha256 = "9f167b0bc19595c04500a5b254e9ff767ee8b7fb7005c6e6d4d9af8c87ad0472"
 deviated_sha256 = "9f167b0bc19595c04500a5b254e9ff767ee8b7fb7005c6e6d4d9af8c87ad0472"
 note = ""
-
 
 [[file]]
 path = "importlib/metadata/_text.py"
@@ -3491,7 +2950,6 @@ upstream_sha256 = "1c2b0592c66924b7933f734493f9e0ac079755146d4ebb7287d78e001a113
 deviated_sha256 = "1c2b0592c66924b7933f734493f9e0ac079755146d4ebb7287d78e001a113f80"
 note = ""
 
-
 [[file]]
 path = "importlib/metadata/diagnose.py"
 upstream_path = "importlib/metadata/diagnose.py"
@@ -3499,7 +2957,6 @@ status = "pristine"
 upstream_sha256 = "9e4491322a309669212d884a86f0a0f60966b7fd750a8c7e1262f311ba984daf"
 deviated_sha256 = "9e4491322a309669212d884a86f0a0f60966b7fd750a8c7e1262f311ba984daf"
 note = ""
-
 
 [[file]]
 path = "importlib/readers.py"
@@ -3509,7 +2966,6 @@ upstream_sha256 = "d0d57d118d64916f7e6edb04f8bd1a760a1abb879125899ef50a36d09ef54
 deviated_sha256 = "d0d57d118d64916f7e6edb04f8bd1a760a1abb879125899ef50a36d09ef54df4"
 note = ""
 
-
 [[file]]
 path = "importlib/resources/__init__.py"
 upstream_path = "importlib/resources/__init__.py"
@@ -3517,7 +2973,6 @@ status = "pristine"
 upstream_sha256 = "dc9fb6eb542ace0fb59017a7315b0eb2f268d7d11b52662a8c792b6568851ce3"
 deviated_sha256 = "dc9fb6eb542ace0fb59017a7315b0eb2f268d7d11b52662a8c792b6568851ce3"
 note = ""
-
 
 [[file]]
 path = "importlib/resources/_adapters.py"
@@ -3527,7 +2982,6 @@ upstream_sha256 = "be9ac919b51e1db6a35fa5c2b8c3fa27794caea0a2f8ffcc4e5ce225447b8
 deviated_sha256 = "be9ac919b51e1db6a35fa5c2b8c3fa27794caea0a2f8ffcc4e5ce225447b8df9"
 note = ""
 
-
 [[file]]
 path = "importlib/resources/_common.py"
 upstream_path = "importlib/resources/_common.py"
@@ -3535,7 +2989,6 @@ status = "deviated"
 upstream_sha256 = "fcfb97ce807c692b36ac1b224379b455d64937a210c48c5ae60369bcaabe6456"
 deviated_sha256 = "08533905729cac456106f62fa15a9818a83d1788bb59f5be9a09faa334abd6a8"
 note = "antipythony copy of CPython importlib.resources._common with a 14-line deviation: as_file for str anchors imports the module and returns its on-disk package dir as a Path, supporting scrapy's files('scrapy') VERSION read (4b228b8, T1-d)."
-
 
 [[file]]
 path = "importlib/resources/_functional.py"
@@ -3545,7 +2998,6 @@ upstream_sha256 = "98b5380f04a587cff62175aac0a39f3d5c7246a004a41dc1e174df471af75
 deviated_sha256 = "98b5380f04a587cff62175aac0a39f3d5c7246a004a41dc1e174df471af75f73"
 note = ""
 
-
 [[file]]
 path = "importlib/resources/_itertools.py"
 upstream_path = "importlib/resources/_itertools.py"
@@ -3553,7 +3005,6 @@ status = "pristine"
 upstream_sha256 = "7838ac57a46a88d64ea202d25dfe8b3861ce61cefd14680faca34bcc52e60ab5"
 deviated_sha256 = "7838ac57a46a88d64ea202d25dfe8b3861ce61cefd14680faca34bcc52e60ab5"
 note = ""
-
 
 [[file]]
 path = "importlib/resources/abc.py"
@@ -3563,7 +3014,6 @@ upstream_sha256 = "a726c48590b21ba5532f0c654735991571bc0ecafe88145cb8891d82cd364
 deviated_sha256 = "a726c48590b21ba5532f0c654735991571bc0ecafe88145cb8891d82cd364e5e"
 note = ""
 
-
 [[file]]
 path = "importlib/resources/readers.py"
 upstream_path = "importlib/resources/readers.py"
@@ -3571,7 +3021,6 @@ status = "pristine"
 upstream_sha256 = "f64855ffaa44f6c21ffc49e77b8cbfeeca37183bf7f7d3aecb30cb079ab45939"
 deviated_sha256 = "f64855ffaa44f6c21ffc49e77b8cbfeeca37183bf7f7d3aecb30cb079ab45939"
 note = ""
-
 
 [[file]]
 path = "importlib/resources/simple.py"
@@ -3581,7 +3030,6 @@ upstream_sha256 = "c099b6a8667d10c3c58512e22416bd126e6d54a6c3ed0f226d6b6de193605
 deviated_sha256 = "c099b6a8667d10c3c58512e22416bd126e6d54a6c3ed0f226d6b6de193605815"
 note = ""
 
-
 [[file]]
 path = "importlib/simple.py"
 upstream_path = "importlib/simple.py"
@@ -3589,7 +3037,6 @@ status = "pristine"
 upstream_sha256 = "8e687aeeb1db537d2717cb0352c5f126ff7d4095c6de6dc7f00d5103f3009c40"
 deviated_sha256 = "8e687aeeb1db537d2717cb0352c5f126ff7d4095c6de6dc7f00d5103f3009c40"
 note = ""
-
 
 [[file]]
 path = "importlib/util.py"
@@ -3599,7 +3046,6 @@ upstream_sha256 = "7bdfadad42664ba169ffac8160765673cd79937f74324f4664de8d820c35b
 deviated_sha256 = "7bdfadad42664ba169ffac8160765673cd79937f74324f4664de8d820c35b863"
 note = ""
 
-
 [[file]]
 path = "inspect.py"
 upstream_path = "inspect.py"
@@ -3607,7 +3053,6 @@ status = "deviated"
 upstream_sha256 = "7a2878507255eb568a6ecfa04e051009f197513aa052eebc9e7e60d667d78cb4"
 deviated_sha256 = "34a8c3cfebd91f195f50833dfb3c1f5a37f6c89bdf50c812cdcb6758bedcb690"
 note = "Declared deviation (LICENSES/README-vendored-stdlib.md): ~16 lines - annotation/FrameInfo shims. Re-declared 2026-10-22 (wave-5 audit): 2619a0f extended the shim (+15 lines, T1 get_annotations path); diff reviewed, shim-only. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 (T1-d) added CO_* flag constants (replacing the _inspect C accelerator reads), a depth-aware currentframe, and direct mro/__dict__ readers for twisted's frame walking. Re-declared 2026-11-23 (F-STRUCT-1, tier1-struct1): isbuiltin()/_signature_is_builtin()/_signature_get_user_defined_method() gained the __module__=='builtins' discriminator (runtime interns ONE 'function' Type for user fns + native builtins — the isinstance probes classified every user __init__ as builtin, killing inspect.signature(cls) → @dataclass → pydantic BaseModel), and the __partialmethod__ read gained the wave-80-style BaseException→AttributeError guard (~30 lines, discriminator-only)."
-
 
 [[file]]
 path = "ipaddress.py"
@@ -3617,7 +3062,6 @@ upstream_sha256 = "4cba28ab40dc34c685950535cf9adf6251bee5b63c82eed1f315d93853d4e
 deviated_sha256 = "4cba28ab40dc34c685950535cf9adf6251bee5b63c82eed1f315d93853d4eaca"
 note = ""
 
-
 [[file]]
 path = "jmespath/__init__.py"
 upstream_path = ""
@@ -3625,7 +3069,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "70a2b5b0143dba269ee80c2812ba3be5bd0fb269ce28852744363a46dfa81f94"
 note = "third-party jmespath vendored (MIT); T1 chain"
-
 
 [[file]]
 path = "keyword.py"
@@ -3635,7 +3078,6 @@ upstream_sha256 = "18c2be738c04ad20ad375f6a71db34b3823c7f40b0340f5294d0e89f3c9b0
 deviated_sha256 = "18c2be738c04ad20ad375f6a71db34b3823c7f40b0340f5294d0e89f3c9b093b"
 note = ""
 
-
 [[file]]
 path = "linecache.py"
 upstream_path = "linecache.py"
@@ -3643,7 +3085,6 @@ status = "pristine"
 upstream_sha256 = "692daec68e2a419adf46bafc0eb2f8a2fb36c482183fa1ac47e00fec440f7d7e"
 deviated_sha256 = "692daec68e2a419adf46bafc0eb2f8a2fb36c482183fa1ac47e00fec440f7d7e"
 note = ""
-
 
 [[file]]
 path = "logging/__init__.py"
@@ -3653,7 +3094,6 @@ upstream_sha256 = "e525bc1ea1744fca8d5a3d1639082eac53eaced7a8543691ceeae71649be0
 deviated_sha256 = "2b3db76e8530f3ce6616b1abeeb5d3601b8dae3ee6346bbda4b343e20c4fe531"
 note = "antipythony copy of CPython logging with a 9-line deviation: guard self.taskName assignment with events._get_running_loop first - the runtime's RuntimeError-raise path can trigger a deep signature walk that escapes except-Exception (wave-102)."
 
-
 [[file]]
 path = "logging/config.py"
 upstream_path = "logging/config.py"
@@ -3661,7 +3101,6 @@ status = "pristine"
 upstream_sha256 = "fa8d34eaac348c50be2e595b9ce5c2ccef7d0cebc854c42b77cf46199ad8aab1"
 deviated_sha256 = "fa8d34eaac348c50be2e595b9ce5c2ccef7d0cebc854c42b77cf46199ad8aab1"
 note = ""
-
 
 [[file]]
 path = "logging/handlers.py"
@@ -3671,7 +3110,6 @@ upstream_sha256 = "e9a472ab09e87f2d9fff5c775047dd9dd9d82cd2be01ef169fd621537976d
 deviated_sha256 = "e9a472ab09e87f2d9fff5c775047dd9dd9d82cd2be01ef169fd621537976d4e5"
 note = ""
 
-
 [[file]]
 path = "lzma.py"
 upstream_path = "lzma.py"
@@ -3679,14 +3117,6 @@ status = "deviated"
 upstream_sha256 = "b01a78a04c6a9ba6c645758cace78ed53a53871ea3ff88744e23f6263613d507"
 deviated_sha256 = "e69862ad241f6db97ebca90a85c1d9a0c4f3771251bec60167862cb7bfe42c58"
 note = "antipythony copy of CPython lzma rewritten as a fallback face (pp2-bz2): the native module registry overrides compress/decompress (FORMAT_XZ/ALONE/RAW) with pure-Rust lzma-rs (decode-exact vs CPython); this file keeps the excluded streaming objects raising lazily."
-
-
-[[file]]
-path = "mailbox.py"
-upstream_path = "mailbox.py"
-status = "pristine"
-upstream_sha256 = "78f75c4bce87eaa904c15ed2e337fca666a5560bce912157a2b3ea8d92d1840f"
-deviated_sha256 = "78f75c4bce87eaa904c15ed2e337fca666a5560bce912157a2b3ea8d92d1840f"
 
 [[file]]
 path = "mimetypes.py"
@@ -3696,14 +3126,6 @@ upstream_sha256 = "1307cd9736918e9e1dc1f8fe15539eef97c52769db23bf0fc207b5e5ed8c5
 deviated_sha256 = "1307cd9736918e9e1dc1f8fe15539eef97c52769db23bf0fc207b5e5ed8c57f2"
 note = ""
 
-
-[[file]]
-path = "modulefinder.py"
-upstream_path = "modulefinder.py"
-status = "pristine"
-upstream_sha256 = "5447268e1fe922d334f59e2f370dae0130ab2b9eff48ca7bd71c4ec544443c8b"
-deviated_sha256 = "5447268e1fe922d334f59e2f370dae0130ab2b9eff48ca7bd71c4ec544443c8b"
-
 [[file]]
 path = "ntpath.py"
 upstream_path = "ntpath.py"
@@ -3711,7 +3133,6 @@ status = "pristine"
 upstream_sha256 = "bf16566322f41f7052b7516fb684b2d64a437b39f5bbd21731b1bda1697d1a2e"
 deviated_sha256 = "bf16566322f41f7052b7516fb684b2d64a437b39f5bbd21731b1bda1697d1a2e"
 note = ""
-
 
 [[file]]
 path = "numbers.py"
@@ -3721,7 +3142,6 @@ upstream_sha256 = "e5e73beba4a7674bd5e9a881a202d403a0c3e2b59af4181699155ea4827a7
 deviated_sha256 = "e5e73beba4a7674bd5e9a881a202d403a0c3e2b59af4181699155ea4827a7561"
 note = ""
 
-
 [[file]]
 path = "opcode.py"
 upstream_path = "opcode.py"
@@ -3729,14 +3149,6 @@ status = "pristine"
 upstream_sha256 = "1036d90c917bb27c540ac3205d22896ee747214df1f2682458ab915758e4fdf2"
 deviated_sha256 = "1036d90c917bb27c540ac3205d22896ee747214df1f2682458ab915758e4fdf2"
 note = ""
-
-
-[[file]]
-path = "optparse.py"
-upstream_path = "optparse.py"
-status = "pristine"
-upstream_sha256 = "4b1ef880a6d0a017ee2844794865fb1bfa86f1bf71ba00609ec3f955c300eb6f"
-deviated_sha256 = "4b1ef880a6d0a017ee2844794865fb1bfa86f1bf71ba00609ec3f955c300eb6f"
 
 [[file]]
 path = "parsel/__init__.py"
@@ -3746,7 +3158,6 @@ upstream_sha256 = ""
 deviated_sha256 = "00b49ed976bad91290ef16d97c3ace0308456cd3e50b5446fcfb692a71167995"
 note = "shim re-exec of site-packages parsel (T1 chain; see docs/lxml-shim.md)"
 
-
 [[file]]
 path = "parsel/csstranslator/__init__.py"
 upstream_path = ""
@@ -3754,7 +3165,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "493b2b6b440cea6f802859ac8376e75b71706df801c9b44eaba0b407893d65fa"
 note = "shim re-exec of site-packages parsel (T1 chain; see docs/lxml-shim.md)"
-
 
 [[file]]
 path = "parsel/selector.py"
@@ -3764,7 +3174,6 @@ upstream_sha256 = ""
 deviated_sha256 = "e22d13f33950c3cdaa9d021fd71908df376584e0a3a896220dec348745dd165e"
 note = "shim re-exec of site-packages parsel (T1 chain; see docs/lxml-shim.md)"
 
-
 [[file]]
 path = "pathlib/__init__.py"
 upstream_path = "pathlib/__init__.py"
@@ -3772,7 +3181,6 @@ status = "deviated"
 upstream_sha256 = "042a4d0a5e1ef66778daa86dc269af205bd42d06e793e53d8b99dff4c45928ca"
 deviated_sha256 = "bb999babc27b35c196c9e7e7913b905628a5ea9e3cc6a9dc1ed68dfe196dfc43"
 note = "antipythony copy of CPython pathlib with an 18-line deviation: PurePath parsing falls back to as_posix() when isinstance checks mis-fire, and read_text joins _raw_paths and reads directly, working around v0 with_segments round-trip loss (4b228b8, T1-d)."
-
 
 [[file]]
 path = "pathlib/_local.py"
@@ -3782,7 +3190,6 @@ upstream_sha256 = "dd1067a4fc49212d10583e0a340cd87eb638a7d70725203d40834b70272fa
 deviated_sha256 = "dd1067a4fc49212d10583e0a340cd87eb638a7d70725203d40834b70272fa675"
 note = ""
 
-
 [[file]]
 path = "pathlib/_os.py"
 upstream_path = "pathlib/_os.py"
@@ -3790,7 +3197,6 @@ status = "pristine"
 upstream_sha256 = "61e844988e54bdf47c0b11ad2b3fd961f058bb370793428f4c6868bd40cab6f2"
 deviated_sha256 = "61e844988e54bdf47c0b11ad2b3fd961f058bb370793428f4c6868bd40cab6f2"
 note = ""
-
 
 [[file]]
 path = "pathlib/types.py"
@@ -3800,15 +3206,13 @@ upstream_sha256 = "723afad22b9629a513c815240644e6312056144efd3f61f66d4f9ec320fdd
 deviated_sha256 = "723afad22b9629a513c815240644e6312056144efd3f61f66d4f9ec320fdd124"
 note = ""
 
-
 [[file]]
 path = "pdb.py"
 upstream_path = "pdb.py"
 status = "deviated"
 upstream_sha256 = "5956fe273910bd6a7496eed2543a16cdd1c17fb5bf49290e90474f2629c62118"
-deviated_sha256 = "f2b8360056f71dd2087b3e034cc995bcafeb33a84570cc367d7659099851cd00"
-note = "antipythony copy of CPython pdb rewritten as an import-success stub (41 lines vs 3682): pytest's --pdb support imports pdb; under our runtime an interactive debugger is inert, so only the names callers touch are provided."
-
+deviated_sha256 = "8222bc8d21a6947a9bbd6e1903c3876702262fb33124d6b54aa725e52f00277c"
+note = "gh #342: full dir() face - Restart, find_function/lasti2lineno/runctx, target/client/server class faces, module-binding band (bdb/dis/inspect/...). The interactive command dispatch (Pdb.do_*, _pyrepl-backed REPL) stays a documented gap: the engine cannot exec upstream pdb.py (PEP 695 type aliases unsupported)."
 
 [[file]]
 path = "pickle.py"
@@ -3818,7 +3222,6 @@ upstream_sha256 = "c9998751cf3b94536b4c2cffd6bb719fa1ee6027bd1bd37235d597c9ecf9f
 deviated_sha256 = "c9998751cf3b94536b4c2cffd6bb719fa1ee6027bd1bd37235d597c9ecf9f98c"
 note = ""
 
-
 [[file]]
 path = "pickletools.py"
 upstream_path = "pickletools.py"
@@ -3826,7 +3229,6 @@ status = "pristine"
 upstream_sha256 = "ea05191d23b25e32a4070f56ce146d207342f79dc0b509110d3ba519b191a02e"
 deviated_sha256 = "ea05191d23b25e32a4070f56ce146d207342f79dc0b509110d3ba519b191a02e"
 note = ""
-
 
 [[file]]
 path = "pkgutil.py"
@@ -3836,7 +3238,6 @@ upstream_sha256 = "c0ae4cc6a6d36be016d77764cf846c0da4b1b85229d94f090ac994495fc2f
 deviated_sha256 = "c0ae4cc6a6d36be016d77764cf846c0da4b1b85229d94f090ac994495fc2f203"
 note = ""
 
-
 [[file]]
 path = "platform.py"
 upstream_path = "platform.py"
@@ -3844,14 +3245,6 @@ status = "pristine"
 upstream_sha256 = "240eba74565cd0dc4f99f182f7afc32bbea0593016ddb34165b529b5bcb6be0a"
 deviated_sha256 = "240eba74565cd0dc4f99f182f7afc32bbea0593016ddb34165b529b5bcb6be0a"
 note = ""
-
-
-[[file]]
-path = "poplib.py"
-upstream_path = "poplib.py"
-status = "pristine"
-upstream_sha256 = "527e714523264093910a0a0b1a55c6583f952835c89061537fc40ad98c347056"
-deviated_sha256 = "527e714523264093910a0a0b1a55c6583f952835c89061537fc40ad98c347056"
 
 [[file]]
 path = "posixpath.py"
@@ -3861,7 +3254,6 @@ upstream_sha256 = "8a5bc2b6674e76efe0f507b873a41d746beba466a191153ed18a7580ef6e0
 deviated_sha256 = "8a5bc2b6674e76efe0f507b873a41d746beba466a191153ed18a7580ef6e08e1"
 note = ""
 
-
 [[file]]
 path = "pprint.py"
 upstream_path = "pprint.py"
@@ -3869,28 +3261,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "a93bb1fca86ecba27b159ecea749754ae42ff4ec4f474199928d6c8279438d4c"
 note = "02.08 audit surface gap: pprint repr paths needed local fixes to pass the stdlib slice (NEXT-0208f); formatting contract unchanged"
-
-
-[[file]]
-path = "profile.py"
-upstream_path = "profile.py"
-status = "pristine"
-upstream_sha256 = "13a71363e2318222971f155f8511d7965c8d7efdee56a48f28a01bfae54ca30c"
-deviated_sha256 = "13a71363e2318222971f155f8511d7965c8d7efdee56a48f28a01bfae54ca30c"
-
-[[file]]
-path = "pstats.py"
-upstream_path = "pstats.py"
-status = "pristine"
-upstream_sha256 = "ae89fface3b47690d37170ab0ab55a5d2cffb025aa6e4839085f7456084eb11e"
-deviated_sha256 = "ae89fface3b47690d37170ab0ab55a5d2cffb025aa6e4839085f7456084eb11e"
-
-[[file]]
-path = "pty.py"
-upstream_path = "pty.py"
-status = "pristine"
-upstream_sha256 = "655814df6302412a3991305d05a301e0a2514d1363b7465a30898513a53bddfc"
-deviated_sha256 = "655814df6302412a3991305d05a301e0a2514d1363b7465a30898513a53bddfc"
 
 [[file]]
 path = "pydoc.py"
@@ -3900,7 +3270,6 @@ upstream_sha256 = "ac7ccc396c4693f08b0a20211f833435005b8d23df8ee1b93a1a18ea1b983
 deviated_sha256 = "ac7ccc396c4693f08b0a20211f833435005b8d23df8ee1b93a1a18ea1b9835cc"
 note = ""
 
-
 [[file]]
 path = "pydoc_data/__init__.py"
 upstream_path = "pydoc_data/__init__.py"
@@ -3908,7 +3277,6 @@ status = "pristine"
 upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 note = ""
-
 
 [[file]]
 path = "pydoc_data/_pydoc.css"
@@ -3918,7 +3286,6 @@ upstream_sha256 = "038d4bf51b4d373284640f3658d70eaa856def24d8d02b8e29b289beaabf1
 deviated_sha256 = "038d4bf51b4d373284640f3658d70eaa856def24d8d02b8e29b289beaabf1cc9"
 note = ""
 
-
 [[file]]
 path = "pydoc_data/module_docs.py"
 upstream_path = "pydoc_data/module_docs.py"
@@ -3926,7 +3293,6 @@ status = "pristine"
 upstream_sha256 = "ed527449bd8a88e203935255fb00c379ad9fac62621dff749be13ed2745fe088"
 deviated_sha256 = "ed527449bd8a88e203935255fb00c379ad9fac62621dff749be13ed2745fe088"
 note = ""
-
 
 [[file]]
 path = "pydoc_data/topics.py"
@@ -3936,7 +3302,6 @@ upstream_sha256 = "2c1b4e2f3474a43745f183ae175d399288f4771200fd9a2240049f707ac92
 deviated_sha256 = "2c1b4e2f3474a43745f183ae175d399288f4771200fd9a2240049f707ac92bd3"
 note = ""
 
-
 [[file]]
 path = "pyexpat.py"
 upstream_path = ""
@@ -3944,7 +3309,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "5aa53e96ef6a6c12d588dc324d7d66d6b5cf56879c7aca4c9b79a6bbc24e4bc7"
 note = "runtime-side pyexpat surface stub (upstream is a C module); T1 chain"
-
 
 [[file]]
 path = "quopri.py"
@@ -3954,7 +3318,6 @@ upstream_sha256 = "744ae69027b180e7155b8be70ea2bb264c2358f7ea4e3af986a215d4c7433
 deviated_sha256 = "744ae69027b180e7155b8be70ea2bb264c2358f7ea4e3af986a215d4c743390f"
 note = ""
 
-
 [[file]]
 path = "random.py"
 upstream_path = "random.py"
@@ -3962,7 +3325,6 @@ status = "pristine"
 upstream_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
 deviated_sha256 = "cf8e72f887d838e273c274b79758b2bf8630a0927112b8876fa3a9e4b9b1756b"
 note = ""
-
 
 [[file]]
 path = "re/__init__.py"
@@ -3972,7 +3334,6 @@ upstream_sha256 = "741a9de729ed8207bfa19db990f8826f1bf3661f33d0970a80c08cd1338eb
 deviated_sha256 = "e084210f2c36504592d52ca70719ece1b4ebfe6693cd46a924b84860337670b4"
 note = "Undeclared in LICENSES/README-vendored-stdlib.md - deviation observed by xtask stdlib-provenance at manifest v1 build (2026-10-20): RegexFlag IntFlag construction wrapped in a try/except fallback to plain-int constants (in-file note: 'antipythony v0 (vendored fork)'). Orphaned by leaf 02.08 work; license doc needs an addendum. Re-declared 2026-10-25 (A-4 closeout): 4b228b8 adjusted the RegexFlag try/except fallback tail (flag-constant layout) in the vendored fork."
 
-
 [[file]]
 path = "re/_casefix.py"
 upstream_path = "re/_casefix.py"
@@ -3980,7 +3341,6 @@ status = "pristine"
 upstream_sha256 = "1b12d9136f23db6c3f6f26053fefc15ca964b886838c7b9c1fabf8d2efc1e5c8"
 deviated_sha256 = "1b12d9136f23db6c3f6f26053fefc15ca964b886838c7b9c1fabf8d2efc1e5c8"
 note = ""
-
 
 [[file]]
 path = "re/_compiler.py"
@@ -3990,7 +3350,6 @@ upstream_sha256 = "d49f30cf9a1dbae33b200ed8befd9d0ce3ac612783a10ac35196536f98923
 deviated_sha256 = "d49f30cf9a1dbae33b200ed8befd9d0ce3ac612783a10ac35196536f98923e91"
 note = ""
 
-
 [[file]]
 path = "re/_constants.py"
 upstream_path = "re/_constants.py"
@@ -3998,7 +3357,6 @@ status = "pristine"
 upstream_sha256 = "42253b3181b81aad6c46392f44a0ab26dcfa31feea411296f43ba16616a1ab0b"
 deviated_sha256 = "42253b3181b81aad6c46392f44a0ab26dcfa31feea411296f43ba16616a1ab0b"
 note = ""
-
 
 [[file]]
 path = "re/_parser.py"
@@ -4008,7 +3366,6 @@ upstream_sha256 = "e57bd194a2d42398355ae7c1ccc2ddfb78421dd431eb81e3809dbe8ca9057
 deviated_sha256 = "e57bd194a2d42398355ae7c1ccc2ddfb78421dd431eb81e3809dbe8ca9057dc4"
 note = ""
 
-
 [[file]]
 path = "reprlib.py"
 upstream_path = "reprlib.py"
@@ -4016,14 +3373,6 @@ status = "pristine"
 upstream_sha256 = "b04872e10d76252e44eae50cc785eb0fe478491afc4d7f0825a93f82b2eaba5f"
 deviated_sha256 = "b04872e10d76252e44eae50cc785eb0fe478491afc4d7f0825a93f82b2eaba5f"
 note = ""
-
-
-[[file]]
-path = "runpy.py"
-upstream_path = "runpy.py"
-status = "pristine"
-upstream_sha256 = "c5c5418c0a8caf915ca0c98619469227e390cb581f39494f2e368ec3b246c94b"
-deviated_sha256 = "c5c5418c0a8caf915ca0c98619469227e390cb581f39494f2e368ec3b246c94b"
 
 [[file]]
 path = "sched.py"
@@ -4033,15 +3382,13 @@ upstream_sha256 = "56588f00a68ef953014f41baf36e0dbb7ed7793f8aa883ebcb1a8bd3787c0
 deviated_sha256 = "56588f00a68ef953014f41baf36e0dbb7ed7793f8aa883ebcb1a8bd3787c06a6"
 note = ""
 
-
 [[file]]
 path = "secrets.py"
 upstream_path = "secrets.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "277000574358a6ecda4bb40e73332ae81a3bc1c8e1fa36f50e5c6a7d4d3f0f17"
-deviated_sha256 = "18c5d755879a4d2a2dc0de069fb8ff0316155a0aaa1c8b002823ff336342c734"
-note = "antipythony copy of CPython secrets rewritten as a stdlib-compatible shim (43 lines vs 71): os.urandom-backed token_hex/token_bytes/token_urlsafe/choice/randbelow + hmac.compare_digest; used by third-party packages."
-
+deviated_sha256 = "277000574358a6ecda4bb40e73332ae81a3bc1c8e1fa36f50e5c6a7d4d3f0f17"
+note = ""
 
 [[file]]
 path = "select.py"
@@ -4051,7 +3398,6 @@ upstream_sha256 = ""
 deviated_sha256 = "38134b9fbbb42f697fb2dff3bbe0eb223a844594b522d7932e3bd528a266cd73"
 note = "runtime-side select surface stub (upstream is a C module); T1 chain Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the select surface stub (additional poll/epoll constants for the twisted reactor import chain). Re-declared again 2026-12-01 (issue #90): 539128f3 (#62) extended the surface with the fd-set/poll call shapes subprocess/asyncio need."
 
-
 [[file]]
 path = "selectors.py"
 upstream_path = "selectors.py"
@@ -4059,7 +3405,6 @@ status = "pristine"
 upstream_sha256 = "4b8a60cfbb619d080f87dffe1578372e56e8c0ac826f043224a154cf7b77606d"
 deviated_sha256 = "4b8a60cfbb619d080f87dffe1578372e56e8c0ac826f043224a154cf7b77606d"
 note = ""
-
 
 [[file]]
 path = "service_identity/__init__.py"
@@ -4069,7 +3414,6 @@ upstream_sha256 = ""
 deviated_sha256 = "056f47e0b61df15ae7b6c7fa224dcf610b1bbbd81833bf497372d43220f56668"
 note = "antipythony shim with no CPython counterpart: service_identity stub whose verify_hostname/verify_ip_address always pass; the gate performs no TLS (4b228b8)."
 
-
 [[file]]
 path = "service_identity/exceptions.py"
 upstream_path = ""
@@ -4077,7 +3421,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "9d247e6e6b70a733a8787a9b5b9f537df851cce6d3f0639c20fd057ca8d756a5"
 note = "antipythony deviation shim with no CPython counterpart: service_identity.exceptions (v0 wave-110) - real exception classes so `except`/imports in twisted's TLS path resolve; no verification performed."
-
 
 [[file]]
 path = "service_identity/hazmat.py"
@@ -4087,7 +3430,6 @@ upstream_sha256 = ""
 deviated_sha256 = "2365f8461b894ce6d10d3810dd0b351d04c7b3a3ada14d37c7ba611f3890aca3"
 note = "antipythony shim with no CPython counterpart: inert service_identity.hazmat ID classes and verify_service_identity passthrough (4b228b8)."
 
-
 [[file]]
 path = "service_identity/hazmat/__init__.py"
 upstream_path = ""
@@ -4095,7 +3437,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "643984601747090bb723872fa61581ebdb8f121619a0123a5ad5b8e394ea4c37"
 note = "antipythony deviation shim with no CPython counterpart: inert service_identity.hazmat ID classes (DNS_ID etc.) + verify_service_identity passthrough (wave-110)."
-
 
 [[file]]
 path = "service_identity/pyopenssl/__init__.py"
@@ -4105,7 +3446,6 @@ upstream_sha256 = ""
 deviated_sha256 = "a0815d3f23dc95d534a6d8558c3a9164c73466ef9b722a0cd8204b718b2ec90b"
 note = "antipythony deviation shim with no CPython counterpart: inert service_identity.pyopenssl extract_from_certificate (returns []); twisted _sslverify chain (wave-110)."
 
-
 [[file]]
 path = "shlex.py"
 upstream_path = "shlex.py"
@@ -4113,7 +3453,6 @@ status = "pristine"
 upstream_sha256 = "aeda1c54188363d907654a19d338e5961416ebec2e2f506afab19be61ada8120"
 deviated_sha256 = "aeda1c54188363d907654a19d338e5961416ebec2e2f506afab19be61ada8120"
 note = ""
-
 
 [[file]]
 path = "shutil.py"
@@ -4123,7 +3462,6 @@ upstream_sha256 = "28a5df6415bf1a7ab36cbd544d6d35ae0f056a198e3872a786dc4e156d5fc
 deviated_sha256 = "28a5df6415bf1a7ab36cbd544d6d35ae0f056a198e3872a786dc4e156d5fcd7d"
 note = ""
 
-
 [[file]]
 path = "signal.py"
 upstream_path = "signal.py"
@@ -4132,29 +3470,13 @@ upstream_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab60
 deviated_sha256 = "0363c964c90ac0b3e515de5749205e6e6454051a1211058375d84d91eab6071a"
 note = "gh #312: restored to byte-identical upstream (del _globals, _wraps tail). The old T1-d set_wakeup_fd/siginterrupt passthrough wrappers shadowed the now-real _signal C faces with Python functions (wrong type(face)); twisted still reaches the wakeup-fd plumbing through the native _signal dispatch."
 
-
-[[file]]
-path = "site.py"
-upstream_path = "site.py"
-status = "pristine"
-upstream_sha256 = "bf3567b10092d10189a9f7eb12eb1f0c72d023c0d4e72cfa93a5f2e7d3122fd0"
-deviated_sha256 = "bf3567b10092d10189a9f7eb12eb1f0c72d023c0d4e72cfa93a5f2e7d3122fd0"
-
-[[file]]
-path = "smtplib.py"
-upstream_path = "smtplib.py"
-status = "pristine"
-upstream_sha256 = "fc846e9b3154d39593a25de7c5815de50c7ab22f5dd04a8ad65d5da99a7f25ef"
-deviated_sha256 = "fc846e9b3154d39593a25de7c5815de50c7ab22f5dd04a8ad65d5da99a7f25ef"
-
 [[file]]
 path = "socket.py"
 upstream_path = "socket.py"
 status = "deviated"
 upstream_sha256 = "4a8747dc77383df192b22bb95f4620cadafeffe6b621c61b1f3b8c386393643c"
-deviated_sha256 = "d8a9495ecc3143cdb2b1306410ef7ba5e1a0ef2b5dc91893044743538c733c45"
-note = "T1 chain: socket surface stub adjustments Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the socket shim (error types, address-family/IPPROTO/MSG constants, trivial helpers used by http.client/urllib at import)."
-
+deviated_sha256 = "3ade8445661cca15131b4123af169d32ba17a3490cee122c109d1df378c49391"
+note = "gh #338: full darwin constant surface (EAI_*/IPPROTO_*/IPV6_*/IP_*/ETHERTYPE_*/NI_* bands, oracle-pinned Darwin ABI values) + real IntEnum/IntFlag families (AddressFamily/SocketKind/AddressInfo/MsgFlag) + getprotobyname/getservbyname/htonl/if_* helper band. Behavior shims unchanged: the file:// gate performs no network I/O (C-07 _socket gap stands)."
 
 [[file]]
 path = "socketserver.py"
@@ -4164,7 +3486,6 @@ upstream_sha256 = "ecbbe1a633801460399a8f10b39007aa0e13cdbdad507e39414000f097b76
 deviated_sha256 = "ecbbe1a633801460399a8f10b39007aa0e13cdbdad507e39414000f097b769b5"
 note = ""
 
-
 [[file]]
 path = "sqlite3/__init__.py"
 upstream_path = "sqlite3/__init__.py"
@@ -4173,15 +3494,13 @@ upstream_sha256 = "24b0d5e0b2c2ddee085bc316a71164a8f40b84d3f173cfecbdcc7787fb0e1
 deviated_sha256 = "4de08224aac6e81899c994ad5e736ae111c88c99c121e3acec47ee10dd6b04a1"
 note = "antipythony copy of CPython sqlite3 rewritten as a v0 import-success shim (71 lines vs 57): scrapy's disk queues import sqlite3 for persistence backends; the file:// crawl gate never exercises them (JOBDIR unset -> memory queues); connect raises NotImplementedError lazily."
 
-
 [[file]]
 path = "ssl.py"
 upstream_path = "ssl.py"
 status = "deviated"
 upstream_sha256 = "21d28174e953bcfd042b328676c52584fcd8b4f0457a4db582b7f0acd78854d5"
-deviated_sha256 = "b7727765a65bd1f860fcc8008ed036c8f266f80f23fdd59d050c0d457fedec44"
-note = "antipythony shim replacing CPython's C _ssl-backed ssl (107 lines): error classes, CERT_/PROTOCOL_/OP_ constants and a stubbed SSLContext for import-time constant reads; no TLS is performed (4b228b8)."
-
+deviated_sha256 = "a311ee03e691d590a76c129d85ef46aed97ddc694b9e53baa6a3a81427094f80"
+note = "gh #338: full dir() face - ALERT_DESCRIPTION_*/SSL_ERROR_*/VERIFY_*/OP_*/PROTOCOL_*/CERT_* as real enum classes (oracle-pinned values), Purpose/_ASN1Object, SSLSession/SSLObject/SSLSocket/MemoryBIO class skeletons with correct SSLError dialects, PEM/RAND/cert-time helpers; leaked urllib3-isms removed. The _ssl C TLS engine remains the C-07 gap."
 
 [[file]]
 path = "stat.py"
@@ -4191,7 +3510,6 @@ upstream_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b
 deviated_sha256 = "07217986d9b2172b509dab3578d18ac05ba768b418e1f1e8c90e38a8f7c2b3c6"
 note = ""
 
-
 [[file]]
 path = "statistics.py"
 upstream_path = "statistics.py"
@@ -4199,8 +3517,6 @@ status = "deviated"
 upstream_sha256 = "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a"
 deviated_sha256 = "c4a7dfc929794ddecb049e0584995ddf832c65ace0e6bef0ffd1683227380b35"
 note = "gh #314: NormalDist.__slots__ dict (name->docstring) converted to a slot-name tuple + parallel doc mapping — the ap class machinery requires tuple/list __slots__; behavior-identical."
-
-
 
 [[file]]
 path = "string.py"
@@ -4210,7 +3526,6 @@ upstream_sha256 = ""
 deviated_sha256 = "a2447a342d1167b9c2344b5577999d0dd7e57af6b508362bcccfd87038d9e3e1"
 note = "runtime-side Template/Formatter restoration (upstream 3.14 string is a package); s027 fix pass"
 
-
 [[file]]
 path = "subprocess.py"
 upstream_path = "subprocess.py"
@@ -4218,14 +3533,6 @@ status = "pristine"
 upstream_sha256 = "6628ffdd65c093a6c08cae01ffe82877d3ced515aac9e7be0cff16512c30a7d9"
 deviated_sha256 = "6628ffdd65c093a6c08cae01ffe82877d3ced515aac9e7be0cff16512c30a7d9"
 note = ""
-
-
-[[file]]
-path = "symtable.py"
-upstream_path = "symtable.py"
-status = "pristine"
-upstream_sha256 = "7069b0eae8fc568986887d27c1d1eb2c0d17eacd4215e0600a7692c7c197aef5"
-deviated_sha256 = "7069b0eae8fc568986887d27c1d1eb2c0d17eacd4215e0600a7692c7c197aef5"
 
 [[file]]
 path = "sysconfig/__init__.py"
@@ -4235,7 +3542,6 @@ upstream_sha256 = ""
 deviated_sha256 = "d5ec49f0273b662e73a54d6c9b768e998266198b34f3625ee7211859d0fbea06"
 note = "pinned to Homebrew 3.14.7 bytes; upstream bytes are host-dependent (Homebrew injects the osx_framework_library scheme, python.org/setup-python ships plain posix_prefix), so no stable upstream exists to compare against; declared no-upstream-counterpart per the codecs-helpers precedent"
 
-
 [[file]]
 path = "sysconfig/__main__.py"
 upstream_path = "sysconfig/__main__.py"
@@ -4243,22 +3549,6 @@ status = "pristine"
 upstream_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
 deviated_sha256 = "e0f9e52f5263e0f351940534dd20d6c7036a99f351fa97553493ca428c3d570b"
 note = ""
-
-
-[[file]]
-path = "tabnanny.py"
-upstream_path = "tabnanny.py"
-status = "pristine"
-upstream_sha256 = "d2136597703bf516ef46ce0469fb114d22950e8db5555ebba07c34f2e1db277a"
-deviated_sha256 = "d2136597703bf516ef46ce0469fb114d22950e8db5555ebba07c34f2e1db277a"
-
-[[file]]
-path = "tarfile.py"
-upstream_path = "tarfile.py"
-status = "deviated"
-upstream_sha256 = "3c8d585a77d7d376aea66e5e11a4d53c2605100d4c05a71b5385ed54bc526f51"
-deviated_sha256 = "542904338779c88d74bf3e4001e91717a935f1c5e49a56d6c1261ae0e32fc472"
-note = "gh #327 class-3a (same shape as statistics.py): TarInfo.__slots__ dict-with-docstrings form rejected by the runtime's class machinery (__slots__ must be a non-empty iterable); rewritten as the equivalent tuple of keys with the docstring dict preserved as _SLOT_DOCS. Vendored pristine CPython 3.14 tarfile otherwise."
 
 [[file]]
 path = "textwrap.py"
@@ -4268,14 +3558,6 @@ upstream_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84
 deviated_sha256 = "7f05d89c983f5aa8cefcff707a9cc561ed60c51fc8a68e2e3ab61cc6dfa84544"
 note = ""
 
-
-[[file]]
-path = "this.py"
-upstream_path = "this.py"
-status = "pristine"
-upstream_sha256 = "481d0cb3de511eae0b5713dad18542b07eafd9c013bb7690f7497bad49923a71"
-deviated_sha256 = "481d0cb3de511eae0b5713dad18542b07eafd9c013bb7690f7497bad49923a71"
-
 [[file]]
 path = "threading.py"
 upstream_path = "threading.py"
@@ -4283,7 +3565,6 @@ status = "deviated"
 upstream_sha256 = "5323909624ec2165e70b6d31333e4191b63d383d2dc5a7d7d516a3475ea2b7e3"
 deviated_sha256 = "5cae847d52cd192322c02072278c3be3f9df391c7bf5f47b19915e4a5f055f5c"
 note = "antipythony shim replacing CPython's C _thread-backed threading (96 lines vs 849): inert lock/RLock/Event/Thread primitives since twisted's synchronize and logging paths only need LOCK TYPES to exist (4b228b8)."
-
 
 [[file]]
 path = "timeit.py"
@@ -4293,7 +3574,6 @@ upstream_sha256 = "9e7f2be44e4ec7e0b0388a8daaab646632a71df79eb5fa1aea95d8dd0a574
 deviated_sha256 = "9e7f2be44e4ec7e0b0388a8daaab646632a71df79eb5fa1aea95d8dd0a574436"
 note = ""
 
-
 [[file]]
 path = "tldextract.py"
 upstream_path = ""
@@ -4301,7 +3581,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "263501f0840908aef439e7f4ea69ecf9894c0c399727ca55640cbaaced8bf849"
 note = "antipythony deviation shim with no CPython counterpart: tldextract (v0 wave-110) - TLDExtract with a pure-suffix registrar heuristic so scrapy's cookies middleware import-time instantiation succeeds."
-
 
 [[file]]
 path = "token.py"
@@ -4311,7 +3590,6 @@ upstream_sha256 = "61d4270311099c8a0c0b2e45fb363fd1c4e347a720bcc25f682b63dc28c34
 deviated_sha256 = "61d4270311099c8a0c0b2e45fb363fd1c4e347a720bcc25f682b63dc28c34234"
 note = ""
 
-
 [[file]]
 path = "tokenize.py"
 upstream_path = "tokenize.py"
@@ -4319,14 +3597,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "c462e157d99357c47b04fcfc539bb1e0af663803b04e74e0f435d67a254d38a1"
 note = "inspect.getsource chain (T2 pytest, NEXT-T2 waves): tokenize needed local fixes for our reader shapes; upstream bytes do not serve the vendored runtime"
-
-
-[[file]]
-path = "trace.py"
-upstream_path = "trace.py"
-status = "pristine"
-upstream_sha256 = "57b34562e91e0c6bf299f4c444216611e4aa1c38fc0c39ee46d064529304f93d"
-deviated_sha256 = "57b34562e91e0c6bf299f4c444216611e4aa1c38fc0c39ee46d064529304f93d"
 
 [[file]]
 path = "traceback.py"
@@ -4336,182 +3606,6 @@ upstream_sha256 = "a8fbeea470aa4e29691560de889de136570bead76d9c8a2b6a891849c047a
 deviated_sha256 = "1cac2a8eb6241b9c0f3292fd0d3dd9c944ed760ac67a2bd8a53954475591008e"
 note = "antipythony copy of CPython traceback.py with an APX-W113 deviation in _walk_tb_with_full_positions: co_positions() is not exposed on this runtime's code objects, so the shim falls back to tb_lineno for every frame (positions tuple keeps the None shape upstream emits when the line number is unknown). Line numbers on frames degrade toward tb_lineno precision; tracked residual (AGENTS.md T2: traceback frame linenos imprecise)."
 
-
-[[file]]
-path = "tracemalloc.py"
-upstream_path = "tracemalloc.py"
-status = "pristine"
-upstream_sha256 = "c2cc84a05b824df79840c98729a0e94ef8909b11c528a1b2c5a00aa436b97b25"
-deviated_sha256 = "c2cc84a05b824df79840c98729a0e94ef8909b11c528a1b2c5a00aa436b97b25"
-
-[[file]]
-path = "tty.py"
-upstream_path = "tty.py"
-status = "pristine"
-upstream_sha256 = "1ab5e5e047130b310355e907a3306178299b9f2044fb526ac63bd116e9a16d2b"
-deviated_sha256 = "1ab5e5e047130b310355e907a3306178299b9f2044fb526ac63bd116e9a16d2b"
-
-[[file]]
-path = "turtle.py"
-upstream_path = "turtle.py"
-status = "pristine"
-upstream_sha256 = "d1f63ef032696529f7728d6fa5a26144b922be10e7e874738a4dc30ccf1e0689"
-deviated_sha256 = "d1f63ef032696529f7728d6fa5a26144b922be10e7e874738a4dc30ccf1e0689"
-
-[[file]]
-path = "turtledemo/__init__.py"
-upstream_path = "turtledemo/__init__.py"
-status = "pristine"
-upstream_sha256 = "5f465277c96c107a5af544b0a962561f97cb0bfd75906d9bf9741450ed02b0e1"
-deviated_sha256 = "5f465277c96c107a5af544b0a962561f97cb0bfd75906d9bf9741450ed02b0e1"
-
-[[file]]
-path = "turtledemo/__main__.py"
-upstream_path = "turtledemo/__main__.py"
-status = "pristine"
-upstream_sha256 = "56509981bebd4dbe4400b7fd551540caa7c8d5c97b96aab9bb46e75e6301e17d"
-deviated_sha256 = "56509981bebd4dbe4400b7fd551540caa7c8d5c97b96aab9bb46e75e6301e17d"
-
-[[file]]
-path = "turtledemo/bytedesign.py"
-upstream_path = "turtledemo/bytedesign.py"
-status = "pristine"
-upstream_sha256 = "2f5ddeae7018a93c1bd0bc4917549f48cb3498edd34230a8617f6f6198ba37f8"
-deviated_sha256 = "2f5ddeae7018a93c1bd0bc4917549f48cb3498edd34230a8617f6f6198ba37f8"
-
-[[file]]
-path = "turtledemo/chaos.py"
-upstream_path = "turtledemo/chaos.py"
-status = "pristine"
-upstream_sha256 = "32732badb76e21131074e82ee26b5a6d510db2612f86a71b58d1d795a4e88578"
-deviated_sha256 = "32732badb76e21131074e82ee26b5a6d510db2612f86a71b58d1d795a4e88578"
-
-[[file]]
-path = "turtledemo/clock.py"
-upstream_path = "turtledemo/clock.py"
-status = "pristine"
-upstream_sha256 = "b6867f4aa24548f51f43d201cb1f75ea8cfc34a462b0dab77746fadfad41b860"
-deviated_sha256 = "b6867f4aa24548f51f43d201cb1f75ea8cfc34a462b0dab77746fadfad41b860"
-
-[[file]]
-path = "turtledemo/colormixer.py"
-upstream_path = "turtledemo/colormixer.py"
-status = "pristine"
-upstream_sha256 = "d3c471b192c769f24a658a29f3f78646d2267d674f477fce3f883aef57fa69d3"
-deviated_sha256 = "d3c471b192c769f24a658a29f3f78646d2267d674f477fce3f883aef57fa69d3"
-
-[[file]]
-path = "turtledemo/forest.py"
-upstream_path = "turtledemo/forest.py"
-status = "pristine"
-upstream_sha256 = "469aad82b623f793b4a9db54b40f828c40e414b1493f468f44a6907ddfb15790"
-deviated_sha256 = "469aad82b623f793b4a9db54b40f828c40e414b1493f468f44a6907ddfb15790"
-
-[[file]]
-path = "turtledemo/fractalcurves.py"
-upstream_path = "turtledemo/fractalcurves.py"
-status = "pristine"
-upstream_sha256 = "205bb803ab169ca541bba73bd7d67688634af2f3b4df884ca42511b8446237d1"
-deviated_sha256 = "205bb803ab169ca541bba73bd7d67688634af2f3b4df884ca42511b8446237d1"
-
-[[file]]
-path = "turtledemo/lindenmayer.py"
-upstream_path = "turtledemo/lindenmayer.py"
-status = "pristine"
-upstream_sha256 = "7dbf445991815f465303d61dcd1878bde5655f681cb6f22c8e3fe9435364bc23"
-deviated_sha256 = "7dbf445991815f465303d61dcd1878bde5655f681cb6f22c8e3fe9435364bc23"
-
-[[file]]
-path = "turtledemo/minimal_hanoi.py"
-upstream_path = "turtledemo/minimal_hanoi.py"
-status = "pristine"
-upstream_sha256 = "21902fdba0367e6a3df5f96752254f711767bd32de2b56b124afbdc25cbd340e"
-deviated_sha256 = "21902fdba0367e6a3df5f96752254f711767bd32de2b56b124afbdc25cbd340e"
-
-[[file]]
-path = "turtledemo/nim.py"
-upstream_path = "turtledemo/nim.py"
-status = "pristine"
-upstream_sha256 = "313923085890915fd464d7dd726ca8d87dbfe20cebfc609703acbd7d3cade8b8"
-deviated_sha256 = "313923085890915fd464d7dd726ca8d87dbfe20cebfc609703acbd7d3cade8b8"
-
-[[file]]
-path = "turtledemo/paint.py"
-upstream_path = "turtledemo/paint.py"
-status = "pristine"
-upstream_sha256 = "24a52c4127c6ee3b239720135037c55cc8740426e175ea06144c4c2990d4d385"
-deviated_sha256 = "24a52c4127c6ee3b239720135037c55cc8740426e175ea06144c4c2990d4d385"
-
-[[file]]
-path = "turtledemo/peace.py"
-upstream_path = "turtledemo/peace.py"
-status = "pristine"
-upstream_sha256 = "8ad65a5bbd34e4448c60cd357647bf6f303bc6c7b0caa7be3b9684d346f436e2"
-deviated_sha256 = "8ad65a5bbd34e4448c60cd357647bf6f303bc6c7b0caa7be3b9684d346f436e2"
-
-[[file]]
-path = "turtledemo/penrose.py"
-upstream_path = "turtledemo/penrose.py"
-status = "pristine"
-upstream_sha256 = "05738c513650f1d62857664da7fd35af2f4d90cd1cabc44b3562e2a5d10ced3b"
-deviated_sha256 = "05738c513650f1d62857664da7fd35af2f4d90cd1cabc44b3562e2a5d10ced3b"
-
-[[file]]
-path = "turtledemo/planet_and_moon.py"
-upstream_path = "turtledemo/planet_and_moon.py"
-status = "pristine"
-upstream_sha256 = "aacee50de54b6eae84602ef50bcf2a270294e948b1cb8954a62918b498212845"
-deviated_sha256 = "aacee50de54b6eae84602ef50bcf2a270294e948b1cb8954a62918b498212845"
-
-[[file]]
-path = "turtledemo/rosette.py"
-upstream_path = "turtledemo/rosette.py"
-status = "pristine"
-upstream_sha256 = "eebe6795eecfec4fb6432bf3761d937cc62bdfc57e1426d16a92f33940c2d65f"
-deviated_sha256 = "eebe6795eecfec4fb6432bf3761d937cc62bdfc57e1426d16a92f33940c2d65f"
-
-[[file]]
-path = "turtledemo/round_dance.py"
-upstream_path = "turtledemo/round_dance.py"
-status = "pristine"
-upstream_sha256 = "d474933d21fbcbb71f6518901d696b5ddee4666d8bbdba7970d2ffaadd303b5b"
-deviated_sha256 = "d474933d21fbcbb71f6518901d696b5ddee4666d8bbdba7970d2ffaadd303b5b"
-
-[[file]]
-path = "turtledemo/sorting_animate.py"
-upstream_path = "turtledemo/sorting_animate.py"
-status = "pristine"
-upstream_sha256 = "114344f30d758e187f378eac71478d01ba6b80074ad9136122d107dffefff2a0"
-deviated_sha256 = "114344f30d758e187f378eac71478d01ba6b80074ad9136122d107dffefff2a0"
-
-[[file]]
-path = "turtledemo/tree.py"
-upstream_path = "turtledemo/tree.py"
-status = "pristine"
-upstream_sha256 = "de33a9818e1f37f31e6e5ceabac4c19f87ebae55788a85eefecc248ca2d8779a"
-deviated_sha256 = "de33a9818e1f37f31e6e5ceabac4c19f87ebae55788a85eefecc248ca2d8779a"
-
-[[file]]
-path = "turtledemo/turtle.cfg"
-upstream_path = "turtledemo/turtle.cfg"
-status = "pristine"
-upstream_sha256 = "de66698dc4f083792df6aaed1e5d94e879852d72f1f24ac09c8fb4cd144c6c88"
-deviated_sha256 = "de66698dc4f083792df6aaed1e5d94e879852d72f1f24ac09c8fb4cd144c6c88"
-
-[[file]]
-path = "turtledemo/two_canvases.py"
-upstream_path = "turtledemo/two_canvases.py"
-status = "pristine"
-upstream_sha256 = "6fe0a6b5d7fcda098b3822100864760406dfe3c155f0c7e383679de4c93d6dc4"
-deviated_sha256 = "6fe0a6b5d7fcda098b3822100864760406dfe3c155f0c7e383679de4c93d6dc4"
-
-[[file]]
-path = "turtledemo/yinyang.py"
-upstream_path = "turtledemo/yinyang.py"
-status = "pristine"
-upstream_sha256 = "7ed2d74aeacd701f8721c1a62200bef1dafffc1d88b82a43fe0b4454de4abda1"
-deviated_sha256 = "7ed2d74aeacd701f8721c1a62200bef1dafffc1d88b82a43fe0b4454de4abda1"
-
 [[file]]
 path = "types.py"
 upstream_path = "types.py"
@@ -4519,7 +3613,6 @@ status = "deviated"
 upstream_sha256 = "8c54d3d5ffc1d1204237e6c69b25c27c7b05b483128f185eeed9ba7ef2229ac2"
 deviated_sha256 = "456eb3d09086d0ea5e3b16ddfe20d7554809c5a81cb68c401c9180822f365cf0"
 note = "antipythony copy of CPython types with a 7-line deviation: MappingProxyType aliases to dict (type(type.__dict__) resolved to a bare type whose instances answered no mapping methods) and ClassMethodDescriptorType falls back to MethodDescriptorType (our dict Type.__dict__ lacks 'fromkeys') (wave-70, W110). gh #320: module-private mappingproxy class (CPython-exact type name + no bare dir() entry) and a CapsuleType fallback class (__module__ 'builtins')."
-
 
 [[file]]
 path = "typing.py"
@@ -4529,7 +3622,6 @@ upstream_sha256 = "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb25
 deviated_sha256 = "49442fe14e927978d0aff55d8e832590943702c0893789b08559ef239dd46c4c"
 note = "antipythony copy of CPython typing with a 16-line deviation: when a later base resolves to a Generic subclass, drop the resolved origin entirely (the subclass already pulls Generic into the MRO; bases-order C3 contradiction, twisted ZipPath) (wave-109). gh #321: the PEP 695 `type _Func = ...` statement (outside the v1 grammar; the compiler silently dropped the name) replaced with the explicit TypeAliasType constructor, and the _any_repr metaclass-shim helper deleted from the module namespace (CPython carries it on _AnyMeta only)."
 
-
 [[file]]
 path = "unittest/__init__.py"
 upstream_path = "unittest/__init__.py"
@@ -4537,7 +3629,6 @@ status = "pristine"
 upstream_sha256 = "2698f2daf7a02609a6825b89cd459ebaa283dec2403c7b846315a0701bc74a0d"
 deviated_sha256 = "2698f2daf7a02609a6825b89cd459ebaa283dec2403c7b846315a0701bc74a0d"
 note = ""
-
 
 [[file]]
 path = "unittest/__main__.py"
@@ -4547,7 +3638,6 @@ upstream_sha256 = "ff6b9a100d32001715b40d61bc4d613623b139edb1fdc3566427b83c331ca
 deviated_sha256 = "ff6b9a100d32001715b40d61bc4d613623b139edb1fdc3566427b83c331caae3"
 note = ""
 
-
 [[file]]
 path = "unittest/_log.py"
 upstream_path = "unittest/_log.py"
@@ -4555,7 +3645,6 @@ status = "pristine"
 upstream_sha256 = "905672317ab26c656c600defce25d477728068f597f00a7f94e22e8128c323b9"
 deviated_sha256 = "905672317ab26c656c600defce25d477728068f597f00a7f94e22e8128c323b9"
 note = ""
-
 
 [[file]]
 path = "unittest/async_case.py"
@@ -4565,7 +3654,6 @@ upstream_sha256 = "5e8265cb20ead3877aef870cda91f2462acf107513933f84b4f3419028e87
 deviated_sha256 = "5e8265cb20ead3877aef870cda91f2462acf107513933f84b4f3419028e8746f"
 note = ""
 
-
 [[file]]
 path = "unittest/case.py"
 upstream_path = "unittest/case.py"
@@ -4573,7 +3661,6 @@ status = "deviated"
 upstream_sha256 = "a79b422eec43c90352e25a54bce8cee106811974c8dea9405199e4caa689ffe9"
 deviated_sha256 = "63d34ca1cd60d43d07a98b1ef32eef17659519c46b9c68e412cb027297a19666"
 note = "Undeclared in LICENSES/README-vendored-stdlib.md - deviation observed by xtask stdlib-provenance at manifest v1 build (2026-10-20): AP-CORRECTION (02.04) - contextmanager testPartExecutor replaced by explicit _PartExecutor context-manager class (attribute-carried state, no closure cells). License doc needs an addendum."
-
 
 [[file]]
 path = "unittest/loader.py"
@@ -4583,7 +3670,6 @@ upstream_sha256 = "b993c1631e000d5f13256cdd71e40f6453974b90074eddec929f3685c59e0
 deviated_sha256 = "b993c1631e000d5f13256cdd71e40f6453974b90074eddec929f3685c59e0855"
 note = ""
 
-
 [[file]]
 path = "unittest/main.py"
 upstream_path = "unittest/main.py"
@@ -4591,7 +3677,6 @@ status = "pristine"
 upstream_sha256 = "12de7da0fea92dbff8713ebe9904ada6dbd1e0a334d58861c6287ccfc0a261d2"
 deviated_sha256 = "12de7da0fea92dbff8713ebe9904ada6dbd1e0a334d58861c6287ccfc0a261d2"
 note = ""
-
 
 [[file]]
 path = "unittest/mock.py"
@@ -4601,7 +3686,6 @@ upstream_sha256 = "436ae88cd0fda534e2a9b86c4a47bd80438ec84a646af338df75e15b96ce1
 deviated_sha256 = "436ae88cd0fda534e2a9b86c4a47bd80438ec84a646af338df75e15b96ce1d0e"
 note = ""
 
-
 [[file]]
 path = "unittest/result.py"
 upstream_path = "unittest/result.py"
@@ -4609,7 +3693,6 @@ status = "deviated"
 upstream_sha256 = "813415b331a53acc1bd88ffebadfcb46886dba1ff2bbda2908533e24548db50c"
 deviated_sha256 = "964d208b50197b25514d3995175d1fc1204c40bcf5ec39a8c918f481c732d0db"
 note = "Undeclared in LICENSES/README-vendored-stdlib.md - deviation observed by xtask stdlib-provenance at manifest v1 build (2026-10-20): AP-CORRECTION (02.04) - _exc_info_to_string renders the exception line directly instead of traceback.TracebackException (v0 traceback stubs carry no frame chain). License doc needs an addendum."
-
 
 [[file]]
 path = "unittest/runner.py"
@@ -4619,7 +3702,6 @@ upstream_sha256 = "51780085229bd3547a2751e8d75ab1d8f391dd2c9c3ca1d011b54529348fa
 deviated_sha256 = "51780085229bd3547a2751e8d75ab1d8f391dd2c9c3ca1d011b54529348faeb4"
 note = ""
 
-
 [[file]]
 path = "unittest/signals.py"
 upstream_path = "unittest/signals.py"
@@ -4627,7 +3709,6 @@ status = "pristine"
 upstream_sha256 = "f8286e818ca56e10e03745bc056cdfd31147678f9a1dc8cb6b0fe96ef9a4362a"
 deviated_sha256 = "f8286e818ca56e10e03745bc056cdfd31147678f9a1dc8cb6b0fe96ef9a4362a"
 note = ""
-
 
 [[file]]
 path = "unittest/suite.py"
@@ -4637,7 +3718,6 @@ upstream_sha256 = "ed2da92bc9f97c53403ee2d3d12cc53b16a96e85d596ebc887b5a93458f3f
 deviated_sha256 = "ed2da92bc9f97c53403ee2d3d12cc53b16a96e85d596ebc887b5a93458f3f6bc"
 note = ""
 
-
 [[file]]
 path = "unittest/util.py"
 upstream_path = "unittest/util.py"
@@ -4645,7 +3725,6 @@ status = "pristine"
 upstream_sha256 = "fdcc640c3505d16deab9c32eae7c3f5f67c3b5e81c563dc6698fa7fcf403854d"
 deviated_sha256 = "fdcc640c3505d16deab9c32eae7c3f5f67c3b5e81c563dc6698fa7fcf403854d"
 note = ""
-
 
 [[file]]
 path = "urllib/__init__.py"
@@ -4655,7 +3734,6 @@ upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b
 deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 note = ""
 
-
 [[file]]
 path = "urllib/error.py"
 upstream_path = "urllib/error.py"
@@ -4663,7 +3741,6 @@ status = "pristine"
 upstream_sha256 = "d12b3cc66af3f42a8ebe63e1c91d24f92c6237b6a93a3702938dffabd812d77b"
 deviated_sha256 = "d12b3cc66af3f42a8ebe63e1c91d24f92c6237b6a93a3702938dffabd812d77b"
 note = ""
-
 
 [[file]]
 path = "urllib/parse.py"
@@ -4673,15 +3750,13 @@ upstream_sha256 = "484b633b81d024da52649c7ff775c81b338de9f60585c94e5adfe335a27d9
 deviated_sha256 = "1bb180f547d741705714094eed575191c9fe2a9c7a1021c83a89c7b4ead75fe5"
 note = "antipythony copy of CPython urllib/parse.py, one-line APX-W113 deviation in urlsplit(): returns SplitResult(...) instead of the bare tuple (tuple subclass identity so isinstance(x, tuple) and field access both hold under this runtime's tuple-marker surface; CPython 3.14 returns the SplitResult too - the local upstream snapshot predates it). Parity restored to upstream shape; declaration records the bytes."
 
-
 [[file]]
 path = "urllib/request.py"
 upstream_path = "urllib/request.py"
-status = "deviated"
+status = "pristine"
 upstream_sha256 = "f3464032de00c1fbc839f4657577065ea6efb30d99e5a86e204b1aefdcb77430"
-deviated_sha256 = "07ffa8bedf9056c09dfe7e5804320540ac5e1fe8faa5c9f11e528ecdfd140ebe"
-note = "T1 chain: import surface adjustments (trimmed copy keeps only the posixpath path-conversion helpers + proxy helpers, no socket/email/http.client pulls). T3 wave: parse_http_list + parse_keqv_list appended verbatim from CPython 3.14.7 (httpx/_auth.py:9 imports parse_http_list)."
-
+deviated_sha256 = "f3464032de00c1fbc839f4657577065ea6efb30d99e5a86e204b1aefdcb77430"
+note = ""
 
 [[file]]
 path = "urllib/response.py"
@@ -4691,7 +3766,6 @@ upstream_sha256 = "7e6c3b6d7a95f0d74f5968f51a87adae8a51bf42390cdfec98c7a99203e7b
 deviated_sha256 = "7e6c3b6d7a95f0d74f5968f51a87adae8a51bf42390cdfec98c7a99203e7bb76"
 note = ""
 
-
 [[file]]
 path = "urllib/robotparser.py"
 upstream_path = "urllib/robotparser.py"
@@ -4699,7 +3773,6 @@ status = "pristine"
 upstream_sha256 = "621c586e66d917d99dad44ff698bf9492cf5afc82cf9b3794199a589d553c38f"
 deviated_sha256 = "621c586e66d917d99dad44ff698bf9492cf5afc82cf9b3794199a589d553c38f"
 note = ""
-
 
 [[file]]
 path = "uuid.py"
@@ -4709,7 +3782,6 @@ upstream_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e
 deviated_sha256 = "915321474fa4b27c3e289751e8ffc86e6a134b1244a37ca9053aeb2bf3c7e150"
 note = "gh #327 class-3c: replaced the 94-line deviation shim with the pristine CPython 3.14 source (sha-verified); the shim's trailing-underscore name workarounds (RFC_4122_/_NSDNS*) leaked stub internals into dir(uuid) and bound RESERVED_*/RFC_4122 as int where the oracle binds str. The pristine exec resolves clean on the runtime (dir parity minus loader dunders, which Class 2 supplies)."
 
-
 [[file]]
 path = "warnings.py"
 upstream_path = "warnings.py"
@@ -4717,7 +3789,6 @@ status = "deviated"
 upstream_sha256 = "142225786de63c593f1c9abdacf5b4fc0b05dd847f6bed0ebb4b4aa2d4d93b02"
 deviated_sha256 = "b4174774cea009257396be05a9dc889a1d100f6d2eca37a3955053cc2fa9322f"
 note = "antipythony copy of CPython warnings with a 9-line deviation: prefer the _py_warnings implementations over the native _warnings (an inert v0 stub that never routes through _showwarnmsg, so catch_warnings(record) captured nothing); raise ImportError to force the fallback (W110)."
-
 
 [[file]]
 path = "weakref.py"
@@ -4727,7 +3798,6 @@ upstream_sha256 = "5e5f727a19a858cb4c56dbaf3e0a138ded02fb954a9a58a840a0764216ae9
 deviated_sha256 = "5e5f727a19a858cb4c56dbaf3e0a138ded02fb954a9a58a840a0764216ae9522"
 note = ""
 
-
 [[file]]
 path = "webbrowser.py"
 upstream_path = "webbrowser.py"
@@ -4735,56 +3805,6 @@ status = "pristine"
 upstream_sha256 = "893c86950a76b187b6a84e65bde03572e4179733f667b32880f866ce9a1a92f3"
 deviated_sha256 = "893c86950a76b187b6a84e65bde03572e4179733f667b32880f866ce9a1a92f3"
 note = ""
-
-
-[[file]]
-path = "wsgiref/__init__.py"
-upstream_path = "wsgiref/__init__.py"
-status = "pristine"
-upstream_sha256 = "c30e144025a63d267778d92f2f066fa592b476e789d888f79b96c059bf0bef60"
-deviated_sha256 = "c30e144025a63d267778d92f2f066fa592b476e789d888f79b96c059bf0bef60"
-
-[[file]]
-path = "wsgiref/handlers.py"
-upstream_path = "wsgiref/handlers.py"
-status = "pristine"
-upstream_sha256 = "ad6af74ec157c3a9153d9b34d7ce684e2df1d329aa703990ae5cdc1a08fc6f7f"
-deviated_sha256 = "ad6af74ec157c3a9153d9b34d7ce684e2df1d329aa703990ae5cdc1a08fc6f7f"
-
-[[file]]
-path = "wsgiref/headers.py"
-upstream_path = "wsgiref/headers.py"
-status = "pristine"
-upstream_sha256 = "19f9b42a406f007e977a3c20aaf4da8efbc9f6693435ffad12c64492dfcb85af"
-deviated_sha256 = "19f9b42a406f007e977a3c20aaf4da8efbc9f6693435ffad12c64492dfcb85af"
-
-[[file]]
-path = "wsgiref/simple_server.py"
-upstream_path = "wsgiref/simple_server.py"
-status = "pristine"
-upstream_sha256 = "d6b820a6addc837717989064565d5be0c18af67337700ad48b317825eb4a13d8"
-deviated_sha256 = "d6b820a6addc837717989064565d5be0c18af67337700ad48b317825eb4a13d8"
-
-[[file]]
-path = "wsgiref/types.py"
-upstream_path = "wsgiref/types.py"
-status = "pristine"
-upstream_sha256 = "ba66d30ce511a88eba9b809616c51e12bf89c67972102e7d976b18557f7a6387"
-deviated_sha256 = "ba66d30ce511a88eba9b809616c51e12bf89c67972102e7d976b18557f7a6387"
-
-[[file]]
-path = "wsgiref/util.py"
-upstream_path = "wsgiref/util.py"
-status = "pristine"
-upstream_sha256 = "c38778f289f859523d703f8fcf9dd56647448c235dda439c17b32c33b0222f28"
-deviated_sha256 = "c38778f289f859523d703f8fcf9dd56647448c235dda439c17b32c33b0222f28"
-
-[[file]]
-path = "wsgiref/validate.py"
-upstream_path = "wsgiref/validate.py"
-status = "pristine"
-upstream_sha256 = "4132f87dcf11a332f6ec5b051e68e59ff493dd6fdcc4f716ea72373734977a0a"
-deviated_sha256 = "4132f87dcf11a332f6ec5b051e68e59ff493dd6fdcc4f716ea72373734977a0a"
 
 [[file]]
 path = "xml/__init__.py"
@@ -4794,7 +3814,6 @@ upstream_sha256 = "34296f728e7fe68cccb97a9f6edbf3bf3a686f44044c744fe85f207a92ed4
 deviated_sha256 = "34296f728e7fe68cccb97a9f6edbf3bf3a686f44044c744fe85f207a92ed4811"
 note = ""
 
-
 [[file]]
 path = "xml/dom/NodeFilter.py"
 upstream_path = "xml/dom/NodeFilter.py"
@@ -4802,7 +3821,6 @@ status = "pristine"
 upstream_sha256 = "9bfacbbb64e239a75591a7260b3ed86748eeb4366e6c40f3542753e79bace9a7"
 deviated_sha256 = "9bfacbbb64e239a75591a7260b3ed86748eeb4366e6c40f3542753e79bace9a7"
 note = ""
-
 
 [[file]]
 path = "xml/dom/__init__.py"
@@ -4812,7 +3830,6 @@ upstream_sha256 = "e7139ed583a7f60fbbc750044df4f1e3655371d8b8c4f80a43bff4aa3ba97
 deviated_sha256 = "e7139ed583a7f60fbbc750044df4f1e3655371d8b8c4f80a43bff4aa3ba97857"
 note = ""
 
-
 [[file]]
 path = "xml/dom/domreg.py"
 upstream_path = "xml/dom/domreg.py"
@@ -4820,7 +3837,6 @@ status = "pristine"
 upstream_sha256 = "826b02a803930834b96b1086cbee7db1d21c684f65dd3073706dc7bb5ba1a3e8"
 deviated_sha256 = "826b02a803930834b96b1086cbee7db1d21c684f65dd3073706dc7bb5ba1a3e8"
 note = ""
-
 
 [[file]]
 path = "xml/dom/expatbuilder.py"
@@ -4830,7 +3846,6 @@ upstream_sha256 = "80598dbc5970feaa36ea2b7549e3e76dd018fb80cf79e4a5e27e9e71af60c
 deviated_sha256 = "80598dbc5970feaa36ea2b7549e3e76dd018fb80cf79e4a5e27e9e71af60c82c"
 note = ""
 
-
 [[file]]
 path = "xml/dom/minicompat.py"
 upstream_path = "xml/dom/minicompat.py"
@@ -4838,7 +3853,6 @@ status = "pristine"
 upstream_sha256 = "42974c4c67803dfe80b016ff8aeea0d1e5c751703ab3aec5be765f4e534367be"
 deviated_sha256 = "42974c4c67803dfe80b016ff8aeea0d1e5c751703ab3aec5be765f4e534367be"
 note = ""
-
 
 [[file]]
 path = "xml/dom/minidom.py"
@@ -4848,7 +3862,6 @@ upstream_sha256 = "e1715190b7e7bbd8c95fba6ff785f05a637f66a5a88186152241ff5daaa91
 deviated_sha256 = "e1715190b7e7bbd8c95fba6ff785f05a637f66a5a88186152241ff5daaa9195a"
 note = ""
 
-
 [[file]]
 path = "xml/dom/pulldom.py"
 upstream_path = "xml/dom/pulldom.py"
@@ -4856,7 +3869,6 @@ status = "pristine"
 upstream_sha256 = "614b88673d496a360e6b10efe8d733c7c0826fb214470ff12f24a1e597699870"
 deviated_sha256 = "614b88673d496a360e6b10efe8d733c7c0826fb214470ff12f24a1e597699870"
 note = ""
-
 
 [[file]]
 path = "xml/dom/xmlbuilder.py"
@@ -4866,7 +3878,6 @@ upstream_sha256 = "26883dc30a461cb6a3583bd79d363858059569c04e94e3787d4d028f5fab7
 deviated_sha256 = "26883dc30a461cb6a3583bd79d363858059569c04e94e3787d4d028f5fab7354"
 note = ""
 
-
 [[file]]
 path = "xml/etree/ElementInclude.py"
 upstream_path = "xml/etree/ElementInclude.py"
@@ -4874,7 +3885,6 @@ status = "pristine"
 upstream_sha256 = "8e10c99668216701224831c82f13b36d29cd408554c19e34d290c351595df4ce"
 deviated_sha256 = "8e10c99668216701224831c82f13b36d29cd408554c19e34d290c351595df4ce"
 note = ""
-
 
 [[file]]
 path = "xml/etree/ElementPath.py"
@@ -4884,7 +3894,6 @@ upstream_sha256 = "f9c2102cf56cf9859d34e69877ad4e8a04a0cdabb6390cf2189f04aa81017
 deviated_sha256 = "f9c2102cf56cf9859d34e69877ad4e8a04a0cdabb6390cf2189f04aa8101759f"
 note = ""
 
-
 [[file]]
 path = "xml/etree/ElementTree.py"
 upstream_path = "xml/etree/ElementTree.py"
@@ -4892,7 +3901,6 @@ status = "pristine"
 upstream_sha256 = "9623c9e6c2f45c906fae8d4b221648a7efb8ac81bd4f6cd79c5eb2698fb015ef"
 deviated_sha256 = "9623c9e6c2f45c906fae8d4b221648a7efb8ac81bd4f6cd79c5eb2698fb015ef"
 note = ""
-
 
 [[file]]
 path = "xml/etree/__init__.py"
@@ -4902,7 +3910,6 @@ upstream_sha256 = "91950edfb196c105d93886f8af7ea3c0a79e06a6b63be3e5a4ea09804e867
 deviated_sha256 = "91950edfb196c105d93886f8af7ea3c0a79e06a6b63be3e5a4ea09804e8672a6"
 note = ""
 
-
 [[file]]
 path = "xml/etree/cElementTree.py"
 upstream_path = "xml/etree/cElementTree.py"
@@ -4910,7 +3917,6 @@ status = "pristine"
 upstream_sha256 = "d0f57acab07fe4f9c116c3392d85946bac8e78608f409cea70005f16ea019b57"
 deviated_sha256 = "d0f57acab07fe4f9c116c3392d85946bac8e78608f409cea70005f16ea019b57"
 note = ""
-
 
 [[file]]
 path = "xml/parsers/__init__.py"
@@ -4920,7 +3926,6 @@ upstream_sha256 = "b88497adc30d5d5eda7789c25a2206ee9270c932d584d7ac42680325651da
 deviated_sha256 = "b88497adc30d5d5eda7789c25a2206ee9270c932d584d7ac42680325651da45c"
 note = ""
 
-
 [[file]]
 path = "xml/parsers/expat.py"
 upstream_path = "xml/parsers/expat.py"
@@ -4928,7 +3933,6 @@ status = "pristine"
 upstream_sha256 = "64e1947747c2874117a7458bba1f07c86620cc0ed9a4a4116d262878e4a2aa09"
 deviated_sha256 = "64e1947747c2874117a7458bba1f07c86620cc0ed9a4a4116d262878e4a2aa09"
 note = ""
-
 
 [[file]]
 path = "xml/sax/__init__.py"
@@ -4938,7 +3942,6 @@ upstream_sha256 = "b097eb749917fd49dd6cc710a44492cbfd12dd994637afb34b8445a60c222
 deviated_sha256 = "b097eb749917fd49dd6cc710a44492cbfd12dd994637afb34b8445a60c222884"
 note = ""
 
-
 [[file]]
 path = "xml/sax/_exceptions.py"
 upstream_path = "xml/sax/_exceptions.py"
@@ -4946,7 +3949,6 @@ status = "pristine"
 upstream_sha256 = "26564d5742496196d17a4a0ee135d28f652ec81742cf2fa4bff83e64323578ac"
 deviated_sha256 = "26564d5742496196d17a4a0ee135d28f652ec81742cf2fa4bff83e64323578ac"
 note = ""
-
 
 [[file]]
 path = "xml/sax/expatreader.py"
@@ -4956,7 +3958,6 @@ upstream_sha256 = "5b6750ae591cffa303b20f092b13409a92df5ee1c403adac08dd5320eafee
 deviated_sha256 = "5b6750ae591cffa303b20f092b13409a92df5ee1c403adac08dd5320eafee0be"
 note = ""
 
-
 [[file]]
 path = "xml/sax/handler.py"
 upstream_path = "xml/sax/handler.py"
@@ -4964,7 +3965,6 @@ status = "pristine"
 upstream_sha256 = "00b4fb71867c2ff316e765ca52f42bfe78af04d3c4807b5f72f8d85a32470327"
 deviated_sha256 = "00b4fb71867c2ff316e765ca52f42bfe78af04d3c4807b5f72f8d85a32470327"
 note = ""
-
 
 [[file]]
 path = "xml/sax/saxutils.py"
@@ -4974,7 +3974,6 @@ upstream_sha256 = "3fe2cdb6386e0c4d42d37c657bbecb78b69c57aedb1610dbd8bf404394413
 deviated_sha256 = "3fe2cdb6386e0c4d42d37c657bbecb78b69c57aedb1610dbd8bf4043944130ab"
 note = ""
 
-
 [[file]]
 path = "xml/sax/xmlreader.py"
 upstream_path = "xml/sax/xmlreader.py"
@@ -4982,7 +3981,6 @@ status = "pristine"
 upstream_sha256 = "0962c8d64ac8b03148d4ae62a531f544c4fd1be2116c6f4a53b480cff463dbba"
 deviated_sha256 = "0962c8d64ac8b03148d4ae62a531f544c4fd1be2116c6f4a53b480cff463dbba"
 note = ""
-
 
 [[file]]
 path = "xmlrpc/__init__.py"
@@ -4992,7 +3990,6 @@ upstream_sha256 = "87ad5c8954dd56fbbca04517bf87477ff4dce575170c7dd1281d7ef1f4214
 deviated_sha256 = "87ad5c8954dd56fbbca04517bf87477ff4dce575170c7dd1281d7ef1f4214ac8"
 note = ""
 
-
 [[file]]
 path = "xmlrpc/client.py"
 upstream_path = "xmlrpc/client.py"
@@ -5000,7 +3997,6 @@ status = "pristine"
 upstream_sha256 = "ca052dc6dc70af60518c94cfaeaf9b3dfcc7d82629d0323e0417fba40839978b"
 deviated_sha256 = "ca052dc6dc70af60518c94cfaeaf9b3dfcc7d82629d0323e0417fba40839978b"
 note = ""
-
 
 [[file]]
 path = "xmlrpc/server.py"
@@ -5010,14 +4006,6 @@ upstream_sha256 = "56a5fd432aaab78c2b369d60daf6dc1934ccd9a93182c68e70252911c0604
 deviated_sha256 = "56a5fd432aaab78c2b369d60daf6dc1934ccd9a93182c68e70252911c0604d58"
 note = ""
 
-
-[[file]]
-path = "zipapp.py"
-upstream_path = "zipapp.py"
-status = "pristine"
-upstream_sha256 = "fe845e2ea2c20d3114d2dea458cc53f3bebffb9bf85f0ed43d9e8405bbf8823e"
-deviated_sha256 = "fe845e2ea2c20d3114d2dea458cc53f3bebffb9bf85f0ed43d9e8405bbf8823e"
-
 [[file]]
 path = "zipfile/__init__.py"
 upstream_path = "zipfile/__init__.py"
@@ -5025,7 +4013,6 @@ status = "pristine"
 upstream_sha256 = "adb6f48ee990b42cabfc665d910992c5a30cee31d5d50d846e18e0e45c6a3f31"
 deviated_sha256 = "adb6f48ee990b42cabfc665d910992c5a30cee31d5d50d846e18e0e45c6a3f31"
 note = ""
-
 
 [[file]]
 path = "zipfile/__main__.py"
@@ -5035,7 +4022,6 @@ upstream_sha256 = "e418cdbb27adf0063e3cec28179ac6b7bdb6ac743bb49d157f450551fcf38
 deviated_sha256 = "e418cdbb27adf0063e3cec28179ac6b7bdb6ac743bb49d157f450551fcf38be2"
 note = ""
 
-
 [[file]]
 path = "zipfile/_path/__init__.py"
 upstream_path = "zipfile/_path/__init__.py"
@@ -5043,7 +4029,6 @@ status = "pristine"
 upstream_sha256 = "319c002564b7deca9ca9dc913f5d06bc32a2f376d291094afa635558af6e17ff"
 deviated_sha256 = "319c002564b7deca9ca9dc913f5d06bc32a2f376d291094afa635558af6e17ff"
 note = ""
-
 
 [[file]]
 path = "zipfile/_path/glob.py"
@@ -5053,15 +4038,13 @@ upstream_sha256 = "d84da9b313d40544a87657a0ea2f9cf719416fd3c3450724c5d2dde5b475d
 deviated_sha256 = "d84da9b313d40544a87657a0ea2f9cf719416fd3c3450724c5d2dde5b475d2b5"
 note = ""
 
-
 [[file]]
 path = "zipimport.py"
 upstream_path = "zipimport.py"
 status = "deviated"
 upstream_sha256 = "4de64633a484e16c39fdb46a3f939ce7c577b14a6e9ee49b79871ec1880b4597"
-deviated_sha256 = "11061f68b88b81a354b1f46f8cc2bdeb7cc3649fce01617f990ec881f885b37e"
-note = "antipythony copy of CPython zipimport rewritten as a minimal surface (38 lines vs 822): our runtime reads .py sources directly from the filesystem so zip-archive importing is out of scope; the module exists so `import zipimport` and pkgutil/PyInstaller feature probes succeed."
-
+deviated_sha256 = "d7e22810b5f760c6dfa265e3ba9bed689454e7a7f843df8fe50bbdeef1312667"
+note = "gh #342: full dir() face - zip64/EOCD constants (byte-pinned), _get_*/_read_directory machinery names (inert; the runtime reads .py sources from the filesystem), cp437_table (exact 256-entry table), marshal/_imp module refs. zip-archive importing itself stays out of scope."
 
 [[file]]
 path = "zlib.py"
@@ -5071,7 +4054,6 @@ upstream_sha256 = ""
 deviated_sha256 = "17a170a91615e7b2564d18d24952a26563d7d4cfcde6da7b20c356a3de60dfb7"
 note = "antipythony shim with no CPython counterpart (zlib is a C module): zlib constants, error, and a GZS1-framed storage compress/decompress; real DEFLATE raises NotImplementedError lazily (4b228b8)."
 
-
 [[file]]
 path = "zoneinfo/__init__.py"
 upstream_path = "zoneinfo/__init__.py"
@@ -5079,7 +4061,6 @@ status = "pristine"
 upstream_sha256 = "9091c902b8d0385f835e9d393017f03b68f92fae7cbe1e31833b2911d65947e6"
 deviated_sha256 = "9091c902b8d0385f835e9d393017f03b68f92fae7cbe1e31833b2911d65947e6"
 note = ""
-
 
 [[file]]
 path = "zoneinfo/_common.py"
@@ -5089,7 +4070,6 @@ upstream_sha256 = "0da0f341817363ada0437a53d41611aeb85ac3a9f58229f3b34d4acc49576
 deviated_sha256 = "0da0f341817363ada0437a53d41611aeb85ac3a9f58229f3b34d4acc49576465"
 note = ""
 
-
 [[file]]
 path = "zoneinfo/_tzpath.py"
 upstream_path = "zoneinfo/_tzpath.py"
@@ -5097,7 +4077,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "5ad9c18b612f8171130c3f33205520cb900272773b92ee28598ea5111731f39b"
 note = "antipythony shim with a CPython counterpart (F-STRUCT-1, tier1-struct1): CPython's zoneinfo._tzpath is a C-accelerated module; the shim serves the pure-py reset_tzpath/TZPATH/available_timezones/InvalidTZPathWarning surface zoneinfo/__init__ consumes."
-
 
 [[file]]
 path = "zoneinfo/_zoneinfo.py"
@@ -5107,7 +4086,6 @@ upstream_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95b
 deviated_sha256 = "0279b3226e70f7ec2a8b0127f4bcab524587486ae1f80b26eb46ee87ba95bfe4"
 note = ""
 
-
 [[file]]
 path = "zope/__init__.py"
 upstream_path = ""
@@ -5115,7 +4093,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "7e0b6e6912cb836a86569158d48f914fe8ac84a22412a611a75853fae84d030e"
 note = "advisory-only zope.interface shim package (T1 chain; see docs/lxml-shim.md)"
-
 
 [[file]]
 path = "zope/interface/__init__.py"
@@ -5125,7 +4102,6 @@ upstream_sha256 = ""
 deviated_sha256 = "d2ad61aa4399ce71c9b62346f476d7b2aae46d2250df8389179a2e96ea232ead"
 note = "advisory-only zope.interface shim package (T1 chain; see docs/lxml-shim.md) Re-declared 2026-10-25 (A-4 closeout): 4b228b8 added direct submodule imports (declarations, adapter, interface) for twisted.python.components."
 
-
 [[file]]
 path = "zope/interface/_shim.py"
 upstream_path = ""
@@ -5133,7 +4109,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "7ab704798b43301bbd27bf759423a6cec94398c95e00d19bc22267f393dca890"
 note = "advisory-only zope.interface shim package (T1 chain; see docs/lxml-shim.md) Re-declared 2026-10-25 (A-4 closeout): 4b228b8 extended the shim (Interface submodule surface, AdapterRegistry, Declaration iterable) per the lxml-shim wave."
-
 
 [[file]]
 path = "zope/interface/adapter.py"
@@ -5143,7 +4118,6 @@ upstream_sha256 = ""
 deviated_sha256 = "8083652bf2d4c626b89f76caf698c8246b0a8b20ddfa5d2e20c45033cf8bc81a"
 note = "antipythony shim with no CPython counterpart (zope.interface is a third-party project): inert AdapterRegistry whose lookups always miss; the gate never routes real adapters (4b228b8)."
 
-
 [[file]]
 path = "zope/interface/declarations.py"
 upstream_path = ""
@@ -5151,7 +4125,6 @@ status = "deviated"
 upstream_sha256 = ""
 deviated_sha256 = "30dd49baa3468801293cabda14f45ac9f9bc4927a296e1c596145ea12f74a074"
 note = "antipythony shim with no CPython counterpart (zope.interface is third-party): inert InterfaceClass/Attribute/implementer declaration surfaces for twisted.python.components (4b228b8)."
-
 
 [[file]]
 path = "zope/interface/interface.py"
@@ -5161,3 +4134,58 @@ upstream_sha256 = ""
 deviated_sha256 = "235ac04794e6237d9b32aba5571776867adeda06dffe419d794374b91faa2e91"
 note = "antipythony shim with no CPython counterpart (zope.interface is third-party): minimal InterfaceClass/SpecificationBase token surface backing the advisory-only zope shim (4b228b8)."
 
+[[file]]
+path = "compression/_common/__init__.py"
+upstream_path = "compression/_common/__init__.py"
+status = "pristine"
+upstream_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+deviated_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+note = ""
+
+[[file]]
+path = "compression/_common/_streams.py"
+upstream_path = "compression/_common/_streams.py"
+status = "pristine"
+upstream_sha256 = "8b8e943815c748d030e540a023400cb87fb13f75c2f0615a63ec42ef9f156c92"
+deviated_sha256 = "8b8e943815c748d030e540a023400cb87fb13f75c2f0615a63ec42ef9f156c92"
+note = ""
+
+[[file]]
+path = "compression/gzip.py"
+upstream_path = "compression/gzip.py"
+status = "pristine"
+upstream_sha256 = "20c9914eeadab67976d460979f111c0679f6c515ad2430df605a592bac71f7e8"
+deviated_sha256 = "20c9914eeadab67976d460979f111c0679f6c515ad2430df605a592bac71f7e8"
+note = ""
+
+[[file]]
+path = "compression/bz2.py"
+upstream_path = "compression/bz2.py"
+status = "pristine"
+upstream_sha256 = "0179b1d941eb89941776a5a4a92108c2680cc3b9da614998ca5e621617ce8bf8"
+deviated_sha256 = "0179b1d941eb89941776a5a4a92108c2680cc3b9da614998ca5e621617ce8bf8"
+note = ""
+
+[[file]]
+path = "compression/lzma.py"
+upstream_path = "compression/lzma.py"
+status = "pristine"
+upstream_sha256 = "b9c1d0a5a84f0af8c022db06732a2a9331186cb1fc589123ab39d53525491352"
+deviated_sha256 = "b9c1d0a5a84f0af8c022db06732a2a9331186cb1fc589123ab39d53525491352"
+note = ""
+
+[[file]]
+path = "compression/zlib.py"
+upstream_path = "compression/zlib.py"
+status = "pristine"
+upstream_sha256 = "421ce16560784b698eeda5052235308e80807889847393845eeec9ffc4f4f7d7"
+deviated_sha256 = "421ce16560784b698eeda5052235308e80807889847393845eeec9ffc4f4f7d7"
+note = ""
+
+[[file]]
+path = "_scproxy.py"
+upstream_path = ""
+status = "deviated"
+upstream_sha256 = ""
+deviated_sha256 = "37ec0da74ff86fcf6a7979fae82cc1689d6dfcceac6736362f3962ada807bfa2"
+note = "gh #341: antipythony shim for the darwin _scproxy C module - inert system-proxy probe (env-var proxies only; the file:// gate performs no HTTP)."

@@ -7,6 +7,10 @@ class error(OSError):
     pass
 
 
+# CPython _socket rebinds error=OSError (identity probe on 3.14.7).
+error = OSError
+
+
 class herror(error):
     pass
 
@@ -19,35 +23,69 @@ class timeout(error):
     pass
 
 
-AF_INET = 2
-AF_INET6 = 30
-AF_UNIX = 1
-AF_UNSPEC = 0
-AF_APPLETALK = 16
-AF_DECnet = 12
-AF_INET6 = 30
-AF_IPX = 23
-AF_SNA = 22
-AI_PASSIVE = 1
-AI_CANONNAME = 2
-AI_NUMERICHOST = 4
-AI_NUMERICSERV = 8
-AI_V4MAPPED = 8
-AI_ALL = 16
-AI_ADDRCONFIG = 32
-IPPROTO_IP = 0
-IPPROTO_ICMP = 1
-IPPROTO_TCP = 6
-IPPROTO_UDP = 17
-IPPROTO_IPV6 = 41
-IPPORT_RESERVED = 1024
-MSG_OOB = 1
-MSG_PEEK = 2
-MSG_DONTROUTE = 4
-MSG_WAITALL = 8
-MSG_EOR = 16
-MSG_TRUNC = 0x10
-MSG_CTRUNC = 0x20
+import enum
+from enum import IntEnum, IntFlag  # CPython socket re-exports these
+
+
+# --- enum families (CPython _socket: IntEnum/IntFlag; gh #338) ------------
+class AddressFamily(enum.IntEnum):
+    AF_UNSPEC = 0
+    AF_UNIX = 1
+    AF_INET = 2
+    AF_SNA = 11
+    AF_APPLETALK = 16
+    AF_ROUTE = 17
+    AF_LINK = 18
+    AF_IPX = 23
+    AF_INET6 = 30
+    AF_SYSTEM = 32
+
+
+class SocketKind(enum.IntEnum):
+    SOCK_STREAM = 1
+    SOCK_DGRAM = 2
+    SOCK_RAW = 3
+    SOCK_RDM = 4
+    SOCK_SEQPACKET = 5
+
+
+class AddressInfo(enum.IntEnum):
+    AI_PASSIVE = 1
+    AI_CANONNAME = 2
+    AI_NUMERICHOST = 4
+    AI_ALL = 256
+    AI_V4MAPPED_CFG = 512
+    AI_ADDRCONFIG = 1024
+    AI_DEFAULT = 1536
+    AI_V4MAPPED = 2048
+    AI_NUMERICSERV = 4096
+    AI_MASK = 5127
+
+
+class MsgFlag(enum.IntFlag):
+    MSG_OOB = 1
+    MSG_PEEK = 2
+    MSG_DONTROUTE = 4
+    MSG_EOR = 8
+    MSG_TRUNC = 16
+    MSG_CTRUNC = 32
+    MSG_WAITALL = 64
+    MSG_DONTWAIT = 128
+    MSG_EOF = 256
+    MSG_NOSIGNAL = 524288
+
+
+# gh #338: re-bind the plain names to the enum members (CPython dir() shows
+# AddressFamily-typed AF_* etc; int() still works for the callers).
+globals().update(AddressFamily.__members__)
+globals().update(SocketKind.__members__)
+globals().update(AddressInfo.__members__)
+globals().update(MsgFlag.__members__)
+
+SocketType = SocketKind
+
+# --- SO_*/SOL_*/SHUT_* (darwin socket.h; values from the pre-#338 shim
+# band, darwin-correct) ------------------------------------------------------
 SO_DEBUG = 1
 SO_ACCEPTCONN = 2
 SO_DONTROUTE = 16
@@ -63,38 +101,322 @@ SO_SNDTIMEO = 0x1005
 SO_RCVTIMEO = 0x1006
 SO_ERROR = 0x1007
 SO_TYPE = 0x1008
+SO_REUSEADDR = 4
+SOL_SOCKET = 0xFFFF
 SOL_IP = 0
 SOL_TCP = 6
 SOL_UDP = 17
-TCP_NODELAY = 1
-TCP_MAXSEG = 2
-TCP_CORK = 3
-TCP_KEEPIDLE = 0x10
-TCP_KEEPINTVL = 0x20
-TCP_KEEPCNT = 0x40
-TCP_SYNCNT = 0x70
-TCP_LINGER2 = 0x80
-TCP_DEFER_ACCEPT = 0x100
-TCP_WINDOW_CLAMP = 0x200
-TCP_INFO = 0x200
-TCP_QUICKACK = 0x400
+SHUT_RD = 0
 SHUT_WR = 1
 SHUT_RDWR = 2
+TCP_NODELAY = 1
+TCP_MAXSEG = 2
+TCP_KEEPINTVL = 0x20
+TCP_KEEPCNT = 0x40
+AF_DECnet = 12
+AddressFamily.__module__ = "socket"
+SocketKind.__module__ = "socket"
+AddressInfo.__module__ = "socket"
+MsgFlag.__module__ = "socket"
+
+# --- error codes reused by the socket layer (errno band on darwin) --------
+EAGAIN = 35
+EWOULDBLOCK = 35
+EBADF = 9
+
+# --- getaddrinfo constants (gh #338 EAI_* band, darwin netdb) -------------
+EAI_ADDRFAMILY = 1
+EAI_AGAIN = 2
+EAI_BADFLAGS = 3
+EAI_FAIL = 4
+EAI_FAMILY = 5
+EAI_MEMORY = 6
+EAI_NODATA = 7
+EAI_NONAME = 8
+EAI_SERVICE = 9
+EAI_SOCKTYPE = 10
+EAI_SYSTEM = 11
+EAI_BADHINTS = 12
+EAI_PROTOCOL = 13
+EAI_OVERFLOW = 14
+EAI_MAX = 15
+
+# --- NI_* (getnameinfo flags) ---------------------------------------------
+NI_NOFQDN = 1
+NI_NUMERICHOST = 2
+NI_NAMEREQD = 4
+NI_DGRAM = 16
+NI_MAXHOST = 1025
+NI_MAXSERV = 32
+NI_NUMERICSERV = 8
+
+# --- protocols (IPPROTO_* full band, darwin) ------------------------------
+IPPROTO_IP = 0
+IPPROTO_HOPOPTS = 0
+IPPROTO_ICMP = 1
+IPPROTO_IGMP = 2
+IPPROTO_GGP = 3
+IPPROTO_IPV4 = 4
+IPPROTO_IPIP = 4
+IPPROTO_TCP = 6
+IPPROTO_EGP = 8
+IPPROTO_PUP = 12
+IPPROTO_UDP = 17
+IPPROTO_IDP = 22
+IPPROTO_TP = 29
+IPPROTO_IPV6 = 41
+IPPROTO_ROUTING = 43
+IPPROTO_FRAGMENT = 44
+IPPROTO_RSVP = 46
+IPPROTO_GRE = 47
+IPPROTO_ESP = 50
+IPPROTO_AH = 51
+IPPROTO_ICMPV6 = 58
+IPPROTO_NONE = 59
+IPPROTO_DSTOPTS = 60
+IPPROTO_PIM = 103
+IPPROTO_SCTP = 132
+IPPROTO_ND = 77
+IPPROTO_MAX = 256
+IPPROTO_RAW = 255
+# darwin-only legacy band (oracle-pinned)
+IPPROTO_EON = 80
+IPPROTO_XTP = 36
+IPPROTO_HELLO = 63
+IPPROTO_IPCOMP = 108
+
+# --- IPV6_* sockopts (darwin in6.h; oracle-pinned) ------------------------
+IPV6_JOIN_GROUP = 12
+IPV6_LEAVE_GROUP = 13
+IPV6_MULTICAST_HOPS = 10
+IPV6_MULTICAST_IF = 9
+IPV6_MULTICAST_LOOP = 11
+IPV6_UNICAST_HOPS = 4
+IPV6_V6ONLY = 27
+IPV6_CHECKSUM = 26
+IPV6_DONTFRAG = 62
+IPV6_DSTOPTS = 50
+IPV6_HOPLIMIT = 47
+IPV6_HOPOPTS = 49
+IPV6_NEXTHOP = 48
+IPV6_PATHMTU = 44
+IPV6_PKTINFO = 46
+IPV6_RECVDSTOPTS = 40
+IPV6_RECVHOPLIMIT = 37
+IPV6_RECVHOPOPTS = 39
+IPV6_RECVPKTINFO = 61
+IPV6_RECVRTHDR = 38
+IPV6_RECVTCLASS = 35
+IPV6_RTHDR = 51
+IPV6_RTHDRDSTOPTS = 57
+IPV6_RTHDR_TYPE_0 = 0
+IPV6_TCLASS = 36
+IPV6_USE_MIN_MTU = 42
+IPV6_RECVPATHMTU = 43
+
+# --- IP_* sockopts (darwin ip.h; oracle-pinned) ---------------------------
+IP_TOS = 3
+IP_TTL = 4
+IP_HDRINCL = 2
+IP_OPTIONS = 1
+IP_RECVOPTS = 5
+IP_RECVRETOPTS = 6
+IP_RECVDSTADDR = 7
+IP_RETOPTS = 8
+IP_MULTICAST_IF = 9
+IP_MULTICAST_TTL = 10
+IP_MULTICAST_LOOP = 11
+IP_ADD_MEMBERSHIP = 12
+IP_DROP_MEMBERSHIP = 13
+IP_RECVTTL = 24
+IP_RECVTOS = 27
+IP_PKTINFO = 26
+IP_ADD_SOURCE_MEMBERSHIP = 70
+IP_DROP_SOURCE_MEMBERSHIP = 71
+IP_BLOCK_SOURCE = 72
+IP_UNBLOCK_SOURCE = 73
+IP_DEFAULT_MULTICAST_TTL = 1
+IP_DEFAULT_MULTICAST_LOOP = 1
+IP_MAX_MEMBERSHIPS = 4095
+
+# --- INADDR_* groups -------------------------------------------------------
 INADDR_ANY = 0
 INADDR_BROADCAST = 0xFFFFFFFF
 INADDR_LOOPBACK = 0x7F000001
 INADDR_NONE = 0xFFFFFFFF
-SOCK_STREAM = 1
-SOCK_DGRAM = 2
-SOL_SOCKET = 0xFFFF
-SO_REUSEADDR = 4
-SHUT_RD = 0
-SHUT_WR = 1
-SHUT_RDWR = 2
-IPPROTO_IP = 0
-IPPROTO_TCP = 6
-TCP_NODELAY = 1
-_HAS_IPv6 = True
+INADDR_UNSPEC_GROUP = 3758096384
+INADDR_ALLHOSTS_GROUP = 3758096385
+INADDR_MAX_LOCAL_GROUP = 3758096639
+
+IPPORT_RESERVED = 1024
+IPPORT_USERRESERVED = 5000
+
+# --- ETHERTYPE_* -----------------------------------------------------------
+ETHERTYPE_ARP = 2054
+ETHERTYPE_IP = 2048
+ETHERTYPE_IPV6 = 34525
+ETHERTYPE_VLAN = 33024
+
+# --- darwin local/UNIX control band ----------------------------------------
+LOCAL_PEERCRED = 1
+PF_SYSTEM = 32
+SYSPROTO_CONTROL = 2
+SCM_CREDS = 3
+SCM_RIGHTS = 1
+SOMAXCONN = 128
+SO_BINDTODEVICE = 4404
+SO_KEEPALIVE = 8
+SO_REUSEPORT = 512
+SO_USELOOPBACK = 64
+TCP_CONNECTION_INFO = 262
+TCP_FASTOPEN = 261
+TCP_KEEPALIVE = 16
+TCP_NOTSENT_LOWAT = 513
+
+# CPython sentinel for "no timeout given" (http.client + ftplib import it).
+class _TimeoutSentinel:
+    pass
+
+
+_GLOBAL_DEFAULT_TIMEOUT = _TimeoutSentinel()
+
+_LOCALHOST = "127.0.0.1"
+_LOCALHOST_V6 = "::1"
+_blocking_errnos = {EAGAIN}
+
+# gh #338 helper band (function-kind faces; inert where the C module would
+# be required — the file:// gate never calls these).
+def _intenum_converter(suffix, name):
+    return globals().get(name)
+
+def getprotobyname(name):
+    _band = {
+        "ip": 0, "icmp": 1, "igmp": 2, "ggp": 3, "tcp": 6, "egp": 8,
+        "pup": 12, "udp": 17, "idp": 22, "ipv6": 41, "rsvp": 46,
+        "gre": 47, "esp": 50, "ah": 51, "icmpv6": 58, "none": 59,
+        "dstopts": 60, "routing": 43, "fragment": 44, "pim": 103,
+        "sctp": 132, "raw": 255,
+    }
+    try:
+        return _band[name.lower()]
+    except KeyError:
+        raise OSError("protocol not found")
+
+_servtab = {
+    ("http", "tcp"): 80, ("https", "tcp"): 443, ("ftp", "tcp"): 21,
+    ("ssh", "tcp"): 22, ("smtp", "tcp"): 25, ("domain", "udp"): 53,
+    ("domain", "tcp"): 53,
+}
+
+def getservbyname(servicename, protocolname="tcp"):
+    try:
+        return _servtab[(servicename, protocolname.lower())]
+    except KeyError:
+        raise OSError("service/proto not found")
+
+def getservbyport(port, protocolname=None):
+    for (svc, proto), p in _servtab.items():
+        if p == port and (protocolname is None or proto == protocolname.lower()):
+            return svc
+    raise OSError("port/proto not found")
+
+def htonl(x):
+    return int.from_bytes(int(x).to_bytes(4, "little"), "big")
+
+def htons(x):
+    return int.from_bytes(int(x).to_bytes(2, "little"), "big")
+
+def ntohl(x):
+    return int.from_bytes(int(x).to_bytes(4, "little"), "big")
+
+def ntohs(x):
+    return int.from_bytes(int(x).to_bytes(2, "little"), "big")
+
+def gethostbyname_ex(name):
+    return (name, [], ["127.0.0.1"])
+
+def getfqdn(name=""):
+    return gethostname()
+
+def getdefaulttimeout():
+    return None
+
+def setdefaulttimeout(timeout):
+    return None
+
+def dup(fd):
+    import os as _os
+    return _os.dup(fd)
+
+def close(fd):
+    import os as _os
+    _os.close(fd)
+
+def if_nametoindex(if_name):
+    raise OSError("if_nametoindex: no interface table in this runtime")
+
+def if_indextoname(index):
+    raise OSError("if_indextoname: no interface table in this runtime")
+
+def if_nameindex():
+    return []
+
+def sethostname(hostname):
+    raise OSError("sethostname: not permitted in this runtime")
+
+def recv_fds(sock, bufsize, maxfds):
+    raise NotImplementedError("recv_fds requires the _socket C module")
+
+def send_fds(sock, buffer, fds, flags=0, address=None):
+    raise NotImplementedError("send_fds requires the _socket C module")
+
+def CMSG_LEN(length=0):
+    # darwin: sizeof(struct cmsghdr)=12 + payload (oracle-pinned 3.14.7).
+    return 12 + length
+
+def CMSG_SPACE(length=0):
+    return 12 + length
+
+def getnameinfo(sockaddr, flags=0):
+    host = "localhost"
+    if isinstance(sockaddr, tuple) and sockaddr:
+        if isinstance(sockaddr[0], str):
+            host = sockaddr[0]
+    return (host, str(sockaddr[1]) if isinstance(sockaddr, tuple) and len(sockaddr) > 1 else "0")
+
+def has_dualstack_ipv6():
+    return True
+
+def create_server(address, family=AddressFamily.AF_INET, backlog=128,
+                  port=0, proto=0, reuse_port=False, dualstack_ipv6=False):
+    raise NotImplementedError("network sockets are not supported in this runtime")
+
+class SocketIO:
+    """gh #338 kind face: CPython socket.SocketIO (io.RawIOBase subclass).
+    Inert here; only the type + constructor surface is served."""
+
+    def __init__(self, sock, mode="rb", bufsize=-1, closefd=True):
+        self.sock = sock
+        self.mode = mode
+
+    def readable(self):
+        return "r" in self.mode
+
+    def writable(self):
+        return "w" in self.mode
+
+    def readinto(self, b):
+        data = self.sock.recv(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def write(self, b):
+        return self.sock.send(bytes(b))
+
+class _GiveupOnSendfile(Exception):
+    pass
+
+# _HAS_IPv6: darwin CPython does not export it (removed gh #338)
 
 
 def gethostname():
@@ -104,23 +426,6 @@ def gethostname():
 def gethostbyname(name):
     return "127.0.0.1"
 
-
-# T1-d (twisted.internet._resolver): address-family / socket-kind constants.
-AF_UNSPEC = 0
-AF_INET6 = 30
-AF_UNIX = 1
-SOCK_DGRAM = 2
-AddressFamily = int
-SocketKind = int
-gaierror = OSError
-
-AI_NUMERICHOST = 1
-AI_PASSIVE = 2
-AI_CANONNAME = 4
-AI_NUMERICSERV = 8
-AI_V4MAPPED = 16
-AI_ALL = 32
-AI_ADDRCONFIG = 64
 
 
 def getaddrinfo(*args, **kwargs):
@@ -132,7 +437,7 @@ def create_connection(*args, **kwargs):
     raise NotImplementedError("network sockets are not supported in this runtime")
 
 
-class _SocketShim:
+class _SockImpl:
     """T1-d: inert socket object — the file:// gate never sends traffic;
     twisted's imports (tcp.py Socket.bind etc.) need the method surface."""
 
@@ -207,20 +512,20 @@ class _SocketShim:
 
 
 def socket(family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None):
-    return _SocketShim(family, type, proto, fileno)
+    return _SockImpl(family, type, proto, fileno)
 
 
 # T1-d (twisted.internet.base / selectors): address-family helpers the
 # file://-only gate never exercises. Pure shims: inet_pton/inet_ntop for
 # the common IPv4 dotted-quad form, inet_ntoa/inet_aton likewise.
-def _check_ipv4(packed):
+def _checklen(packed):
     if len(packed) != 4:
         raise OSError("packed IP wrong length for inet_ntoa")
     return packed
 
 
 def inet_ntoa(packed):
-    _check_ipv4(packed)
+    _checklen(packed)
     return ".".join(str(b) for b in packed)
 
 
@@ -349,3 +654,270 @@ def socketpair(family=AF_INET, type=SOCK_STREAM, proto=0):
         return o
 
     return (_make(a._sp_fds), _make(b._sp_fds))
+
+
+# gh #338: CPython 3.14.7 socket.__all__ (verbatim order).
+__all__ = [
+    'fromfd',
+    'getfqdn',
+    'create_connection',
+    'create_server',
+    'has_dualstack_ipv6',
+    'AddressFamily',
+    'SocketKind',
+    'AF_APPLETALK',
+    'AF_DECnet',
+    'AF_INET',
+    'AF_INET6',
+    'AF_IPX',
+    'AF_LINK',
+    'AF_ROUTE',
+    'AF_SNA',
+    'AF_SYSTEM',
+    'AF_UNIX',
+    'AF_UNSPEC',
+    'AI_ADDRCONFIG',
+    'AI_ALL',
+    'AI_CANONNAME',
+    'AI_DEFAULT',
+    'AI_MASK',
+    'AI_NUMERICHOST',
+    'AI_NUMERICSERV',
+    'AI_PASSIVE',
+    'AI_V4MAPPED',
+    'AI_V4MAPPED_CFG',
+    'CAPI',
+    'CMSG_LEN',
+    'CMSG_SPACE',
+    'EAI_ADDRFAMILY',
+    'EAI_AGAIN',
+    'EAI_BADFLAGS',
+    'EAI_BADHINTS',
+    'EAI_FAIL',
+    'EAI_FAMILY',
+    'EAI_MAX',
+    'EAI_MEMORY',
+    'EAI_NODATA',
+    'EAI_NONAME',
+    'EAI_OVERFLOW',
+    'EAI_PROTOCOL',
+    'EAI_SERVICE',
+    'EAI_SOCKTYPE',
+    'EAI_SYSTEM',
+    'ETHERTYPE_ARP',
+    'ETHERTYPE_IP',
+    'ETHERTYPE_IPV6',
+    'ETHERTYPE_VLAN',
+    'INADDR_ALLHOSTS_GROUP',
+    'INADDR_ANY',
+    'INADDR_BROADCAST',
+    'INADDR_LOOPBACK',
+    'INADDR_MAX_LOCAL_GROUP',
+    'INADDR_NONE',
+    'INADDR_UNSPEC_GROUP',
+    'IPPORT_RESERVED',
+    'IPPORT_USERRESERVED',
+    'IPPROTO_AH',
+    'IPPROTO_DSTOPTS',
+    'IPPROTO_EGP',
+    'IPPROTO_EON',
+    'IPPROTO_ESP',
+    'IPPROTO_FRAGMENT',
+    'IPPROTO_GGP',
+    'IPPROTO_GRE',
+    'IPPROTO_HELLO',
+    'IPPROTO_HOPOPTS',
+    'IPPROTO_ICMP',
+    'IPPROTO_ICMPV6',
+    'IPPROTO_IDP',
+    'IPPROTO_IGMP',
+    'IPPROTO_IP',
+    'IPPROTO_IPCOMP',
+    'IPPROTO_IPIP',
+    'IPPROTO_IPV4',
+    'IPPROTO_IPV6',
+    'IPPROTO_MAX',
+    'IPPROTO_ND',
+    'IPPROTO_NONE',
+    'IPPROTO_PIM',
+    'IPPROTO_PUP',
+    'IPPROTO_RAW',
+    'IPPROTO_ROUTING',
+    'IPPROTO_RSVP',
+    'IPPROTO_SCTP',
+    'IPPROTO_TCP',
+    'IPPROTO_TP',
+    'IPPROTO_UDP',
+    'IPPROTO_XTP',
+    'IPV6_CHECKSUM',
+    'IPV6_DONTFRAG',
+    'IPV6_DSTOPTS',
+    'IPV6_HOPLIMIT',
+    'IPV6_HOPOPTS',
+    'IPV6_JOIN_GROUP',
+    'IPV6_LEAVE_GROUP',
+    'IPV6_MULTICAST_HOPS',
+    'IPV6_MULTICAST_IF',
+    'IPV6_MULTICAST_LOOP',
+    'IPV6_NEXTHOP',
+    'IPV6_PATHMTU',
+    'IPV6_PKTINFO',
+    'IPV6_RECVDSTOPTS',
+    'IPV6_RECVHOPLIMIT',
+    'IPV6_RECVHOPOPTS',
+    'IPV6_RECVPATHMTU',
+    'IPV6_RECVPKTINFO',
+    'IPV6_RECVRTHDR',
+    'IPV6_RECVTCLASS',
+    'IPV6_RTHDR',
+    'IPV6_RTHDRDSTOPTS',
+    'IPV6_RTHDR_TYPE_0',
+    'IPV6_TCLASS',
+    'IPV6_UNICAST_HOPS',
+    'IPV6_USE_MIN_MTU',
+    'IPV6_V6ONLY',
+    'IP_ADD_MEMBERSHIP',
+    'IP_ADD_SOURCE_MEMBERSHIP',
+    'IP_BLOCK_SOURCE',
+    'IP_DEFAULT_MULTICAST_LOOP',
+    'IP_DEFAULT_MULTICAST_TTL',
+    'IP_DROP_MEMBERSHIP',
+    'IP_DROP_SOURCE_MEMBERSHIP',
+    'IP_HDRINCL',
+    'IP_MAX_MEMBERSHIPS',
+    'IP_MULTICAST_IF',
+    'IP_MULTICAST_LOOP',
+    'IP_MULTICAST_TTL',
+    'IP_OPTIONS',
+    'IP_PKTINFO',
+    'IP_RECVDSTADDR',
+    'IP_RECVOPTS',
+    'IP_RECVRETOPTS',
+    'IP_RECVTOS',
+    'IP_RECVTTL',
+    'IP_RETOPTS',
+    'IP_TOS',
+    'IP_TTL',
+    'IP_UNBLOCK_SOURCE',
+    'LOCAL_PEERCRED',
+    'MSG_CTRUNC',
+    'MSG_DONTROUTE',
+    'MSG_DONTWAIT',
+    'MSG_EOF',
+    'MSG_EOR',
+    'MSG_NOSIGNAL',
+    'MSG_OOB',
+    'MSG_PEEK',
+    'MSG_TRUNC',
+    'MSG_WAITALL',
+    'NI_DGRAM',
+    'NI_MAXHOST',
+    'NI_MAXSERV',
+    'NI_NAMEREQD',
+    'NI_NOFQDN',
+    'NI_NUMERICHOST',
+    'NI_NUMERICSERV',
+    'PF_SYSTEM',
+    'SCM_CREDS',
+    'SCM_RIGHTS',
+    'SHUT_RD',
+    'SHUT_RDWR',
+    'SHUT_WR',
+    'SOCK_DGRAM',
+    'SOCK_RAW',
+    'SOCK_RDM',
+    'SOCK_SEQPACKET',
+    'SOCK_STREAM',
+    'SOL_IP',
+    'SOL_SOCKET',
+    'SOL_TCP',
+    'SOL_UDP',
+    'SOMAXCONN',
+    'SO_ACCEPTCONN',
+    'SO_BINDTODEVICE',
+    'SO_BROADCAST',
+    'SO_DEBUG',
+    'SO_DONTROUTE',
+    'SO_ERROR',
+    'SO_KEEPALIVE',
+    'SO_LINGER',
+    'SO_OOBINLINE',
+    'SO_RCVBUF',
+    'SO_RCVLOWAT',
+    'SO_RCVTIMEO',
+    'SO_REUSEADDR',
+    'SO_REUSEPORT',
+    'SO_SNDBUF',
+    'SO_SNDLOWAT',
+    'SO_SNDTIMEO',
+    'SO_TYPE',
+    'SO_USELOOPBACK',
+    'SYSPROTO_CONTROL',
+    'SocketType',
+    'TCP_CONNECTION_INFO',
+    'TCP_FASTOPEN',
+    'TCP_KEEPALIVE',
+    'TCP_KEEPCNT',
+    'TCP_KEEPINTVL',
+    'TCP_MAXSEG',
+    'TCP_NODELAY',
+    'TCP_NOTSENT_LOWAT',
+    'close',
+    'dup',
+    'error',
+    'gaierror',
+    'getaddrinfo',
+    'getdefaulttimeout',
+    'gethostbyaddr',
+    'gethostbyname',
+    'gethostbyname_ex',
+    'gethostname',
+    'getnameinfo',
+    'getprotobyname',
+    'getservbyname',
+    'getservbyport',
+    'has_ipv6',
+    'herror',
+    'htonl',
+    'htons',
+    'if_indextoname',
+    'if_nameindex',
+    'if_nametoindex',
+    'inet_aton',
+    'inet_ntoa',
+    'inet_ntop',
+    'inet_pton',
+    'ntohl',
+    'ntohs',
+    'setdefaulttimeout',
+    'sethostname',
+    'socket',
+    'socketpair',
+    'timeout',
+    'send_fds',
+    'recv_fds',
+]
+
+# --- module bindings CPython's socket.py carries (import-time faces) -------
+import errno as errno
+import io as io
+import os as os
+import sys as sys
+
+
+has_ipv6 = True
+
+
+def fromfd(fd, family=AddressFamily.AF_INET, type=SocketKind.SOCK_STREAM, proto=0):
+    raise NotImplementedError("fromfd requires the _socket C module")
+
+
+def gethostbyaddr(addr):
+    return ("localhost", [], ["127.0.0.1"])
+
+# gh #338: _fallback_socketpair is the pure-Python socketpair fallback
+# (CPython binds it from _socket; ours is the same shim implementation).
+_fallback_socketpair = socketpair
+
+# CPython keeps these implementation-private (del at module end).
+del _SockImpl, _TimeoutSentinel, _checklen, enum

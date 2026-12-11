@@ -5,9 +5,9 @@
 //! stdout byte gate). Numeric routes delegate to ap-obj ops (the C-12..C-16
 //! surface proven in 02.01).
 
+use crate::Flow;
 use crate::exc_hier::ExceptionValue;
 use crate::frame::Interpreter;
-use crate::Flow;
 use ap_obj::dict::{PyDict, PySet};
 use ap_obj::int::{Gc, Int};
 use ap_obj::value::{PyList, PyString, Tuple, Value};
@@ -757,7 +757,7 @@ pub fn builtin_len(args: &[Value]) -> BResult {
                         return Err(raise(
                             "ValueError",
                             "operation forbidden on released memoryview object",
-                        ))
+                        ));
                     }
                     Ok(st) => st.len.max(0) as usize,
                     Err(f) => return Err(f),
@@ -1038,7 +1038,12 @@ pub fn builtin_repr(args: &[Value]) -> BResult {
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
-                    .and_then(|t| t.metaclass.read().unwrap_or_else(|p| p.into_inner()).clone())
+                    .and_then(|t| {
+                        t.metaclass
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                    })
                     .map(|m| m.name == "EnumType")
                     .unwrap_or(false);
                 let mt_repr = if meta_is_enum_type {
@@ -1199,7 +1204,9 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                         _ => "strict".to_string(),
                     };
                     let decoded: Result<String, String> = match norm.as_str() {
-                        "utf8" => String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string()),
+                        "utf8" => {
+                            String::from_utf8(b.as_slice().to_vec()).map_err(|e| e.to_string())
+                        }
                         "ascii" => {
                             if b.as_slice().iter().all(|&c| c < 128) {
                                 Ok(String::from_utf8_lossy(b.as_slice()).to_string())
@@ -1210,9 +1217,9 @@ pub fn builtin_str(args: &[Value]) -> BResult {
                                 ))
                             }
                         }
-                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => Ok(
-                            b.as_slice().iter().map(|&c| c as char).collect(),
-                        ),
+                        "latin1" | "latin_1" | "iso88591" | "l1" | "8859" | "cp819" | "iso8859" => {
+                            Ok(b.as_slice().iter().map(|&c| c as char).collect())
+                        }
                         _ => Err(format!("unknown encoding: {enc}")),
                     };
                     let text = match decoded {
@@ -1533,11 +1540,11 @@ pub fn builtin_float(args: &[Value]) -> BResult {
         // stdlib) convert via the __float__ protocol; CPython falls back to
         // __truediv__ (numbers.Real) when __float__ is absent.
         Some(Value::Obj(o))
-            if o.kind == ap_obj::ObjKind::UserInstance
-                || o.kind == ap_obj::ObjKind::NamedTuple =>
+            if o.kind == ap_obj::ObjKind::UserInstance || o.kind == ap_obj::ObjKind::NamedTuple =>
         {
             let interp = crate::interp::current_interp_for_bindings_pub();
-            if let Some((f, _)) = crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
+            if let Some((f, _)) =
+                crate::classes::special_lookup(&interp, args.first().unwrap(), "__float__")
             {
                 let v = crate::interp::call_value_pub(
                     &interp,
@@ -1557,7 +1564,11 @@ pub fn builtin_float(args: &[Value]) -> BResult {
             // numbers.Real fallback: float(n/d) via __truediv__ with a 1-int.
             if let (Some((tdiv, _)), Some((one_f, _))) = (
                 crate::classes::special_lookup(&interp, args.first().unwrap(), "__truediv__"),
-                crate::classes::special_lookup(&interp, &Value::Int(ap_obj::int::Int::from_i64(1)), "__rtruediv__"),
+                crate::classes::special_lookup(
+                    &interp,
+                    &Value::Int(ap_obj::int::Int::from_i64(1)),
+                    "__rtruediv__",
+                ),
             ) {
                 let one = Value::Int(ap_obj::int::Int::from_i64(1));
                 let v = crate::interp::call_value_pub(
@@ -1861,9 +1872,20 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
     if let Some(first) = args.first() {
         match first {
             Value::Dict(m) => {
+                // gh #359 FB2: copy-build through the bulk face (one lock
+                // / one reserve / one epoch; same pair ORDER + hashing as
+                // the old per-pair `set` loop — `m.items()` snapshots the
+                // source first exactly like before, and the fresh target
+                // cannot hold key-equal entries, so insert order is
+                // unchanged). An unhashable source key raises BEFORE the
+                // flush; the discarded partially-unhashable build is
+                // unobservable for a fresh dict.
+                let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                 for (k, v) in m.items() {
-                    d.set(k, v).map_err(Flow::from_py)?;
+                    let h = PyDict::hash_key(&k).map_err(Flow::from_py)?;
+                    pairs.push((k, v, h));
                 }
+                d.insert_many_hashed(pairs);
             }
             other => {
                 // CPython dict(mapping): keys() + __getitem__ wins over
@@ -1904,11 +1926,32 @@ pub fn builtin_dict(args: &[Value], kwargs: &[(String, Value)]) -> BResult {
                     }
                 } else {
                     // iterable of pairs
+                    // gh #359 FB2: bulk-build (same order/semantics as the
+                    // old per-pair loop: unpack_pair + hash run AT THE
+                    // ELEMENT — first failing pair raises before anything
+                    // else is stored). SCALAR-KEY GATE: the next pair's
+                    // __next__/unpack runs USER code, which could mutate a
+                    // buffered key's eq payload before the deferred probe
+                    // lands; scalar keys are immutable, so deferral is
+                    // exact, anything else flushes the prefix (order
+                    // preserved) and stores per-element verbatim.
                     let it = iterable_of(other)?;
+                    let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
+                    let mut per_store = false;
                     for pair in crate::iter::collect(&it) {
                         let (k, v) = unpack_pair(&pair)?;
-                        d.set(k, v).map_err(Flow::from_py)?;
+                        let h = PyDict::hash_key(&k).map_err(Flow::from_py)?;
+                        if per_store || !PyDict::bulk_key_safe(&k) {
+                            if !pairs.is_empty() {
+                                d.insert_many_hashed(std::mem::take(&mut pairs));
+                            }
+                            per_store = true;
+                            d.set(k, v).map_err(Flow::from_py)?;
+                        } else {
+                            pairs.push((k, v, h));
+                        }
                     }
+                    d.insert_many_hashed(pairs);
                 }
             }
         }
@@ -2095,17 +2138,20 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
     let first = candidates
         .first()
         .ok_or_else(|| raise("ValueError", format!("{name}() arg is an empty sequence")))?;
+    // gh #279 en-route: keyed min/max — precompute the FIRST candidate's key
+    // (the old loop left best_key None and silently compared RAW values
+    // against keyed candidates: max([1,2,3], key=lambda x: -x) returned 2).
     let mut best = first.clone();
-    let mut best_key: Option<Value> = None;
+    let mut best_key: Option<Value> = match key_fn {
+        Some(f) => Some(call_key_stub(f, first)?),
+        None => None,
+    };
     for c in &candidates[1..] {
-        let (bc, cc) = if let Some(f) = key_fn {
-            // key function is called by the executor through interp; here
-            // we can't — the wrapper in interp.rs handles keyed forms.
-            (best_key.clone(), Some(call_key_stub(f, c)?))
-        } else {
-            (None, None)
+        let cc = match key_fn {
+            Some(f) => Some(call_key_stub(f, c)?),
+            None => None,
         };
-        let (l, r) = match (&bc, &cc) {
+        let (l, r) = match (&best_key, &cc) {
             (Some(l), Some(r)) => (l.clone(), r.clone()),
             _ => (best.clone(), c.clone()),
         };
@@ -2118,18 +2164,16 @@ fn min_max(args: &[Value], kwargs: &[(String, Value)], is_min: bool) -> BResult 
         if take {
             best = c.clone();
             best_key = cc;
-        } else if best_key.is_none() {
-            best_key = None;
         }
     }
     Ok(best)
 }
 
-fn call_key_stub(_f: &Value, _v: &Value) -> Result<Value, Flow> {
-    // Keyed min/max route through the interpreter in interp.rs; this stub
-    // is only reachable when key=None was passed positionally (impossible
-    // in v0 corpus). Keeping the signature for future wiring.
-    Err(raise("SystemError", "key functions in min/max: v0 gap"))
+fn call_key_stub(f: &Value, v: &Value) -> Result<Value, Flow> {
+    // gh #279 en-route: keyed min/max (Sniffer._guess_delimiter's
+    // max(items, key=...), enum._proto_member) — call the key fn through
+    // the interpreter (single positional).
+    crate::interp::call_value_pub3(f, std::slice::from_ref(v))
 }
 
 pub fn builtin_sum(args: &[Value]) -> BResult {
@@ -2147,8 +2191,8 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
             if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
                 acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, item)?;
             } else {
-                acc =
-                    ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item).map_err(Flow::from_py)?;
+                acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, item)
+                    .map_err(Flow::from_py)?;
             }
         }
         return Ok(acc);
@@ -2222,7 +2266,8 @@ pub fn builtin_sum(args: &[Value]) -> BResult {
         if matches!(acc, Value::Obj(_)) || matches!(item, Value::Obj(_)) {
             acc = crate::interp::eval_binop(&acc, ap_ir::expr::BinOp::Add, &item)?;
         } else {
-            acc = ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
+            acc =
+                ap_obj::ops::binop(&acc, ap_obj::ops::BinOp::Add, &item).map_err(Flow::from_py)?;
         }
     }
     Ok(acc)
@@ -2484,6 +2529,14 @@ fn check_isinstance(v: &Value, t: &Value) -> Result<Value, Flow> {
             }
             Ok(Value::Bool(false))
         }
+        // gh #316: struct.Struct's module face is the marker fn (the class
+        // face lives on the interned "Struct" Type) — isinstance(st,
+        // struct.Struct) must resolve through it, not TypeError.
+        Value::Obj(o)
+            if o.kind == ap_obj::ObjKind::BuiltinFn && o.name == "struct.Struct" =>
+        {
+            Ok(Value::Bool(type_matches(v, "Struct")))
+        }
         _ => Err(raise(
             "TypeError",
             "isinstance() arg 2 must be a type, a tuple of types, or a tuple",
@@ -2506,6 +2559,68 @@ pub fn type_matches(v: &Value, want: &str) -> bool {
         // isinstance(e, os.DirEntry) answers True (CPython: DirEntry).
         if o.kind == ap_obj::ObjKind::Opaque && o.name == "os.DirEntry" && want == "DirEntry" {
             return true;
+        }
+        // gh #316: struct.Struct instances ARE instances of struct.Struct
+        // (the interned "Struct" class face) — isinstance(st, struct.Struct)
+        // must answer True, not TypeError "arg 2 must be a type".
+        if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" && want == "Struct" {
+            return true;
+        }
+        // gh #293 (io ABC band): native stream instances satisfy the io ABC
+        // bases by inheritance (CPython: BytesIO ⊂ BufferedIOBase ⊂ IOBase,
+        // StringIO/TextIOWrapper ⊂ TextIOBase, FileIO ⊂ RawIOBase, buffered
+        // pair/random ⊂ BufferedIOBase) — the native Opaque streams carry no
+        // real base chain, so answer the family structurally.
+        if o.kind == ap_obj::ObjKind::Opaque && matches!(want, "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase") {
+            let kind = o.name.as_str();
+            let ok = match want {
+                "IOBase" => matches!(
+                    kind,
+                    "BytesIO" | "StringIO" | "TextIOWrapper" | "FileIO" | "BufferedReader"
+                        | "BufferedWriter" | "BufferedRWPair" | "BufferedRandom"
+                ),
+                "RawIOBase" => matches!(kind, "FileIO"),
+                "BufferedIOBase" => matches!(
+                    kind,
+                    "BytesIO" | "BufferedReader" | "BufferedWriter" | "BufferedRWPair"
+                        | "BufferedRandom"
+                ),
+                "TextIOBase" => matches!(kind, "StringIO" | "TextIOWrapper"),
+                _ => false,
+            };
+            if ok {
+                return true;
+            }
+        }
+        // gh #293 (ABC band): a CLASS whose METACLASS answers `want` is an
+        // instance of that metaclass (CPython: isinstance(io.IOBase,
+        // abc.ABCMeta) is True because type(C) IS an ABCMeta instance — the
+        // metaclass back-pointer decides, not the name tables).
+        if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass) {
+            if let Some(t) = o
+                .class_ref
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    o.type_ref
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                })
+            {
+                let meta_is = t
+                    .metaclass
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|m| m.name == want)
+                    .unwrap_or(false);
+                if meta_is {
+                    return true;
+                }
+            }
         }
     }
     match (v, want) {
@@ -2767,23 +2882,7 @@ pub fn is_cface_marker(name: &str) -> bool {
             // (builtin_function_or_method) while every OTHER itertools name
             // is a static type — the gh #309 class arm below must not eat it.
             | "itertools.tee"
-            | "functools.reduce"
-            // gh #346 faulthandler — 100%-of-face PyCFunction kinds
-            | "faulthandler.enable"
-            | "faulthandler.disable"
-            | "faulthandler.is_enabled"
-            | "faulthandler.dump_traceback_later"
-            | "faulthandler.cancel_dump_traceback_later"
-            | "faulthandler.dump_traceback"
-            | "faulthandler.register"
-            | "faulthandler.unregister"
-            | "faulthandler._fatal_error_c_thread"
-            | "faulthandler._read_null"
-            | "faulthandler._sigabrt"
-            | "faulthandler._sigfpe"
-            | "faulthandler._sigsegv"
-            | "faulthandler._stack_overflow"
-            | "faulthandler.dump_c_stack",
+            | "functools.reduce",
     ) || name.starts_with("time.")
         || name.starts_with("math.")
         || name.starts_with("bisect.")
@@ -2808,6 +2907,20 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     let bare = o.name.rsplit('.').next().unwrap_or(&o.name).to_string();
                     return Ok(interned_type(interp, &bare));
+                }
+                // gh #316: struct.Struct instances type as the interned "Struct"
+                // class (CPython: type(Struct('<iH')).__name__ == "Struct",
+                // __module__ == "_struct"). Also pins repr(Struct('<iH')) ==
+                // "Struct('<iH>')" via repr_text.
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" {
+                    let t = interned_type(interp, "Struct");
+                    if let Value::Obj(to) = &t {
+                        let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                        if rep.is_none() {
+                            *rep = Some("<class '_struct.Struct'>".to_string());
+                        }
+                    }
+                    return Ok(t);
                 }
                 // gh #315: string._TemplatePattern is an INSTANCE of the
                 // _TemplatePattern class (CPython 3.14); type(x).__name__
@@ -2931,11 +3044,29 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     "memoryview".to_string()
                 }
+                // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython —
+                // type(capsule).__name__ == "PyCapsule" (the generic Opaque
+                // arm would answer "object").
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+                    "PyCapsule".to_string()
+                }
                 // 02.04a: coroutine stubs report their own name (types.py
                 // CoroutineType must be DISTINCT from object — the ABC
                 // registration in _collections_abc depends on it).
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "coroutine" => {
                     "coroutine".to_string()
+                }
+                // gh #272: sys.monitoring.events is a SimpleNamespace
+                // instance in CPython (bdb.E face row).
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" =>
+                {
+                    "SimpleNamespace".to_string()
+                }
+                // gh #275: compile() products are CPython code objects —
+                // type(c).__name__ == "code".
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
+                    "code".to_string()
                 }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
@@ -3201,22 +3332,18 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 // v0 dict/list/str bases resolve metaclass `type`; CPython
                 // mints them through ABCMeta via _collections_abc bases).
                 Value::Obj(o)
-                    if matches!(
-                        o.kind,
-                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
-                    ) && ABC_META_FLAVORED_REPR
-                        .iter()
-                        .any(|(n, _)| *n == o.name.as_str()) =>
+                    if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass)
+                        && ABC_META_FLAVORED_REPR
+                            .iter()
+                            .any(|(n, _)| *n == o.name.as_str()) =>
                 {
                     "ABCMeta".to_string()
                 }
                 // gh #307: the re.RegexFlag IntFlag class mints through
                 // EnumType — type(re.RegexFlag).__name__ == "EnumType".
                 Value::Obj(o)
-                    if matches!(
-                        o.kind,
-                        ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
-                    ) && o.name == "RegexFlag" =>
+                    if matches!(o.kind, ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass)
+                        && o.name == "RegexFlag" =>
                 {
                     "EnumType".to_string()
                 }
@@ -4003,13 +4130,7 @@ pub fn int_to_base_digits(i: &ap_obj::Int, base: u32) -> String {
     // (octal), and do NOT .nth(k) the forward-only iterator per step (O(n^2)).
     let limbs = mag.to_u32_digits();
     let nlimbs = limbs.len();
-    let limb_at = |idx: usize| -> u32 {
-        if idx < nlimbs {
-            limbs[idx]
-        } else {
-            0
-        }
-    };
+    let limb_at = |idx: usize| -> u32 { if idx < nlimbs { limbs[idx] } else { 0 } };
     let mut out = vec![b'0'; ndigits];
     for d in 0..ndigits {
         let bit_lo = d * bits;
@@ -4268,7 +4389,7 @@ pub fn builtin_sorted(interp: &Interpreter, args: &[Value], kwargs: &[(String, V
                 return Err(raise(
                     "TypeError",
                     format!("sort() got an unexpected keyword argument '{k}'"),
-                ))
+                ));
             }
         }
     }
@@ -4873,38 +4994,42 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
             let ev = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "monitoring.events");
             {
                 let eva = ev.attrs.lock().unwrap_or_else(|p| p.into_inner());
-                // CPython 3.14 sys.monitoring.events int members (bdb reads
-                // them at import: E = sys.monitoring.events).
-                for (i, name) in [
-                    "BRANCH",
-                    "BRANCH_LEFT",
-                    "BRANCH_RIGHT",
-                    "CALL",
-                    "C_RAISE",
-                    "C_RETURN",
-                    "EXCEPTION_HANDLED",
-                    "INSTRUCTION",
-                    "JUMP",
-                    "LINE",
-                    "NO_EVENTS",
-                    "PY_RESUME",
-                    "PY_RETURN",
-                    "PY_START",
-                    "PY_THROW",
-                    "PY_UNWIND",
-                    "PY_YIELD",
-                    "RAISE",
-                    "RERAISE",
-                    "STOP_ITERATION",
-                ]
-                .iter()
-                .enumerate()
-                {
+                // gh #272: CPython 3.14 sys.monitoring.events is a
+                // SimpleNamespace with the REAL event bitmask values (bdb
+                // ORs them: GLOBAL_EVENTS = PY_START | PY_RESUME | ...). The
+                // old sequential-0..19 numbering made every mask read wrong.
+                for (name, v) in [
+                    ("PY_START", 1i64),
+                    ("PY_RESUME", 2),
+                    ("PY_RETURN", 4),
+                    ("PY_YIELD", 8),
+                    ("CALL", 16),
+                    ("LINE", 32),
+                    ("INSTRUCTION", 64),
+                    ("JUMP", 128),
+                    ("BRANCH_LEFT", 256),
+                    ("BRANCH_RIGHT", 512),
+                    ("STOP_ITERATION", 1024),
+                    ("RAISE", 2048),
+                    ("EXCEPTION_HANDLED", 4096),
+                    ("PY_UNWIND", 8192),
+                    ("PY_THROW", 16384),
+                    ("RERAISE", 32768),
+                    ("C_RETURN", 65536),
+                    ("C_RAISE", 131072),
+                    ("BRANCH", 262144),
+                    ("NO_EVENTS", 0),
+                ] {
                     let _ = eva.set(
-                        Value::Str(PyString::new(*name)),
-                        Value::Int(ap_obj::Int::from_i64(i as i64)),
+                        Value::Str(PyString::new(name)),
+                        Value::Int(ap_obj::Int::from_i64(v)),
                     );
                 }
+                // gh #272: type(E).__name__ == "SimpleNamespace" and
+                // repr == namespace(...) — the CPython SimpleNamespace faces.
+                // repr_text carries the probed byte-exact rendering (attr
+                // order = insertion order, same as CPython's instance dict).
+                *ev.repr_text.lock().unwrap_or_else(|p| p.into_inner()) = Some("namespace(PY_START=1, PY_RESUME=2, PY_RETURN=4, PY_YIELD=8, CALL=16, LINE=32, INSTRUCTION=64, JUMP=128, BRANCH_LEFT=256, BRANCH_RIGHT=512, STOP_ITERATION=1024, RAISE=2048, EXCEPTION_HANDLED=4096, PY_UNWIND=8192, PY_THROW=16384, RERAISE=32768, C_RETURN=65536, C_RAISE=131072, BRANCH=262144, NO_EVENTS=0)".to_string());
             }
             let _ = ma.set(Value::Str(PyString::new("events")), Value::Obj(ev));
             for f in [
@@ -5033,160 +5158,6 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
         Value::Str(PyString::new("exception")),
         builtin_marker("sys.exception"),
     );
-    // gh #337: sys face band vs CPython 3.14 — hook attributes (CPython:
-    // builtin_function_or_method objects; the markers route to the same
-    // print/excepthook v0 faces), inert introspection callables, and the
-    // string/flag constants site.py + sysconfig read at import.
-    for hook in [
-        "__breakpointhook__",
-        "__displayhook__",
-        "__excepthook__",
-        "__interactivehook__",
-        "__unraisablehook__",
-    ] {
-        let _ = ns.set(Value::Str(PyString::new(hook)), builtin_marker("sys.print"));
-    }
-    let _ = ns.set(
-        Value::Str(PyString::new("unraisablehook")),
-        builtin_marker("sys.print"),
-    );
-    for f in [
-        "getrefcount",
-        "getsizeof",
-        "getallocatedblocks",
-        "getunicodeinternedsize",
-        "_clear_type_cache",
-        "_clear_internal_caches",
-        "_current_frames",
-        "_current_exceptions",
-        "_debugmallocstats",
-        "_is_gil_enabled",
-        "_is_immortal",
-        "_is_interned",
-        "_get_cpu_count_config",
-        "is_stack_trampoline_active",
-        "is_remote_debug_enabled",
-        "_baserepl",
-        "call_tracing",
-        "addaudithook",
-        "audit",
-        "remote_exec",
-        "_setprofileallthreads",
-        "_settraceallthreads",
-        "_dump_tracelets",
-    ] {
-        let _ = ns.set(Value::Str(PyString::new(f)), builtin_marker("sys.inert"));
-    }
-    for f in [
-        "settrace",
-        "gettrace",
-        "setprofile",
-        "getprofile",
-        "set_asyncgen_hooks",
-        "get_asyncgen_hooks",
-        "set_coroutine_origin_tracking_depth",
-        "get_coroutine_origin_tracking_depth",
-        "activate_stack_trampoline",
-        "deactivate_stack_trampoline",
-    ] {
-        let _ = ns.set(Value::Str(PyString::new(f)), builtin_marker("sys.inert"));
-    }
-    // String constants (CPython-exact bytes for site/sysconfig/IDLE probes).
-    let _ = ns.set(
-        Value::Str(PyString::new("copyright")),
-        Value::Str(PyString::new(
-            "Copyright (c) 2001-2026 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n",
-        )),
-    );
-    let _ = ns.set(
-        Value::Str(PyString::new("_git")),
-        Value::Tuple(Gc::new(Tuple(vec![
-            Value::Str(PyString::new("CPython")),
-            Value::Str(PyString::new("main")),
-            Value::Str(PyString::new("3.14.7")),
-        ]))),
-    );
-    let _ = ns.set(
-        Value::Str(PyString::new("_home")),
-        Value::None,
-    );
-    let _ = ns.set(
-        Value::Str(PyString::new("_stdlib_dir")),
-        Value::None,
-    );
-    let _ = ns.set(
-        Value::Str(PyString::new("pycache_prefix")),
-        Value::None,
-    );
-    // _xoptions: empty mapping (no -X options on the probe command line).
-    {
-        let xo = PyDict::new();
-        let _ = ns.set(Value::Str(PyString::new("_xoptions")), Value::Dict(xo));
-    }
-    // stdlib_module_names: frozenset-like frozen tuple of the vendored set.
-    // CPython exposes a frozenset; the v1 face is a tuple of the same names
-    // (membership + iteration parity; set ops are unused by site.py).
-    {
-        let names: Vec<Value> = [
-            "abc", "argparse", "array", "ast", "base64", "binascii", "bisect", "builtins",
-            "bz2", "calendar", "cmath", "collections", "concurrent", "configparser",
-            "contextlib", "contextvars", "copy", "copyreg", "csv", "ctypes", "dataclasses",
-            "datetime", "decimal", "difflib", "dis", "doctest", "email", "encodings",
-            "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch",
-            "fractions", "ftplib", "functools", "gc", "getopt", "getpass", "gettext",
-            "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http",
-            "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools", "json",
-            "keyword", "linecache", "locale", "logging", "lzma", "mailbox", "marshal",
-            "math", "mimetypes", "mmap", "modulefinder", "multiprocessing", "numbers",
-            "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools",
-            "pkgutil", "platform", "popenlib", "posix", "posixpath", "pprint", "profile",
-            "pstats", "pty", "pwd", "py_compile", "pydoc", "queue", "quopri", "random",
-            "re", "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched",
-            "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal",
-            "site", "smtplib", "socket", "socketserver", "sre_compile", "sre_constants",
-            "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct",
-            "subprocess", "symtable", "sys", "sysconfig", "tarfile", "tempfile", "termios",
-            "textwrap", "threading", "time", "timeit", "tls", "token", "tokenize",
-            "trace", "traceback", "tracemalloc", "tty", "turtle", "types", "typing",
-            "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave",
-            "weakref", "webbrowser", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile",
-            "zipimport", "zlib", "_ast", "_asyncio", "_bisect", "_blake2", "_bootsubprocess",
-            "_bz2", "_codecs", "_collections", "_collections_abc", "_compression",
-            "_contextvars", "_crypt", "_csv", "_ctypes", "_curses", "_curses_panel",
-            "_datetime", "_dbm", "_decimal", "_elementtree", "_frozen_importlib",
-            "_frozen_importlib_external", "_functools", "_gdbm", "_hashlib", "_heapq",
-            "_imp", "_io", "_json", "_locale", "_lsprof", "_lzma", "_markdown", "_md5",
-            "_multibytecodec", "_multiprocessing", "_opcode", "_osx_support", "_pickle",
-            "_posixsubprocess", "_posixshmem", "_py_abc", "_pydatetime", "_pydecimal",
-            "_pystat", "_pyrepl", "_pywarnings_or_warnings", "_queue", "_random",
-            "_scproxy", "_sha1", "_sha2", "_sha3", "_signal", "_sitebuiltins", "_socket",
-            "_sqlite3", "_sre", "_ssl", "_stat", "_statistics", "_string", "_strptime",
-            "_struct", "_symtable", "_thread", "_tkinter", "_tokenize", "_tracemalloc",
-            "_typing", "_uuid", "_warnings", "_weakref", "_weakrefset", "_winapi",
-        ]
-        .iter()
-        .map(|n| Value::Str(PyString::new(*n)))
-        .collect();
-        let _ = ns.set(
-            Value::Str(PyString::new("stdlib_module_names")),
-            Value::Tuple(Gc::new(Tuple(names))),
-        );
-    }
-    // thread_info: CPython named-tuple-ish namespace (site imports don't read
-    // it, but dir() parity wants the name). v0: a namespace with the CPython
-    // darwin-default fields.
-    {
-        let ti = ap_obj::PyObject::new(ap_obj::ObjKind::Namespace, "thread_info");
-        {
-            let ta = ti.attrs.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = ta.set(
-                Value::Str(PyString::new("name")),
-                Value::Str(PyString::new("pthread")),
-            );
-            let _ = ta.set(Value::Str(PyString::new("locks")), Value::None);
-        }
-        let _ = ns.set(Value::Str(PyString::new("thread_info")), Value::Obj(ti));
-    }
     let _ = m
         .module_ns
         .lock()
@@ -5198,12 +5169,9 @@ pub fn make_sys_module(interp: &Interpreter) -> Value {
     Value::Obj(m)
 }
 
-pub(crate) fn builtin_marker(name: &str) -> Value {
+fn builtin_marker(name: &str) -> Value {
     let o = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, name);
     Value::Obj(o)
-}
-pub fn builtin_marker_pub(name: &str) -> Value {
-    builtin_marker(name)
 }
 
 /// s016: materialize the CPython frame surface (f_code/f_lineno/f_globals/
@@ -5404,19 +5372,6 @@ pub(crate) fn py_frame_stub(interp: &Interpreter, idx: usize) -> Value {
 
 /// Dispatch a sys-module attribute access that is a function marker.
 pub fn call_sys_fn(interp: &Interpreter, name: &str, args: &[Value]) -> Option<BResult> {
-    // gh #337: the sys.inert marker family. audit(event, *args) no-ops
-    // (single-threaded v0 has no audit sink — tempfile.py's mkdtemp calls
-    // it); every other inert introspection callable fails LOUD naming the
-    // symbol (never a silent wrong answer).
-    if name == "inert" {
-        if matches!(args.first(), Some(Value::Str(sv)) if sv.as_str().starts_with("tempfile.")) {
-            return Some(Ok(Value::None));
-        }
-        return Some(Err(raise(
-            "NotImplementedError",
-            "this sys introspection callable is not supported by the antipythony v0 runtime",
-        )));
-    }
     match name {
         // T2 (pytest faulthandler get_stderr_fileno): the console streams
         // report the real fd numbers.
@@ -6223,9 +6178,7 @@ pub fn interned_type(interp: &Interpreter, name: &str) -> Value {
     // (classes.rs `__class__` arm returns the metaclass value when set).
     // Also stamp the module-qualified repr CPython carries
     // (`<class 'os.PathLike'>`, `<class 'collections.ChainMap'>`, ...).
-    if let Some((_, qualifier)) =
-        ABC_META_FLAVORED_REPR.iter().find(|(n, _)| *n == name)
-    {
+    if let Some((_, qualifier)) = ABC_META_FLAVORED_REPR.iter().find(|(n, _)| *n == name) {
         if let Value::Obj(to) = &t {
             if to
                 .repr_text
@@ -6299,6 +6252,10 @@ pub fn enumtype_class(interp: &Interpreter) -> std::sync::Arc<ap_obj::classes::T
 /// Python-level defs (the def/lambda exec paths); call it through
 /// `make_function` only for def-shaped bodies (Class-1 gh #327: native
 /// registry faces mint `BuiltinFn`, never this).
+pub fn builtin_marker_pub(name: &str) -> Value {
+    builtin_marker(name)
+}
+
 pub fn make_function(fn_id: u32, name: &str) -> Value {
     let o = ap_obj::PyObject::with_fn_id(ap_obj::ObjKind::Function, name, fn_id);
     Value::Obj(o)
@@ -6326,10 +6283,6 @@ pub(crate) const ABC_META_FLAVORED_REPR: &[(&str, &str)] = &[
     ("WeakValueDictionary", "weakref.WeakValueDictionary"),
     ("ZipExtFile", "zipfile.ZipExtFile"),
     ("_ChainMap", "configparser._ChainMap"),
-    // gh #346: gzip.GzipFile subclasses io.BufferedIOBase (ABC) — oracle
-    // metaclass is ABCMeta; xmlrpc.client.GzipDecodedResponse inherits it.
-    ("GzipFile", "gzip.GzipFile"),
-    ("GzipDecodedResponse", "xmlrpc.client.GzipDecodedResponse"),
 ];
 
 /// The ABCMeta metaclass handle for [`ABC_META_FLAVORED_REPR`]. Resolves
@@ -8137,19 +8090,6 @@ pub fn call_builtin(
     if name == "__dict__new__" {
         return Ok(Value::Dict(PyDict::new()));
     }
-    // gh #331 (http.cookies BaseCookie.__set: dict.__setitem__(self, key,
-    // M)) + gh #343: the UNBOUND builtin-type method call form
-    // `dict.__setitem__(receiver, key, val)` reaches call_builtin as the
-    // dotted marker "dict.__setitem__" with args[0] = the real receiver.
-    // The old path fell through to `builtin_dict(args)` (dict() ctor
-    // semantics — silently built and discarded a dict), so every morsel
-    // write in cookies.py dropped. Route the unbound shape to the native
-    // value surface with the receiver as args[0] (call_builtin_values'
-    // pydict arms already re-point subclass backings).
-    if let Some(rest) = name.strip_prefix("dict.") {
-        return crate::builtins_modules::call_native("dict", rest, args, kwargs)
-            .unwrap_or_else(|| Err(raise("NameError", format!("name '{name}' is not defined"))));
-    }
     // T1 (scrapy fix pass): traceback.py 3.13+ calls code.co_positions()
     // while walking tracebacks; our synthetic code objects answer with a
     // position-less generator ((None, None, None, None) per instruction) so
@@ -8572,7 +8512,9 @@ pub fn call_builtin(
             Some(Value::Bytes(b)) => Ok(Value::Bytes(b.clone())), // gh #258: CPython bytes(b) IS b (exact-type identity fast path)
             // gh #303: bytes(PickleBuffer) — the buffer protocol face; the
             // Opaque shell carries the bytes under <buf>.
-            Some(Value::Obj(o)) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" => {
+            Some(Value::Obj(o))
+                if o.kind == ap_obj::ObjKind::Opaque && o.name == "PickleBuffer" =>
+            {
                 match o
                     .attrs
                     .lock()
@@ -8596,10 +8538,7 @@ pub fn call_builtin(
                 // bytes(namespace)). Copy the probe out, drop the guard,
                 // then fall through.
                 let payload = {
-                    let a = o
-                        .attrs
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let a = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
                     a.get(&Value::Str(PyString::new("__ap_bytes__")))
                         .map(|v| v.clone())
                 };
@@ -8682,7 +8621,7 @@ pub fn call_builtin(
                                     return Err(raise(
                                         "ValueError",
                                         "bytes must be in range(0, 256)",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -8769,7 +8708,17 @@ pub fn call_builtin(
                 // unchanged, CPython behavior).
                 let it = match iterable_of(other) {
                     Ok(it) => it,
-                    Err(Flow::Raise(e)) if e.class == "TypeError" && e.args.first().map(|a| py_str_of(a).map(|s| s.contains("object is not iterable")).unwrap_or(false)).unwrap_or(false) => {
+                    Err(Flow::Raise(e))
+                        if e.class == "TypeError"
+                            && e.args
+                                .first()
+                                .map(|a| {
+                                    py_str_of(a)
+                                        .map(|s| s.contains("object is not iterable"))
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false) =>
+                    {
                         // The subject's OWN type name (o.name) — the
                         // iterable path's synthesized receiver can make
                         // type_name() answer 'object'.
@@ -8779,10 +8728,7 @@ pub fn call_builtin(
                         };
                         return Err(raise(
                             "TypeError",
-                            format!(
-                                "cannot convert '{}' object to bytes",
-                                tname
-                            ),
+                            format!("cannot convert '{}' object to bytes", tname),
                         ));
                     }
                     Err(f) => return Err(f),
@@ -8854,7 +8800,7 @@ pub fn call_builtin(
                                         "'{}' object cannot be interpreted as an integer",
                                         x.type_name()
                                     ),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -8874,6 +8820,112 @@ pub fn call_builtin(
         // 02.08-full part 1: complex(x[, y]) — Opaque (re, im) pair with
         // repr/.real/.imag surfaces (s001 repr(1j), s029 attrgetter("real")).
         "complex" => {
+            // gh #279 en-route: complex(str) PARSES the string (CPython:
+            // complex("1") == 1+0j, complex("1+2j") == 1+2j) — the old arm
+            // silently answered 0j for every str. Sniffer's has_header uses
+            // complex(cell) as its numeric-probe (csv battery row).
+            if let Some(Value::Str(sv)) = args.first() {
+                let mut t = sv.as_str().trim().to_string();
+                if t.starts_with('(') && t.ends_with(')') {
+                    t = t[1..t.len() - 1].trim().to_string();
+                }
+                if t.is_empty() {
+                    return Err(raise("ValueError", "complex() arg is a malformed string"));
+                }
+                if true {
+                    // split at the last +/- that starts the imaginary part
+                    // (keep a leading sign; honor j/J and e/E exponents by
+                    // scanning right-to-left for the top-level split).
+                    let bytes = t.as_bytes();
+                    let mut split: Option<usize> = None;
+                    for (idx, ch) in bytes.iter().enumerate().rev() {
+                        if *ch == b'j' || *ch == b'J' {
+                            // walk back over the imaginary number's chars
+                            let mut start = idx;
+                            // walk back over the imaginary NUMBER (digits,
+                            // dot, exponent); an exponent sign must follow
+                            // e/E to be consumed.
+                            while start > 0 {
+                                let c = bytes[start - 1];
+                                let exp_sign = (c == b'+' || c == b'-')
+                                    && start >= 2
+                                    && (bytes[start - 2] == b'e' || bytes[start - 2] == b'E');
+                                if c.is_ascii_digit() || c == b'.' || exp_sign {
+                                    start -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if start > 0 && (bytes[start - 1] == b'+' || bytes[start - 1] == b'-')
+                            {
+                                split = Some(start - 1);
+                            } else {
+                                split = Some(0);
+                            }
+                            break;
+                        }
+                    }
+                    let parse_part = |s: &str| -> Option<f64> {
+                        let s = s.trim();
+                        if s.is_empty() || s == "+" || s == "-" {
+                            return if s == "-" { Some(-0.0) } else { Some(0.0) };
+                        }
+                        s.parse::<f64>().ok()
+                    };
+                    let (re, im) = match split {
+                        None => match parse_part(&t) {
+                            Some(v) => (v, 0.0),
+                            None => {
+                                return Err(raise(
+                                    "ValueError",
+                                    "complex() arg is a malformed string",
+                                ));
+                            }
+                        },
+                        Some(sp) if sp > 0 => {
+                            let sign = if bytes[sp] == b'-' { -1.0 } else { 1.0 };
+                            let re_part = match parse_part(&t[..sp]) {
+                                Some(v) => v,
+                                None => {
+                                    return Err(raise(
+                                        "ValueError",
+                                        "complex() arg is a malformed string",
+                                    ));
+                                }
+                            };
+                            let mut im_str = t[sp + 1..].trim().to_string();
+                            im_str.pop(); // drop the j/J
+                            let im_part = match parse_part(&im_str) {
+                                Some(v) if im_str.trim() != "" => v,
+                                Some(_) | None => 1.0,
+                            };
+                            (re_part, sign * im_part)
+                        }
+                        // bare imaginary (no sign split): the whole token
+                        // before j is the imaginary number ("2j" -> 2j).
+                        Some(0) => {
+                            let idx_j = t.rfind(|c| c == 'j' || c == 'J').unwrap_or(t.len());
+                            let mut im_str = t[..idx_j].trim().to_string();
+                            let im_part = if im_str.is_empty() {
+                                1.0
+                            } else {
+                                match parse_part(&im_str) {
+                                    Some(v) => v,
+                                    None => {
+                                        return Err(raise(
+                                            "ValueError",
+                                            "complex() arg is a malformed string",
+                                        ));
+                                    }
+                                }
+                            };
+                            (0.0, im_part)
+                        }
+                        Some(_) => (0.0, 0.0),
+                    };
+                    return Ok(crate::builtins_modules::make_complex_value(re, im));
+                }
+            }
             let re = match args.first() {
                 None => 0.0,
                 Some(v) => match v {
@@ -9235,6 +9287,17 @@ pub fn call_builtin(
                     Value::Str(PyString::new("co_filename")),
                     Value::Str(PyString::new(filename)),
                 );
+                // gh #275: CPython code-object face rows — co_name (<module>
+                // for module-level compile) + co_firstlineno (1) back the
+                // repr "<code object <module> at 0x.., file F, line 1>".
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_name")),
+                    Value::Str(PyString::new("<module>")),
+                );
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_firstlineno")),
+                    Value::Int(ap_obj::Int::from_i64(1)),
+                );
                 let _ = attrs.set(
                     Value::Str(PyString::new("co_source")),
                     Value::Str(PyString::new(src)),
@@ -9373,11 +9436,7 @@ pub fn builtin_range(args: &[Value]) -> crate::EvalResult {
             Ok(v.as_int().and_then(|i| i.to_i64()).unwrap_or_else(|| {
                 // clamp by sign of the bigint
                 let neg = v.as_int().map(|i| i.is_negative()).unwrap_or(false);
-                if neg {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }
+                if neg { i64::MIN } else { i64::MAX }
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;

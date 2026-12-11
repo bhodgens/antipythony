@@ -1787,6 +1787,41 @@ fn run_frame(
                 sync_frame_line(frame, cur_line);
                 let k = pop!();
                 let o = pop!();
+                // gh #358 F-C: the (Dict, Smi) inline arm — the p09
+                // getitem shape's hot route. `methods::subscript_get`'s
+                // Dict arm does: subscript_key (discarded for Dict),
+                // ops::hash (the smi identity: |v| <= 2^59 < the 2^61-1
+                // identity band, hash(v)==v except -1 -> -2 — the exact
+                // dict.rs `smi_hash_is` constant), a NaN-key scan (the
+                // key is an Int — never taken), then `get_hashed`. This
+                // arm skips straight to `get_hashed` with the identity
+                // hash and raises the identical ExceptionValue the Dict
+                // arm builds on a miss (byte-exact KeyError text),
+                // routing through raise_or_propagate! like the other
+                // inline arms (same handler-table walk `hop!` does).
+                // Every other receiver/key shape falls through to the
+                // generic hop UNCHANGED. Kill-switch (APX_DICT_SMI_TERMINAL
+                // shared with the dict.rs D2 terminal — turning the
+                // terminal off makes get_hashed run its generic body
+                // verbatim; a separate knob is unnecessary because the
+                // ONLY semantic delta here is "skip the redundant hash",
+                // and the hash-identity claim is owned by smi_hash_is).
+                if let (Value::Dict(d), Value::Int(Int::Smi(kv))) = (&o, &k) {
+                    let h = if *kv == -1 { -2i64 } else { *kv } as u64;
+                    match d.get_hashed(&k, h) {
+                        Some(v) => {
+                            stack.push(v);
+                            pc += 1;
+                            continue 'dispatch;
+                        }
+                        None => {
+                            raise_or_propagate!(Flow::Raise(ExceptionValue::new(
+                                "KeyError",
+                                vec![k.clone()],
+                            )));
+                        }
+                    }
+                }
                 let v = hop!(crate::methods::subscript_get(&o, &k));
                 stack.push(v);
                 pc += 1;

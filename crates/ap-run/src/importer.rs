@@ -23,15 +23,15 @@
 
 use std::sync::Arc;
 
+use ap_obj::PyObject;
 use ap_obj::dict::PyDict;
 use ap_obj::int::Gc;
 use ap_obj::value::{PyString, Value};
-use ap_obj::PyObject;
 
 use crate::exc_hier::ExceptionValue;
 use crate::frame::{FnEntry, Frame, Interpreter};
-use crate::interp::{exec_block, FnRegistry};
-use crate::{builtins, builtins_modules, Flow};
+use crate::interp::{FnRegistry, exec_block};
+use crate::{Flow, builtins, builtins_modules};
 
 type EResult = Result<Value, Flow>;
 
@@ -1524,7 +1524,32 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                             let (m, mns) = builtins_modules::new_module(name);
                             let _ = mns.set(s("__name__"), s(name));
                             for (k, v) in loaded.ns.items() {
+                                // gh #281: CPython's _datetime is the C accel
+                                // face — its module ns carries NO `sys` (the
+                                // pure-Python exec's `import sys` is a
+                                // _pydatetime-only binding). Dropping it here
+                                // keeps the `from _datetime import *` in
+                                // datetime.py from leaking `sys` onto the
+                                // datetime face (dir() parity).
+                                if matches!(&k, Value::Str(kv) if kv.as_str() == "sys") {
+                                    continue;
+                                }
                                 let _ = mns.set(k, v);
+                            }
+                            // gh #281: CPython's _datetime face carries the
+                            // datetime_CAPI PyCapsule (dir(_datetime) +
+                            // dir(datetime) parity; numpy's capsule import
+                            // reads the SAME synthesized block through the
+                            // ce seam, so the pointer here is the real
+                            // process-lifetime block, not a placeholder).
+                            {
+                                let ptr = ap_ce::exports_capsule::datetime_capi_block();
+                                let cap = crate::capsules::make_capsule_obj(
+                                    ptr,
+                                    Some("datetime.datetime_CAPI".to_string()),
+                                    0,
+                                );
+                                let _ = mns.set(s("datetime_CAPI"), cap);
                             }
                             *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(std::sync::Arc::new((*mns).clone()));
@@ -1907,6 +1932,44 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
     // face flips via is_cface_marker while behavior rides the vendored
     // bodies. (pickle has no native registry face, so augment_with_vendored
     // never runs for it — this is the hook at the vendored-import completion.)
+    // gh #282: the decimal module face is the vendored decimal.py wrapper
+    // (documented DEVIATIONS.toml deviation: the sys.modules rebind to
+    // _pydecimal is not honored by the import machinery). CPython's live
+    // face is the _decimal C accel, whose dir() carries the version attrs
+    // and NO wrapper-import privates. Post-exec fixup on every module
+    // object minted for this name (both the import-binding face and the
+    // sys.modules-registered face answer the fixup):
+    // - drop `_pydec_mod`/`_sys` (wrapper-only import aliases CPython's
+    //   C face never exposes);
+    // - add `__version__`/`__libmpdec_version__` (the _decimal C accel's
+    //   module attrs, oracle-probed 3.14.7: "1.70" / "4.0.1");
+    // - re-kind getcontext/localcontext/setcontext/IEEEContext as
+    //   builtin_function_or_method (CPython: the C accel's PyCFunctions;
+    //   the vendored bodies are pure-Python defs — call dispatch is
+    //   kind-agnostic, only the taxonomy surface flips).
+    if name == "decimal" {
+        let fixup = |mv: &Value| {
+            if let Value::Obj(mo) = mv {
+                if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("_pydec_mod"));
+                    let _ = pns.pop(&s("_sys"));
+                    let _ = pns.set(s("__version__"), s("1.70"));
+                    let _ = pns.set(s("__libmpdec_version__"), s("4.0.1"));
+                    for fname in ["getcontext", "localcontext", "setcontext", "IEEEContext"] {
+                        if let Some(Value::Obj(fo)) = pns.get(&s(fname)) {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(m) = sys_modules_get(name) {
+            fixup(&m);
+        }
+    }
     if name == "pickle" {
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
@@ -2132,6 +2195,40 @@ fn module_path_dir(m: &Value) -> Option<String> {
 
 fn exec_found(interp: &Arc<Interpreter>, name: &str, found: &Found) -> Result<(), Flow> {
     let r = exec_found_inner(interp, name, found);
+    // gh #338: vendored shim C-band face stamp — CPython's socket/ssl C
+    // helpers are builtin_function_or_method; the shims define them as
+    // Python functions, so re-stamp the cfunc kind post-exec (call targets
+    // unchanged — behavior identical, dir()/type() kind parity).
+    if r.is_ok() && matches!(name, "socket" | "ssl") {
+        let names: &[&str] = if name == "socket" {
+            &[
+                "CMSG_LEN", "CMSG_SPACE", "close", "dup", "getdefaulttimeout",
+                "gethostbyaddr", "gethostbyname", "gethostbyname_ex", "gethostname",
+                "getnameinfo", "getprotobyname", "getservbyname", "getservbyport",
+                "htonl", "htons", "if_indextoname", "if_nameindex", "if_nametoindex",
+                "inet_aton", "inet_ntoa", "inet_ntop", "inet_pton", "ntohl", "ntohs",
+                "setdefaulttimeout", "sethostname",
+            ]
+        } else {
+            &["RAND_add", "RAND_bytes", "RAND_status", "_nid2obj", "_txt2obj"]
+        };
+        if let Some(Value::Obj(mo)) = sys_modules_get(name) {
+            if let Some(ns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                for &n in names {
+                    // Stamp the EXISTING shim function (replacing it would
+                    // drop the Python call target — the shim's body IS the
+                    // behavior; only the type()/repr() face changes).
+                    if let Some(Value::Obj(fn_obj)) = ns.get(&s(n)) {
+                        fn_obj
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .set(s("__ap_cfunc__"), Value::None);
+                    }
+                }
+            }
+        }
+    }
     // gh #291: CPython's import machinery binds EVERY loaded module as an
     // attribute of its parent package (importlib._bootstrap load arm).
     // This covers all exec paths (walk, from-import fallback, embedded);
@@ -2890,6 +2987,78 @@ fn thread_stub_module(interp: &crate::frame::Interpreter) -> Value {
     // through the normal Type-instantiate path (the dict __enter__/__exit__
     // markers ride), so the old ctor-routing marker is unnecessary here.
     let _ = ns.set(s("RLock"), lock_class_value.clone());
+    // gh #340: full CPython 3.14 _thread dir() face. Names whose BEHAVIOR is
+    // reachable on this engine (ident/native_id/stack_size/timeout/lock
+    // types) bind real dispatch; the raw-thread faces route through the
+    // threading scheduler via the "_thread" call_native arm; interpreter-
+    // internal names (main-interpreter identity, excepthook plumbing) are
+    // inert placeholders with correct kinds.
+    for f in [
+        "start_new_thread",
+        "start_new",
+        "start_joinable_thread",
+        "exit",
+        "exit_thread",
+        "interrupt_main",
+        "_count",
+        "_get_main_thread_ident",
+        "_get_name",
+        "set_name",
+        "get_native_id",
+        "stack_size",
+        "daemon_threads_allowed",
+        "_shutdown",
+        "_excepthook",
+        "_make_thread_handle",
+    ] {
+        let _ = ns.set(s(f), crate::builtins_modules::marker(&format!("_thread.{f}")));
+    }
+    // C-accel kind faces (CPython: builtin_function_or_method).
+    for f in ["exit", "get_native_id", "stack_size"] {
+        if let Value::Obj(o) = ns.get(&s(f)).unwrap_or(Value::None) {
+            o.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(s("__ap_cfunc__"), Value::None);
+        }
+    }
+    // TIMEOUT_MAX: the CPython 9223372036.0 pin (same as threading).
+    let _ = ns.set(s("TIMEOUT_MAX"), Value::Float(9223372036.0));
+    // LockType == the lock type (CPython identity: _thread.LockType is
+    // _thread.lock); allocate() is the same ctor under the old name.
+    let _ = ns.set(s("LockType"), lock_class_value.clone());
+    // gh #340: CPython _thread.lock IS the lock type (dir kind "type").
+    let _ = ns.set(s("lock"), lock_class_value.clone());
+    // CPython: __package__ is '' for a top-level extension module.
+    let _ = ns.set(s("__package__"), s(""));
+    let alloc2 = crate::builtins_modules::marker("threading.Lock");
+    if let Value::Obj(oo) = &alloc2 {
+        oo.attrs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(s("__ap_cfunc__"), Value::None);
+    }
+    let _ = ns.set(s("allocate"), alloc2);
+    // error: CPython _thread.error IS RuntimeError (identity).
+    if let Some(ev) = crate::classes::exc_class_value(interp, "RuntimeError") {
+        let _ = ns.set(s("error"), ev);
+    }
+    // _ExceptHookArgs / _ThreadHandle / _local / _is_main_interpreter /
+    // _NAME_MAXLEN — namespace/type placeholders with correct kinds.
+    let _ = ns.set(
+        s("_ExceptHookArgs"),
+        crate::builtins_modules::interned_type_pub("ExceptHookArgs"),
+    );
+    let _ = ns.set(
+        s("_ThreadHandle"),
+        crate::builtins_modules::interned_type_pub("_ThreadHandle"),
+    );
+    let _ = ns.set(s("_local"), crate::builtins_modules::interned_type_pub("local"));
+    let _ = ns.set(
+        s("_is_main_interpreter"),
+        crate::builtins_modules::marker("_thread._is_main_interpreter"),
+    );
+    let _ = ns.set(s("_NAME_MAXLEN"), crate::builtins_modules::i(64));
     *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(std::sync::Arc::new((*ns).clone()));
     Value::Obj(m)
@@ -3307,6 +3476,12 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
             // builtins.rs ABC_META_FLAVORED_REPR name-match on the native
             // Type face.
             "WeakKeyDictionary",
+            // gh #324 (seam fix): WeakValueDictionary flips to the vendored
+            // class NOW that ref-subclass __new__ chains get token-backed
+            // instances (the __object_new2__ seam) — the vendored class
+            // stores real KeyedRef instances (wd.data["a"].key/.callable()
+            // surface, byte-exact vs the oracle).
+            "WeakValueDictionary",
             // NOTE: WeakMethod stays NATIVE — its vendored class calls
             // super().__call__() on the synthesized ref base which lacks
             // the super context ("super(): no arguments"; gc_differential
@@ -3473,7 +3648,7 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 // C faces onto the surviving ns post-share (the cfunc
                 // markers dispatch to the same call_heapq surface the
                 // native module used, so behavior is identical).
-                if name == "heapq" {
+if name == "heapq" {
                     for n in [
                         "heappush",
                         "heappop",

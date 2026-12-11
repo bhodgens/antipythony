@@ -3172,6 +3172,14 @@ pub fn value_isinstance(interp: &Interpreter, x: &Value, t: &Value) -> Result<bo
                                 || xo.name == "lxml.html.HtmlElement"));
                     return Ok(is_elem);
                 }
+                // gh #316: struct.Struct's module face is the marker fn (the
+                // class face lives on the interned "Struct" Type) —
+                // isinstance(st, struct.Struct) resolves through it.
+                if matches!(t, Value::Obj(to) if to.kind == ap_obj::ObjKind::BuiltinFn
+                    && to.name == "struct.Struct")
+                {
+                    return Ok(crate::builtins::type_matches(x, "Struct"));
+                }
                 return Err(raise(
                     "TypeError",
                     "isinstance() arg 2 must be a type, a tuple of types, or a union",
@@ -4575,6 +4583,19 @@ fn class_attr_get(
             // __module__ mirrors the wrapped fn).
             if t.name == "_lru_cache_wrapper" {
                 return Ok(Value::Str(PyString::new("functools")));
+            }
+            // gh #316: struct.Struct's class face reports its CPython home
+            // module `_struct` (the C accelerator; `struct` is the Python
+            // wrapper module).
+            if t.name == "Struct" {
+                return Ok(Value::Str(PyString::new("_struct")));
+            }
+            // gh #293: the ABCMeta METACLASS face reports its home module
+            // `abc` — type(io.IOBase).__module__ walks type(C)'s class face,
+            // which is the interned ABCMeta type; CPython answers the real
+            // abc machinery module (metatype module 'abc').
+            if t.name == "ABCMeta" {
+                return Ok(Value::Str(PyString::new("abc")));
             }
             // 02.08-full p2: stdlib-exception classes report their home
             // module (re.error.__module__ == 're', json.JSONDecodeError 'json').
