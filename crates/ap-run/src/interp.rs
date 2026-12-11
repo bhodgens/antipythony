@@ -10444,6 +10444,13 @@ fn call_value_inner_impl(
                                             "SimpleNamespace",
                                         ));
                                     }
+                                    // gh #275: compile() products are CPython
+                                    // code objects — type(c).__name__ == "code".
+                                    if so.kind == ap_obj::ObjKind::Namespace
+                                        && so.name == "<code>"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "code"));
+                                    }
                                 }
                                 // gh #321: the _typing ctor mints these Opaque
                                 // instances; type(typing.TypeVar('T')).
@@ -16325,6 +16332,10 @@ fn class_protocol_builtin(
                             interp,
                             "SimpleNamespace",
                         )));
+                    }
+                    // gh #275: compile() products are code objects.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "code")));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,

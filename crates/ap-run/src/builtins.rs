@@ -2934,6 +2934,11 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "SimpleNamespace".to_string()
                 }
+                // gh #275: compile() products are CPython code objects —
+                // type(c).__name__ == "code".
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" => {
+                    "code".to_string()
+                }
                 // 02RESID-B (s014): the vendored lru_cache wrapper (a plain
                 // Function carrying the ___ap_lru_wrapper__ marker attr)
                 // reports type(f) == _lru_cache_wrapper (CPython C closure).
@@ -9045,6 +9050,17 @@ pub fn call_builtin(
                 let _ = attrs.set(
                     Value::Str(PyString::new("co_filename")),
                     Value::Str(PyString::new(filename)),
+                );
+                // gh #275: CPython code-object face rows — co_name (<module>
+                // for module-level compile) + co_firstlineno (1) back the
+                // repr "<code object <module> at 0x.., file F, line 1>".
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_name")),
+                    Value::Str(PyString::new("<module>")),
+                );
+                let _ = attrs.set(
+                    Value::Str(PyString::new("co_firstlineno")),
+                    Value::Int(ap_obj::Int::from_i64(1)),
                 );
                 let _ = attrs.set(
                     Value::Str(PyString::new("co_source")),

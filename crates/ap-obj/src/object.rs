@@ -477,6 +477,31 @@ impl PyObject {
             };
         }
         match self.kind {
+            // gh #275: compile() products render CPython's code-object repr
+            // `<code object {co_name} at 0x.., file "{co_filename}", line
+            // {co_firstlineno}>` (attrs carried by the <code> marker mint).
+            ObjKind::Namespace if self.name == "<code>" => {
+                let a = self.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                let get_str = |k: &str| -> String {
+                    match a.get(&crate::value::Value::Str(crate::PyString::new(k))) {
+                        Some(crate::value::Value::Str(v)) => v.as_str().to_string(),
+                        _ => String::new(),
+                    }
+                };
+                let line = match a.get(&crate::value::Value::Str(crate::PyString::new(
+                    "co_firstlineno",
+                ))) {
+                    Some(crate::value::Value::Int(n)) => n.to_i64().unwrap_or(1),
+                    _ => 1,
+                };
+                format!(
+                    "<code object {} at 0x{:x}, file \"{}\", line {}>",
+                    get_str("co_name"),
+                    ptr,
+                    get_str("co_filename"),
+                    line
+                )
+            }
             ObjKind::UserInstance => {
                 format!(
                     "<{}.{} object at 0x{:x}>",
