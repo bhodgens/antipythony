@@ -6796,6 +6796,30 @@ fn dir_surface(v: &Value) -> Vec<String> {
             // CPython: bool's dir == int's (it subclasses int).
             dir_table(INT_FULL_DIR)
         }
+        // gh #276: interned Type STUBS minted for vendored C classes
+        // (OrderedDict/UserDict/... in build_collections) — the stub's own
+        // name table carries the CPython public method surface; return it.
+        Value::Obj(o) if o.kind == ap_obj::ObjKind::Type => {
+            let interp = crate::builtins_modules::current_interp();
+            if let Some(ic) = interp {
+                if let Ok(Some(tv)) = crate::interp::attr_get_public(
+                    &ic.rc(),
+                    &crate::builtins::interned_type(&ic, &o.name),
+                    "__dict__",
+                ) {
+                    if let Value::Dict(d) = &tv {
+                        let mut names: Vec<String> = Vec::new();
+                        for (k, _) in d.items() {
+                            if let Value::Str(x) = k {
+                                names.push(x.as_str().to_string());
+                            }
+                        }
+                        return names;
+                    }
+                }
+            }
+            vec![]
+        }
         _ => vec![],
     }
 }

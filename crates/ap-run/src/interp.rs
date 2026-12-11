@@ -6854,6 +6854,57 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
             return Ok(Value::Dict(out));
         }
+        // gh #276: dict |= <user Mapping> (ChainMap.__iter__ builds
+        // `d |= dict.fromkeys(map)` per map; the vendored real collections
+        // walks it). CPython's dict.__ior__ accepts any Mapping with keys().
+        if let (Value::Dict(a), Value::Obj(bo)) = (a, b) {
+            let interp = current_interp_for_bindings();
+            let is_mapping_instance = matches!(
+                bo.kind,
+                ap_obj::ObjKind::UserInstance | ap_obj::ObjKind::Namespace
+            );
+            if is_mapping_instance {
+                if let Ok(Some(keys_fn)) =
+                    crate::interp::attr_get_public(&interp.rc(), b, "keys")
+                {
+                    if let Ok(keys_v) =
+                        crate::interp::call_value_pub(&interp.rc(), &keys_fn, &[], &[])
+                    {
+                        let it = crate::interp::iterable_of_public(&keys_v)?;
+                        let keys = crate::interp::collect_iter_public(&it);
+                        let out = ap_obj::dict::PyDict::new();
+                        for (k, v) in a.items() {
+                            let _ = out.set(k.clone(), v.clone());
+                        }
+                        for k in keys {
+                            let get_fn = crate::interp::attr_get_public(
+                                &interp.rc(),
+                                b,
+                                "__getitem__",
+                            )?
+                            .ok_or_else(|| {
+                                raise("TypeError", "mapping missing __getitem__")
+                            })?;
+                            let v = crate::interp::call_value_pub(
+                                &interp.rc(),
+                                &get_fn,
+                                std::slice::from_ref(&k),
+                                &[],
+                            )?;
+                            let _ = out.set(k, v);
+                        }
+                        // In-place |=: rebind the receiver's contents.
+                        while let Some((k, _)) = a.popitem() {
+                            let _ = k;
+                        }
+                        for (k, v) in out.items() {
+                            let _ = a.set(k.clone(), v.clone());
+                        }
+                        return Ok(Value::Dict(a.clone()));
+                    }
+                }
+            }
+        }
     }
     // T1 (vendored ipaddress): `'%s/%d' % (net_addr, prefixlen)` — %d/%i/%x
     // on a UserInstance converts via __int__/__index__. ap-obj's percent
@@ -11817,6 +11868,33 @@ fn call_type_ctor(
     if name == "deque" {
         return crate::builtins_modules::call_collections("deque", args, kwargs)
             .unwrap_or_else(|| Ok(Value::None));
+    }
+    // gh #276: _collections._tuplegetter(index, doc) — CPython's C
+    // tuplegetter type CALLS as a property factory (namedtuple's generated
+    // class body calls it per field). Mint the property descriptor whose
+    // fget is the operator itemgetter face (descriptor reads route through
+    // the instance __getitem__ the generated namedtuple class carries).
+    if name == "_tuplegetter" {
+        let index = args.first().cloned().unwrap_or(Value::None);
+        let doc = kwargs
+            .iter()
+            .find(|(k, _)| k == "doc")
+            .map(|(_, v)| v.clone())
+            .or_else(|| args.get(1).cloned())
+            .unwrap_or(Value::None);
+        let ig = crate::builtins_modules::call_operator("itemgetter", &[index], &[])
+            .unwrap_or_else(|| Ok(Value::None))?;
+        let prop = ap_obj::PyObject::new(ap_obj::ObjKind::Descriptor, "property");
+        *prop.descr_kind.lock().unwrap_or_else(|p| p.into_inner()) = Some("property".to_string());
+        *prop.self_value.lock().unwrap_or_else(|p| p.into_inner()) = Some(ig.clone());
+        if !matches!(&doc, Value::None) {
+            prop.attrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set(Value::Str(ap_obj::PyString::new("__doc__")), doc)
+                .unwrap_or_else(|_| ());
+        }
+        return Ok(Value::Obj(prop));
     }
     // 02.08-c fix: string.Formatter / string.Template — the native string
     // module surface interned name-Types (logging imports Formatter at module

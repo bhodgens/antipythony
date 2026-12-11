@@ -3301,35 +3301,30 @@ fn build__ast(_i: &crate::frame::Interpreter) -> Value {
 
 /// 02.03b-fix: `_collections` (the C accel module) name-surface — pprint
 /// reads _collections.UserDict/UserList at import to register repr dispatch.
+/// gh #276 re-verify vs live 3.14.7: oracle dir(_collections) = OrderedDict,
+/// _count_elements, _deque_iterator, _deque_reverse_iterator, _tuplegetter,
+/// defaultdict, deque (+ dunders). UserDict/UserList/UserString/ChainMap/
+/// Counter are NOT on the C face — pprint's registration reads them from
+/// `collections` itself; the extra rows were divergences.
 #[allow(non_snake_case)] // CPython-exact identifier - renaming would break the byte-exact conformance contract
 fn build__collections(_i: &crate::frame::Interpreter) -> Value {
     let (m, ns) = new_module("_collections");
-    for n in [
-        "UserDict",
-        "UserList",
-        "UserString",
-        "OrderedDict",
-        "defaultdict",
-        "ChainMap",
-        "Counter",
-    ] {
-        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
-    }
     // gh #243/#244: the real CPython 3.14 _collections face — deque +
     // defaultdict + the accel helpers vendored consumers reach into
     // (typing imports _collections.deque-style names via collections, and
     // the tuplegetter/deque-iterator markers mirror the C accel layout).
-    for n in ["deque"] {
-        let _ = ns.set(s(n), interned_type_pub(n));
+    // gh #276: CPython 3.14 KINDS — _tuplegetter and the deque iterator
+    // types are CLASSES (type(collections._tuplegetter) is type; the vendored
+    // real collections.py's `from _collections import _tuplegetter` binds
+    // them into the module face and namedtuple's generated class body CALLS
+    // _tuplegetter(index, doc)); _count_elements stays a C function.
+    let _ = ns.set(s("deque"), interned_type_pub("deque"));
+    let _ = ns.set(Value::Str(PyString::new("OrderedDict")), interned_type_pub("OrderedDict"));
+    let _ = ns.set(Value::Str(PyString::new("defaultdict")), interned_type_pub("defaultdict"));
+    for n in ["_deque_iterator", "_deque_reverse_iterator", "_tuplegetter"] {
+        let _ = ns.set(Value::Str(PyString::new(n)), interned_type_pub(n));
     }
-    for n in [
-        "_count_elements",
-        "_deque_iterator",
-        "_deque_reverse_iterator",
-        "_tuplegetter",
-    ] {
-        fn1(&ns, "_collections", n);
-    }
+    fn1(&ns, "_collections", "_count_elements");
     // CPython dunder quartet on the _collections face (new_module supplies
     // it now — keep the explicit sets for builders that bypass new_module).
     finish(m, ns)
@@ -7030,7 +7025,7 @@ fn sift_up(h: &mut [Value], mut pos: usize, is_max: bool) -> Result<(), Flow> {
     Ok(())
 }
 
-pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+pub fn call_heapq(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
     let is_max = name.ends_with("_max");
     let base = name.trim_end_matches("_max").trim_end_matches('_');
     let r: BResult = (|| match base {
@@ -7112,12 +7107,52 @@ pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
             let items = snapshot(args.get(1).ok_or_else(|| {
                 raise("TypeError", format!("{base}() missing required argument"))
             })?)?;
-            let mut sorted_items = items;
-            sorted_items.sort_by(|a, b| {
-                let ord = if py_lt(a, b).unwrap_or(false) {
+            // gh #276: the `key=` kwarg was ignored (sorted the ITEMS
+            // themselves) — Counter.most_common(n) rides
+            // heapq.nlargest(n, items, key=itemgetter(1)) and got wrong
+            // rows. CPython: nlargest = sorted(iterable, key=key,
+            // reverse=True)[:n]; nsmallest = sorted(...)[:n]. Both are
+            // STABLE sorts (ties keep iteration order). Decorate with an
+            // index for a stable ordering, sort by the key value.
+            let interp = match current_interp() {
+                Some(i) => i,
+                None => {
+                    return Err(raise("RuntimeError", "no interpreter on this thread"));
+                }
+            };
+            let key_fn = kwargs
+                .iter()
+                .find(|(k, _)| k == "key")
+                .map(|(_, v)| v.clone());
+            let mut decorated: Vec<(Value, Value)> = match &key_fn {
+                Some(kf) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, it) in items.iter().enumerate() {
+                        let kv = crate::interp::call_value_pub(
+                            &interp,
+                            kf,
+                            std::slice::from_ref(it),
+                            &[],
+                        )?;
+                        out.push((kv, Value::Int(ap_obj::Int::from_i64(i as i64))));
+                    }
+                    out
+                }
+                None => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (it.clone(), Value::Int(ap_obj::Int::from_i64(i as i64))))
+                    .collect(),
+            };
+            decorated.sort_by(|a, b| {
+                let ord = if py_lt(&a.0, &b.0).unwrap_or(false) {
                     std::cmp::Ordering::Less
-                } else if py_eq(a, b) {
-                    std::cmp::Ordering::Equal
+                } else if py_eq(&a.0, &b.0) {
+                    // STABLE: ties keep iteration order (decorated index).
+                    return a.1
+                        .as_int()
+                        .and_then(|i| i.to_i64())
+                        .cmp(&b.1.as_int().and_then(|i| i.to_i64()));
                 } else {
                     std::cmp::Ordering::Greater
                 };
@@ -7127,8 +7162,23 @@ pub fn call_heapq(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Op
                     ord
                 }
             });
-            sorted_items.truncate(n.max(0) as usize);
-            Ok(list(sorted_items))
+            let mut out: Vec<Value> = decorated
+                .into_iter()
+                .map(|(kv, idx)| match &key_fn {
+                    // Keyed: decorated .0 is the key value, .1 the index —
+                    // recover the ORIGINAL item.
+                    Some(_) => items
+                        .get(idx.as_int().and_then(|i| i.to_i64()).unwrap_or(0) as usize)
+                        .cloned()
+                        .unwrap_or(Value::None),
+                    // Unkeyed: decorated .0 IS the original item.
+                    None => kv,
+                })
+                .collect();
+            // Re-sort by index to restore the stable tie order the reverse
+            // broke for nlargest, then take n and strip to originals.
+            out.truncate(n.max(0) as usize);
+            Ok(list(out))
         }
         "merge" => {
             let mut streams: Vec<std::vec::IntoIter<Value>> = Vec::new();
@@ -9687,6 +9737,62 @@ fn set_deque_items(v: &Value, mut items: Vec<Value>, maxlen: Option<i64>) -> Res
         // repr is rendered lazily from live state (default_repr deque arm).
     }
     Ok(())
+}
+
+/// gh #276: the native `_collections` C-accel dispatch. The vendored real
+/// collections.py overwrites its own pure-Python `_count_elements` def with
+/// `from _collections import _count_elements`; the C helper must actually
+/// tally (Counter.update's self-update path calls it). `_tuplegetter` is a
+/// TYPE whose ctor routes through call_type_ctor (interp.rs); the deque
+/// iterator types are kind-row faces only.
+pub fn call__collections(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Option<BResult> {
+    if name != "_count_elements" {
+        return None;
+    }
+    let (mapping, iterable) = match (args.first(), args.get(1)) {
+        (Some(m), Some(i)) => (m.clone(), i.clone()),
+        _ => {
+            return Some(Err(raise(
+                "TypeError",
+                "_count_elements() missing required argument",
+            )))
+        }
+    };
+    let interp = current_interp()?;
+    // mapping[elem] = mapping.get(elem, 0) + 1 per element (CPython's C
+    // helper semantics: get-once, set-per-element).
+    let it = match crate::interp::iterable_of_public(&iterable) {
+        Ok(it) => it,
+        Err(f) => return Some(Err(f)),
+    };
+    let items = crate::interp::collect_iter_public(&it);
+    for elem in items {
+        let get_fn = match crate::interp::attr_get_public(&interp.rc(), &mapping, "get") {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return Some(Err(raise(
+                    "TypeError",
+                    "argument must support .get(key, default)",
+                )))
+            }
+            Err(f) => return Some(Err(f)),
+        };
+        let cur = match crate::interp::call_value_pub(
+            &interp.rc(),
+            &get_fn,
+            &[elem.clone(), Value::Int(ap_obj::Int::from_i64(0))],
+            &[],
+        ) {
+            Ok(v) => v,
+            Err(f) => return Some(Err(f)),
+        };
+        let n = cur.as_int().and_then(|i| i.to_i64()).unwrap_or(0);
+        let nv = Value::Int(ap_obj::Int::from_i64(n + 1));
+        if let Err(f) = crate::methods::subscript_set(&mapping, &elem, nv) {
+            return Some(Err(f));
+        }
+    }
+    Some(Ok(Value::None))
 }
 
 pub fn call_collections(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<BResult> {
@@ -28000,6 +28106,11 @@ pub fn call_native(
         "string" => call_string(fname, args, kwargs),
         "textwrap" => call_textwrap(fname, args, kwargs),
         "collections" => call_collections(fname, args, kwargs),
+        // gh #276: _collections._count_elements — the vendored real
+        // collections.py overwrites its own pure-Python _count_elements def
+        // with `from _collections import _count_elements`; the C helper must
+        // actually tally (Counter.update self-update path calls it).
+        "_collections" => call__collections(fname, args, kwargs),
         "json" => call_json(fname, args, kwargs),
         "os" => call_os(fname, args, kwargs),
         // T5 forkexec (gh #62): _posixsubprocess.fork_exec rides the same
@@ -28388,6 +28499,25 @@ pub fn call_native(
             }
         }
         "str" | "list" | "dict" | "set" | "frozenset" | "tuple" | "bytes" | "int" => {
+            // gh #276: the TYPE-level classmethod form (dict.fromkeys(seq[,
+            // value])) carries NO self slot — args[0] IS the iterable. The
+            // bound instance form ({1:2}.fromkeys(x)) prepends self (mod_name
+            // "pydict" below). Route the class form's fromkeys directly.
+            if mod_name == "dict" && fname == "fromkeys" {
+                let Some(seq) = args.first() else {
+                    return Some(Err(raise("TypeError", "fromkeys expected iterable")));
+                };
+                let dflt = args.get(1).cloned().unwrap_or(Value::None);
+                let d = PyDict::new();
+                let keys = match snapshot(seq) {
+                    Ok(k) => k,
+                    Err(f) => return Some(Err(f)),
+                };
+                for k in keys {
+                    let _ = d.set(k, dflt.clone());
+                }
+                return Some(Ok(Value::Dict(d)));
+            }
             let tag = match mod_name {
                 "str" => "pystr",
                 "list" => "pylist",
@@ -34562,16 +34692,22 @@ pub fn call_builtin_values(
                 // classmethod: dict.fromkeys(seq[, value]) — the seq is the
                 // "receiver" slot in the unbound path; the instance form
                 // ({1: 2}.fromkeys([3], 9)) ignores the mapping too.
-                let seq = match &recv {
-                    Value::Dict(_) => {
-                        a(1).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?
-                    }
-                    _ => recv.clone(),
-                };
-                let dflt = if matches!(&recv, Value::Dict(_)) {
-                    a(2).unwrap_or(Value::None)
+                // gh #276: the CLASS form (dict.fromkeys(iter)) had recv =
+                // the dict TYPE — the old `_ => recv.clone()` bound seq to
+                // the Type object and died 'fromkeys expected iterable'.
+                // The class form carries NO self slot: seq = args[0].
+                let (seq, dflt) = if matches!(&recv, Value::Dict(_)) {
+                    // Bound form: self is prepended — seq/dflt shift by 1.
+                    (
+                        a(1).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?,
+                        a(2).unwrap_or(Value::None),
+                    )
                 } else {
-                    a(1).unwrap_or(Value::None)
+                    // Class form: args[0] IS the iterable.
+                    (
+                        a(0).ok_or_else(|| raise("TypeError", "fromkeys expected iterable"))?,
+                        a(1).unwrap_or(Value::None),
+                    )
                 };
                 let d = PyDict::new();
                 for k in snapshot(&seq)? {
