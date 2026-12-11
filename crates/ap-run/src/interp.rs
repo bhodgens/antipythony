@@ -11660,7 +11660,7 @@ fn call_type_ctor(
         return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
             .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
     }
-    if name == "itemgetter" || name == "methodcaller" {
+    if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
         return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
             || Err(raise("TypeError", format!("'{name}' object is not callable"))),
         );

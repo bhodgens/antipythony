@@ -2724,6 +2724,10 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "zlib.decompressobj"
             // gh #299 opcode — stack_effect re-export through opcode.py
             | "_opcode.stack_effect"
+            // gh #322: the _uuid C-accel face
+            | "_uuid.generate_time_safe"
+            // gh #301: os._exit (posix C re-export)
+            | "os._exit"
             // gh #323 warnings — C warn() face
             | "_warnings.warn"
             | "_warnings.warn_explicit"
@@ -2988,6 +2992,13 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "itemgetter".to_string()
                 }
+                // gh #300: attrgetter products ride the same bare-name face.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("<attrgetter:") =>
+                {
+                    "attrgetter".to_string()
+                }
                 // Issue #5: hashlib hasher bound markers report CPython's
                 // builtin_function_or_method (bound C method), not "method".
                 Value::Obj(o)
@@ -3023,7 +3034,8 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     if o.kind == ap_obj::ObjKind::BuiltinFn
                         && (o.name.starts_with("itertools.")
                             || o.name == "operator.itemgetter"
-                            || o.name == "operator.methodcaller") =>
+                            || o.name == "operator.methodcaller"
+                            || o.name == "operator.attrgetter") =>
                 {
                     let t = interned_type(interp, "type");
                     return Ok(t);
