@@ -21979,11 +21979,17 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // zlib.error "Bad compression level".
             "compress" => {
                 let data = bytes_arg(required(args, "compress")?)?;
-                let level = match args.get(1) {
+                // gh #342: upstream gzip.compress passes level/wbits as
+                // KEYWORDS (zlib.compress(data, level=n, wbits=31)) — read
+                // kwargs too or the gzip face comes out as a raw zlib
+                // stream and gzip.decompress rejects it.
+                let kw_level = _kwargs.iter().find(|(k, _)| k == "level").map(|(_, v)| v);
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let level = match args.get(1).or(kw_level) {
                     Some(v) => as_int_i64(v)?,
                     None => -1,
                 };
-                let wbits = match args.get(2) {
+                let wbits = match args.get(2).or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
@@ -22050,7 +22056,10 @@ pub fn call_zlib(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Opt
             // are the module-level CPython ctor faces (zipfile's deflate path
             // lives on them).
             "decompressobj" => {
-                let wbits = match args.first() {
+                // gh #342: upstream gzip passes wbits as a KEYWORD
+                // (zlib.decompressobj(wbits=31) in _GzipReader); read kwargs.
+                let kw_wbits = _kwargs.iter().find(|(k, _)| k == "wbits").map(|(_, v)| v);
+                let wbits = match args.first().or(kw_wbits) {
                     Some(v) => as_int_i64(v)? as i32,
                     None => 15,
                 };
@@ -22836,8 +22845,10 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     ] {
         ns_const(&ns, k, i(*&v));
     }
-    fn1(&ns, "select", "select");
-    fn1(&ns, "select", "poll");
+    // gh #338: CPython select.select/poll are C builtins (type kind
+    // "builtin_function_or_method") — the cfn face, not fn1.
+    cfn(&ns, "select", "select");
+    cfn(&ns, "select", "poll");
     // linux: CPython's select.epoll is a real object type. On
     // x86_64-linux-gnu the ctor below (call_select "epoll" + the
     // "select.epoll.<method>" markers) implements it against
@@ -22847,8 +22858,19 @@ fn build_select(_i: &crate::frame::Interpreter) -> Value {
     fn1(&ns, "select", "epoll");
     #[cfg(target_os = "macos")]
     {
-        fn1(&ns, "select", "kqueue");
-        fn1(&ns, "select", "kevent");
+        // gh #338: CPython-darwin select.kqueue/kevent are TYPES (dir kind
+        // "type", repr <class 'select.kqueue'>). Mint real interned types;
+        // construction routes through call_type_ctor's Class-1b arm (added
+        // for gh #338) which calls the SAME ctor machinery the old fn1
+        // markers fed, so gh #223's working kqueue(2)/kevent(2) behavior is
+        // unchanged.
+        for t in ["kqueue", "kevent"] {
+            let tv = crate::builtins::interned_type(
+                current_interp().as_ref().expect("select build outside a run"),
+                t,
+            );
+            let _ = ns.set(s(t), tv);
+        }
     }
     // select.error IS OSError in CPython (identity probed on 3.14.7).
     if let Some(ev) = current_interp().and_then(|interp| {
@@ -27947,6 +27969,15 @@ pub fn call_native(
                 None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
             }
         }
+        // gh #340: _thread raw-primitive dispatch (stub module markers are
+        // "_thread.<fn>").
+        "_thread" => {
+            let interp = current_interp();
+            match interp {
+                Some(i) => crate::threading_call::call__thread(&i, fname, args, kwargs),
+                None => Some(Err(raise("RuntimeError", "no interpreter on this thread"))),
+            }
+        }
         "math" => call_math(fname, args, kwargs),
         // T5-R2 restore: native _ctypes markers (_ctypes.CDLL / dlopen /
         // dlsym / dlclose). torch calls CDLL(path, mode=ctypes.RTLD_GLOBAL)
@@ -31371,15 +31402,31 @@ pub fn call_builtin_values(
                         // updates module __dict__ with a members dict that
                         // can alias it) and every unittest/mock/inspect/
                         // dataclasses probe timing out at 240s.
+                        // gh #359 FB2: both branches now BUFFER into the
+                        // bulk face (hash per element, store in one batch).
+                        // Byte-exactness vs the old per-store loop: set()
+                        // errors were DISCARDED (`let _ =`), so an
+                        // unhashable source key was silently skipped —
+                        // mirrored by skipping hash failures here; the
+                        // fresh-buffer-then-flush order preserves first-
+                        // key-kept + insertion order, and the source never
+                        // mutates mid-iteration (borrow held / snapshot
+                        // taken), so a single flush is equivalent.
+                        let mut pairs: Vec<(Value, Value, i64)> = Vec::new();
                         if std::ptr::eq(Arc::as_ptr(&o), Arc::as_ptr(d)) {
                             for (k, v) in o.items() {
-                                let _ = d.set(k, v);
+                                if let Ok(h) = PyDict::hash_key(&k) {
+                                    pairs.push((k, v, h));
+                                }
                             }
                         } else {
                             o.foreach(|k, v| {
-                                let _ = d.set(k.clone(), v.clone());
+                                if let Ok(h) = PyDict::hash_key(k) {
+                                    pairs.push((k.clone(), v.clone(), h));
+                                }
                             });
                         }
+                        d.insert_many_hashed(pairs);
                     }
                     Some(other) if dict_like_mapping(&other) => {
                         // CPython update(mapping): keys() + __getitem__
@@ -34533,19 +34580,21 @@ pub fn call_builtin_values(
                 Ok(Value::Dict(d))
             }
             ("pydict", "items") | ("pydict", "keys") | ("pydict", "values") => {
-                if let Value::Dict(d) = &recv {
-                    let items: Vec<(Value, Value)> = d.items();
-                    let payload = match fname {
-                        "keys" => items.into_iter().map(|(k, _)| k).collect(),
-                        "values" => items.into_iter().map(|(_, v)| v).collect(),
-                        _ => items.into_iter().map(|(k, v)| tuple(vec![k, v])).collect(),
-                    };
+                if matches!(&recv, Value::Dict(_)) {
+                    // gh #359 FI1: the view carries ONLY the live <dict>
+                    // back-pointer now — the eager `d.items()` snapshot +
+                    // tuple-per-pair mint at CALL time (the 237 ns/op flat
+                    // wall, tier-independent) is gone. repr/len/membership
+                    // already render from <dict> lazily (L05), and
+                    // native_iter pulls the epoch-validated cursor. The
+                    // payload Vec is dead for live views (make_dict_view_of
+                    // ignores it when <dict> is set).
                     let kind = match fname {
                         "keys" => "dict_keys",
                         "values" => "dict_values",
                         _ => "dict_items",
                     };
-                    return Ok(make_dict_view_of(kind, payload, Some(recv.clone())));
+                    return Ok(make_dict_view_of(kind, Vec::new(), Some(recv.clone())));
                 }
                 Err(raise(
                     "SystemError",
@@ -35650,10 +35699,38 @@ pub fn native_iter(v: &Value) -> Option<Gc<crate::iter::PyIterator>> {
             // N clones at iter() time). CPython's values view is dynamic
             // and shares the keys view's boundary semantics; the cursor
             // is column-agnostic, so dict_cursor() stamps it.
-            if let (Some(Value::Dict(d)), "dict_values") = (&live, o.name.as_str()) {
-                return Some(crate::iter::PyIterator::new(
-                    crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
-                ));
+            // gh #359 FI1: the same lazy-cursor route now covers keys()
+            // (column twin of values) and items() (pair column + the
+            // REUSED result tuple, CPython's dict_itemiterator di_pair
+            // posture). The snapshot-vs-cursor boundary shift is toward
+            // CPython-exactness: mutating the dict mid-iteration of a
+            // LIVE view now raises `RuntimeError: dictionary changed size
+            // during iteration` at the next pull (the old eager snapshot
+            // silently iterated stale contents). CPython's own views are
+            // dynamic + raise; payload-only views (no <dict>, dead-code
+            // creator today) keep the old Seq-snapshot route below.
+            if let Some(Value::Dict(d)) = &live {
+                match o.name.as_str() {
+                    "dict_values" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictValuesCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    "dict_keys" => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictCursor(d.clone(), d.dict_cursor()),
+                        ));
+                    }
+                    _ => {
+                        return Some(crate::iter::PyIterator::new(
+                            crate::iter::IterState::DictItemsCursor(
+                                d.clone(),
+                                d.dict_cursor(),
+                                None,
+                            ),
+                        ));
+                    }
+                }
             }
             let payload = match live {
                 Some(Value::Dict(d)) => {

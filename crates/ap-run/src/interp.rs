@@ -14,9 +14,9 @@ use std::sync::{Arc, RwLock};
 
 use ap_obj::dict::PyDict;
 use ap_obj::int::{Gc, Int};
-use ap_obj::value::{interned_str, interned_str_ref, PyList, PyString, Tuple, Value};
+use ap_obj::value::{PyList, PyString, Tuple, Value, interned_str, interned_str_ref};
 
-use crate::exc_hier::{is_subclass, ExceptionValue};
+use crate::exc_hier::{ExceptionValue, is_subclass};
 
 // 02.09a P3 (the two allowed interp.rs declaration moves — SPLIT-02.09.md
 // file-ownership note): CELL_BACKING / CELL_BACKING_PINS /
@@ -29,10 +29,10 @@ use crate::exc_hier::{is_subclass, ExceptionValue};
 use crate::cell_slot::CellSlotHandle;
 use crate::frame::{CellSlot, FnEntry, Frame, Interpreter, Loc, NESTED_DEDUPE};
 use crate::iter::{IterState, PyIterator};
-use crate::{builtins, builtins_modules, importer, methods, RunOutcome};
+use crate::{RunOutcome, builtins, builtins_modules, importer, methods};
+use ap_ir::Module;
 use ap_ir::expr::{Arg, BinOp, BoolOp, CmpOp, Conversion, Expr, FStrPart, UnaryOp};
 use ap_ir::item::{FnDef, Param, ParamKind, Pattern, Stmt, Target};
-use ap_ir::Module;
 use ap_parse::ScopeInfoModule;
 
 type EResult = Result<Value, Flow>;
@@ -174,11 +174,7 @@ pub fn run_module(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        if d.is_empty() {
-            ".".to_string()
-        } else {
-            d
-        }
+        if d.is_empty() { ".".to_string() } else { d }
     };
     importer::bootstrap_sys_path(&script_dir, &[]);
 
@@ -2676,7 +2672,7 @@ thread_local! {
 /// Byte-exactness: with no APX flag set, LAST_PY_LOC was never read, so
 /// skipping the write is unobservable.
 pub fn note_py_loc(interp: &Arc<Interpreter>) {
-    use ap_obj::debug_flags::{debug_flag, ApxFlag};
+    use ap_obj::debug_flags::{ApxFlag, debug_flag};
     let armed = debug_flag(ApxFlag::IdxDebug)
         || debug_flag(ApxFlag::TbDbg)
         || debug_flag(ApxFlag::GenDebug);
@@ -6199,6 +6195,51 @@ fn view_keys(view: &Gc<ap_obj::PyObject>) -> Vec<Value> {
 
 pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
     use ap_obj::ops::BinOp as OB;
+    // gh #312 (IntEnum semantics): int-derived instances delegate ALL binops
+    // to their int payload — CPython's IntEnum members ARE ints
+    // (signal.SIGTERM + 0 == 15, signal.SIGTERM == 15, etc.). Mirrors the
+    // gh #249 bytes-unwrap below; parked BEFORE the dunder walk so the
+    // user-slot TypeError never surfaces for numeric payloads.
+    {
+        let unwrap_int = |v: &Value| -> Value {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    {
+                        return Value::Int(p.clone());
+                    }
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("_value_")))
+                    {
+                        return Value::Int(p.clone());
+                    }
+                }
+            }
+            v.clone()
+        };
+        let a_int = matches!(a, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && {
+                let at = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(at.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                    || matches!(at.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+            });
+        let b_int = matches!(b, Value::Obj(o) if o.kind == ap_obj::ObjKind::UserInstance
+            && {
+                let bt = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                matches!(bt.get(&Value::Str(PyString::new("__ap_int__"))), Some(Value::Int(_)))
+                    || matches!(bt.get(&Value::Str(PyString::new("_value_"))), Some(Value::Int(_)))
+            });
+        // The OTHER side must be a PRIMITIVE: member-vs-member ops (IntFlag
+        // `IF.C | IF.A` composites) keep the instance dispatch (s024 pin).
+        let b_obj = matches!(b, Value::Obj(_));
+        let a_obj = matches!(a, Value::Obj(_));
+        if (a_int && !b_obj) || (b_int && !a_obj) {
+            let (a2, b2) = (unwrap_int(a), unwrap_int(b));
+            return eval_binop(&a2, op, &b2);
+        }
+    }
     // gh #249: bytes-SUBCLASS instances delegate binops to their payload
     // (CPython: bytes.__add__/__contains__/... of the C layout). Unwrap
     // __ap_bytes__ on either side and re-dispatch with the raw bytes.
@@ -6467,12 +6508,12 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             BinOp::BitAnd => ("__and__", "__rand__", "&", "__iand__"),
         };
         let _ = iop_name; // augmented ops route through exec_stmt's AugAssign
-                          // Union types: X | Y on class values (S-03-31 isinstance union form).
-                          // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
-                          // `|` valid across ALL class-like operands — builtin Types, user
-                          // classes, existing unions (flatten), and typing._GenericAlias
-                          // placeholders (`Any | Sequence[bytes]`). Previously only the
-                          // UserClass|UserClass pair unioned; everything else TypeErrored.
+        // Union types: X | Y on class values (S-03-31 isinstance union form).
+        // T1 (w3lib/typing conformance): CPython's type.__or__ (PEP 604) makes
+        // `|` valid across ALL class-like operands — builtin Types, user
+        // classes, existing unions (flatten), and typing._GenericAlias
+        // placeholders (`Any | Sequence[bytes]`). Previously only the
+        // UserClass|UserClass pair unioned; everything else TypeErrored.
         if op == BinOp::BitOr {
             let is_classlike = |v: &Value| match v {
                 Value::Obj(o)
@@ -6530,6 +6571,51 @@ pub(crate) fn eval_binop(a: &Value, op: BinOp, b: &Value) -> EResult {
             }
         }
         if let Some(r) = user_binop(&interp, op_name, rop_name, sym, a, b) {
+            // gh #312 (IntEnum semantics): an int-derived instance (IntEnum
+            // member) whose user slot dispatch failed against a PRIMITIVE
+            // int must fall through to the builtin numeric path on the
+            // __ap_int__ payload — CPython's IntEnum members ARE ints
+            // (signal.SIGTERM + 0 == 15). Without this the user-slot arm
+            // raises its TypeError before the builtin int arithmetic runs.
+            if let Err(ref flow) = r {
+                let is_type_err = matches!(flow, Flow::Raise(ev) if ev.class == "TypeError");
+                if is_type_err {
+                    let unwrap = |v: &Value| -> Option<Value> {
+                        if let Value::Obj(o) = v {
+                            if o.kind == ap_obj::ObjKind::UserInstance {
+                                if let Some(p) = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("__ap_int__")))
+                                {
+                                    return Some(p.clone());
+                                }
+                                if let Some(Value::Int(n)) = o
+                                    .attrs
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&Value::Str(PyString::new("_value_")))
+                                {
+                                    return Some(Value::Int(n.clone()));
+                                }
+                            }
+                        }
+                        None
+                    };
+                    let (pa, pb) = (unwrap(a), unwrap(b));
+                    if pa.is_some() || pb.is_some() {
+                        let a2 = pa.unwrap_or_else(|| a.clone());
+                        let b2 = pb.unwrap_or_else(|| b.clone());
+                        let retry = eval_binop(&a2, op, &b2);
+                        if !matches!(&retry,
+                            Err(Flow::Raise(ev)) if ev.class == "TypeError"
+                        ) {
+                            return retry;
+                        }
+                    }
+                }
+            }
             return r;
         }
     }
@@ -7210,6 +7296,21 @@ fn call_value_inner_impl(
                     }
                     if o.name == "type" {
                         if let Some(Value::Obj(mo)) = args.first() {
+                            // gh #316: struct.Struct instances report the
+                            // Struct class face (CPython: type(st).__name__
+                            // == "Struct", __module__ == "_struct", repr
+                            // <class '_struct.Struct'>).
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "struct.Struct" {
+                                let t = builtins::interned_type(interp, "Struct");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class '_struct.Struct'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             // gh #249 (S2 restore): type(mv) is <class
                             // 'memoryview'> — the interned type.
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
@@ -7275,11 +7376,12 @@ fn call_value_inner_impl(
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
                                 return Ok(builtins::interned_type(interp, "memoryview"));
                             }
-                            // gh #212: scandir entries/iterators are Opaque
-                            // "os.DirEntry"/"os.ScandirIterator" shells —
-                            // type(e) is the interned bare type (CPython:
-                            // posix.DirEntry; the degenerate object answer
-                            // broke type(e).__name__ probes).
+                            // gh #281: datetime.datetime_CAPI is a PyCapsule —
+                            // type(c).__name__ == "PyCapsule".
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "PyCapsule" {
+                                eprintln!("[CAPDBG] interp arm hit");
+                                return Ok(builtins::interned_type(interp, "PyCapsule"));
+                            }
                             if mo.kind == ap_obj::ObjKind::Opaque
                                 && matches!(mo.name.as_str(), "os.DirEntry" | "os.ScandirIterator")
                             {
@@ -7355,6 +7457,30 @@ fn call_value_inner_impl(
                             // _io.TextIOWrapper); the <fdopen> marker gates
                             // the arm so pre-existing Opaque("TextIOWrapper")
                             // markers (sys.stdin etc.) keep their shape.
+                            if so.kind == ap_obj::ObjKind::Opaque
+                                && so.name == "struct.Struct"
+                            {
+                                // gh #316: Struct instances report the
+                                // Struct class face (CPython: type(st) is
+                                // _struct.Struct).
+                                if let Some(t) = so
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone()
+                                {
+                                    return Ok(crate::classes::class_value_for_public(&t));
+                                }
+                                let t = builtins::interned_type(interp, "Struct");
+                                if let Value::Obj(to) = &t {
+                                    let mut rep =
+                                        to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                                    if rep.is_none() {
+                                        *rep = Some("<class '_struct.Struct'>".to_string());
+                                    }
+                                }
+                                return Ok(t);
+                            }
                             if so.kind == ap_obj::ObjKind::Opaque
                                 && matches!(
                                     so.name.as_str(),
@@ -8957,7 +9083,7 @@ fn call_value_inner_impl(
                                                 return Err(raise(
                                                     "ValueError",
                                                     "bytes must be in range(0, 256)",
-                                                ))
+                                                ));
                                             }
                                         }
                                     }
@@ -10509,6 +10635,57 @@ fn call_value_inner_impl(
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
                                     }
+                                    // gh #281: datetime.datetime_CAPI is a
+                                    // PyCapsule in CPython — type(c).__name__
+                                    // == "PyCapsule".
+                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "PyCapsule"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "PyCapsule"));
+                                    }
+                                    // gh #272: sys.monitoring.events is a
+                                    // SimpleNamespace instance in CPython.
+                                    if so.kind == ap_obj::ObjKind::Namespace
+                                        && so.name == "monitoring.events"
+                                    {
+                                        return Ok(builtins::interned_type(
+                                            interp,
+                                            "SimpleNamespace",
+                                        ));
+                                    }
+                                    // gh #275: compile() products are CPython
+                                    // code objects — type(c).__name__ == "code".
+                                    if so.kind == ap_obj::ObjKind::Namespace && so.name == "<code>"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "code"));
+                                    }
+                                }
+                                // gh #316: struct.Struct instances report the
+                                // Struct class face (CPython: type(st) is
+                                // _struct.Struct, __name__ "Struct").
+                                if let Value::Obj(so) = subject {
+                                    if so.kind == ap_obj::ObjKind::Opaque && so.name == "struct.Struct"
+                                    {
+                                        if let Some(t) = so
+                                            .class_ref
+                                            .read()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone()
+                                        {
+                                            return Ok(crate::classes::class_value_for_public(&t));
+                                        }
+                                        let t = builtins::interned_type(interp, "Struct");
+                                        if let Value::Obj(to) = &t {
+                                            let mut rep = to
+                                                .repr_text
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if rep.is_none() {
+                                                *rep =
+                                                    Some("<class '_struct.Struct'>".to_string());
+                                            }
+                                        }
+                                        return Ok(t);
+                                    }
                                 }
                                 // gh #321: the _typing ctor mints these Opaque
                                 // instances; type(typing.TypeVar('T')).
@@ -11055,6 +11232,21 @@ fn call_value_inner_impl(
                             // T1-d: dotted markers (bytes.fromhex) dispatch
                             // via the native-module router.
                             if o.name.contains('.') {
+                                // gh #316 (Struct class face): struct.*
+                                // instance-method markers (pack/unpack/
+                                // pack_into/unpack_from/iter_unpack/
+                                // calcsize) read the format from the
+                                // Opaque receiver — self MUST ride args[0]
+                                // (CPython: st.pack(1, 2) is the bound
+                                // pack(self, 1, 2)). Other dotted markers
+                                // keep the static-shape dispatch.
+                                if o.name.starts_with("struct.") {
+                                    let mut full: Vec<Value> = vec![recv.clone()];
+                                    full.extend_from_slice(args);
+                                    return crate::builtins_modules::call_named_kw(
+                                        &o.name, &full, kwargs,
+                                    );
+                                }
                                 return crate::builtins_modules::call_named_kw(
                                     &o.name, args, kwargs,
                                 );
@@ -11075,12 +11267,13 @@ fn call_value_inner_impl(
                         .unwrap_or_else(|p| p.into_inner())
                         .clone()
                         .unwrap_or(Value::None);
-                    let mut full: Vec<Value> = vec![o
-                        .self_value
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                        .unwrap_or(Value::None)];
+                    let mut full: Vec<Value> = vec![
+                        o.self_value
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(Value::None),
+                    ];
                     // gh #260: an object-virtual __format__ BoundMethod rides
                     // the receiver as full[0] AND the func marker carries it
                     // in slice_parts — the marker arm's unbound-shape read
@@ -12018,10 +12211,21 @@ fn call_type_ctor(
         return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
             .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
     }
+    // gh #338: select.kqueue/kevent mint as interned TYPES (CPython dir
+    // kind "type"); construction routes to the same call_select ctor arms
+    // the old fn1 markers fed (gh #223 kqueue(2)/kevent(2) unchanged).
+    if name == "kqueue" || name == "kevent" {
+        return crate::builtins_modules::call_native("select", name, args, kwargs)
+            .unwrap_or_else(|| Err(raise("TypeError", format!("'{name}' object is not callable"))));
+    }
     if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
-        return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
-            || Err(raise("TypeError", format!("'{name}' object is not callable"))),
-        );
+        return crate::builtins_modules::call_native("operator", name, args, kwargs)
+            .unwrap_or_else(|| {
+                Err(raise(
+                    "TypeError",
+                    format!("'{name}' object is not callable"),
+                ))
+            });
     }
     builtins::call_builtin(interp, name, args, kwargs)
 }
@@ -13847,6 +14051,15 @@ fn run_comp(
     let mut list_out = Vec::new();
     let set_out = ap_obj::PySet::new();
     let dict_out = PyDict::new();
+    // gh #359 FB2: the dict-comp store buffer. The leaf element routes
+    // (key, value) through PyDict::hash_key at ELEMENT time (unhashable
+    // errors keep CPython's raise-before-store ordering — the exact same
+    // py_hash call `set` makes) and lands here; the recursion unwinds to
+    // run_comp, which flushes the whole stream through the bulk face:
+    // one lock, one entries.reserve, one epoch bump for the build.
+    // Clause order/append order inside the buffer is the store order of
+    // the old per-element `set` loop, so insertion order is unchanged.
+    let mut dict_build: Vec<(Value, Value, i64)> = Vec::new();
     let comp_frame = Arc::new(comp_frame);
     run_comp_clauses(
         interp,
@@ -13863,7 +14076,11 @@ fn run_comp(
         &dict_out,
         None,
         false,
+        &mut dict_build,
     )?;
+    if matches!(kind, CompKind::Dict) && !dict_build.is_empty() {
+        dict_out.insert_many_hashed(std::mem::take(&mut dict_build));
+    }
     Ok(match kind {
         CompKind::List => Value::List(PyList::from_vec(list_out)),
         CompKind::Set => Value::Set(set_out),
@@ -13904,6 +14121,9 @@ fn run_comp_clauses_into(
         &dict_out,
         pre_iter,
         genexp_yield,
+        // kind is List here (genexp sink): the dict leaf is unreachable,
+        // the buffer stays empty (gh #359 FB2 plumbing).
+        &mut Vec::new(),
     )?;
     sink.append(&mut out);
     Ok(())
@@ -13942,6 +14162,10 @@ fn run_comp_clauses(
     dict_out: &PyDict,
     pre_iter: Option<u64>,
     genexp_yield: bool,
+    // gh #359 FB2: the dict-comp store buffer (see run_comp). None for
+    // non-dict kinds — the leaf only routes to the bulk face when the
+    // kind is Dict; every other sink keeps its old in-place append.
+    dict_build: &mut Vec<(Value, Value, i64)>,
 ) -> Result<(), Flow> {
     if ci == clauses.len() {
         let e = eval_expr(interp, cf, elt, reg)?;
@@ -13963,7 +14187,28 @@ fn run_comp_clauses(
             CompKind::Set => set_out.add(e).map_err(Flow::from_py)?,
             CompKind::Dict => {
                 let v = eval_expr(interp, cf, val.expect("dict comp value"), reg)?;
-                dict_out.set(e, v).map_err(Flow::from_py)?;
+                // gh #359 FB2: SCALAR-KEY GATE + deferred bulk store.
+                // Scalar keys (int/str/bytes/float/bool/None/Ellipsis)
+                // have pure, element-time-independent hashes AND static
+                // eq verdicts — hash AT THE ELEMENT (same py_hash call
+                // set() makes) and buffer; run_comp flushes the whole
+                // build through insert_many_hashed (one lock / one
+                // entries.reserve / one epoch). Any other key shape
+                // (Obj payloads, tuple-with-Obj) could observe user-code
+                // payload drift between the deferred probe and the old
+                // element-time probe — flush the buffered prefix FIRST
+                // (store order preserved: prefix landed before this key
+                // in the old loop too) and take the per-store `set`
+                // VERBATIM (its hash_of error text/order unchanged).
+                if PyDict::bulk_key_safe(&e) {
+                    let h = PyDict::hash_key(&e).map_err(Flow::from_py)?;
+                    dict_build.push((e, v, h));
+                } else {
+                    if !dict_build.is_empty() {
+                        dict_out.insert_many_hashed(std::mem::take(dict_build));
+                    }
+                    dict_out.set(e, v).map_err(Flow::from_py)?;
+                }
             }
         }
         return Ok(());
@@ -14031,6 +14276,7 @@ fn run_comp_clauses(
                 dict_out,
                 pre_iter,
                 genexp_yield,
+                dict_build,
             )?;
         }
     }
@@ -14630,6 +14876,15 @@ fn pull_iter_cached(
                     | crate::iter::IterState::SharedTuple(..)
                     | crate::iter::IterState::Range { .. }
                     | crate::iter::IterState::DictCursor(..)
+                    // gh #359 FI1: the values/items cursor arms join the
+                    // handle cache (gh #196 left DictValuesCursor out by
+                    // omission). The cached fast path's rejection convert
+                    // (take_dict_error above) is arm-generic — the sticky
+                    // RuntimeError story is identical to the DictCursor
+                    // arm's — so a hot `for k,v in d.items()` loop stops
+                    // paying the iterators-table Mutex per pull.
+                    | crate::iter::IterState::DictValuesCursor(..)
+                    | crate::iter::IterState::DictItemsCursor(..)
                     | crate::iter::IterState::Native(..)
             );
             if cachable {
@@ -16317,6 +16572,19 @@ fn class_protocol_builtin(
                         {
                             return Some(Ok(Value::Int(n.clone())));
                         }
+                        // gh #312 (IntEnum semantics): _convert_-built
+                        // members (signal.Signals/Handlers) park only the
+                        // enum's own `_value_` int attr — no __ap_int__
+                        // payload. CPython's int mixin wins the MRO for
+                        // IntEnum, so hash(member) == hash(int value).
+                        if let Some(Value::Int(n)) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new("_value_")))
+                        {
+                            return Some(Ok(Value::Int(n.clone())));
+                        }
                     }
                     call_value(
                         interp,
@@ -16371,6 +16639,19 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "lock" {
                         return Some(Ok(crate::builtins::interned_type(interp, "lock")));
                     }
+                    // gh #316: struct.Struct instances report the Struct class
+                    // face (CPython: type(Struct('<iH')).__name__ == "Struct",
+                    // __module__ == "_struct", repr <class '_struct.Struct'>).
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "struct.Struct" {
+                        let t = crate::builtins::interned_type(interp, "Struct");
+                        if let Value::Obj(to) = &t {
+                            let mut rep = to.repr_text.lock().unwrap_or_else(|p| p.into_inner());
+                            if rep.is_none() {
+                                *rep = Some("<class '_struct.Struct'>".to_string());
+                            }
+                        }
+                        return Some(Ok(t));
+                    }
                     if o.kind == ap_obj::ObjKind::Iterator {
                         // gh #291: the starmap instance's type is the
                         // QUALIFIED interned "itertools.starmap" (repr
@@ -16398,6 +16679,22 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
                         let t = crate::builtins::interned_type(interp, "memoryview");
                         return Some(Ok(t));
+                    }
+                    // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython
+                    // — type(c).__name__ == "PyCapsule".
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "PyCapsule")));
+                    }
+                    // gh #272: sys.monitoring.events is a SimpleNamespace.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "monitoring.events" {
+                        return Some(Ok(crate::builtins::interned_type(
+                            interp,
+                            "SimpleNamespace",
+                        )));
+                    }
+                    // gh #275: compile() products are code objects.
+                    if o.kind == ap_obj::ObjKind::Namespace && o.name == "<code>" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "code")));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
@@ -16725,6 +17022,25 @@ fn class_protocol_builtin(
             }
             match crate::classes::class_of_value(interp, v) {
                 Some(t) => {
+                    // gh #316: an INSTANCE subject (UserInstance or an
+                    // Opaque carrying a class_ref payload — struct.Struct
+                    // instances) answers its own class; only CLASS
+                    // subjects answer their metaclass (type(C) is the
+                    // metaclass, c001).
+                    let subject_is_instance = matches!(
+                        v,
+                        Value::Obj(vo) if vo.kind == ap_obj::ObjKind::UserInstance
+                            || vo.kind == ap_obj::ObjKind::NamedTuple
+                            || (vo.kind == ap_obj::ObjKind::Opaque
+                                && vo
+                                    .class_ref
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .is_some())
+                    );
+                    if subject_is_instance {
+                        return Some(Ok(crate::classes::class_value_for_public(&t)));
+                    }
                     let meta = t
                         .metaclass
                         .read()
@@ -17157,6 +17473,59 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             return Ok(Value::Bool(true));
         }
     }
+    // gh #293 (io ABC band): native stream instances satisfy the io ABC
+    // bases by inheritance (CPython: BytesIO ⊂ BufferedIOBase ⊂ IOBase,
+    // StringIO/TextIOWrapper ⊂ TextIOBase, FileIO ⊂ RawIOBase, buffered
+    // pair/random ⊂ BufferedIOBase) — the Opaque streams carry no real base
+    // chain, so answer the family structurally before the class-payload
+    // walk.
+    if matches!(
+        t,
+        Value::Obj(to) if matches!(
+            to.kind,
+            ap_obj::ObjKind::Type | ap_obj::ObjKind::UserClass
+        ) && matches!(
+                to.name.as_str(),
+                "IOBase" | "RawIOBase" | "BufferedIOBase" | "TextIOBase"
+            )
+    ) {
+        if let Value::Obj(vo) = v {
+            if vo.kind == ap_obj::ObjKind::Opaque {
+                let want = match t {
+                    Value::Obj(to) => to.name.as_str(),
+                    _ => "",
+                };
+                let kind = vo.name.as_str();
+                let ok = match want {
+                    "IOBase" => matches!(
+                        kind,
+                        "BytesIO"
+                            | "StringIO"
+                            | "TextIOWrapper"
+                            | "FileIO"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                    ),
+                    "RawIOBase" => matches!(kind, "FileIO"),
+                    "BufferedIOBase" => matches!(
+                        kind,
+                        "BytesIO"
+                            | "BufferedReader"
+                            | "BufferedWriter"
+                            | "BufferedRWPair"
+                            | "BufferedRandom"
+                    ),
+                    "TextIOBase" => matches!(kind, "StringIO" | "TextIOWrapper"),
+                    _ => false,
+                };
+                if ok {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
+    }
     // W112: ABC-name targets (Mapping/MutableMapping/...) for subjects
     // whose class MRO roots at a native protocol type (dict/list/tuple/
     // str) — CPython answers True via ABCMeta.__instancecheck__ +
@@ -17514,6 +17883,14 @@ fn class_isinstance(interp: &Arc<Interpreter>, args: &[Value]) -> EResult {
             && !matches!(t, Value::Tuple(_))
             && !is_union
         {
+            // gh #316: struct.Struct's module face is the marker fn (the
+            // class face lives on the interned "Struct" Type) — isinstance(st,
+            // struct.Struct) resolves through it instead of TypeError.
+            if matches!(t, Value::Obj(o) if o.kind == ap_obj::ObjKind::BuiltinFn
+                && o.name == "struct.Struct")
+            {
+                return Ok(Value::Bool(crate::builtins::type_matches(v, "Struct")));
+            }
             {
                 let _tn2 = match t {
                     Value::Obj(o) => format!("Obj/{}", o.name),
@@ -18136,8 +18513,9 @@ fn user_compare_value(
         }
         None
     };
-    if slot == "__eq__" {
+    if matches!(slot, "__eq__" | "__ne__") {
         let (av, bv) = (enum_value(a), enum_value(b));
+        let want = slot == "__eq__";
         if let (Some(av), Some(bv)) = (&av, &bv) {
             if matches!(
                 (a, b),
@@ -18149,7 +18527,54 @@ fn user_compare_value(
                     Value::Obj(_)
                 )
             ) {
-                return Some(Ok(Value::Bool(ap_obj::ops::eq(av, bv))));
+                let eq = ap_obj::ops::eq(av, bv);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+            }
+        }
+        // gh #312 (IntEnum semantics): a member-vs-PRIMITIVE compare must
+        // use the member's int payload even when only ONE side carries
+        // `_value_` — the old both-sides gate let member-vs-int fall
+        // through to the object-identity virtual __eq__ (signal.SIGTERM ==
+        // 15 was False). CPython: IntEnum members ARE ints; `15 == member`
+        // reflects through the same numeric payload. __ne__ is the negation
+        // (signal.SIGTERM != 15 must be False).
+        let primitive_side = |v: &Value| {
+            matches!(
+                v,
+                Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Str(_)
+            )
+        };
+        let member_payload = |v: &Value| -> Option<Value> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    // Prefer __ap_int__ (the int.__new__ payload classes.rs
+                    // parks) then the enum's own _value_ attr.
+                    for key in ["__ap_int__", "_value_"] {
+                        if let Some(val) = o
+                            .attrs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&Value::Str(PyString::new(key)))
+                        {
+                            if matches!(val, Value::Int(_) | Value::Bool(_) | Value::Float(_)) {
+                                return Some(val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if primitive_side(a) {
+            if let Some(pv) = member_payload(b) {
+                let eq = ap_obj::ops::eq(a, &pv);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
+            }
+        }
+        if primitive_side(b) {
+            if let Some(pv) = member_payload(a) {
+                let eq = ap_obj::ops::eq(&pv, b);
+                return Some(Ok(Value::Bool(if want { eq } else { !eq })));
             }
         }
     }
@@ -22526,6 +22951,37 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
 /// no semantic duplication. Takes the value by clone (bytecode stack pops
 /// it; the walker holds it in a local).
 pub fn eval_unary_pub(interp: &Arc<Interpreter>, op: UnaryOp, xv: Value) -> EResult {
+    // gh #312 (IntEnum semantics): int-derived instances delegate unary ops
+    // to their int payload — CPython's IntEnum members ARE ints
+    // (-signal.SIGTERM == -15). Mirrors the eval_binop payload unwrap.
+    {
+        let int_payload = |v: &Value| -> Option<Value> {
+            if let Value::Obj(o) = v {
+                if o.kind == ap_obj::ObjKind::UserInstance {
+                    let attrs = o.attrs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("__ap_int__")))
+                    {
+                        return Some(Value::Int(p.clone()));
+                    }
+                    if let Some(Value::Int(p)) =
+                        attrs.get(&Value::Str(PyString::new("_value_")))
+                    {
+                        return Some(Value::Int(p.clone()));
+                    }
+                }
+            }
+            None
+        };
+        if let Some(p) = int_payload(&xv) {
+            // gh #312 note: IntFlag members (~IF.A composites) keep their
+            // own __invert__ dispatch — only Minus/Plus delegate to the
+            // int payload (s024 pin: ~IF.A is <IF.B|C: 6>, not -2).
+            if !matches!(op, UnaryOp::Invert) {
+                return eval_unary_pub(interp, op, p);
+            }
+        }
+    }
     // 02.03 unary dunders (__neg__/__pos__/__invert__/__abs__)
     // before the builtin numeric paths (c030).
     let unary_slot = match op {

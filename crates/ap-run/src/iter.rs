@@ -92,6 +92,33 @@ pub enum IterState {
     /// is column-agnostic (CPython shares di_used across the three
     /// view types), so the SAME dict_cursor() stamp serves.
     DictValuesCursor(Gc<ap_obj::dict::PyDict>, ap_obj::dict::DictCursor),
+    /// gh #359 FI1 (W2 profile rank 4): LAZY dict_items view iteration —
+    /// the `for k, v in d.items()` / `for kv in d.items()` shape. The old
+    /// route snapshotted the whole `(key, value)` Vec at view-iterate time
+    /// AND minted one fresh tuple per pair eagerly (6144 GC tuple allocs +
+    /// 2×6144 Value clones BEFORE pull 0 — the flat ~237 ns/op wall that
+    /// survived every tier). This arm pulls the entry PAIR column
+    /// in place through `PyDict::next_pair` (the byte-identical
+    /// validation-block twin of next_key/next_value — same D1 protocol:
+    /// sticky RuntimeError boundary, disarm at exhaustion, one lock +
+    /// two Value clones PER PULL).
+    ///
+    /// REUSED RESULT TUPLE: the third field is the previous pull's
+    /// `Value::Tuple([k, v])` payload. CPython's dict_itemiterator reuses
+    /// its one di_pair slot whenever the consumer dropped it (refcnt==1)
+    /// — a fresh tuple only when the yielded pair is still referenced.
+    /// The exact mirror is `Arc::get_mut` on the parked handle: Some =
+    /// uniquely held (consumer released it) → write both slots in place,
+    /// zero allocation; None = still referenced (e.g. `list(d.items())`
+    /// keeps every element) → mint a fresh tuple, byte-identical to the
+    /// old eager tuples. `is`-identity across iterations therefore
+    /// matches CPython (probe: CP yields the SAME tuple object per loop
+    /// unless the element is retained).
+    DictItemsCursor(
+        Gc<ap_obj::dict::PyDict>,
+        ap_obj::dict::DictCursor,
+        Option<Value>,
+    ),
     /// M05 (memperf wave M2): lazy char iteration over a str — the old arm
     /// eagerly minted one PyString per code point at iter() time (a 10MB
     /// string cost 10M GC allocations before the for-loop's first step).
@@ -677,6 +704,53 @@ impl PyIterator {
                 // the same dict_error Cell; exhaustion disarms.
                 match d.next_value(cur) {
                     Ok(v) => v,
+                    Err(_) => {
+                        self.dict_error.set(true);
+                        None
+                    }
+                }
+            }
+            IterState::DictItemsCursor(d, cur, reused) => {
+                // gh #359 FI1: the PAIR column (next_pair — same
+                // byte-identical validation block). The yielded element is
+                // a Value::Tuple([k, v]); the iterator parks the handle and
+                // REUSES it in place on the next pull whenever the consumer
+                // dropped it (Arc uniquely owned — CPython's di_pair-slot
+                // posture), else mints a fresh tuple (consumer still holds
+                // it — list(d.items()) keeps every old tuple, so each
+                // element must be a distinct object). Sticky rejection and
+                // disarm ride the same dict_error Cell.
+                match d.next_pair(cur) {
+                    Ok(Some((k, v))) => {
+                        // Reuse attempt in an inner scope so the &mut
+                        // borrow of `reused` ends before the return.
+                        let reused_out = {
+                            match reused.as_mut() {
+                                Some(Value::Tuple(t)) => {
+                                    match std::sync::Arc::get_mut(t) {
+                                        Some(slots) if slots.0.len() == 2 => {
+                                            slots.0[0] = k.clone();
+                                            slots.0[1] = v.clone();
+                                            // CPython INCREFs di_pair and
+                                            // hands the SAME object out —
+                                            // park-and-clone; the slot
+                                            // stays ours for next pull.
+                                            Some(reused.clone())
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(v) = reused_out {
+                            return v;
+                        }
+                        let t = Value::Tuple(std::sync::Arc::new(ap_obj::value::Tuple(vec![k, v])));
+                        *reused = Some(t.clone());
+                        Some(t)
+                    }
+                    Ok(None) => None,
                     Err(_) => {
                         self.dict_error.set(true);
                         None
