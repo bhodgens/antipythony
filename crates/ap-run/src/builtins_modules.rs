@@ -4698,6 +4698,12 @@ fn build_itertools(_i: &crate::frame::Interpreter) -> Value {
         "starmap",
         "takewhile",
         "zip_longest",
+        // gh #294: the private helper TYPES CPython's itertools C module
+        // carries (grouper's filler, tee's split node/data faces). dir()
+        // parity only — no corpus behavior probes construct them.
+        "_grouper",
+        "_tee",
+        "_tee_dataobject",
     ] {
         // Class-1b (gh #327): CPython's itertools C "functions" ARE types
         // (type(itertools.count) is type; isinstance(count(1), itertools

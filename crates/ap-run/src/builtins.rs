@@ -2759,6 +2759,10 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "keyword.issoftkeyword"
             | "binascii.a2b_qp"
             | "binascii.b2a_qp"
+            // gh #294: itertools.tee stays a plain C function in CPython
+            // (builtin_function_or_method) while every OTHER itertools name
+            // is a static type — the gh #309 class arm below must not eat it.
+            | "itertools.tee"
             | "functools.reduce",
     ) || name.starts_with("time.")
         || name.starts_with("math.")
