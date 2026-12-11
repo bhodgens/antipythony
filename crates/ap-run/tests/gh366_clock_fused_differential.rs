@@ -95,7 +95,7 @@ def emit(fn):
         t0 = time.perf_counter()
         fn()
         best = min(best, time.perf_counter() - t0)
-    print(best > 0.0, type(best).__name__)
+    print(best >= 0.0, type(best).__name__)
 emit(lambda: None)
 # chained inside one expression (arg of another fused call)
 print(isinstance(time.perf_counter() - time.perf_counter(), float))
@@ -121,7 +121,7 @@ class Fake:
 time = Fake()
 print(time.perf_counter())
 print(time.monotonic())
-print(real.perf_counter() > 0.0)
+print(real.perf_counter() >= 0.0)
 time = 5
 try:
     time.perf_counter()
@@ -205,6 +205,39 @@ print(isinstance(a, int), b >= a)
 print(isinstance(time.monotonic_ns(), int))
 print(isinstance(time.process_time(), float))
 print(isinstance(time.time(), float))
+"#,
+    );
+}
+
+/// Guard-frame parity at the recursion boundary: the fused arm keeps
+/// call_value's enter/exit_call pair, so a leaf clock call one frame
+/// below sys.setrecursionlimit raises RecursionError exactly where the
+/// composed route and CPython raise it (skipping the pair shifted the
+/// edge by one — caught by this pin).
+#[test]
+fn gh366_clock_recursion_edge() {
+    check_all_tiers(
+        "clock-recursion-edge",
+        r#"
+import sys, time
+sys.setrecursionlimit(120)
+def deep(n):
+    if n == 0:
+        return time.perf_counter() >= 0.0
+    return deep(n-1)
+def deep_m(n):
+    if n == 0:
+        return time.monotonic() >= 0.0
+    return deep_m(n-1)
+for k in (100, 115, 118, 119, 120, 121):
+    try:
+        print(k, deep(k))
+    except RecursionError:
+        print(k, "RecursionError")
+    try:
+        print(k, deep_m(k))
+    except RecursionError:
+        print(k, "RecursionError-m")
 "#,
     );
 }

@@ -4469,17 +4469,19 @@ pub(crate) fn eval_expr(
                                 if *attr_line > 0 {
                                     frame.last_line.set(*attr_line);
                                 }
-                                // Recursion-accounting: the composed route
-                                // paid call_value's enter/exit_call pair, but
-                                // perf_counter/monotonic run ZERO user code
-                                // (a pure clock read — no __hash__, no
-                                // callback, no error path that reaches user
-                                // code), so the guard frame is unobservable
-                                // and the pair is skipped (the join
-                                // list_fast / split-arm discipline — this
-                                // mutex hop was half of the fused arm's
-                                // residual cost).
+                                // Recursion-accounting parity: the composed
+                                // route paid call_value's enter/exit_call for
+                                // the marker call, and that guard frame IS
+                                // observable at the recursion boundary — a
+                                // leaf clock call at sys.setrecursionlimit
+                                // depth raises RecursionError through the
+                                // pair, matching CPython's edge exactly
+                                // (measured: skipping it lets deep(119) at
+                                // limit 120 succeed where composed + cp
+                                // both raise). Keep the pair (~0.07us).
+                                interp.enter_call()?;
                                 let r = crate::builtins_modules::call_time(clk, &[], &[]);
+                                interp.exit_call();
                                 if fused_clock_trace {
                                     eprintln!("[FUSED-CLOCK] {clk}");
                                 }
