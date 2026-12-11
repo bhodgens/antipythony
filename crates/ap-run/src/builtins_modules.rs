@@ -2650,21 +2650,81 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             fn1(&ns, "_warnings", n);
         }
     }
+    // gh #333: C module surface values — _defaultaction is the plain str
+    // "default" and _onceregistry an empty dict on CPython's C face; the
+    // wrapper rebinds `defaultaction = _defaultaction` from them. They must
+    // NOT be fn1 stubs (a stub here became warn_explicit's fallback action
+    // and raised "Unrecognized action (<built-in function _defaultaction>)").
+    let _ = ns.set(s("_defaultaction"), s("default"));
+    let _ = ns.set(
+        s("_onceregistry"),
+        Value::Dict(PyDict::new()),
+    );
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
-    ns_const(
-        &ns,
-        "_filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
-    // warnings.py imports `filters` (no underscore) from _warnings.
-    ns_const(
-        &ns,
-        "filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
+    // gh #333: PyInit__warnings parity — the C module primes the five
+    // DEFAULT FILTERS at init (CPython's _PyWarnings_Init), BEFORE the
+    // warnings.py wrapper execs. The wrapper's `from _warnings import
+    // filters` then binds THIS list, and because every _py_warnings state
+    // mutation flows through `_wm.<attr>` (the wrapper), one shared list
+    // serves the whole chain. Post-037a7558 the wrapper's
+    // `from _warnings import (...)` succeeds (delegating faces present), so
+    // `_warnings_defaults=True` and the `_setup_defaults()` fallback that
+    // used to prime these filters NEVER RUNS — an empty `filters` left
+    // warn_explicit falling through to the "Unrecognized action" raise.
+    // The trailing ns_const([]) clobber (pre-gh#323 shape) also discarded
+    // any filters copied from _py_warnings above.
+    let prime = |ns: &Gc<PyDict>, interp: Option<&crate::frame::Interpreter>| {
+        let warn_cls = |interp: Option<&crate::frame::Interpreter>, name: &str| -> Value {
+            interp
+                .and_then(|i| crate::classes::exc_class_value(i, name))
+                .unwrap_or_else(|| interned_type_pub(name))
+        };
+        let tup = |parts: Vec<Value>| Value::Tuple(Gc::new(Tuple(parts)));
+        let filters = Value::List(ap_obj::value::PyList::from_vec(vec![
+            tup(vec![
+                s("default"),
+                Value::None,
+                warn_cls(interp, "DeprecationWarning"),
+                s("__main__"),
+                i(0),
+            ]),
+            tup(vec![
+                s("ignore"),
+                Value::None,
+                warn_cls(interp, "DeprecationWarning"),
+                Value::None,
+                i(0),
+            ]),
+            tup(vec![
+                s("ignore"),
+                Value::None,
+                warn_cls(interp, "PendingDeprecationWarning"),
+                Value::None,
+                i(0),
+            ]),
+            tup(vec![
+                s("ignore"),
+                Value::None,
+                warn_cls(interp, "ImportWarning"),
+                Value::None,
+                i(0),
+            ]),
+            tup(vec![
+                s("ignore"),
+                Value::None,
+                warn_cls(interp, "ResourceWarning"),
+                Value::None,
+                i(0),
+            ]),
+        ]));
+        let _ = ns.set(s("_filters"), filters.clone());
+        // warnings.py imports `filters` (no underscore) from _warnings.
+        let _ = ns.set(s("filters"), filters);
+    };
+    prime(&ns, Some(_i));
     finish(m, ns)
 }
 
