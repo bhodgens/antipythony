@@ -1475,7 +1475,32 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
                             let (m, mns) = builtins_modules::new_module(name);
                             let _ = mns.set(s("__name__"), s(name));
                             for (k, v) in loaded.ns.items() {
+                                // gh #281: CPython's _datetime is the C accel
+                                // face — its module ns carries NO `sys` (the
+                                // pure-Python exec's `import sys` is a
+                                // _pydatetime-only binding). Dropping it here
+                                // keeps the `from _datetime import *` in
+                                // datetime.py from leaking `sys` onto the
+                                // datetime face (dir() parity).
+                                if matches!(&k, Value::Str(kv) if kv.as_str() == "sys") {
+                                    continue;
+                                }
                                 let _ = mns.set(k, v);
+                            }
+                            // gh #281: CPython's _datetime face carries the
+                            // datetime_CAPI PyCapsule (dir(_datetime) +
+                            // dir(datetime) parity; numpy's capsule import
+                            // reads the SAME synthesized block through the
+                            // ce seam, so the pointer here is the real
+                            // process-lifetime block, not a placeholder).
+                            {
+                                let ptr = ap_ce::exports_capsule::datetime_capi_block();
+                                let cap = crate::capsules::make_capsule_obj(
+                                    ptr,
+                                    Some("datetime.datetime_CAPI".to_string()),
+                                    0,
+                                );
+                                let _ = mns.set(s("datetime_CAPI"), cap);
                             }
                             *m.module_ns.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(std::sync::Arc::new((*mns).clone()));

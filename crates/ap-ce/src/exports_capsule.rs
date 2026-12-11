@@ -300,7 +300,7 @@ unsafe extern "C" fn datetime_capi_stub() -> PyObjPtr {
 /// The process-lifetime synthesized block (minted once; the OnceLock IS the
 /// identity economy — every PyCapsule_Import("datetime.datetime_CAPI")
 /// in the process hands out the same pointer, exactly like CPython).
-fn datetime_capi_block() -> usize {
+pub fn datetime_capi_block() -> usize {
     *DATETIME_CAPI_BLOCK.get_or_init(|| {
         // SAFETY: a fixed-size leaked allocation; every slot is written
         // before any reader can observe the pointer (the OnceLock init

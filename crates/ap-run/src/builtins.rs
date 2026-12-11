@@ -2915,6 +2915,12 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" => {
                     "memoryview".to_string()
                 }
+                // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython —
+                // type(capsule).__name__ == "PyCapsule" (the generic Opaque
+                // arm would answer "object").
+                Value::Obj(o) if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" => {
+                    "PyCapsule".to_string()
+                }
                 // 02.04a: coroutine stubs report their own name (types.py
                 // CoroutineType must be DISTINCT from object — the ABC
                 // registration in _collections_abc depends on it).

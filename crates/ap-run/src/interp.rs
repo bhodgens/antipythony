@@ -7263,11 +7263,12 @@ fn call_value_inner_impl(
                             if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "memoryview" {
                                 return Ok(builtins::interned_type(interp, "memoryview"));
                             }
-                            // gh #212: scandir entries/iterators are Opaque
-                            // "os.DirEntry"/"os.ScandirIterator" shells —
-                            // type(e) is the interned bare type (CPython:
-                            // posix.DirEntry; the degenerate object answer
-                            // broke type(e).__name__ probes).
+                            // gh #281: datetime.datetime_CAPI is a PyCapsule —
+                            // type(c).__name__ == "PyCapsule".
+                            if mo.kind == ap_obj::ObjKind::Opaque && mo.name == "PyCapsule" {
+                                eprintln!("[CAPDBG] interp arm hit");
+                                return Ok(builtins::interned_type(interp, "PyCapsule"));
+                            }
                             if mo.kind == ap_obj::ObjKind::Opaque
                                 && matches!(mo.name.as_str(), "os.DirEntry" | "os.ScandirIterator")
                             {
@@ -10424,6 +10425,14 @@ fn call_value_inner_impl(
                                     if so.kind == ap_obj::ObjKind::Opaque && so.name == "memoryview"
                                     {
                                         return Ok(builtins::interned_type(interp, "memoryview"));
+                                    }
+                                    // gh #281: datetime.datetime_CAPI is a
+                                    // PyCapsule in CPython — type(c).__name__
+                                    // == "PyCapsule".
+                                    if so.kind == ap_obj::ObjKind::Opaque
+                                        && so.name == "PyCapsule"
+                                    {
+                                        return Ok(builtins::interned_type(interp, "PyCapsule"));
                                     }
                                 }
                                 // gh #321: the _typing ctor mints these Opaque
@@ -16294,6 +16303,11 @@ fn class_protocol_builtin(
                     if o.kind == ap_obj::ObjKind::Opaque && o.name == "memoryview" {
                         let t = crate::builtins::interned_type(interp, "memoryview");
                         return Some(Ok(t));
+                    }
+                    // gh #281: datetime.datetime_CAPI is a PyCapsule in CPython
+                    // — type(c).__name__ == "PyCapsule".
+                    if o.kind == ap_obj::ObjKind::Opaque && o.name == "PyCapsule" {
+                        return Some(Ok(crate::builtins::interned_type(interp, "PyCapsule")));
                     }
                     // T5 openfd (gh #57): io.open(fd) streams report their
                     // REAL io class — type(open(0)) is _io.TextIOWrapper,
