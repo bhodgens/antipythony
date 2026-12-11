@@ -11774,7 +11774,7 @@ fn call_type_ctor(
         return crate::builtins_modules::call_native("collections", "deque", args, kwargs)
             .unwrap_or_else(|| Err(raise("TypeError", "'deque' object is not callable")));
     }
-    if name == "itemgetter" || name == "methodcaller" {
+    if name == "itemgetter" || name == "methodcaller" || name == "attrgetter" {
         return crate::builtins_modules::call_native("operator", name, args, kwargs).unwrap_or_else(
             || Err(raise("TypeError", format!("'{name}' object is not callable"))),
         );
@@ -14107,6 +14107,10 @@ pub fn iterable_of_public(v: &Value) -> Result<Gc<PyIterator>, Flow> {
 }
 
 /// thread-local interpreter handle (set at run entry).
+pub fn interp_rc_pub() -> Arc<Interpreter> {
+    interp_rc()
+}
+
 fn interp_rc() -> Arc<Interpreter> {
     CURRENT_INTERP
         .with(|c| c.borrow().clone())
@@ -21854,6 +21858,22 @@ fn attr_get(interp: &Arc<Interpreter>, obj: &Value, name: &str) -> Result<Option
                     // float.fromhex (V068): builtin marker dispatched by name.
                     "fromhex" if o.name == "float" => {
                         let m = ap_obj::PyObject::new(ap_obj::ObjKind::BuiltinFn, "float.fromhex");
+                        Ok(Some(Value::Obj(m)))
+                    }
+                    // gh #353: itertools.chain.from_iterable — CPython 3.14
+                    // exposes it as a classmethod on the chain type (vendored
+                    // importlib/metadata entry_points() and zipfile/_path call
+                    // it at import-consumption time). The native face already
+                    // exists (call_itertools' "chain.from_iterable" arm); this
+                    // attr read just needed to mint the marker — the dotted
+                    // name routes call_builtin_dotted ->
+                    // call_native("itertools", "chain.from_iterable") -> the
+                    // existing arm.
+                    "from_iterable" if o.name == "chain" => {
+                        let m = ap_obj::PyObject::new(
+                            ap_obj::ObjKind::BuiltinFn,
+                            "itertools.chain.from_iterable",
+                        );
                         Ok(Some(Value::Obj(m)))
                     }
                     // 02.04a (interp bug #5c): types.py reads

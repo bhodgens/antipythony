@@ -1157,6 +1157,13 @@ fn registry() -> &'static [(&'static str, ModuleBuilder)] {
         // real package's metaclass closure surface is out of v1 scope —
         // docs/lxml-shim.md known gaps).
         ("jmespath", build_jmespath_shim),
+        // gh #322: the _uuid C-accel face — vendored uuid.py's `import _uuid`
+        // must SUCCEED so _uuid/_generate_time_safe/_has_stable_extractable_
+        // node get the oracle kinds (module / builtin_function_or_method /
+        // int). darwin: generate_time_safe exists, UuidCreate does NOT, and
+        // has_stable_extractable_node is the INT 0 (falsy — getnode() skips
+        // _unix_getnode exactly like CPython on this host).
+        ("_uuid", build__uuid),
     ]
 }
 
@@ -1219,6 +1226,11 @@ pub fn get_or_make_module(interp: &Arc<crate::frame::Interpreter>, name: &str) -
             // build_importlib_metadata) or the vendored private-submodule
             // imports (_meta/_collections/_functools/_itertools) miss.
             | "importlib.metadata"
+            // gh #301: os — same augment path as the importer arm above
+            // (get_or_make_module is reachable from call paths that bypass
+            // import_module_inner). The vendored helper face fills the
+            // private dir() rows + the _Environ environ/environb rebinds.
+            | "os"
     ) {
         // gh #222: cache the module BEFORE augmenting — the vendored
         // metadata body imports importlib.abc/_meta etc. and a re-entrant
@@ -1277,7 +1289,10 @@ pub(crate) fn new_module(name: &str) -> (Gc<PyObject>, Gc<PyDict>) {
     // Lib/re) — their top-level module faces are SourceFileLoader faces
     // (__cached__ str + __builtins__ dict), not C-accel. (The _json/_sre
     // C accelerators are separate faces.)
-    let source_backed = matches!(name, "json" | "re");
+    // gh #300: operator joins json/re as a PURE-PYTHON package face in
+    // CPython 3.14 (Lib/operator.py) — SourceFileLoader loader + __cached__
+    // pyc path + __builtins__ dict, not the C-accel EXTENSION posture.
+    let source_backed = matches!(name, "json" | "re" | "operator");
     let frozen = name == "os";
     let file_label = if frozen {
         format!(
@@ -2794,15 +2809,7 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             }
         }
     }
-    for n in [
-        "simplefilter",
-        "filterwarnings",
-        "resetwarnings",
-        "_filters_version",
-        "_defaultaction",
-        "_onceregistry",
-        "_filters",
-    ] {
+    for n in ["simplefilter", "filterwarnings", "resetwarnings", "_filters_version"] {
         // gh #323: names already filled from _py_warnings (shared state /
         // delegating markers) must NOT be shadowed by fn1 stubs — the
         // oracle face for defaultaction/onceregistry is the REAL str/dict
@@ -2811,16 +2818,38 @@ fn build__warnings(_i: &crate::frame::Interpreter) -> Value {
             fn1(&ns, "_warnings", n);
         }
     }
+    // gh #353: `_defaultaction`/`_onceregistry` are DATA in the CPython C
+    // module (`_warnings._defaultaction == 'default'` str; `_onceregistry`
+    // a dict — a FRESH object per the oracle: `w._onceregistry is
+    // _py_warnings.onceregistry` answers False). The fn1 stubs leaked a
+    // FUNCTION as `_defaultaction`; vendored warnings.py then bound
+    // `from _warnings import _defaultaction as defaultaction` to that
+    // function, and _py_warnings.warn_explicit's action dispatch fell
+    // through every known-action arm into the "Unrecognized action"
+    // RuntimeError — whose format references `item`, a name warn_explicit
+    // never binds (CPython's own latent bug in this path) => the NameError
+    // that killed timeit.main's reliability warning (the
+    // timeit_main_cli_shape pin). Oracle faces: the real str + a fresh dict.
+    if ns.get(&s("_defaultaction")).is_none() {
+        if let Some(pns_v) = pyw.as_ref().and_then(|pyw| match pyw {
+            Value::Obj(po) => po.module_ns.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            _ => None,
+        })
+        .and_then(|pns2| pns2.get(&s("defaultaction")))
+        {
+            let _ = ns.set(s("_defaultaction"), pns_v.clone());
+        }
+    }
+    if ns.get(&s("_onceregistry")).is_none() {
+        let _ = ns.set(s("_onceregistry"), Value::Dict(ap_obj::dict::PyDict::new()));
+    }
     // C-accel lock pair: real held-state (reentrancy-tolerant counter).
     fn1(&ns, "_warnings", "_acquire_lock");
     fn1(&ns, "_warnings", "_release_lock");
     WARN_LOCK_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
-    ns_const(
-        &ns,
-        "_filters",
-        Value::List(ap_obj::value::PyList::from_vec(vec![])),
-    );
-    // warnings.py imports `filters` (no underscore) from _warnings.
+    // gh #353: the oracle `_warnings` module has NO `_filters` attribute
+    // (only `filters`); the old unconditional ns_const published a phantom
+    // attr. warnings.py binds `filters` (no underscore) from this module.
     ns_const(
         &ns,
         "filters",
@@ -2945,6 +2974,39 @@ fn build__opcode(_i: &crate::frame::Interpreter) -> Value {
     ns_const(&ns, "ENABLE_SPECIALIZATION", i(1));
     ns_const(&ns, "ENABLE_SPECIALIZATION_FT", i(1));
     finish(m, ns)
+}
+
+// gh #322: the _uuid C-accel face (darwin posture — the only host the
+// byte-exact contract pins). generate_time_safe is a callable C fn
+// (returns (16 random bytes, None)); has_uuid_generate_time_safe and
+// has_stable_extractable_node are the INT 0 on this host; UuidCreate is
+// ABSENT (Windows-only). Vendored uuid.py binds _generate_time_safe =
+// getattr(_uuid, "generate_time_safe", None) and
+// _has_stable_extractable_node = _uuid.has_stable_extractable_node, so the
+// module face picks up the oracle kinds through the normal import.
+fn build__uuid(_i: &crate::frame::Interpreter) -> Value {
+    let (m, ns) = new_module("_uuid");
+    fn1(&ns, "_uuid", "generate_time_safe");
+    ns_const(&ns, "has_uuid_generate_time_safe", i(0));
+    ns_const(&ns, "has_stable_extractable_node", i(0));
+    finish(m, ns)
+}
+
+/// `_uuid.generate_time_safe` dispatch (gh #322): darwin's
+/// uuid_generate_time_safe returns (uuid_bytes, status); the status rides
+/// None on success. The bytes face is what vendored uuid.py's
+/// _unix_getnode unpacks — with has_stable_extractable_node == 0 the getter
+/// is never reached, so a well-formed 16-byte tuple is the honest surface.
+fn call__uuid(name: &str, args: &[Value]) -> Option<BResult> {
+    if name != "generate_time_safe" {
+        return None;
+    }
+    let _ = args;
+    let b = sysrandom_urandom(16);
+    Some(Ok(tuple(vec![
+        Value::Bytes(Gc::new(b)),
+        Value::None,
+    ])))
 }
 
 /// 02.03b-fix: `_ast` name-surface — ast.py imports the C accel module for
@@ -5402,13 +5464,88 @@ fn build_operator(_i: &crate::frame::Interpreter) -> Value {
     ] {
         fn1(&ns, "operator", n);
     }
-    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327): the
-    // methodcaller/itemgetter factories are CLASSES in CPython — mint the
-    // interned Type (repr `<class 'operator.X'>` comes from the Type face;
-    // type(operator.itemgetter).__name__ == "type"). Construction routes
-    // through call_type_ctor's operator arm.
-    for cls in ["methodcaller", "itemgetter"] {
-        let _ = ns.set(s(cls), interned_type_pub(cls));
+    // gh #300: the 46 module-level __dunder__ aliases CPython operator.py
+    // binds after the `from _operator import *` block (`__lt__ = lt`, ...).
+    // Each dunder is the SAME OBJECT as its public face (repr/type/identity
+    // all match; oracle `operator.__add__ is operator.add` is True) — the
+    // dunder keys share the already-minted markers, whose o.name keeps the
+    // public spelling so call dispatch and repr stay byte-exact. The three
+    // spelled-differently rows ride their real targets: __and__/__not__/
+    // __or__ → and_/not_/or_ (CPython operator.py lines 436-450).
+    for (dunder, pub_name) in [
+        ("__lt__", "lt"),
+        ("__le__", "le"),
+        ("__eq__", "eq"),
+        ("__ne__", "ne"),
+        ("__ge__", "ge"),
+        ("__gt__", "gt"),
+        ("__not__", "not_"),
+        ("__abs__", "abs"),
+        ("__add__", "add"),
+        ("__and__", "and_"),
+        ("__call__", "call"),
+        ("__floordiv__", "floordiv"),
+        ("__index__", "index"),
+        ("__inv__", "inv"),
+        ("__invert__", "invert"),
+        ("__lshift__", "lshift"),
+        ("__mod__", "mod"),
+        ("__mul__", "mul"),
+        ("__matmul__", "matmul"),
+        ("__neg__", "neg"),
+        ("__or__", "or_"),
+        ("__pos__", "pos"),
+        ("__pow__", "pow"),
+        ("__rshift__", "rshift"),
+        ("__sub__", "sub"),
+        ("__truediv__", "truediv"),
+        ("__xor__", "xor"),
+        ("__concat__", "concat"),
+        ("__contains__", "contains"),
+        ("__delitem__", "delitem"),
+        ("__getitem__", "getitem"),
+        ("__setitem__", "setitem"),
+        ("__iadd__", "iadd"),
+        ("__iand__", "iand"),
+        ("__iconcat__", "iconcat"),
+        ("__ifloordiv__", "ifloordiv"),
+        ("__ilshift__", "ilshift"),
+        ("__imod__", "imod"),
+        ("__imul__", "imul"),
+        ("__imatmul__", "imatmul"),
+        ("__ior__", "ior"),
+        ("__ipow__", "ipow"),
+        ("__irshift__", "irshift"),
+        ("__isub__", "isub"),
+        ("__itruediv__", "itruediv"),
+        ("__ixor__", "ixor"),
+    ] {
+        if let Some(v) = ns.get(&s(pub_name)) {
+            let _ = ns.set(s(dunder), v);
+        }
+    }
+    // gh #300: `_abs` is the BUILTINS abs object (`from builtins import abs
+    // as _abs`) — a distinct object from operator.abs with the same repr
+    // "<built-in function abs>" and builtins.abs behavior.
+    if let Some(interp) = current_interp() {
+        if let Some(v) = interp.builtins.get(&s("abs")) {
+            let _ = ns.set(s("_abs"), v);
+        }
+    }
+    // 02.08 gap re-verify (issue #19) + Class-1b (gh #327) + gh #300: the
+    // attrgetter/itemgetter/methodcaller factories are CLASSES in CPython —
+    // mint the interned Type (repr `<class 'operator.X'>` comes from the
+    // Type face; type(operator.itemgetter).__name__ == "type").
+    // Construction routes through call_type_ctor's operator arm.
+    for cls in ["methodcaller", "itemgetter", "attrgetter"] {
+        let t = interned_type_pub(cls);
+        // gh #300: the QUALIFIED repr — interned types default to the bare
+        // `<class 'X'>`; CPython answers <class 'operator.attrgetter'> etc.
+        if let Value::Obj(to) = &t {
+            *to.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(format!("<class 'operator.{cls}'>"));
+        }
+        let _ = ns.set(s(cls), t);
     }
     // gh #234: the plain-function faces repr as `<built-in function NAME>`
     // in CPython 3.14 (fn1's default is the obj-at-0x form). Cover every
@@ -6434,7 +6571,23 @@ pub fn call_operator(name: &str, args: &[Value], _kwargs: &[(String, Value)]) ->
                         }
                     });
                 }
-                Ok(marker(&format!("<attrgetter:{}/>", attrs.join(","))))
+                // gh #300: CPython attrgetter products carry the
+                // `operator.attrgetter('x')` repr; dotted paths ('a.b.c')
+                // and multi-attr tuples ride the serialized name verbatim —
+                // the dispatch arm splits on '.' per component.
+                let ag = marker(&format!("<attrgetter:{}/>", attrs.join(",")));
+                if let Value::Obj(ao) = &ag {
+                    let args_repr: Vec<String> = attrs
+                        .iter()
+                        .map(|a| format!("'{a}'"))
+                        .collect::<Vec<_>>();
+                    *ao.repr_text.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!(
+                            "operator.attrgetter({})",
+                            args_repr.join(", ")
+                        ));
+                }
+                Ok(ag)
             }
             "itemgetter" => {
                 // 02.03b-fix: slice items (pathlib's _remove_leading_dot =
@@ -11366,6 +11519,9 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
         "getenv",
         "putenv",
         "unsetenv",
+        // gh #301: the posix C re-export — oracle kind
+        // builtin_function_or_method; real libc::_exit dispatch below.
+        "_exit",
         "getcwd",
         "chdir",
         "getcwdb",
@@ -11532,16 +11688,18 @@ fn build_os(_i: &crate::frame::Interpreter) -> Value {
     // needs a type, not a callable; interned type answers False for
     // str/bytes args, the same route CPython takes for str arguments).
     let _ = ns.set(s("DirEntry"), interned_type_pub("os.DirEntry"));
-    // gh #230: os._walk_symlinks_as_files / os._readlink_flags — CPython
-    // 3.14 walk-seam constants the vendored shutil rmtree/copytree read.
-    // CPython 3.14 defaults: symlinks-as-files False, dir_fd readlink off
-    // on darwin (os.walk in os.py reads both).
+    // gh #230 + gh #301: os._walk_symlinks_as_files — CPython 3.14
+    // walk-seam constant the vendored shutil rmtree/copytree read. The
+    // string-marker form stays as the pre-augment fallback; the vendored
+    // os.py body REPLACES it with the oracle object() sentinel via
+    // VENDORED_WINS. (gh #301: _readlink_flags was an EXTRA row — oracle
+    // darwin dir(os) has no such name, and no vendored file reads it;
+    // removed.)
     {
         let _ = ns.set(
             s("_walk_symlinks_as_files"),
             s("\u{0}walk-symlinks-as-files-marker"),
         );
-        let _ = ns.set(s("_readlink_flags"), i(0));
     }
     // os.path submodule link + os.error is OSError (SAME object as the
     // builtin OSError name — pull it from the builtins dict so identity
@@ -12542,6 +12700,14 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 let st = unsafe { libc::system(ccmd.as_ptr()) };
                 Ok(i(st as i64))
             }
+            // gh #301: os._exit(n) — posix _exit(2): immediate termination,
+            // no unwinding, no atexit/finally. CPython re-exports it from
+            // posix; the face must ACTUALLY terminate the process.
+            "_exit" => {
+                let n = as_int_i64(required(args, "_exit")?)?;
+                // SAFETY: _exit(2) with an int status; never returns.
+                unsafe { libc::_exit(n as libc::c_int) }
+            }
             // T2 (pytest collection): bound dunders/methods on the scandir
             // surfaces (receiver parked in the BoundMethod / attrs).
             "ScandirIterator.__enter__" | "ScandirIterator.__iter__" => {
@@ -12665,22 +12831,38 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
             "getenv" => {
                 let k = str_arg(required(args, "getenv")?, "getenv")?;
                 let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                if let Value::Dict(env) = os_environ()? {
-                    match env.get(&s(k)) {
-                        Some(v) => Ok(v),
-                        None => Ok(dflt),
-                    }
-                } else {
-                    Ok(dflt)
+                // gh #301: os.environ is now a vendored _Environ INSTANCE
+                // (Obj), not the plain dict — route through the process env
+                // (kept in sync by putenv/unsetenv, which both the native
+                // dict writes and the vendored __setitem__ calls hit).
+                match std::env::var(&k) {
+                    Ok(v) => Ok(s(v)),
+                    Err(_) => Ok(dflt),
                 }
             }
             "putenv" => {
-                let k = str_arg(required(args, "putenv")?, "putenv")?;
-                let v = str_arg(
-                    args.get(1)
-                        .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?,
-                    "putenv",
-                )?;
+                // gh #301: the vendored _Environ.__setitem__ passes the
+                // ENCODED (bytes) key/value per CPython posix semantics —
+                // accept both spellings.
+                let k_raw = required(args, "putenv")?;
+                let v_raw = args
+                    .get(1)
+                    .ok_or_else(|| raise("TypeError", "putenv() missing required argument"))?;
+                let bytes_to_str = |v: &Value| -> Result<String, Flow> {
+                    match v {
+                        Value::Str(x) => Ok(x.as_str().to_string()),
+                        Value::Bytes(b) => Ok(String::from_utf8_lossy(b.as_slice()).into_owned()),
+                        other => Err(raise(
+                            "TypeError",
+                            format!(
+                                "putenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let k = bytes_to_str(k_raw)?;
+                let v = bytes_to_str(v_raw)?;
                 // B1: CPython raises ValueError("illegal environment variable name")
                 // for names containing '=' or NUL; std::env::set_var Rust-panics on
                 // those (and on empty names on some platforms).
@@ -12694,7 +12876,20 @@ pub fn call_os(name: &str, args: &[Value], _kwargs: &[(String, Value)]) -> Optio
                 Ok(Value::None)
             }
             "unsetenv" => {
-                let k = str_arg(required(args, "unsetenv")?, "unsetenv")?;
+                let k_raw = required(args, "unsetenv")?;
+                let k = match k_raw {
+                    Value::Str(x) => x.as_str().to_string(),
+                    Value::Bytes(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
+                    other => {
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "unsetenv() argument must be str or bytes, not {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                };
                 std::env::remove_var(&k);
                 if let Value::Dict(env) = os_environ()? {
                     let _ = env.pop(&s(k));
@@ -27264,6 +27459,7 @@ pub fn call_native(
             };
             Some(r)
         }
+        "_uuid" => call__uuid(fname, args),
         "_opcode" => {
             let r: BResult = match fname {
                 // gh #299: the CPython 3.14 predicate faces — the literal
@@ -29552,11 +29748,31 @@ pub fn call_native_marker_impl(
     if let Some(rest) = full.strip_prefix("<attrgetter:") {
         let attrs_str = rest.strip_suffix("/>")?;
         let recv = args.first()?;
-        let mut out = recv.clone();
-        for attr in attrs_str.split(',') {
-            out = attr_lookup_value(&out, attr).ok()?;
+        // gh #300: CPython attrgetter semantics — dotted components walk
+        // attribute chains ('a.b.c' == recv.a.b.c); N attrs return a tuple;
+        // attr misses RAISE (AttributeError with the CPython wording), they
+        // never decline the dispatch (the old `.ok()?` swallowed the error
+        // and the marker call fell through to a NameError on the marker
+        // name).
+        let lookup_one = |recv0: &Value, path: &str| -> Result<Value, Flow> {
+            let mut out = recv0.clone();
+            for attr in path.split('.') {
+                out = attr_lookup_value(&out, attr)?;
+            }
+            Ok(out)
+        };
+        let paths: Vec<&str> = attrs_str.split(',').collect();
+        if paths.len() == 1 {
+            return Some(lookup_one(recv, paths[0]));
         }
-        return Some(Ok(out));
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            out.push(match lookup_one(recv, p) {
+                Ok(v) => v,
+                Err(f) => return Some(Err(f)),
+            });
+        }
+        return Some(Ok(tuple(out)));
     }
     // 04.01: operator.methodcaller factory — `<methodcaller:name:extras>`
     // called on (receiver, ...) dispatches the named method with the

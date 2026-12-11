@@ -328,6 +328,10 @@ class UUID:
     def __setattr__(self, name, value):
         raise TypeError('UUID objects are immutable')
 
+    @property
+    def hex(self):
+        return "%032x" % self.int
+
     def __str__(self):
         x = self.hex
         return f'{x[:8]}-{x[8:12]}-{x[12:16]}-{x[16:20]}-{x[20:]}'
@@ -783,11 +787,12 @@ def uuid5(namespace, name):
     if isinstance(name, str):
         name = bytes(name, "utf-8")
     import hashlib
-    h = hashlib.sha1(namespace.bytes + name, usedforsecurity=False)
-    int_uuid_5 = int.from_bytes(h.digest()[:16])
+    h = hashlib.sha1(namespace.bytes + name, usedforsecurity=False).digest()
+    int_uuid_5 = int.from_bytes(h[:16], "big")
     int_uuid_5 &= _RFC_4122_CLEARFLAGS_MASK
     int_uuid_5 |= _RFC_4122_VERSION_5_FLAGS
     return UUID._from_int(int_uuid_5)
+    return u
 
 
 _last_timestamp_v6 = None

@@ -1287,6 +1287,11 @@ pub fn import_module_inner(interp: &Arc<Interpreter>, name: &str) -> EResult {
         // vendored CPython Lib/codeop.py (byte-identical, sha 6777d19f)
         // carries the full tri-state surface; augment wholesale.
         | "codeop"
+        // gh #301: os — the vendored helper face fills the private rows the
+        // native stub lacks (_Environ/_check_methods/_execvpe/... kind-exact)
+        // and rebinds environ/environb as real _Environ instances (oracle
+        // kind rows). Name-gated: the native callables keep their slots.
+        | "os"
         // gh #243/#244: weakref/textwrap/heapq/random — same posture; the
         // vendored CPython Lib/ copies carry the full dir() face the native
         // stubs under-fill. queue excluded (pre-existing Condition bug — see
@@ -3067,8 +3072,18 @@ pub(crate) fn augment_with_vendored(interp: &Arc<Interpreter>, name: &str, m: &V
                 &["S_ISDIR", "S_ISREG", "S_ISPORT", "S_ISDOOR", "S_ISWHT"],
             ),
             ("functools", &["reduce", "cmp_to_key"]),
+            // gh #301: _create_environ is a posix C re-export in CPython
+            // (kind builtin_function_or_method); the vendored os.py body
+            // defines it as a Python def — flip the taxonomy only.
+            ("os", &["_create_environ"]),
         ];
         const VENDORED_WINS: &[&str] = &[
+            // gh #301: os environ/environb rebind as real _Environ instances
+            // (the native plain-dict faces lose the kind row), and the walk
+            // sentinel replaces the string marker with CPython's object().
+            "environ",
+            "environb",
+            "_walk_symlinks_as_files",
             "defaultdict",
             // s015: the vendored Counter is a REAL dict subclass with
             // __repr__/most_common/total/__sub__/__missing__; the native

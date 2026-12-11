@@ -2724,6 +2724,10 @@ pub fn is_cface_marker(name: &str) -> bool {
             | "zlib.decompressobj"
             // gh #299 opcode — stack_effect re-export through opcode.py
             | "_opcode.stack_effect"
+            // gh #322: the _uuid C-accel face
+            | "_uuid.generate_time_safe"
+            // gh #301: os._exit (posix C re-export)
+            | "os._exit"
             // gh #323 warnings — C warn() face
             | "_warnings.warn"
             | "_warnings.warn_explicit"
@@ -3002,6 +3006,13 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                 {
                     "itemgetter".to_string()
                 }
+                // gh #300: attrgetter products ride the same bare-name face.
+                Value::Obj(o)
+                    if o.kind == ap_obj::ObjKind::BuiltinFn
+                        && o.name.starts_with("<attrgetter:") =>
+                {
+                    "attrgetter".to_string()
+                }
                 // Issue #5: hashlib hasher bound markers report CPython's
                 // builtin_function_or_method (bound C method), not "method".
                 Value::Obj(o)
@@ -3055,7 +3066,8 @@ pub fn builtin_type(interp: &Interpreter, args: &[Value], kwargs: &[(String, Val
                     if o.kind == ap_obj::ObjKind::BuiltinFn
                         && (o.name.starts_with("itertools.")
                             || o.name == "operator.itemgetter"
-                            || o.name == "operator.methodcaller") =>
+                            || o.name == "operator.methodcaller"
+                            || o.name == "operator.attrgetter") =>
                 {
                     let t = interned_type(interp, "type");
                     return Ok(t);
@@ -8362,8 +8374,74 @@ pub fn call_builtin(
                     .map(|b| Value::Bytes(Gc::new(b)))
             }
             Some(other) => {
+                // gh #347: builtin bytes() dunder dispatch — a user class
+                // with __bytes__ converts through it (CPython
+                // PyObject_Bytes); the old path fell straight to the
+                // iterable fallback, whose __iter__/__getitem__ probe on a
+                // __bytes__-only instance raised TypeError ('X' object is
+                // not iterable) — the uuid3/5 vendored shim's
+                // bytes(namespace) hang/not-iterable root cause.
+                // getattr(obj, "__bytes__")() worked; only the builtin
+                // dispatch was missing.
+                if let Value::Obj(o) = other {
+                    if o.kind == ap_obj::ObjKind::UserInstance {
+                        let interp = match crate::builtins_modules::current_interp() {
+                            Some(i) => i,
+                            None => crate::interp::interp_rc_pub(),
+                        };
+                        if let Some((f, _)) =
+                            crate::classes::special_lookup(&interp, other, "__bytes__")
+                        {
+                            let r = crate::interp::call_value_pub(
+                                &interp,
+                                &f,
+                                std::slice::from_ref(other),
+                                &[],
+                            )?;
+                            // CPython bytes_new: __bytes__ must return bytes
+                            // EXACTLY (not bytearray/memoryview — strict
+                            // type check, TypeError otherwise).
+                            return match r {
+                                Value::Bytes(b) => Ok(Value::Bytes(Gc::new(b.as_ref().clone()))),
+                                other_r => Err(raise(
+                                    "TypeError",
+                                    format!(
+                                        "__bytes__ returned non-bytes (type {})",
+                                        other_r.type_name()
+                                    ),
+                                )),
+                            };
+                        }
+                    }
+                }
                 // bytes(iterable of ints).
-                let it = iterable_of(other)?;
+                // gh #347 dialect: CPython bytes_new's fallback error for an
+                // object with no __bytes__/__iter__ is "cannot convert 'X'
+                // object to bytes" — NOT the generic iterator error the
+                // iterable path raises. Catch the not-iterable flow and
+                // re-raise in bytes' own dialect (any OTHER error — including
+                // one raised by a real __iter__ or __getitem__ — propagates
+                // unchanged, CPython behavior).
+                let it = match iterable_of(other) {
+                    Ok(it) => it,
+                    Err(Flow::Raise(e)) if e.class == "TypeError" && e.args.first().map(|a| py_str_of(a).map(|s| s.contains("object is not iterable")).unwrap_or(false)).unwrap_or(false) => {
+                        // The subject's OWN type name (o.name) — the
+                        // iterable path's synthesized receiver can make
+                        // type_name() answer 'object'.
+                        let tname = match other {
+                            Value::Obj(io) => io.name.as_str().to_string(),
+                            v => v.type_name().to_string(),
+                        };
+                        return Err(raise(
+                            "TypeError",
+                            format!(
+                                "cannot convert '{}' object to bytes",
+                                tname
+                            ),
+                        ));
+                    }
+                    Err(f) => return Err(f),
+                };
                 let items = crate::iter::collect(&it);
                 let mut out = Vec::with_capacity(items.len());
                 for x in items {
