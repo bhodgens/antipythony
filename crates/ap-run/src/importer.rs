@@ -1883,6 +1883,44 @@ pub(crate) fn import_file_module(interp: &Arc<Interpreter>, name: &str) -> EResu
     // face flips via is_cface_marker while behavior rides the vendored
     // bodies. (pickle has no native registry face, so augment_with_vendored
     // never runs for it — this is the hook at the vendored-import completion.)
+    // gh #282: the decimal module face is the vendored decimal.py wrapper
+    // (documented DEVIATIONS.toml deviation: the sys.modules rebind to
+    // _pydecimal is not honored by the import machinery). CPython's live
+    // face is the _decimal C accel, whose dir() carries the version attrs
+    // and NO wrapper-import privates. Post-exec fixup on every module
+    // object minted for this name (both the import-binding face and the
+    // sys.modules-registered face answer the fixup):
+    // - drop `_pydec_mod`/`_sys` (wrapper-only import aliases CPython's
+    //   C face never exposes);
+    // - add `__version__`/`__libmpdec_version__` (the _decimal C accel's
+    //   module attrs, oracle-probed 3.14.7: "1.70" / "4.0.1");
+    // - re-kind getcontext/localcontext/setcontext/IEEEContext as
+    //   builtin_function_or_method (CPython: the C accel's PyCFunctions;
+    //   the vendored bodies are pure-Python defs — call dispatch is
+    //   kind-agnostic, only the taxonomy surface flips).
+    if name == "decimal" {
+        let fixup = |mv: &Value| {
+            if let Value::Obj(mo) = mv {
+                if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
+                    let _ = pns.pop(&s("_pydec_mod"));
+                    let _ = pns.pop(&s("_sys"));
+                    let _ = pns.set(s("__version__"), s("1.70"));
+                    let _ = pns.set(s("__libmpdec_version__"), s("4.0.1"));
+                    for fname in ["getcontext", "localcontext", "setcontext", "IEEEContext"] {
+                        if let Some(Value::Obj(fo)) = pns.get(&s(fname)) {
+                            if fo.kind == ap_obj::ObjKind::Function && fo.fn_id.is_some() {
+                                fo.kind_override
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(m) = sys_modules_get(name) {
+            fixup(&m);
+        }
+    }
     if name == "pickle" {
         if let Some(Value::Obj(mo)) = sys_modules_get(name) {
             if let Some(pns) = &*mo.module_ns.lock().unwrap_or_else(|p| p.into_inner()) {
